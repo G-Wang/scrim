@@ -1181,8 +1181,6 @@ fn diff_rejects_inapplicable_flags_in_scenario_and_snapshot_modes() {
 #[cfg(unix)]
 #[test]
 fn test_discovery_rejects_symlink_loops_and_runs_non_utf8_scenarios() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::symlink;
 
     // 1. Self-referential symlink inside scenarios dir fails cleanly with E-SCENARIO (no stack overflow).
@@ -1197,14 +1195,22 @@ fn test_discovery_rejects_symlink_loops_and_runs_non_utf8_scenarios() {
     assert_eq!(err.code, "E-SCENARIO");
 
     // 2. Non-UTF-8 `.toml` scenario filename is discovered and executed (never silently skipped).
-    let non_utf8_dir = TempDir::new("sc_non_utf8");
-    let raw_name = OsString::from_vec(b"\xffweird.toml".to_vec());
-    let weird_path = non_utf8_dir.0.join(raw_name);
-    fs::write(&weird_path, "[sim]\nplugins = [\"rover\"]\nticks = 3\n").unwrap();
-    let out = exec(&ROVER_GAME, &s(&["test", non_utf8_dir.0.to_str().unwrap()])).unwrap();
-    assert_eq!(out["ok"], true, "{out}");
-    assert_eq!(out["total"], 1);
-    assert_eq!(out["passed"], 1);
+    // macOS APFS enforces valid UTF-8 filenames at the kernel level (EILSEQ / errno 92), so this
+    // check runs on Linux and other byte-oriented Unix filesystems.
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_dir = TempDir::new("sc_non_utf8");
+        let raw_name = OsString::from_vec(b"\xffweird.toml".to_vec());
+        let weird_path = non_utf8_dir.0.join(raw_name);
+        fs::write(&weird_path, "[sim]\nplugins = [\"rover\"]\nticks = 3\n").unwrap();
+        let out = exec(&ROVER_GAME, &s(&["test", non_utf8_dir.0.to_str().unwrap()])).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["total"], 1);
+        assert_eq!(out["passed"], 1);
+    }
 }
 
 #[test]
