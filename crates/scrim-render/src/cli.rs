@@ -1021,7 +1021,7 @@ macro_rules! render_verbs {
             $crate::__scrim::Verb {
                 name: "clip",
                 usage: "<game> clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N | --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto|hardware|software] [--check SPEC]...",
-                doc: "Render a headless multi-frame clip and labeled contact sheet, and verify visual invariants (--check: not_blank[:std,luma] | motion[:frac,mae] | visible:<label>[:min_pct[:unclipped|clipped_ok]] | grounded:<label>:<y>[:gap[:pen]] | no_overlap:<a>:<b>[:margin]; <label> matches exact or trailing `*` prefix)",
+                doc: "Render a headless multi-frame clip and labeled contact sheet, and verify visual invariants (--backend: auto uses Metal/DX12/Vulkan or software fallback; software requires Lavapipe/WARP CPU adapter — use auto on macOS; --check: not_blank[:std,luma] | motion[:frac,mae] | visible:<label>[:min_pct[:unclipped|clipped_ok]] | grounded:<label>:<y>[:gap[:pen]] | no_overlap:<a>:<b>[:margin]; <label> matches exact or trailing `*` prefix)",
                 run: |host, args| $crate::cli::run_clip(host, args, $extract),
             },
             $crate::__scrim::Verb {
@@ -1467,6 +1467,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(buf_cap.code, "E-RENDER");
 
+        let backend_flag = if cfg!(target_os = "macos") {
+            "auto"
+        } else {
+            "software"
+        };
+
         // Extractor perturbing Sim::hash() -> E-DETERMINISM.
         let pert = run_clip(
             &mut host,
@@ -1479,7 +1485,7 @@ mod tests {
                 "--height",
                 "64",
                 "--backend",
-                "software",
+                backend_flag,
             ]),
             perturbing_extract,
         )
@@ -1498,7 +1504,7 @@ mod tests {
                 "--height",
                 "64",
                 "--backend",
-                "software",
+                backend_flag,
             ]),
             wrong_tick_extract,
         )
@@ -1517,7 +1523,7 @@ mod tests {
                 "--height",
                 "64",
                 "--backend",
-                "software",
+                backend_flag,
                 "--check",
                 "not_blank",
             ]),
@@ -1538,7 +1544,7 @@ mod tests {
                 "--height",
                 "64",
                 "--backend",
-                "software",
+                backend_flag,
                 "--",
                 dash_sc.to_str().unwrap(),
             ]),

@@ -218,7 +218,8 @@ pub fn parse_cli_value(raw: &str) -> Result<Value, Error> {
 /// Writes `bytes` to `path` atomically (`O_EXCL` temp file in parent directory
 /// + `sync_all` + `rename`) without any process-wide mutable global counter.
 pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if path.is_dir() {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if path.is_dir() || raw.ends_with(b"/") || raw.ends_with(b"\\") {
         return Err(io_err(format!(
             "{}: target path is a directory",
             path.display()

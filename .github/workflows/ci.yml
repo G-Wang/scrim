@@ -53,16 +53,25 @@ jobs:
         run: python3 -B -m unittest discover -s scripts -p "test_*.py" -v
 
   determinism-cross-arch:
-    name: Determinism (${{ matrix.arch }})
+    name: Determinism (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - target: x86_64
             runner: ubuntu-24.04
-          - arch: arm64
+            os: linux
+          - target: arm64
             runner: ubuntu-24.04-arm
+            os: linux
+          - target: macos-arm64
+            runner: macos-15
+            os: macos
+          - target: windows-x86_64
+            runner: windows-latest
+            os: windows
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -70,6 +79,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Mesa Lavapipe software Vulkan ICD
+        if: matrix.os == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
@@ -77,21 +87,21 @@ jobs:
           test -n "$ICD"
           echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
-      - name: Run clippy on ${{ matrix.arch }}
+      - name: Run clippy on ${{ matrix.target }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run workspace tests on ${{ matrix.arch }}
+      - name: Run workspace tests on ${{ matrix.target }}
         run: cargo test --workspace --locked
       - name: Emit canonical determinism hashes (dev)
-        run: cargo run --locked --package xtask -- hash --out "hashes-${{ matrix.arch }}-dev.json"
+        run: cargo run --locked --package xtask -- hash --out "hashes-${{ matrix.target }}-dev.json"
       - name: Emit canonical determinism hashes (release)
-        run: cargo run --locked --release --package xtask -- hash --out "hashes-${{ matrix.arch }}-release.json"
-      - name: Upload ${{ matrix.arch }} hash artifacts
+        run: cargo run --locked --release --package xtask -- hash --out "hashes-${{ matrix.target }}-release.json"
+      - name: Upload ${{ matrix.target }} hash artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hashes-${{ matrix.arch }}
+          name: hashes-${{ matrix.target }}
           path: |
-            hashes-${{ matrix.arch }}-dev.json
-            hashes-${{ matrix.arch }}-release.json
+            hashes-${{ matrix.target }}-dev.json
+            hashes-${{ matrix.target }}-release.json
           if-no-files-found: error
           retention-days: 7
 
@@ -103,21 +113,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
-      - name: Download x86_64 hashes
+      - name: Download linux x86_64 hashes
         uses: actions/download-artifact@v4
         with:
           name: hashes-x86_64
           path: ci-hashes
-      - name: Download arm64 hashes
+      - name: Download linux arm64 hashes
         uses: actions/download-artifact@v4
         with:
           name: hashes-arm64
           path: ci-hashes
-      - name: Assert bit-exact parity across architectures and build profiles
+      - name: Download macos-arm64 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: hashes-macos-arm64
+          path: ci-hashes
+      - name: Download windows-x86_64 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: hashes-windows-x86_64
+          path: ci-hashes
+      - name: Assert bit-exact parity across Linux (x86_64, arm64), macOS (arm64), and Windows (x86_64)
         run: |
-          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-arm64-dev.json
           cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-x86_64-release.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-arm64-dev.json
           cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-release.json ci-hashes/hashes-arm64-release.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-macos-arm64-dev.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-release.json ci-hashes/hashes-macos-arm64-release.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-windows-x86_64-dev.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-release.json ci-hashes/hashes-windows-x86_64-release.json
 
   supply-chain:
     name: Supply-chain & license check (cargo-deny)

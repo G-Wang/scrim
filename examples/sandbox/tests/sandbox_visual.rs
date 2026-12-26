@@ -42,6 +42,14 @@ fn s(args: &[&str]) -> Vec<String> {
     args.iter().map(|x| (*x).to_string()).collect()
 }
 
+fn test_backend_flag() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "auto"
+    } else {
+        "software"
+    }
+}
+
 #[test]
 fn game_manifest_and_courtyard_determinism_suite_pass() {
     let root = manifest_dir();
@@ -134,7 +142,7 @@ fn clip_clean_passes_all_visual_checks_and_is_bit_exact_on_repeat() {
             "--cols".to_string(),
             "2".to_string(),
             "--backend".to_string(),
-            "software".to_string(),
+            test_backend_flag().to_string(),
             "--out".to_string(),
             sheet_path.to_str().unwrap().to_string(),
             "--check".to_string(),
@@ -226,7 +234,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "135",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--out",
             bug_sheet.to_str().unwrap(),
             "--check",
@@ -277,7 +285,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "180",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--set",
             "sandbox_config.rover_freeze=true",
             "--set",
@@ -304,7 +312,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "90",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--check",
             "grounded:rover*:0.0:0.02",
         ]),
@@ -324,7 +332,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "90",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--check",
             "grounded:rover:0.0:0.02",
         ]),
@@ -353,7 +361,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "90",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--set",
             "sandbox_config.camera_misaimed=true",
             "--check",
@@ -378,7 +386,7 @@ fn clip_catches_all_planted_visual_bugs_and_img_diff_reports_regression() {
             "--height",
             "135",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--out",
             clean_sheet.to_str().unwrap(),
         ]),
@@ -621,7 +629,7 @@ fn bare_scrim_delegates_visual_verbs_via_scenario_and_game_flag() {
             "--height",
             "90",
             "--backend",
-            "software",
+            test_backend_flag(),
             "--check",
             "visible:rover_0:0.5:unclipped",
         ]),

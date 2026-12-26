@@ -911,14 +911,21 @@ fn request_adapter(instance: &wgpu::Instance, pref: BackendPref) -> Result<wgpu:
 
     match pref {
         BackendPref::Software => {
+            let hint = if cfg!(target_os = "macos") {
+                "macOS Metal does not expose a CPU software adapter; pass `--backend auto` to use Metal"
+            } else if cfg!(target_os = "windows") {
+                "ensure Microsoft Basic Render Driver (DX12 WARP) is available or pass `--backend auto`"
+            } else {
+                "install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd.json`"
+            };
             let adapter = try_req(true).map_err(|e| {
                 render_err(format!(
-                    "no software fallback Vulkan/GPU adapter available (install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd.json`): {e}"
+                    "no software fallback GPU adapter available ({hint}): {e}"
                 ))
             })?;
             if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
                 return Err(render_err(format!(
-                    "requested Software backend, but adapter `{}` reported non-CPU device_type {:?}",
+                    "requested Software backend, but adapter `{}` reported non-CPU device_type {:?} ({hint})",
                     adapter.get_info().name,
                     adapter.get_info().device_type
                 )));
@@ -937,8 +944,15 @@ fn request_adapter(instance: &wgpu::Instance, pref: BackendPref) -> Result<wgpu:
             Ok(adapter)
         }
         BackendPref::Auto => try_req(false).or_else(|_| try_req(true)).map_err(|e| {
+            let hint = if cfg!(target_os = "macos") {
+                "ensure a Metal-capable macOS environment is available"
+            } else if cfg!(target_os = "windows") {
+                "ensure DX12/Vulkan drivers or Microsoft Basic Render Driver (WARP) are available"
+            } else {
+                "on headless Linux install `libvulkan1 mesa-vulkan-drivers` for Lavapipe"
+            };
             render_err(format!(
-                "no hardware or software GPU adapter available (on headless Linux install `libvulkan1 mesa-vulkan-drivers` for Lavapipe): {e}"
+                "no hardware or software GPU adapter available ({hint}): {e}"
             ))
         }),
     }

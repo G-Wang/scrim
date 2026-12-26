@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **4-Way Cross-Platform CI (`Linux x86_64`, `Linux arm64`, `macOS arm64`, `Windows x86_64`):**
+  - Expanded GitHub Actions determinism matrix to compile, lint, test, and assert bit-exact `dev == release` hash parity across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-latest`, with platform-aware `wgpu` adapter diagnostics (Metal / DX12 WARP / Lavapipe), Windows verbatim disk prefix (`\\?\`) stripping for delegated `cargo`/runner paths, and portable runner path validation in `scrim`.
 - **Clean-Room Deterministic Spatial Chunk Streaming (`scrim-stream`):**
   - Predictive multi-anchor XZ grid residency engine (`ChunkStreamer`, `CellId`, `CellState`, `AnchorSample`) with hysteresis load/prefetch/evict rings, velocity lookahead, monotonic generation tokens rejecting stale loads, per-tick commit byte budgets (`max_commit_bytes_per_tick`), memory-pressure LRU eviction (`max_resident_bytes`), and DoS-safe full binary checkpoints (`SSTR`, `"stream::state"` opaque `StreamStore`).
   - Agent-first streaming QA detectors (`StreamQaRecorder`, `StreamQaBudgets`, `StreamQaReport`, `StreamWarning`: `W-STREAM-HITCH`, `W-STREAM-POPIN`, `W-STREAM-MEM`, `W-STREAM-THRASH`, and drain-leak checks), ECS `StreamAnchor` / `StreamConfig` / `StreamTelemetry` / `StreamEvent` / `stream::step`, `E-STREAM` error catalog entry, non-vacuous built-in assertions (`stream::no_hitch`, `stream::no_popin`, `stream::no_thrash`, `stream::within_memory_budget`), and `m5::stream_chunk_residency_budgets_and_snapshot` cross-architecture determinism gate.

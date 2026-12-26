@@ -1283,10 +1283,78 @@ fn runner_delegation_security_loop_guard_and_error_forwarding() {
         "E-RUNNER"
     );
 
+    // 5b. Portable `game.toml` runner validation rejects Windows backslashes and drive prefixes on ALL OSes,
+    //     and direct `Host::resolve_runner` rejects `\` paths cleanly with E-RUNNER (never invoking `cargo`).
+    for bad_runner in [
+        r".\foo.exe",
+        r"..\escape.exe",
+        r"C:\Windows\cmd.exe",
+        "C:rel/cmd.exe",
+    ] {
+        let gpath = dir.0.join("bad_runner_win.toml");
+        fs::write(
+            &gpath,
+            format!("name = \"badwin\"\nplugins = [\"rover\"]\nrunner = {bad_runner:?}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            scrim::load_game(&gpath).unwrap_err().code,
+            "E-SCENARIO",
+            "expected load_game to reject runner {bad_runner:?}"
+        );
+    }
+    let mut direct_host = Host::new(&Game::ENGINE);
+    let bs_err = direct_host
+        .resolve_runner(&game_toml, r".\missing_bin")
+        .unwrap_err();
+    assert_eq!(bs_err.code, "E-RUNNER");
+    assert!(
+        !bs_err.message.contains("cargo build"),
+        "resolve_runner must not invoke cargo for backslash path: {bs_err:?}"
+    );
+
+    // 5c. `SCRIM_DELEGATE_DEPTH` loop guard and malformed env run on ALL OSes (checked before spawning runner).
+    {
+        let scrim_exe = env!("CARGO_BIN_EXE_scrim");
+        for (depth_val, expected_substr) in [
+            ("2", "delegation loop detected"),
+            ("not_a_num", "expected non-negative integer"),
+        ] {
+            let out = std::process::Command::new(scrim_exe)
+                .args(["run", sc_dir.to_str().unwrap()])
+                .env(scrim::DELEGATE_DEPTH_ENV, depth_val)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            let stderr: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(stderr["code"], "E-RUNNER");
+            assert!(
+                stderr["error"].as_str().unwrap().contains(expected_substr),
+                "unexpected stderr for depth={depth_val}: {stderr}"
+            );
+        }
+    }
+
+    // 5d. `replace_file` rejects trailing `/` and `\` directory-like paths cleanly with E-IO.
+    assert_eq!(
+        scrim::replace_file(std::path::Path::new(&format!("{}/", dir.0.display())), b"x")
+            .unwrap_err()
+            .code,
+        "E-IO"
+    );
+    assert_eq!(
+        scrim::replace_file(
+            std::path::Path::new(&format!("{}\\", dir.0.display())),
+            b"x"
+        )
+        .unwrap_err()
+        .code,
+        "E-IO"
+    );
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        use std::process::Command;
 
         // 6. Real symlink escape outside game dir is blocked with E-RUNNER.
         let outside = TempDir::new("outside_target");
@@ -1351,37 +1419,5 @@ fn runner_delegation_security_loop_guard_and_error_forwarding() {
         let err_fwd = exec(&Game::ENGINE, &s(&["run", sc_eb.to_str().unwrap()])).unwrap_err();
         assert_eq!(err_fwd.code, "E-MATH");
         assert_eq!(err_fwd.message, "domain boom");
-
-        // 10. `SCRIM_DELEGATE_DEPTH` loop guard and malformed env tested via isolated subprocess.
-        let ok_bin = dir.0.join("ok_runner.sh");
-        fs::write(&ok_bin, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
-        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let game_ok_bin = dir.0.join("game_ok_bin.toml");
-        fs::write(
-            &game_ok_bin,
-            "name = \"okb\"\nplugins = [\"rover\"]\nrunner = \"./ok_runner.sh\"\n",
-        )
-        .unwrap();
-        let sc_okb = dir.0.join("s_okb.toml");
-        fs::write(&sc_okb, "[sim]\ngame = \"game_ok_bin.toml\"\nticks = 5\n").unwrap();
-
-        let scrim_exe = env!("CARGO_BIN_EXE_scrim");
-        for (depth_val, expected_substr) in [
-            ("2", "delegation loop detected"),
-            ("not_a_num", "expected non-negative integer"),
-        ] {
-            let out = Command::new(scrim_exe)
-                .args(["run", sc_okb.to_str().unwrap()])
-                .env(scrim::DELEGATE_DEPTH_ENV, depth_val)
-                .output()
-                .unwrap();
-            assert!(!out.status.success());
-            let stderr: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(stderr["code"], "E-RUNNER");
-            assert!(
-                stderr["error"].as_str().unwrap().contains(expected_substr),
-                "unexpected stderr for depth={depth_val}: {stderr}"
-            );
-        }
     }
 }

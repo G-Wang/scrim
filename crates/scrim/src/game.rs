@@ -179,7 +179,7 @@ impl<'a> Host<'a> {
     /// declared in `game_toml`.
     pub fn resolve_runner(&mut self, game_toml: &Path, runner: &str) -> Result<PathBuf, Error> {
         let dir = dir_of(game_toml);
-        if runner.contains('/') {
+        if runner.contains('/') || runner.contains('\\') {
             let bin = dir.join(runner).canonicalize().map_err(|e| {
                 runner_err(format!("{}: runner `{runner}`: {e}", game_toml.display()))
             })?;
@@ -193,18 +193,18 @@ impl<'a> Host<'a> {
                 return Err(runner_err(format!(
                     "{}: runner `{runner}` resolves to `{}`, outside game directory `{}`",
                     game_toml.display(),
-                    bin.display(),
-                    home.display()
+                    strip_verbatim_disk(bin).display(),
+                    strip_verbatim_disk(home).display()
                 )));
             }
             if !bin.is_file() {
                 return Err(runner_err(format!(
                     "{}: runner `{runner}` (`{}`) is not an executable file",
                     game_toml.display(),
-                    bin.display()
+                    strip_verbatim_disk(bin).display()
                 )));
             }
-            return Ok(bin);
+            return Ok(strip_verbatim_disk(bin));
         }
 
         let manifest_dir = find_cargo_dir(dir).ok_or_else(|| {
@@ -229,6 +229,9 @@ impl<'a> Host<'a> {
             .arg(runner)
             .arg("--message-format=json")
             .current_dir(&manifest_dir);
+        if manifest_dir.join("Cargo.lock").is_file() {
+            cmd.arg("--locked");
+        }
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }
@@ -425,13 +428,15 @@ pub fn load_game(path: &Path) -> Result<GameFile, Error> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         let comps: Vec<Component<'_>> = Path::new(r).components().collect();
         let is_local = r.contains('/')
+            && !r.contains('\\')
+            && !r.contains(':')
             && comps
                 .iter()
                 .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
             && comps.iter().any(|c| matches!(c, Component::Normal(_)));
         if !is_package && !is_local {
             return bad(format!(
-                "runner {r:?}: must be a Cargo package name (`[A-Za-z0-9][A-Za-z0-9_-]*`) or a relative executable path under the game's directory (containing `/`, no `..`, not absolute)"
+                "runner {r:?}: must be a Cargo package name (`[A-Za-z0-9][A-Za-z0-9_-]*`) or a relative executable path under the game's directory (containing `/`, no `\\`, `:`, or `..`, not absolute)"
             ));
         }
     }
@@ -465,9 +470,55 @@ pub fn dir_of(file: &Path) -> &Path {
     }
 }
 
+/// Strips a Windows verbatim extended-length disk prefix (`\\?\C:\...`) back to a
+/// standard drive path (`C:\...`) when safe for Win32 tools (`< 248` chars, no `..`,
+/// no trailing dot/space segments, and no reserved DOS device names).
+///
+/// Leaves Unix paths, `\\?\UNC\...` paths, and unsafe/long paths untouched.
+pub(crate) fn strip_verbatim_disk(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(stripped) = strip_verbatim_disk_str(s)
+    {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+fn strip_verbatim_disk_str(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    if rest.len() >= 248 {
+        return None;
+    }
+    for seg in rest[3..].split('\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return None;
+        }
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if is_windows_reserved_device_name(stem) {
+            return None;
+        }
+    }
+    Some(rest.to_string())
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
 /// Walks upward from `start` looking for a directory containing `Cargo.toml`.
 fn find_cargo_dir(start: &Path) -> Option<PathBuf> {
-    let abs = start.canonicalize().ok()?;
+    let abs = strip_verbatim_disk(start.canonicalize().ok()?);
     let mut cur = Some(abs.as_path());
     while let Some(d) = cur {
         if d.join("Cargo.toml").is_file() {
@@ -509,9 +560,11 @@ pub fn find_runner_for_scenario(
     };
 
     // Walk up from the scenario's directory looking for an enclosing `game.toml`.
-    let abs_dir = dir_of(scenario_path)
-        .canonicalize()
-        .unwrap_or_else(|_| dir_of(scenario_path).to_path_buf());
+    let abs_dir = strip_verbatim_disk(
+        dir_of(scenario_path)
+            .canonicalize()
+            .unwrap_or_else(|_| dir_of(scenario_path).to_path_buf()),
+    );
     let mut cur = Some(abs_dir.as_path());
     while let Some(d) = cur {
         let candidate = d.join("game.toml");
@@ -548,4 +601,28 @@ pub fn find_runner_for_scenario(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_verbatim_disk_str;
+
+    #[test]
+    fn strip_verbatim_disk_converts_safe_drive_paths_and_preserves_special_ones() {
+        assert_eq!(
+            strip_verbatim_disk_str(r"\\?\D:\a\scrim\scrim").as_deref(),
+            Some(r"D:\a\scrim\scrim")
+        );
+        assert_eq!(strip_verbatim_disk_str(r"\\?\c:\").as_deref(), Some(r"c:\"));
+        // Non-verbatim, UNC, relative dot-segments, trailing dots/spaces, reserved names, and long paths stay untouched.
+        assert_eq!(strip_verbatim_disk_str("/home/user/scrim"), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\UNC\server\share\scrim"), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\C:\a\..\b"), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\C:\a\trailing."), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\C:\a\trailing "), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\C:\a\CON\file"), None);
+        assert_eq!(strip_verbatim_disk_str(r"\\?\C:\a\com1.txt"), None);
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(250));
+        assert_eq!(strip_verbatim_disk_str(&long_path), None);
+    }
 }
