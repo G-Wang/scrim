@@ -111,6 +111,11 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 # 1. Full workspace verification (ip-check, fmt, clippy, rustdoc -D warnings, tests, determinism self-check)
 cargo xtask verify
 
+# Optional bare WebAssembly smoke test for scrim-core (Node.js, no JS bindings)
+# System and range-check durations report zero here. Tick counts and checks still work.
+rustup target add wasm32-unknown-unknown
+cargo xtask wasm-check
+
 # 2. Run the 3D courtyard sandbox determinism suite (30Hz/60Hz, serial/parallel, replay, snapshot)
 cargo run --locked -p scrim-sandbox -- test examples/sandbox/scenarios/courtyard.toml
 
