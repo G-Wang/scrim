@@ -1,0 +1,34 @@
+# Contributing to Scrim
+
+Scrim is built organically in small, self-contained, thoroughly tested pull requests.
+
+## Branch & PR Rules
+
+1. **Protected `main`, squash-merge only:** Work on a short-lived branch (`feat/<topic>`, `fix/<topic>`, `ci/<topic>`, `docs/<topic>`).
+2. **One slice per PR:** Keep PRs focused (typically 300–1,500 LOC) with a clear verification gate.
+3. **Tests are mandatory (including negative tests):** Every bug fix or invariant must ship with tests proving both the happy path and the failure/boundary cases.
+4. **Clean-room provenance:** All contributions must be original work or cleanly attributed permissive third-party algorithms recorded in `THIRD_PARTY.md` and passing `deny.toml` + `cargo xtask ip-check`.
+5. **Dual licensing:** Contributions are submitted under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+
+## Adversarial Review Gate
+
+For every PR commit and medium-to-large unit of work, run an isolated adversarial reviewer pass (fresh context, `pro`-tier model when using agents) focused on breaking:
+- Cross-arch determinism (`x86_64` vs. `arm64`, `dev` vs. `release`, float edge cases, unordered iteration, hidden globals)
+- API clarity and anti-hallucination guardrails for coding agents
+- Edge cases, error handling, and missing negative tests
+- Clean-room & dependency hygiene
+
+Resolve all `P0`/`P1` findings before requesting merge.
+
+## Local Checks
+
+```bash
+cargo xtask verify
+```
+
+CI enforces these checks on every pull request:
+- `Check, lint & test (x86_64)`
+- `Determinism (x86_64)`
+- `Determinism (arm64)`
+- `Cross-arch bit-exact hash diff (x86_64 == arm64)`
+- `Supply-chain & license check (cargo-deny)`

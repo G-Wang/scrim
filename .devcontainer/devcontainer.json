@@ -1,0 +1,13 @@
+{
+  "name": "Scrim Headless Devcontainer",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "scrim",
+  "postCreateCommand": "cargo xtask verify",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+    }
+  }
+}

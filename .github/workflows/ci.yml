@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  check-test:
+    name: Check, lint & test (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace verification gate
+        run: cargo run --locked --package xtask -- verify
+
+  determinism-cross-arch:
+    name: Determinism (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run clippy on ${{ matrix.arch }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests on ${{ matrix.arch }}
+        run: cargo test --workspace --locked
+      - name: Emit canonical determinism hashes (dev)
+        run: cargo run --locked --package xtask -- hash --out "hashes-${{ matrix.arch }}-dev.json"
+      - name: Emit canonical determinism hashes (release)
+        run: cargo run --locked --release --package xtask -- hash --out "hashes-${{ matrix.arch }}-release.json"
+      - name: Upload ${{ matrix.arch }} hash artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hashes-${{ matrix.arch }}
+          path: |
+            hashes-${{ matrix.arch }}-dev.json
+            hashes-${{ matrix.arch }}-release.json
+          if-no-files-found: error
+          retention-days: 7
+
+  determinism-diff:
+    name: Cross-arch bit-exact hash diff (x86_64 == arm64)
+    needs: determinism-cross-arch
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Download x86_64 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: hashes-x86_64
+          path: ci-hashes
+      - name: Download arm64 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: hashes-arm64
+          path: ci-hashes
+      - name: Assert bit-exact parity across architectures and build profiles
+        run: |
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-arm64-dev.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-dev.json ci-hashes/hashes-x86_64-release.json
+          cargo run --locked --package xtask -- hash-diff ci-hashes/hashes-x86_64-release.json ci-hashes/hashes-arm64-release.json
+
+  supply-chain:
+    name: Supply-chain & license check (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Check licenses, bans, sources, and advisories
+        run: cargo deny --locked check

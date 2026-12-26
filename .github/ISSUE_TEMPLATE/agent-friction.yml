@@ -1,0 +1,26 @@
+name: Agent Friction
+description: Report a point where a coding agent stalled, hallucinated, or hit unclear diagnostics while using Scrim.
+title: "[agent-friction]: "
+labels: ["agent-friction"]
+body:
+  - type: textarea
+    id: prompt
+    attributes:
+      label: Task / Prompt Given to Agent
+      description: Exact prompt or goal the agent was trying to accomplish.
+    validations:
+      required: true
+  - type: textarea
+    id: stall
+    attributes:
+      label: Where the Agent Stalled or Failed
+      description: Paste the exact error code (`E-*` / `W-*`), compiler error, or wrong guess.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested Engine Hardening
+      description: What diagnostic, API change, schema detail, or recipe would prevent any agent from hitting this again?
+    validations:
+      required: false
