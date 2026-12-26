@@ -8,7 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+scrim-core = { path = "../crates/scrim-core" }
 scrim-math = { path = "../crates/scrim-math" }
+serde_json = "1"
 
 [lints]
 workspace = true

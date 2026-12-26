@@ -1,6 +1,7 @@
+use scrim_core::{Field, Reflect, reflect, reflect_enum, set_object};
 use scrim_math::colour::{bt601, bt601_f32, rec709, rec709_f32, y_of};
 use scrim_math::dmath;
-use scrim_math::glam::{Vec2, Vec3, Vec4};
+use scrim_math::glam::{IVec2, UVec2, Vec2, Vec3, Vec4};
 use scrim_math::hash::{Fnv1a64, content_key};
 use scrim_math::rng::{Rng, SplitMix};
 use scrim_math::spatial::{
@@ -11,6 +12,7 @@ use scrim_math::spatial::{
     rotation, signed_angle_to, slerp, smoothstep, vec2_from_angle, wrap,
 };
 use scrim_math::stats::{median, median_high, percentile};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::hint::black_box;
@@ -464,6 +466,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m1::rng_stats_colour_20k".to_string(),
         case_m1_rng_stats_colour_20k(),
     );
+    cases.insert(
+        "m2::reflect_codec_and_hash".to_string(),
+        case_m2_reflect_codec_and_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -813,6 +819,103 @@ fn case_m1_rng_stats_colour_20k() -> u64 {
     h.finish()
 }
 
+reflect_enum! {
+    enum M2Phase { Idle, Move, Act }
+}
+
+reflect! {
+    struct M2Vital {
+        pub hp: u32 ["hp"] [0..=1000] = 100,
+        pub ratio: f32 [0.0..=1.0] = 0.7,
+    }
+}
+
+reflect! {
+    struct M2ActorRecord {
+        pub id: u64 [0..=18_446_744_073_709_551_615],
+        pub tick: i64 [-1_000_000..=1_000_000],
+        pub pos: Vec3 ["m"] [-500.0..=500.0],
+        pub orient: SQuat,
+        pub xf: Xform,
+        pub cell: IVec2 [-256..=256],
+        pub tile: UVec2 [0..=256],
+        pub phase: M2Phase,
+        pub vital: M2Vital,
+        pub weights: [f32; 3] [-10.0..=10.0],
+        pub tags: Vec<u16> [0..=4095],
+        pub note: Option<String>,
+        pub active: bool,
+    }
+}
+
+/// 5,000 deterministic reflection, JSON/binary round-trip, range validation, and
+/// streaming canonical hash operations exercising `scrim-core` M2.1.
+fn case_m2_reflect_codec_and_hash() -> u64 {
+    let mut sm = SplitMix::new(0x5343_5249_4d5f_4d32); // "SCRIM_M2"
+    let mut h = Fnv1a64::new();
+
+    h.write_str(&M2ActorRecord::schema());
+
+    for i in 0..5_000u32 {
+        let mut rec = M2ActorRecord::default();
+        let angle = sm.range(-std::f32::consts::PI, std::f32::consts::PI);
+        let q = quat_from_rotation_y(angle);
+        let xf = Xform::new(
+            axis_angle(Vec3::Y, angle),
+            Vec3::new(sm.range(-20.0, 20.0), 0.0, sm.range(-20.0, 20.0)),
+        );
+        let phase_name = M2Phase::VARIANTS[(i % 3) as usize];
+        let note = if (i & 3) == 0 {
+            json!(null)
+        } else {
+            json!(format!("actor_{i}"))
+        };
+
+        let patch = json!({
+            "id": sm.next_u64(),
+            "tick": (i as i64) - 2_500,
+            "pos": [sm.range(-100.0, 100.0), sm.range(-50.0, 50.0), sm.range(-100.0, 100.0)],
+            "orient": [q.x, q.y, q.z, q.w],
+            "xf": xf.to_json(),
+            "cell": [((i % 201) as i32) - 100, -((i % 97) as i32)],
+            "tile": [i % 257, (i.wrapping_mul(7)) % 257],
+            "phase": phase_name,
+            "vital": { "hp": i % 1001, "ratio": if (i & 1) == 0 { 0.7_f32 } else { 0.3_f32 } },
+            "weights": [sm.range(-10.0, 10.0), -0.0_f32, sm.range(-10.0, 10.0)],
+            "tags": [(i % 4096) as u16, ((i.wrapping_mul(13)) % 4096) as u16],
+            "note": note,
+            "active": (i & 1) == 0,
+        });
+        set_object(&mut rec, &patch).expect("valid deterministic M2ActorRecord patch");
+        assert!(rec.non_finite().is_none());
+        assert!(rec.out_of_range().is_none());
+
+        // Exercise binary lossless round-trip.
+        let bytes = rec.to_bytes();
+        let bin_rt = M2ActorRecord::from_bytes(&bytes).expect("binary round-trip");
+        assert_eq!(bin_rt, rec);
+
+        // Exercise JSON round-trip on every 10th record.
+        if (i % 10) == 0 {
+            let json_rt =
+                M2ActorRecord::from_json(&Reflect::to_json(&rec)).expect("JSON round-trip");
+            assert_eq!(json_rt, rec);
+
+            // Confirm invalid nested range keeps E-RANGE and leaves record untouched.
+            let err = rec
+                .set("vital", &json!({ "hp": 1001, "ratio": 0.5 }))
+                .unwrap_err();
+            assert_eq!(err.code, "E-RANGE");
+            assert_eq!(rec, bin_rt);
+        }
+
+        h.write_u64(rec.canonical_hash());
+        h.write_u64(bytes.len() as u64);
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -994,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_m0_and_m1_digests_are_stable() {
+    fn golden_m0_m1_m2_digests_are_stable() {
         let report = run_suite().unwrap();
         assert_eq!(
             report.cases.get("m0::fnv1a_le_u64"),
@@ -1020,7 +1123,11 @@ mod tests {
             report.cases.get("m1::spatial_transforms_20k"),
             Some(&0x193d_59a3_d62d_a2a2)
         );
-        assert_eq!(report.aggregate_hash, 0x5e93_7dd0_6345_35ca);
+        assert_eq!(
+            report.cases.get("m2::reflect_codec_and_hash"),
+            Some(&0xd715_5da4_8201_3baf)
+        );
+        assert_eq!(report.aggregate_hash, 0xb970_d605_a0cf_5aa3);
     }
 
     #[test]
