@@ -88,7 +88,7 @@ pub struct App {
     systems: Vec<SystemDecl>,
     schedule: ScheduleFile,
     /// `(name, doc, is_delta)`.
-    actions: Vec<(String, &'static str, bool)>,
+    pub(crate) actions: Vec<(String, &'static str, bool)>,
     pub(crate) commands: Vec<CommandKind>,
     pub(crate) building: &'static str,
     pub(crate) faults: Vec<String>,
@@ -571,7 +571,7 @@ impl SysState {
         }
     }
 
-    fn hash_into(&self, h: &mut Fnv1a64) {
+    pub(crate) fn hash_into(&self, h: &mut Fnv1a64) {
         h.write_str(&self.name);
         for word in self.rng.state() {
             h.write_u64(word);
@@ -598,7 +598,7 @@ pub struct Sim {
     /// Unsimulated render-frame time accumulator (presentation-only, unhashed).
     pub(crate) acc: f64,
     pub(crate) actions: BTreeMap<String, f32>,
-    known_actions: Vec<String>,
+    pub(crate) known_actions: Vec<String>,
     delta_actions: Vec<String>,
     pub(crate) edges: BTreeMap<String, (u32, u32)>,
     pub(crate) script: Vec<InputEvent>,
@@ -607,7 +607,7 @@ pub struct Sim {
     pub(crate) seed: u64,
     pub(crate) threads: usize,
     watches: Vec<Watch>,
-    derived: BTreeMap<String, Vec<(Entity, f32)>>,
+    pub(crate) derived: BTreeMap<String, Vec<(Entity, f32)>>,
     pub(crate) restores: u64,
     pub(crate) cmds: CommandState,
     range_checks: bool,
@@ -740,13 +740,17 @@ impl Sim {
     }
 
     /// Canonical 64-bit hash of the **entire** deterministic simulation state
-    /// (`tick`, `run_counter`, `tick_hz`, `world`, every system's RNG/cursors/
-    /// `last_run`, active action levels/edges, and pending commands), strictly
-    /// excluding wall-clock timings, presentation cursors/tails, `acc`, `lead`,
-    /// `restores`, `watches`, `derived`, and `threads`.
+    /// (`tick`, `seed`, `run_counter`, `tick_hz`, `world`, every system's
+    /// RNG/cursors/`last_run`, active action levels/edges, and pending
+    /// commands), strictly excluding wall-clock timings, presentation
+    /// cursors/tails, `acc`, `lead`, `restores`, `watches`, `derived`, and
+    /// `threads`.
+    ///
+    /// Guarantees `a.hash()? == b.hash()?` iff `a.diff(&b)?.is_none()`.
     pub fn state_hash(&self) -> Result<u64, Error> {
         let mut h = Fnv1a64::new();
         h.write_u64(self.tick);
+        h.write_u64(self.seed);
         h.write_u64(self.run_counter);
         h.write_u32(self.tick_hz);
         self.world.try_hash_into(&mut h)?;
@@ -788,6 +792,7 @@ impl Sim {
             edges: &self.edges,
             cmd_kinds: &self.cmds.kinds,
             cmd_queue: &self.cmds.queue,
+            cmd_limits: self.cmds.decode_limits,
             commands: Vec::new(),
             tick: self.tick,
             fixed_dt: self.dt,
@@ -845,6 +850,7 @@ impl Sim {
             edges: &self.edges,
             cmd_kinds: &self.cmds.kinds,
             cmd_queue: &self.cmds.queue,
+            cmd_limits: self.cmds.decode_limits,
             commands: Vec::new(),
             tick: self.tick,
             fixed_dt: self.dt / f64::from(sub.1),

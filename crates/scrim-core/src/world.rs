@@ -405,6 +405,11 @@ pub(crate) trait Store: Send {
         Vec::new()
     }
 
+    /// Maximum event tick or floor currently recorded in this event store (for snapshot validation).
+    fn max_event_tick(&self) -> Option<u64> {
+        None
+    }
+
     /// First non-finite float field: `(Option<Entity>, field_name)`.
     fn non_finite(&self) -> Option<(Option<Entity>, &'static str)> {
         None
@@ -919,6 +924,8 @@ pub type NonFiniteHit<'a> = (&'a str, Option<Entity>, &'static str);
 
 /// First out-of-range value found by [`World::out_of_range`]: `(store_name, Option<Entity>, reason)`.
 pub type OutOfRangeHit<'a> = (&'a str, Option<Entity>, String);
+
+type DecodedTail = (u64, Vec<(usize, Box<dyn Store>)>);
 
 /// Simulation state container holding generational [`Entities`] and all
 /// registered component columns, resources, event stores, and opaque stores.
@@ -2012,11 +2019,11 @@ impl World {
         self.try_to_bytes().expect("World::to_bytes")
     }
 
-    fn decode_staged(
+    pub(crate) fn decode_staged(
         &self,
         input: &mut &[u8],
         ctx: &mut DecodeCtx,
-    ) -> Result<(Entities, Vec<Box<dyn Store>>), Error> {
+    ) -> Result<StagedWorld, Error> {
         let new_entities = Entities::take_with(input, ctx)?;
         let n = u32::take_with(input, ctx)? as usize;
         if n != self.stores.len() {
@@ -2048,8 +2055,10 @@ impl World {
                 Error::snapshot(format!("store `{name}` length {len_u64} exceeds usize"))
             })?;
             let mut bytes = take_bytes(input, len)?;
-            let fresh = s
-                .borrow()
+            let guard = s.try_borrow().map_err(|_| {
+                Error::access(format!("store `{name}` is already borrowed mutably"))
+            })?;
+            let fresh = guard
                 .decode_fresh(&mut bytes, &new_entities, ctx)
                 .map_err(|e| e.with_prefix(&name))?;
             if !bytes.is_empty() {
@@ -2060,13 +2069,106 @@ impl World {
             }
             staged.push(fresh);
         }
-        Ok((new_entities, staged))
+        Ok(StagedWorld {
+            entities: new_entities,
+            stores: staged,
+        })
     }
 
-    fn commit_staged(&mut self, new_entities: Entities, staged: Vec<Box<dyn Store>>) {
-        *self.entities.get_mut() = new_entities;
-        for (slot, fresh) in self.stores.iter_mut().zip(staged) {
+    fn decode_tail_with_provider(
+        &self,
+        mut input: &[u8],
+        ctx: &mut DecodeCtx,
+        mut decode_store: impl FnMut(
+            usize,
+            &mut &[u8],
+            u64,
+            &mut DecodeCtx,
+        ) -> Result<Box<dyn Store>, Error>,
+    ) -> Result<DecodedTail, Error> {
+        if input.is_empty() {
+            return Err(Error::snapshot(
+                "empty event tail buffer (expected non-empty bytes from World::put_tail)",
+            ));
+        }
+        let new_orders = u64::take_with(&mut input, ctx)?;
+        let n = u32::take_with(&mut input, ctx)? as usize;
+        let expected_events = self
+            .info
+            .iter()
+            .filter(|info| info.kind == Kind::Event)
+            .count();
+        if n != expected_events {
+            return Err(Error::snapshot(format!(
+                "event tail has {n} event stores, but this world has {expected_events}"
+            )));
+        }
+
+        let mut decoded_tails: Vec<(usize, Box<dyn Store>)> = Vec::with_capacity(n);
+        for (idx, info) in self.info.iter().enumerate() {
+            if info.kind == Kind::Event {
+                let name = String::take_with(&mut input, ctx)?;
+                if name != info.name {
+                    return Err(Error::snapshot(format!(
+                        "event tail store `{name}` does not match expected `{}`",
+                        info.name
+                    )));
+                }
+                let len_u64 = u64::take_with(&mut input, ctx)?;
+                let len = usize::try_from(len_u64).map_err(|_| {
+                    Error::snapshot(format!(
+                        "event tail `{}` length {len_u64} exceeds usize",
+                        info.name
+                    ))
+                })?;
+                let mut bytes = take_bytes(&mut input, len)?;
+                let fresh = decode_store(idx, &mut bytes, new_orders, ctx)
+                    .map_err(|e| e.with_prefix(&info.name))?;
+                if !bytes.is_empty() {
+                    return Err(Error::snapshot(format!(
+                        "event tail `{}` had {} unexpected trailing bytes",
+                        info.name,
+                        bytes.len()
+                    )));
+                }
+                decoded_tails.push((idx, fresh));
+            }
+        }
+        if !input.is_empty() {
+            return Err(Error::snapshot(format!(
+                "world event tail had {} unexpected trailing bytes",
+                input.len()
+            )));
+        }
+        Ok((new_orders, decoded_tails))
+    }
+
+    /// Validates and decodes an unhashed presentation event tail against a
+    /// freshly staged [`StagedWorld`], replacing its event stores in-place
+    /// without mutating `self`. Returns the decoded global event `orders` counter.
+    pub(crate) fn decode_tail_staged(
+        &self,
+        staged: &mut StagedWorld,
+        input: &[u8],
+        ctx: &mut DecodeCtx,
+    ) -> Result<u64, Error> {
+        let (new_orders, decoded_tails) =
+            self.decode_tail_with_provider(input, ctx, |idx, bytes, orders, ctx| {
+                staged.stores[idx].decode_tail_fresh(bytes, orders, ctx)
+            })?;
+        for (idx, fresh) in decoded_tails {
+            staged.stores[idx] = fresh;
+        }
+        Ok(new_orders)
+    }
+
+    pub(crate) fn commit_staged(&mut self, staged: StagedWorld, orders: Option<u64>) {
+        *self.entities.get_mut() = staged.entities;
+        for (slot, fresh) in self.stores.iter_mut().zip(staged.stores) {
             *slot.get_mut() = fresh;
+        }
+        if let Some(new_orders) = orders {
+            self.orders.set(new_orders);
         }
         // Rotate timeline identity so any existing `EventCursor` observes
         // `cursor.restored == true` even on standalone `World::from_bytes` restores.
@@ -2078,8 +2180,8 @@ impl World {
     /// If any entity table, store header, payload, or budget check fails, `self`
     /// is left completely untouched.
     pub fn take_with(&mut self, input: &mut &[u8], ctx: &mut DecodeCtx) -> Result<(), Error> {
-        let (new_entities, staged) = self.decode_staged(input, ctx)?;
-        self.commit_staged(new_entities, staged);
+        let staged = self.decode_staged(input, ctx)?;
+        self.commit_staged(staged, None);
         Ok(())
     }
 
@@ -2091,14 +2193,14 @@ impl World {
         limits: DecodeLimits,
     ) -> Result<(), Error> {
         let mut ctx = DecodeCtx::new(limits);
-        let (new_entities, staged) = self.decode_staged(&mut bytes, &mut ctx)?;
+        let staged = self.decode_staged(&mut bytes, &mut ctx)?;
         if !bytes.is_empty() {
             return Err(Error::snapshot(format!(
                 "world snapshot had {} unexpected trailing bytes",
                 bytes.len()
             )));
         }
-        self.commit_staged(new_entities, staged);
+        self.commit_staged(staged, None);
         Ok(())
     }
 
@@ -2158,63 +2260,17 @@ impl World {
     /// Expects a non-empty byte buffer previously produced by [`Self::put_tail`]
     /// for a matching event-store schema, applied onto a freshly restored
     /// simulation window (leaving `self` untouched on any error).
-    pub fn take_tail_with(&mut self, mut input: &[u8], ctx: &mut DecodeCtx) -> Result<(), Error> {
-        if input.is_empty() {
-            return Err(Error::snapshot(
-                "empty event tail buffer (expected non-empty bytes from World::put_tail)",
-            ));
-        }
-        let new_orders = u64::take_with(&mut input, ctx)?;
-        let n = u32::take_with(&mut input, ctx)? as usize;
-        let expected_events = self
-            .info
-            .iter()
-            .filter(|info| info.kind == Kind::Event)
-            .count();
-        if n != expected_events {
-            return Err(Error::snapshot(format!(
-                "event tail has {n} event stores, but this world has {expected_events}"
-            )));
-        }
-
-        let mut staged: Vec<(usize, Box<dyn Store>)> = Vec::with_capacity(n);
-        for (idx, (s, info)) in self.stores.iter().zip(&self.info).enumerate() {
-            if info.kind == Kind::Event {
-                let name = String::take_with(&mut input, ctx)?;
-                if name != info.name {
-                    return Err(Error::snapshot(format!(
-                        "event tail store `{name}` does not match expected `{}`",
-                        info.name
-                    )));
-                }
-                let len_u64 = u64::take_with(&mut input, ctx)?;
-                let len = usize::try_from(len_u64).map_err(|_| {
-                    Error::snapshot(format!(
-                        "event tail `{}` length {len_u64} exceeds usize",
-                        info.name
+    pub fn take_tail_with(&mut self, input: &[u8], ctx: &mut DecodeCtx) -> Result<(), Error> {
+        let (new_orders, staged) =
+            self.decode_tail_with_provider(input, ctx, |idx, bytes, orders, ctx| {
+                let guard = self.stores[idx].try_borrow().map_err(|_| {
+                    Error::access(format!(
+                        "event store `{}` is already borrowed mutably",
+                        self.info[idx].name
                     ))
                 })?;
-                let mut bytes = take_bytes(&mut input, len)?;
-                let fresh = s
-                    .borrow()
-                    .decode_tail_fresh(&mut bytes, new_orders, ctx)
-                    .map_err(|e| e.with_prefix(&info.name))?;
-                if !bytes.is_empty() {
-                    return Err(Error::snapshot(format!(
-                        "event tail `{}` had {} unexpected trailing bytes",
-                        info.name,
-                        bytes.len()
-                    )));
-                }
-                staged.push((idx, fresh));
-            }
-        }
-        if !input.is_empty() {
-            return Err(Error::snapshot(format!(
-                "world event tail had {} unexpected trailing bytes",
-                input.len()
-            )));
-        }
+                guard.decode_tail_fresh(bytes, orders, ctx)
+            })?;
         self.orders.set(new_orders);
         for (idx, fresh) in staged {
             *self.stores[idx].get_mut() = fresh;
@@ -2230,5 +2286,33 @@ impl World {
             s.get_mut().retime(tick, now, dt, &mut order);
         }
         self.orders.set(order);
+    }
+}
+
+/// Decoded world state staged for atomic commit into a [`World`].
+pub(crate) struct StagedWorld {
+    entities: Entities,
+    stores: Vec<Box<dyn Store>>,
+}
+
+impl StagedWorld {
+    /// Rejects any event store whose decoded floor or event tick exceeds `sim_tick`
+    /// (preventing a tick-regression panic on the next `Sim::step()`).
+    pub(crate) fn validate_event_ticks(
+        &self,
+        sim_tick: u64,
+        info: &[StoreInfo],
+    ) -> Result<(), Error> {
+        for (store, meta) in self.stores.iter().zip(info) {
+            if let Some(max_t) = store.max_event_tick()
+                && max_t > sim_tick
+            {
+                return Err(Error::snapshot(format!(
+                    "event store `{}` has tick/floor {max_t} beyond snapshot tick {sim_tick}",
+                    meta.name
+                )));
+            }
+        }
+        Ok(())
     }
 }

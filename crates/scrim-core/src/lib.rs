@@ -10,14 +10,18 @@
 //!   joins ([`join`], [`join_mut`], [`join3`], [`join3_mut`]), windowed
 //!   [`Events<T>`] + unhashed [`EventCursor<T>`], and namespaced [`World`] with
 //!   atomic snapshots and streaming [`World::canonical_hash`].
-//! - **M2.3 (present):** Declarative TOML schedule DAG ([`ScheduleFile`],
-//!   [`Overrides`], [`resolve`]) with structural `.spawns()` conflict checks,
+//! - **M2.3:** Declarative TOML schedule DAG ([`ScheduleFile`], [`Overrides`],
+//!   [`resolve`]) with structural `.spawns()` conflict checks,
 //!   [`App`]/[`Sim`]/[`Ctx`]/[`RngKey`], typed reflected [`Command`]s,
 //!   game-seconds [`Time`]/[`Cooldown`]/`Ctx::every`, core transform hierarchy
 //!   (`Transform` → `core::transforms` → `GlobalTransform`), presentation
 //!   [`Tween`]/[`Tweens`], and TOML input [`Bindings`].
-//! - **M2.4 (upcoming):** Full `Sim` snapshots, replay/diff, invariants, and
-//!   `ddmin` shrinkable fuzzing.
+//! - **M2.4 (present):** Single-pass atomic `Sim` snapshots & streaming
+//!   [`Sim::hash`], structural [`WorldDiff`]/[`Sim::diff`]/[`Sim::section_hashes`],
+//!   schema-checked [`InputRecord`]/[`Script`]/[`Sim::replay`], flight
+//!   [`Recording`]/[`Channel`]/[`Detector`]/[`Expect`], built-in [`Invariant`]s
+//!   (fail on 0 samples, game-seconds `no_stall`), and seeded [`monkey`] fuzzer
+//!   with `ddmin` + binary-search hold shrinking.
 
 #![forbid(unsafe_code)]
 
@@ -27,12 +31,18 @@ pub mod commands;
 mod const_bound;
 pub mod core_types;
 pub mod ctx;
+pub mod diff;
 pub mod error;
 pub mod events;
 pub mod fields;
+pub mod input_script;
+pub mod invariants;
+pub mod monkey;
+pub mod record;
 pub mod reflect;
 pub mod schedule;
 pub mod sim;
+pub mod snapshot;
 pub mod time;
 pub mod tween;
 pub mod world;
@@ -45,10 +55,14 @@ pub use core_types::{
     AttachToBone, BoneOffset, GlobalTransform, Mesh, MeshKind, Name, Parent, Time, Transform,
 };
 pub use ctx::{Ctx, RngKey};
+pub use diff::{WorldDiff, differing_sections, first_difference};
 pub use error::Error;
 pub use events::{
     EventCursor, Events, KEPT_MAX, MAX_EVENT_TIME_S, Sent, TAIL_FLOOR_S, TAIL_MAX_S, Tail,
 };
+pub use input_script::{InputEntry, InputRecord, Script};
+pub use invariants::{Checking, Invariant, KINDS as INVARIANT_KINDS};
+pub use record::{Channel, Detector, Expect, Expecting, Recording, Watching};
 pub use reflect::{
     DecodeCtx, DecodeLimits, Field, FieldInfo, MAX_JSON_DEPTH, MAX_SNAPSHOT_ALLOC_BYTES,
     MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, dec_json_depth, has_range,

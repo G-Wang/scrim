@@ -529,6 +529,10 @@ impl<T: Reflect> Store for Events<T> {
             .collect()
     }
 
+    fn max_event_tick(&self) -> Option<u64> {
+        Some(self.sent.iter().map(|e| e.tick).fold(self.floor, u64::max))
+    }
+
     fn non_finite(&self) -> Option<(Option<Entity>, &'static str)> {
         self.sent
             .iter()
