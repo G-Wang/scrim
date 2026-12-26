@@ -1,0 +1,260 @@
+//! Prescriptive error catalog, JSON/TOML conversion helpers, and atomic file I/O.
+
+use scrim_core::{Error, MAX_JSON_DEPTH, Value};
+use scrim_math::hash::Fnv1a64;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+/// Machine-readable catalog of Scrim's stable `E-*` error codes (emitted by `scrim describe errors`).
+pub const ERROR_CODES: &[(&str, &str)] = &[
+    (
+        "E-USAGE",
+        "Invalid CLI subcommand, unknown flag, missing argument, or malformed flag value",
+    ),
+    (
+        "E-IO",
+        "Filesystem read/write failure when loading a scenario, game.toml, snapshot, or recording",
+    ),
+    (
+        "E-SCENARIO",
+        "Invalid scenario or game.toml schema, unknown key, missing plugin, or invalid determinism config",
+    ),
+    (
+        "E-RUNNER",
+        "Failed to resolve, build, or execute a game's delegated runner binary",
+    ),
+    (
+        "E-PATH",
+        "Unknown store/field/channel/command path, invalid literal, or mismatched JSON value type",
+    ),
+    (
+        "E-RANGE",
+        "Numeric value outside a reflected field's declared `[lo..=hi]` range",
+    ),
+    (
+        "E-ACCESS",
+        "System attempted to read/write a store not declared in its schedule access manifest",
+    ),
+    (
+        "E-SCHEDULE",
+        "Schedule resolution failure: unknown system, cycle, conflicting parallel access, or faulted App",
+    ),
+    (
+        "E-SNAPSHOT",
+        "Corrupt, truncated, incompatible, or out-of-budget binary snapshot or recording",
+    ),
+    (
+        "E-DETERMINISM",
+        "Determinism check failed: divergence across rates, serial/parallel, replay, or snapshot restore",
+    ),
+    (
+        "E-INVARIANT",
+        "Built-in invariant, detector, expectation, or plugin assertion failed (including 0-sample checks)",
+    ),
+    (
+        "E-SYSTEM",
+        "Domain error returned from a user simulation system or plugin method",
+    ),
+    (
+        "E-MATH",
+        "Deterministic math domain error or invalid numeric invariant violation",
+    ),
+    (
+        "E-IP-CHECK",
+        "Clean-room / IP scanner detected forbidden reference tokens, markers, or symlinks",
+    ),
+];
+
+/// Constructs an `E-USAGE` error.
+#[inline]
+pub fn usage(msg: impl Into<String>) -> Error {
+    Error::new("E-USAGE", msg)
+}
+
+/// Constructs an `E-IO` error.
+#[inline]
+pub fn io_err(msg: impl Into<String>) -> Error {
+    Error::new("E-IO", msg)
+}
+
+/// Constructs an `E-SCENARIO` error.
+#[inline]
+pub fn scenario_err(msg: impl Into<String>) -> Error {
+    Error::new("E-SCENARIO", msg)
+}
+
+/// Constructs an `E-RUNNER` error.
+#[inline]
+pub fn runner_err(msg: impl Into<String>) -> Error {
+    Error::new("E-RUNNER", msg)
+}
+
+/// Converts a `toml::Value` into a `serde_json::Value` strictly, rejecting
+/// non-finite floats, TOML datetimes, and excessive nesting depth.
+pub fn toml_to_json(v: &toml::Value, path: &str) -> Result<Value, Error> {
+    toml_to_json_inner(v, path, MAX_JSON_DEPTH)
+}
+
+fn toml_to_json_inner(v: &toml::Value, path: &str, depth: usize) -> Result<Value, Error> {
+    if depth == 0 {
+        return Err(scenario_err(format!(
+            "{path}: TOML value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    match v {
+        toml::Value::String(s) => Ok(Value::String(s.clone())),
+        toml::Value::Integer(i) => Ok(serde_json::json!(*i)),
+        toml::Value::Float(f) => {
+            if !f.is_finite() {
+                return Err(scenario_err(format!(
+                    "{path}: non-finite float `{f}` is not allowed"
+                )));
+            }
+            let clean = if *f == 0.0 { 0.0 } else { *f };
+            serde_json::Number::from_f64(clean)
+                .map(Value::Number)
+                .ok_or_else(|| scenario_err(format!("{path}: float `{f}` cannot encode to JSON")))
+        }
+        toml::Value::Boolean(b) => Ok(Value::Bool(*b)),
+        toml::Value::Datetime(dt) => Err(scenario_err(format!(
+            "{path}: TOML datetime `{dt}` is not a supported simulation value (use seconds or string)"
+        ))),
+        toml::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                out.push(toml_to_json_inner(
+                    item,
+                    &format!("{path}[{idx}]"),
+                    depth - 1,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        toml::Value::Table(tbl) => {
+            let mut map = serde_json::Map::with_capacity(tbl.len());
+            for (k, val) in tbl {
+                map.insert(
+                    k.clone(),
+                    toml_to_json_inner(val, &format!("{path}.{k}"), depth - 1)?,
+                );
+            }
+            Ok(Value::Object(map))
+        }
+    }
+}
+
+fn canonicalize_json_zeros(v: Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            if n.is_f64()
+                && let Some(f) = n.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+                && let Some(pos_zero) = serde_json::Number::from_f64(0.0)
+            {
+                return Value::Number(pos_zero);
+            }
+            Value::Number(n)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_json_zeros).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, val)| (k, canonicalize_json_zeros(val)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Parses a CLI `--set path=value` value token as JSON, falling back to a bare
+/// string for unquoted enum variants or identifiers (e.g. `mode=Boost`).
+pub fn parse_cli_value(raw: &str) -> Result<Value, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(usage("empty value in `--set path=value`"));
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(canonicalize_json_zeros(v));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_malformed_literal = trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('+')
+        || trimmed.starts_with('.')
+        || trimmed.as_bytes()[0].is_ascii_digit()
+        || matches!(lower.as_str(), "nan" | "inf" | "infinity");
+    if looks_malformed_literal {
+        return Err(usage(format!(
+            "invalid JSON value `{trimmed}` in `--set path=value` (quote strings with `\"...\"` if a literal string was intended)"
+        )));
+    }
+    Ok(Value::String(trimmed.to_string()))
+}
+
+/// Writes `bytes` to `path` atomically (`O_EXCL` temp file in parent directory
+/// + `sync_all` + `rename`) without any process-wide mutable global counter.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if path.is_dir() {
+        return Err(io_err(format!(
+            "{}: target path is a directory",
+            path.display()
+        )));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .map_err(|e| io_err(format!("{}: create dir: {e}", parent.display())))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io_err(format!("{}: invalid output file name", path.display())))?;
+
+    let mut base = Fnv1a64::new();
+    base.write_u64(u64::from(std::process::id()));
+    base.write_str(&format!("{:?}", std::thread::current().id()));
+    base.write_str(file_name);
+    let base_hash = base.finish();
+
+    let mut created = None;
+    for nonce in 0u64..128 {
+        let mut h = Fnv1a64::new();
+        h.write_u64(base_hash);
+        h.write_u64(nonce);
+        let tmp = parent.join(format!(".{file_name}.tmp.{:016x}", h.finish()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(io_err(format!("{}: create temp file: {e}", path.display())));
+            }
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err(io_err(format!(
+            "{}: failed to allocate unique temp file after 128 attempts",
+            path.display()
+        )));
+    };
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(format!("{}: write: {e}", path.display())));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(format!("{}: rename: {e}", path.display())));
+    }
+    Ok(())
+}

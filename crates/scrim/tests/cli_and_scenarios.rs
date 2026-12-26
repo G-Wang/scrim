@@ -1,0 +1,1387 @@
+//! Exhaustive integration and negative tests for `crates/scrim` CLI,
+//! zero-global `Game`/`Host`, `game.toml` security validation, TOML scenario
+//! execution, determinism checks, `replay`, `diff` (scenarios & snapshots),
+//! `fuzz` + `--out-repro`, and error handling.
+
+use scrim::{Game, Host, Verb, exec, load_game, parse_cli_value, replace_file, toml_to_json};
+use scrim_core::glam::Vec2;
+use scrim_core::{App, Assertion, Ctx, Error, Plugin, Sim, Value, reflect, reflect_enum};
+use scrim_math::dmath;
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "scrim_cli_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|x| (*x).to_string()).collect()
+}
+
+reflect_enum! {
+    pub enum Gear {
+        Low,
+        High,
+    }
+}
+
+reflect! {
+    pub struct Rover {
+        pub pos: Vec2 ["m"] [-1000.0..=1000.0] = Vec2::ZERO,
+        pub battery: f32 ["pct"] [0.0..=100.0] = 100.0,
+        pub gear: Gear = Gear::Low,
+        pub active: bool = true,
+    }
+}
+
+reflect! {
+    pub struct Mission {
+        pub samples: u32 = 0,
+        pub thrust_held: u32 = 0,
+        pub armed: bool = false,
+        pub fault: bool = false,
+    }
+}
+
+reflect! {
+    pub struct DriveCmd {
+        pub gear: Gear = Gear::High,
+        pub throttle: f32 [-10.0..=10.0] = 0.0,
+        pub arm: bool = false,
+    }
+}
+
+fn rover_init(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    for i in 0..2u32 {
+        let e = ctx.spawn()?;
+        ctx.insert(
+            e,
+            Rover {
+                pos: Vec2::new((i as f32) * 2.0, 2.0),
+                ..Rover::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn rover_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    let dt = ctx.dt();
+    let thrust = ctx.action("thrust") > 0.5;
+    let drift = ctx.action("drift");
+
+    let mut m = ctx.res_mut::<Mission>()?;
+    let mut throttle = 0.0_f32;
+    let mut gear_cmd = None;
+    for c in ctx.commands::<DriveCmd>()? {
+        throttle = dmath::clamp(throttle + c.throttle, -20.0, 20.0);
+        gear_cmd = Some(c.gear);
+        if c.arm {
+            m.armed = true;
+        }
+        m.samples = m.samples.saturating_add(1);
+    }
+    if thrust {
+        m.thrust_held = m.thrust_held.saturating_add(1);
+    } else {
+        m.thrust_held = 0;
+    }
+    let trip = m.fault && m.armed && m.thrust_held >= 10;
+    drop(m);
+
+    let mut rovers = ctx.write::<Rover>()?;
+    for (_e, mut r) in rovers.iter_mut() {
+        if let Some(g) = gear_cmd {
+            r.gear = g;
+        }
+        let jitter = ctx.rng().range(-0.1, 0.1);
+        let speed = if thrust { 3.0 } else { 1.0 };
+        r.pos.x = dmath::clamp(
+            r.pos.x + (speed + throttle * 0.1 + drift + jitter) * dt,
+            -900.0,
+            900.0,
+        );
+        r.pos.y = dmath::clamp(r.pos.y + 0.5 * dt, -900.0, 900.0);
+        if trip {
+            r.pos.y = -50.0;
+        }
+        r.battery = dmath::clamp(r.battery - 0.05 * dt, 1.0, 100.0);
+    }
+    Ok(())
+}
+
+fn assert_min_samples(sim: &Sim, params: &Value) -> Result<Value, Error> {
+    let min = params.get("min").and_then(Value::as_u64).unwrap_or(1) as u32;
+    let got = sim.world.try_resource::<Mission>()?.samples;
+    Ok(json!({ "pass": got >= min, "got": got, "min": min }))
+}
+
+static ROVER_ASSERTS: &[Assertion] = &[Assertion {
+    name: "min_samples",
+    params: "{ min: u32 }",
+    doc: "Require at least `min` command samples",
+    f: assert_min_samples,
+}];
+
+fn rover_pre_game(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    let _ = ctx.read::<Rover>()?;
+    Ok(())
+}
+
+fn rover_pre_sc(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    let key = ctx.rng_key();
+    let rovers = ctx.read::<Rover>()?;
+    for (e, _) in rovers.iter() {
+        let mut r = key.entity(e);
+        let _ = r.next_u64();
+    }
+    Ok(())
+}
+
+fn build_rover(app: &mut App) {
+    app.component::<Rover>()
+        .resource(Mission::default())
+        .action("thrust", "Hold to boost rover speed")
+        .action_delta("drift", "Instantaneous lateral drift")
+        .command::<DriveCmd>("Set gear, throttle, and arm flag");
+    app.system("rover::init", rover_init).writes::<Rover>();
+    app.system("rover::pre_game", rover_pre_game)
+        .reads::<Rover>();
+    app.system("rover::pre_sc", rover_pre_sc).reads::<Rover>();
+    app.system("rover::step", rover_step)
+        .writes::<Rover>()
+        .writes::<Mission>();
+    app.schedule(
+        r#"
+        startup = ["rover::init"]
+        [[tick]]
+        name = "rover::step"
+        "#,
+    )
+    .unwrap();
+}
+
+static ROVER_PLUGIN: Plugin = Plugin {
+    name: "rover",
+    doc: "Test rover simulation plugin",
+    build: build_rover,
+    methods: &[],
+    assertions: ROVER_ASSERTS,
+};
+
+fn build_passive(app: &mut App) {
+    app.resource(Mission::default());
+    app.system("passive::noop", |_ctx| Ok(()));
+    app.schedule("[[tick]]\nname = \"passive::noop\"\n")
+        .unwrap();
+}
+
+static PASSIVE_PLUGIN: Plugin = Plugin {
+    name: "passive",
+    doc: "Plugin with zero actions and zero commands",
+    build: build_passive,
+    methods: &[],
+    assertions: &[],
+};
+
+static PASSIVE_GAME: Game = Game {
+    name: "passive-cli",
+    doc: "Game with zero fuzz targets",
+    plugins: &[&PASSIVE_PLUGIN],
+    verbs: &[],
+    root: ".",
+};
+
+fn custom_ping(host: &mut Host<'_>, args: &[String]) -> scrim::CmdResult {
+    Ok(json!({
+        "ok": true,
+        "game": host.game().name,
+        "echo": args,
+    }))
+}
+
+static ROVER_VERBS: &[Verb] = &[Verb {
+    name: "ping",
+    usage: "rover-cli ping [args...]",
+    doc: "Custom verb smoke check",
+    run: custom_ping,
+}];
+
+static ROVER_GAME: Game = Game {
+    name: "rover-cli",
+    doc: "Test game linking rover plugin",
+    plugins: &[&ROVER_PLUGIN],
+    verbs: ROVER_VERBS,
+    root: ".",
+};
+
+#[test]
+fn help_describe_topics_custom_verb_and_unknown_flag_rejection() {
+    let h = exec(&ROVER_GAME, &s(&[])).unwrap();
+    assert_eq!(h["ok"], true);
+    assert_eq!(h["game"]["name"], "rover-cli");
+    assert_eq!(h["verbs"].as_array().unwrap()[0]["name"], "ping");
+
+    let ping = exec(&ROVER_GAME, &s(&["ping", "hello"])).unwrap();
+    assert_eq!(ping["game"], "rover-cli");
+    assert_eq!(ping["echo"], json!(["hello"]));
+
+    // `describe` topics
+    let api = exec(&ROVER_GAME, &s(&["describe", "api"])).unwrap();
+    assert!(!api["items"].as_array().unwrap().is_empty());
+    let invs = exec(&ROVER_GAME, &s(&["describe", "invariants"])).unwrap();
+    assert_eq!(invs["invariants"].as_array().unwrap().len(), 6);
+    let errs = exec(&ROVER_GAME, &s(&["describe", "errors"])).unwrap();
+    assert!(errs["errors"].as_array().unwrap().len() >= 10);
+
+    let full = exec(&ROVER_GAME, &s(&["describe"])).unwrap();
+    assert!(
+        full["schema"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "rover")
+    );
+
+    // Every subcommand strictly rejects unknown flags with E-USAGE!
+    for bad in [
+        s(&["unknown-verb"]),
+        s(&["help", "extra"]),
+        s(&["describe", "badtopic"]),
+        s(&["describe", "--bogus"]),
+        s(&["describe", "api", "--plugin", "rover"]),
+        s(&["run", "--timeout", "10", "x.toml"]),
+        s(&["test", "--bogus"]),
+        s(&["replay", "--bogus", "r.json"]),
+        s(&["diff", "--bogus", "a.toml", "b.toml"]),
+        s(&["fuzz", "--bogus", "x.toml"]),
+        s(&["fuzz", "--seeds", "0", "x.toml"]),
+        s(&["fuzz", "--rate", "0", "x.toml"]),
+        s(&["fuzz", "--burst", "1.5", "x.toml"]),
+    ] {
+        let err = exec(&ROVER_GAME, &bad).unwrap_err();
+        assert_eq!(
+            err.code, "E-USAGE",
+            "expected E-USAGE for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn game_toml_validation_blocks_path_traversal_bad_hz_and_invalid_runners() {
+    let dir = TempDir::new("game_toml");
+
+    // Valid game.toml with package runner and local relative runner
+    let ok_pkg = dir.0.join("ok_pkg.toml");
+    fs::write(
+        &ok_pkg,
+        "name = \"rover\"\nplugins = [\"rover\"]\nrunner = \"rover-cli\"\ntick_hz = 60\n",
+    )
+    .unwrap();
+    let gf = load_game(&ok_pkg).unwrap();
+    assert_eq!(gf.runner.as_deref(), Some("rover-cli"));
+    Host::new(&ROVER_GAME)
+        .check_game_file(&ok_pkg, Some("rover-cli"))
+        .unwrap();
+
+    // Bad game.toml files must all be rejected with E-SCENARIO
+    for (name, body) in [
+        ("empty_name.toml", "name = \"   \"\n"),
+        ("zero_hz.toml", "name = \"r\"\ntick_hz = 0\n"),
+        ("huge_hz.toml", "name = \"r\"\ntick_hz = 1001\n"),
+        (
+            "leading_dash_runner.toml",
+            "name = \"r\"\nrunner = \"--evil\"\n",
+        ),
+        (
+            "dotdot_runner.toml",
+            "name = \"r\"\nrunner = \"../escape\"\n",
+        ),
+        ("abs_runner.toml", "name = \"r\"\nrunner = \"/bin/sh\"\n"),
+        ("space_runner.toml", "name = \"r\"\nrunner = \"a b\"\n"),
+        ("unknown_key.toml", "name = \"r\"\nextra_key = 1\n"),
+    ] {
+        let p = dir.0.join(name);
+        fs::write(&p, body).unwrap();
+        let err = load_game(&p).unwrap_err();
+        assert_eq!(
+            err.code, "E-SCENARIO",
+            "expected E-SCENARIO for {name}: {err:?}"
+        );
+    }
+
+    // `toml_to_json` rejects TOML datetimes and non-finite floats
+    let dt: toml::Value = toml::from_str::<toml::Table>("d = 2026-01-01T00:00:00Z")
+        .unwrap()
+        .remove("d")
+        .unwrap();
+    assert_eq!(toml_to_json(&dt, "d").unwrap_err().code, "E-SCENARIO");
+    assert_eq!(
+        toml_to_json(&toml::Value::Float(f64::NAN), "x")
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+
+    // `parse_cli_value` handles JSON literals + bare enum variants and rejects malformed JSON containers
+    assert_eq!(parse_cli_value("42").unwrap(), json!(42));
+    assert_eq!(parse_cli_value("High").unwrap(), json!("High"));
+    assert_eq!(parse_cli_value("[1.0, 2.0]").unwrap(), json!([1.0, 2.0]));
+    assert_eq!(parse_cli_value("{bad").unwrap_err().code, "E-USAGE");
+    assert_eq!(parse_cli_value("   ").unwrap_err().code, "E-USAGE");
+
+    // `replace_file` refuses directory targets
+    assert_eq!(replace_file(&dir.0, b"hi").unwrap_err().code, "E-IO");
+}
+
+#[test]
+fn scenario_run_determinism_replay_snapshot_diff_and_failure_reporting() {
+    let dir = TempDir::new("scenarios");
+    let game_toml = dir.0.join("game.toml");
+    fs::write(
+        &game_toml,
+        "name = \"rover\"\nplugins = [\"rover\"]\ntick_hz = 60\n",
+    )
+    .unwrap();
+
+    let good_sc = dir.0.join("good.toml");
+    fs::write(
+        &good_sc,
+        r#"
+name = "rover_good"
+
+[sim]
+game = "game.toml"
+seed = 7
+ticks = 60
+record_channels = ["rover[*].pos[0]", "mission.samples"]
+
+input = [
+  { tick = 5, press = "thrust", hold = 15 },
+  { tick = 10, command = "drive_cmd", data = { gear = "High", throttle = 4.0, arm = false } },
+]
+
+[sim.determinism]
+at = [0, 30, 60]
+rates = [30, 60]
+parallel = [false, true]
+replay = true
+snapshot = true
+
+[[sim.invariant]]
+kind = "no_nan"
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = 0.0
+
+[[sim.assert]]
+name = "rover::min_samples"
+params = { min = 1 }
+"#,
+    )
+    .unwrap();
+
+    // 1. `run` with `--det`, `--snapshot`, `--record`, `--record-inputs`, and `--print`
+    let snap_a = dir.0.join("a.bin");
+    let snap_b = dir.0.join("b.bin");
+    let rec_bin = dir.0.join("flight.rec");
+    let rec_in = dir.0.join("inputs.json");
+
+    let run_a = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            good_sc.to_str().unwrap(),
+            "--det",
+            "--snapshot",
+            snap_a.to_str().unwrap(),
+            "--record",
+            rec_bin.to_str().unwrap(),
+            "--record-inputs",
+            rec_in.to_str().unwrap(),
+            "--print",
+            "mission.samples",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_a["ok"], true, "{run_a}");
+    assert_eq!(run_a["determinism"]["pass"], true);
+    assert_eq!(run_a["printed"]["mission.samples"], 1);
+    let hash_a = run_a["hash"].as_str().unwrap().to_string();
+
+    // Verify binary flight recording parses back cleanly
+    let flight = scrim_core::Recording::from_bytes(&fs::read(&rec_bin).unwrap()).unwrap();
+    assert_eq!(flight.ticks.len(), 60);
+
+    // 2. `run` with `--set mission.samples=99` and `--snapshot b.bin`, then `diff` snapshots!
+    let run_b = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            good_sc.to_str().unwrap(),
+            "--set",
+            "mission.samples=99",
+            "--snapshot",
+            snap_b.to_str().unwrap(),
+            "--hash-only",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_b["ok"], true);
+    assert_ne!(run_b["hash"], hash_a);
+
+    let snap_diff = exec(
+        &ROVER_GAME,
+        &s(&[
+            "diff",
+            snap_a.to_str().unwrap(),
+            snap_b.to_str().unwrap(),
+            "--game",
+            game_toml.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(snap_diff["ok"], false);
+    assert_eq!(snap_diff["code"], "E-DETERMINISM");
+    assert_eq!(snap_diff["identical"], false);
+    assert_eq!(snap_diff["first"]["path"], "mission.samples");
+    assert!(
+        snap_diff["sections"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("store:mission"))
+    );
+
+    // 3. `replay` matching hash passes, mismatched `--expect-hash` returns ok=false with sections!
+    let rep_ok = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            rec_in.to_str().unwrap(),
+            "--game",
+            game_toml.to_str().unwrap(),
+            "--ticks",
+            "60",
+            "--expect-hash",
+            &hash_a,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(rep_ok["ok"], true);
+
+    let rep_bad = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            rec_in.to_str().unwrap(),
+            "--game",
+            game_toml.to_str().unwrap(),
+            "--ticks",
+            "60",
+            "--expect-hash",
+            "0000000000000000",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(rep_bad["ok"], false);
+    assert_eq!(rep_bad["code"], "E-DETERMINISM");
+    assert!(rep_bad["sections"].is_array());
+
+    // 4. Vacuous `[sim.determinism]` (duplicate `[60, 60] x [false]` = 1 distinct combo) is rejected!
+    let vacuous = dir.0.join("vacuous_det.toml");
+    fs::write(
+        &vacuous,
+        r#"
+[sim]
+game = "game.toml"
+ticks = 10
+[sim.determinism]
+at = [10]
+rates = [60, 60]
+parallel = [false]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&["run", vacuous.to_str().unwrap(), "--det"])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+
+    // 5. Failing assertion surfaces `ok: false` and `code: "E-INVARIANT"` in both `run` and `test`!
+    let fail_sc = dir.0.join("fail.toml");
+    fs::write(
+        &fail_sc,
+        r#"
+[sim]
+game = "game.toml"
+ticks = 10
+[[sim.assert]]
+name = "rover::min_samples"
+params = { min = 99 }
+"#,
+    )
+    .unwrap();
+    let fail_run = exec(&ROVER_GAME, &s(&["run", fail_sc.to_str().unwrap()])).unwrap();
+    assert_eq!(fail_run["ok"], false);
+    assert_eq!(fail_run["code"], "E-INVARIANT");
+
+    let test_fail = exec(
+        &ROVER_GAME,
+        &s(&["test", good_sc.to_str().unwrap(), fail_sc.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(test_fail["ok"], false);
+    assert_eq!(test_fail["code"], "E-INVARIANT");
+    assert_eq!(test_fail["passed"], 1);
+    assert_eq!(test_fail["failed"], 1);
+
+    // 6. `test` on empty directory refuses vacuous 0-test pass!
+    let empty_dir = dir.0.join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert_eq!(
+        exec(&ROVER_GAME, &s(&["test", empty_dir.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+}
+
+#[test]
+fn fuzz_writes_runnable_shrunk_repro_toml_that_reproduces_the_bug() {
+    let dir = TempDir::new("fuzz_repro");
+    let game_toml = dir.0.join("game.toml");
+    fs::write(
+        &game_toml,
+        "name = \"rover\"\nplugins = [\"rover\"]\ntick_hz = 60\n",
+    )
+    .unwrap();
+
+    let buggy = dir.0.join("buggy.toml");
+    fs::write(
+        &buggy,
+        r#"
+name = "rover_bug"
+
+[sim]
+game = "game.toml"
+seed = 1
+ticks = 240
+
+[sim.set]
+"mission.fault" = true
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = -5.0
+"#,
+    )
+    .unwrap();
+
+    let repro_path = dir.0.join("nested").join("repro.toml");
+    let fuzz_out = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            buggy.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "--ticks",
+            "240",
+            "--rate",
+            "12.0",
+            "--out-repro",
+            repro_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(fuzz_out["ok"], false, "fuzz must detect planted rover bug");
+    assert_eq!(fuzz_out["code"], "E-INVARIANT");
+    assert!(fuzz_out["shrunk_events"].as_u64().unwrap() <= 3);
+    assert!(repro_path.is_file());
+
+    // Generated `repro.toml` uses a portable relative path (`../game.toml`) rather than an absolute host path.
+    let repro_text = fs::read_to_string(&repro_path).unwrap();
+    let repro_parsed: toml::Value = toml::from_str(&repro_text).unwrap();
+    assert_eq!(repro_parsed["sim"]["game"].as_str(), Some("../game.toml"));
+
+    // `--out-repro` writes a fully self-contained scenario (including `[sim.set]`,
+    // relative `game`, invariants, and shrunk inputs) that reproduces with ZERO extra flags
+    // and matches `fuzz`'s shrunk `failure.tick`!
+    let repro_run = exec(&ROVER_GAME, &s(&["run", repro_path.to_str().unwrap()])).unwrap();
+    assert_eq!(
+        repro_run["ok"], false,
+        "generated repro.toml must reproduce the exact invariant failure directly: {repro_run}"
+    );
+    assert_eq!(repro_run["code"], "E-INVARIANT");
+    assert_eq!(
+        fuzz_out["failure"]["tick"], repro_run["invariants"][0]["first"]["tick"],
+        "fuzz failure.tick must reflect the shrunk input trace, not the unshrunk trace"
+    );
+}
+
+#[test]
+fn dogfood1_ux_contracts_replay_scenario_diff_world_describe_game_file_and_codes() {
+    let dir = TempDir::new("dogfood1_ux");
+    let game_toml = dir.0.join("game.toml");
+    fs::write(
+        &game_toml,
+        r#"
+name = "rover_game"
+doc = "Rover game manifest"
+plugins = ["rover"]
+tick_hz = 60
+
+[set]
+"mission.samples" = 5
+"#,
+    )
+    .unwrap();
+
+    // 1. Dynamic binary name in `help` and `describe`, plus `game_file` metadata on `describe --game`
+    let help = exec(&ROVER_GAME, &s(&["help"])).unwrap();
+    assert!(
+        help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["usage"].as_str().unwrap().starts_with("rover-cli "))
+    );
+    assert!(
+        help["hint"]
+            .as_str()
+            .unwrap()
+            .contains("rover-cli describe")
+    );
+
+    let desc = exec(
+        &ROVER_GAME,
+        &s(&["describe", "--game", game_toml.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(desc["game_file"]["name"], "rover_game");
+    assert_eq!(desc["game_file"]["tick_hz"], 60);
+    assert_eq!(desc["game_file"]["set"]["mission.samples"], 5);
+    assert!(
+        desc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["usage"].as_str().unwrap().starts_with("rover-cli "))
+    );
+
+    // 2. `replay --scenario` reproduces a scenario with `[sim.set]` and default ticks without extra flags
+    let sc_path = dir.0.join("with_set.toml");
+    fs::write(
+        &sc_path,
+        r#"
+name = "with_set"
+[sim]
+game = "game.toml"
+seed = 11
+ticks = 60
+input = [
+  { tick = 5, press = "thrust", hold = 10 },
+  { tick = 10, command = "drive_cmd", data = { gear = "High", throttle = 2.0, arm = false } },
+]
+[sim.set]
+"mission.samples" = 40
+"#,
+    )
+    .unwrap();
+
+    let rec_in = dir.0.join("rec.json");
+    let run_out = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            sc_path.to_str().unwrap(),
+            "--record-inputs",
+            rec_in.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_out["ok"], true);
+    let expected_hash = run_out["hash"].as_str().unwrap().to_string();
+
+    let replay_sc = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            rec_in.to_str().unwrap(),
+            "--scenario",
+            sc_path.to_str().unwrap(),
+            "--expect-hash",
+            &expected_hash,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(replay_sc["ok"], true, "{replay_sc}");
+    assert_eq!(replay_sc["ticks"], 60);
+    assert_eq!(replay_sc["hash"], expected_hash);
+
+    // Replaying with `--game` (missing scenario's `[sim.set]`) returns ok=false, code=E-DETERMINISM, and hint!
+    let replay_mismatch = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            rec_in.to_str().unwrap(),
+            "--game",
+            game_toml.to_str().unwrap(),
+            "--ticks",
+            "60",
+            "--expect-hash",
+            &expected_hash,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(replay_mismatch["ok"], false);
+    assert_eq!(replay_mismatch["code"], "E-DETERMINISM");
+    assert!(
+        replay_mismatch["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--scenario")
+    );
+
+    // `--scenario` cannot be combined with `--game` or `--plugin`
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&[
+                "replay",
+                rec_in.to_str().unwrap(),
+                "--scenario",
+                sc_path.to_str().unwrap(),
+                "--game",
+                game_toml.to_str().unwrap(),
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+
+    // Replaying a 60 Hz record against a 120 Hz game.toml must fail `check_app` with `E-PATH`!
+    let game_120 = dir.0.join("game_120.toml");
+    fs::write(
+        &game_120,
+        "name = \"rover_120\"\nplugins = [\"rover\"]\ntick_hz = 120\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&[
+                "replay",
+                rec_in.to_str().unwrap(),
+                "--game",
+                game_120.to_str().unwrap(),
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-PATH"
+    );
+
+    // 3. `diff` with different seeds emits `code: "E-DETERMINISM"`, `first.path == "seed"`, AND `first_world_diff`!
+    let diff_seeds = exec(
+        &ROVER_GAME,
+        &s(&[
+            "diff",
+            sc_path.to_str().unwrap(),
+            sc_path.to_str().unwrap(),
+            "--seed-a",
+            "1",
+            "--seed-b",
+            "2",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(diff_seeds["ok"], false);
+    assert_eq!(diff_seeds["code"], "E-DETERMINISM");
+    assert_eq!(diff_seeds["first"]["path"], "seed");
+    assert!(
+        diff_seeds["first_world_diff"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("rover["),
+        "expected first_world_diff to pinpoint reflected world state, got {diff_seeds}"
+    );
+}
+
+#[test]
+fn skill_md_matches_real_ctx_api_and_parse_cli_value_edge_cases() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("skills/scrim/SKILL.md");
+    let skill = fs::read_to_string(&skill_path).unwrap();
+    assert!(
+        !skill.contains("ctx.entity("),
+        "SKILL.md must not reference nonexistent `ctx.entity(e)`"
+    );
+    assert!(
+        skill.contains("ctx.rng_key().entity(e)"),
+        "SKILL.md must document `ctx.rng_key().entity(e)`"
+    );
+
+    // P2-4: `parse_cli_value` canonicalizes `-0.0` to `+0.0` and rejects malformed numeric tokens.
+    let zero = parse_cli_value("-0.0").unwrap();
+    let f = zero.as_f64().unwrap();
+    assert_eq!(f.to_bits(), 0.0_f64.to_bits());
+    for bad in ["1e309", "-1e999", "NaN", "Infinity", ".5", "+1"] {
+        assert_eq!(
+            parse_cli_value(bad).unwrap_err().code,
+            "E-USAGE",
+            "expected E-USAGE for `{bad}`"
+        );
+    }
+
+    // P2-5: degenerate local runner paths `./` and `./.` rejected as E-SCENARIO.
+    let dir = TempDir::new("bad_local_runner");
+    for (fname, runner) in [("dot_slash.toml", "./"), ("dot_slash_dot.toml", "./.")] {
+        let p = dir.0.join(fname);
+        fs::write(&p, format!("name = \"x\"\nrunner = \"{runner}\"\n")).unwrap();
+        assert_eq!(load_game(&p).unwrap_err().code, "E-SCENARIO");
+    }
+
+    // P2-6: tick-0-only determinism spec and `--record` with empty `record_channels` fail fast.
+    let gt = dir.0.join("game.toml");
+    fs::write(&gt, "name = \"r\"\nplugins = [\"rover\"]\n").unwrap();
+    let det0 = dir.0.join("det0.toml");
+    fs::write(
+        &det0,
+        "[sim]\ngame = \"game.toml\"\nticks = 10\n[sim.determinism]\nat = [0]\nrates = [30, 60]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(&ROVER_GAME, &s(&["run", det0.to_str().unwrap(), "--det"]))
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+    let no_ch = dir.0.join("no_ch.toml");
+    fs::write(&no_ch, "[sim]\ngame = \"game.toml\"\nticks = 5\n").unwrap();
+    let rec_out = dir.0.join("never.rec");
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&[
+                "run",
+                no_ch.to_str().unwrap(),
+                "--record",
+                rec_out.to_str().unwrap()
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+}
+
+#[test]
+fn fuzz_rejects_zero_samples_zero_ticks_zero_targets_and_preserves_repro_errors() {
+    let dir = TempDir::new("fuzz_edges");
+    let gt = dir.0.join("game.toml");
+    fs::write(
+        &gt,
+        "name = \"rover\"\nplugins = [\"rover\"]\ntick_hz = 60\n",
+    )
+    .unwrap();
+    let base_sc = dir.0.join("base.toml");
+    fs::write(&base_sc, "[sim]\ngame = \"game.toml\"\nticks = 20\n").unwrap();
+
+    // P1-2(a): `--invariant` with `from_tick > ticks` records 0 samples -> MUST fail with ok=false, E-INVARIANT!
+    let vac = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            base_sc.to_str().unwrap(),
+            "--seeds",
+            "2",
+            "--ticks",
+            "20",
+            "--invariant",
+            "above_floor:path=rover[*].pos[1],min=0.0,from_tick=500",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(vac["ok"], false, "{vac}");
+    assert_eq!(vac["code"], "E-INVARIANT");
+    assert_eq!(vac["failure"]["kind"], "vacuous_invariant");
+    assert_eq!(vac["failure"]["report"]["samples"], 0);
+
+    // P1-2(b): `--ticks 0` rejected with E-USAGE; scenario `ticks = 0` rejected with E-SCENARIO.
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&["fuzz", base_sc.to_str().unwrap(), "--ticks", "0"])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    let zero_sc = dir.0.join("zero_ticks.toml");
+    fs::write(&zero_sc, "[sim]\ngame = \"game.toml\"\nticks = 0\n").unwrap();
+    assert_eq!(
+        exec(&ROVER_GAME, &s(&["fuzz", zero_sc.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+
+    // P1-2(c): app with 0 actions and 0 commands rejected with E-SCENARIO.
+    let passive_sc = dir.0.join("passive.toml");
+    fs::write(&passive_sc, "[sim]\nplugins = [\"passive\"]\nticks = 10\n").unwrap();
+    assert_eq!(
+        exec(&PASSIVE_GAME, &s(&["fuzz", passive_sc.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+
+    // P2-1 & P2-2: `--shrink-budget 0` does 0 shrinking, and `--start-seed > i64::MAX` preserves failure report.
+    let buggy = dir.0.join("buggy.toml");
+    fs::write(
+        &buggy,
+        r#"
+[sim]
+game = "game.toml"
+ticks = 240
+[sim.set]
+"mission.fault" = true
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = -5.0
+"#,
+    )
+    .unwrap();
+    let no_budget = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            buggy.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "--rate",
+            "12.0",
+            "--shrink-budget",
+            "0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(no_budget["ok"], false);
+    assert_eq!(no_budget["original_events"], no_budget["shrunk_events"]);
+
+    let huge_repro = dir.0.join("huge_repro.toml");
+    let huge = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            buggy.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "--start-seed",
+            "9223372036854775808",
+            "--rate",
+            "12.0",
+            "--out-repro",
+            huge_repro.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(huge["ok"], false);
+    assert!(huge["failure"].is_object());
+    assert!(
+        huge["repro_file_error"]
+            .as_str()
+            .unwrap()
+            .contains("i64::MAX")
+    );
+}
+
+#[test]
+fn fuzz_repro_preserves_game_schedule_add_without_duplication_and_keeps_before_edges() {
+    let dir = TempDir::new("fuzz_sched_repro");
+    let gt = dir.0.join("game.toml");
+    fs::write(
+        &gt,
+        r#"
+name = "rover_sched"
+plugins = ["rover"]
+tick_hz = 60
+
+[[schedule.add]]
+name = "rover::pre_game"
+before = ["rover::step"]
+"#,
+    )
+    .unwrap();
+
+    let sc = dir.0.join("sc.toml");
+    fs::write(
+        &sc,
+        r#"
+name = "sched_bug"
+[sim]
+game = "game.toml"
+ticks = 240
+
+[[sim.schedule.add]]
+name = "rover::pre_sc"
+before = ["rover::step"]
+
+[sim.set]
+"mission.fault" = true
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = -5.0
+"#,
+    )
+    .unwrap();
+
+    let repro = dir.0.join("repro.toml");
+    let fuzz_out = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            sc.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "--rate",
+            "12.0",
+            "--out-repro",
+            repro.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(fuzz_out["ok"], false, "{fuzz_out}");
+    let repro_text = fs::read_to_string(&repro).unwrap();
+    // Must keep `rover::pre_sc` with `before = ["rover::step"]` and MUST NOT duplicate `rover::pre_game`!
+    assert!(
+        repro_text.contains("rover::pre_sc") && repro_text.contains("before"),
+        "{repro_text}"
+    );
+    assert!(
+        !repro_text.contains("rover::pre_game"),
+        "game.toml schedule.add must not be duplicated into repro.toml:\n{repro_text}"
+    );
+
+    let run_repro = exec(&ROVER_GAME, &s(&["run", repro.to_str().unwrap()])).unwrap();
+    assert_eq!(run_repro["ok"], false, "{run_repro}");
+    assert_eq!(run_repro["code"], "E-INVARIANT");
+}
+
+#[test]
+fn diff_rejects_inapplicable_flags_in_scenario_and_snapshot_modes() {
+    let dir = TempDir::new("diff_flags");
+    let gt = dir.0.join("game.toml");
+    fs::write(&gt, "name = \"r\"\nplugins = [\"rover\"]\n").unwrap();
+    let sc = dir.0.join("s.toml");
+    fs::write(&sc, "[sim]\ngame = \"game.toml\"\nticks = 5\n").unwrap();
+    let snap = dir.0.join("s.bin");
+    exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--snapshot",
+            snap.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+
+    for bad in [
+        s(&[
+            "diff",
+            sc.to_str().unwrap(),
+            sc.to_str().unwrap(),
+            "--game",
+            gt.to_str().unwrap(),
+        ]),
+        s(&[
+            "diff",
+            sc.to_str().unwrap(),
+            sc.to_str().unwrap(),
+            "--plugin",
+            "rover",
+        ]),
+        s(&[
+            "diff",
+            snap.to_str().unwrap(),
+            snap.to_str().unwrap(),
+            "--game",
+            gt.to_str().unwrap(),
+            "--ticks",
+            "5",
+        ]),
+        s(&[
+            "diff",
+            snap.to_str().unwrap(),
+            snap.to_str().unwrap(),
+            "--game",
+            gt.to_str().unwrap(),
+            "--seed-a",
+            "1",
+        ]),
+        s(&[
+            "diff",
+            snap.to_str().unwrap(),
+            snap.to_str().unwrap(),
+            "--game",
+            gt.to_str().unwrap(),
+            "--set-a",
+            "mission.samples=1",
+        ]),
+    ] {
+        let err = exec(&ROVER_GAME, &bad).unwrap_err();
+        assert_eq!(
+            err.code, "E-USAGE",
+            "expected E-USAGE for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_discovery_rejects_symlink_loops_and_runs_non_utf8_scenarios() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    // 1. Self-referential symlink inside scenarios dir fails cleanly with E-SCENARIO (no stack overflow).
+    let loop_dir = TempDir::new("sc_symlink_loop");
+    fs::write(
+        loop_dir.0.join("ok.toml"),
+        "[sim]\nplugins = [\"rover\"]\nticks = 3\n",
+    )
+    .unwrap();
+    symlink(&loop_dir.0, loop_dir.0.join("loop")).unwrap();
+    let err = exec(&ROVER_GAME, &s(&["test", loop_dir.0.to_str().unwrap()])).unwrap_err();
+    assert_eq!(err.code, "E-SCENARIO");
+
+    // 2. Non-UTF-8 `.toml` scenario filename is discovered and executed (never silently skipped).
+    let non_utf8_dir = TempDir::new("sc_non_utf8");
+    let raw_name = OsString::from_vec(b"\xffweird.toml".to_vec());
+    let weird_path = non_utf8_dir.0.join(raw_name);
+    fs::write(&weird_path, "[sim]\nplugins = [\"rover\"]\nticks = 3\n").unwrap();
+    let out = exec(&ROVER_GAME, &s(&["test", non_utf8_dir.0.to_str().unwrap()])).unwrap();
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["total"], 1);
+    assert_eq!(out["passed"], 1);
+}
+
+#[test]
+fn runner_delegation_security_loop_guard_and_error_forwarding() {
+    let dir = TempDir::new("delegate_sec");
+    let game_toml = dir.0.join("game.toml");
+    fs::write(
+        &game_toml,
+        "name = \"missing_runner\"\nplugins = [\"rover\"]\n",
+    )
+    .unwrap();
+    let sc = dir.0.join("s.toml");
+    fs::write(&sc, "[sim]\ngame = \"game.toml\"\nticks = 5\n").unwrap();
+
+    // 1. Bare engine binary (`Game::ENGINE`) lacks `rover` plugin and `game.toml` declares no runner -> E-SCENARIO
+    let err = exec(&Game::ENGINE, &s(&["run", sc.to_str().unwrap()])).unwrap_err();
+    assert_eq!(err.code, "E-SCENARIO");
+    assert!(err.message.contains("rover"));
+
+    // 2. Local relative runner that does not exist fails cleanly with E-RUNNER
+    let game_bad_local = dir.0.join("game_local.toml");
+    fs::write(
+        &game_bad_local,
+        "name = \"bad_local\"\nplugins = [\"rover\"]\nrunner = \"./does_not_exist\"\n",
+    )
+    .unwrap();
+    let sc_local = dir.0.join("s_local.toml");
+    fs::write(&sc_local, "[sim]\ngame = \"game_local.toml\"\nticks = 5\n").unwrap();
+    let err_local = exec(&Game::ENGINE, &s(&["run", sc_local.to_str().unwrap()])).unwrap_err();
+    assert_eq!(err_local.code, "E-RUNNER");
+
+    // 3. P1-6: named game.toml declares `rover` + runner, but scenario asks for `missing_xyz`
+    // -> must fail immediately with E-SCENARIO without invoking runner!
+    let sc_missing_plug = dir.0.join("s_missing_plug.toml");
+    fs::write(
+        &sc_missing_plug,
+        "[sim]\ngame = \"game_local.toml\"\nplugins = [\"missing_xyz\"]\nticks = 5\n",
+    )
+    .unwrap();
+    let err_missing = exec(
+        &Game::ENGINE,
+        &s(&["run", sc_missing_plug.to_str().unwrap()]),
+    )
+    .unwrap_err();
+    assert_eq!(err_missing.code, "E-SCENARIO");
+    assert!(err_missing.message.contains("missing_xyz"));
+
+    // 4. Unnamed delegation into enclosing `game.toml` with runtime settings (`tick_hz = 60`) fails E-SCENARIO!
+    let unnamed_dir = TempDir::new("unnamed_runtime_settings");
+    fs::write(
+        unnamed_dir.0.join("game.toml"),
+        "name = \"u\"\nplugins = [\"rover\"]\nrunner = \"./fake\"\ntick_hz = 60\n",
+    )
+    .unwrap();
+    let sc_unnamed = unnamed_dir.0.join("s.toml");
+    fs::write(&sc_unnamed, "[sim]\nplugins = [\"rover\"]\nticks = 5\n").unwrap();
+    let err_unnamed = exec(&Game::ENGINE, &s(&["run", sc_unnamed.to_str().unwrap()])).unwrap_err();
+    assert_eq!(err_unnamed.code, "E-SCENARIO");
+    assert!(err_unnamed.message.contains("game ="));
+
+    // 5. Directory runner target fails cleanly with E-RUNNER.
+    let sub = dir.0.join("subdir");
+    fs::create_dir_all(&sub).unwrap();
+    let game_dir_runner = dir.0.join("game_dir.toml");
+    fs::write(
+        &game_dir_runner,
+        "name = \"dir_runner\"\nplugins = [\"rover\"]\nrunner = \"./subdir\"\n",
+    )
+    .unwrap();
+    let sc_dir = dir.0.join("s_dir.toml");
+    fs::write(&sc_dir, "[sim]\ngame = \"game_dir.toml\"\nticks = 5\n").unwrap();
+    assert_eq!(
+        exec(&Game::ENGINE, &s(&["run", sc_dir.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-RUNNER"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+
+        // 6. Real symlink escape outside game dir is blocked with E-RUNNER.
+        let outside = TempDir::new("outside_target");
+        let outside_bin = outside.0.join("escape.sh");
+        fs::write(&outside_bin, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+        fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside_bin, dir.0.join("link_escape")).unwrap();
+        let game_sym = dir.0.join("game_sym.toml");
+        fs::write(
+            &game_sym,
+            "name = \"sym\"\nplugins = [\"rover\"]\nrunner = \"./link_escape\"\n",
+        )
+        .unwrap();
+        let sc_sym = dir.0.join("s_sym.toml");
+        fs::write(&sc_sym, "[sim]\ngame = \"game_sym.toml\"\nticks = 5\n").unwrap();
+        let err_sym = exec(&Game::ENGINE, &s(&["run", sc_sym.to_str().unwrap()])).unwrap_err();
+        assert_eq!(err_sym.code, "E-RUNNER");
+        assert!(err_sym.message.contains("outside game directory"));
+
+        // 7. Symlinked `game.toml` rejected by `load_game_if_present`.
+        let sym_game_dir = TempDir::new("sym_game_toml");
+        symlink(&game_toml, sym_game_dir.0.join("game.toml")).unwrap();
+        assert_eq!(
+            scrim::load_game_if_present(&sym_game_dir.0.join("game.toml"))
+                .unwrap_err()
+                .code,
+            "E-SCENARIO"
+        );
+
+        // 8. Mock runner returning non-JSON stdout -> E-RUNNER.
+        let bad_json_bin = dir.0.join("bad_json.sh");
+        fs::write(&bad_json_bin, "#!/bin/sh\necho 'not json at all'\n").unwrap();
+        fs::set_permissions(&bad_json_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let game_bad_json = dir.0.join("game_bad_json.toml");
+        fs::write(
+            &game_bad_json,
+            "name = \"bj\"\nplugins = [\"rover\"]\nrunner = \"./bad_json.sh\"\n",
+        )
+        .unwrap();
+        let sc_bj = dir.0.join("s_bj.toml");
+        fs::write(&sc_bj, "[sim]\ngame = \"game_bad_json.toml\"\nticks = 5\n").unwrap();
+        let err_bj = exec(&Game::ENGINE, &s(&["run", sc_bj.to_str().unwrap()])).unwrap_err();
+        assert_eq!(err_bj.code, "E-RUNNER");
+        assert!(err_bj.message.contains("non-JSON"));
+
+        // 9. Mock runner returning structured stderr JSON error propagates its exact code (e.g. E-MATH).
+        let err_bin = dir.0.join("err_runner.sh");
+        fs::write(
+            &err_bin,
+            "#!/bin/sh\necho '{\"ok\":false,\"code\":\"E-MATH\",\"error\":\"domain boom\"}' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&err_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let game_err_bin = dir.0.join("game_err_bin.toml");
+        fs::write(
+            &game_err_bin,
+            "name = \"eb\"\nplugins = [\"rover\"]\nrunner = \"./err_runner.sh\"\n",
+        )
+        .unwrap();
+        let sc_eb = dir.0.join("s_eb.toml");
+        fs::write(&sc_eb, "[sim]\ngame = \"game_err_bin.toml\"\nticks = 5\n").unwrap();
+        let err_fwd = exec(&Game::ENGINE, &s(&["run", sc_eb.to_str().unwrap()])).unwrap_err();
+        assert_eq!(err_fwd.code, "E-MATH");
+        assert_eq!(err_fwd.message, "domain boom");
+
+        // 10. `SCRIM_DELEGATE_DEPTH` loop guard and malformed env tested via isolated subprocess.
+        let ok_bin = dir.0.join("ok_runner.sh");
+        fs::write(&ok_bin, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let game_ok_bin = dir.0.join("game_ok_bin.toml");
+        fs::write(
+            &game_ok_bin,
+            "name = \"okb\"\nplugins = [\"rover\"]\nrunner = \"./ok_runner.sh\"\n",
+        )
+        .unwrap();
+        let sc_okb = dir.0.join("s_okb.toml");
+        fs::write(&sc_okb, "[sim]\ngame = \"game_ok_bin.toml\"\nticks = 5\n").unwrap();
+
+        let scrim_exe = env!("CARGO_BIN_EXE_scrim");
+        for (depth_val, expected_substr) in [
+            ("2", "delegation loop detected"),
+            ("not_a_num", "expected non-negative integer"),
+        ] {
+            let out = Command::new(scrim_exe)
+                .args(["run", sc_okb.to_str().unwrap()])
+                .env(scrim::DELEGATE_DEPTH_ENV, depth_val)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            let stderr: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(stderr["code"], "E-RUNNER");
+            assert!(
+                stderr["error"].as_str().unwrap().contains(expected_substr),
+                "unexpected stderr for depth={depth_val}: {stderr}"
+            );
+        }
+    }
+}
