@@ -234,6 +234,13 @@ pub struct SQuat {
     pub w: f32,
 }
 
+impl Default for SQuat {
+    #[inline]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 impl SQuat {
     pub const IDENTITY: Self = Self {
         x: 0.0,
@@ -590,6 +597,13 @@ pub fn looking_at(direction: Vec3, up: Vec3) -> Mat3 {
 pub struct Xform {
     pub basis: Mat3,
     pub origin: Vec3,
+}
+
+impl Default for Xform {
+    #[inline]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 impl Xform {

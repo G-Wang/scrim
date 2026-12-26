@@ -1,0 +1,16 @@
+[package]
+name = "scrim-core"
+description = "Scrim's headless deterministic simulation core: zero-global reflection, typed field codec, sparse-set ECS, TOML schedule DAG, snapshots, replay, invariants, and shrinkable fuzzing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Headless simulation only: zero GPU, windowing, or audio dependencies.
+[dependencies]
+scrim-math = { version = "0.0.1", path = "../scrim-math" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true
