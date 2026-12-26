@@ -32,7 +32,7 @@ CI enforces these 9 checks on every pull request:
 - `Check, lint & test (x86_64)`
 - `Determinism (x86_64)` (Linux x86_64)
 - `Determinism (arm64)` (Linux ARM64)
-- `Determinism (macos-arm64)` (macOS 15 Apple Silicon)
+- `Determinism (macos-arm64)` (macOS Apple Silicon, `macos-latest`)
 - `Determinism (windows-x86_64)` (Windows x86_64)
 - `Cross-arch bit-exact hash diff (x86_64 == arm64)` (4-way Linux/macOS/Windows, dev == release)
 - `Supply-chain & license check (cargo-deny)`
