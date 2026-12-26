@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+/.scrim-out/
+/.scrim-denylist
+/ci-hashes/
+/hashes.json
+/hashes-*.json
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

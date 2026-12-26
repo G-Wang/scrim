@@ -1,0 +1,26 @@
+name: Determinism Divergence
+description: Report a bit-level hash divergence across runs, threads, or CPU architectures.
+title: "[determinism]: "
+labels: ["determinism", "bug"]
+body:
+  - type: input
+    id: arch_pair
+    attributes:
+      label: Architecture / OS Pair
+      placeholder: "e.g. linux x86_64 vs linux arm64"
+    validations:
+      required: true
+  - type: input
+    id: case_and_seed
+    attributes:
+      label: Case / Scenario & Seed
+      placeholder: "e.g. m1::trig_sweep / seed 0x1234"
+    validations:
+      required: true
+  - type: textarea
+    id: hashes
+    attributes:
+      label: Diverging Hashes & Reproduction Command
+      description: Include exact `cargo xtask hash-diff` output and commit SHA.
+    validations:
+      required: true
