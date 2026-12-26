@@ -8,7 +8,7 @@ Keep every change small, verifiable, deterministic, and clean-room.
 1. **Bit-exact cross-arch determinism (`x86_64` == `arm64`):**
    - Never use `HashMap`/`HashSet` iteration order in simulation logic (`BTreeMap`/`BTreeSet` or sorted slices only).
    - Never read ambient wall-clock time (`SystemTime`, `Instant`), OS entropy, thread scheduling order, or environment variables inside simulation steps.
-   - Never use lane-order-divergent SIMD float reductions; route math through `scrim-math` once added.
+   - Never use platform `libm` transcendentals, `mul_add`, native `f32`/`f64` `min`/`max`/`clamp`, or lane-divergent SIMD float reductions; route math through `scrim-math` (enforced workspace-wide by `clippy.toml`).
    - Canonicalize `-0.0` and `NaN` payloads before hashing float bits.
 2. **Strict `sim` / `view` separation:**
    - Simulation state never depends on rendering, frame rate, windowing, or UI state.

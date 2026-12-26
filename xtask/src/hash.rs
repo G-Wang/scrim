@@ -1,120 +1,23 @@
+use scrim_math::colour::{bt601, bt601_f32, rec709, rec709_f32, y_of};
+use scrim_math::dmath;
+use scrim_math::glam::{Vec2, Vec3, Vec4};
+use scrim_math::hash::{Fnv1a64, content_key};
+use scrim_math::rng::{Rng, SplitMix};
+use scrim_math::spatial::{
+    PickCamera, SQuat, Xform, angle_between, angle_to, axis_angle, dot4, dot4_vec, length4,
+    length4_vec, lerp, limit2, looking_at, move_toward, move_toward3, nlerp, normalize4,
+    normalize4_vec, orthonormalized, quat_from_axis_angle, quat_from_rotation_arc,
+    quat_from_rotation_x, quat_from_rotation_y, quat_from_rotation_z, quat_mul, quat_rotate_vec3,
+    rotation, signed_angle_to, slerp, smoothstep, vec2_from_angle, wrap,
+};
+use scrim_math::stats::{median, median_high, percentile};
 use std::collections::BTreeMap;
 use std::fs;
+use std::hint::black_box;
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const SUITE_NAME: &str = "scrim-determinism";
-
-/// FNV-1a 64-bit hash constants (Fowler–Noll–Vo, public domain).
-const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-const CANONICAL_F32_NAN: u32 = 0x7fc0_0000;
-const CANONICAL_F64_NAN: u64 = 0x7ff8_0000_0000_0000;
-
-/// Streaming FNV-1a 64-bit hasher (Fowler–Noll–Vo, public domain).
-#[derive(Debug, Clone)]
-struct Fnv1a64(u64);
-
-impl Fnv1a64 {
-    const fn new() -> Self {
-        Self(FNV1A_OFFSET_BASIS)
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(FNV1A_PRIME);
-        }
-    }
-
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-
-    fn write_f32(&mut self, v: f32) {
-        self.write_u32(canonical_f32_bits(v));
-    }
-
-    fn write_f64(&mut self, v: f64) {
-        self.write_u64(canonical_f64_bits(v));
-    }
-
-    const fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-/// Canonical IEEE-754 bit encoding for `f32`:
-/// - Any `NaN` payload (quiet or signaling, either sign) collapses to `0x7fc0_0000`.
-/// - `-0.0` collapses to `+0.0` (`0x0000_0000`).
-pub fn canonical_f32_bits(x: f32) -> u32 {
-    if x.is_nan() {
-        CANONICAL_F32_NAN
-    } else if x == 0.0 {
-        0
-    } else {
-        x.to_bits()
-    }
-}
-
-/// Canonical IEEE-754 bit encoding for `f64`:
-/// - Any `NaN` payload (quiet or signaling, either sign) collapses to `0x7ff8_0000_0000_0000`.
-/// - `-0.0` collapses to `+0.0` (`0x0000_0000_0000_0000`).
-pub fn canonical_f64_bits(x: f64) -> u64 {
-    if x.is_nan() {
-        CANONICAL_F64_NAN
-    } else if x == 0.0 {
-        0
-    } else {
-        x.to_bits()
-    }
-}
-
-/// SplitMix64 (Vigna, public domain / CC0-1.0).
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-}
-
-/// Xoshiro256** (Blackman & Vigna, public domain / CC0-1.0).
-struct Xoshiro256StarStar([u64; 4]);
-
-impl Xoshiro256StarStar {
-    fn from_seed(seed: u64) -> Self {
-        let mut sm = SplitMix64::new(seed);
-        Self([sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()])
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let result = self.0[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
-        let t = self.0[1] << 17;
-
-        self.0[2] ^= self.0[0];
-        self.0[3] ^= self.0[1];
-        self.0[1] ^= self.0[2];
-        self.0[0] ^= self.0[3];
-
-        self.0[2] ^= t;
-        self.0[3] = self.0[3].rotate_left(45);
-        result
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashReport {
@@ -549,11 +452,23 @@ pub fn run_suite() -> Result<HashReport, String> {
         case_ieee754_canonical_floats(),
     );
     cases.insert("m0::xoshiro256ss_10k".to_string(), case_xoshiro256ss_10k());
+    cases.insert(
+        "m1::dmath_transcendentals_100k".to_string(),
+        case_m1_dmath_transcendentals_100k(),
+    );
+    cases.insert(
+        "m1::spatial_transforms_20k".to_string(),
+        case_m1_spatial_transforms_20k(),
+    );
+    cases.insert(
+        "m1::rng_stats_colour_20k".to_string(),
+        case_m1_rng_stats_colour_20k(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
 fn case_fnv1a_le_u64() -> u64 {
-    let mut sm = SplitMix64::new(0x5343_5249_4d5f_4d30); // "SCRIM_M0"
+    let mut sm = SplitMix::new(0x5343_5249_4d5f_4d30); // "SCRIM_M0"
     let mut h = Fnv1a64::new();
     for _ in 0..1_024 {
         h.write_u64(sm.next_u64());
@@ -619,7 +534,7 @@ fn case_ieee754_canonical_floats() -> u64 {
         h.write_f32(acc_f32);
         h.write_f32(sub_f32);
 
-        let denom64 = (i as f64) + 0.3_f64;
+        let denom64 = f64::from(i) + 0.3_f64;
         acc_f64 = (acc_f64 * 0.997_f64) + (1.0_f64 / denom64) - 0.1_f64;
         h.write_f64(acc_f64);
     }
@@ -627,11 +542,274 @@ fn case_ieee754_canonical_floats() -> u64 {
 }
 
 fn case_xoshiro256ss_10k() -> u64 {
-    let mut rng = Xoshiro256StarStar::from_seed(0x5343_5249_4d5f_4d30);
+    let mut rng = Rng::from_seed(0x5343_5249_4d5f_4d30);
     let mut h = Fnv1a64::new();
     for _ in 0..10_000 {
         h.write_u64(rng.next_u64());
     }
+    h.finish()
+}
+
+/// 110,000+ deterministic scalar math operations spanning every `dmath` function,
+/// huge Payne-Hanek angles up to ±f32::MAX, subnormals, signed zeros, and signaling NaNs.
+fn case_m1_dmath_transcendentals_100k() -> u64 {
+    let mut sm = SplitMix::new(0x5343_5249_4d5f_4d31); // "SCRIM_M1"
+    let mut h = Fnv1a64::new();
+
+    // Exact raw-bit checks for signed-zero and signaling-NaN sensitivity across SSE/NEON.
+    let snan32 = black_box(f32::from_bits(0xffa0_0020));
+    let snan64 = black_box(f64::from_bits(0xfff0_0000_0000_0020));
+    for raw in [
+        dmath::sin(-0.0).to_bits(),
+        dmath::cos(-0.0).to_bits(),
+        dmath::tan(-0.0).to_bits(),
+        dmath::atan(-0.0).to_bits(),
+        dmath::atan2(-0.0, -1.0).to_bits(),
+        dmath::atan2(-0.0, 0.0).to_bits(),
+        dmath::atan2(f32::INFINITY, f32::NEG_INFINITY).to_bits(),
+        dmath::cbrt(-0.0).to_bits(),
+        dmath::powf(0.0, 0.0).to_bits(),
+        dmath::powf(-0.0, 3.0).to_bits(),
+        dmath::powf(-0.0, 4.0).to_bits(),
+        dmath::powf(-0.0, -3.0).to_bits(),
+        dmath::min(0.0, -0.0).to_bits(),
+        dmath::min(-0.0, 0.0).to_bits(),
+        dmath::max(0.0, -0.0).to_bits(),
+        dmath::max(-0.0, 0.0).to_bits(),
+        dmath::min(snan32, 1.0).to_bits(),
+        dmath::min(1.0, snan32).to_bits(),
+        dmath::max(snan32, -0.0).to_bits(),
+        dmath::clamp(-0.0, 0.0, 1.0).to_bits(),
+        dmath::powi(-1.0, i32::MIN).to_bits(),
+        dmath::hypot(f32::INFINITY, snan32).to_bits(),
+    ] {
+        h.write_u32(raw);
+    }
+    h.write_u64(dmath::min_f64(0.0, -0.0).to_bits());
+    h.write_u64(dmath::max_f64(0.0, -0.0).to_bits());
+    h.write_u64(dmath::min_f64(snan64, 3.0).to_bits());
+    h.write_u64(dmath::max_f64(3.0, snan64).to_bits());
+    h.write_u64(dmath::clamp_f64(-0.0, 0.0, 1.0).to_bits());
+
+    // 5,000 iterations × 21 scalar calls (23 hashed outputs) = 105,000+ operations.
+    for i in 0..5_000u32 {
+        let a = sm.range(-50.0, 50.0);
+        let b = sm.range(-12.0, 12.0);
+        let u = sm.range(-1.05, 1.05);
+
+        // Cover every large Payne-Hanek exponent from 2^20 up to ±f32::MAX.
+        let sign = (i & 1) << 31;
+        let exp_big = 147u32 + (i % 108);
+        let mant_big = (sm.next_u64() as u32) & 0x007f_ffff;
+        let big = f32::from_bits(sign | (exp_big << 23) | mant_big);
+
+        // Positive values spanning subnormals through 1e20.
+        let pos = if (i & 63) == 0 {
+            f32::from_bits(1 + (i % 1024))
+        } else {
+            let exp_pos = 60u32 + (i % 130);
+            let mant_pos = (sm.next_u64() as u32) & 0x007f_ffff;
+            f32::from_bits((exp_pos << 23) | mant_pos)
+        };
+        let n = ((i % 101) as i32) - 50;
+
+        let (sa, ca) = dmath::sin_cos(a);
+        let (sb, cb) = dmath::sin_cos(big);
+        h.write_f32(sa);
+        h.write_f32(ca);
+        h.write_f32(dmath::tan(a));
+        h.write_f32(sb);
+        h.write_f32(cb);
+        h.write_f32(dmath::atan(a));
+        h.write_f32(dmath::atan2(a, b));
+        h.write_f32(dmath::asin(u));
+        h.write_f32(dmath::acos(u));
+        h.write_f32(dmath::asin_clamped(u));
+        h.write_f32(dmath::acos_clamped(u));
+        h.write_f32(dmath::exp(b));
+        h.write_f32(dmath::exp2(b));
+        h.write_f32(dmath::ln(pos));
+        h.write_f32(dmath::log2(pos));
+        h.write_f32(dmath::log10(pos));
+        h.write_f32(dmath::powf(a, b * 0.25));
+        h.write_f32(dmath::powi(a * 0.1, n));
+        h.write_f32(dmath::hypot(a, pos * 1e-10));
+        h.write_f32(dmath::cbrt(a * 100.0));
+        h.write_f32(dmath::min(a, b));
+        h.write_f32(dmath::max(a, b));
+        h.write_f32(dmath::clamp(a, -10.0, 10.0));
+    }
+
+    h.finish()
+}
+
+/// 20,000+ deterministic 3D spatial, quaternion, transform, and camera-picking operations.
+fn case_m1_spatial_transforms_20k() -> u64 {
+    let mut sm = SplitMix::new(0x5343_5249_4d5f_5350); // "SCRIM_SP"
+    let mut h = Fnv1a64::new();
+
+    for i in 0..2_000u32 {
+        let ax = Vec3::new(
+            sm.range(-1.0, 1.0),
+            sm.range(-1.0, 1.0),
+            sm.range(-1.0, 1.0),
+        )
+        .normalize_or(Vec3::Y);
+        let bx = Vec3::new(
+            sm.range(-1.0, 1.0),
+            sm.range(-1.0, 1.0),
+            sm.range(-1.0, 1.0),
+        )
+        .normalize_or(Vec3::X);
+        let ang1 = sm.range(-10.0, 10.0);
+        let ang2 = sm.range(-10.0, 10.0);
+        let t = sm.f32();
+
+        let qa = quat_from_axis_angle(ax, ang1);
+        let qb = match i % 3 {
+            0 => quat_from_rotation_x(ang2),
+            1 => quat_from_rotation_y(ang2),
+            _ => quat_from_rotation_z(ang2),
+        };
+        let qm = quat_mul(qa, qb);
+        let qrot = quat_rotate_vec3(qa, bx);
+        let qs = slerp(qa, qb, t);
+        let qn = nlerp(qa, qb, t);
+        let qarc = quat_from_rotation_arc(ax, bx);
+
+        h.write_f32(dot4(qa, qb));
+        h.write_f32(length4(qm));
+        h.write_quat(normalize4(qm));
+        h.write_quat(qs);
+        h.write_quat(qn);
+        h.write_f32(angle_between(qa, qb));
+        h.write_quat(qarc);
+        h.write_vec3(qrot);
+
+        let v4a = Vec4::new(ax.x, ax.y, ax.z, ang1);
+        let v4b = Vec4::new(bx.x, bx.y, bx.z, ang2);
+        h.write_f32(dot4_vec(v4a, v4b));
+        h.write_f32(length4_vec(v4a));
+        h.write_vec4(normalize4_vec(v4a));
+
+        let sq_a = SQuat::from_glam(qa);
+        let sq_b = SQuat::from_glam(qb);
+        let sq_s = sq_a.slerp_to(sq_b, t).normalized();
+        h.write_vec3(sq_s.axis());
+        h.write_f32(sq_s.angle());
+        h.write_vec3(sq_s.rotate_vec3(bx));
+
+        let m1 = axis_angle(ax, ang1);
+        let m2 = looking_at(bx, Vec3::Y);
+        let mr = rotation(orthonormalized(m1));
+        let xf1 = Xform::new(m1, ax * 5.0);
+        let xf2 = Xform::new(m2, bx * -3.0);
+        let xf_mid = xf1.interpolate(&xf2, t);
+        let xf_comp = xf1.then(&xf2);
+        let (pq, po) = xf_mid.parts();
+        h.write_quat(mr.to_glam());
+        h.write_quat(pq);
+        h.write_vec3(po);
+        h.write_vec3(xf_comp.point(Vec3::new(1.0, -2.0, 3.0)));
+        if let Some(inv) = xf1.try_inverse() {
+            h.write_vec3(inv.point(ax * 5.0));
+        }
+
+        h.write_vec2(vec2_from_angle(ang1));
+        h.write_f32(angle_to(ax, bx));
+        h.write_f32(signed_angle_to(ax, bx, Vec3::Y));
+        h.write_f32(move_toward(ang1, ang2, t));
+        h.write_vec3(move_toward3(ax, bx, t));
+        h.write_f32(wrap(ang1, -std::f32::consts::PI, std::f32::consts::PI));
+        h.write_f32(smoothstep(-1.0, 1.0, u_from(t)));
+        h.write_vec2(limit2(Vec2::new(ang1, ang2), 2.5));
+        h.write_f32(lerp(ang1, ang2, t));
+
+        if (i & 7) == 0 {
+            let cam = PickCamera::new(
+                Vec3::new(ax.x * 10.0, 15.0 + t * 5.0, 12.0),
+                Vec3::new(bx.x * 2.0, 0.0, bx.z * 2.0),
+                45.0,
+                16.0 / 9.0,
+            );
+            let ray = cam.ray(t, 1.0 - t);
+            h.write_vec3(ray.dir);
+            if let Some(g) = ray.ground(0.0) {
+                h.write_vec3(g);
+            }
+            if let Some(hf) = ray.heightfield(|x, z| 0.5 * dmath::sin(x * 0.2 + z * 0.2), 0.5, 80.0)
+            {
+                h.write_vec3(hf);
+            }
+            if let Some((pu, pv)) = cam.project(Vec3::new(bx.x, 0.0, bx.z)) {
+                h.write_f32(pu);
+                h.write_f32(pv);
+            }
+        }
+    }
+
+    h.finish()
+}
+
+#[inline]
+fn u_from(t: f32) -> f32 {
+    t * 2.0 - 1.0
+}
+
+/// 20,000+ deterministic RNG, order-statistics, luminance, and content-key operations.
+fn case_m1_rng_stats_colour_20k() -> u64 {
+    let mut h = Fnv1a64::new();
+    let mut r_main = Rng::stream(0x5343_5249_4d5f_5247, "physics");
+    let mut r_keyed = Rng::keyed(0x5343_5249_4d5f_5247, &[1, 42, 999]);
+    let mut samples_f64 = [0.0f64; 32];
+    let mut samples_f32 = [0.0f32; 32];
+
+    for round in 0..500u32 {
+        for slot in 0..32usize {
+            let u = r_main.f32();
+            let v = r_keyed.range(-100.0, 100.0);
+            samples_f32[slot] = v;
+            samples_f64[slot] = f64::from(u) * 1000.0 - f64::from(v);
+        }
+        let bounds = [1u32, 3, 7, 100, 1_000_003, u32::MAX];
+        for &n in &bounds {
+            h.write_u32(r_main.below(n));
+        }
+        h.write_bool(r_main.bool());
+        h.write_bool(r_main.chance(0.37));
+
+        if let Some(m) = median(&mut samples_f64) {
+            h.write_f64(m);
+        }
+        if let Some(p95) = percentile(&samples_f64, 0.95) {
+            h.write_f64(p95);
+        }
+        if let Some(mh32) = median_high(&mut samples_f32) {
+            h.write_f32(mh32);
+        }
+
+        let r = (round & 0xff) as u8;
+        let g = ((round.wrapping_mul(73)) & 0xff) as u8;
+        let b = ((round.wrapping_mul(197)) & 0xff) as u8;
+        h.write_u8(y_of(r, g, b));
+        let rgb64 = [
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        ];
+        let rgb32 = [
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+        ];
+        h.write_f64(rec709(rgb64));
+        h.write_f64(bt601(rgb64));
+        h.write_f32(rec709_f32(rgb32));
+        h.write_f32(bt601_f32(rgb32));
+    }
+
+    let ck = content_key(&[b"scrim-math", b"m1", &h.finish().to_le_bytes()]);
+    h.write_str(&ck);
     h.finish()
 }
 
@@ -705,6 +883,9 @@ pub fn diff_files(path_a: &Path, path_b: &Path) -> Result<HashReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scrim_math::bits::{
+        CANONICAL_F32_NAN, CANONICAL_F64_NAN, canonical_f32_bits, canonical_f64_bits,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -813,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_m0_digests_are_stable() {
+    fn golden_m0_and_m1_digests_are_stable() {
         let report = run_suite().unwrap();
         assert_eq!(
             report.cases.get("m0::fnv1a_le_u64"),
@@ -827,7 +1008,19 @@ mod tests {
             report.cases.get("m0::xoshiro256ss_10k"),
             Some(&0x9b5b_4f91_a4ec_b1e6)
         );
-        assert_eq!(report.aggregate_hash, 0x4f6d_b025_146d_1807);
+        assert_eq!(
+            report.cases.get("m1::dmath_transcendentals_100k"),
+            Some(&0x41bd_1558_1265_adcc)
+        );
+        assert_eq!(
+            report.cases.get("m1::rng_stats_colour_20k"),
+            Some(&0x6286_3b03_9f30_060c)
+        );
+        assert_eq!(
+            report.cases.get("m1::spatial_transforms_20k"),
+            Some(&0x193d_59a3_d62d_a2a2)
+        );
+        assert_eq!(report.aggregate_hash, 0x5e93_7dd0_6345_35ca);
     }
 
     #[test]
@@ -944,12 +1137,13 @@ mod tests {
         );
 
         // Unsorted keys rejected by canonical equality check.
+        let mut small_cases = BTreeMap::new();
+        small_cases.insert("case_a".to_string(), 0x1111_2222_3333_4444);
+        small_cases.insert("case_b".to_string(), 0x5555_6666_7777_8888);
+        let small = HashReport::from_cases(SUITE_NAME, small_cases).unwrap();
         let unsorted = format!(
-            "{{\n  \"suite\": \"{SUITE_NAME}\",\n  \"schema_version\": 1,\n  \"aggregate_hash\": \"{:016x}\",\n  \"cases\": {{\n    \"m0::fnv1a_le_u64\": \"{:016x}\",\n    \"m0::ieee754_canonical_floats\": \"{:016x}\",\n    \"m0::xoshiro256ss_10k\": \"{:016x}\"\n  }}\n}}\n",
-            valid.aggregate_hash,
-            valid.cases["m0::fnv1a_le_u64"],
-            valid.cases["m0::ieee754_canonical_floats"],
-            valid.cases["m0::xoshiro256ss_10k"],
+            "{{\n  \"suite\": \"{SUITE_NAME}\",\n  \"schema_version\": 1,\n  \"aggregate_hash\": \"{:016x}\",\n  \"cases\": {{\n    \"case_a\": \"1111222233334444\",\n    \"case_b\": \"5555666677778888\"\n  }}\n}}\n",
+            small.aggregate_hash,
         );
         assert!(
             HashReport::parse_canonical_json(&unsorted)
