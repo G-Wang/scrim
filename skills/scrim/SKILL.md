@@ -1,6 +1,6 @@
 ---
 name: scrim
-description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, navigation, and skeletal animation, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-nav`, `scrim-anim`, `scrim-render`).
+description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, navigation, skeletal animation, and spatial chunk streaming, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-nav`, `scrim-anim`, `scrim-stream`, `scrim-render`).
 ---
 
 # Scrim — Agent Skill (v2)
@@ -47,6 +47,7 @@ scrim-math = { path = "/path/to/scrim/crates/scrim-math" }
 scrim-physics = { path = "/path/to/scrim/crates/scrim-physics" } # Optional: deterministic 3D rigid bodies, character controller, spatial queries
 scrim-nav = { path = "/path/to/scrim/crates/scrim-nav" }         # Optional: deterministic 3D navmesh builder, A* + funnel pathfinding, obstacles & crowd avoidance
 scrim-anim = { path = "/path/to/scrim/crates/scrim-anim" }       # Optional: deterministic 3D skeletal animation, blending, IK, springs & motion telemetry
+scrim-stream = { path = "/path/to/scrim/crates/scrim-stream" }   # Optional: deterministic spatial chunk streaming, hysteresis rings, commit/memory budgets & QA telemetry
 scrim-render = { path = "/path/to/scrim/crates/scrim-render" }   # Optional: 3D Render IR, headless PBR clip capture, visual invariants
 serde_json = "1"
 
@@ -522,7 +523,22 @@ To enable skeletal animation in a CLI/scenario game, add `&scrim_anim::PLUGIN` t
   - `name = "anim::max_foot_slide"`, `params = { max = 0.5 }` — fails if `steps == 0`, `foot_slide_samples == 0` (needs `>= 2` stepped ticks), or historical `peak_foot_slide > max` m/s.
   - `name = "anim::no_ik_stretch"`, `params = { max = 0.005 }` — fails if `steps == 0`, 0 active weighted (`weight > 0`) IK solves exist, or historical `peak_ik_stretch > max` m.
 
-## 10. Error Code Recovery Table
+## 10. Deterministic Spatial Chunk Streaming (`scrim-stream`)
+
+To enable chunk streaming in a CLI/scenario game, add `&scrim_stream::PLUGIN` to `Game::plugins` **and** include `"stream"` in `game.toml`'s `plugins = ["stream", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_stream::PLUGIN)`):
+
+- **Opaque `"stream::state"` store (`StreamStore`):** Wraps a clean-room `ChunkStreamer` with zero OS threads or wall clocks. Deterministic loader systems (scheduled `before = ["stream::step"]` or `after = ["stream::step"]` with `.writes_opaque::<StreamStore>()`) drain `ctx.opaque_mut::<StreamStore>()?.take_pending_requests()` and deliver payloads via `complete_load(req.cell, req.generation, bytes, payload)` (stale generations after cancellation/reload are dropped cleanly). Full resident payloads, pending load requests, budgeted commit queues, and thrash history serialize automatically in `Sim::snapshot()` / `Sim::hash()`.
+- **Components & Resources:**
+  - `StreamAnchor` (`enabled`, `velocity`, `radius_scale` `[0.1..=4.0]`) paired with `Transform` (must carry finite pose, unit `Transform::scale == Vec3::ONE`, and non-zero `rotation`; missing `Transform` fails with `E-STREAM`). Multiple active anchors are supported simultaneously.
+  - `StreamConfig` (`cell_size_m`, `visible_radius_m <= prefetch_radius_m < evict_radius_m`, `velocity_lookahead_s`, `max_resident_bytes`, `max_commit_bytes_per_tick`, `max_inflight`, `thrash_window_ticks`). Changing `cell_size_m` while cells, queued loads, or thrash history exist fails loudly with `E-STREAM` — call `drain_all()` first.
+  - `StreamTelemetry` (`steps`, `active_anchors`, `ready_cells`, `loading_cells`, `pending_commits`, `resident_bytes`, `peak_resident_bytes`, `last_commit_bytes`, `peak_commit_bytes`, `total_requests`, `total_commits`, `total_evictions`, `total_cancellations`, `hitch_count`, `popin_count`, `thrash_count`, `mem_violations`, `has_popin`, `min_missing_dist_m`, `worst_popin_tick`), `StreamEvent` (`LoadRequested | Committed | Evicted | Cancelled | PopIn | Hitch | Thrash | MemoryBudgetExceeded`), and standalone `StreamQaRecorder` (`W-STREAM-HITCH`, `W-STREAM-POPIN`, `W-STREAM-MEM`, `W-STREAM-THRASH`, plus `check_drain` leak detection).
+- **Built-in scenario assertions (`[[sim.assert]]`):**
+  - `name = "stream::no_hitch"`, `params = {}` — fails if `steps == 0`, `active_anchors == 0`, `total_commits == 0`, or `hitch_count > 0`.
+  - `name = "stream::no_popin"`, `params = {}` — fails if `steps == 0`, `active_anchors == 0`, or `popin_count > 0`.
+  - `name = "stream::no_thrash"`, `params = {}` — fails if `steps == 0`, `active_anchors == 0`, or `thrash_count > 0`.
+  - `name = "stream::within_memory_budget"`, `params = {}` — fails if `steps == 0`, `active_anchors == 0`, `total_commits == 0`, `mem_violations > 0`, or `peak_resident_bytes > max_resident_bytes`.
+
+## 11. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
 | --- | --- |
@@ -540,6 +556,7 @@ To enable skeletal animation in a CLI/scenario game, add `&scrim_anim::PLUGIN` t
 | `E-PHYSICS` | Invalid physics state (missing `Transform`/`Collider`, `CharacterController` + `RigidBody` conflict, non-unit `Transform::scale`, non-finite/out-of-range pose/config, zero-length quaternion, or invalid spatial query arguments) |
 | `E-NAV` | Invalid navigation state (invalid `NavMesh`/builder geometry, missing `Transform`, non-unit `Transform::scale`, zero-length quaternion, out-of-range `NavAgent`/`NavObstacle`/`NavConfig`, or invalid spatial query arguments) |
 | `E-ANIM` | Invalid animation state (invalid `Skeleton`/`AnimClip`/`AnimLibrary`, missing skeleton/clip/bone/IK-chain ancestry, orphan `AnimTwoBoneIk`/`AnimLookAt`/`AnimSpringBone` without `AnimPlayer`, `apply_root_motion` / world-space IK or look-at / `AnimSpringBone` without `Transform`, non-unit `Transform::scale`, or out-of-range fields/config) |
+| `E-STREAM` | Invalid streaming state (invalid `StreamConfig`/hysteresis rings/ring size cap, `StreamAnchor` without `Transform`, non-unit `Transform::scale`, changing `cell_size_m` while cells, queued loads, or thrash history exist, or invalid `complete_load` payload/declared bytes) |
 | `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |
