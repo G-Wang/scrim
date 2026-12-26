@@ -1,0 +1,21 @@
+[package]
+name = "scrim-math"
+description = "Scrim's bit-exact deterministic math kernel: scalar transcendentals, canonical float bits, FNV-1a hashing, seeded RNG streams, order statistics, luminance, and fixed-order 3D spatial math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Enable `glam/scalar-math` (additive Cargo feature) so all `glam` vector,
+# quaternion, and matrix operations execute identical portable scalar Rust on
+# `x86_64`, `arm64`, and WASM—eliminating SSE2 vs NEON lane-reduction and
+# unconditional NEON FMA (`vfmaq_f32`/`vfmsq_f32`) divergences across the entire
+# workspace. Note: `scalar-math` gives `Vec3A`/`Vec4`/`Quat` 4-byte alignment
+# instead of 16-byte SIMD alignment; GPU buffers always use explicit `#[repr(C)]`
+# POD structs rather than raw `glam` SIMD types.
+[dependencies]
+glam = { version = "0.34.4", default-features = false, features = ["std", "scalar-math", "i32", "u32"] }
+
+[lints]
+workspace = true

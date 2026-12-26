@@ -467,4 +467,96 @@ mod tests {
         assert_eq!(leftovers.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn clippy_disallowed_methods_blocks_banned_math_calls() {
+        let root = workspace_root().expect("workspace root");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "scrim-xtask-clippy-gate-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(dir.clone());
+
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::copy(root.join("clippy.toml"), dir.join("clippy.toml")).unwrap();
+        fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+
+        let math_path = root.join("crates/scrim-math");
+        let manifest = format!(
+            "[package]\nname = \"clippy-gate-probe\"\nversion = \"0.0.1\"\nedition = \"2024\"\n\n[dependencies]\nscrim-math = {{ path = {:?} }}\n",
+            math_path.display().to_string()
+        );
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            r#"
+use scrim_math::glam::{Mat3A, Mat4, Quat, Vec3, Vec3A, Vec4};
+
+pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A, m4: Mat4) -> f32 {
+    let s1 = a.sin();
+    let s2 = a.min(1.0);
+    let s3 = b.mul_add(2.0, 1.0) as f32;
+    let s4 = q.dot(q);
+    let s5 = q.mul_vec3(v3).x;
+    let s6 = v4.lerp_monotonic(v4, 0.5).x;
+    let s7 = v3a.cross(v3a).x;
+    let s8 = m3a.inverse().x_axis.x;
+    let s9 = m4.inverse().x_axis.x;
+    let s10 = v3.rotate_y(0.5).x;
+    s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10
+}
+"#,
+        )
+        .unwrap();
+
+        let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
+            .current_dir(&dir)
+            .args([
+                "clippy",
+                "--offline",
+                "--target-dir",
+                &dir.join("target").to_string_lossy(),
+                "--",
+                "-D",
+                "clippy::disallowed_methods",
+            ])
+            .output()
+            .expect("spawn cargo clippy");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "expected clippy::disallowed_methods to reject banned calls, stderr:\n{stderr}"
+        );
+        for expected in [
+            "use of a disallowed method `f32::sin`",
+            "use of a disallowed method `f32::min`",
+            "use of a disallowed method `f64::mul_add`",
+            "use of a disallowed method `glam::Quat::dot`",
+            "use of a disallowed method `glam::Quat::mul_vec3`",
+            "use of a disallowed method `glam::Vec4::lerp_monotonic`",
+            "use of a disallowed method `glam::Vec3A::cross`",
+            "use of a disallowed method `glam::Mat3A::inverse`",
+            "use of a disallowed method `glam::Mat4::inverse`",
+            "use of a disallowed method `glam::Vec3::rotate_y`",
+        ] {
+            assert!(
+                stderr.contains(expected),
+                "missing expected clippy diagnostic `{expected}` in stderr:\n{stderr}"
+            );
+        }
+    }
 }
