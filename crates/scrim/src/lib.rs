@@ -30,7 +30,7 @@ pub use scrim_math;
 use scrim_core::Value;
 use std::process::ExitCode;
 
-/// Executes `args` (excluding argv[0]) against `game` in-process, returning
+/// Executes `args` (excluding `argv[0]`) against `game` in-process, returning
 /// structured JSON or a prescriptive [`scrim_core::Error`].
 ///
 /// Never touches process globals and never calls `std::process::exit`.
@@ -39,7 +39,7 @@ pub fn exec(game: &Game, args: &[String]) -> CmdResult {
     exec_with(&mut host, args)
 }
 
-/// Executes `args` (excluding argv[0]) against an existing [`Host`], reusing
+/// Executes `args` (excluding `argv[0]`) against an existing [`Host`], reusing
 /// its per-host runner build cache across multiple invocations.
 pub fn exec_with(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     dispatch(host, args)

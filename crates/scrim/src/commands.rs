@@ -108,7 +108,7 @@ pub const API: &[(&str, &str)] = &[
     ),
 ];
 
-/// Dispatches `args` against `host` (`args` excludes argv[0]).
+/// Dispatches `args` against `host` (`args` excludes `argv[0]`).
 pub fn dispatch(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let Some((cmd, rest)) = args.split_first() else {
         return cmd_help(host, &[]);

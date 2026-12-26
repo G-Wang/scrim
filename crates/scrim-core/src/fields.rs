@@ -1,5 +1,5 @@
 //! Reflected field codecs for math types (`glam`, `scrim-math`), fixed arrays,
-//! growable `Vec<T>`, `Option<T>`, and [`reflect_enum!`].
+//! growable `Vec<T>`, `Option<T>`, and [`crate::reflect_enum!`].
 //!
 //! - Vectors and quaternions serialize as JSON arrays (`[x, y, z]`, `[x, y, z, w]`).
 //! - `Mat3` and `Mat4` serialize as 9- and 16-element column-major JSON arrays.

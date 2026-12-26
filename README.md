@@ -1,59 +1,166 @@
 # Scrim
 
+[![CI](https://github.com/G-Wang/scrim/actions/workflows/ci.yml/badge.svg)](https://github.com/G-Wang/scrim/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust 1.100.0](https://img.shields.io/badge/rust-1.100.0-orange.svg)](rust-toolchain.toml)
+
 **A bit-exact, cross-architecture deterministic simulation engine in Rust — built for coding agents, not humans.**
 
 > *Scrim* (n.): in theater, a translucent screen that separates the visible illusion from the machinery behind it; in games, a practice run.
 
-Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule rule, replay, diff, fuzz shrinker, and headless frame capture into a tight, machine-inspectable CLI loop designed for autonomous coding agents.
+> [!NOTE]
+> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/fuzzing core, agent CLI, and headless 3D PBR visual verification stack are implemented and CI-verified on every PR. Physics, navmesh, animation, audio, and UI crates are planned next; public APIs may change before `1.0`.
+
+Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
 ## Why Scrim?
 
-Most game engines are designed around GUI editors, visual inspectors, and human intuition. Coding agents work best with the opposite:
-- **Bit-exact cross-arch determinism:** identical simulation hashes on `x86_64` and `arm64`, enforced in CI on every PR.
-- **Closed-loop headless verification:** run thousands of ticks, assert domain invariants (failing loudly on zero samples), shrink failing fuzz seeds automatically, and capture headless Vulkan frames without a hardware GPU.
-- **Machine-readable introspection:** structured descriptions of every component, resource, command, event, and schedule edge — no guessing string keys or editor metadata.
-- **Prescriptive diagnostics:** stable error codes (`E-*` / `W-*`) that tell an agent exactly what failed and how to fix it.
+Most game engines optimize for GUI editors, visual node graphs, and manual playtesting. Coding agents work best with the opposite:
 
-## Organic Milestone Roadmap
+- **Bit-exact cross-architecture determinism:** Identical simulation hashes on `x86_64` and `arm64` — and between `dev` and `release` builds — verified on every pull request (`clippy.toml` bans platform `libm`, `mul_add`, native float `min`/`max`/`clamp`, and lane-divergent SIMD reductions).
+- **Closed-loop headless & visual verification:** Run thousands of fixed-timestep ticks, assert domain and 3D visual invariants (failing loudly on zero samples or zero matched entities), automatically shrink failing fuzz seeds via `ddmin`, and render headless Vulkan frames via Mesa Lavapipe without a hardware GPU.
+- **Zero-guess introspection:** Query every component, resource, event, command, numeric `[lo..=hi]` range, unit, system access rule, schedule edge, and CLI verb as structured JSON (`describe --game game.toml`).
+- **Prescriptive diagnostics:** Stable `E-*` error codes identify the exact offending path, tick, and valid fix. Every workspace crate enforces `#![forbid(unsafe_code)]` and zero process-wide or thread-local mutable globals.
 
-Scrim is being built cleanly from commit #1 in small, verified milestones:
+## Agent Closed-Loop Architecture
 
-| Milestone | Scope | Verification Gate | Status |
-| --- | --- | --- | --- |
-| **M0** | Workspace foundation, `xtask`, clean-room gate, cross-arch CI, devcontainer | `cargo xtask verify` + x86-64/ARM64 hash diff | Done |
-| **M1** | `scrim-math`: deterministic math kernel + SIMD/libm clippy bans | 150k-op cross-arch bit-exact digest | Done |
-| **M2** | `scrim-core`: ECS, `reflect!`, TOML schedule DAG, snapshots, replay, invariants, `ddmin` shrinker | Standalone tests + 10k-tick cross-arch fuzz parity | Done |
-| **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
-| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe clip capture + procedural sandbox | Headless visual closed-loop fix in CI without a GPU | Done |
-| **M5–M6** | Clean-room physics, navmesh, animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
+```mermaid
+flowchart LR
+    Agent["Coding Agent / CLI"] --> Describe["describe --game game.toml (JSON Schema)"]
+    Agent --> Sim["scrim-core Sim (x86_64 == arm64)"]
+    Sim --> Verify["test / diff / fuzz + ddmin shrinker"]
+    Sim -->|"&Sim read-only"| IR["scrim-render Render IR (ir_hash + AABBs)"]
+    IR --> Inspect["inspect (CPU-only geometry JSON)"]
+    IR --> Clip["clip (Headless wgpu PBR + VisualCheck)"]
+    Clip --> ImgDiff["img-diff (PSNR / MAE / Heatmap)"]
+    Verify -->|"JSON E-* diagnostics"| Agent
+    Inspect -->|"JSON bboxes"| Agent
+    Clip -->|"JSON E-INVARIANT + PNG sheet"| Agent
+```
+
+## What Agent Output Looks Like
+
+Running `scrim-sandbox clip` on a scenario with planted visual bugs (`examples/sandbox/scenarios/visual_bugs.toml`):
+
+```bash
+cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/visual_bugs.toml \
+  --at 0,60 --width 240 --height 135 --backend software \
+  --out .scrim-out/visual-bugs.png \
+  --check grounded:rover_0:0.0:0.05 \
+  --check no_overlap:rover_0:beacon_pillar:0.0
+```
+
+still writes the contact sheet for inspection, exits non-zero, and emits structured JSON pinning down the exact tick, instance, and geometry violation (abbreviated for readability; full output also includes `adapter`, `frames`, `max_tick`, and `viewport`):
+
+```json
+{
+  "ok": false,
+  "code": "E-INVARIANT",
+  "scenario": "examples/sandbox/scenarios/visual_bugs.toml",
+  "seed": 7,
+  "sim_hash": "77fbb4c348f05acd",
+  "contact_sheet": { "path": ".scrim-out/visual-bugs.png", "width": 502, "height": 165 },
+  "checks": [
+    {
+      "spec": "grounded:rover_0:0.0:0.05",
+      "passed": false,
+      "first_failed_tick": 0,
+      "detail": "tick 0: instance \"rover_0\" (id=100) is floating 0.8500m above ground_y=0.000 (world_aabb.min.y=0.8500, max_gap=0.0500)"
+    },
+    {
+      "spec": "no_overlap:rover_0:beacon_pillar:0.0",
+      "passed": false,
+      "first_failed_tick": 0,
+      "detail": "tick 0: \"rover_0\" (id=100, aabb=[-0.36,0.85,-0.86]..[1.58,1.65,1.31]) overlaps \"beacon_pillar\" (id=2, aabb=[-0.75,0.00,-0.75]..[0.75,3.20,0.75]) with margin=0.0000"
+    }
+  ]
+}
+```
+
+## Crate Map
+
+| Crate / Path | Role | Key Guarantees |
+| --- | --- | --- |
+| [`crates/scrim-math`](crates/scrim-math) | Deterministic scalar transcendentals (`dmath`), canonical float bits, FNV-1a hashing, seeded RNG streams, 3D spatial math (`glam/scalar-math`) | `#![forbid(unsafe_code)]`, bit-exact `x86_64 == arm64` |
+| [`crates/scrim-core`](crates/scrim-core) | `reflect!` / `reflect_enum!`, sparse-set ECS, windowed events, TOML schedule DAG, atomic snapshots, structural diff, invariants, `ddmin` monkey fuzzer | Zero GPU/window deps, zero globals, DoS-safe `DecodeLimits` |
+| [`crates/scrim`](crates/scrim) | Agent-first JSON CLI (`help`, `describe`, `run`, `test`, `replay`, `diff`, `fuzz`), `Game` host, bare `scrim` runner delegation via `game.toml` | Zero globals, symlink/path-traversal safe |
+| [`crates/scrim-render`](crates/scrim-render) | Typed Rust Render IR, deterministic procedural meshes, headless `wgpu` PBR + 3×3 PCF shadows + analytic sky IBL, PNG/contact sheets, `VisualCheck`, `render_verbs!` | Optional `gpu` and `cli` features (CPU-only IR/inspect build supported) |
+| [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
+| [`examples/outside`](examples/outside) | Standalone out-of-tree Cargo workspace (`outpost-scrim`) excluded from root workspace | Proves external games build, lint, and delegate cleanly |
+| [`xtask`](xtask) | Unified workspace gate (`verify`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + cross-arch canonical digest diffing |
 
 ## Quickstart
 
-Requires Rust `1.100.0` (pinned in `rust-toolchain.toml`).
+### Prerequisites
+
+- **Rust `1.100.0`** (automatically picked up by `rustup` via [`rust-toolchain.toml`](rust-toolchain.toml), with `rustfmt` and `clippy`).
+- **Headless 3D tests on Linux (no hardware GPU needed):** install Mesa Lavapipe software Vulkan:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+  ```
+  Or open the repository in the preconfigured [`.devcontainer/`](.devcontainer) (Rust `1.100.0` + Lavapipe preinstalled). On **macOS / Windows**, pass `--backend auto` to `clip` to use Metal / DX12 / Vulkan.
+- **First build note:** The initial cold compile linking `scrim-render` (`wgpu`/`naga`/`ash` at `opt-level = 3`) takes ~2 minutes; subsequent incremental builds and Lavapipe captures take ~1 second.
+
+### Run Verification & Examples
 
 ```bash
-# Run all workspace checks (clean-room scan, fmt, clippy --locked, tests --locked, determinism self-check)
+# 1. Full workspace verification (ip-check, fmt, clippy, rustdoc -D warnings, tests, determinism self-check)
 cargo xtask verify
 
-# Run clean-room scan (optionally with a local gitignored denylist file)
-cargo xtask ip-check
+# 2. Run the 3D courtyard sandbox determinism suite (30Hz/60Hz, serial/parallel, replay, snapshot)
+cargo run --locked -p scrim-sandbox -- test examples/sandbox/scenarios/courtyard.toml
 
-# Emit canonical determinism hashes for this host architecture and diff two runs
-cargo xtask hash --out hashes.json
-cargo xtask hash-diff hashes.json hashes.json
+# 3. Capture a headless 3D contact sheet and verify 9 visual invariants (writes into gitignored .scrim-out/)
+cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
+  --frames 4 --width 320 --height 180 --cols 2 --backend software \
+  --out .scrim-out/courtyard.png \
+  --inspect-out .scrim-out/courtyard-inspect.json \
+  --check not_blank \
+  --check motion \
+  --check visible:rover_0:0.5:unclipped \
+  --check visible:rover_1:0.25:unclipped \
+  --check visible:beacon_pillar:0.5:unclipped \
+  --check grounded:rover*:0.0:0.02 \
+  --check no_overlap:rover_0:beacon_pillar:0.1 \
+  --check no_overlap:rover_0:rover_1:0.1 \
+  --check no_overlap:rover_0:energy_shield:0.1
 
-# Capture a headless 3D contact sheet and verify visual invariants on Lavapipe (no hardware GPU needed)
-cargo run -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
-  --frames 4 --width 320 --height 180 --cols 2 --backend software --out courtyard.png \
-  --check not_blank --check motion --check visible:rover_0:0.5:unclipped --check grounded:rover_0:0.0:0.02
+# 4. Run the standalone out-of-tree workspace tests & bare scrim CLI delegation
+cargo test --manifest-path examples/outside/Cargo.toml --locked
+cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml
+
+# 5. Emit canonical cross-architecture determinism hashes
+cargo xtask hash --out .scrim-out/hashes.json
 ```
+
+### For Coding Agents
+
+Start by reading [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — a self-contained engineering manual covering workspace templates, `reflect!`, `Ctx`/`scrim-math` APIs, declarative TOML scenarios, `scrim-render` scene extraction, `--check` visual invariant syntax, and `E-*` error recovery. Always run `describe --game <path/to/game.toml>` before editing scenarios or systems.
+
+## Milestone Roadmap
+
+Scrim is developed incrementally in clean, verified pull requests:
+
+| Milestone | Scope | Verification Gate | Status |
+| --- | --- | --- | --- |
+| **M0** | Workspace foundation, `xtask`, clean-room gate, cross-arch CI, devcontainer | `cargo xtask verify` + `x86_64`/`arm64` hash diff | Done |
+| **M1** | `scrim-math`: deterministic math kernel + SIMD/libm clippy bans | 150k-op cross-arch bit-exact digest | Done |
+| **M2** | `scrim-core`: ECS, `reflect!`, TOML schedule DAG, snapshots, replay, invariants, `ddmin` shrinker | Standalone tests + 10k-tick cross-arch fuzz parity | Done |
+| **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
+| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe/GPU PBR + visual invariants + 3D sandbox | Headless visual closed-loop fix in CI + real-GPU parity verification | Done |
+| **M5–M6** | Clean-room physics, navmesh, animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
 
 ## Documentation
 
-- [`AGENTS.md`](AGENTS.md) — Engineering contract and verification workflow for coding agents.
-- [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` boundary, and core invariants.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching, PR proof requirements, and adversarial review gate.
-- [`THIRD_PARTY.md`](THIRD_PARTY.md) — Third-party algorithms and license notices.
+- [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
+- [`AGENTS.md`](AGENTS.md) — Repository engineering contract and verification workflow.
+- [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` isolation, and error codes.
+- [`examples/sandbox/README.md`](examples/sandbox/README.md) — 3D courtyard sandbox and visual CLI walkthrough.
+- [`examples/outside/README.md`](examples/outside/README.md) — Standalone out-of-tree game workspace example.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching rules, adversarial review gate, and CI checks.
+- [`SECURITY.md`](SECURITY.md) — Security boundaries and private vulnerability reporting.
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history.
+- [`THIRD_PARTY.md`](THIRD_PARTY.md) — Clean-room published algorithms and license notices.
 
 ## License
 

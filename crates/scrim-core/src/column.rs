@@ -36,9 +36,9 @@ impl<T> Default for Column<T> {
     }
 }
 
-/// Mutable handle to a component that stamps the row's change ID upon [`DerefMut`].
+/// Mutable handle to a component that stamps the row's change ID upon [`std::ops::DerefMut`].
 ///
-/// Simply obtaining a `Mut<'_, T>` and reading through [`Deref`] does **not**
+/// Simply obtaining a `Mut<'_, T>` and reading through [`std::ops::Deref`] does **not**
 /// stamp the component as changed.
 pub struct Mut<'a, T> {
     value: &'a mut T,

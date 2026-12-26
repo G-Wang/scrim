@@ -11,7 +11,7 @@
 //! - [`mesh`]: Deterministic procedural 3D meshes (`Cube`, `Sphere`, `Cylinder`,
 //!   `Capsule`, `Plane`) computed via `scrim-math::dmath` so vertices and AABBs
 //!   match bit-for-bit across `x86_64` and `arm64`.
-//! - [`renderer`] (enabled by default feature `gpu`): Headless offscreen
+//! - `renderer` (enabled by default feature `gpu`): Headless offscreen
 //!   `wgpu` PBR + 3x3 PCF shadow + sky/fog renderer with zero window/display
 //!   server requirements and zero process-wide mutable globals.
 //! - [`image`]: Tightly-packed RGBA8 [`RenderedImage`], pure-Rust PNG I/O,
@@ -53,7 +53,7 @@ pub use invariants::{
 pub use ir::{
     Camera, DirectionalLight, Environment, ExtractFn, Frame, Instance, MAX_CUSTOM_MESHES,
     MAX_INSTANCES, MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, Material, PointLight, Primitive,
-    ProjectedInstance, SceneExtractor, render_err,
+    ProjectedInstance, SceneExtractor, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, build_capsule, build_cube,

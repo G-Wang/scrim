@@ -4,7 +4,7 @@
 //! Each event store cleanly separates two concerns:
 //! - **Simulation window** (the last two ticks: `floor.saturating_sub(tick) < 2`):
 //!   the sole state readable by simulation systems, serialized into every
-//!   snapshot and mixed into [`Events::hash_into`].
+//!   snapshot and mixed into `Events::hash_into`.
 //! - **Presentation tail** (older events plus send times and cross-type world
 //!   order numbers): kept strictly for live [`EventCursor`] readers, carried in
 //!   an unhashed snapshot trailer so presentation fade windows never alter

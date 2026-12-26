@@ -12,7 +12,7 @@ Scrim is built organically in small, self-contained, thoroughly tested pull requ
 
 ## Adversarial Review Gate
 
-For every PR commit and medium-to-large unit of work, run an isolated adversarial reviewer pass (fresh context, `pro`-tier model when using agents) focused on breaking:
+For every PR and medium-to-large unit of work, run an isolated adversarial review pass (fresh context — human reviewer or frontier-model coding agent) focused on breaking:
 - Cross-arch determinism (`x86_64` vs. `arm64`, `dev` vs. `release`, float edge cases, unordered iteration, hidden globals)
 - API clarity and anti-hallucination guardrails for coding agents
 - Edge cases, error handling, and missing negative tests
@@ -26,9 +26,13 @@ Resolve all `P0`/`P1` findings before requesting merge.
 cargo xtask verify
 ```
 
-CI enforces these checks on every pull request:
+This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, and a determinism hash self-check.
+
+CI enforces these 7 checks on every pull request:
 - `Check, lint & test (x86_64)`
 - `Determinism (x86_64)`
 - `Determinism (arm64)`
 - `Cross-arch bit-exact hash diff (x86_64 == arm64)`
 - `Supply-chain & license check (cargo-deny)`
+- `Out-of-tree game workspace (examples/outside)`
+- `Headless visual closed-loop smoke (Lavapipe)`

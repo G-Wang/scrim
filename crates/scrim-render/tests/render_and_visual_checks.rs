@@ -1509,3 +1509,266 @@ fn lavapipe_primitive_cache_hits_at_capacity_and_evicts_cleanly_on_miss() {
     assert!(!img_c.metrics().is_blank);
     assert_ne!(img_c, img_a);
 }
+
+#[test]
+fn srgb_material_helpers_convert_deterministically_and_preserve_invalid_inputs() {
+    use scrim_render::srgb_to_linear_channel;
+
+    // Exact endpoints, -0.0 canonicalization, and linear segment boundary.
+    assert_eq!(srgb_to_linear_channel(0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(srgb_to_linear_channel(-0.0).to_bits(), 0.0_f32.to_bits());
+    assert!((srgb_to_linear_channel(1.0) - 1.0).abs() < 1e-6);
+    assert!((srgb_to_linear_channel(0.04045) - (0.04045 / 12.92)).abs() < 1e-7);
+    assert!(srgb_to_linear_channel(0.04046) > srgb_to_linear_channel(0.04045));
+    // Mid-gray sRGB 0.5 maps to ~0.214 linear light (darker than naive linear 0.5).
+    let mid = srgb_to_linear_channel(0.5);
+    assert!((mid - 0.214_041_14).abs() < 1e-4, "mid={mid}");
+
+    // Monotonicity across [0, 1].
+    let mut prev = -1.0_f32;
+    for i in 0..=100 {
+        let lin = srgb_to_linear_channel((i as f32) / 100.0);
+        assert!(lin >= prev && (0.0..=1.0).contains(&lin));
+        prev = lin;
+    }
+
+    let matte = Material::matte_srgb(0.92, 0.34, 0.14, 0.40);
+    matte.validate("matte_srgb").expect("valid matte_srgb");
+    assert_eq!(matte.metallic, 0.0);
+    assert!(matte.albedo[0] > matte.albedo[1] && matte.albedo[1] > matte.albedo[2]);
+
+    let metal = Material::metal_srgb(0.80, 0.85, 0.92, 0.22);
+    metal.validate("metal_srgb").expect("valid metal_srgb");
+    assert_eq!(metal.metallic, 0.85);
+
+    // Out-of-range and NaN inputs must NOT be silently clamped; validate() must reject them.
+    for bad in [
+        Material::matte_srgb(-0.1, 0.5, 0.5, 0.4),
+        Material::matte_srgb(0.5, 1.2, 0.5, 0.4),
+        Material::metal_srgb(f32::NAN, 0.5, 0.5, 0.2),
+        Material::metal_srgb(f32::INFINITY, 0.5, 0.5, 0.2),
+    ] {
+        assert_eq!(bad.validate("bad_srgb").unwrap_err().code, "E-RENDER");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn lavapipe_metallic_specular_ibl_reflects_sky_and_respects_zero_ambient() {
+    let mut renderer = Renderer::new(RenderConfig {
+        width: 96,
+        height: 96,
+        shadow_size: 128,
+        backend: BackendPref::Software,
+    })
+    .expect("Lavapipe renderer");
+
+    let mut frame = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.0, 3.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 50.0,
+        },
+        environment: Environment {
+            sky_top: [0.2, 0.5, 1.0],
+            sky_horizon: [0.6, 0.8, 1.0],
+            ground_color: [0.1, 0.1, 0.1],
+            ambient_intensity: 0.0,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_density: 0.0,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.0,
+            casts_shadow: false,
+        },
+        instances: vec![Instance::new(
+            1,
+            "chrome_orb",
+            Primitive::sphere(1.0),
+            Vec3::ZERO,
+            Material::metal_srgb(0.95, 0.95, 0.98, 0.12),
+        )],
+        ..Frame::default()
+    };
+
+    // With ambient_intensity == 0 and sun.intensity == 0, center pixel of the sphere must be pure black (zero leak).
+    let dark = renderer.render(&frame).expect("render unlit metal");
+    let c_dark = dark.pixel(48, 48).expect("center pixel in bounds");
+    assert_eq!(
+        [c_dark[0], c_dark[1], c_dark[2]],
+        [0, 0, 0],
+        "zero ambient + zero sun must have zero specular IBL leak, got {c_dark:?}"
+    );
+
+    // Turning on sky ambient must light the metallic sphere via analytic sky specular reflection.
+    frame.environment.ambient_intensity = 0.65;
+    let lit = renderer.render(&frame).expect("render sky-lit metal");
+    let c_lit = lit.pixel(48, 48).expect("center pixel in bounds");
+    assert!(
+        c_lit[2] > 60 && c_lit[2] >= c_lit[0],
+        "polished metal under blue sky ambient should reflect bright cool sky, got {c_lit:?}"
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hdr_fog() {
+    let mut renderer = Renderer::new(RenderConfig {
+        width: 96,
+        height: 96,
+        shadow_size: 128,
+        backend: BackendPref::Software,
+    })
+    .expect("Lavapipe renderer");
+
+    // 1. Backlit grazing surface (`n_dot_l = -0.04 < 0`) with `sun.casts_shadow = false`,
+    //    `sun.intensity = 3.0`: must stay completely dark both at `ambient_intensity = 0.0`
+    //    AND at `ambient_intensity = 0.5` with black sky (proving both gates block `sun_ibl`).
+    let mut backlit = Frame {
+        camera: Camera {
+            eye: Vec3::new(10.0, 0.4, 0.0),
+            target: Vec3::new(0.0, 0.0, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 35.0,
+            near: 0.1,
+            far: 100.0,
+        },
+        environment: Environment {
+            sky_top: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_color: [0.0, 0.0, 0.0],
+            ambient_intensity: 0.0,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_density: 0.0,
+        },
+        sun: DirectionalLight {
+            // Rays travel slightly UPWARD (+Y) so `to_sun = -direction` points slightly BELOW horizon (-Y).
+            direction: Vec3::new(0.999, 0.04, 0.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 3.0,
+            casts_shadow: false,
+        },
+        instances: vec![
+            Instance::new(
+                1,
+                "grazing_quad",
+                Primitive::plane(8.0, 8.0),
+                Vec3::ZERO,
+                Material::metal(0.95, 0.95, 0.95, 0.04),
+            )
+            .with_cast_shadow(false),
+        ],
+        ..Frame::default()
+    };
+    for amb in [0.0_f32, 0.5_f32] {
+        backlit.environment.ambient_intensity = amb;
+        let backlit_img = renderer.render(&backlit).expect("render backlit quad");
+        let center_backlit = backlit_img.pixel(48, 48).expect("center pixel");
+        assert_eq!(
+            [center_backlit[0], center_backlit[1], center_backlit[2]],
+            [0, 0, 0],
+            "backlit grazing unshadowed surface (ambient={amb}) must not leak sun_ibl, got {center_backlit:?}"
+        );
+    }
+
+    // 2. Extreme `Instance::scale` on ALL axes (including camera-facing +Z normal):
+    //    - `1e23` scale -> `inv_scale = 1e-23` -> `dot(n_raw, n_raw)` underflows f32 to 0.0
+    //    - `1e-23` scale -> `inv_scale = 1e23` -> `dot(n_raw, n_raw)` overflows f32 to +inf
+    //    Both must render clean warm shading with zero NaN normal corruption.
+    for (half, scale) in [(1e-23_f32, 1e23_f32), (1e23_f32, 1e-23_f32)] {
+        let extreme_scale = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, 4.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 100.0,
+            },
+            environment: Environment {
+                sky_top: [0.4, 0.6, 0.9],
+                sky_horizon: [0.6, 0.7, 0.8],
+                ground_color: [0.2, 0.2, 0.2],
+                ambient_intensity: 0.8,
+                fog_color: [0.0, 0.0, 0.0],
+                fog_density: 0.0,
+            },
+            sun: DirectionalLight {
+                direction: Vec3::new(0.0, -0.3, -1.0),
+                color: [1.0, 0.95, 0.9],
+                intensity: 2.5,
+                casts_shadow: false,
+            },
+            instances: vec![
+                Instance::new(
+                    1,
+                    "unit_world_cube",
+                    Primitive::cube(half, half, half),
+                    Vec3::ZERO,
+                    Material::matte(0.85, 0.35, 0.20, 0.5),
+                )
+                .with_scale(Vec3::splat(scale))
+                .with_cast_shadow(false),
+            ],
+            ..Frame::default()
+        };
+        let scale_img = renderer
+            .render(&extreme_scale)
+            .expect("render extreme scale without NaN normals");
+        let c_scale = scale_img.pixel(48, 48).expect("center pixel");
+        assert!(
+            c_scale[0] > 80 && c_scale[0] > c_scale[2],
+            "extreme-scale (scale={scale:e}) front face should shade warm red-orange, got {c_scale:?}"
+        );
+    }
+
+    // 3. Extreme HDR sun intensity + heavy distance fog must converge cleanly to fog color (no Inf*0 NaN).
+    let extreme_fog = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.0, 12.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 100.0,
+        },
+        environment: Environment {
+            sky_top: [0.1, 0.2, 0.4],
+            sky_horizon: [0.2, 0.3, 0.5],
+            ground_color: [0.1, 0.1, 0.1],
+            ambient_intensity: 0.5,
+            fog_color: [0.15, 0.35, 0.65],
+            fog_density: 10.0,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 1e38,
+            casts_shadow: false,
+        },
+        instances: vec![
+            Instance::new(
+                1,
+                "fog_box",
+                Primitive::cube(4.0, 4.0, 1.0),
+                Vec3::ZERO,
+                Material::matte(0.9, 0.9, 0.9, 0.5),
+            )
+            .with_cast_shadow(false),
+        ],
+        ..Frame::default()
+    };
+    let fog_img = renderer
+        .render(&extreme_fog)
+        .expect("render extreme HDR + dense fog");
+    let c_fog = fog_img.pixel(48, 48).expect("center pixel");
+    assert!(
+        c_fog[2] > c_fog[1] && c_fog[1] > c_fog[0] && c_fog[2] > 120,
+        "dense blue fog over 1e38 HDR surface must converge cleanly to blue fog color, got {c_fog:?}"
+    );
+}

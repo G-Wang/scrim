@@ -326,8 +326,27 @@ impl Default for Material {
     }
 }
 
+/// Converts a single sRGB channel in `[0.0, 1.0]` to linear light using
+/// [`scrim_math::dmath::powf`] for bit-exact cross-architecture parity.
+///
+/// Non-finite or out-of-range inputs are preserved unchanged so
+/// [`Material::validate`] rejects invalid colors loudly.
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+        return c;
+    }
+    if c == 0.0 {
+        return 0.0;
+    }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        dmath::clamp(dmath::powf((c + 0.055) / 1.055, 2.4), 0.0, 1.0)
+    }
+}
+
 impl Material {
-    /// Convenience constructor for a matte/dielectric PBR material.
+    /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
             albedo: [r, g, b, 1.0],
@@ -338,7 +357,18 @@ impl Material {
         }
     }
 
-    /// Convenience constructor for a metallic PBR material.
+    /// Convenience constructor for a matte/dielectric PBR material from perceptual
+    /// sRGB `[0.0, 1.0]` channels (converted deterministically to linear light).
+    pub fn matte_srgb(r: f32, g: f32, b: f32, roughness: f32) -> Self {
+        Self::matte(
+            srgb_to_linear_channel(r),
+            srgb_to_linear_channel(g),
+            srgb_to_linear_channel(b),
+            roughness,
+        )
+    }
+
+    /// Convenience constructor for a metallic PBR material (linear RGB).
     pub const fn metal(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
             albedo: [r, g, b, 1.0],
@@ -347,6 +377,17 @@ impl Material {
             emissive: [0.0, 0.0, 0.0],
             checker_scale: 0.0,
         }
+    }
+
+    /// Convenience constructor for a metallic PBR material from perceptual sRGB
+    /// `[0.0, 1.0]` channels (converted deterministically to linear light).
+    pub fn metal_srgb(r: f32, g: f32, b: f32, roughness: f32) -> Self {
+        Self::metal(
+            srgb_to_linear_channel(r),
+            srgb_to_linear_channel(g),
+            srgb_to_linear_channel(b),
+            roughness,
+        )
     }
 
     /// Convenience constructor for a glowing emissive material.
@@ -1343,5 +1384,41 @@ fn hash_vec3(h: &mut Fnv1a64, v: Vec3) {
 fn hash_f32_slice(h: &mut Fnv1a64, vals: &[f32]) {
     for &v in vals {
         h.write_f32(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srgb_to_linear_handles_boundaries_neg_zero_and_invalid_inputs() {
+        assert_eq!(srgb_to_linear_channel(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(srgb_to_linear_channel(-0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(srgb_to_linear_channel(1.0), 1.0);
+
+        // IEC 61966-2-1 linear/power piecewise continuity around 0.04045.
+        let lo = srgb_to_linear_channel(0.04045);
+        let hi = srgb_to_linear_channel(0.04046);
+        assert!((lo - (0.04045 / 12.92)).abs() < 1e-7);
+        assert!(hi > lo && (hi - lo) < 1e-4, "lo={lo} hi={hi}");
+
+        // Invalid values pass through unchanged so Material::validate rejects them.
+        assert_eq!(srgb_to_linear_channel(-0.01), -0.01);
+        assert_eq!(srgb_to_linear_channel(1.01), 1.01);
+        assert!(srgb_to_linear_channel(f32::NAN).is_nan());
+        assert!(srgb_to_linear_channel(f32::from_bits(0x7f80_0001)).is_nan());
+        assert_eq!(srgb_to_linear_channel(f32::INFINITY), f32::INFINITY);
+        assert_eq!(srgb_to_linear_channel(f32::NEG_INFINITY), f32::NEG_INFINITY);
+
+        // Bit-exact repeatability.
+        assert_eq!(
+            Material::matte_srgb(0.92, 0.34, 0.14, 0.38),
+            Material::matte_srgb(0.92, 0.34, 0.14, 0.38)
+        );
+        assert_eq!(
+            Material::metal_srgb(0.80, 0.85, 0.92, 0.22),
+            Material::metal_srgb(0.80, 0.85, 0.92, 0.22)
+        );
     }
 }
