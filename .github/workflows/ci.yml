@@ -100,4 +100,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: taiki-e/install-action@cargo-deny
       - name: Check licenses, bans, sources, and advisories
-        run: cargo deny --locked check
+        run: |
+          cargo deny --locked check
+          cargo deny --locked --config deny.toml --manifest-path examples/outside/Cargo.toml check
+
+  outside-build:
+    name: Out-of-tree game workspace (examples/outside)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            examples/outside -> target
+      - name: Check formatting of examples/outside
+        run: cargo fmt --manifest-path examples/outside/Cargo.toml -- --check
+      - name: Lint examples/outside with clippy
+        run: cargo clippy --manifest-path examples/outside/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Test examples/outside standalone
+        run: cargo test --manifest-path examples/outside/Cargo.toml --locked
+      - name: Verify bare scrim runner delegation on examples/outside
+        run: cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml

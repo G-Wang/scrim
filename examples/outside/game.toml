@@ -1,0 +1,8 @@
+name = "outpost"
+doc = "Out-of-tree deterministic logistics and economy showcase game for Scrim"
+plugins = ["outpost"]
+runner = "outpost-scrim"
+tick_hz = 60
+
+[set]
+"treasury.supply" = 10

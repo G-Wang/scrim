@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/scrim-math", "crates/scrim-core", "xtask"]
-default-members = ["crates/scrim-math", "crates/scrim-core", "xtask"]
+members = ["crates/scrim-math", "crates/scrim-core", "crates/scrim", "xtask"]
+default-members = ["crates/scrim-math", "crates/scrim-core", "crates/scrim", "xtask"]
+exclude = ["examples/outside"]
 
 [workspace.package]
 version = "0.0.1"

@@ -1,0 +1,18 @@
+name = "outpost_fuzz_planted_bug"
+doc = "Planted-bug fuzz target (triggers when arm_fault command + >=12-tick surge hold occurs)"
+
+[sim]
+game = "../game.toml"
+seed = 1
+ticks = 240
+
+[sim.set]
+"treasury.inject_fault" = true
+
+[[sim.invariant]]
+kind = "no_nan"
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "unit[*].pos[1]"
+min = -5.0

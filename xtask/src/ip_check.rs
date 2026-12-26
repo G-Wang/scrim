@@ -425,7 +425,9 @@ fn collect_files(
         let rel = normalize_rel_path(root, &path);
         let leaf = name.to_string_lossy();
         if ft.is_dir() {
-            if at_root && (name == "target" || name == ".scrim-out" || name == "ci-hashes") {
+            if (at_root && (name == "target" || name == ".scrim-out" || name == "ci-hashes"))
+                || (rel == "examples/outside/target" && is_valid_cargo_cachedir(&path, rules))
+            {
                 continue;
             }
             scan_path_segment(&rel, &leaf, rules, violations);
@@ -441,6 +443,46 @@ fn collect_files(
         }
     }
     Ok(())
+}
+
+/// Returns true only when `dir/CACHEDIR.TAG` is a non-symlink regular file
+/// matching Cargo's authentic Cache Directory Tagging Spec header (`<= 256`
+/// bytes, valid UTF-8 without NULs, no extra non-comment lines, and clean under
+/// all IP rules). Otherwise returns false so the directory is scanned normally.
+fn is_valid_cargo_cachedir(dir: &Path, rules: &[CompiledRule]) -> bool {
+    const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+    const CARGO_LINE: &str = "# This file is a cache directory tag created by cargo.";
+    const INFO_PREFIX: &str = "# For information about cache directory tags see ";
+
+    let tag = dir.join("CACHEDIR.TAG");
+    let Ok(meta) = fs::symlink_metadata(&tag) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 256 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&tag) else {
+        return false;
+    };
+    if bytes.len() > 256 || bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 || lines[0] != SIG || lines[1] != CARGO_LINE {
+        return false;
+    }
+    if !lines[2..]
+        .iter()
+        .all(|l| l.is_empty() || l.starts_with(INFO_PREFIX))
+    {
+        return false;
+    }
+    let mut tag_violations = Vec::new();
+    scan_text("CACHEDIR.TAG", text, rules, &mut tag_violations);
+    tag_violations.is_empty()
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -774,6 +816,85 @@ mod tests {
         assert!(load_denylist(&empty_pattern).is_err());
 
         assert!(load_denylist(&dir.0.join("missing.txt")).is_err());
+    }
+
+    #[test]
+    fn outside_target_skip_requires_authentic_cargo_cachedir_tag() {
+        let forbidden = ["Standard", "Material3D"].concat();
+        let valid_tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+        // (a) Missing CACHEDIR.TAG -> must scan and catch violation.
+        let d_missing = TempDir::new("outside-no-tag");
+        fs::create_dir_all(d_missing.0.join("examples/outside/target")).unwrap();
+        fs::write(
+            d_missing.0.join("examples/outside/target/leak.rs"),
+            &forbidden,
+        )
+        .unwrap();
+        let r_missing = scan_workspace(&d_missing.0, None).unwrap();
+        assert_eq!(r_missing.violations.len(), 1);
+
+        // (b) Empty 0-byte CACHEDIR.TAG -> must scan and catch violation.
+        let d_empty = TempDir::new("outside-empty-tag");
+        fs::create_dir_all(d_empty.0.join("examples/outside/target")).unwrap();
+        fs::write(d_empty.0.join("examples/outside/target/CACHEDIR.TAG"), "").unwrap();
+        fs::write(
+            d_empty.0.join("examples/outside/target/leak.rs"),
+            &forbidden,
+        )
+        .unwrap();
+        let r_empty = scan_workspace(&d_empty.0, None).unwrap();
+        assert_eq!(r_empty.violations.len(), 1);
+
+        // (c) Tampered CACHEDIR.TAG containing a forbidden marker -> must scan and fail.
+        let d_tamper = TempDir::new("outside-tamper-tag");
+        fs::create_dir_all(d_tamper.0.join("examples/outside/target")).unwrap();
+        fs::write(
+            d_tamper.0.join("examples/outside/target/CACHEDIR.TAG"),
+            format!("{valid_tag}# {forbidden}\n"),
+        )
+        .unwrap();
+        let r_tamper = scan_workspace(&d_tamper.0, None).unwrap();
+        assert!(!r_tamper.violations.is_empty());
+
+        // (d) Symlinked CACHEDIR.TAG -> must NOT skip, must flag SymlinkForbidden.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let d_sym = TempDir::new("outside-symlink-tag");
+            fs::write(d_sym.0.join("ok.rs"), "pub const OK: u32 = 1;\n").unwrap();
+            let real_tag = d_sym.0.join("real_tag.txt");
+            fs::write(&real_tag, valid_tag).unwrap();
+            fs::create_dir_all(d_sym.0.join("examples/outside/target")).unwrap();
+            symlink(
+                &real_tag,
+                d_sym.0.join("examples/outside/target/CACHEDIR.TAG"),
+            )
+            .unwrap();
+            let r_sym = scan_workspace(&d_sym.0, None).unwrap();
+            assert!(
+                r_sym
+                    .violations
+                    .iter()
+                    .any(|v| v.category == Category::SymlinkForbidden),
+                "expected SymlinkForbidden, got {:?}",
+                r_sym.violations
+            );
+        }
+
+        // (e) Authentic Cargo CACHEDIR.TAG -> safely skips Cargo artifacts in examples/outside/target.
+        let d_valid = TempDir::new("outside-valid-tag");
+        fs::write(d_valid.0.join("ok.rs"), "pub const OK: u32 = 1;\n").unwrap();
+        fs::create_dir_all(d_valid.0.join("examples/outside/target")).unwrap();
+        fs::write(
+            d_valid.0.join("examples/outside/target/CACHEDIR.TAG"),
+            valid_tag,
+        )
+        .unwrap();
+        fs::write(d_valid.0.join("examples/outside/target/dep.rs"), &forbidden).unwrap();
+        let r_valid = scan_workspace(&d_valid.0, None).unwrap();
+        assert_eq!(r_valid.files_scanned, 1);
+        assert!(r_valid.violations.is_empty());
     }
 
     #[test]
