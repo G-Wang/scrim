@@ -86,6 +86,12 @@ impl DecodeCtx {
         }
     }
 
+    /// Remaining decoded heap-allocation budget in bytes.
+    #[inline]
+    pub const fn alloc_bytes_left(&self) -> usize {
+        self.alloc_bytes_left
+    }
+
     /// Remaining zero-byte decode budget.
     #[inline]
     pub const fn zero_byte_left(&self) -> usize {
@@ -431,6 +437,9 @@ pub fn range_error<T: Field>(v: &T, range: Option<Range>) -> Option<String> {
 
 /// Reflected struct contract (implemented automatically by [`reflect!`]).
 pub trait Reflect: Clone + Default + Send + Sync + 'static {
+    /// Minimum number of bytes consumed by [`Self::take_with`] for one valid value.
+    const MIN_ENCODED_BYTES: usize = 0;
+
     /// Rust struct identifier as written (e.g. `"FormationSlot"`).
     fn type_name() -> &'static str;
 
@@ -1178,6 +1187,8 @@ macro_rules! __reflect_struct {
         }
 
         impl $crate::Reflect for $name {
+            const MIN_ENCODED_BYTES: usize = <$name as $crate::Field>::MIN_BYTES;
+
             fn type_name() -> &'static str {
                 ::core::stringify!($name)
             }

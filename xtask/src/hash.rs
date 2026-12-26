@@ -1,4 +1,7 @@
-use scrim_core::{Field, Reflect, reflect, reflect_enum, set_object};
+use scrim_core::{
+    DecodeCtx, Entity, Error, Field, Reflect, Tail, World, join_mut, join3_mut, reflect,
+    reflect_enum, set_object,
+};
 use scrim_math::colour::{bt601, bt601_f32, rec709, rec709_f32, y_of};
 use scrim_math::dmath;
 use scrim_math::glam::{IVec2, UVec2, Vec2, Vec3, Vec4};
@@ -17,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const SUITE_NAME: &str = "scrim-determinism";
@@ -470,6 +474,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m2::reflect_codec_and_hash".to_string(),
         case_m2_reflect_codec_and_hash(),
     );
+    cases.insert(
+        "m2::world_ecs_and_events".to_string(),
+        case_m2_world_ecs_and_events(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -916,6 +924,197 @@ fn case_m2_reflect_codec_and_hash() -> u64 {
     h.finish()
 }
 
+reflect! {
+    struct EcsPos {
+        pub p: Vec3 ["m"] [-10_000.0..=10_000.0] = Vec3::ZERO,
+    }
+}
+
+reflect! {
+    struct EcsVel {
+        pub v: Vec3 ["m/s"] [-500.0..=500.0] = Vec3::ZERO,
+    }
+}
+
+reflect! {
+    struct EcsHp {
+        pub hp: u32 ["hp"] [0..=1000] = 100,
+    }
+}
+
+reflect! {
+    struct EcsRules {
+        pub damping: f32 [0.5..=1.0] = 0.98,
+        pub tick_damage: u32 [0..=50] = 3,
+    }
+}
+
+reflect! {
+    struct EcsHit {
+        pub target: Entity,
+        pub remaining: u32 [0..=1000] = 0,
+    }
+}
+
+/// 1,000-tick deterministic ECS workload exercising sparse-set columns, LIFO
+/// generational reuse, O(1)-hint `join_mut`/`join3_mut`, change stamps, namespaced
+/// stores, opaque stores, event windows/cursors, atomic snapshots, and streaming hashes.
+fn case_m2_world_ecs_and_events() -> u64 {
+    let build_world = || {
+        let mut w = World::new();
+        w.register_component::<EcsPos>().unwrap();
+        w.register_component::<EcsVel>().unwrap();
+        w.register_component_in::<EcsHp>("combat").unwrap();
+        w.register_resource_in("combat", EcsRules::default())
+            .unwrap();
+        w.register_event_in::<EcsHit>("combat").unwrap();
+        w.register_opaque(
+            "sim::checksum",
+            0u64,
+            Arc::new(|v: &u64| v.to_le_bytes().to_vec()),
+            Arc::new(|b: &[u8]| {
+                if b.len() != 8 {
+                    return Err(Error::snapshot("expected 8 bytes for sim::checksum"));
+                }
+                Ok(u64::from_le_bytes([
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                ]))
+            }),
+        )
+        .unwrap();
+        w
+    };
+
+    let mut w = build_world();
+    let mut w_cursor = build_world();
+    let mut cur = w_cursor
+        .event_cursor::<EcsHit>(Tail::Seconds(5.0), 0, 0.0, 60, 0)
+        .unwrap();
+
+    let mut rng = Rng::from_seed(0x5343_5249_4d5f_4d32);
+    let mut h = Fnv1a64::new();
+    let dt = 1.0_f64 / 60.0_f64;
+    let dt32 = 1.0_f32 / 60.0_f32;
+    let mut run_id = 1u64;
+
+    for tick in 0..1_000u64 {
+        let now = (tick as f64) * dt;
+        w.new_tick(tick, now);
+        w_cursor.new_tick(tick, now);
+
+        // Spawn up to 48 live entities with deterministic initial kinematics.
+        if w.live_entities() < 48 {
+            let p = EcsPos {
+                p: Vec3::new(rng.range(-50.0, 50.0), 0.0, rng.range(-50.0, 50.0)),
+            };
+            let v = EcsVel {
+                v: Vec3::new(rng.range(-8.0, 8.0), 0.0, rng.range(-8.0, 8.0)),
+            };
+            let hp = EcsHp {
+                hp: 30 + rng.below(120),
+            };
+            for target_w in [&mut w, &mut w_cursor] {
+                target_w.set_now_all(run_id);
+                let e = target_w.spawn();
+                target_w.insert(e, p.clone());
+                target_w.insert(e, v.clone());
+                target_w.insert(e, hp.clone());
+            }
+            run_id += 1;
+        }
+
+        // Integrate positions (`join_mut`) and apply damping + damage (`join3_mut`).
+        let (damping, dmg) = {
+            let r = w.resource::<EcsRules>();
+            (r.damping, r.tick_damage)
+        };
+        for target_w in [&mut w, &mut w_cursor] {
+            target_w.set_now_all(run_id);
+            {
+                let vels = target_w.column::<EcsVel>();
+                let mut poss = target_w.column_mut::<EcsPos>();
+                for (_, vel, mut pos) in join_mut(&vels, &mut poss) {
+                    pos.p += vel.v * dt32;
+                }
+            }
+            let mut hits = Vec::new();
+            let mut dead = Vec::new();
+            {
+                let poss = target_w.column::<EcsPos>();
+                let vels = target_w.column::<EcsVel>();
+                let mut hps = target_w.column_mut::<EcsHp>();
+                for (ent, pos, vel, mut hp) in join3_mut(&poss, &vels, &mut hps) {
+                    let speed_sq = vel.v.length_squared();
+                    if pos.p.x > 0.0 || speed_sq > 10.0 {
+                        hp.hp = hp.hp.saturating_sub(dmg);
+                        hits.push(EcsHit {
+                            target: ent,
+                            remaining: hp.hp,
+                        });
+                        if hp.hp == 0 {
+                            dead.push(ent);
+                        }
+                    }
+                }
+            }
+            {
+                let mut vels = target_w.column_mut::<EcsVel>();
+                for (_, mut vel) in vels.iter_mut() {
+                    vel.v *= damping;
+                }
+            }
+            let changed_count = target_w.column::<EcsHp>().iter_changed(run_id - 1).count() as u64;
+            {
+                let mut acc = target_w.opaque_mut::<u64>();
+                *acc = acc.wrapping_add(changed_count.wrapping_mul(31) ^ tick);
+            }
+            for hit in hits {
+                target_w.send_event(tick, now, hit).unwrap();
+            }
+            for d in dead {
+                target_w.despawn(d);
+            }
+        }
+        run_id += 1;
+
+        // Every 50 ticks: assert cursor hash invariance + atomic snapshot/tail round-trip parity.
+        if tick % 50 == 49 {
+            let h_main = w.canonical_hash();
+            assert_eq!(h_main, w_cursor.canonical_hash());
+            let _drained = w_cursor.events_since(&mut cur, now, 60, 0).unwrap();
+
+            let snap = w_cursor.to_bytes();
+            let tail = w_cursor.put_tail();
+            let mut rt = build_world();
+            rt.from_bytes(&snap).unwrap();
+            assert_eq!(rt.canonical_hash(), h_main);
+            if !tail.is_empty() {
+                rt.take_tail_with(&tail, &mut DecodeCtx::default()).unwrap();
+                assert_eq!(rt.canonical_hash(), h_main);
+                assert_eq!(
+                    rt.events::<EcsHit>().retained_len(),
+                    w_cursor.events::<EcsHit>().retained_len()
+                );
+                let mut rt_cur = rt
+                    .event_cursor::<EcsHit>(Tail::Seconds(5.0), tick, now, 60, 0)
+                    .unwrap();
+                let mut src_cur = w_cursor
+                    .event_cursor::<EcsHit>(Tail::Seconds(5.0), tick, now, 60, 0)
+                    .unwrap();
+                assert_eq!(
+                    rt.events_since(&mut rt_cur, now, 60, 0).unwrap(),
+                    w_cursor.events_since(&mut src_cur, now, 60, 0).unwrap()
+                );
+            }
+            h.write_u64(h_main);
+            h.write_u64(rt.entity_hash());
+        }
+    }
+
+    h.write_u64(w.canonical_hash());
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -1127,7 +1326,11 @@ mod tests {
             report.cases.get("m2::reflect_codec_and_hash"),
             Some(&0xd715_5da4_8201_3baf)
         );
-        assert_eq!(report.aggregate_hash, 0xb970_d605_a0cf_5aa3);
+        assert_eq!(
+            report.cases.get("m2::world_ecs_and_events"),
+            Some(&0x9ac2_ff9c_239c_5cec)
+        );
+        assert_eq!(report.aggregate_hash, 0x2d38_7c4e_756d_6ecf);
     }
 
     #[test]
