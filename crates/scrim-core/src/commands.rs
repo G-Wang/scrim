@@ -11,13 +11,15 @@
 //! and `+0.0` payloads produce identical simulation digests.
 
 use crate::ctx::Ctx;
-use crate::reflect::{DecodeCtx, FieldInfo, Reflect, set_object, snake_case};
+use crate::reflect::{DecodeCtx, DecodeLimits, Field, FieldInfo, Reflect, set_object, snake_case};
 use crate::sim::{App, Sim};
 use crate::world::{field_json, validate_scoped_name, validate_segment};
 use crate::{Error, Value};
 use scrim_math::hash::{Fnv1a64, fnv64};
 use serde::{Deserialize, Serialize};
 use std::any::TypeId;
+
+const MAX_PREALLOC_ITEMS: usize = 1024;
 
 /// One recorded input command: before `tick` runs, sender `from` (`0` = local
 /// player) submitted command `name` with JSON payload `data`.
@@ -61,7 +63,14 @@ pub(crate) struct CommandKind {
     pub(crate) fields: &'static [FieldInfo],
     parse: fn(&Value) -> Result<Vec<u8>, Error>,
     show: fn(&[u8], &mut DecodeCtx) -> Result<Value, Error>,
+    validate: fn(&[u8], &mut DecodeCtx) -> Result<Value, Error>,
     hash: fn(&[u8], &mut DecodeCtx, &mut Fnv1a64) -> Result<(), Error>,
+}
+
+/// Decoded pending commands validated during snapshot restore prior to commit.
+pub(crate) struct DecodedPendingCommands {
+    queue: Vec<QueuedCommand>,
+    log: Vec<Command>,
 }
 
 /// One queued command awaiting delivery on the next tick.
@@ -81,6 +90,65 @@ pub(crate) struct CommandState {
     script: Vec<Command>,
     applied: usize,
     pub(crate) log: Vec<Command>,
+    /// Active decode budget for pending commands (widened on custom `restore_with_limits`
+    /// so accepted commands never break subsequent `hash()`, `diff()`, or `Ctx::commands()`).
+    pub(crate) decode_limits: DecodeLimits,
+}
+
+fn command_schema_str(kinds: &[CommandKind]) -> String {
+    kinds
+        .iter()
+        .map(|k| {
+            let fields = k
+                .fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name, (f.schema)()))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("c:{}({fields});", k.name)
+        })
+        .collect()
+}
+
+fn compute_input_schema<'a>(
+    actions: impl Iterator<Item = (&'a str, bool)>,
+    cmd_kinds: &[CommandKind],
+) -> u64 {
+    let action_str: String = actions
+        .map(|(name, is_delta)| {
+            let kind = if is_delta { "delta" } else { "level" };
+            format!("a:{name}:{kind};")
+        })
+        .collect();
+    fnv64(
+        format!(
+            "scrim-input-1;{action_str}{}",
+            command_schema_str(cmd_kinds)
+        )
+        .as_bytes(),
+    )
+}
+
+fn approx_json_bytes(v: &Value) -> usize {
+    let mut total = std::mem::size_of::<Value>();
+    match v {
+        Value::String(s) => total = total.saturating_add(s.len()),
+        Value::Array(arr) => {
+            for item in arr {
+                total = total.saturating_add(approx_json_bytes(item));
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map {
+                total = total
+                    .saturating_add(k.len())
+                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(approx_json_bytes(val));
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    total
 }
 
 impl App {
@@ -96,6 +164,15 @@ impl App {
     /// (e.g. `"combat::order"`).
     pub fn command_in<T: Reflect>(&mut self, namespace: &str, doc: &'static str) -> &mut Self {
         self.register_command_opt::<T>(Some(namespace), doc)
+    }
+
+    /// 64-bit schema fingerprint covering all registered actions and commands
+    /// (matches [`Sim::input_schema`] before `App::build` executes startup systems).
+    pub fn input_schema(&self) -> u64 {
+        compute_input_schema(
+            self.actions.iter().map(|(n, _, d)| (n.as_str(), *d)),
+            &self.commands,
+        )
     }
 
     fn register_command_opt<T: Reflect>(
@@ -169,6 +246,22 @@ impl App {
                         "command payload had {} unexpected trailing bytes",
                         b.len()
                     )));
+                }
+                Ok(Reflect::to_json(&t))
+            },
+            validate: |mut b, ctx| {
+                let t = T::take_with(&mut b, ctx)?;
+                if !b.is_empty() {
+                    return Err(Error::snapshot(format!(
+                        "command payload had {} unexpected trailing bytes",
+                        b.len()
+                    )));
+                }
+                if let Some(f) = t.non_finite() {
+                    return Err(Error::snapshot(format!("field `{f}` is non-finite")));
+                }
+                if let Some(bad) = t.out_of_range() {
+                    return Err(Error::snapshot(format!("out of range: {bad}")));
                 }
                 Ok(Reflect::to_json(&t))
             },
@@ -257,7 +350,7 @@ impl CommandState {
             let k = self.kind(&c.name)?;
             let bytes = (self.kinds[k].parse)(&c.data)
                 .map_err(|e| e.with_prefix(format!("command `{}` at tick {}", c.name, c.tick)))?;
-            let shown = (self.kinds[k].show)(&bytes, &mut DecodeCtx::default())
+            let shown = (self.kinds[k].show)(&bytes, &mut DecodeCtx::new(self.decode_limits))
                 .map_err(|e| e.with_prefix(format!("command `{}` at tick {}", c.name, c.tick)))?;
             self.queue.push(QueuedCommand {
                 kind: k,
@@ -275,6 +368,19 @@ impl CommandState {
         Ok(())
     }
 
+    /// Renders a queued command as JSON for diagnostic diffs (`Sim::diff`).
+    pub(crate) fn show_queued(&self, q: &QueuedCommand) -> Result<Value, Error> {
+        let kind = &self.kinds[q.kind];
+        let data = (kind.show)(&q.bytes, &mut DecodeCtx::new(self.decode_limits))
+            .map_err(|e| e.with_prefix(format!("pending command `{}`", kind.name)))?;
+        Ok(serde_json::json!({
+            "name": kind.name,
+            "from": q.from,
+            "sent": q.sent,
+            "data": data,
+        }))
+    }
+
     /// Streams queued commands canonically into `h` for full simulation state hashing.
     ///
     /// Decodes each queued command through `T::take_with` and hashes via
@@ -287,10 +393,135 @@ impl CommandState {
             h.write_str(&kind.name);
             h.write_u32(q.from);
             h.write_u64(q.sent);
-            (kind.hash)(&q.bytes, &mut DecodeCtx::default(), h)
+            (kind.hash)(&q.bytes, &mut DecodeCtx::new(self.decode_limits), h)
                 .map_err(|e| e.with_prefix(format!("pending command `{}`", kind.name)))?;
         }
         Ok(())
+    }
+
+    /// Encodes queued commands into a snapshot buffer.
+    pub(crate) fn put_pending(&self, out: &mut Vec<u8>) {
+        let count =
+            u32::try_from(self.queue.len()).expect("E-SNAPSHOT: pending commands exceed u32::MAX");
+        count.put(out);
+        for q in &self.queue {
+            self.kinds[q.kind].name.put(out);
+            q.from.put(out);
+            q.sent.put(out);
+            (q.bytes.len() as u64).put(out);
+            out.extend_from_slice(&q.bytes);
+        }
+    }
+
+    /// Decodes and validates queued commands from a snapshot without mutating `self`,
+    /// honestly charging all upfront and per-entry allocations against `ctx`.
+    pub(crate) fn decode_pending(
+        &self,
+        input: &mut &[u8],
+        tick: u64,
+        ctx: &mut DecodeCtx,
+    ) -> Result<DecodedPendingCommands, Error> {
+        let count = u32::take_with(input, ctx)? as usize;
+        // Minimum wire size per queued command: 4 (empty name) + 4 (from) + 8 (sent) + 8 (len) = 24 bytes.
+        let min_bytes = count.checked_mul(24).ok_or_else(|| {
+            Error::snapshot(format!("pending command count {count} overflows wire size"))
+        })?;
+        if min_bytes > input.len() {
+            return Err(Error::snapshot(format!(
+                "pending command count {count} exceeds remaining snapshot bytes ({})",
+                input.len()
+            )));
+        }
+        let per_item_overhead = std::mem::size_of::<QueuedCommand>()
+            .checked_add(std::mem::size_of::<Command>())
+            .ok_or_else(|| Error::snapshot("command allocation size overflow"))?;
+        let vec_charge = count
+            .checked_mul(per_item_overhead)
+            .ok_or_else(|| Error::snapshot("pending command allocation size overflow"))?;
+        ctx.charge_alloc(vec_charge)?;
+
+        let cap = count.min(MAX_PREALLOC_ITEMS);
+        let mut queue = Vec::with_capacity(cap);
+        let mut log = Vec::with_capacity(cap);
+        for _ in 0..count {
+            let name = String::take_with(input, ctx)?;
+            let from = u32::take_with(input, ctx)?;
+            let sent = u64::take_with(input, ctx)?;
+            if sent > tick {
+                return Err(Error::snapshot(format!(
+                    "pending command `{name}` has sent tick {sent} beyond snapshot tick {tick}"
+                )));
+            }
+            let len_u64 = u64::take_with(input, ctx)?;
+            let len = usize::try_from(len_u64).map_err(|_| {
+                Error::snapshot(format!(
+                    "pending command `{name}` length {len_u64} exceeds usize"
+                ))
+            })?;
+            if input.len() < len {
+                return Err(Error::snapshot(format!(
+                    "pending command `{name}` truncated: expected {len} bytes, got {}",
+                    input.len()
+                )));
+            }
+            let (raw, rest) = input.split_at(len);
+            *input = rest;
+
+            let k = self.kind(&name).map_err(|e| Error::snapshot(e.message))?;
+            let shown = (self.kinds[k].validate)(raw, ctx)
+                .map_err(|e| Error::snapshot(format!("pending command `{name}`: {}", e.message)))?;
+
+            // Charge cloned bytes buffer, cloned command name, and materialized JSON Value.
+            let extra_charge = raw
+                .len()
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(approx_json_bytes(&shown)))
+                .ok_or_else(|| Error::snapshot("pending command memory charge overflow"))?;
+            ctx.charge_alloc(extra_charge)?;
+
+            queue.push(QueuedCommand {
+                kind: k,
+                from,
+                sent,
+                bytes: raw.to_vec(),
+            });
+            log.push(Command {
+                tick,
+                from,
+                name,
+                data: shown,
+            });
+        }
+        Ok(DecodedPendingCommands { queue, log })
+    }
+
+    /// Atomically commits previously validated pending commands into `self`.
+    pub(crate) fn commit_pending(
+        &mut self,
+        decoded: DecodedPendingCommands,
+        tick: u64,
+        same_timeline: bool,
+        restored_limits: DecodeLimits,
+    ) {
+        self.queue = decoded.queue;
+        self.decode_limits = DecodeLimits {
+            max_depth: self.decode_limits.max_depth.max(restored_limits.max_depth),
+            max_alloc_bytes: self
+                .decode_limits
+                .max_alloc_bytes
+                .max(restored_limits.max_alloc_bytes),
+            max_zero_byte_items: self
+                .decode_limits
+                .max_zero_byte_items
+                .max(restored_limits.max_zero_byte_items),
+        };
+        if same_timeline {
+            self.log.retain(|c| c.tick < tick);
+        } else {
+            self.log.clear();
+        }
+        self.log.extend(decoded.log);
+        self.applied = self.script.iter().take_while(|c| c.tick < tick).count();
     }
 
     #[inline]
@@ -303,21 +534,6 @@ impl CommandState {
         self.queue.truncate(mark.0);
         self.log.truncate(mark.1);
         self.applied = mark.2;
-    }
-
-    pub(crate) fn schema(&self) -> String {
-        self.kinds
-            .iter()
-            .map(|k| {
-                let fields = k
-                    .fields
-                    .iter()
-                    .map(|f| format!("{}:{}", f.name, (f.schema)()))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("c:{}({fields});", k.name)
-            })
-            .collect()
     }
 
     pub(crate) fn describe(&self) -> Vec<Value> {
@@ -356,7 +572,7 @@ impl Sim {
         }
         let mut bytes = Vec::new();
         c.put(&mut bytes);
-        let shown = (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::default())
+        let shown = (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::new(self.cmds.decode_limits))
             .map_err(|e| e.with_prefix(format!("command `{name}`")))?;
         self.cmds.queue.push(QueuedCommand {
             kind: k,
@@ -378,7 +594,7 @@ impl Sim {
         let k = self.cmds.kind(name)?;
         let bytes = (self.cmds.kinds[k].parse)(data)
             .map_err(|e| e.with_prefix(format!("command `{name}`")))?;
-        let shown = (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::default())
+        let shown = (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::new(self.cmds.decode_limits))
             .map_err(|e| e.with_prefix(format!("command `{name}`")))?;
         self.cmds.queue.push(QueuedCommand {
             kind: k,
@@ -401,7 +617,7 @@ impl Sim {
         let k = self.cmds.kind(name)?;
         let bytes = (self.cmds.kinds[k].parse)(data)
             .map_err(|e| e.with_prefix(format!("command `{name}`")))?;
-        (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::default())
+        (self.cmds.kinds[k].show)(&bytes, &mut DecodeCtx::new(self.cmds.decode_limits))
             .map(|_| ())
             .map_err(|e| e.with_prefix(format!("command `{name}`")))
     }
@@ -420,15 +636,12 @@ impl Sim {
     /// 64-bit schema fingerprint covering all registered actions (name + kind)
     /// and all registered commands (name + field names/types/order).
     pub fn input_schema(&self) -> u64 {
-        let actions: String = self
-            .action_names()
-            .iter()
-            .map(|a| {
-                let kind = if self.is_delta(a) { "delta" } else { "level" };
-                format!("a:{a}:{kind};")
-            })
-            .collect();
-        fnv64(format!("scrim-input-1;{actions}{}", self.cmds.schema()).as_bytes())
+        compute_input_schema(
+            self.action_names()
+                .iter()
+                .map(|a| (a.as_str(), self.is_delta(a))),
+            &self.cmds.kinds,
+        )
     }
 }
 
@@ -454,7 +667,7 @@ impl Ctx<'_> {
             .iter()
             .filter(|c| c.kind == k)
             .map(|c| {
-                let mut ctx = DecodeCtx::default();
+                let mut ctx = DecodeCtx::new(self.cmd_limits);
                 let mut bytes: &[u8] = &c.bytes;
                 let command = T::take_with(&mut bytes, &mut ctx)?;
                 if !bytes.is_empty() {

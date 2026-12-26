@@ -27,3 +27,8 @@ a PR is merged.
 - **Shepperd's Matrix-to-Quaternion Extraction** (`crates/scrim-math/src/spatial.rs`):
   Classic numerical algorithm (S. W. Shepperd, *Journal of Guidance and Control*, 1978),
   implemented cleanly from the published derivation.
+
+- **Delta Debugging (`ddmin`)** (`crates/scrim-core/src/monkey.rs`):
+  Input minimization algorithm by Andreas Zeller and Ralf Hildebrandt ("Simplifying
+  and Isolating Failure-Inducing Input", *IEEE Transactions on Software Engineering*,
+  2002), implemented cleanly from the published algorithm.
