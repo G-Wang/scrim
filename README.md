@@ -24,7 +24,7 @@ Scrim is being built cleanly from commit #1 in small, verified milestones:
 | **M1** | `scrim-math`: deterministic math kernel + SIMD/libm clippy bans | 150k-op cross-arch bit-exact digest | Done |
 | **M2** | `scrim-core`: ECS, `reflect!`, TOML schedule DAG, snapshots, replay, invariants, `ddmin` shrinker | Standalone tests + 10k-tick cross-arch fuzz parity | Done |
 | **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
-| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe clip capture + procedural sandbox | Headless visual closed-loop fix in CI without a GPU | Planned |
+| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe clip capture + procedural sandbox | Headless visual closed-loop fix in CI without a GPU | In progress (M4.1) |
 | **M5–M6** | Clean-room physics, navmesh, animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
 
 ## Quickstart

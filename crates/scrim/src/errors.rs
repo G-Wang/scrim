@@ -61,6 +61,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic math domain error or invalid numeric invariant violation",
     ),
     (
+        "E-RENDER",
+        "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
+    ),
+    (
         "E-IP-CHECK",
         "Clean-room / IP scanner detected forbidden reference tokens, markers, or symlinks",
     ),
