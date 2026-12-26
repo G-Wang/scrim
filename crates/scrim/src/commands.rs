@@ -111,6 +111,10 @@ pub const API: &[(&str, &str)] = &[
         "Clean-room deterministic 3D voxel heightfield navmesh, admissible A* + funnel pathfinding, dynamic obstacles, and reciprocal local avoidance",
     ),
     (
+        "scrim_anim::{PLUGIN, Skeleton, AnimClip, AnimLibrary, AnimPoseStore, AnimPlayer, AnimTwoBoneIk, AnimLookAt, AnimSpringBone, AnimConfig, AnimTelemetry, AnimEvent, MotionAnalyzer}",
+        "Clean-room deterministic 3D skeletal animation, clip blending, root motion, analytical 2-bone IK, clamped look-at, spring bones, and motion telemetry",
+    ),
+    (
         "scrim_render::{Frame, Camera, Material, Primitive, Instance, Renderer, VisualCheck, render_verbs!}",
         "Typed Rust Render IR, headless Lavapipe/GPU PBR renderer, contact sheets, visual invariants, and clip/inspect/img-diff verbs",
     ),

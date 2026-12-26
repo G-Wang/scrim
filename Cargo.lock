@@ -708,6 +708,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-anim"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "scrim-core",
+ "scrim-math",
+ "serde_json",
+]
+
+[[package]]
 name = "scrim-core"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1315,6 +1324,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 name = "xtask"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "scrim-anim",
  "scrim-core",
  "scrim-math",
  "scrim-nav",

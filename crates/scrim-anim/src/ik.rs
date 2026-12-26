@@ -1,0 +1,362 @@
+//! Clean-room deterministic analytical 2-bone IK, clamped yaw/pitch look-at,
+//! and fixed-substep secondary-motion spring-bone solvers.
+
+use scrim_core::Error;
+use scrim_math::dmath;
+use scrim_math::glam::{Quat, Vec3};
+use scrim_math::spatial::{
+    normalize4, quat_from_axis_angle, quat_from_rotation_arc, quat_mul, quat_rotate_vec3, slerp,
+};
+
+use crate::anim_err;
+use crate::skeleton::{
+    LocalPose, ModelPose, Skeleton, quat_conjugate, try_normalize_vec3, vec3_cross, vec3_dot,
+    vec3_len,
+};
+use crate::types::{AnimSpringBone, MAX_ANIM_COORD};
+
+/// Exact post-solve metrics returned by [`solve_two_bone_ik`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IkSolveResult {
+    /// Post-solve Euclidean distance (`m`) from the end-effector bone to `target_model`.
+    pub target_error: f32,
+    /// Post-solve total bone-length conservation deviation (`|L_a' - L_a| + |L_b' - L_b|`, `m`).
+    pub stretch_error: f32,
+}
+
+/// Solves clean-room analytical 2-bone IK on `root -> mid -> end_bone_idx` using the exact
+/// law of cosines in the bend plane spanned by `target_model - p_root` and `pole_model`.
+///
+/// When `max_stretch == 1.0`, only local bone rotations are modified so bone lengths are
+/// strictly conserved (`stretch_error ~ 0.0`). Re-evaluates `model` after updating `local`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_two_bone_ik(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target_model: Vec3,
+    pole_model: Vec3,
+    weight: f32,
+    max_stretch: f32,
+) -> Result<IkSolveResult, Error> {
+    let bones = skeleton.bones();
+    if end_bone_idx >= bones.len() {
+        return Err(anim_err(format!(
+            "solve_two_bone_ik: end_bone_idx={end_bone_idx} out of range (bones={})",
+            bones.len()
+        )));
+    }
+    let Some(mid_u16) = bones[end_bone_idx].parent else {
+        return Err(anim_err(format!(
+            "solve_two_bone_ik: end bone `{}` has no parent (requires 3-bone chain)",
+            bones[end_bone_idx].name
+        )));
+    };
+    let mid_idx = mid_u16 as usize;
+    let Some(root_u16) = bones[mid_idx].parent else {
+        return Err(anim_err(format!(
+            "solve_two_bone_ik: mid bone `{}` has no parent (requires 3-bone chain)",
+            bones[mid_idx].name
+        )));
+    };
+    let root_idx = root_u16 as usize;
+
+    let p_root = model.bones[root_idx].translation;
+    let p_mid = model.bones[mid_idx].translation;
+    let p_end = model.bones[end_bone_idx].translation;
+
+    let len_a = vec3_len(p_mid - p_root);
+    let len_b = vec3_len(p_end - p_mid);
+    if len_a < 1e-4 || len_b < 1e-4 {
+        return Err(anim_err(format!(
+            "solve_two_bone_ik: degenerate bone chain lengths len_a={len_a}, len_b={len_b} for `{}`",
+            bones[end_bone_idx].name
+        )));
+    }
+
+    let w = dmath::clamp(weight, 0.0, 1.0);
+    if w <= 0.0 {
+        return Ok(IkSolveResult {
+            target_error: vec3_len(p_end - target_model),
+            stretch_error: 0.0,
+        });
+    }
+
+    let to_target = target_model - p_root;
+    let raw_dist = vec3_len(to_target);
+    let dir = try_normalize_vec3(to_target)
+        .or_else(|| try_normalize_vec3(p_end - p_root))
+        .unwrap_or(Vec3::NEG_Y);
+
+    let min_reach = (len_a - len_b).abs() + 1e-4;
+    let max_rigid = dmath::max(min_reach, (len_a + len_b) - 1e-4);
+
+    let (len_a_eff, len_b_eff, reach_d, stretch_factor) =
+        if max_stretch > 1.0 + 1e-6 && raw_dist > max_rigid {
+            let sf = dmath::clamp(raw_dist / (len_a + len_b), 1.0, max_stretch);
+            let la = len_a * sf;
+            let lb = len_b * sf;
+            let d = dmath::clamp(raw_dist, min_reach, dmath::max(min_reach, (la + lb) - 1e-4));
+            (la, lb, d, sf)
+        } else {
+            let d = dmath::clamp(raw_dist, min_reach, max_rigid);
+            (len_a, len_b, d, 1.0_f32)
+        };
+
+    // Law of cosines for upper-bone angle `alpha` from `dir` toward the pole bend axis.
+    let cos_alpha = dmath::clamp(
+        (len_a_eff * len_a_eff + reach_d * reach_d - len_b_eff * len_b_eff)
+            / (2.0 * len_a_eff * reach_d),
+        -1.0,
+        1.0,
+    );
+    let sin_alpha = dmath::max(0.0, 1.0 - cos_alpha * cos_alpha).sqrt();
+
+    // Orthonormal pole direction perpendicular to `dir`, with deterministic fallbacks.
+    let raw_pole = pole_model - p_root;
+    let proj_pole = raw_pole - dir * vec3_dot(raw_pole, dir);
+    let pole_perp = try_normalize_vec3(proj_pole)
+        .or_else(|| {
+            let cur_bend = p_mid - p_root;
+            try_normalize_vec3(cur_bend - dir * vec3_dot(cur_bend, dir))
+        })
+        .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::Y)))
+        .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::X)))
+        .unwrap_or(Vec3::Z);
+
+    let solved_mid = p_root + (dir * cos_alpha + pole_perp * sin_alpha) * len_a_eff;
+    let solved_end = p_root + dir * reach_d;
+
+    // 1. Rotate upper bone (`root_idx`) to align `root -> mid` with `root -> solved_mid`.
+    let cur_u = try_normalize_vec3(p_mid - p_root).unwrap_or(dir);
+    let des_u = try_normalize_vec3(solved_mid - p_root).unwrap_or(dir);
+    let dq_root = quat_from_rotation_arc(cur_u, des_u);
+    let root_model_rot_des = normalize4(quat_mul(dq_root, model.bones[root_idx].rotation));
+    let root_parent_rot = bones[root_idx]
+        .parent
+        .map_or(Quat::IDENTITY, |p| model.bones[p as usize].rotation);
+    let root_local_rot_des = normalize4(quat_mul(
+        quat_conjugate(root_parent_rot),
+        root_model_rot_des,
+    ));
+    local.bones[root_idx].rotation = slerp(local.bones[root_idx].rotation, root_local_rot_des, w);
+
+    if stretch_factor > 1.0 + 1e-6 {
+        let s_blend = 1.0 + (stretch_factor - 1.0) * w;
+        local.bones[mid_idx].translation *= s_blend;
+        local.bones[end_bone_idx].translation *= s_blend;
+    }
+
+    // Recompute chain model transforms after updating `root_idx`.
+    skeleton.eval_model_pose(local, model);
+
+    // 2. Rotate lower bone (`mid_idx`) to align `mid -> end` with `mid -> solved_end`.
+    let p_mid_after = model.bones[mid_idx].translation;
+    let p_end_after = model.bones[end_bone_idx].translation;
+    let cur_l = try_normalize_vec3(p_end_after - p_mid_after).unwrap_or(dir);
+    let des_l = try_normalize_vec3(solved_end - p_mid_after).unwrap_or(dir);
+    let dq_mid = quat_from_rotation_arc(cur_l, des_l);
+    let mid_model_rot_des = normalize4(quat_mul(dq_mid, model.bones[mid_idx].rotation));
+    let mid_local_rot_des = normalize4(quat_mul(
+        quat_conjugate(model.bones[root_idx].rotation),
+        mid_model_rot_des,
+    ));
+    local.bones[mid_idx].rotation = slerp(local.bones[mid_idx].rotation, mid_local_rot_des, w);
+
+    // Final forward kinematics refresh across full skeleton so descendants stay exact.
+    skeleton.eval_model_pose(local, model);
+
+    let f_root = model.bones[root_idx].translation;
+    let f_mid = model.bones[mid_idx].translation;
+    let f_end = model.bones[end_bone_idx].translation;
+    let target_error = vec3_len(f_end - target_model);
+    let stretch_error =
+        (vec3_len(f_mid - f_root) - len_a).abs() + (vec3_len(f_end - f_mid) - len_b).abs();
+
+    Ok(IkSolveResult {
+        target_error,
+        stretch_error,
+    })
+}
+
+/// Applies a clean-room clamped yaw/pitch look-at constraint to `bone_idx`, rotating the bone
+/// relative to its animated orientation within `[-max_yaw_deg, max_yaw_deg]` and
+/// `[-max_pitch_deg, max_pitch_deg]`, then refreshes `model`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_look_at(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    bone_idx: usize,
+    target_model: Vec3,
+    forward_axis: Vec3,
+    up_axis: Vec3,
+    max_yaw_deg: f32,
+    max_pitch_deg: f32,
+    weight: f32,
+) -> Result<(), Error> {
+    let bones = skeleton.bones();
+    if bone_idx >= bones.len() {
+        return Err(anim_err(format!(
+            "solve_look_at: bone_idx={bone_idx} out of range (bones={})",
+            bones.len()
+        )));
+    }
+    let w = dmath::clamp(weight, 0.0, 1.0);
+    if w <= 0.0 {
+        return Ok(());
+    }
+
+    let fwd = try_normalize_vec3(forward_axis)
+        .ok_or_else(|| anim_err("solve_look_at: forward_axis must be non-zero"))?;
+    let right = try_normalize_vec3(vec3_cross(up_axis, fwd))
+        .ok_or_else(|| anim_err("solve_look_at: up_axis and forward_axis must not be collinear"))?;
+    let up = try_normalize_vec3(vec3_cross(fwd, right))
+        .ok_or_else(|| anim_err("solve_look_at: degenerate orthonormal basis"))?;
+
+    let bone_model = model.bones[bone_idx];
+    let to_target_model = target_model - bone_model.translation;
+    let Some(dir_model) = try_normalize_vec3(to_target_model) else {
+        return Ok(());
+    };
+
+    // Express target direction in the bone's current animated local frame.
+    let dir_local = quat_rotate_vec3(quat_conjugate(bone_model.rotation), dir_model);
+    let f_comp = vec3_dot(dir_local, fwd);
+    let r_comp = vec3_dot(dir_local, right);
+    let u_comp = vec3_dot(dir_local, up);
+
+    let deg_to_rad = std::f32::consts::PI / 180.0;
+    let max_yaw = max_yaw_deg * deg_to_rad;
+    let max_pitch = max_pitch_deg * deg_to_rad;
+
+    let yaw = dmath::clamp(dmath::atan2(r_comp, f_comp), -max_yaw, max_yaw);
+    let horiz = (f_comp * f_comp + r_comp * r_comp).sqrt();
+    let pitch = dmath::clamp(dmath::atan2(u_comp, horiz), -max_pitch, max_pitch);
+
+    // Local delta rotation: yaw about `up`, then pitch up about `right` (`-pitch` lifts `+fwd` toward `+up`).
+    let q_yaw = quat_from_axis_angle(up, yaw);
+    let q_pitch = quat_from_axis_angle(right, -pitch);
+    let delta_local = normalize4(quat_mul(q_yaw, q_pitch));
+    let blended_delta = slerp(Quat::IDENTITY, delta_local, w);
+
+    // Apply local delta on the right of `local.rotation` (`R_new = R_cur * delta_local`).
+    local.bones[bone_idx].rotation =
+        normalize4(quat_mul(local.bones[bone_idx].rotation, blended_delta));
+    skeleton.eval_model_pose(local, model);
+    Ok(())
+}
+
+/// Steps a deterministic fixed-substep secondary-motion spring bone and applies its
+/// cone-clamped swing rotation to `bone_idx`, refreshing `model`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_spring_bone(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    bone_idx: usize,
+    body_pos: Vec3,
+    body_rot: Quat,
+    spring: &mut AnimSpringBone,
+    dt: f32,
+    substeps: u32,
+) -> Result<(), Error> {
+    let bones = skeleton.bones();
+    if bone_idx >= bones.len() {
+        return Err(anim_err(format!(
+            "step_spring_bone: bone_idx={bone_idx} out of range (bones={})",
+            bones.len()
+        )));
+    }
+
+    let tip_len = vec3_len(spring.tip_offset);
+    if tip_len < 1e-4 {
+        return Err(anim_err("step_spring_bone: tip_offset must be non-zero"));
+    }
+
+    let bone_model = model.bones[bone_idx];
+    let origin_w = body_pos + quat_rotate_vec3(body_rot, bone_model.translation);
+    let anim_rot_w = normalize4(quat_mul(body_rot, bone_model.rotation));
+    let rest_offset_w = quat_rotate_vec3(anim_rot_w, spring.tip_offset);
+    let rest_tip_w = origin_w + rest_offset_w;
+    let rest_dir_w = try_normalize_vec3(rest_offset_w).unwrap_or(Vec3::NEG_Y);
+
+    if !spring.initialized {
+        spring.tip_pos = clamp_vec3(rest_tip_w, -MAX_ANIM_COORD, MAX_ANIM_COORD);
+        spring.tip_vel = Vec3::ZERO;
+        spring.initialized = true;
+        return Ok(());
+    }
+
+    let n_sub = substeps.clamp(1, 8);
+    let sub_dt = dt / (n_sub as f32);
+    let max_angle = spring.max_angle_deg * (std::f32::consts::PI / 180.0);
+    let cos_max = dmath::cos(max_angle);
+    let sin_max = dmath::sin(max_angle);
+
+    let mut pos = spring.tip_pos;
+    let mut vel = spring.tip_vel;
+
+    for _ in 0..n_sub {
+        // Unconditionally A-stable backward-Euler spring-damper (`denom >= 1.0` for all
+        // `stiffness, damping, sub_dt >= 0`), preventing oscillation or blow-up at low tick rates.
+        let force = (rest_tip_w - pos) * spring.stiffness + spring.gravity;
+        let denom = 1.0 + spring.damping * sub_dt + spring.stiffness * sub_dt * sub_dt;
+        vel = clamp_vec3_len((vel + force * sub_dt) / denom, 500.0);
+        pos += vel * sub_dt;
+
+        // Enforce constant bone length `tip_len` and cone half-angle `max_angle` around `rest_dir_w`.
+        let mut dir = try_normalize_vec3(pos - origin_w).unwrap_or(rest_dir_w);
+        let d = dmath::clamp(vec3_dot(dir, rest_dir_w), -1.0, 1.0);
+        if d < cos_max {
+            let perp = dir - rest_dir_w * d;
+            if let Some(p_unit) = try_normalize_vec3(perp) {
+                dir = try_normalize_vec3(rest_dir_w * cos_max + p_unit * sin_max)
+                    .unwrap_or(rest_dir_w);
+            } else {
+                dir = rest_dir_w;
+            }
+        }
+        let constrained = origin_w + dir * tip_len;
+        // Project tip velocity onto the tangent plane of the inextensible rod constraint sphere.
+        let radial = vec3_dot(vel, dir);
+        vel -= dir * radial;
+        vel = clamp_vec3_len(vel, 500.0);
+        pos = clamp_vec3(constrained, -MAX_ANIM_COORD, MAX_ANIM_COORD);
+    }
+
+    spring.tip_pos = pos;
+    spring.tip_vel = vel;
+
+    let cur_dir_w = try_normalize_vec3(pos - origin_w).unwrap_or(rest_dir_w);
+    let dq_world = quat_from_rotation_arc(rest_dir_w, cur_dir_w);
+    let target_rot_w = normalize4(quat_mul(dq_world, anim_rot_w));
+    let target_rot_model = normalize4(quat_mul(quat_conjugate(body_rot), target_rot_w));
+    let parent_rot_model = bones[bone_idx]
+        .parent
+        .map_or(Quat::IDENTITY, |p| model.bones[p as usize].rotation);
+    local.bones[bone_idx].rotation =
+        normalize4(quat_mul(quat_conjugate(parent_rot_model), target_rot_model));
+
+    skeleton.eval_model_pose(local, model);
+    Ok(())
+}
+
+#[inline]
+fn clamp_vec3(v: Vec3, lo: f32, hi: f32) -> Vec3 {
+    Vec3::new(
+        dmath::clamp(v.x, lo, hi),
+        dmath::clamp(v.y, lo, hi),
+        dmath::clamp(v.z, lo, hi),
+    )
+}
+
+#[inline]
+fn clamp_vec3_len(v: Vec3, max_len: f32) -> Vec3 {
+    let l = vec3_len(v);
+    if !l.is_finite() || l <= 0.0 {
+        return Vec3::ZERO;
+    }
+    if l > max_len { v * (max_len / l) } else { v }
+}

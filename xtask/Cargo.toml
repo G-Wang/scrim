@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+scrim-anim = { path = "../crates/scrim-anim" }
 scrim-core = { path = "../crates/scrim-core" }
 scrim-math = { path = "../crates/scrim-math" }
 scrim-nav = { path = "../crates/scrim-nav" }

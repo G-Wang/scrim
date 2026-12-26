@@ -1,6 +1,6 @@
 ---
 name: scrim
-description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics and 3D navigation, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-nav`, `scrim-render`).
+description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, navigation, and skeletal animation, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-nav`, `scrim-anim`, `scrim-render`).
 ---
 
 # Scrim — Agent Skill (v2)
@@ -46,6 +46,7 @@ scrim-core = { path = "/path/to/scrim/crates/scrim-core" }
 scrim-math = { path = "/path/to/scrim/crates/scrim-math" }
 scrim-physics = { path = "/path/to/scrim/crates/scrim-physics" } # Optional: deterministic 3D rigid bodies, character controller, spatial queries
 scrim-nav = { path = "/path/to/scrim/crates/scrim-nav" }         # Optional: deterministic 3D navmesh builder, A* + funnel pathfinding, obstacles & crowd avoidance
+scrim-anim = { path = "/path/to/scrim/crates/scrim-anim" }       # Optional: deterministic 3D skeletal animation, blending, IK, springs & motion telemetry
 scrim-render = { path = "/path/to/scrim/crates/scrim-render" }   # Optional: 3D Render IR, headless PBR clip capture, visual invariants
 serde_json = "1"
 
@@ -503,7 +504,25 @@ To enable navigation in a CLI/scenario game, add `&scrim_nav::PLUGIN` to `Game::
   - `name = "nav::no_overlap"`, `params = { max = 0.05 }` — fails if `steps == 0`, 0 active agents exist, or historical `peak_agent_overlap > max`.
   - `name = "nav::on_navmesh"`, `params = { max_dist = 0.05 }` — fails if `steps == 0`, 0 active agents exist, mesh is empty, or any agent lies further than `max_dist` from a walkable polygon.
 
-## 9. Error Code Recovery Table
+## 9. Deterministic 3D Skeletal Animation (`scrim-anim`)
+
+To enable skeletal animation in a CLI/scenario game, add `&scrim_anim::PLUGIN` to `Game::plugins` **and** include `"anim"` in `game.toml`'s `plugins = ["anim", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_anim::PLUGIN)`):
+
+- **Opaque stores (`"anim::library"` & `"anim::poses"`):** Register validated topological [`Skeleton`]s (`Skeleton::new` or `Skeleton::humanoid_biped`) and keyframe [`AnimClip`]s (`AnimClip::new`, `procedural_walk_cycle`, `procedural_idle`) into `AnimLibrary` inside a startup system (`.writes_opaque::<AnimLibrary>()`) via `ctx.opaque_mut::<AnimLibrary>()?.add_skeleton(...)` / `.add_clip(...)`. After `anim::step` runs, read evaluated `LocalPose`, `ModelPose`, and column-major `[f32; 16]` `SkinPalette` directly from `AnimPoseStore` (`ctx.opaque::<AnimPoseStore>()` or `sim.world.try_opaque::<AnimPoseStore>()`). Both stores serialize automatically in `Sim::snapshot()` / `Sim::hash()`.
+- **Components:**
+  - `AnimPlayer` (`skeleton`, `clip`, `time`, `speed`, `loop_mode: Once | Loop | PingPong`, `playing`, `prev_clip` / `blend_duration` / `blend_curve: Linear | Smoothstep | Inertial`, 1D phase-synced `blend_clip` / `blend_weight`, masked `additive_clip` / `additive_weight` / `additive_mask_root`, `apply_root_motion` / `root_motion_delta`, `left_foot_bone` / `right_foot_bone`; call `player.transition_to(...)` for smooth cross-fades). If paired with `Transform`, `Transform::scale` must be unit `Vec3::ONE` (scale via bone tracks; non-unit scale fails with `E-ANIM`).
+  - `AnimTwoBoneIk` (`end_bone`, `target`, `pole`, `target_in_world`, `weight`, `max_stretch`, `last_error`, `last_stretch_error` — exact law-of-cosines solver conserving bone lengths rigidly when `max_stretch == 1.0`).
+  - `AnimLookAt` (`bone`, `target`, `target_in_world`, `forward_axis`, `up_axis`, `max_yaw_deg`, `max_pitch_deg`, `weight`).
+  - `AnimSpringBone` (`bone`, `stiffness`, `damping`, `gravity`, `max_angle_deg`, `tip_offset`, snapshot-persisted `tip_pos` / `tip_vel`).
+  - Modifiers (`AnimTwoBoneIk`, `AnimLookAt`, `AnimSpringBone`) must sit on an entity that also has `AnimPlayer` (orphan modifiers fail loudly with `E-ANIM`). Entities with `apply_root_motion`, world-space `AnimTwoBoneIk`/`AnimLookAt`, or `AnimSpringBone` must also have a valid `Transform` (missing `Transform` fails with `E-ANIM`).
+- **Resources, Events & Offline QA:** `AnimConfig` (`enable_ik`, `enable_look_at`, `enable_springs`, `apply_root_motion`, `bind_flash_eps`, `foot_plant_height_eps`, `spring_substeps`), `AnimTelemetry` (`steps`, `active_players`, `clips_evaluated`, `active_ik_solves`, `active_look_ats`, `active_springs`, `tracked_foot_players`, `events_emitted`, `bind_pose_frames`, `jerk_samples`, `foot_slide_samples`, `max_bone_jerk`, `peak_bone_jerk`, `max_foot_slide`, `peak_foot_slide`, `max_ik_target_error`, `max_ik_stretch`, `peak_ik_stretch`), `AnimEvent` (`Marker | ClipFinished | TransitionComplete | FootPlant`), and `MotionAnalyzer::analyze` for offline pose-stream swing/lift/slide/cadence/jerk/jitter checks.
+- **Built-in scenario assertions (`[[sim.assert]]`):**
+  - `name = "anim::no_bind_flash"`, `params = {}` — fails if `steps == 0`, 0 active players exist, or `bind_pose_frames > 0`.
+  - `name = "anim::max_jerk"`, `params = { max = 10.0 }` — fails if `steps == 0`, `jerk_samples == 0` (needs `>= 3` stepped ticks), or historical `peak_bone_jerk > max` m/s.
+  - `name = "anim::max_foot_slide"`, `params = { max = 0.5 }` — fails if `steps == 0`, `foot_slide_samples == 0` (needs `>= 2` stepped ticks), or historical `peak_foot_slide > max` m/s.
+  - `name = "anim::no_ik_stretch"`, `params = { max = 0.005 }` — fails if `steps == 0`, 0 active weighted (`weight > 0`) IK solves exist, or historical `peak_ik_stretch > max` m.
+
+## 10. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
 | --- | --- |
@@ -520,6 +539,7 @@ To enable navigation in a CLI/scenario game, add `&scrim_nav::PLUGIN` to `Game::
 | `E-INVARIANT` | Invariant, detector, expect, assertion, fuzz check, visual `--check`, or `img-diff` threshold failed (check `samples == 0`, `first_failed_tick`, and `detail` / `why`) |
 | `E-PHYSICS` | Invalid physics state (missing `Transform`/`Collider`, `CharacterController` + `RigidBody` conflict, non-unit `Transform::scale`, non-finite/out-of-range pose/config, zero-length quaternion, or invalid spatial query arguments) |
 | `E-NAV` | Invalid navigation state (invalid `NavMesh`/builder geometry, missing `Transform`, non-unit `Transform::scale`, zero-length quaternion, out-of-range `NavAgent`/`NavObstacle`/`NavConfig`, or invalid spatial query arguments) |
+| `E-ANIM` | Invalid animation state (invalid `Skeleton`/`AnimClip`/`AnimLibrary`, missing skeleton/clip/bone/IK-chain ancestry, orphan `AnimTwoBoneIk`/`AnimLookAt`/`AnimSpringBone` without `AnimPlayer`, `apply_root_motion` / world-space IK or look-at / `AnimSpringBone` without `Transform`, non-unit `Transform::scale`, or out-of-range fields/config) |
 | `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |
