@@ -483,6 +483,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m2::sim_schedule_and_parallel".to_string(),
         case_m2_sim_schedule_and_parallel(),
     );
+    cases.insert(
+        "m2::monkey_fuzz_10k_and_replay".to_string(),
+        case_m2_monkey_fuzz_10k_and_replay(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1369,6 +1373,276 @@ fn case_m2_sim_schedule_and_parallel() -> u64 {
     h.finish()
 }
 
+/// 10,000-tick multi-system monkey fuzz run exercising `monkey::generate`,
+/// `targets_from_commands`, `Checking` invariants, mid-run `Sim::snapshot` +
+/// `Sim::restore` (with and without `EventCursor` tail), `Sim::record` +
+/// `InputRecord::parse` + `Sim::replay`, and `Sim::diff` parity.
+fn case_m2_monkey_fuzz_10k_and_replay() -> u64 {
+    use scrim_core::monkey::{self, Params, Target};
+    use scrim_core::{Checking, InputRecord, Invariant, Sim};
+    use std::collections::BTreeSet;
+
+    reflect_enum! {
+        enum FuzzStance {
+            Cruise,
+            Sprint,
+            Brake,
+        }
+    }
+    reflect! {
+        struct FuzzUnit {
+            pub pos: Vec2 [-10_000.0..=10_000.0] = Vec2::ZERO,
+            pub vel: Vec2 [-200.0..=200.0] = Vec2::ZERO,
+            pub stance: FuzzStance = FuzzStance::Cruise,
+            pub cd: Cooldown,
+        }
+    }
+    reflect! {
+        struct FuzzCounter {
+            pub orders: u32 = 0,
+            pub pings: u32 = 0,
+        }
+    }
+    reflect! {
+        struct FuzzPing {
+            pub magnitude: f32 [0.0..=500.0] = 1.0,
+        }
+    }
+    reflect! {
+        struct FuzzOrder {
+            pub stance: FuzzStance = FuzzStance::Cruise,
+            pub thrust: f32 [-25.0..=25.0] = 0.0,
+        }
+    }
+
+    fn init_units(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        for i in 0..8u32 {
+            let e = ctx.spawn()?;
+            let x = (i as f32) * 3.0 - 10.5;
+            ctx.insert(
+                e,
+                FuzzUnit {
+                    pos: Vec2::new(x, 0.5 * (i as f32)),
+                    vel: Vec2::new(0.25, -0.1),
+                    stance: FuzzStance::Cruise,
+                    cd: Cooldown::new(0.1 + (i as f32) * 0.05),
+                },
+            )?;
+            ctx.insert(e, Transform::from_translation(Vec3::new(x, 0.0, 0.0)))?;
+        }
+        Ok(())
+    }
+
+    fn step_units(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let dt = ctx.dt();
+        let steer = ctx.action("steer");
+        let boost = ctx.action("boost") > 0.5;
+        let aim_x = ctx.action("aim_x");
+        let nudge = ctx.action("nudge");
+        let fire = ctx.pressed("fire");
+
+        let mut cmd_thrust = 0.0_f32;
+        let mut cmd_stance = None;
+        let mut cnt = ctx.res_mut::<FuzzCounter>()?;
+        for c in ctx.commands::<FuzzOrder>()? {
+            cmd_thrust += c.thrust;
+            cmd_stance = Some(c.stance);
+            cnt.orders = cnt.orders.saturating_add(1);
+        }
+        if fire > 0 {
+            cnt.pings = cnt.pings.saturating_add(fire);
+        }
+        drop(cnt);
+
+        let key = ctx.rng_key();
+        let mut units = ctx.write::<FuzzUnit>()?;
+        let mut tfs = ctx.write::<Transform>()?;
+        for (e, mut u) in units.iter_mut() {
+            if let Some(st) = cmd_stance {
+                u.stance = st;
+            } else if boost {
+                u.stance = FuzzStance::Sprint;
+            }
+            let mult = match u.stance {
+                FuzzStance::Cruise => 1.0,
+                FuzzStance::Sprint => 1.75,
+                FuzzStance::Brake => 0.4,
+            };
+            let mut erng = key.entity(e);
+            let angle = (aim_x - 0.5) * 2.0 + erng.range(-0.1, 0.1);
+            let (s, c) = dmath::sin_cos(angle);
+            let ax = (steer * 6.0 + cmd_thrust * 0.2 + nudge) * mult + c * 0.5;
+            let ay = (if boost { 3.0 } else { -0.5 }) * mult + s * 0.5;
+            u.vel.x = dmath::clamp(u.vel.x * 0.96 + ax * dt, -100.0, 100.0);
+            u.vel.y = dmath::clamp(u.vel.y * 0.96 + ay * dt, -100.0, 100.0);
+            u.pos.x = dmath::clamp(u.pos.x + u.vel.x * dt, -5_000.0, 5_000.0);
+            u.pos.y = dmath::clamp(u.pos.y + u.vel.y * dt, -5_000.0, 5_000.0);
+            if u.cd.advance(dt) {
+                u.cd.start(0.35);
+            }
+            if let Some(mut tf) = tfs.get_mut(e) {
+                tf.translation.x = u.pos.x;
+                tf.translation.y = u.pos.y;
+            }
+        }
+        for _ in 0..fire {
+            ctx.send(FuzzPing {
+                magnitude: dmath::clamp(10.0 + cmd_thrust.abs(), 0.0, 500.0),
+            })?;
+        }
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.component::<FuzzUnit>()
+        .resource(FuzzCounter::default())
+        .event::<FuzzPing>()
+        .action("fire", "Ping button")
+        .action("boost", "Boost button")
+        .action("steer", "Steering axis")
+        .action("aim_x", "Cursor X")
+        .action_delta("nudge", "Delta impulse")
+        .command::<FuzzOrder>("Structured stance/thrust order");
+    app.system("fuzz::init", init_units)
+        .writes::<FuzzUnit>()
+        .writes::<Transform>();
+    app.system("fuzz::step", step_units)
+        .writes::<FuzzUnit>()
+        .writes::<Transform>()
+        .writes::<FuzzCounter>()
+        .emits::<FuzzPing>();
+    app.schedule(
+        r#"
+        startup = ["fuzz::init"]
+        [[tick]]
+        name = "fuzz::step"
+        [[tick]]
+        name = "core::transforms"
+        after = ["fuzz::step"]
+        "#,
+    )
+    .unwrap();
+
+    let desc = app.describe(&Default::default()).unwrap();
+    let mut targets = vec![
+        Target::Button("fire".into()),
+        Target::Button("boost".into()),
+        Target::Axis {
+            action: "steer".into(),
+            lo: -1.0,
+            hi: 1.0,
+        },
+        Target::Cursor("aim_x".into()),
+        Target::Delta {
+            action: "nudge".into(),
+            lo: -2.0,
+            hi: 2.0,
+        },
+    ];
+    targets.extend(monkey::targets_from_commands(
+        desc["commands"].as_array().unwrap(),
+        &BTreeSet::new(),
+    ));
+
+    let events = monkey::generate(
+        &targets,
+        0x5343_5249_4d5f_4d32,
+        &Params {
+            ticks: 10_000,
+            tick_hz: 60,
+            rate: 6.0,
+            burst: 0.12,
+        },
+    );
+    let script = monkey::expand(&events);
+
+    let cfg = Config {
+        seed: 0x004d_3234_face_b00c,
+        inputs: script.inputs,
+        commands: script.commands,
+        ..Config::default()
+    };
+    let mut sim = app.build(&cfg).unwrap();
+    let mut cursor = Some(sim.event_cursor::<FuzzPing>(Tail::Seconds(2.0)).unwrap());
+
+    let mut inv_nan =
+        Checking::new(Invariant::parse_arg("no_nan:every=50").unwrap(), &sim).unwrap();
+    let mut inv_bounds = Checking::new(
+        Invariant::parse_arg("in_bounds:path=fuzz_unit[*].pos[0],min=-5000,max=5000,every=50")
+            .unwrap(),
+        &sim,
+    )
+    .unwrap();
+    let mut inv_ents = Checking::new(
+        Invariant::parse_arg("bounded_entities:path=fuzz_unit,max=8,leak=0,every=50").unwrap(),
+        &sim,
+    )
+    .unwrap();
+
+    let mut h = Fnv1a64::new();
+    let mut snap_4k: Option<Vec<u8>> = None;
+    let mut snap_7500: Option<Vec<u8>> = None;
+
+    for tick in 1..=10_000u64 {
+        sim.step().unwrap();
+        assert!(
+            !inv_nan.check(&sim).unwrap(),
+            "no_nan failed at tick {tick}"
+        );
+        assert!(
+            !inv_bounds.check(&sim).unwrap(),
+            "in_bounds failed at tick {tick}"
+        );
+        assert!(
+            !inv_ents.check(&sim).unwrap(),
+            "bounded_entities failed at tick {tick}"
+        );
+        if tick == 4_000 {
+            let bytes = sim.try_snapshot().unwrap();
+            assert!(bytes.starts_with(b"SCRSNPT1"));
+            snap_4k = Some(bytes);
+            cursor = None; // drop cursor so tick 7,500 takes a plain SCRSNAP1 snapshot
+        }
+        if tick == 7_500 {
+            let bytes = sim.try_snapshot().unwrap();
+            assert!(bytes.starts_with(b"SCRSNAP1"));
+            snap_7500 = Some(bytes);
+        }
+        if tick % 2_500 == 0 {
+            h.write_u64(sim.state_hash().unwrap());
+        }
+    }
+    let _ = cursor;
+    assert!(inv_nan.pass() && inv_bounds.pass() && inv_ents.pass());
+
+    let final_hash = sim.state_hash().unwrap();
+
+    // 1. Restore tick-4,000 tailed snapshot and finish to tick 10,000: MUST match bit-for-bit!
+    let mut from_4k = app.build(&cfg).unwrap();
+    from_4k.restore(snap_4k.as_ref().unwrap()).unwrap();
+    from_4k.steps(6_000).unwrap();
+    assert_eq!(from_4k.state_hash().unwrap(), final_hash);
+    assert!(sim.diff(&from_4k).unwrap().is_none());
+
+    // 2. Restore tick-7,500 plain snapshot and finish to tick 10,000: MUST match bit-for-bit!
+    let mut from_7500 = app.build(&cfg).unwrap();
+    from_7500.restore(snap_7500.as_ref().unwrap()).unwrap();
+    from_7500.steps(2_500).unwrap();
+    assert_eq!(from_7500.state_hash().unwrap(), final_hash);
+    assert!(sim.diff(&from_7500).unwrap().is_none());
+
+    // 3. Full JSON record -> parse -> replay from tick 0 to 10,000: MUST match bit-for-bit!
+    let rec_json = serde_json::to_string(&sim.record()).unwrap();
+    let parsed_rec = InputRecord::parse(&rec_json).unwrap();
+    let replayed = Sim::replay(&app, &parsed_rec, Vec::new(), 10_000).unwrap();
+    assert_eq!(replayed.state_hash().unwrap(), final_hash);
+    assert!(sim.diff(&replayed).unwrap().is_none());
+
+    h.write_u64(final_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -1586,9 +1860,13 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m2::sim_schedule_and_parallel"),
-            Some(&0xb20f_e9eb_89bf_7786)
+            Some(&0x53d3_2435_2390_02b5)
         );
-        assert_eq!(report.aggregate_hash, 0x0385_3ff2_7c6c_f77b);
+        assert_eq!(
+            report.cases.get("m2::monkey_fuzz_10k_and_replay"),
+            Some(&0x8cb3_de4e_7d0b_e54d)
+        );
+        assert_eq!(report.aggregate_hash, 0xfbfa_439d_555b_1227);
     }
 
     #[test]

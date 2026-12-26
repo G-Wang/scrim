@@ -12,7 +12,7 @@
 use crate::Error;
 use crate::column::Column;
 use crate::commands::{CommandKind, QueuedCommand};
-use crate::reflect::{Reflect, snake_case};
+use crate::reflect::{DecodeLimits, Reflect, snake_case};
 use crate::schedule::Access;
 use crate::world::{Entity, World};
 use scrim_math::hash::fnv64;
@@ -38,6 +38,7 @@ pub struct Ctx<'a> {
     pub(crate) edges: &'a BTreeMap<String, (u32, u32)>,
     pub(crate) cmd_kinds: &'a [CommandKind],
     pub(crate) cmd_queue: &'a [QueuedCommand],
+    pub(crate) cmd_limits: DecodeLimits,
     pub(crate) commands: Vec<Deferred>,
     pub(crate) tick: u64,
     pub(crate) fixed_dt: f64,
