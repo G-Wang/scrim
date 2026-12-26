@@ -32,3 +32,14 @@ a PR is merged.
   Input minimization algorithm by Andreas Zeller and Ralf Hildebrandt ("Simplifying
   and Isolating Failure-Inducing Input", *IEEE Transactions on Software Engineering*,
   2002), implemented cleanly from the published algorithm.
+
+- **Cook–Torrance GGX Microfacet BRDF** (`crates/scrim-render/src/shader.wgsl`):
+  Standard microfacet PBR formulation (B. Walter et al., *EGSR*, 2007; C. Schlick,
+  *Computer Graphics Forum*, 1994; B. Karis, *Real Shading in Unreal Engine 4*, 2013),
+  implemented cleanly from published equations.
+
+- **ACES Filmic Tone Mapping Rational Fit** (`crates/scrim-render/src/shader.wgsl`):
+  Rational approximation curve published by Krzysztof Narkowicz (2016,
+  <https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/>,
+  public domain / CC0), implemented directly in WGSL.
+

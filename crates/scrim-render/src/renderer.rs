@@ -1,0 +1,1146 @@
+//! Headless offscreen `wgpu` PBR/lit renderer (`Renderer`, `RenderConfig`,
+//! `BackendPref`, `AdapterSummary`).
+//!
+//! Operates completely without a window or display server — works identically
+//! on Lavapipe software Vulkan (CI / containers), NVIDIA/AMD hardware Vulkan,
+//! Metal, and DX12, with zero process-wide mutable globals.
+
+use crate::image::RenderedImage;
+use crate::ir::{Frame, MAX_POINT_LIGHTS, Primitive, render_err};
+use crate::mesh::{Aabb, MeshData, Vertex, generate_primitive};
+use bytemuck::{Pod, Zeroable};
+use scrim_core::Error;
+use scrim_core::glam::{Mat4, Vec3, Vec4};
+use scrim_math::dmath;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::PI;
+use std::sync::mpsc;
+
+/// Maximum offscreen viewport width or height.
+pub const MAX_DIMENSION: u32 = 4096;
+/// Minimum shadow map resolution.
+pub const MIN_SHADOW_SIZE: u32 = 128;
+/// Maximum number of distinct procedural primitive GPU meshes retained across frames.
+pub const MAX_CACHED_PRIMITIVES: usize = 512;
+/// Maximum aggregate vertex + index bytes uploaded for custom meshes in a single frame (128 MiB).
+pub const MAX_CUSTOM_MESH_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Adapter selection preference for [`Renderer::new`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendPref {
+    /// Prefer a hardware GPU if available; fall back cleanly to software (Lavapipe).
+    #[default]
+    Auto,
+    /// Require a non-CPU hardware GPU (`DiscreteGpu`, `IntegratedGpu`, or `VirtualGpu`).
+    Hardware,
+    /// Force software fallback adapter (e.g., Mesa Lavapipe CPU Vulkan for CI parity).
+    Software,
+}
+
+/// Configuration for a headless [`Renderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub shadow_size: u32,
+    pub backend: BackendPref,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 360,
+            shadow_size: 1024,
+            backend: BackendPref::Auto,
+        }
+    }
+}
+
+impl RenderConfig {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.width == 0 || self.width > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "render width {} must be in 1..={MAX_DIMENSION}",
+                self.width
+            )));
+        }
+        if self.height == 0 || self.height > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "render height {} must be in 1..={MAX_DIMENSION}",
+                self.height
+            )));
+        }
+        if self.shadow_size < MIN_SHADOW_SIZE || self.shadow_size > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "shadow_size {} must be in {MIN_SHADOW_SIZE}..={MAX_DIMENSION}",
+                self.shadow_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Machine-readable summary of the active `wgpu` GPU/software adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterSummary {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver: String,
+    pub driver_info: String,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PointLightGpu {
+    pos_range: [f32; 4],
+    color_intensity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniformsGpu {
+    view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_fwd: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_top: [f32; 4],
+    sky_horizon: [f32; 4],
+    ground_color: [f32; 4],
+    fog_color: [f32; 4],
+    point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceGpu {
+    model: [[f32; 4]; 4],
+    normal_mat: [[f32; 4]; 4],
+    albedo: [f32; 4],
+    pbr: [f32; 4],
+    emissive: [f32; 4],
+}
+
+struct GpuMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
+/// Headless offscreen PBR/lit `wgpu` renderer with bounded per-instance mesh caching,
+/// 2-pass opaque + back-to-front translucent rendering, and zero process-wide mutable globals.
+pub struct Renderer {
+    cfg: RenderConfig,
+    adapter_summary: AdapterSummary,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    frame_bgl: wgpu::BindGroupLayout,
+    shadow_bind_group: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    opaque_pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    shadow_view: wgpu::TextureView,
+    readback_buf: wgpu::Buffer,
+    padded_bytes_per_row: u32,
+    primitive_cache: BTreeMap<String, GpuMesh>,
+}
+
+impl Renderer {
+    /// Initializes a headless `wgpu` device, pipelines, and offscreen targets.
+    pub fn new(cfg: RenderConfig) -> Result<Self, Error> {
+        cfg.validate()?;
+
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(instance_desc);
+
+        let adapter = request_adapter(&instance, cfg.backend)?;
+        let info = adapter.get_info();
+        let adapter_summary = AdapterSummary {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver,
+            driver_info: info.driver_info,
+        };
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("scrim-render-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .map_err(|e| {
+            render_err(format!(
+                "failed to create wgpu device on adapter `{}` ({}): {e}",
+                adapter_summary.name, adapter_summary.backend
+            ))
+        })?;
+
+        let max_tex = device.limits().max_texture_dimension_2d;
+        if cfg.width > max_tex || cfg.height > max_tex || cfg.shadow_size > max_tex {
+            return Err(render_err(format!(
+                "render dimensions {}x{} / shadow {} exceed adapter limit max_texture_dimension_2d={max_tex}",
+                cfg.width, cfg.height, cfg.shadow_size
+            )));
+        }
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scrim-pbr-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scrim-frame-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scrim-shadow-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+            ],
+        };
+
+        let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-shadow-layout"),
+            bind_group_layouts: &[Some(&frame_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-shadow-pipeline"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-sky-pipeline"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-main-layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&shadow_bgl)],
+            immediate_size: 0,
+        });
+        let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-opaque-pipeline"),
+            layout: Some(&main_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Translucent pass: depth test on, depth write off, preserve opaque destination alpha (= 1.0).
+        let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-translucent-pipeline"),
+            layout: Some(&main_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertex_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-frame-uniforms"),
+            size: size_of::<FrameUniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrim-color-target"),
+            size: wgpu::Extent3d {
+                width: cfg.width,
+                height: cfg.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrim-depth-target"),
+            size: wgpu::Extent3d {
+                width: cfg.width,
+                height: cfg.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrim-shadow-map"),
+            size: wgpu::Extent3d {
+                width: cfg.shadow_size,
+                height: cfg.shadow_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scrim-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-shadow-bg"),
+            layout: &shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
+        let unpadded = cfg.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded.div_ceil(align) * align;
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-readback-buf"),
+            size: u64::from(padded_bytes_per_row) * u64::from(cfg.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        Ok(Self {
+            cfg,
+            adapter_summary,
+            device,
+            queue,
+            frame_bgl,
+            shadow_bind_group,
+            shadow_pipeline,
+            sky_pipeline,
+            opaque_pipeline,
+            translucent_pipeline,
+            uniform_buf,
+            color_tex,
+            color_view,
+            depth_view,
+            shadow_view,
+            readback_buf,
+            padded_bytes_per_row,
+            primitive_cache: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the active renderer configuration.
+    #[inline]
+    pub fn config(&self) -> RenderConfig {
+        self.cfg
+    }
+
+    /// Returns metadata describing the selected GPU or software adapter.
+    #[inline]
+    pub fn adapter_summary(&self) -> &AdapterSummary {
+        &self.adapter_summary
+    }
+
+    /// Returns the number of cached procedural GPU meshes currently retained.
+    #[inline]
+    pub fn cached_primitive_count(&self) -> usize {
+        self.primitive_cache.len()
+    }
+
+    /// Validates `frame`, renders shadow + sky + opaque + sorted translucent PBR passes
+    /// headlessly, and reads back tightly-packed 8-bit sRGB RGBA pixels into a [`RenderedImage`].
+    pub fn render(&mut self, frame: &Frame) -> Result<RenderedImage, Error> {
+        frame.validate()?;
+
+        // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
+        let shadow_aabb = shadow_caster_aabb(frame)?;
+        let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
+        let uniforms = build_frame_uniforms(frame, self.cfg, light_vp);
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // Evict stale primitive cache entries if full before preparing this frame.
+        if self.primitive_cache.len() >= MAX_CACHED_PRIMITIVES {
+            self.primitive_cache.clear();
+        }
+
+        // Upload ONLY custom meshes actually referenced by at least one instance,
+        // enforcing both per-buffer device limits and a total per-frame byte budget.
+        let referenced_custom: BTreeSet<&str> = frame
+            .instances
+            .iter()
+            .filter_map(|inst| match &inst.mesh {
+                Primitive::Custom(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut custom_bytes_total = 0u64;
+        let mut custom_gpu: BTreeMap<String, GpuMesh> = BTreeMap::new();
+        for name in referenced_custom {
+            let mesh = frame
+                .custom_meshes
+                .get(name)
+                .ok_or_else(|| render_err(format!("referenced custom mesh {name:?} missing")))?;
+            let mesh_bytes = (mesh.vertices.len() as u64)
+                .saturating_mul(size_of::<Vertex>() as u64)
+                .saturating_add(
+                    (mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64),
+                );
+            custom_bytes_total = custom_bytes_total.saturating_add(mesh_bytes);
+            if custom_bytes_total > MAX_CUSTOM_MESH_FRAME_BYTES {
+                return Err(render_err(format!(
+                    "referenced custom meshes ({custom_bytes_total} bytes) exceed per-frame budget {MAX_CUSTOM_MESH_FRAME_BYTES} bytes"
+                )));
+            }
+            custom_gpu.insert(name.to_string(), upload_mesh(&self.device, name, mesh)?);
+        }
+
+        // Ephemeral procedural meshes for frames exceeding MAX_CACHED_PRIMITIVES distinct primitives.
+        let mut ephemeral_prims: BTreeMap<String, GpuMesh> = BTreeMap::new();
+        let mut instance_gpu: Vec<InstanceGpu> = Vec::with_capacity(frame.instances.len().max(1));
+        struct DrawItem {
+            idx: u32,
+            key: String,
+            is_custom: bool,
+            cast_shadow: bool,
+            translucent: bool,
+            dist_sq: f32,
+        }
+        let mut draw_items: Vec<DrawItem> = Vec::with_capacity(frame.instances.len());
+
+        for (idx, inst) in frame.instances.iter().enumerate() {
+            let key = inst.mesh.cache_key();
+            let is_custom = matches!(inst.mesh, Primitive::Custom(_));
+            if !is_custom
+                && !self.primitive_cache.contains_key(&key)
+                && !ephemeral_prims.contains_key(&key)
+            {
+                let mesh = generate_primitive(&inst.mesh)?;
+                let gpu = upload_mesh(&self.device, &key, &mesh)?;
+                if self.primitive_cache.len() < MAX_CACHED_PRIMITIVES {
+                    self.primitive_cache.insert(key.clone(), gpu);
+                } else {
+                    ephemeral_prims.insert(key.clone(), gpu);
+                }
+            }
+            let translucent = inst.material.albedo[3] < 1.0;
+            let to_inst = inst.position - frame.camera.eye;
+            let dist_sq = to_inst.length_squared();
+            instance_gpu.push(InstanceGpu {
+                model: inst.model_matrix().to_cols_array_2d(),
+                normal_mat: inst.normal_matrix().to_cols_array_2d(),
+                albedo: inst.material.albedo,
+                pbr: [
+                    inst.material.metallic,
+                    inst.material.roughness,
+                    inst.material.checker_scale,
+                    0.0,
+                ],
+                emissive: [
+                    inst.material.emissive[0],
+                    inst.material.emissive[1],
+                    inst.material.emissive[2],
+                    0.0,
+                ],
+            });
+            draw_items.push(DrawItem {
+                idx: idx as u32,
+                key: match &inst.mesh {
+                    Primitive::Custom(name) => name.clone(),
+                    _ => key,
+                },
+                is_custom,
+                cast_shadow: inst.cast_shadow && !translucent,
+                translucent,
+                dist_sq,
+            });
+        }
+        if instance_gpu.is_empty() {
+            // Keep storage buffer non-zero so bind group validation always succeeds on empty scenes.
+            instance_gpu.push(InstanceGpu::zeroed());
+        }
+
+        let inst_bytes = bytemuck::cast_slice(&instance_gpu);
+        let max_storage = self.device.limits().max_storage_buffer_binding_size as usize;
+        if inst_bytes.len() > max_storage {
+            return Err(render_err(format!(
+                "instance storage buffer ({} bytes) exceeds adapter limit max_storage_buffer_binding_size={max_storage}",
+                inst_bytes.len()
+            )));
+        }
+        let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-instances-buf"),
+            size: inst_bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&inst_buf, 0, inst_bytes);
+
+        let frame_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-frame-bg"),
+            layout: &self.frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inst_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let lookup_mesh = |item: &DrawItem| -> Option<&GpuMesh> {
+            if item.is_custom {
+                custom_gpu.get(&item.key)
+            } else {
+                self.primitive_cache
+                    .get(&item.key)
+                    .or_else(|| ephemeral_prims.get(&item.key))
+            }
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("scrim-render-encoder"),
+            });
+
+        // Pass 0: Shadow depth map (opaque shadow casters only)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scrim-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if frame.sun.casts_shadow {
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &frame_bg, &[]);
+                for item in &draw_items {
+                    if !item.cast_shadow {
+                        continue;
+                    }
+                    if let Some(m) = lookup_mesh(item) {
+                        pass.set_vertex_buffer(0, m.vb.slice(..));
+                        pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                    }
+                }
+            }
+        }
+
+        // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scrim-main-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // Sky gradient backdrop (writes alpha = 1.0 across entire target)
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &frame_bg, &[]);
+            pass.draw(0..3, 0..1);
+
+            // Opaque 3D geometry (depth write enabled)
+            pass.set_pipeline(&self.opaque_pipeline);
+            pass.set_bind_group(0, &frame_bg, &[]);
+            pass.set_bind_group(1, &self.shadow_bind_group, &[]);
+            let mut translucent_order: Vec<&DrawItem> = Vec::new();
+            for item in &draw_items {
+                if item.translucent {
+                    translucent_order.push(item);
+                    continue;
+                }
+                if let Some(m) = lookup_mesh(item) {
+                    pass.set_vertex_buffer(0, m.vb.slice(..));
+                    pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                }
+            }
+
+            // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
+            if !translucent_order.is_empty() {
+                translucent_order.sort_by(|a, b| {
+                    b.dist_sq
+                        .total_cmp(&a.dist_sq)
+                        .then_with(|| a.idx.cmp(&b.idx))
+                });
+                pass.set_pipeline(&self.translucent_pipeline);
+                pass.set_bind_group(0, &frame_bg, &[]);
+                pass.set_bind_group(1, &self.shadow_bind_group, &[]);
+                for item in translucent_order {
+                    if let Some(m) = lookup_mesh(item) {
+                        pass.set_vertex_buffer(0, m.vb.slice(..));
+                        pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                    }
+                }
+            }
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_bytes_per_row),
+                    rows_per_image: Some(self.cfg.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.cfg.width,
+                height: self.cfg.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        // RAII guard ensures `readback_buf` is always unmapped even on error/early return.
+        struct UnmapGuard<'a>(&'a wgpu::Buffer);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
+            }
+        }
+
+        let slice = self.readback_buf.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _unmap_guard = UnmapGuard(&self.readback_buf);
+
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| render_err(format!("wgpu device poll failed during readback: {e}")))?;
+        rx.recv()
+            .map_err(|_| render_err("readback channel closed before GPU map completed"))?
+            .map_err(|e| render_err(format!("GPU readback map_async failed: {e}")))?;
+
+        let rgba = {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| render_err(format!("GPU readback get_mapped_range failed: {e}")))?;
+            let unpadded = (self.cfg.width * 4) as usize;
+            let padded = self.padded_bytes_per_row as usize;
+            let mut rgba = Vec::with_capacity(unpadded * self.cfg.height as usize);
+            for row in 0..self.cfg.height as usize {
+                let start = row * padded;
+                rgba.extend_from_slice(&mapped[start..start + unpadded]);
+            }
+            rgba
+        };
+        drop(_unmap_guard);
+
+        RenderedImage::new(self.cfg.width, self.cfg.height, rgba)
+    }
+}
+
+fn request_adapter(instance: &wgpu::Instance, pref: BackendPref) -> Result<wgpu::Adapter, Error> {
+    let try_req = |fallback: bool| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: fallback,
+            apply_limit_buckets: false,
+        }))
+    };
+
+    match pref {
+        BackendPref::Software => {
+            let adapter = try_req(true).map_err(|e| {
+                render_err(format!(
+                    "no software fallback Vulkan/GPU adapter available (install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd.json`): {e}"
+                ))
+            })?;
+            if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+                return Err(render_err(format!(
+                    "requested Software backend, but adapter `{}` reported non-CPU device_type {:?}",
+                    adapter.get_info().name,
+                    adapter.get_info().device_type
+                )));
+            }
+            Ok(adapter)
+        }
+        BackendPref::Hardware => {
+            let adapter = try_req(false)
+                .map_err(|e| render_err(format!("no hardware GPU adapter available: {e}")))?;
+            if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                return Err(render_err(format!(
+                    "requested Hardware backend, but only CPU adapter `{}` was found",
+                    adapter.get_info().name
+                )));
+            }
+            Ok(adapter)
+        }
+        BackendPref::Auto => try_req(false).or_else(|_| try_req(true)).map_err(|e| {
+            render_err(format!(
+                "no hardware or software GPU adapter available (on headless Linux install `libvulkan1 mesa-vulkan-drivers` for Lavapipe): {e}"
+            ))
+        }),
+    }
+}
+
+fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<GpuMesh, Error> {
+    let max_buf = device.limits().max_buffer_size;
+    let v_bytes = bytemuck::cast_slice(&mesh.vertices);
+    if (v_bytes.len() as u64) > max_buf {
+        return Err(render_err(format!(
+            "vertex buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
+            v_bytes.len()
+        )));
+    }
+    let i_bytes = bytemuck::cast_slice(&mesh.indices);
+    if (i_bytes.len() as u64) > max_buf {
+        return Err(render_err(format!(
+            "index buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
+            i_bytes.len()
+        )));
+    }
+
+    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("vb:{label}")),
+        size: v_bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    vb.slice(..)
+        .get_mapped_range_mut()
+        .map_err(|e| render_err(format!("vertex buffer map failed for `{label}`: {e}")))?
+        .copy_from_slice(v_bytes);
+    vb.unmap();
+
+    let ib = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("ib:{label}")),
+        size: i_bytes.len() as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    ib.slice(..)
+        .get_mapped_range_mut()
+        .map_err(|e| render_err(format!("index buffer map failed for `{label}`: {e}")))?
+        .copy_from_slice(i_bytes);
+    ib.unmap();
+
+    Ok(GpuMesh {
+        vb,
+        ib,
+        index_count: mesh.indices.len() as u32,
+    })
+}
+
+fn shadow_caster_aabb(frame: &Frame) -> Result<Aabb, Error> {
+    let mut bounds: Option<Aabb> = None;
+    for inst in &frame.instances {
+        if !inst.cast_shadow || inst.material.albedo[3] < 1.0 {
+            continue;
+        }
+        let wb = frame.instance_world_aabb(inst)?;
+        bounds = Some(match bounds {
+            Some(acc) => acc.union(wb),
+            None => wb,
+        });
+    }
+    match bounds {
+        Some(b) => Ok(b),
+        None => frame.scene_aabb(),
+    }
+}
+
+fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Error> {
+    let center = (bounds.min + bounds.max) * 0.5;
+    let half_diag = ((bounds.max - bounds.min) * 0.5).length();
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !center.z.is_finite()
+        || !half_diag.is_finite()
+    {
+        return Err(render_err(
+            "shadow caster scene bounds overflowed to non-finite coordinates",
+        ));
+    }
+    let radius = dmath::clamp(half_diag * 1.15, 4.0, 120.0);
+
+    let to_sun = -sun_direction.normalize();
+    let eye = center + to_sun * (radius * 2.0);
+    let up = if to_sun.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+
+    // Use `-to_sun` directly so huge `center` coordinates never suffer `center - eye == 0` cancellation.
+    let f = -to_sun;
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    let view = Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    );
+
+    // Orthographic projection into right-handed WebGPU NDC (z in [0, 1]).
+    let inv_r = 1.0 / radius;
+    let near = 0.1_f32;
+    let far = radius * 4.5;
+    let inv_depth = 1.0 / (near - far);
+    let proj = Mat4::from_cols(
+        Vec4::new(inv_r, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, inv_r, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, inv_depth, 0.0),
+        Vec4::new(0.0, 0.0, near * inv_depth, 1.0),
+    );
+    let m = proj * view;
+    if !m.to_cols_array().iter().all(|v| v.is_finite()) {
+        return Err(render_err(
+            "directional shadow view-projection matrix overflowed to non-finite values",
+        ));
+    }
+    Ok(m)
+}
+
+fn build_frame_uniforms(frame: &Frame, cfg: RenderConfig, light_vp: Mat4) -> FrameUniformsGpu {
+    let view_proj = frame.camera.view_projection(cfg.width, cfg.height);
+    let f = (frame.camera.target - frame.camera.eye).normalize();
+    let s = f.cross(frame.camera.up.normalize()).normalize();
+    let u = s.cross(f);
+    let aspect = (cfg.width as f32) / (cfg.height as f32);
+    let half_rad = (frame.camera.fov_y_deg * 0.5) * (PI / 180.0);
+    let (sin_h, cos_h) = dmath::sin_cos(half_rad);
+    let tan_half = sin_h / cos_h;
+
+    let cam_right = s * (aspect * tan_half);
+    let cam_up = u * tan_half;
+    let to_sun = -frame.sun.direction.normalize();
+
+    let mut point_lights = [PointLightGpu::zeroed(); MAX_POINT_LIGHTS];
+    for (dst, src) in point_lights.iter_mut().zip(&frame.point_lights) {
+        dst.pos_range = [src.position.x, src.position.y, src.position.z, src.range];
+        dst.color_intensity = [src.color[0], src.color[1], src.color[2], src.intensity];
+    }
+
+    FrameUniformsGpu {
+        view_proj: view_proj.to_cols_array_2d(),
+        light_view_proj: light_vp.to_cols_array_2d(),
+        camera_pos: [
+            frame.camera.eye.x,
+            frame.camera.eye.y,
+            frame.camera.eye.z,
+            frame.environment.fog_density,
+        ],
+        cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
+        cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
+        cam_fwd: [f.x, f.y, f.z, 0.0],
+        sun_dir: [
+            to_sun.x,
+            to_sun.y,
+            to_sun.z,
+            if frame.sun.casts_shadow { 1.0 } else { 0.0 },
+        ],
+        sun_color: [
+            frame.sun.color[0],
+            frame.sun.color[1],
+            frame.sun.color[2],
+            frame.sun.intensity,
+        ],
+        sky_top: [
+            frame.environment.sky_top[0],
+            frame.environment.sky_top[1],
+            frame.environment.sky_top[2],
+            frame.environment.ambient_intensity,
+        ],
+        sky_horizon: [
+            frame.environment.sky_horizon[0],
+            frame.environment.sky_horizon[1],
+            frame.environment.sky_horizon[2],
+            1.0 / (cfg.shadow_size as f32),
+        ],
+        ground_color: [
+            frame.environment.ground_color[0],
+            frame.environment.ground_color[1],
+            frame.environment.ground_color[2],
+            0.0,
+        ],
+        fog_color: [
+            frame.environment.fog_color[0],
+            frame.environment.fog_color[1],
+            frame.environment.fog_color[2],
+            frame.point_lights.len() as f32,
+        ],
+        point_lights,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_light_view_proj_stays_finite_at_large_world_offset() {
+        let huge = Aabb {
+            min: Vec3::new(1e10 - 5.0, 0.0, -5.0),
+            max: Vec3::new(1e10 + 5.0, 4.0, 5.0),
+        };
+        let mat = build_light_view_proj(Vec3::new(-0.4, -0.85, -0.35), huge)
+            .expect("light view proj must stay finite at x = 1e10");
+        assert!(mat.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+}
