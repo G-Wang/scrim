@@ -1,0 +1,15 @@
+name = "outpost_fuzz_clean"
+doc = "Clean fuzz target exercising all actions and typed commands without fault injection"
+
+[sim]
+game = "../game.toml"
+seed = 1
+ticks = 180
+
+[[sim.invariant]]
+kind = "no_nan"
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "unit[*].pos[1]"
+min = 0.0

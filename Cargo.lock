@@ -61,6 +61,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim"
+version = "0.0.1"
+dependencies = [
+ "scrim-core",
+ "scrim-math",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "scrim-core"
 version = "0.0.1"
 dependencies = [

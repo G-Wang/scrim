@@ -1,4 +1,5 @@
 /target
+/examples/outside/target
 **/*.rs.bk
 /.scrim-out/
 /.scrim-denylist

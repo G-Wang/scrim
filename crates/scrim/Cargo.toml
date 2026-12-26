@@ -1,0 +1,18 @@
+[package]
+name = "scrim"
+description = "Scrim agent-first deterministic simulation CLI, game host, scenario runner, structural differ, and monkey fuzzer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+scrim-core = { version = "0.0.1", path = "../scrim-core" }
+scrim-math = { version = "0.0.1", path = "../scrim-math" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+# Standalone out-of-tree workspace proving external games build and test cleanly
+# against Scrim without living inside the engine's root Cargo workspace.
+[workspace]
+
+[package]
+name = "outpost-scrim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+scrim = { path = "../../crates/scrim" }
+scrim-core = { path = "../../crates/scrim-core" }
+scrim-math = { path = "../../crates/scrim-math" }
+serde_json = "1"
+
+[lints.clippy]
+disallowed_methods = "deny"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
