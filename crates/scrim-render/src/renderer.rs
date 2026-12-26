@@ -139,6 +139,7 @@ struct GpuMesh {
 pub struct Renderer {
     cfg: RenderConfig,
     adapter_summary: AdapterSummary,
+    label_passes: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     frame_bgl: wgpu::BindGroupLayout,
@@ -157,6 +158,33 @@ pub struct Renderer {
     primitive_cache: BTreeMap<String, GpuMesh>,
 }
 
+// Device limits, not adapter limits, are enforced after device creation.
+// A second render target (e.g. picking) or storage buffer must raise these caps.
+fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    // The shadow pass is depth-only. Sky and geometry share one RGBA target.
+    // Both shader stages read the same instance buffer with no dynamic offset.
+    // The shadow map is a sampled depth texture, never a storage texture.
+    wgpu::Limits {
+        max_color_attachments: 1,
+        max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
+        max_dynamic_storage_buffers_per_pipeline_layout: 0,
+        max_storage_buffers_per_shader_stage: 1,
+        max_storage_buffers_in_vertex_stage: 1,
+        max_storage_buffers_in_fragment_stage: 1,
+        max_storage_textures_per_shader_stage: 0,
+        max_storage_textures_in_vertex_stage: 0,
+        max_storage_textures_in_fragment_stage: 0,
+        ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.clone())
+    }
+}
+
+fn should_label_passes(info: &wgpu::AdapterInfo) -> bool {
+    // Some CPU Vulkan stacks lack the command label entry points. AdapterInfo
+    // exposes the driver, not the loader version. Skip pass command-buffer
+    // names on this path, preserving validation, resource and encoder names.
+    info.backend != wgpu::Backend::Vulkan || info.device_type != wgpu::DeviceType::Cpu
+}
+
 impl Renderer {
     /// Initializes a headless `wgpu` device, pipelines, and offscreen targets.
     pub fn new(cfg: RenderConfig) -> Result<Self, Error> {
@@ -168,6 +196,7 @@ impl Renderer {
 
         let adapter = request_adapter(&instance, cfg.backend)?;
         let info = adapter.get_info();
+        let label_passes = should_label_passes(&info);
         let adapter_summary = AdapterSummary {
             name: info.name,
             backend: format!("{:?}", info.backend),
@@ -179,7 +208,7 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("scrim-render-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: required_limits(&adapter.limits()),
             ..wgpu::DeviceDescriptor::default()
         }))
         .map_err(|e| {
@@ -530,6 +559,7 @@ impl Renderer {
         Ok(Self {
             cfg,
             adapter_summary,
+            label_passes,
             device,
             queue,
             frame_bgl,
@@ -736,7 +766,7 @@ impl Renderer {
         // Pass 0: Shadow depth map (opaque shadow casters only)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scrim-shadow-pass"),
+                label: self.label_passes.then_some("scrim-shadow-pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.shadow_view,
@@ -769,7 +799,7 @@ impl Renderer {
         // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scrim-main-pass"),
+                label: self.label_passes.then_some("scrim-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.color_view,
                     depth_slice: None,
@@ -1152,6 +1182,79 @@ fn build_frame_uniforms(frame: &Frame, cfg: RenderConfig, light_vp: Mat4) -> Fra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_labels_only_omitted_for_cpu_vulkan() {
+        use wgpu::{Backend, DeviceType};
+        for (device, backend, expected) in [
+            (DeviceType::Cpu, Backend::Vulkan, false),
+            (DeviceType::DiscreteGpu, Backend::Vulkan, true),
+            (DeviceType::IntegratedGpu, Backend::Metal, true),
+            (DeviceType::Cpu, Backend::Dx12, true),
+        ] {
+            let info = wgpu::AdapterInfo::new(device, backend);
+            assert_eq!(should_label_passes(&info), expected, "{info:?}");
+        }
+    }
+
+    #[test]
+    fn device_limits_fit_small_adapters_and_preserve_required_bindings() {
+        fn failures(adapter: &wgpu::Limits) -> Vec<&'static str> {
+            let mut errors = Vec::new();
+            required_limits(adapter).check_limits_with_fail_fn(adapter, false, |field, _, _| {
+                errors.push(field);
+            });
+            errors
+        }
+
+        let mut adapter = wgpu::Limits {
+            max_color_attachments: 1,
+            // Vulkan budgets 16 bytes per color slot, independent of storage.
+            max_color_attachment_bytes_per_sample: 16,
+            max_dynamic_storage_buffers_per_pipeline_layout: 0,
+            max_storage_buffers_per_shader_stage: 1,
+            max_storage_buffers_in_vertex_stage: 1,
+            max_storage_buffers_in_fragment_stage: 1,
+            max_storage_textures_per_shader_stage: 0,
+            max_storage_textures_in_vertex_stage: 0,
+            max_storage_textures_in_fragment_stage: 0,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        assert_eq!(failures(&adapter), Vec::<&str>::new());
+        adapter.max_color_attachment_bytes_per_sample = 8;
+        for side in [1024, 4096] {
+            adapter.max_texture_dimension_2d = side;
+            let required = required_limits(&adapter);
+            assert_eq!(required.max_texture_dimension_2d, side);
+            assert_eq!(required.max_color_attachment_bytes_per_sample, 8);
+            assert_eq!(
+                wgpu::TextureFormat::Rgba8Unorm.target_pixel_byte_cost(),
+                Some(8)
+            );
+            assert!(required.max_bind_groups >= 2);
+            assert!(required.max_uniform_buffers_per_shader_stage >= 1);
+            assert!(required.max_sampled_textures_per_shader_stage >= 1);
+            assert!(required.max_samplers_per_shader_stage >= 1);
+            assert!(required.max_vertex_buffers >= 1);
+            assert!(required.max_vertex_attributes >= 3);
+            assert!(required.max_inter_stage_shader_variables >= 4);
+            assert_eq!(failures(&adapter), Vec::<&str>::new());
+        }
+        macro_rules! reject {
+            ($field:ident, $value:expr) => {
+                let too_small = wgpu::Limits {
+                    $field: $value,
+                    ..adapter.clone()
+                };
+                assert_eq!(failures(&too_small), [stringify!($field)]);
+            };
+        }
+        reject!(max_color_attachment_bytes_per_sample, 7);
+        reject!(max_color_attachments, 0);
+        reject!(max_storage_buffers_per_shader_stage, 0);
+        reject!(max_storage_buffers_in_vertex_stage, 0);
+        reject!(max_storage_buffers_in_fragment_stage, 0);
+    }
 
     #[test]
     fn build_light_view_proj_stays_finite_at_large_world_offset() {
