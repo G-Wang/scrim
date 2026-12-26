@@ -51,3 +51,18 @@ a PR is merged.
   Iterative impulse accumulation and Baumgarte positional stabilization formulation published by
   Erin Catto ("Iterative Dynamics with Temporal Coherence", *GDC*, 2005), implemented cleanly
   from published equations.
+
+- **Point-to-Triangle Voronoi Closest Point** (`crates/scrim-nav/src/mesh.rs`):
+  Standard 3D computational geometry algorithm from Christer Ericson, *Real-Time Collision Detection*
+  (Morgan Kaufmann, 2004, §5.1.5), implemented cleanly from published equations.
+
+- **A\* Graph Search & Lee–Preparata Deque Funnel String-Pulling** (`crates/scrim-nav/src/query.rs`):
+  Standard shortest-path graph search (P. E. Hart, N. J. Nilsson, B. Raphael, *IEEE Trans. SSC*, 1968)
+  and linear-time double-ended polygonal corridor funnel string-pulling (D. T. Lee & F. P. Preparata,
+  *J. Algorithms*, 1984), implemented cleanly from first principles.
+
+- **Multi-Layer Voxel Heightfield Navigation Mesh Generation & Sutherland–Hodgman Clipping** (`crates/scrim-nav/src/builder.rs`):
+  Clean-room multi-layer open-span voxelization with Sutherland–Hodgman cell clipping (I. E. Sutherland
+  & G. W. Hodgman, *Communications of the ACM*, 1974), radius erosion, and T-junction-free convex
+  rectangle merging following published heightfield navigation mesh principles (M. Mononen, *Study:
+  Navigation Mesh Generation*, 2009), implemented from scratch with zero copied code.

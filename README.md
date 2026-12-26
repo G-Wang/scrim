@@ -9,7 +9,7 @@
 > *Scrim* (n.): in theater, a translucent screen that separates the visible illusion from the machinery behind it; in games, a practice run.
 
 > [!NOTE]
-> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/fuzzing core, clean-room 3D physics crate, agent CLI, and headless 3D PBR visual verification stack are implemented and CI-verified on every PR. Navmesh, animation, audio, and UI crates are planned next; public APIs may change before `1.0`.
+> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/fuzzing core, clean-room 3D physics crate, clean-room 3D navmesh/pathfinding crate, agent CLI, and headless 3D PBR visual verification stack are implemented and CI-verified on every PR. Animation, streaming, audio, and UI crates are planned next; public APIs may change before `1.0`.
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
@@ -84,6 +84,7 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 | [`crates/scrim-math`](crates/scrim-math) | Deterministic scalar transcendentals (`dmath`), canonical float bits, FNV-1a hashing, seeded RNG streams, 3D spatial math (`glam/scalar-math`) | `#![forbid(unsafe_code)]`, bit-exact `x86_64 == arm64` |
 | [`crates/scrim-core`](crates/scrim-core) | `reflect!` / `reflect_enum!`, sparse-set ECS, windowed events, TOML schedule DAG, atomic snapshots, structural diff, invariants, `ddmin` monkey fuzzer | Zero GPU/window deps, zero globals, DoS-safe `DecodeLimits` |
 | [`crates/scrim-physics`](crates/scrim-physics) | Clean-room linear/translational 3D rigid-body physics (Sphere/OBB-SAT/Capsule narrowphase, SAP broadphase, PGS impulse solver), swept character controller (slide, slopes, step-up), spatial queries | Headless-only, zero globals, snapshot/diff safe, bit-exact `x86_64 == arm64` |
+| [`crates/scrim-nav`](crates/scrim-nav) | Clean-room multi-level 3D voxel heightfield navmesh builder, admissible A* + funnel string-pulling, nav raycast/surface clamping, dynamic obstacles, reciprocal local avoidance | Headless-only, opaque snapshot-persisted `NavMesh`, bit-exact `x86_64 == arm64` |
 | [`crates/scrim`](crates/scrim) | Agent-first JSON CLI (`help`, `describe`, `run`, `test`, `replay`, `diff`, `fuzz`), `Game` host, bare `scrim` runner delegation via `game.toml` | Zero globals, symlink/path-traversal safe |
 | [`crates/scrim-render`](crates/scrim-render) | Typed Rust Render IR, deterministic procedural meshes, headless `wgpu` PBR + 3×3 PCF shadows + analytic sky IBL, PNG/contact sheets, `VisualCheck`, `render_verbs!` | Optional `gpu` and `cli` features (CPU-only IR/inspect build supported) |
 | [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
@@ -136,7 +137,7 @@ cargo xtask hash --out .scrim-out/hashes.json
 
 ### For Coding Agents
 
-Start by reading [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — a self-contained engineering manual covering workspace templates, `reflect!`, `Ctx`/`scrim-math` APIs, declarative TOML scenarios, `scrim-physics` rigid bodies & character controllers, `scrim-render` scene extraction, `--check` visual invariant syntax, and `E-*` error recovery. Always run `describe --game <path/to/game.toml>` before editing scenarios or systems.
+Start by reading [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — a self-contained engineering manual covering workspace templates, `reflect!`, `Ctx`/`scrim-math` APIs, declarative TOML scenarios, `scrim-physics` rigid bodies & character controllers, `scrim-nav` navmesh pathfinding & steering, `scrim-render` scene extraction, `--check` visual invariant syntax, and `E-*` error recovery. Always run `describe --game <path/to/game.toml>` before editing scenarios or systems.
 
 ## Milestone Roadmap
 
@@ -150,7 +151,8 @@ Scrim is developed incrementally in clean, verified pull requests:
 | **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
 | **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe/GPU PBR + visual invariants + 3D sandbox | Headless visual closed-loop fix in CI + real-GPU parity verification | Done |
 | **M5a** | `scrim-physics`: clean-room linear 3D rigid bodies, Sphere/OBB-SAT/Capsule narrowphase, swept character controller, spatial queries | Solver/narrowphase tests + mid-run snapshot parity + `x86_64 == arm64` hash gate | Done |
-| **M5b–M6** | Clean-room navmesh, animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
+| **M5b** | `scrim-nav`: clean-room multi-level 3D voxel navmesh, A* + funnel, dynamic obstacles, local avoidance | Multi-level voxel/query/crowd tests + opaque snapshot parity + `x86_64 == arm64` hash gate | Done |
+| **M5c–M6** | Clean-room animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
 
 ## Documentation
 
