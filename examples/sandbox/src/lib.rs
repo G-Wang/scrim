@@ -281,49 +281,57 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
     let rovers = sim.world.try_column::<Rover>()?;
     let anim_t = if cfg.rover_freeze { 0.0 } else { t };
 
-    // Gentle deterministic camera orbit keeping the entire courtyard & both rovers framed.
+    // Gentle deterministic camera orbit revealing the twilight sky horizon while
+    // keeping the central beacon and both patrolling rovers unclipped.
     let cam_angle = if cfg.camera_freeze {
         0.42
     } else {
         0.42 + t * 0.22
     };
     let (cam_s, cam_c) = dmath::sin_cos(cam_angle);
-    let cam_eye = Vec3::new(16.5 * cam_s, 9.5, 16.5 * cam_c);
+    let cam_eye = Vec3::new(17.5 * cam_s, 6.2, 17.5 * cam_c);
     frame.camera = if cfg.camera_misaimed {
         Camera {
             eye: cam_eye,
             target: Vec3::new(45.0, 26.0, 45.0),
             up: Vec3::Y,
-            fov_y_deg: 48.0,
+            fov_y_deg: 46.0,
             near: 0.1,
             far: 200.0,
         }
     } else {
         Camera {
             eye: cam_eye,
-            target: Vec3::new(0.0, 1.0, 0.0),
+            target: Vec3::new(0.0, 1.15, 0.0),
             up: Vec3::Y,
-            fov_y_deg: 48.0,
+            fov_y_deg: 46.0,
             near: 0.1,
             far: 200.0,
         }
     };
 
-    frame.environment = Environment::default();
+    frame.environment = Environment {
+        sky_top: [0.03, 0.08, 0.24],
+        sky_horizon: [0.18, 0.30, 0.48],
+        ground_color: [0.025, 0.03, 0.04],
+        ambient_intensity: 0.42,
+        fog_color: [0.14, 0.22, 0.36],
+        fog_density: 0.005,
+    };
     frame.sun = DirectionalLight {
-        direction: Vec3::new(-0.48, -0.80, -0.36),
-        color: [1.0, 0.95, 0.88],
-        intensity: 2.8,
+        direction: Vec3::new(-0.56, -0.62, -0.55),
+        color: [1.0, 0.92, 0.80],
+        intensity: 3.1,
         casts_shadow: true,
     };
 
     // Pulsing cyan beacon point light (freezes cleanly with `rover_freeze`).
-    let pulse = 2.2 + 0.8 * dmath::sin(anim_t * TAU * cfg.beacon_pulse_hz);
+    let pulse = 2.6 + 0.9 * dmath::sin(anim_t * TAU * cfg.beacon_pulse_hz);
     frame.point_lights.push(PointLight {
         position: Vec3::new(0.0, 4.1, 0.0),
-        color: [0.22, 0.88, 1.0],
+        color: [0.18, 0.88, 1.0],
         intensity: dmath::max(pulse, 0.2),
-        range: 16.0,
+        range: 18.0,
     });
 
     // Register custom 4-sided beacon spire tip mesh.
@@ -332,7 +340,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
         build_beacon_pyramid(0.62, 1.35),
     );
 
-    // 1. Checkerboard courtyard floor (`y = 0.0`, 24m x 24m).
+    // 1. Dark slate checkerboard courtyard floor (`y = 0.0`, 24m x 24m) + metallic perimeter curbs.
     frame.instances.push(
         Instance::new(
             1,
@@ -343,15 +351,47 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
             },
             Vec3::ZERO,
             Material {
-                albedo: [0.36, 0.39, 0.43, 1.0],
-                metallic: 0.04,
-                roughness: 0.82,
+                albedo: [0.042, 0.048, 0.062, 1.0],
+                metallic: 0.06,
+                roughness: 0.72,
                 emissive: [0.0, 0.0, 0.0],
                 checker_scale: 0.5,
             },
         )
         .with_cast_shadow(false),
     );
+    let curb_mat = Material::metal_srgb(0.42, 0.46, 0.54, 0.34);
+    let curbs = [
+        (
+            40u64,
+            "curb_north",
+            Primitive::cube(12.0, 0.18, 0.22),
+            Vec3::new(0.0, 0.18, -11.78),
+        ),
+        (
+            41u64,
+            "curb_south",
+            Primitive::cube(12.0, 0.18, 0.22),
+            Vec3::new(0.0, 0.18, 11.78),
+        ),
+        (
+            42u64,
+            "curb_west",
+            Primitive::cube(0.22, 0.18, 11.56),
+            Vec3::new(-11.78, 0.18, 0.0),
+        ),
+        (
+            43u64,
+            "curb_east",
+            Primitive::cube(0.22, 0.18, 11.56),
+            Vec3::new(11.78, 0.18, 0.0),
+        ),
+    ];
+    for (id, label, prim, pos) in curbs {
+        frame
+            .instances
+            .push(Instance::new(id, label, prim, pos, curb_mat));
+    }
 
     // 2. Central metallic beacon pillar (`min.y = 0.0`, `max.y = 3.2`) + glowing custom pyramid tip.
     frame.instances.push(Instance::new(
@@ -363,7 +403,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
             segments: 24,
         },
         Vec3::new(0.0, 1.6, 0.0),
-        Material::metal(0.74, 0.78, 0.84, 0.26),
+        Material::metal_srgb(0.80, 0.85, 0.92, 0.22),
     ));
     frame.instances.push(
         Instance::new(
@@ -371,7 +411,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
             "beacon_tip",
             Primitive::Custom("beacon_pyramid".to_string()),
             Vec3::new(0.0, 3.2, 0.0),
-            Material::emissive(0.18, 0.86, 0.96, 1.4),
+            Material::emissive(0.14, 0.86, 1.0, 1.6),
         )
         .with_rotation(spatial::quat_from_yaw(anim_t * 0.9)),
     );
@@ -394,18 +434,18 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                 segments: 18,
             },
             Vec3::new(*cx, 0.75, *cz),
-            Material::metal(0.54, 0.58, 0.64, 0.35),
+            Material::metal_srgb(0.56, 0.61, 0.68, 0.28),
         ));
         frame.instances.push(Instance::new(
             base_id + 1,
             format!("lantern_{idx}"),
             Primitive::sphere(0.22),
             Vec3::new(*cx, 1.72, *cz),
-            Material::emissive(0.98, 0.68, 0.22, 1.1),
+            Material::emissive(1.0, 0.64, 0.16, 1.35),
         ));
     }
 
-    // 4. Translucent cyan energy shield glass panel (`min.y = 0.0`, clear of beacon & rover lanes).
+    // 4. Framed translucent cyan energy shield glass panel (`min.y = 0.0`, clear of beacon & rover lanes).
     frame.instances.push(
         Instance::new(
             30,
@@ -413,21 +453,36 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
             Primitive::cube(1.6, 1.35, 0.08),
             Vec3::new(0.0, 1.35, -2.0),
             Material {
-                albedo: [0.20, 0.72, 0.96, 0.38],
-                metallic: 0.1,
-                roughness: 0.12,
-                emissive: [0.04, 0.14, 0.22],
+                albedo: [0.10, 0.62, 0.96, 0.36],
+                metallic: 0.12,
+                roughness: 0.10,
+                emissive: [0.03, 0.16, 0.26],
                 checker_scale: 0.0,
             },
         )
         .with_cast_shadow(false),
     );
+    let post_mat = Material::metal_srgb(0.62, 0.68, 0.76, 0.26);
+    for (idx, sx) in [-1.68_f32, 1.68_f32].iter().enumerate() {
+        frame.instances.push(Instance::new(
+            31 + idx as u64,
+            format!("shield_post_{idx}"),
+            Primitive::Cylinder {
+                radius: 0.10,
+                half_height: 1.40,
+                segments: 14,
+            },
+            Vec3::new(*sx, 1.40, -2.0),
+            post_mat,
+        ));
+    }
 
-    // 5. Patrolling rovers (grounded chassis `rover_0`/`rover_1`, sensor turret, and forward visor).
+    // 5. Patrolling rovers (grounded chassis `rover_0`/`rover_1`, sensor turret, bumper wheels, and forward visor).
     let rover_palette = [
-        Material::matte(0.86, 0.30, 0.16, 0.42), // Terracotta / orange rover 0
-        Material::matte(0.20, 0.68, 0.46, 0.42), // Emerald / teal rover 1
+        Material::matte_srgb(0.92, 0.34, 0.14, 0.38), // Vivid terracotta-orange rover 0
+        Material::matte_srgb(0.14, 0.78, 0.58, 0.38), // Vivid emerald-teal rover 1
     ];
+    let wheel_mat = Material::matte_srgb(0.16, 0.18, 0.21, 0.80);
     for (_entity, r) in rovers.iter() {
         let id_base = 100 + u64::from(r.slot) * 10;
         let rot = spatial::quat_from_yaw(r.yaw);
@@ -457,7 +512,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                     segments: 16,
                 },
                 Vec3::new(r.pos.x, r.pos.y + ROVER_HALF_Y * 2.0 + 0.16, r.pos.z),
-                Material::metal(0.76, 0.80, 0.85, 0.28),
+                Material::metal_srgb(0.78, 0.83, 0.90, 0.22),
             )
             .with_rotation(rot),
         );
@@ -470,10 +525,28 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                 format!("visor_{}", r.slot),
                 Primitive::cube(0.42, 0.10, 0.04),
                 body_center + fwd_offset,
-                Material::emissive(0.95, 0.92, 0.55, 1.3),
+                Material::emissive(1.0, 0.92, 0.50, 1.5),
             )
             .with_rotation(rot),
         );
+
+        // Grounded side wheel pods framing the rover silhouette (label prefix `wheel_`).
+        for (w_idx, sx) in [-ROVER_HALF_X - 0.08, ROVER_HALF_X + 0.08]
+            .iter()
+            .enumerate()
+        {
+            let pod_offset = spatial::quat_rotate_vec3(rot, Vec3::new(*sx, -0.18, 0.0));
+            frame.instances.push(
+                Instance::new(
+                    id_base + 3 + w_idx as u64,
+                    format!("wheel_{}_{w_idx}", r.slot),
+                    Primitive::cube(0.10, 0.22, 0.72),
+                    body_center + pod_offset,
+                    wheel_mat,
+                )
+                .with_rotation(rot),
+            );
+        }
     }
 
     Ok(frame)

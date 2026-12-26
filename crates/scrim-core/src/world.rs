@@ -931,7 +931,7 @@ type DecodedTail = (u64, Vec<(usize, Box<dyn Store>)>);
 /// registered component columns, resources, event stores, and opaque stores.
 ///
 /// Each store lives inside its own [`RefCell`] so systems can borrow disjoint
-/// stores simultaneously (read/write access is enforced by the scheduler in M2.3).
+/// stores simultaneously (read/write access is enforced by the scheduler).
 pub struct World {
     pub(crate) entities: RefCell<Entities>,
     stores: Vec<RefCell<Box<dyn Store>>>,

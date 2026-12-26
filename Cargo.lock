@@ -698,7 +698,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scrim"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "scrim-core",
  "scrim-math",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "scrim-core"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "scrim-math",
  "serde",
@@ -719,14 +719,14 @@ dependencies = [
 
 [[package]]
 name = "scrim-math"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "scrim-render"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytemuck",
  "png",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "scrim-sandbox"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "scrim",
  "scrim-core",
@@ -1295,7 +1295,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "scrim-core",
  "scrim-math",

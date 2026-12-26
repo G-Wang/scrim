@@ -2,7 +2,7 @@
 //! snapshot encoding, and zero-allocation streaming canonical hashing.
 //!
 //! Every component, resource, and event in Scrim is a plain Rust struct declared
-//! via [`reflect!`] (a readable `macro_rules!`, no proc-macro compile tax). This
+//! via [`crate::reflect!`] (a readable `macro_rules!`, no proc-macro compile tax). This
 //! automatically generates:
 //! - Machine-readable metadata ([`FieldInfo`]: name, type, recursive schema,
 //!   enum variants, inline unit, exact and `f64` numeric range, doc comment).
@@ -276,7 +276,7 @@ pub const fn has_range(r: Option<Range>) -> bool {
     r.is_some()
 }
 
-/// Value type usable as a field of a [`reflect!`] struct.
+/// Value type usable as a field of a [`crate::reflect!`] struct.
 pub trait Field: Sized + 'static {
     /// Minimum number of bytes consumed by [`Self::take_with`] for one valid value.
     ///
@@ -435,7 +435,7 @@ pub fn range_error<T: Field>(v: &T, range: Option<Range>) -> Option<String> {
     })
 }
 
-/// Reflected struct contract (implemented automatically by [`reflect!`]).
+/// Reflected struct contract (implemented automatically by [`crate::reflect!`]).
 pub trait Reflect: Clone + Default + Send + Sync + 'static {
     /// Minimum number of bytes consumed by [`Self::take_with`] for one valid value.
     const MIN_ENCODED_BYTES: usize = 0;

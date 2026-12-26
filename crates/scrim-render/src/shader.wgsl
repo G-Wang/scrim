@@ -105,17 +105,22 @@ fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
-@fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-    let dir = normalize(
-        frame.cam_fwd.xyz + in.ndc.x * frame.cam_right.xyz + in.ndc.y * frame.cam_up.xyz
-    );
+fn eval_sky_radiance(dir: vec3<f32>) -> vec3<f32> {
     let up_t = clamp(dir.y, 0.0, 1.0);
     let down_t = clamp(-dir.y, 0.0, 1.0);
     let up_curve = select(0.0, pow(max(up_t, 1e-6), 0.6), up_t > 0.0);
     let down_curve = sqrt(down_t);
     var sky = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, up_curve);
     sky = mix(sky, frame.ground_color.xyz, down_curve);
+    return sky;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    let dir = normalize(
+        frame.cam_fwd.xyz + in.ndc.x * frame.cam_right.xyz + in.ndc.y * frame.cam_up.xyz
+    );
+    let sky = eval_sky_radiance(dir);
 
     // Subtle sun disk & atmospheric halo via repeated squaring (zero-safe, cross-GPU consistent)
     let sun_dot = max(dot(dir, frame.sun_dir.xyz), 0.0);
@@ -146,7 +151,15 @@ struct MainOut {
 fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     let inst = instances[inst_idx];
     let world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
-    let world_n = normalize((inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz);
+    let n_raw = (inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
+    let n_max = max(abs(n_raw.x), max(abs(n_raw.y), abs(n_raw.z)));
+    let n_scaled = n_raw / max(n_max, 1e-37);
+    let n_scaled_len = length(n_scaled);
+    let world_n = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        n_scaled / max(n_scaled_len, 1e-6),
+        n_max > 0.0 && n_scaled_len > 1e-6,
+    );
     var out: MainOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
@@ -292,20 +305,51 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Hemisphere ambient lighting (sky zenith / horizon / ground bounce)
+    // Hemisphere ambient lighting + analytic sky specular reflection (zero external cubemaps)
+    let n_dot_v = max(dot(n, v), 0.0);
+    let fresnel_env = fresnel_schlick(n_dot_v, f0);
     let hemi_t = n.y * 0.5 + 0.5;
     let sky_avg = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, 0.45);
     let ambient_color = mix(frame.ground_color.xyz, sky_avg, hemi_t);
-    let ambient = ambient_color * albedo * frame.sky_top.w * (1.0 - 0.5 * metallic);
+    let kd_env = (vec3<f32>(1.0) - fresnel_env) * (1.0 - metallic);
+    let diffuse_ibl = ambient_color * albedo * kd_env * frame.sky_top.w;
 
-    var hdr = ambient + lo + inst.emissive.xyz;
+    let refl_dir = reflect(-v, n);
+    let env_raw = mix(refl_dir, n, roughness * roughness);
+    let env_len = length(env_raw);
+    let env_dir = select(n, env_raw / max(env_len, 1e-6), env_len > 1e-6);
+    let env_sky = eval_sky_radiance(env_dir);
+    let smoothness = 1.0 - roughness;
+    let smoothness2 = smoothness * smoothness;
 
-    // Exponential distance fog
+    // Shadowed specular sky glint near sun direction via zero-safe repeated squaring,
+    // gated on front-facing sun incidence and ambient intensity so backlit or unlit surfaces never leak.
+    let n_dot_sun = max(dot(n, frame.sun_dir.xyz), 0.0);
+    let sun_facing = smoothstep(0.0, 0.15, n_dot_sun);
+    let refl_sun = max(dot(refl_dir, frame.sun_dir.xyz), 0.0);
+    let r2 = refl_sun * refl_sun;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let r16 = r8 * r8;
+    let sun_ibl = frame.sun_color.xyz
+        * (r16 * 0.35 * smoothness)
+        * min(frame.sun_color.w, 3.0)
+        * shadow
+        * sun_facing
+        * frame.sky_top.w;
+    let specular_ibl = env_sky * fresnel_env * frame.sky_top.w * (0.25 + 0.75 * smoothness2)
+        + sun_ibl * fresnel_env * smoothness2;
+    let ambient = diffuse_ibl + specular_ibl;
+
+    var hdr = clamp(ambient + lo + inst.emissive.xyz, vec3<f32>(0.0), vec3<f32>(65504.0));
+
+    // Exponential distance fog (clamped before mix so extreme HDR values never produce Inf * 0 = NaN)
     let fog_density = frame.camera_pos.w;
     if fog_density > 0.0 {
         let cam_dist = length(frame.camera_pos.xyz - in.world_pos);
-        let fog_factor = 1.0 - exp(-cam_dist * fog_density);
-        hdr = mix(hdr, frame.fog_color.xyz, clamp(fog_factor, 0.0, 1.0));
+        let fog_factor = 1.0 - exp(max(-cam_dist * fog_density, -80.0));
+        let fog_rgb = clamp(frame.fog_color.xyz, vec3<f32>(0.0), vec3<f32>(65504.0));
+        hdr = mix(hdr, fog_rgb, clamp(fog_factor, 0.0, 1.0));
     }
 
     let ldr = linear_to_srgb(tonemap_aces(hdr));

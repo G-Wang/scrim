@@ -1,22 +1,22 @@
 //! Scrim's headless deterministic simulation core.
 //!
-//! Built cleanly in milestones with `#![forbid(unsafe_code)]`, zero GPU or
-//! platform dependencies, zero `HashMap`/`HashSet`, and zero mutable
-//! process/thread-local globals:
-//! - **M2.1:** Prescriptive [`Error`] codes, zero-global [`reflect!`] and
-//!   [`reflect_enum!`], typed [`Field`] codecs, bit-exact compile-time range
-//!   checks, DoS-safe binary snapshot encoding, and zero-alloc canonical hashing.
-//! - **M2.2:** Sparse-set [`Column<T>`] + [`Mut`] change stamps + O(1)-hint
-//!   joins ([`join`], [`join_mut`], [`join3`], [`join3_mut`]), windowed
-//!   [`Events<T>`] + unhashed [`EventCursor<T>`], and namespaced [`World`] with
-//!   atomic snapshots and streaming [`World::canonical_hash`].
-//! - **M2.3:** Declarative TOML schedule DAG ([`ScheduleFile`], [`Overrides`],
-//!   [`resolve`]) with structural `.spawns()` conflict checks,
+//! Built with `#![forbid(unsafe_code)]`, zero GPU or platform dependencies,
+//! zero `HashMap`/`HashSet`, and zero mutable process/thread-local globals:
+//! - **Reflection & Codecs:** Prescriptive [`Error`] codes, zero-global
+//!   [`reflect!`] and [`reflect_enum!`], typed [`Field`] codecs, bit-exact
+//!   compile-time range checks, DoS-safe binary snapshot encoding, and
+//!   zero-alloc canonical hashing.
+//! - **ECS & Events:** Sparse-set [`Column<T>`] + [`Mut`] change stamps +
+//!   O(1)-hint joins ([`join`], [`join_mut`], [`join3`], [`join3_mut`]),
+//!   windowed [`Events<T>`] + unhashed [`EventCursor<T>`], and namespaced
+//!   [`World`] with atomic snapshots and streaming [`World::canonical_hash`].
+//! - **Schedule & Runtime:** Declarative TOML schedule DAG ([`ScheduleFile`],
+//!   [`Overrides`], [`resolve`]) with structural `.spawns()` conflict checks,
 //!   [`App`]/[`Sim`]/[`Ctx`]/[`RngKey`], typed reflected [`Command`]s,
 //!   game-seconds [`Time`]/[`Cooldown`]/`Ctx::every`, core transform hierarchy
 //!   (`Transform` → `core::transforms` → `GlobalTransform`), presentation
 //!   [`Tween`]/[`Tweens`], and TOML input [`Bindings`].
-//! - **M2.4 (present):** Single-pass atomic `Sim` snapshots & streaming
+//! - **Verification & Fuzzing:** Single-pass atomic `Sim` snapshots & streaming
 //!   [`Sim::hash`], structural [`WorldDiff`]/[`Sim::diff`]/[`Sim::section_hashes`],
 //!   schema-checked [`InputRecord`]/[`Script`]/[`Sim::replay`], flight
 //!   [`Recording`]/[`Channel`]/[`Detector`]/[`Expect`], built-in [`Invariant`]s

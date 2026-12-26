@@ -43,6 +43,7 @@ jobs:
       - name: Verify scrim-render optional feature combinations
         run: |
           cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings
+          cargo doc -p scrim-render --no-default-features --no-deps --locked
           cargo test -p scrim-render --no-default-features --locked
           cargo clippy -p scrim-render --no-default-features --features cli --all-targets --locked -- -D warnings
           cargo test -p scrim-render --no-default-features --features cli --locked
@@ -141,6 +142,8 @@ jobs:
           workspaces: |
             . -> target
             examples/outside -> target
+      - name: Verify examples/outside clippy.toml matches root
+        run: diff -u clippy.toml examples/outside/clippy.toml
       - name: Check formatting of examples/outside
         run: cargo fmt --manifest-path examples/outside/Cargo.toml -- --check
       - name: Lint examples/outside with clippy

@@ -5,7 +5,7 @@ This document records the non-negotiable architectural invariants that govern ev
 ## 1. Agent-First Ergonomics
 
 - **Inspectable by CLI and data:** Every registered type, field, range, unit, system access declaration, and resolved schedule must be queryable as structured JSON without parsing Rust source files.
-- **Prescriptive error codes:** Failures emit stable codes (`E-MATH`, `E-SCHEDULE`, `E-ACCESS`, `E-PATH`, `E-RANGE`, `E-SNAPSHOT`, `E-DETERMINISM`, `E-INVARIANT`, `E-SYSTEM`, `E-IP-CHECK`, `W-*`) naming the offending symbol and the valid alternatives.
+- **Prescriptive error codes:** Failures emit stable codes (`E-USAGE`, `E-IO`, `E-SCENARIO`, `E-RUNNER`, `E-PATH`, `E-RANGE`, `E-ACCESS`, `E-SCHEDULE`, `E-SNAPSHOT`, `E-DETERMINISM`, `E-INVARIANT`, `E-RENDER`, `E-SYSTEM`, `E-MATH`, `E-IP-CHECK`, `W-*`) naming the offending symbol and the valid alternatives.
 - **Fast edit-compile-verify loops:** Keep workspace compile times short, dev builds optimized (`opt-level = 1`, dependencies at `opt-level = 3`), and zero heavy binary assets in the engine repository.
 
 ## 2. Bit-Exact Cross-Architecture Determinism
@@ -24,4 +24,4 @@ This document records the non-negotiable architectural invariants that govern ev
 ## 4. Clean Typed Boundaries (No Legacy Compatibility Baggage)
 
 - Scrim does not carry external engine compatibility layers (no untyped stringly JSON scene DOMs, no third-party shader-language emulators).
-- Runtime scene extraction in M4 (`scrim-render`) uses strongly typed Rust structs so both the Rust compiler and coding agents catch invalid fields at compile time.
+- Runtime scene extraction (`scrim-render`) uses strongly typed Rust structs so both the Rust compiler and coding agents catch invalid fields at compile time.

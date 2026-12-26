@@ -1,0 +1,6 @@
+# Enforce consistent LF line endings across all platforms (critical for reproducible formatting and diffs).
+* text=auto eol=lf
+
+# Explicit binary assets
+*.png binary
+*.bin binary

@@ -221,7 +221,7 @@ fn print_usage() {
     eprintln!(
         "Usage: cargo xtask <command> [args]\n\n\
          Commands:\n  \
-           verify [--denylist <path>]                     Run ip-check, fmt, clippy, test, and determinism self-check\n  \
+           verify [--denylist <path>]                     Run ip-check, fmt, clippy, doc, test, and determinism self-check\n  \
            ip-check [--root <dir>] [--denylist <path>]    Scan repository for clean-room / denylist violations\n  \
            hash [--out <path>]                            Emit canonical cross-arch determinism hashes as JSON\n  \
            hash-diff <a> <b>                              Verify two canonical hash JSON files match bit-for-bit\n  \
@@ -345,6 +345,15 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
             "warnings",
         ],
     )?;
+    let (doc_env_key, doc_env_val) = resolve_rustdoc_env(
+        env::var_os("CARGO_ENCODED_RUSTDOCFLAGS"),
+        env::var_os("RUSTDOCFLAGS"),
+    )?;
+    run_cargo_with_env(
+        &root,
+        &["doc", "--workspace", "--no-deps", "--locked"],
+        &[(doc_env_key, doc_env_val.as_str())],
+    )?;
     run_cargo(&root, &["test", "--workspace", "--locked"])?;
 
     let first = hash::run_suite()?;
@@ -359,12 +368,67 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves the winning Cargo rustdoc environment variable while enforcing `-D warnings`.
+///
+/// Cargo gives `CARGO_ENCODED_RUSTDOCFLAGS` (delimited by ASCII `0x1f`) strict
+/// precedence over `RUSTDOCFLAGS`, so appending `-D warnings` to `RUSTDOCFLAGS`
+/// alone would be silently ignored whenever `CARGO_ENCODED_RUSTDOCFLAGS` is set.
+fn resolve_rustdoc_env(
+    encoded: Option<std::ffi::OsString>,
+    raw: Option<std::ffi::OsString>,
+) -> Result<(&'static str, String), String> {
+    if let Some(enc_os) = encoded {
+        let enc = enc_os.into_string().map_err(|_| {
+            "CARGO_ENCODED_RUSTDOCFLAGS contains non-UTF-8 bytes; cannot safely enforce `-D warnings`"
+                .to_string()
+        })?;
+        let updated = if enc.is_empty() || enc == "-D\x1fwarnings" {
+            "-D\x1fwarnings".to_string()
+        } else {
+            format!("{enc}\x1f-D\x1fwarnings")
+        };
+        return Ok(("CARGO_ENCODED_RUSTDOCFLAGS", updated));
+    }
+    match raw {
+        Some(raw_os) => {
+            let existing = raw_os.into_string().map_err(|_| {
+                "RUSTDOCFLAGS contains non-UTF-8 bytes; cannot safely enforce `-D warnings`"
+                    .to_string()
+            })?;
+            let trimmed = existing.trim();
+            let updated = if trimmed.is_empty() || trimmed == "-D warnings" {
+                "-D warnings".to_string()
+            } else {
+                format!("{trimmed} -D warnings")
+            };
+            Ok(("RUSTDOCFLAGS", updated))
+        }
+        None => Ok(("RUSTDOCFLAGS", "-D warnings".to_string())),
+    }
+}
+
 fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
+    run_cargo_with_env(root, args, &[])
+}
+
+fn run_cargo_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    eprintln!("[xtask verify] running: cargo {}", args.join(" "));
-    let status = Command::new(cargo)
-        .args(args)
-        .current_dir(root)
+    if envs.is_empty() {
+        eprintln!("[xtask verify] running: cargo {}", args.join(" "));
+    } else {
+        let env_desc: Vec<String> = envs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+        eprintln!(
+            "[xtask verify] running: {} cargo {}",
+            env_desc.join(" "),
+            args.join(" ")
+        );
+    }
+    let mut cmd = Command::new(cargo);
+    cmd.args(args).current_dir(root);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn cargo {}: {e}", args.join(" ")))?;
     if !status.success() {
@@ -494,9 +558,10 @@ mod tests {
         fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
 
         let math_path = root.join("crates/scrim-math");
+        let math_path_toml =
+            serde_json::to_string(&math_path.display().to_string()).expect("encode path");
         let manifest = format!(
-            "[package]\nname = \"clippy-gate-probe\"\nversion = \"0.0.1\"\nedition = \"2024\"\n\n[dependencies]\nscrim-math = {{ path = {:?} }}\n",
-            math_path.display().to_string()
+            "[package]\nname = \"clippy-gate-probe\"\nversion = \"0.0.1\"\nedition = \"2024\"\n\n[dependencies]\nscrim-math = {{ path = {math_path_toml} }}\n"
         );
         fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         fs::write(
@@ -557,6 +622,57 @@ pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A
                 stderr.contains(expected),
                 "missing expected clippy diagnostic `{expected}` in stderr:\n{stderr}"
             );
+        }
+    }
+
+    #[test]
+    fn resolve_rustdoc_env_handles_raw_encoded_and_invalid_values() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            resolve_rustdoc_env(None, None).unwrap(),
+            ("RUSTDOCFLAGS", "-D warnings".to_string())
+        );
+        assert_eq!(
+            resolve_rustdoc_env(None, Some(OsString::from("   "))).unwrap(),
+            ("RUSTDOCFLAGS", "-D warnings".to_string())
+        );
+        assert_eq!(
+            resolve_rustdoc_env(None, Some(OsString::from("-D warnings"))).unwrap(),
+            ("RUSTDOCFLAGS", "-D warnings".to_string())
+        );
+        assert_eq!(
+            resolve_rustdoc_env(None, Some(OsString::from("--cfg docsrs"))).unwrap(),
+            ("RUSTDOCFLAGS", "--cfg docsrs -D warnings".to_string())
+        );
+        // Precedence: CARGO_ENCODED_RUSTDOCFLAGS wins over RUSTDOCFLAGS (even when empty).
+        assert_eq!(
+            resolve_rustdoc_env(Some(OsString::from("")), Some(OsString::from("--cfg foo")))
+                .unwrap(),
+            ("CARGO_ENCODED_RUSTDOCFLAGS", "-D\x1fwarnings".to_string())
+        );
+        assert_eq!(
+            resolve_rustdoc_env(
+                Some(OsString::from("--cfg\x1fdocsrs")),
+                Some(OsString::from("--ignored"))
+            )
+            .unwrap(),
+            (
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                "--cfg\x1fdocsrs\x1f-D\x1fwarnings".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_rustdoc_env(Some(OsString::from("-D\x1fwarnings")), None).unwrap(),
+            ("CARGO_ENCODED_RUSTDOCFLAGS", "-D\x1fwarnings".to_string())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(resolve_rustdoc_env(None, Some(bad.clone())).is_err());
+            assert!(resolve_rustdoc_env(Some(bad), None).is_err());
         }
     }
 }
