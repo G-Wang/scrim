@@ -133,6 +133,8 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "sh",
     "py",
     "js",
+    "cjs",
+    "mjs",
     "ts",
     "css",
     "html",
@@ -728,17 +730,19 @@ mod tests {
         bin.extend_from_slice(["Standard", "Material3D"].concat().as_bytes());
         fs::write(dir.0.join("texture.bin"), bin).unwrap();
 
-        // Known text extension (.rs) with stray NUL MUST fail with BinaryBypass.
+        // Known source file with stray NUL MUST fail with BinaryBypass.
         let mut smuggled = b"fn main() {}\n".to_vec();
         smuggled.push(0);
-        fs::write(dir.0.join("smuggled.rs"), smuggled).unwrap();
+        for name in ["smuggled.rs", "runner.cjs", "module.mjs"] {
+            fs::write(dir.0.join(name), &smuggled).unwrap();
+        }
 
         // Known text extension (.md) with UTF-16 LE BOM MUST fail with BinaryBypass.
         fs::write(dir.0.join("utf16.md"), [0xff, 0xfe, b'h', 0, b'i', 0]).unwrap();
 
         let report = scan_workspace(&dir.0, None).unwrap();
         assert_eq!(report.binary_files_skipped, 1);
-        assert_eq!(report.violations.len(), 2);
+        assert_eq!(report.violations.len(), 4);
         assert!(
             report
                 .violations

@@ -1314,7 +1314,6 @@ impl Sim {
                     "name": self.systems[idx].name,
                     "last_ms": timing.last_ms,
                     "mean_ms": timing.mean_ms(),
-                    // The histogram would report the midpoint of its zero bucket.
                     "p95_ms": timing.quantile_ms(0.95),
                     "ticks": timing.n,
                 })
