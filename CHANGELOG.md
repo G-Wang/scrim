@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Core Perf Telemetry, Diagnostic Run Flags & `scrim plot`:**
+  - Wired `wall_ms`, `ticks_per_s`, `Sim::systems()`, and `Sim::write_costs(false)` (`W-BIG-REFLECTED-WRITE`) into full `scrim run` / `ScenarioReport` JSON outputs while keeping `--hash-only` minimal and determinism hashes unchanged.
+  - Added `--seeds N`, `--events` (capped with truncation metadata), `--every N` cadence sampling, and atomic `--trace <out.jsonl>` (written even on `E-INVARIANT` / `E-DETERMINISM` failures) to `scrim run`.
+  - Added pure-Rust `scrim plot <record.rec> [--fields a,b] [--stats] [--png out.png] [--width W] [--height H]` (zero GPU/font/C deps, `scrim-math` only, byte-identical RGBA8 PNG charts with min/max envelopes, spike-preserving downsampling, NaN gap breaks, and explicit `NO DATA` frames).
 - **4-Way Cross-Platform CI (`Linux x86_64`, `Linux arm64`, `macOS arm64`, `Windows x86_64`):**
   - Expanded GitHub Actions determinism matrix to compile, lint, test, and assert bit-exact `dev == release` hash parity across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-latest`, and `windows-latest`, with platform-aware `wgpu` adapter diagnostics (Metal / DX12 WARP / Lavapipe), Windows verbatim disk prefix (`\\?\`) stripping for delegated `cargo`/runner paths, and portable runner path validation in `scrim`.
 - **Clean-Room Deterministic Spatial Chunk Streaming (`scrim-stream`):**

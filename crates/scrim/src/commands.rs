@@ -1,5 +1,5 @@
 //! Built-in `scrim` CLI subcommands (`help`, `describe`, `run`, `test`,
-//! `replay`, `diff`, `fuzz`) and public API catalog.
+//! `replay`, `diff`, `fuzz`, `plot`) and public API catalog.
 //!
 //! Every command validates all flags strictly (rejecting unknown flags with
 //! `E-USAGE`), emits deterministic JSON, and operates solely through an explicit
@@ -11,6 +11,7 @@ use crate::errors::{
 use crate::game::{
     CmdResult, Host, dir_of, find_runner_for_scenario, load_game, load_game_if_present,
 };
+use crate::plot::{PlotOpts, run_plot};
 use crate::scenario::{
     LoadedScenario, RunOpts, build_app_and_config, execute_scenario, load_scenario, print_paths,
 };
@@ -39,8 +40,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "run",
-        "scrim run <scenario.toml> [--seed N] [--ticks N] [--set path=val]... [--invariant SPEC]... [--parallel|--serial] [--print a,b] [--snapshot out.bin] [--record out.rec] [--record-inputs out.json] [--hash-only] [--det]",
-        "Execute one scenario, check detectors/expects/invariants/assertions, and emit canonical hash JSON",
+        "scrim run <scenario.toml> [--seed N] [--seeds N] [--ticks N] [--set path=val]... [--invariant SPEC]... [--parallel|--serial] [--print a,b] [--every N] [--events] [--trace out.jsonl] [--snapshot out.bin] [--record out.rec] [--record-inputs out.json] [--hash-only] [--det]",
+        "Execute one or more seeded scenario runs, emit perf telemetry and canonical hash JSON, and check invariants/assertions",
     ),
     (
         "test",
@@ -61,6 +62,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "fuzz",
         "scrim fuzz <scenario.toml> [--seeds N] [--start-seed N] [--ticks N] [--rate F] [--burst F] [--set path=val]... [--invariant SPEC]... [--no-shrink] [--shrink-budget N] [--out-repro path.toml]",
         "Run seeded deterministic monkey fuzzing over all actions/commands and auto-shrink failures via ddmin + hold shortening",
+    ),
+    (
+        "plot",
+        "scrim plot <record.rec> [--fields a,b] [--stats] [--png out.png] [--width W] [--height H]",
+        "Inspect a binary .rec flight recording: emit per-channel stats JSON and/or render a deterministic PNG line chart",
     ),
 ];
 
@@ -85,6 +91,10 @@ pub const API: &[(&str, &str)] = &[
     (
         "scrim::scenario_sim(&Host, &Path, &[(String, Value)]) -> Result<(App, Sim, u64), Error>",
         "Builds a scenario's Sim at tick 0 with startup systems executed (for custom verbs & tests)",
+    ),
+    (
+        "scrim::plot::{PlotOpts, run_plot, render_plot_png, load_recording_file}",
+        "Pure-Rust deterministic flight-recording stats inspector and RGBA8 PNG line-chart renderer",
     ),
     (
         "scrim_core::{reflect!, reflect_enum!, App, Plugin, Method, Assertion, Sim, Ctx, Entity, Error, Value}",
@@ -137,6 +147,7 @@ pub fn dispatch(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         "replay" => cmd_replay(host, rest),
         "diff" => cmd_diff(host, rest),
         "fuzz" => cmd_fuzz(host, rest),
+        "plot" => cmd_plot(rest),
         other => {
             if let Some(verb) = host.game().verb(other) {
                 return (verb.run)(host, rest);
@@ -178,6 +189,10 @@ fn is_known_value_flag(flag: &str) -> bool {
             | "--snapshot"
             | "--record"
             | "--record-inputs"
+            | "--trace"
+            | "--every"
+            | "--fields"
+            | "--png"
             | "--out-repro"
             | "--at"
             | "--backend"
@@ -708,62 +723,163 @@ fn maybe_delegate_scenario(
 fn cmd_run(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut scenario_path: Option<PathBuf> = None;
     let mut opts = RunOpts::default();
+    let mut seeds_count: Option<u64> = None;
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                opts.seed = Some(parse_u64_flag(next_val(args, &mut i, "--seed")?, "--seed")?);
-            }
-            "--ticks" => {
-                opts.ticks = Some(parse_u64_flag(
-                    next_val(args, &mut i, "--ticks")?,
-                    "--ticks",
-                )?);
-            }
-            "--set" => {
-                opts.extra_sets
-                    .push(parse_set_arg(next_val(args, &mut i, "--set")?, "--set")?);
-            }
-            "--invariant" => {
-                let raw = next_val(args, &mut i, "--invariant")?;
-                opts.extra_invariants.push(Invariant::parse_arg(raw)?);
-            }
-            "--parallel" => opts.parallel = Some(true),
-            "--serial" => opts.parallel = Some(false),
-            "--print" => {
-                let raw = next_val(args, &mut i, "--print")?;
-                for seg in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    opts.print_paths.push(seg.to_string());
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash {
+            match tok {
+                "--seed" => {
+                    opts.seed = Some(parse_u64_flag(next_val(args, &mut i, "--seed")?, "--seed")?);
+                    i += 1;
+                    continue;
                 }
-            }
-            "--snapshot" => {
-                opts.snapshot_out = Some(PathBuf::from(next_val(args, &mut i, "--snapshot")?));
-            }
-            "--record" => {
-                opts.record_out = Some(PathBuf::from(next_val(args, &mut i, "--record")?));
-            }
-            "--record-inputs" => {
-                opts.record_inputs_out =
-                    Some(PathBuf::from(next_val(args, &mut i, "--record-inputs")?));
-            }
-            "--hash-only" => opts.hash_only = true,
-            "--det" => opts.run_determinism = true,
-            flag if flag.starts_with('-') => {
-                return Err(usage(format!(
-                    "unknown flag `{flag}` for `run` (expected `--seed`, `--ticks`, `--set`, `--invariant`, `--parallel`, `--serial`, `--print`, `--snapshot`, `--record`, `--record-inputs`, `--hash-only`, `--det`)"
-                )));
-            }
-            pos => {
-                if scenario_path.is_some() {
+                "--seeds" => {
+                    let n = parse_u64_flag(next_val(args, &mut i, "--seeds")?, "--seeds")?;
+                    if n == 0 {
+                        return Err(usage("`--seeds` must be >= 1"));
+                    }
+                    seeds_count = Some(n);
+                    i += 1;
+                    continue;
+                }
+                "--ticks" => {
+                    opts.ticks = Some(parse_u64_flag(
+                        next_val(args, &mut i, "--ticks")?,
+                        "--ticks",
+                    )?);
+                    i += 1;
+                    continue;
+                }
+                "--set" => {
+                    opts.extra_sets
+                        .push(parse_set_arg(next_val(args, &mut i, "--set")?, "--set")?);
+                    i += 1;
+                    continue;
+                }
+                "--invariant" => {
+                    let raw = next_val(args, &mut i, "--invariant")?;
+                    opts.extra_invariants.push(Invariant::parse_arg(raw)?);
+                    i += 1;
+                    continue;
+                }
+                "--parallel" => {
+                    opts.parallel = Some(true);
+                    i += 1;
+                    continue;
+                }
+                "--serial" => {
+                    opts.parallel = Some(false);
+                    i += 1;
+                    continue;
+                }
+                "--print" => {
+                    let raw = next_val(args, &mut i, "--print")?;
+                    if raw.trim().is_empty() {
+                        return Err(usage("`--print` requires at least one path"));
+                    }
+                    for seg in raw.split(',') {
+                        let p = seg.trim();
+                        if p.is_empty() {
+                            return Err(usage(format!(
+                                "`--print` contains an empty path in `{raw}`"
+                            )));
+                        }
+                        opts.print_paths.push(p.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+                "--every" => {
+                    let n = parse_u64_flag(next_val(args, &mut i, "--every")?, "--every")?;
+                    if n == 0 {
+                        return Err(usage("`--every` must be >= 1"));
+                    }
+                    opts.every = Some(n);
+                    i += 1;
+                    continue;
+                }
+                "--events" => {
+                    opts.collect_events = true;
+                    i += 1;
+                    continue;
+                }
+                "--trace" => {
+                    opts.trace_out = Some(PathBuf::from(next_val(args, &mut i, "--trace")?));
+                    i += 1;
+                    continue;
+                }
+                "--snapshot" => {
+                    opts.snapshot_out = Some(PathBuf::from(next_val(args, &mut i, "--snapshot")?));
+                    i += 1;
+                    continue;
+                }
+                "--record" => {
+                    opts.record_out = Some(PathBuf::from(next_val(args, &mut i, "--record")?));
+                    i += 1;
+                    continue;
+                }
+                "--record-inputs" => {
+                    opts.record_inputs_out =
+                        Some(PathBuf::from(next_val(args, &mut i, "--record-inputs")?));
+                    i += 1;
+                    continue;
+                }
+                "--hash-only" => {
+                    opts.hash_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--det" => {
+                    opts.run_determinism = true;
+                    i += 1;
+                    continue;
+                }
+                flag if flag.starts_with('-') => {
                     return Err(usage(format!(
-                        "`run` accepts one scenario path, got extra `{pos}`"
+                        "unknown flag `{flag}` for `run` (expected `--seed`, `--seeds`, `--ticks`, `--set`, `--invariant`, `--parallel`, `--serial`, `--print`, `--every`, `--events`, `--trace`, `--snapshot`, `--record`, `--record-inputs`, `--hash-only`, `--det`)"
                     )));
                 }
-                scenario_path = Some(PathBuf::from(pos));
+                _ => {}
             }
         }
+        if scenario_path.is_some() {
+            return Err(usage(format!(
+                "`run` accepts one scenario path, got extra `{tok}`"
+            )));
+        }
+        scenario_path = Some(PathBuf::from(tok));
         i += 1;
     }
+
+    if opts.every.is_some() && opts.print_paths.is_empty() && opts.trace_out.is_none() {
+        return Err(usage(
+            "`--every` requires `--print <paths>` or `--trace <path>`",
+        ));
+    }
+    if opts.hash_only && (opts.collect_events || opts.trace_out.is_some() || opts.every.is_some()) {
+        return Err(usage(
+            "`--hash-only` cannot be combined with `--events`, `--trace`, or `--every`",
+        ));
+    }
+    if let Some(n) = seeds_count
+        && n > 1
+        && (opts.snapshot_out.is_some()
+            || opts.record_out.is_some()
+            || opts.record_inputs_out.is_some()
+            || opts.trace_out.is_some())
+    {
+        return Err(usage(
+            "`--seeds > 1` cannot be combined with single-file output flags (`--snapshot`, `--record`, `--record-inputs`, `--trace`)",
+        ));
+    }
+
     let path = scenario_path.ok_or_else(|| {
         usage("`run` requires a scenario `.toml` path: `scrim run <scenario.toml>`")
     })?;
@@ -775,8 +891,171 @@ fn cmd_run(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         return Ok(delegated);
     }
 
+    if let Some(n) = seeds_count {
+        let start_seed = opts.seed.unwrap_or(sc.seed);
+        if start_seed.checked_add(n - 1).is_none() {
+            return Err(usage(format!(
+                "`--seed {start_seed}` + `--seeds {n}` overflows u64"
+            )));
+        }
+        let mut runs = Vec::with_capacity(usize::try_from(n).unwrap_or(64).min(1024));
+        let mut passed: u64 = 0;
+        let mut failed: u64 = 0;
+        let mut det_failed = false;
+        let mut total_wall_ms = 0.0_f64;
+        let ticks = opts.ticks.unwrap_or(sc.ticks);
+        let mut tick_hz = sc.tick_hz.unwrap_or(60);
+        for offset in 0..n {
+            let mut one_opts = opts.clone();
+            one_opts.seed = Some(start_seed + offset);
+            let rep = execute_scenario(host, &sc, &one_opts)?;
+            if rep.ok {
+                passed += 1;
+            } else {
+                failed += 1;
+                if rep.json.get("code").and_then(Value::as_str) == Some("E-DETERMINISM") {
+                    det_failed = true;
+                }
+            }
+            if let Some(hz) = rep.json.get("tick_hz").and_then(Value::as_u64)
+                && let Ok(hz_u32) = u32::try_from(hz)
+            {
+                tick_hz = hz_u32;
+            }
+            if let Some(ms) = rep.json.get("wall_ms").and_then(Value::as_f64)
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                total_wall_ms += ms;
+            }
+            runs.push(rep.json);
+        }
+        let all_ok = failed == 0;
+        let total_ticks = ticks.saturating_mul(n);
+        let ticks_per_s = if total_ticks > 0 && total_wall_ms > 0.0 {
+            let rate = (total_ticks as f64) / (total_wall_ms / 1000.0);
+            if rate.is_finite() { rate } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mut out = Map::new();
+        out.insert("ok".into(), json!(all_ok));
+        if !all_ok {
+            out.insert(
+                "code".into(),
+                json!(if det_failed {
+                    "E-DETERMINISM"
+                } else {
+                    "E-INVARIANT"
+                }),
+            );
+        }
+        out.insert("scenario".into(), json!(sc.path.display().to_string()));
+        out.insert("name".into(), json!(sc.name));
+        out.insert("start_seed".into(), json!(start_seed));
+        out.insert("seeds".into(), json!(n));
+        out.insert("ticks".into(), json!(ticks));
+        out.insert("tick_hz".into(), json!(tick_hz));
+        out.insert("passed".into(), json!(passed));
+        out.insert("failed".into(), json!(failed));
+        if !opts.hash_only {
+            out.insert("wall_ms".into(), json!(total_wall_ms));
+            out.insert("ticks_per_s".into(), json!(ticks_per_s));
+        }
+        out.insert("runs".into(), Value::Array(runs));
+        return Ok(Value::Object(out));
+    }
+
     let report = execute_scenario(host, &sc, &opts)?;
     Ok(report.json)
+}
+
+fn cmd_plot(args: &[String]) -> CmdResult {
+    let mut rec_path: Option<PathBuf> = None;
+    let mut opts = PlotOpts::default();
+    let mut seen_width = false;
+    let mut seen_height = false;
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash {
+            match tok {
+                "--fields" => {
+                    let raw = next_val(args, &mut i, "--fields")?;
+                    if raw.trim().is_empty() {
+                        return Err(usage("`--fields` requires at least one channel name"));
+                    }
+                    for seg in raw.split(',') {
+                        let name = seg.trim();
+                        if name.is_empty() {
+                            return Err(usage(format!(
+                                "`--fields` contains an empty channel name in `{raw}`"
+                            )));
+                        }
+                        opts.fields.push(name.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+                "--stats" => {
+                    opts.stats = true;
+                    i += 1;
+                    continue;
+                }
+                "--png" => {
+                    if opts.png_out.is_some() {
+                        return Err(usage("duplicate `--png` flag for `plot`"));
+                    }
+                    let val = next_val(args, &mut i, "--png")?;
+                    opts.png_out = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
+                }
+                "--width" => {
+                    if seen_width {
+                        return Err(usage("duplicate `--width` flag for `plot`"));
+                    }
+                    seen_width = true;
+                    opts.width = parse_u32_flag(next_val(args, &mut i, "--width")?, "--width")?;
+                    i += 1;
+                    continue;
+                }
+                "--height" => {
+                    if seen_height {
+                        return Err(usage("duplicate `--height` flag for `plot`"));
+                    }
+                    seen_height = true;
+                    opts.height = parse_u32_flag(next_val(args, &mut i, "--height")?, "--height")?;
+                    i += 1;
+                    continue;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(usage(format!(
+                        "unknown flag `{flag}` for `plot` (expected `--fields`, `--stats`, `--png`, `--width`, `--height`)"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if rec_path.is_some() {
+            return Err(usage(format!(
+                "`plot` accepts one recording path, got extra `{tok}`"
+            )));
+        }
+        rec_path = Some(PathBuf::from(tok));
+        i += 1;
+    }
+
+    let path = rec_path.ok_or_else(|| {
+        usage("`plot` requires a recording `.rec` path: `scrim plot <record.rec> [--fields a,b] [--stats] [--png out.png]`")
+    })?;
+    run_plot(&path, &opts)
 }
 
 fn collect_scenarios(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {

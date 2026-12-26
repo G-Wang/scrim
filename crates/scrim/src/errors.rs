@@ -14,7 +14,7 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (
         "E-IO",
-        "Filesystem read/write failure when loading a scenario, game.toml, snapshot, or recording",
+        "Filesystem read/write failure when loading or writing a scenario, game.toml, snapshot, recording, trace, or PNG",
     ),
     (
         "E-SCENARIO",
@@ -213,6 +213,29 @@ pub fn parse_cli_value(raw: &str) -> Result<Value, Error> {
         )));
     }
     Ok(Value::String(trimmed.to_string()))
+}
+
+/// Validates a CLI output file path argument before running expensive work,
+/// rejecting empty paths, trailing slashes, existing directories, and invalid
+/// file names with `E-USAGE`.
+pub fn validate_output_file_arg(path: &Path, flag: &str) -> Result<(), Error> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return Err(usage(format!("`{flag}` path must not be empty")));
+    }
+    if path.is_dir() || raw.ends_with(b"/") || raw.ends_with(b"\\") {
+        return Err(usage(format!(
+            "`{flag}` path `{}` must be a file path, not a directory",
+            path.display()
+        )));
+    }
+    if path.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(usage(format!(
+            "`{flag}` path `{}` must have a valid UTF-8 output file name",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to `path` atomically (`O_EXCL` temp file in parent directory

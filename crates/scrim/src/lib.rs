@@ -12,17 +12,26 @@
 pub mod commands;
 pub mod errors;
 pub mod game;
+pub mod plot;
 pub mod scenario;
 
 pub use commands::{API, COMMANDS, dispatch};
-pub use errors::{ERROR_CODES, parse_cli_value, replace_file, toml_to_json};
+pub use errors::{
+    ERROR_CODES, parse_cli_value, replace_file, toml_to_json, validate_output_file_arg,
+};
 pub use game::{
     CmdResult, DELEGATE_DEPTH_ENV, Game, GameFile, Host, Verb, dir_of, find_runner_for_scenario,
     load_game, load_game_if_present,
 };
+pub use plot::{
+    DEFAULT_PLOT_HEIGHT, DEFAULT_PLOT_WIDTH, MAX_PLOT_DIM, MAX_PLOT_SERIES, MAX_RECORD_FILE_BYTES,
+    MIN_PLOT_HEIGHT, MIN_PLOT_WIDTH, PlotOpts, PlotPngSummary, load_recording_file,
+    render_plot_png, run_plot, select_fields,
+};
 pub use scenario::{
-    AssertSpec, DeterminismSpec, LoadedScenario, RunOpts, ScenarioFile, ScenarioReport, SimSpec,
-    build_app_and_config, execute_scenario, load_scenario, print_paths, scenario_sim,
+    AssertSpec, DeterminismSpec, LoadedScenario, MAX_COLLECTED_EVENTS, MAX_TRACE_BYTES, RunOpts,
+    ScenarioFile, ScenarioReport, SimSpec, build_app_and_config, execute_scenario, load_scenario,
+    print_paths, scenario_sim,
 };
 pub use scrim_core;
 pub use scrim_math;
