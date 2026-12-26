@@ -28,11 +28,13 @@ cargo xtask verify
 
 This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, and a determinism hash self-check.
 
-CI enforces these 7 checks on every pull request:
+CI enforces these 9 checks on every pull request:
 - `Check, lint & test (x86_64)`
-- `Determinism (x86_64)`
-- `Determinism (arm64)`
-- `Cross-arch bit-exact hash diff (x86_64 == arm64)`
+- `Determinism (x86_64)` (Linux x86_64)
+- `Determinism (arm64)` (Linux ARM64)
+- `Determinism (macos-arm64)` (macOS Apple Silicon, `macos-latest`)
+- `Determinism (windows-x86_64)` (Windows x86_64)
+- `Cross-arch bit-exact hash diff (x86_64 == arm64)` (4-way Linux/macOS/Windows, dev == release)
 - `Supply-chain & license check (cargo-deny)`
 - `Out-of-tree game workspace (examples/outside)`
 - `Headless visual closed-loop smoke (Lavapipe)`

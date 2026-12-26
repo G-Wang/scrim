@@ -1683,10 +1683,13 @@ fn absolutize_path(path: &Path) -> Option<PathBuf> {
 }
 
 fn portable_game_path(repro_path: &Path, game_toml: &Path) -> String {
-    let target = game_toml
-        .canonicalize()
-        .unwrap_or_else(|_| game_toml.to_path_buf());
-    let Some(base_dir) = absolutize_path(dir_of(repro_path)) else {
+    let target = crate::game::strip_verbatim_disk(
+        game_toml
+            .canonicalize()
+            .unwrap_or_else(|_| game_toml.to_path_buf()),
+    );
+    let Some(base_dir) = absolutize_path(dir_of(repro_path)).map(crate::game::strip_verbatim_disk)
+    else {
         return target.display().to_string();
     };
     let base_comps: Vec<Component<'_>> = base_dir.components().collect();

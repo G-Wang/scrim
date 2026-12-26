@@ -951,17 +951,35 @@ fn visual_checks_reject_empty_checks_bad_order_and_zero_match_selectors() {
 }
 
 #[cfg(feature = "gpu")]
+fn test_backend() -> BackendPref {
+    if cfg!(target_os = "macos") {
+        // macOS Metal exposes IntegratedGpu/VirtualGpu (no DeviceType::Cpu adapter).
+        BackendPref::Auto
+    } else {
+        BackendPref::Software
+    }
+}
+
+#[cfg(feature = "gpu")]
 #[test]
 fn lavapipe_renders_pbr_shadows_point_lights_hdr_emissive_and_translucency() {
     let mut renderer = Renderer::new(RenderConfig {
         width: 320,
         height: 180,
         shadow_size: 512,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("initialize headless Lavapipe renderer");
+    .expect("initialize headless renderer");
 
-    assert_eq!(renderer.adapter_summary().device_type, "Cpu");
+    if cfg!(target_os = "macos") {
+        let dt = renderer.adapter_summary().device_type.as_str();
+        assert!(
+            matches!(dt, "IntegratedGpu" | "DiscreteGpu" | "VirtualGpu"),
+            "expected macOS Metal GPU adapter, got device_type={dt:?}"
+        );
+    } else {
+        assert_eq!(renderer.adapter_summary().device_type, "Cpu");
+    }
 
     // 1. Repeated renders are bit-identical and shadow map visibly darkens ground.
     let frame = sample_courtyard_frame(0, -1.5, 0.0);
@@ -1128,9 +1146,9 @@ fn lavapipe_bounds_primitive_cache_and_enforces_custom_mesh_limits() {
         width: 64,
         height: 48,
         shadow_size: 128,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("initialize Lavapipe renderer");
+    .expect("initialize headless renderer");
 
     // Render 540 frames with distinct cube half-extents: cache must stay bounded <= MAX_CACHED_PRIMITIVES.
     for i in 0..540u32 {
@@ -1174,9 +1192,9 @@ fn lavapipe_visual_invariants_pass_clean_and_catch_all_planted_visual_bugs() {
         width: 256,
         height: 144,
         shadow_size: 512,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("initialize Lavapipe renderer");
+    .expect("initialize headless renderer");
 
     // 1. Clean 4-frame clip: rover smoothly drives from x = -3.0 to x = +3.0 grounded at y = 0.
     let clean_frames: Vec<Frame> = (0..4)
@@ -1396,7 +1414,7 @@ fn lavapipe_sim_extraction_and_unaligned_width_never_perturb_sim_hash() {
         width: 137,
         height: 89,
         shadow_size: 256,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
     .expect("Lavapipe unaligned renderer");
 
@@ -1463,15 +1481,13 @@ fn contact_sheet_dimensions_enforces_max_decode_bytes_preflight() {
 #[cfg(feature = "gpu")]
 #[test]
 fn lavapipe_primitive_cache_hits_at_capacity_and_evicts_cleanly_on_miss() {
-    use scrim_render::{BackendPref, MAX_CACHED_PRIMITIVES, RenderConfig, Renderer};
-
     let mut renderer = Renderer::new(RenderConfig {
         width: 96,
         height: 64,
         shadow_size: 128,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("Lavapipe renderer");
+    .expect("initialize headless renderer");
 
     // Fill cache to exact MAX_CACHED_PRIMITIVES (512) distinct primitives.
     let mut frame_512 = Frame::default();
@@ -1559,9 +1575,9 @@ fn lavapipe_metallic_specular_ibl_reflects_sky_and_respects_zero_ambient() {
         width: 96,
         height: 96,
         shadow_size: 128,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("Lavapipe renderer");
+    .expect("initialize headless renderer");
 
     let mut frame = Frame {
         camera: Camera {
@@ -1622,9 +1638,9 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
         width: 96,
         height: 96,
         shadow_size: 128,
-        backend: BackendPref::Software,
+        backend: test_backend(),
     })
-    .expect("Lavapipe renderer");
+    .expect("initialize headless renderer");
 
     // 1. Backlit grazing surface (`n_dot_l = -0.04 < 0`) with `sun.casts_shadow = false`,
     //    `sun.intensity = 3.0`: must stay completely dark both at `ambient_intensity = 0.0`

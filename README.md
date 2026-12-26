@@ -17,8 +17,8 @@ Scrim separates deterministic world simulation (`sim`) from visual/audio present
 
 Most game engines optimize for GUI editors, visual node graphs, and manual playtesting. Coding agents work best with the opposite:
 
-- **Bit-exact cross-architecture determinism:** Identical simulation hashes on `x86_64` and `arm64` — and between `dev` and `release` builds — verified on every pull request (`clippy.toml` bans platform `libm`, `mul_add`, native float `min`/`max`/`clamp`, and lane-divergent SIMD reductions).
-- **Closed-loop headless & visual verification:** Run thousands of fixed-timestep ticks, assert domain and 3D visual invariants (failing loudly on zero samples or zero matched entities), automatically shrink failing fuzz seeds via `ddmin`, and render headless Vulkan frames via Mesa Lavapipe without a hardware GPU.
+- **Bit-exact cross-platform determinism:** Identical simulation hashes across **Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`)** — and between `dev` and `release` builds — verified on every pull request (`clippy.toml` bans platform `libm`, `mul_add`, native float `min`/`max`/`clamp`, and lane-divergent SIMD reductions).
+- **Closed-loop headless & visual verification:** Run thousands of fixed-timestep ticks, assert domain and 3D visual invariants (failing loudly on zero samples or zero matched entities), automatically shrink failing fuzz seeds via `ddmin`, and render headless 3D frames across Vulkan/Lavapipe (Linux), Metal (macOS), and DX12/WARP (Windows) without a discrete GPU.
 - **Zero-guess introspection:** Query every component, resource, event, command, numeric `[lo..=hi]` range, unit, system access rule, schedule edge, and CLI verb as structured JSON (`describe --game game.toml`).
 - **Prescriptive diagnostics:** Stable `E-*` error codes identify the exact offending path, tick, and valid fix. Every workspace crate enforces `#![forbid(unsafe_code)]` and zero process-wide or thread-local mutable globals.
 
