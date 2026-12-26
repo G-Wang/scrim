@@ -2,7 +2,9 @@
 //! pre-tick-0 check validation, headless execution, and the `[sim.determinism]`
 //! multi-rate / serial-vs-parallel / replay / snapshot parity suite.
 
-use crate::errors::{io_err, replace_file, scenario_err, toml_to_json};
+use crate::errors::{
+    io_err, replace_file, scenario_err, toml_to_json, usage, validate_output_file_arg,
+};
 use crate::game::{GameFile, Host, dir_of, load_game};
 use scrim_core::{
     App, Checking, Config, Detector, Error, Expect, Expecting, Invariant, Overrides, Recording,
@@ -12,6 +14,12 @@ use serde::Deserialize;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Maximum number of individual events retained in JSON output by `--events`.
+pub const MAX_COLLECTED_EVENTS: usize = 10_000;
+/// Maximum in-memory byte budget for a `--trace` JSONL output buffer (64 MiB).
+pub const MAX_TRACE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Top-level TOML scenario document.
 #[derive(Clone, Debug, Deserialize)]
@@ -161,6 +169,12 @@ pub struct RunOpts {
     pub record_inputs_out: Option<PathBuf>,
     pub hash_only: bool,
     pub run_determinism: bool,
+    /// Collect every tick's emitted events into the JSON report (capped at [`MAX_COLLECTED_EVENTS`]).
+    pub collect_events: bool,
+    /// Optional path to write per-sample JSONL trace lines atomically.
+    pub trace_out: Option<PathBuf>,
+    /// Optional sampling cadence in ticks (`>= 1`) for `--print` and `--trace`.
+    pub every: Option<u64>,
 }
 
 /// Structured outcome of executing one scenario.
@@ -406,11 +420,84 @@ pub fn print_paths(sim: &Sim, paths: &[String]) -> Result<Value, Error> {
     for p in paths {
         let trimmed = p.trim();
         if trimmed.is_empty() {
-            continue;
+            return Err(usage("`--print` path entries must not be empty"));
         }
         out.insert(trimmed.to_string(), sim.world.get(trimmed)?);
     }
     Ok(Value::Object(out))
+}
+
+/// Validates a `--print` path against `world`'s registered schema before tick 0.
+///
+/// For final-tick prints (`!sampling_mid_run`), a single-entity component path
+/// `<store>[N]` or `<store>[N].<field>` is validated against the registered
+/// component store and its field table even if entity `N` has not spawned yet
+/// (avoiding stringly-typed error matching). When `sampling_mid_run` is true or
+/// for all other selectors (`resource.field`, `<store>[*].field`), validates
+/// directly via `world.get`.
+fn validate_print_path(
+    world: &scrim_core::World,
+    raw_path: &str,
+    sampling_mid_run: bool,
+) -> Result<(), Error> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(usage("`--print` path entries must not be empty"));
+    }
+    if !sampling_mid_run
+        && let Some((head, rest)) = trimmed.split_once('[')
+        && let Some((idx_str, tail)) = rest.split_once(']')
+        && idx_str != "*"
+    {
+        let valid_index = !idx_str.is_empty()
+            && idx_str.bytes().all(|b| b.is_ascii_digit())
+            && (idx_str.len() == 1 || !idx_str.starts_with('0'))
+            && idx_str.parse::<u32>().is_ok();
+        if !valid_index {
+            return Err(Error::path(format!(
+                "{trimmed}: invalid entity index `{idx_str}`"
+            )));
+        }
+        let field = match tail {
+            "" => None,
+            s if s.starts_with('.') => {
+                let f = &s[1..];
+                if f.is_empty() {
+                    return Err(Error::path(format!("{trimmed}: empty field name")));
+                }
+                Some(f)
+            }
+            _ => {
+                return Err(Error::path(format!(
+                    "{trimmed}: expected `.field` or end of path after `]`"
+                )));
+            }
+        };
+        let Some(store) = world.info().iter().find(|info| info.name == head) else {
+            let names: Vec<&str> = world.info().iter().map(|i| i.name.as_str()).collect();
+            return Err(Error::path(format!(
+                "{trimmed}: unknown store `{head}`; registered stores: {names:?}"
+            )));
+        };
+        if store.kind != scrim_core::Kind::Component {
+            return Err(Error::path(format!(
+                "{trimmed}: `[N]` entity index is only valid on component stores (`{}` is {:?})",
+                store.name, store.kind
+            )));
+        }
+        if let Some(f) = field
+            && !store.fields.iter().any(|sf| sf.name == f)
+        {
+            let names: Vec<&str> = store.fields.iter().map(|sf| sf.name).collect();
+            return Err(Error::path(format!(
+                "{trimmed}: unknown field `{f}` on `{}`; fields: {names:?}",
+                store.name
+            )));
+        }
+        return Ok(());
+    }
+    let _ = world.get(trimmed)?;
+    Ok(())
 }
 
 /// Executes a scenario end-to-end, validating every check before tick 0,
@@ -421,6 +508,31 @@ pub fn execute_scenario(
     scenario: &LoadedScenario,
     opts: &RunOpts,
 ) -> Result<ScenarioReport, Error> {
+    if opts.every == Some(0) {
+        return Err(usage("`--every` must be >= 1"));
+    }
+    if opts.every.is_some() && opts.print_paths.is_empty() && opts.trace_out.is_none() {
+        return Err(usage(
+            "`--every` requires `--print <paths>` or `--trace <path>`",
+        ));
+    }
+    if opts.hash_only && (opts.collect_events || opts.trace_out.is_some() || opts.every.is_some()) {
+        return Err(usage(
+            "`--hash-only` cannot be combined with `--events`, `--trace`, or `--every`",
+        ));
+    }
+    if let Some(p) = &opts.snapshot_out {
+        validate_output_file_arg(p, "--snapshot")?;
+    }
+    if let Some(p) = &opts.record_out {
+        validate_output_file_arg(p, "--record")?;
+    }
+    if let Some(p) = &opts.record_inputs_out {
+        validate_output_file_arg(p, "--record-inputs")?;
+    }
+    if let Some(p) = &opts.trace_out {
+        validate_output_file_arg(p, "--trace")?;
+    }
     if opts.record_out.is_some() && scenario.record_channels.is_empty() {
         return Err(scenario_err(format!(
             "{}: `--record` requested, but `[sim] record_channels` is empty",
@@ -432,6 +544,13 @@ pub fn execute_scenario(
     let parallel = opts.parallel.unwrap_or(scenario.parallel);
     let (app, cfg) = build_app_and_config(host, scenario, seed, parallel, &opts.extra_sets, None)?;
     let mut sim = app.build(&cfg)?;
+
+    // Pre-validate every `--print` path before tick 0 so typos fail immediately
+    // without breaking dynamically spawned `<comp>[N].<field>` paths on final-tick prints.
+    let sampling_mid_run = opts.every.is_some() || opts.trace_out.is_some();
+    for p in &opts.print_paths {
+        validate_print_path(&sim.world, p, sampling_mid_run)?;
+    }
 
     // Pre-validate every detector, expect, invariant, recording channel, and plugin assertion BEFORE tick 0.
     let mut detectors: Vec<Watching> = scenario
@@ -485,6 +604,42 @@ pub fn execute_scenario(
         })
         .collect::<Result<_, Error>>()?;
 
+    let cadence = opts.every.unwrap_or(1);
+    let capture_samples = opts.every.is_some() && !opts.print_paths.is_empty();
+    let capture_trace = opts.trace_out.is_some();
+    let mut samples: Vec<Value> = Vec::new();
+    let mut collected_events: Vec<Value> = Vec::new();
+    let mut events_total: u64 = 0;
+    let mut events_truncated = false;
+    let mut pending_trace_events: Vec<Value> = Vec::new();
+    let mut pending_trace_event_bytes: usize = 0;
+    let mut trace_buf: Vec<u8> = Vec::new();
+    let mut trace_lines: u64 = 0;
+
+    let append_trace_line = |buf: &mut Vec<u8>,
+                             lines: &mut u64,
+                             line_val: &Value,
+                             trace_path: &Path|
+     -> Result<(), Error> {
+        let mut encoded = serde_json::to_vec(line_val).map_err(|e| {
+            io_err(format!(
+                "{}: serialize trace line: {e}",
+                trace_path.display()
+            ))
+        })?;
+        encoded.push(b'\n');
+        if buf.len().saturating_add(encoded.len()) > MAX_TRACE_BYTES {
+            return Err(io_err(format!(
+                "{}: trace output exceeds maximum size ({MAX_TRACE_BYTES} bytes)",
+                trace_path.display()
+            )));
+        }
+        buf.extend_from_slice(&encoded);
+        *lines = lines.saturating_add(1);
+        Ok(())
+    };
+
+    let step_start = Instant::now();
     if ticks == 0 {
         if let Some(rec) = &mut recording {
             rec.capture(&sim)?;
@@ -497,6 +652,36 @@ pub fn execute_scenario(
         }
         for inv in &mut invariants {
             inv.check(&sim)?;
+        }
+        let values = if capture_samples || (capture_trace && !opts.print_paths.is_empty()) {
+            Some(print_paths(&sim, &opts.print_paths)?)
+        } else {
+            None
+        };
+        if capture_samples && let Some(vals) = &values {
+            samples.push(json!({
+                "tick": 0u64,
+                "elapsed_s": sim.try_elapsed()?,
+                "values": vals,
+            }));
+        }
+        if let Some(trace_path) = &opts.trace_out {
+            let mut row = Map::new();
+            row.insert("tick".into(), json!(0u64));
+            row.insert("elapsed_s".into(), json!(sim.try_elapsed()?));
+            row.insert("entities".into(), json!(sim.world.live_entities()));
+            if let Some(vals) = values {
+                row.insert("values".into(), vals);
+            }
+            if opts.collect_events {
+                row.insert("events".into(), Value::Array(Vec::new()));
+            }
+            append_trace_line(
+                &mut trace_buf,
+                &mut trace_lines,
+                &Value::Object(row),
+                trace_path,
+            )?;
         }
     } else {
         for _ in 0..ticks {
@@ -513,8 +698,96 @@ pub fn execute_scenario(
             for inv in &mut invariants {
                 inv.check(&sim)?;
             }
+
+            let cur_tick = sim.tick();
+            if opts.collect_events {
+                let raw = sim.events_sent(&[])?;
+                for (name, data) in raw {
+                    events_total = events_total.saturating_add(1);
+                    let entry = json!({
+                        "tick": cur_tick,
+                        "event": name,
+                        "data": data,
+                    });
+                    if collected_events.len() < MAX_COLLECTED_EVENTS {
+                        if capture_trace {
+                            collected_events.push(entry.clone());
+                        } else {
+                            collected_events.push(entry);
+                            continue;
+                        }
+                    } else {
+                        events_truncated = true;
+                        if !capture_trace {
+                            continue;
+                        }
+                    }
+                    if let Some(trace_path) = &opts.trace_out {
+                        let entry_bytes = serde_json::to_vec(&entry).map_or(64, |v| v.len() + 1);
+                        pending_trace_event_bytes =
+                            pending_trace_event_bytes.saturating_add(entry_bytes);
+                        if trace_buf.len().saturating_add(pending_trace_event_bytes)
+                            > MAX_TRACE_BYTES
+                        {
+                            return Err(io_err(format!(
+                                "{}: trace output exceeds maximum size ({MAX_TRACE_BYTES} bytes)",
+                                trace_path.display()
+                            )));
+                        }
+                        pending_trace_events.push(entry);
+                    }
+                }
+            }
+
+            if (capture_samples || capture_trace) && cur_tick % cadence == 0 {
+                let cur_elapsed = sim.try_elapsed()?;
+                let values = if capture_samples || (capture_trace && !opts.print_paths.is_empty()) {
+                    Some(print_paths(&sim, &opts.print_paths)?)
+                } else {
+                    None
+                };
+                if capture_samples && let Some(vals) = &values {
+                    samples.push(json!({
+                        "tick": cur_tick,
+                        "elapsed_s": cur_elapsed,
+                        "values": vals,
+                    }));
+                }
+                if let Some(trace_path) = &opts.trace_out {
+                    let mut row = Map::new();
+                    row.insert("tick".into(), json!(cur_tick));
+                    row.insert("elapsed_s".into(), json!(cur_elapsed));
+                    row.insert("entities".into(), json!(sim.world.live_entities()));
+                    if let Some(vals) = values {
+                        row.insert("values".into(), vals);
+                    }
+                    if opts.collect_events {
+                        let ev_window = std::mem::take(&mut pending_trace_events);
+                        pending_trace_event_bytes = 0;
+                        row.insert("events".into(), Value::Array(ev_window));
+                    }
+                    append_trace_line(
+                        &mut trace_buf,
+                        &mut trace_lines,
+                        &Value::Object(row),
+                        trace_path,
+                    )?;
+                }
+            }
         }
     }
+    let raw_wall_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+    let wall_ms = if raw_wall_ms.is_finite() && raw_wall_ms >= 0.0 {
+        raw_wall_ms
+    } else {
+        0.0
+    };
+    let ticks_per_s = if ticks > 0 && wall_ms > 0.0 {
+        let rate = (ticks as f64) / (wall_ms / 1000.0);
+        if rate.is_finite() { rate } else { 0.0 }
+    } else {
+        0.0
+    };
 
     let hash = sim.hash()?;
     let elapsed_s = sim.try_elapsed()?;
@@ -625,6 +898,17 @@ pub fn execute_scenario(
             }),
         );
     }
+    if let Some(trace_path) = &opts.trace_out {
+        replace_file(trace_path, &trace_buf)?;
+        artifacts.insert(
+            "trace".into(),
+            json!({
+                "path": trace_path.display().to_string(),
+                "bytes": trace_buf.len(),
+                "lines": trace_lines,
+            }),
+        );
+    }
 
     if opts.hash_only {
         let mut out = Map::new();
@@ -653,6 +937,9 @@ pub fn execute_scenario(
         None
     };
 
+    let systems_report = sim.systems();
+    let write_costs_report = sim.write_costs(false)?;
+
     let mut out = Map::new();
     out.insert("ok".into(), json!(all_ok));
     if let Some(code) = failure_code {
@@ -669,6 +956,15 @@ pub fn execute_scenario(
     out.insert("elapsed_s".into(), json!(elapsed_s));
     out.insert("entities".into(), json!(sim.world.live_entities()));
     out.insert("hash".into(), json!(hash));
+    out.insert("wall_ms".into(), json!(wall_ms));
+    out.insert("ticks_per_s".into(), json!(ticks_per_s));
+    out.insert("systems".into(), systems_report);
+    if write_costs_report
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        out.insert("write_costs".into(), write_costs_report);
+    }
     if !det_reports.is_empty() {
         out.insert("detectors".into(), Value::Array(det_reports));
     }
@@ -686,6 +982,16 @@ pub fn execute_scenario(
     }
     if let Some(p) = printed {
         out.insert("printed".into(), p);
+    }
+    if capture_samples {
+        out.insert("samples".into(), Value::Array(samples));
+    }
+    if opts.collect_events {
+        out.insert("events".into(), Value::Array(collected_events));
+        out.insert("events_total".into(), json!(events_total));
+        if events_truncated {
+            out.insert("events_truncated".into(), json!(true));
+        }
     }
     if !artifacts.is_empty() {
         out.insert("artifacts".into(), Value::Object(artifacts));
