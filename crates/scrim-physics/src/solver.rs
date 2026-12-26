@@ -1,0 +1,1732 @@
+//! Deterministic sweep-and-prune broadphase, sequential-impulse rigid-body
+//! solver, and swept/iterative character controller.
+//!
+//! Zero `HashMap`/`HashSet`, zero mutable globals, strictly canonical `Entity`
+//! and `f32::total_cmp` ordering for `x86_64 == arm64` bit-exact parity.
+
+use crate::geometry::{
+    Aabb3, ContactManifold, WorldShape, clamp_vec3_length, collide_shape_floor, collide_shapes,
+    try_normalize_vec3, vec3_dot, vec3_len, vec3_len_sq,
+};
+use crate::physics_err;
+use crate::types::{
+    BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry,
+    RigidBody, validate_transform,
+};
+use scrim_core::glam::{Quat, Vec3};
+use scrim_core::{Ctx, Entity, Error, Transform};
+use scrim_math::dmath;
+use std::collections::BTreeMap;
+
+/// Deterministic 1D X-axis sweep-and-prune broadphase returning canonical sorted
+/// unique index pairs `(i, j)` (`i < j` where entities are sorted canonically).
+pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)> {
+    let n = entries.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        entries[a]
+            .1
+            .min
+            .x
+            .total_cmp(&entries[b].1.min.x)
+            .then_with(|| entries[a].0.cmp(&entries[b].0))
+    });
+
+    let mut pairs = Vec::new();
+    for pos_i in 0..n {
+        let idx_a = order[pos_i];
+        let aabb_a = entries[idx_a].1;
+        for &idx_b in &order[(pos_i + 1)..n] {
+            let aabb_b = entries[idx_b].1;
+            if aabb_b.min.x > aabb_a.max.x {
+                break;
+            }
+            if aabb_a.min.y <= aabb_b.max.y
+                && aabb_a.max.y >= aabb_b.min.y
+                && aabb_a.min.z <= aabb_b.max.z
+                && aabb_a.max.z >= aabb_b.min.z
+            {
+                let pair = if entries[idx_a].0 < entries[idx_b].0 {
+                    (idx_a, idx_b)
+                } else {
+                    (idx_b, idx_a)
+                };
+                pairs.push(pair);
+            }
+        }
+    }
+
+    pairs.sort_by(|&(a1, b1), &(a2, b2)| {
+        entries[a1]
+            .0
+            .cmp(&entries[a2].0)
+            .then_with(|| entries[b1].0.cmp(&entries[b2].0))
+    });
+    pairs
+}
+
+#[derive(Clone, Debug)]
+struct BodyState {
+    entity: Entity,
+    has_rigid_body: bool,
+    is_character_proxy: bool,
+    kind: BodyKind,
+    pos: Vec3,
+    rot: Quat,
+    vel: Vec3,
+    force: Vec3,
+    impulse: Vec3,
+    inv_mass: f32,
+    restitution: f32,
+    friction: f32,
+    linear_damping: f32,
+    gravity_scale: f32,
+    grounded: bool,
+    collider: Option<Collider>,
+}
+
+impl BodyState {
+    #[inline]
+    fn world_shape(&self) -> Option<WorldShape> {
+        self.collider
+            .as_ref()
+            .map(|c| WorldShape::from_pose(self.pos, self.rot, c))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SolverContact {
+    idx_a: usize,
+    idx_b: Option<usize>,
+    normal: Vec3,
+    point: Vec3,
+    depth: f32,
+    bounce_bias: f32,
+    friction: f32,
+    acc_normal_impulse: f32,
+    acc_tangent_impulse: Vec3,
+    sensor: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CharWork {
+    entity: Entity,
+    pos: Vec3,
+    rot: Quat,
+    collider: Collider,
+    cc: CharacterController,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Obstacle {
+    entity: Entity,
+    shape: WorldShape,
+    aabb: Aabb3,
+    layer: u32,
+    mask: u32,
+    sensor: bool,
+}
+
+/// Main deterministic physics tick system (`physics::step`).
+pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    let cfg = ctx.res::<PhysicsConfig>()?.clone();
+    cfg.validate()?;
+
+    let dt = ctx.dt();
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(physics_err(format!(
+            "physics::step received invalid dt={dt}"
+        )));
+    }
+
+    // 1. Snapshot and validate canonical sorted entities (even when paused so bad state fails fast).
+    let (mut bodies, mut chars) = {
+        let transforms = ctx.read::<Transform>()?;
+        let rigid_bodies = ctx.read::<RigidBody>()?;
+        let colliders = ctx.read::<Collider>()?;
+        let controllers = ctx.read::<CharacterController>()?;
+
+        // Validate every CharacterController has Transform + Collider and NO RigidBody.
+        let mut char_entities: Vec<Entity> = controllers.entities().to_vec();
+        char_entities.sort_unstable();
+        let mut chars = Vec::with_capacity(char_entities.len());
+        let mut char_map: BTreeMap<Entity, usize> = BTreeMap::new();
+
+        for e in char_entities {
+            let cc = controllers.get(e).expect("char exists").clone();
+            cc.validate(e)?;
+            let tf = transforms.get(e).ok_or_else(|| {
+                physics_err(format!(
+                    "entity {:?} has CharacterController without Transform",
+                    e
+                ))
+            })?;
+            let col = colliders
+                .get(e)
+                .ok_or_else(|| {
+                    physics_err(format!(
+                        "entity {:?} has CharacterController without Collider",
+                        e
+                    ))
+                })?
+                .clone();
+            col.validate(e)?;
+            let rot = validate_transform(e, tf)?;
+            if rigid_bodies.get(e).is_some() {
+                return Err(physics_err(format!(
+                    "entity {:?} cannot combine CharacterController with RigidBody (remove RigidBody; CharacterController manages its own motion and already blocks dynamic bodies)",
+                    e
+                )));
+            }
+            let idx = chars.len();
+            char_map.insert(e, idx);
+            chars.push(CharWork {
+                entity: e,
+                pos: tf.translation,
+                rot,
+                collider: col,
+                cc,
+            });
+        }
+
+        // Collect all RigidBody, Collider, and CharacterController entities in canonical Entity order.
+        let mut body_entities = std::collections::BTreeSet::new();
+        for &e in rigid_bodies.entities() {
+            body_entities.insert(e);
+        }
+        for &e in colliders.entities() {
+            body_entities.insert(e);
+        }
+        for &e in char_map.keys() {
+            body_entities.insert(e);
+        }
+
+        let mut bodies = Vec::with_capacity(body_entities.len());
+        for e in body_entities {
+            if let Some(&ci) = char_map.get(&e) {
+                // Character proxy participates as an infinite-mass obstacle against Dynamic bodies
+                // in step 2; its own Transform and CharacterController are updated in step 3.
+                let ch = &chars[ci];
+                bodies.push(BodyState {
+                    entity: e,
+                    has_rigid_body: false,
+                    is_character_proxy: true,
+                    kind: BodyKind::Static,
+                    pos: ch.pos,
+                    rot: ch.rot,
+                    vel: Vec3::ZERO,
+                    force: Vec3::ZERO,
+                    impulse: Vec3::ZERO,
+                    inv_mass: 0.0,
+                    restitution: 0.0,
+                    friction: 0.5,
+                    linear_damping: 0.0,
+                    gravity_scale: 0.0,
+                    grounded: false,
+                    collider: Some(ch.collider.clone()),
+                });
+                continue;
+            }
+            let tf = transforms.get(e).ok_or_else(|| {
+                physics_err(format!(
+                    "entity {:?} has RigidBody or Collider without Transform",
+                    e
+                ))
+            })?;
+            let rot = validate_transform(e, tf)?;
+            let col = match colliders.get(e) {
+                Some(c) => {
+                    c.validate(e)?;
+                    Some(c.clone())
+                }
+                None => None,
+            };
+            if let Some(rb) = rigid_bodies.get(e) {
+                rb.validate(e)?;
+                bodies.push(BodyState {
+                    entity: e,
+                    has_rigid_body: true,
+                    is_character_proxy: false,
+                    kind: rb.kind,
+                    pos: tf.translation,
+                    rot,
+                    vel: rb.velocity,
+                    force: rb.force,
+                    impulse: rb.impulse,
+                    inv_mass: rb.inv_mass(),
+                    restitution: rb.restitution,
+                    friction: rb.friction,
+                    linear_damping: rb.linear_damping,
+                    gravity_scale: rb.gravity_scale,
+                    grounded: false,
+                    collider: col,
+                });
+            } else {
+                // Collider without RigidBody acts as a clean static obstacle / sensor.
+                bodies.push(BodyState {
+                    entity: e,
+                    has_rigid_body: false,
+                    is_character_proxy: false,
+                    kind: BodyKind::Static,
+                    pos: tf.translation,
+                    rot,
+                    vel: Vec3::ZERO,
+                    force: Vec3::ZERO,
+                    impulse: Vec3::ZERO,
+                    inv_mass: 0.0,
+                    restitution: 0.0,
+                    friction: 0.5,
+                    linear_damping: 0.0,
+                    gravity_scale: 0.0,
+                    grounded: false,
+                    collider: col,
+                });
+            }
+        }
+
+        (bodies, chars)
+    };
+
+    if dt == 0.0 {
+        // Paused: entities validated, queued forces/impulses/jumps preserved, world frozen cleanly.
+        return Ok(());
+    }
+
+    let substeps = cfg.substeps.max(1);
+    let sub_dt = dt / (substeps as f32);
+    let mut contact_map: BTreeMap<(Entity, Option<Entity>), ContactEvent> = BTreeMap::new();
+    let mut last_broadphase_pairs = 0u32;
+
+    // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
+    for step_idx in 0..substeps {
+        // 2a. Reset per-substep grounded flag and integrate linear velocity and tentative positions.
+        for b in &mut bodies {
+            b.grounded = false;
+            match b.kind {
+                BodyKind::Static => {}
+                BodyKind::Kinematic => {
+                    b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
+                    b.pos += b.vel * sub_dt;
+                }
+                BodyKind::Dynamic => {
+                    let accel = cfg.gravity * b.gravity_scale + b.force * b.inv_mass;
+                    b.vel += accel * sub_dt;
+                    if step_idx == 0 {
+                        b.vel += b.impulse * b.inv_mass;
+                    }
+                    let damp = 1.0 / (1.0 + b.linear_damping * sub_dt);
+                    b.vel *= damp;
+                    b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
+                    b.pos += b.vel * sub_dt;
+                }
+            }
+        }
+
+        // 2b. Broadphase over all bodies carrying colliders.
+        let mut sap_entries: Vec<(Entity, Aabb3)> = Vec::new();
+        let mut sap_to_body: Vec<usize> = Vec::new();
+        let mut shapes: Vec<Option<WorldShape>> = Vec::with_capacity(bodies.len());
+
+        for (idx, b) in bodies.iter().enumerate() {
+            if let Some(shape) = b.world_shape() {
+                sap_entries.push((b.entity, shape.aabb()));
+                sap_to_body.push(idx);
+                shapes.push(Some(shape));
+            } else {
+                shapes.push(None);
+            }
+        }
+
+        let pairs = broadphase_sap(&sap_entries);
+        last_broadphase_pairs = pairs.len().min(u32::MAX as usize) as u32;
+
+        // 2c. Narrowphase pair contacts + analytic floor contacts.
+        let mut contacts: Vec<SolverContact> = Vec::new();
+        for (sa, sb) in pairs {
+            let ia = sap_to_body[sa];
+            let ib = sap_to_body[sb];
+            let ba = &bodies[ia];
+            let bb = &bodies[ib];
+            let ca = ba.collider.as_ref().expect("sap entry has collider");
+            let cb = bb.collider.as_ref().expect("sap entry has collider");
+            if !ca.collides_with(cb) {
+                continue;
+            }
+            let is_sensor = ca.sensor || cb.sensor;
+            if (!is_sensor || ba.is_character_proxy || bb.is_character_proxy)
+                && ba.inv_mass == 0.0
+                && bb.inv_mass == 0.0
+            {
+                continue;
+            }
+            if is_sensor && (ba.is_character_proxy || bb.is_character_proxy) {
+                continue;
+            }
+            let shape_a = shapes[ia].expect("shape a");
+            let shape_b = shapes[ib].expect("shape b");
+            if let Some(m) = collide_shapes(shape_a, shape_b) {
+                let rv = ba.vel - bb.vel;
+                let vn = vec3_dot(rv, m.normal);
+                let bounce_bias = if !is_sensor && vn < -cfg.restitution_threshold {
+                    -dmath::max(ba.restitution, bb.restitution) * vn
+                } else {
+                    0.0
+                };
+                let fric = (ba.friction * bb.friction).sqrt();
+                contacts.push(SolverContact {
+                    idx_a: ia,
+                    idx_b: Some(ib),
+                    normal: m.normal,
+                    point: m.point,
+                    depth: m.depth,
+                    bounce_bias,
+                    friction: fric,
+                    acc_normal_impulse: 0.0,
+                    acc_tangent_impulse: Vec3::ZERO,
+                    sensor: is_sensor,
+                });
+            }
+        }
+
+        if let Some(floor_y) = cfg.floor_y {
+            for (ia, ba) in bodies.iter().enumerate() {
+                if ba.is_character_proxy {
+                    continue;
+                }
+                let Some(ca) = ba.collider.as_ref() else {
+                    continue;
+                };
+                if ba.inv_mass == 0.0 && !ca.sensor {
+                    continue;
+                }
+                let shape_a = shapes[ia].expect("shape a");
+                if let Some(m) = collide_shape_floor(shape_a, floor_y) {
+                    let vn = vec3_dot(ba.vel, m.normal);
+                    let bounce_bias = if !ca.sensor && vn < -cfg.restitution_threshold {
+                        -ba.restitution * vn
+                    } else {
+                        0.0
+                    };
+                    contacts.push(SolverContact {
+                        idx_a: ia,
+                        idx_b: None,
+                        normal: m.normal,
+                        point: m.point,
+                        depth: m.depth,
+                        bounce_bias,
+                        friction: ba.friction,
+                        acc_normal_impulse: 0.0,
+                        acc_tangent_impulse: Vec3::ZERO,
+                        sensor: ca.sensor,
+                    });
+                }
+            }
+        }
+
+        // 2d. Projected Gauss-Seidel (Sequential Impulse) velocity solver.
+        for _ in 0..cfg.solver_iterations {
+            for c in &mut contacts {
+                if c.sensor {
+                    continue;
+                }
+                let inv_ma = bodies[c.idx_a].inv_mass;
+                let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
+                let inv_sum = inv_ma + inv_mb;
+                if inv_sum <= 0.0 {
+                    continue;
+                }
+
+                let va = bodies[c.idx_a].vel;
+                let vb = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
+                let rv = va - vb;
+
+                // Normal impulse targeting `vn >= c.bounce_bias` with accumulated clamping (>= 0).
+                let vn = vec3_dot(rv, c.normal);
+                let dj = (c.bounce_bias - vn) / inv_sum;
+                let new_j = dmath::max(c.acc_normal_impulse + dj, 0.0);
+                let delta_j = new_j - c.acc_normal_impulse;
+                c.acc_normal_impulse = new_j;
+
+                let imp_n = c.normal * delta_j;
+                bodies[c.idx_a].vel += imp_n * inv_ma;
+                if let Some(ib) = c.idx_b {
+                    bodies[ib].vel -= imp_n * inv_mb;
+                }
+
+                // Coulomb tangential friction with cone clamping (unwinds stale tangent impulse if normal unloads to 0).
+                if c.friction > 0.0
+                    && (c.acc_normal_impulse > 0.0 || vec3_len_sq(c.acc_tangent_impulse) > 0.0)
+                {
+                    let va2 = bodies[c.idx_a].vel;
+                    let vb2 = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
+                    let rv2 = va2 - vb2;
+                    let vt = rv2 - c.normal * vec3_dot(rv2, c.normal);
+                    let dj_t = -vt * (1.0 / inv_sum);
+                    let cand_t = c.acc_tangent_impulse + dj_t;
+                    let max_t = c.friction * c.acc_normal_impulse;
+                    let clamped_t = clamp_vec3_length(cand_t, max_t);
+                    let delta_t = clamped_t - c.acc_tangent_impulse;
+                    c.acc_tangent_impulse = clamped_t;
+
+                    bodies[c.idx_a].vel += delta_t * inv_ma;
+                    if let Some(ib) = c.idx_b {
+                        bodies[ib].vel -= delta_t * inv_mb;
+                    }
+                }
+            }
+        }
+
+        // 2e. Baumgarte positional depenetration, ground status, and contact recording.
+        for c in &contacts {
+            let ent_a = bodies[c.idx_a].entity;
+            let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+
+            if !c.sensor {
+                let inv_ma = bodies[c.idx_a].inv_mass;
+                let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
+                let inv_sum = inv_ma + inv_mb;
+                if inv_sum > 0.0 {
+                    let corr_mag = dmath::max(c.depth - cfg.slop, 0.0) * cfg.baumgarte / inv_sum;
+                    if corr_mag > 0.0 {
+                        let corr = c.normal * corr_mag;
+                        bodies[c.idx_a].pos += corr * inv_ma;
+                        if let Some(ib) = c.idx_b {
+                            bodies[ib].pos -= corr * inv_mb;
+                        }
+                    }
+                    if inv_ma > 0.0 && c.normal.y >= cfg.min_ground_ny {
+                        bodies[c.idx_a].grounded = true;
+                    }
+                    if let Some(ib) = c.idx_b
+                        && inv_mb > 0.0
+                        && -c.normal.y >= cfg.min_ground_ny
+                    {
+                        bodies[ib].grounded = true;
+                    }
+                }
+            }
+
+            record_contact(
+                &mut contact_map,
+                ent_a,
+                ent_b,
+                c.normal,
+                c.point,
+                c.depth,
+                c.acc_normal_impulse,
+                c.sensor,
+            );
+        }
+
+        for b in &mut bodies {
+            if b.kind == BodyKind::Dynamic {
+                b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
+            }
+        }
+    }
+
+    // 2f. Measure true post-correction residual penetration on final body poses.
+    let mut max_penetration = measure_body_residual_penetration(&bodies, cfg.floor_y);
+
+    // 3. Step CharacterControllers against canonically ordered world obstacles (and other characters).
+    if !chars.is_empty() {
+        let mut obstacles: Vec<Obstacle> = Vec::with_capacity(bodies.len() + chars.len());
+        for b in &bodies {
+            if b.is_character_proxy {
+                continue;
+            }
+            if let (Some(col), Some(shape)) = (b.collider.as_ref(), b.world_shape()) {
+                obstacles.push(Obstacle {
+                    entity: b.entity,
+                    shape,
+                    aabb: shape.aabb(),
+                    layer: col.layer,
+                    mask: col.mask,
+                    sensor: col.sensor,
+                });
+            }
+        }
+        for ch in &chars {
+            let shape = WorldShape::from_pose(ch.pos, ch.rot, &ch.collider);
+            obstacles.push(Obstacle {
+                entity: ch.entity,
+                shape,
+                aabb: shape.aabb(),
+                layer: ch.collider.layer,
+                mask: ch.collider.mask,
+                sensor: ch.collider.sensor,
+            });
+        }
+        // Sort obstacles canonically by Entity so hit tie-breaking is order-independent.
+        obstacles.sort_by_key(|o| o.entity);
+        let char_obs_idx: Vec<usize> = chars
+            .iter()
+            .map(|ch| {
+                obstacles
+                    .binary_search_by_key(&ch.entity, |o| o.entity)
+                    .expect("character present in obstacles")
+            })
+            .collect();
+
+        for ci in 0..chars.len() {
+            let pen = step_character(&mut chars[ci], &obstacles, &cfg, dt, &mut contact_map);
+            max_penetration = dmath::max(max_penetration, pen);
+            // Update this character's obstacle entry so subsequent characters collide against its updated pose.
+            let updated_shape =
+                WorldShape::from_pose(chars[ci].pos, chars[ci].rot, &chars[ci].collider);
+            let oi = char_obs_idx[ci];
+            obstacles[oi].shape = updated_shape;
+            obstacles[oi].aabb = updated_shape.aabb();
+        }
+    }
+
+    // 4. Write updated state back to ECS columns in deterministic order and verify finiteness.
+    for b in &bodies {
+        if !b.pos.is_finite() || !b.vel.is_finite() {
+            return Err(physics_err(format!(
+                "entity {:?} produced non-finite physics state",
+                b.entity
+            )));
+        }
+    }
+    for ch in &chars {
+        if !ch.pos.is_finite() || !ch.cc.vertical_velocity.is_finite() {
+            return Err(physics_err(format!(
+                "entity {:?} CharacterController produced non-finite state",
+                ch.entity
+            )));
+        }
+    }
+
+    {
+        let mut transforms = ctx.write::<Transform>()?;
+        let mut rigid_bodies = ctx.write::<RigidBody>()?;
+        let mut controllers = ctx.write::<CharacterController>()?;
+
+        for b in &bodies {
+            if b.kind != BodyKind::Static
+                && transforms
+                    .get(b.entity)
+                    .is_some_and(|tf| tf.translation != b.pos)
+                && let Some(mut tf) = transforms.get_mut(b.entity)
+            {
+                tf.translation = b.pos;
+            }
+            if b.has_rigid_body {
+                let next_vel = clamp_vec3_components(b.vel, 10_000.0);
+                let next_force = if b.kind == BodyKind::Dynamic {
+                    Vec3::ZERO
+                } else {
+                    b.force
+                };
+                let next_impulse = if b.kind == BodyKind::Dynamic {
+                    Vec3::ZERO
+                } else {
+                    b.impulse
+                };
+                let needs_write = rigid_bodies.get(b.entity).is_some_and(|rb| {
+                    rb.velocity != next_vel
+                        || rb.force != next_force
+                        || rb.impulse != next_impulse
+                        || rb.grounded != b.grounded
+                });
+                if needs_write && let Some(mut rb) = rigid_bodies.get_mut(b.entity) {
+                    rb.velocity = next_vel;
+                    rb.force = next_force;
+                    rb.impulse = next_impulse;
+                    rb.grounded = b.grounded;
+                }
+            }
+        }
+
+        for ch in &chars {
+            if transforms
+                .get(ch.entity)
+                .is_some_and(|tf| tf.translation != ch.pos)
+                && let Some(mut tf) = transforms.get_mut(ch.entity)
+            {
+                tf.translation = ch.pos;
+            }
+            if controllers.get(ch.entity).is_some_and(|cc| *cc != ch.cc)
+                && let Some(mut cc) = controllers.get_mut(ch.entity)
+            {
+                *cc = ch.cc.clone();
+            }
+        }
+    }
+
+    // 5. Emit canonical sorted ContactEvents and update PhysicsTelemetry.
+    let contact_count = contact_map.len().min(u32::MAX as usize) as u32;
+    for (_key, ev) in contact_map {
+        ctx.send(ev)?;
+    }
+
+    {
+        let mut tel = ctx.res_mut::<PhysicsTelemetry>()?;
+        tel.steps = tel.steps.saturating_add(1);
+        tel.active_bodies = bodies
+            .iter()
+            .filter(|b| b.has_rigid_body)
+            .count()
+            .min(u32::MAX as usize) as u32;
+        tel.active_characters = chars.len().min(u32::MAX as usize) as u32;
+        tel.broadphase_pairs = last_broadphase_pairs;
+        tel.contact_count = contact_count;
+        tel.max_penetration = dmath::clamp(max_penetration, 0.0, 10_000.0);
+    }
+
+    Ok(())
+}
+
+/// Evaluates true post-step residual solid penetration on final rigid-body poses.
+fn measure_body_residual_penetration(bodies: &[BodyState], floor_y: Option<f32>) -> f32 {
+    let mut sap_entries: Vec<(Entity, Aabb3)> = Vec::new();
+    let mut sap_to_body: Vec<usize> = Vec::new();
+    let mut shapes: Vec<Option<WorldShape>> = Vec::with_capacity(bodies.len());
+
+    for (idx, b) in bodies.iter().enumerate() {
+        if let Some(shape) = b.world_shape() {
+            sap_entries.push((b.entity, shape.aabb()));
+            sap_to_body.push(idx);
+            shapes.push(Some(shape));
+        } else {
+            shapes.push(None);
+        }
+    }
+
+    let mut max_pen = 0.0_f32;
+    for (sa, sb) in broadphase_sap(&sap_entries) {
+        let ia = sap_to_body[sa];
+        let ib = sap_to_body[sb];
+        let ba = &bodies[ia];
+        let bb = &bodies[ib];
+        let ca = ba.collider.as_ref().expect("sap entry has collider");
+        let cb = bb.collider.as_ref().expect("sap entry has collider");
+        if ca.sensor || cb.sensor || !ca.collides_with(cb) {
+            continue;
+        }
+        if ba.inv_mass == 0.0 && bb.inv_mass == 0.0 {
+            continue;
+        }
+        if let Some(m) = collide_shapes(shapes[ia].expect("shape a"), shapes[ib].expect("shape b"))
+        {
+            max_pen = dmath::max(max_pen, m.depth);
+        }
+    }
+
+    if let Some(fy) = floor_y {
+        for (ia, ba) in bodies.iter().enumerate() {
+            if ba.is_character_proxy || ba.inv_mass == 0.0 {
+                continue;
+            }
+            let Some(ca) = ba.collider.as_ref() else {
+                continue;
+            };
+            if ca.sensor {
+                continue;
+            }
+            if let Some(m) = collide_shape_floor(shapes[ia].expect("shape a"), fy) {
+                max_pen = dmath::max(max_pen, m.depth);
+            }
+        }
+    }
+
+    max_pen
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_contact(
+    map: &mut BTreeMap<(Entity, Option<Entity>), ContactEvent>,
+    ent_a: Entity,
+    ent_b: Option<Entity>,
+    normal: Vec3,
+    point: Vec3,
+    depth: f32,
+    normal_impulse: f32,
+    sensor: bool,
+) {
+    let (a, b, n) = match ent_b {
+        Some(eb) if eb < ent_a => (eb, Some(ent_a), -normal),
+        other => (ent_a, other, normal),
+    };
+    let clean_depth = dmath::clamp(depth, 0.0, 10_000.0);
+    let clean_imp = dmath::clamp(normal_impulse, 0.0, 1_000_000.0);
+    map.entry((a, b))
+        .and_modify(|ev| {
+            ev.normal_impulse = dmath::clamp(ev.normal_impulse + clean_imp, 0.0, 1_000_000.0);
+            if clean_depth > ev.depth {
+                ev.depth = clean_depth;
+                ev.normal = n;
+                ev.point = point;
+            }
+            ev.sensor = ev.sensor || sensor;
+        })
+        .or_insert(ContactEvent {
+            a,
+            b,
+            normal: n,
+            point,
+            depth: clean_depth,
+            normal_impulse: clean_imp,
+            sensor,
+        });
+}
+
+#[inline]
+fn clamp_vec3_components(v: Vec3, limit: f32) -> Vec3 {
+    Vec3::new(
+        dmath::clamp(v.x, -limit, limit),
+        dmath::clamp(v.y, -limit, limit),
+        dmath::clamp(v.z, -limit, limit),
+    )
+}
+
+type CharHit = (Option<Entity>, ContactManifold, bool);
+
+/// Evaluates collisions for a character shape at `pos` against `obstacles` + `floor_y`.
+fn collect_char_hits(
+    ch: &CharWork,
+    pos: Vec3,
+    obstacles: &[Obstacle],
+    floor_y: Option<f32>,
+    include_sensors: bool,
+) -> Vec<CharHit> {
+    let shape = WorldShape::from_pose(pos, ch.rot, &ch.collider);
+    let aabb = shape.aabb();
+    let mut hits = Vec::new();
+    for obs in obstacles {
+        if obs.entity == ch.entity {
+            continue;
+        }
+        if (ch.collider.layer & obs.mask) == 0 || (obs.layer & ch.collider.mask) == 0 {
+            continue;
+        }
+        let is_sensor = ch.collider.sensor || obs.sensor;
+        if is_sensor && !include_sensors {
+            continue;
+        }
+        if !aabb.overlaps(&obs.aabb) {
+            continue;
+        }
+        if let Some(m) = collide_shapes(shape, obs.shape) {
+            hits.push((Some(obs.entity), m, is_sensor));
+        }
+    }
+    if (!ch.collider.sensor || include_sensors)
+        && let Some(fy) = floor_y
+        && let Some(m) = collide_shape_floor(shape, fy)
+    {
+        hits.push((None, m, ch.collider.sensor));
+    }
+    hits
+}
+
+/// Returns `true` when `outer` completely encloses `inner`.
+#[inline]
+fn aabb_contains(outer: &Aabb3, inner: &Aabb3) -> bool {
+    inner.min.x >= outer.min.x
+        && inner.min.y >= outer.min.y
+        && inner.min.z >= outer.min.z
+        && inner.max.x <= outer.max.x
+        && inner.max.y <= outer.max.y
+        && inner.max.z <= outer.max.z
+}
+
+/// Conservative character broadphase cache backed by the full canonically sorted
+/// obstacle list. Whenever a query point or swept segment stays inside `query_aabb`,
+/// it queries the pre-filtered `local` slice; if any slide, lift, or depenetration
+/// ever leaves `query_aabb`, it transparently falls back to `all` so no wall,
+/// ceiling, or sensor can ever be dropped.
+struct CharBroadphase<'a> {
+    query_aabb: Aabb3,
+    local: Vec<Obstacle>,
+    all: &'a [Obstacle],
+}
+
+impl<'a> CharBroadphase<'a> {
+    fn new(ch: &CharWork, full_disp: Vec3, min_ground_ny: f32, all: &'a [Obstacle]) -> Self {
+        let start_aabb = WorldShape::from_pose(ch.pos, ch.rot, &ch.collider).aabb();
+        let end_aabb = WorldShape::from_pose(ch.pos + full_disp, ch.rot, &ch.collider).aabb();
+        let horiz_dist = vec3_len(Vec3::new(full_disp.x, 0.0, full_disp.z));
+        // Exact upper bound on uphill ramp lift (`horiz_dist * tan(max_slope)`) and
+        // steep-slope falling horizontal deflection (`|sin θ cos θ| <= 0.5`).
+        let max_slope_tan = if min_ground_ny > 1e-4 {
+            dmath::max(0.0, 1.0 - min_ground_ny * min_ground_ny).sqrt() / min_ground_ny
+        } else {
+            0.0
+        };
+        let max_uphill_lift = horiz_dist * max_slope_tan;
+        let horiz_pad =
+            dmath::max(horiz_dist * 0.5, full_disp.y.abs() * 0.5) + ch.cc.skin_width * 4.0 + 0.5;
+        let vert_pad =
+            dmath::max(ch.cc.step_height, 0.25) + ch.cc.skin_width * 4.0 + max_uphill_lift + 0.5;
+        let base_aabb = start_aabb.union(&end_aabb);
+        let query_aabb = Aabb3 {
+            min: Vec3::new(
+                base_aabb.min.x - horiz_pad,
+                base_aabb.min.y - vert_pad,
+                base_aabb.min.z - horiz_pad,
+            ),
+            max: Vec3::new(
+                base_aabb.max.x + horiz_pad,
+                base_aabb.max.y + vert_pad,
+                base_aabb.max.z + horiz_pad,
+            ),
+        };
+        let local: Vec<Obstacle> = all
+            .iter()
+            .copied()
+            .filter(|o| o.entity != ch.entity && query_aabb.overlaps(&o.aabb))
+            .collect();
+        Self {
+            query_aabb,
+            local,
+            all,
+        }
+    }
+
+    #[inline]
+    fn slice_for_point(&self, ch: &CharWork, pos: Vec3) -> &[Obstacle] {
+        let aabb = WorldShape::from_pose(pos, ch.rot, &ch.collider).aabb();
+        if aabb_contains(&self.query_aabb, &aabb) {
+            &self.local
+        } else {
+            self.all
+        }
+    }
+
+    #[inline]
+    fn slice_for_segment(&self, ch: &CharWork, from: Vec3, to: Vec3) -> &[Obstacle] {
+        let seg_aabb = WorldShape::from_pose(from, ch.rot, &ch.collider)
+            .aabb()
+            .union(&WorldShape::from_pose(to, ch.rot, &ch.collider).aabb());
+        if aabb_contains(&self.query_aabb, &seg_aabb) {
+            &self.local
+        } else {
+            self.all
+        }
+    }
+}
+
+/// Resolves all overlapping solid contacts at `pos` iteratively (up to `max_iters`),
+/// returning `(resolved_pos, contacts_hit)`.
+fn depenetrate_char(
+    ch: &CharWork,
+    mut pos: Vec3,
+    bp: &CharBroadphase<'_>,
+    floor_y: Option<f32>,
+    max_iters: usize,
+) -> (Vec3, Vec<(Option<Entity>, ContactManifold)>) {
+    let mut touched = Vec::new();
+    for _ in 0..max_iters {
+        let hits = collect_char_hits(ch, pos, bp.slice_for_point(ch, pos), floor_y, false);
+        if hits.is_empty() {
+            break;
+        }
+        // Push out along the deepest penetration first for stable corner resolution.
+        let mut deepest_idx = 0usize;
+        for i in 1..hits.len() {
+            if hits[i].1.depth > hits[deepest_idx].1.depth {
+                deepest_idx = i;
+            }
+        }
+        let (ent, m, _) = hits[deepest_idx];
+        touched.push((ent, m));
+        pos += m.normal * (m.depth + ch.cc.skin_width * 0.25);
+    }
+    (pos, touched)
+}
+
+/// Sweeps sensor overlap tests along segment `[from, to]` so fast characters never skip
+/// thin sensor tripwires crossed mid-tick.
+fn record_char_sensors_along(
+    ch: &CharWork,
+    from: Vec3,
+    to: Vec3,
+    bp: &CharBroadphase<'_>,
+    floor_y: Option<f32>,
+    contact_map: &mut BTreeMap<(Entity, Option<Entity>), ContactEvent>,
+) {
+    let obstacles = bp.slice_for_segment(ch, from, to);
+    let has_any_sensor = ch.collider.sensor || obstacles.iter().any(|o| o.sensor);
+    if !has_any_sensor {
+        return;
+    }
+    let disp = to - from;
+    let dist = vec3_len(disp);
+    let step_size = dmath::max(ch.collider.min_extent() * 0.5, 0.005);
+    let samples = if dist <= 1e-6 {
+        0u32
+    } else {
+        dmath::clamp((dist / step_size).ceil(), 1.0, 512.0) as u32
+    };
+    let inv = if samples > 0 {
+        1.0 / (samples as f32)
+    } else {
+        0.0
+    };
+    for s in 0..=samples {
+        let p = if s == samples {
+            to
+        } else {
+            from + disp * ((s as f32) * inv)
+        };
+        let shape = WorldShape::from_pose(p, ch.rot, &ch.collider);
+        let aabb = shape.aabb();
+        for obs in obstacles {
+            if obs.entity == ch.entity {
+                continue;
+            }
+            if !(ch.collider.sensor || obs.sensor) {
+                continue;
+            }
+            if (ch.collider.layer & obs.mask) == 0 || (obs.layer & ch.collider.mask) == 0 {
+                continue;
+            }
+            if !aabb.overlaps(&obs.aabb) {
+                continue;
+            }
+            if let Some(m) = collide_shapes(shape, obs.shape) {
+                record_contact(
+                    contact_map,
+                    ch.entity,
+                    Some(obs.entity),
+                    m.normal,
+                    m.point,
+                    m.depth,
+                    0.0,
+                    true,
+                );
+            }
+        }
+        if ch.collider.sensor
+            && let Some(fy) = floor_y
+            && let Some(m) = collide_shape_floor(shape, fy)
+        {
+            record_contact(
+                contact_map,
+                ch.entity,
+                None,
+                m.normal,
+                m.point,
+                m.depth,
+                0.0,
+                true,
+            );
+        }
+    }
+}
+
+/// Updates the best walkable ground candidate (preferring the flattest surface normal).
+#[inline]
+fn update_ground(
+    grounded: &mut bool,
+    best_ny: &mut f32,
+    ground_normal: &mut Vec3,
+    ground_entity: &mut Option<Entity>,
+    ent: Option<Entity>,
+    normal: Vec3,
+) {
+    if !*grounded || normal.y > *best_ny {
+        *grounded = true;
+        *best_ny = normal.y;
+        *ground_normal = normal;
+        *ground_entity = ent;
+    }
+}
+
+/// Deterministic swept character controller step (anti-tunneling linear sweeps,
+/// collide-and-slide along walls/ramps/overhangs, walkable slope limit, curb/stair
+/// step-up, gravity, jump impulse, ceiling stop, and swept sensor detection).
+fn step_character(
+    ch: &mut CharWork,
+    obstacles: &[Obstacle],
+    cfg: &PhysicsConfig,
+    dt: f32,
+    contact_map: &mut BTreeMap<(Entity, Option<Entity>), ContactEvent>,
+) -> f32 {
+    let min_ground_ny = ch.cc.min_ground_ny();
+
+    // Consume one-shot jump request at start of tick before reading grounding state.
+    if ch.cc.jump_impulse > 0.0 {
+        ch.cc.vertical_velocity = dmath::clamp(ch.cc.jump_impulse, -500.0, 500.0);
+        ch.cc.jump_impulse = 0.0;
+        ch.cc.grounded = false;
+        ch.cc.ground_entity = None;
+    }
+    let was_grounded = ch.cc.grounded;
+
+    // Apply gravity acceleration to vertical velocity.
+    ch.cc.vertical_velocity = dmath::clamp(
+        ch.cc.vertical_velocity + cfg.gravity.y * ch.cc.gravity_scale * dt,
+        -500.0,
+        500.0,
+    );
+
+    ch.cc.ceiling_hit = false;
+    ch.cc.wall_hit = false;
+    ch.cc.wall_normal = Vec3::ZERO;
+
+    let horiz_vel = Vec3::new(ch.cc.desired_velocity.x, 0.0, ch.cc.desired_velocity.z);
+    let full_disp = Vec3::new(
+        horiz_vel.x * dt,
+        ch.cc.vertical_velocity * dt,
+        horiz_vel.z * dt,
+    );
+
+    let bp = CharBroadphase::new(ch, full_disp, min_ground_ny, obstacles);
+
+    // Non-solid sensor CharacterController: move unimpeded and emit swept sensor events only.
+    if ch.collider.sensor {
+        let start_pos = ch.pos;
+        let end_pos = start_pos + full_disp;
+        record_char_sensors_along(ch, start_pos, end_pos, &bp, cfg.floor_y, contact_map);
+        ch.pos = end_pos;
+        ch.cc.grounded = false;
+        ch.cc.ground_normal = Vec3::Y;
+        ch.cc.ground_entity = None;
+        return 0.0;
+    }
+
+    let total_disp = vec3_len(full_disp);
+    let safe_step = dmath::max(ch.collider.min_extent() * 0.5, 0.05);
+    let n_steps = dmath::clamp((total_disp / safe_step).ceil(), 1.0, 64.0) as u32;
+    let step_dt = dt / (n_steps as f32);
+
+    let mut prev_substep_grounded = was_grounded;
+    let mut final_grounded = false;
+    let mut final_ground_normal = Vec3::Y;
+    let mut final_ground_entity: Option<Entity> = None;
+
+    for _ in 0..n_steps {
+        let mut grounded_now = false;
+        let mut best_ground_ny = -1.0_f32;
+        let mut ground_normal = Vec3::Y;
+        let mut ground_entity: Option<Entity> = None;
+
+        // 1. Resolve any pre-existing solid overlap cleanly.
+        let (clean_pos, pre_hits) = depenetrate_char(ch, ch.pos, &bp, cfg.floor_y, 4);
+        record_char_sensors_along(ch, ch.pos, clean_pos, &bp, cfg.floor_y, contact_map);
+        ch.pos = clean_pos;
+        for (ent, m) in pre_hits {
+            if m.normal.y >= min_ground_ny {
+                update_ground(
+                    &mut grounded_now,
+                    &mut best_ground_ny,
+                    &mut ground_normal,
+                    &mut ground_entity,
+                    ent,
+                    m.normal,
+                );
+            }
+            record_contact(
+                contact_map,
+                ch.entity,
+                ent,
+                m.normal,
+                m.point,
+                m.depth,
+                0.0,
+                false,
+            );
+        }
+
+        // Determine the true walkable surface currently beneath the character's feet so
+        // stale `prev_ground_normal` can never launch the character off a ramp crest or cliff.
+        let mut slide_normal = if grounded_now {
+            ground_normal
+        } else if prev_substep_grounded && ch.cc.vertical_velocity <= 0.0 {
+            let foot_probe = dmath::min(ch.cc.skin_width * 2.0, 0.02);
+            let probe_disp = Vec3::new(0.0, -foot_probe, 0.0);
+            let (_, foot_hits_opt) = sweep_char_linear(
+                ch,
+                ch.pos,
+                probe_disp,
+                bp.slice_for_segment(ch, ch.pos, ch.pos + probe_disp),
+                cfg.floor_y,
+            );
+            let mut foot_n = Vec3::Y;
+            let mut foot_best_ny = -1.0_f32;
+            if let Some(foot_hits) = foot_hits_opt {
+                for (_, m, _) in &foot_hits {
+                    if m.normal.y >= min_ground_ny && m.normal.y > foot_best_ny {
+                        foot_best_ny = m.normal.y;
+                        foot_n = m.normal;
+                    }
+                }
+            }
+            foot_n
+        } else {
+            Vec3::Y
+        };
+
+        // 2. Swept horizontal collide-and-slide (handles walkable ramps, overhangs, walls, step-up).
+        let mut rem = horiz_vel * step_dt;
+        let mut stepped_this_substep = false;
+        let mut ramp_lifted_y = 0.0_f32;
+        for _slide in 0..6 {
+            let rem_len_sq = vec3_len_sq(rem);
+            if rem_len_sq <= 1e-10 {
+                break;
+            }
+            let start_pos = ch.pos;
+
+            // When on a walkable slope and moving uphill, lift displacement onto the slope plane
+            // so the character glides smoothly up the ramp even while sliding against a side wall.
+            let (move_vec, applied_y_lift) = if (prev_substep_grounded || grounded_now)
+                && slide_normal.y >= min_ground_ny
+                && slide_normal.y < 0.9999
+                && ch.cc.vertical_velocity <= 0.0
+            {
+                let y_lift = -(rem.x * slide_normal.x + rem.z * slide_normal.z) / slide_normal.y;
+                if y_lift > 0.0 {
+                    (
+                        Vec3::new(rem.x, y_lift + 1e-4 * rem_len_sq.sqrt(), rem.z),
+                        true,
+                    )
+                } else {
+                    (rem, false)
+                }
+            } else {
+                (rem, false)
+            };
+
+            let (swept_pos, hit_opt) = sweep_char_linear(
+                ch,
+                start_pos,
+                move_vec,
+                bp.slice_for_segment(ch, start_pos, start_pos + move_vec),
+                cfg.floor_y,
+            );
+            record_char_sensors_along(ch, start_pos, swept_pos, &bp, cfg.floor_y, contact_map);
+            let lift_gain = if applied_y_lift {
+                dmath::max(0.0, swept_pos.y - start_pos.y)
+            } else {
+                0.0
+            };
+
+            let Some(hits) = hit_opt else {
+                ch.pos = swept_pos;
+                ramp_lifted_y += lift_gain;
+                break;
+            };
+
+            let mut ramp_hit: Option<(Option<Entity>, Vec3, f32)> = None;
+            let mut wall_hit_n: Option<Vec3> = None;
+            let mut overhang_n: Option<Vec3> = None;
+
+            for (ent, m, _) in &hits {
+                record_contact(
+                    contact_map,
+                    ch.entity,
+                    *ent,
+                    m.normal,
+                    m.point,
+                    m.depth,
+                    0.0,
+                    false,
+                );
+                if m.normal.y >= min_ground_ny {
+                    // Pick the walkable surface that most directly opposes horizontal motion
+                    // so transitioning from a flat floor (`Vec3::Y`) onto a ramp always adopts
+                    // the ramp's slope normal for `slide_normal`.
+                    let h_dot = rem.x * m.normal.x + rem.z * m.normal.z;
+                    if h_dot < -1e-6 && ramp_hit.is_none_or(|(_, _, prev_d)| h_dot < prev_d) {
+                        ramp_hit = Some((*ent, m.normal, h_dot));
+                    }
+                    update_ground(
+                        &mut grounded_now,
+                        &mut best_ground_ny,
+                        &mut ground_normal,
+                        &mut ground_entity,
+                        *ent,
+                        m.normal,
+                    );
+                } else if m.normal.y <= -0.5 {
+                    overhang_n = Some(m.normal);
+                } else if wall_hit_n.is_none() {
+                    wall_hit_n = Some(m.normal);
+                }
+            }
+
+            if overhang_n.is_some() {
+                ch.cc.ceiling_hit = true;
+            }
+
+            let moved_h = Vec3::new(swept_pos.x - start_pos.x, 0.0, swept_pos.z - start_pos.z);
+            let leftover = rem - moved_h;
+
+            if let Some(wall_n) = wall_hit_n {
+                // Attempt deterministic stair/curb step-up when grounded and horizontally blocked.
+                let can_step = (prev_substep_grounded || grounded_now)
+                    && ch.cc.step_height > 0.0
+                    && ch.cc.vertical_velocity <= 0.0;
+                if can_step
+                    && let Some((stepped_pos, step_ent, step_normal)) = try_step_up(
+                        ch,
+                        start_pos,
+                        rem,
+                        swept_pos,
+                        &bp,
+                        cfg.floor_y,
+                        min_ground_ny,
+                    )
+                {
+                    record_char_sensors_along(
+                        ch,
+                        start_pos,
+                        stepped_pos,
+                        &bp,
+                        cfg.floor_y,
+                        contact_map,
+                    );
+                    ch.pos = stepped_pos;
+                    update_ground(
+                        &mut grounded_now,
+                        &mut best_ground_ny,
+                        &mut ground_normal,
+                        &mut ground_entity,
+                        step_ent,
+                        step_normal,
+                    );
+                    stepped_this_substep = true;
+                    break;
+                }
+
+                ch.cc.wall_hit = true;
+                ch.cc.wall_normal = wall_n;
+                ch.pos = swept_pos;
+                ramp_lifted_y += lift_gain;
+                if let Some((_, rn, _)) = ramp_hit {
+                    slide_normal = rn;
+                }
+
+                // Project remaining horizontal displacement onto the wall plane to slide smoothly.
+                if let Some(hn) = try_normalize_vec3(Vec3::new(wall_n.x, 0.0, wall_n.z)) {
+                    let vn = vec3_dot(leftover, hn);
+                    rem = if vn < 0.0 {
+                        leftover - hn * vn
+                    } else {
+                        Vec3::ZERO
+                    };
+                } else {
+                    rem = Vec3::ZERO;
+                }
+            } else if let Some(ceil_n) = overhang_n {
+                ch.cc.ceiling_hit = true;
+                ch.pos = swept_pos;
+                ramp_lifted_y += lift_gain;
+
+                // Slide horizontally along the overhang edge if it has a horizontal component.
+                if let Some(hn) = try_normalize_vec3(Vec3::new(ceil_n.x, 0.0, ceil_n.z)) {
+                    let vn = vec3_dot(leftover, hn);
+                    rem = if vn < 0.0 {
+                        leftover - hn * vn
+                    } else {
+                        Vec3::ZERO
+                    };
+                } else {
+                    rem = Vec3::ZERO;
+                }
+            } else if let Some((_, rn, _)) = ramp_hit {
+                // Transitioned onto a walkable ramp: unconditionally adopt `rn` into `slide_normal`
+                // so the next slide iteration lifts `leftover` parallel to the ramp even when
+                // `ground_normal` was previously `Vec3::Y` from a flat floor.
+                slide_normal = rn;
+                ch.pos = swept_pos;
+                ramp_lifted_y += lift_gain;
+                rem = leftover;
+            } else {
+                ch.pos = swept_pos;
+                ramp_lifted_y += lift_gain;
+                break;
+            }
+        }
+
+        // 3. Swept vertical motion (gravity/jump + ceiling stop + walkable ground landing & snap).
+        if stepped_this_substep {
+            if ch.cc.vertical_velocity < 0.0 {
+                ch.cc.vertical_velocity = 0.0;
+            }
+        } else {
+            let post_step2_y = ch.pos.y;
+            let vy_disp = ch.cc.vertical_velocity * step_dt;
+            let mut hit_ground_this_substep = false;
+            if vy_disp.abs() > 1e-7 {
+                let v_start = ch.pos;
+                let v_disp = Vec3::new(0.0, vy_disp, 0.0);
+                let (v_pos, v_hits_opt) = sweep_char_linear(
+                    ch,
+                    v_start,
+                    v_disp,
+                    bp.slice_for_segment(ch, v_start, v_start + v_disp),
+                    cfg.floor_y,
+                );
+                record_char_sensors_along(ch, v_start, v_pos, &bp, cfg.floor_y, contact_map);
+                ch.pos = v_pos;
+
+                if let Some(v_hits) = v_hits_opt {
+                    let mut steep_n: Option<Vec3> = None;
+                    for (ent, m, _) in &v_hits {
+                        record_contact(
+                            contact_map,
+                            ch.entity,
+                            *ent,
+                            m.normal,
+                            m.point,
+                            m.depth,
+                            0.0,
+                            false,
+                        );
+                        if m.normal.y >= min_ground_ny {
+                            hit_ground_this_substep = true;
+                            update_ground(
+                                &mut grounded_now,
+                                &mut best_ground_ny,
+                                &mut ground_normal,
+                                &mut ground_entity,
+                                *ent,
+                                m.normal,
+                            );
+                            if ch.cc.vertical_velocity < 0.0 {
+                                ch.cc.vertical_velocity = 0.0;
+                            }
+                        } else if m.normal.y <= -0.5 {
+                            ch.cc.ceiling_hit = true;
+                            if ch.cc.vertical_velocity > 0.0 {
+                                ch.cc.vertical_velocity = 0.0;
+                            }
+                        } else if vy_disp < 0.0 && m.normal.y > 0.0 {
+                            steep_n = Some(m.normal);
+                        }
+                    }
+
+                    // If falling onto a steep non-walkable slope, slide down along the slope plane
+                    // and process any landing/wall hits encountered during the slide immediately.
+                    if !hit_ground_this_substep && let Some(sn) = steep_n {
+                        let rem_y = vy_disp - (v_pos.y - v_start.y);
+                        if rem_y < -1e-6 {
+                            let rem_v = Vec3::new(0.0, rem_y, 0.0);
+                            let slide_v = rem_v - sn * vec3_dot(rem_v, sn);
+                            let (slid_pos, slid_hits_opt) = sweep_char_linear(
+                                ch,
+                                ch.pos,
+                                slide_v,
+                                bp.slice_for_segment(ch, ch.pos, ch.pos + slide_v),
+                                cfg.floor_y,
+                            );
+                            record_char_sensors_along(
+                                ch,
+                                ch.pos,
+                                slid_pos,
+                                &bp,
+                                cfg.floor_y,
+                                contact_map,
+                            );
+                            ch.pos = slid_pos;
+                            if let Some(slid_hits) = slid_hits_opt {
+                                for (ent, m, _) in &slid_hits {
+                                    record_contact(
+                                        contact_map,
+                                        ch.entity,
+                                        *ent,
+                                        m.normal,
+                                        m.point,
+                                        m.depth,
+                                        0.0,
+                                        false,
+                                    );
+                                    if m.normal.y >= min_ground_ny {
+                                        hit_ground_this_substep = true;
+                                        update_ground(
+                                            &mut grounded_now,
+                                            &mut best_ground_ny,
+                                            &mut ground_normal,
+                                            &mut ground_entity,
+                                            *ent,
+                                            m.normal,
+                                        );
+                                        if ch.cc.vertical_velocity < 0.0 {
+                                            ch.cc.vertical_velocity = 0.0;
+                                        }
+                                    } else if m.normal.y <= -0.5 {
+                                        ch.cc.ceiling_hit = true;
+                                    } else {
+                                        ch.cc.wall_hit = true;
+                                        ch.cc.wall_normal = m.normal;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Downward ground-snap probe when grounded or after speculative uphill ramp lift.
+            // Adding `ramp_lifted_y` cancels out any crest overshoot cleanly without ever reaching
+            // lower than `pre_lift_y - snap_pad`.
+            if !hit_ground_this_substep
+                && (prev_substep_grounded || grounded_now || ramp_lifted_y > 0.0)
+                && ch.cc.vertical_velocity <= 0.0
+            {
+                let dropped_so_far = dmath::min(0.0, ch.pos.y - post_step2_y);
+                let probe_down = dmath::max(
+                    0.0,
+                    dmath::min(ch.cc.skin_width * 4.0, 0.04) + ramp_lifted_y + dropped_so_far,
+                );
+                if probe_down > 1e-6 {
+                    let probe_disp = Vec3::new(0.0, -probe_down, 0.0);
+                    let (probe_pos, probe_hits_opt) = sweep_char_linear(
+                        ch,
+                        ch.pos,
+                        probe_disp,
+                        bp.slice_for_segment(ch, ch.pos, ch.pos + probe_disp),
+                        cfg.floor_y,
+                    );
+                    if let Some(probe_hits) = probe_hits_opt {
+                        let mut found_walkable = false;
+                        for (ent, m, _) in &probe_hits {
+                            if m.normal.y >= min_ground_ny {
+                                found_walkable = true;
+                                update_ground(
+                                    &mut grounded_now,
+                                    &mut best_ground_ny,
+                                    &mut ground_normal,
+                                    &mut ground_entity,
+                                    *ent,
+                                    m.normal,
+                                );
+                                record_contact(
+                                    contact_map,
+                                    ch.entity,
+                                    *ent,
+                                    m.normal,
+                                    m.point,
+                                    m.depth,
+                                    0.0,
+                                    false,
+                                );
+                            }
+                        }
+                        if found_walkable {
+                            record_char_sensors_along(
+                                ch,
+                                ch.pos,
+                                probe_pos,
+                                &bp,
+                                cfg.floor_y,
+                                contact_map,
+                            );
+                            ch.pos = probe_pos;
+                            if ch.cc.vertical_velocity < 0.0 {
+                                ch.cc.vertical_velocity = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        prev_substep_grounded = grounded_now;
+        final_grounded = grounded_now;
+        final_ground_normal = if grounded_now { ground_normal } else { Vec3::Y };
+        final_ground_entity = if grounded_now { ground_entity } else { None };
+    }
+
+    // 4. Record any sensor overlaps at final character pose and measure true solid residual penetration.
+    let final_hits = collect_char_hits(
+        ch,
+        ch.pos,
+        bp.slice_for_point(ch, ch.pos),
+        cfg.floor_y,
+        true,
+    );
+    let mut max_pen = 0.0_f32;
+    for (ent, m, is_sensor) in final_hits {
+        if is_sensor {
+            record_contact(
+                contact_map,
+                ch.entity,
+                ent,
+                m.normal,
+                m.point,
+                m.depth,
+                0.0,
+                true,
+            );
+        } else {
+            max_pen = dmath::max(max_pen, m.depth);
+        }
+    }
+
+    ch.cc.grounded = final_grounded;
+    ch.cc.ground_normal = final_ground_normal;
+    ch.cc.ground_entity = final_ground_entity;
+    max_pen
+}
+
+/// Sweeps linearly along `disp` from a clear `origin`, returning
+/// `(furthest_clear_pos, Option<first_hit_list>)` without tunneling thin slabs even at
+/// full declared character speeds (`±500 m/s`), using `step_size = max(min_extent * 0.45, 0.00045)`
+/// (capped at `4096` micro-segments per sweep).
+fn sweep_char_linear(
+    ch: &CharWork,
+    origin: Vec3,
+    disp: Vec3,
+    obstacles: &[Obstacle],
+    floor_y: Option<f32>,
+) -> (Vec3, Option<Vec<CharHit>>) {
+    let dist = vec3_len(disp);
+    if dist <= 1e-6 {
+        return (origin, None);
+    }
+    let step_size = dmath::max(ch.collider.min_extent() * 0.45, 0.00045);
+    let segs = dmath::clamp((dist / step_size).ceil(), 1.0, 4096.0) as u32;
+    let seg_disp = disp * (1.0 / (segs as f32));
+
+    let mut cur = origin;
+    for _ in 0..segs {
+        let next = cur + seg_disp;
+        let hits = collect_char_hits(ch, next, obstacles, floor_y, false);
+        if hits.is_empty() {
+            cur = next;
+            continue;
+        }
+        // Binary search [cur, next] (10 iterations) for exact collision-free contact position.
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        let mut hit_list = hits;
+        for _ in 0..10 {
+            let mid = (lo + hi) * 0.5;
+            let p = cur + seg_disp * mid;
+            let h = collect_char_hits(ch, p, obstacles, floor_y, false);
+            if h.is_empty() {
+                lo = mid;
+            } else {
+                hi = mid;
+                hit_list = h;
+            }
+        }
+        return (cur + seg_disp * lo, Some(hit_list));
+    }
+
+    (cur, None)
+}
+
+/// Deterministic stair/curb step-up attempt: sweep upward up to `step_height`,
+/// advance horizontally, sweep straight down to settle on top of the step, and
+/// verify a walkable top surface within `step_height` (preventing steep-ramp or
+/// tall-wall climbing).
+fn try_step_up(
+    ch: &CharWork,
+    start_pos: Vec3,
+    horiz_disp: Vec3,
+    flat_resolved: Vec3,
+    bp: &CharBroadphase<'_>,
+    floor_y: Option<f32>,
+    min_ground_ny: f32,
+) -> Option<(Vec3, Option<Entity>, Vec3)> {
+    let disp_len = vec3_len(horiz_disp);
+    let horiz_dir = try_normalize_vec3(Vec3::new(horiz_disp.x, 0.0, horiz_disp.z))?;
+    let start_bottom_y = WorldShape::from_pose(start_pos, ch.rot, &ch.collider)
+        .lowest_point()
+        .y;
+    let max_surface_y = start_bottom_y + ch.cc.step_height + ch.cc.skin_width;
+
+    // 1. Sweep upward by `step_height` without tunneling through thin ceilings.
+    let up_disp = Vec3::new(0.0, ch.cc.step_height, 0.0);
+    let (lifted_pos, _) = sweep_char_linear(
+        ch,
+        start_pos,
+        up_disp,
+        bp.slice_for_segment(ch, start_pos, start_pos + up_disp),
+        floor_y,
+    );
+    let lift_gain = lifted_pos.y - start_pos.y;
+    if lift_gain <= 0.01 {
+        return None;
+    }
+
+    // 2. Advance horizontally at the raised height without tunneling.
+    let (fwd_pos, _) = sweep_char_linear(
+        ch,
+        lifted_pos,
+        horiz_disp,
+        bp.slice_for_segment(ch, lifted_pos, lifted_pos + horiz_disp),
+        floor_y,
+    );
+
+    // Must achieve strictly more horizontal progress than flat sliding.
+    let flat_progress_sq = vec3_len_sq(Vec3::new(
+        flat_resolved.x - start_pos.x,
+        0.0,
+        flat_resolved.z - start_pos.z,
+    ));
+    let step_progress_sq = vec3_len_sq(Vec3::new(
+        fwd_pos.x - start_pos.x,
+        0.0,
+        fwd_pos.z - start_pos.z,
+    ));
+    if step_progress_sq <= flat_progress_sq + 1e-6 {
+        return None;
+    }
+
+    // 3. Sweep straight down from `fwd_pos` (preserving horizontal progress with zero corner knockback).
+    let drop_dist = lift_gain + ch.cc.skin_width * 2.0;
+    let drop_disp = Vec3::new(0.0, -drop_dist, 0.0);
+    let (settled_pos, settle_hits_opt) = sweep_char_linear(
+        ch,
+        fwd_pos,
+        drop_disp,
+        bp.slice_for_segment(ch, fwd_pos, fwd_pos + drop_disp),
+        floor_y,
+    );
+    let settle_hits = settle_hits_opt?;
+    let max_step_y = start_pos.y + ch.cc.step_height + ch.cc.skin_width * 2.0;
+    if settled_pos.y <= start_pos.y + 1e-4 || settled_pos.y > max_step_y {
+        return None;
+    }
+
+    // 4a. Direct landing on a walkable flat top (boxes, or capsule center over step).
+    if let Some((ent, m, _)) = settle_hits
+        .iter()
+        .find(|(_, m, _)| m.normal.y >= min_ground_ny && m.point.y <= max_surface_y)
+    {
+        return Some((settled_pos, *ent, m.normal));
+    }
+
+    // 4b. Rounded bottom (capsule/sphere) resting on the curb corner (`normal.y > 0.0`):
+    // verify the contact edge AND a genuine walkable flat top ahead lie at `<= step_height`,
+    // so capsules climb curbs smoothly without cheating up steep slopes or tall walls.
+    let lip_hit = settle_hits
+        .iter()
+        .find(|(_, m, _)| m.normal.y > 0.0 && m.point.y <= max_surface_y)?;
+    let probe_dist = dmath::max(disp_len, ch.collider.min_extent() + 0.05);
+    let probe_horiz = horiz_dir * probe_dist;
+    let (probe_fwd, _) = sweep_char_linear(
+        ch,
+        lifted_pos,
+        probe_horiz,
+        bp.slice_for_segment(ch, lifted_pos, lifted_pos + probe_horiz),
+        floor_y,
+    );
+    let (probe_settled, probe_hits_opt) = sweep_char_linear(
+        ch,
+        probe_fwd,
+        drop_disp,
+        bp.slice_for_segment(ch, probe_fwd, probe_fwd + drop_disp),
+        floor_y,
+    );
+    let probe_hits = probe_hits_opt?;
+    let walkable_top = probe_hits
+        .iter()
+        .find(|(_, m, _)| m.normal.y >= min_ground_ny && m.point.y <= max_surface_y)?;
+    if probe_settled.y <= start_pos.y + 1e-4 || probe_settled.y > max_step_y {
+        return None;
+    }
+
+    Some((settled_pos, lip_hit.0, walkable_top.1.normal))
+}

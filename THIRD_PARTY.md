@@ -43,3 +43,11 @@ a PR is merged.
   <https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/>,
   public domain / CC0), implemented directly in WGSL.
 
+- **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
+  Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
+  (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.
+
+- **Sequential Impulse (Projected Gauss–Seidel) Contact Solver** (`crates/scrim-physics/src/solver.rs`):
+  Iterative impulse accumulation and Baumgarte positional stabilization formulation published by
+  Erin Catto ("Iterative Dynamics with Temporal Coherence", *GDC*, 2005), implemented cleanly
+  from published equations.

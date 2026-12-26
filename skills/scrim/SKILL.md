@@ -1,6 +1,6 @@
 ---
 name: scrim
-description: Build, inspect, test, diff, replay, fuzz, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-render`).
+description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-render`).
 ---
 
 # Scrim — Agent Skill (v2)
@@ -44,6 +44,7 @@ publish = false
 scrim = { path = "/path/to/scrim/crates/scrim" }
 scrim-core = { path = "/path/to/scrim/crates/scrim-core" }
 scrim-math = { path = "/path/to/scrim/crates/scrim-math" }
+scrim-physics = { path = "/path/to/scrim/crates/scrim-physics" } # Optional: deterministic 3D rigid bodies, character controller, spatial queries
 scrim-render = { path = "/path/to/scrim/crates/scrim-render" } # Optional: 3D Render IR, headless PBR clip capture, visual invariants
 serde_json = "1"
 
@@ -469,7 +470,23 @@ Every check fails loudly on zero samples or zero matched instances (`"ok": false
 3. **Fix Rust sim or extractor code, re-clip, and diff:**
    Re-run `clip ... --out after.png --check ...` until `"ok": true`, run `my-sim img-diff before.png after.png --out diff.png` to confirm the exact visual delta, and run `my-sim test scenarios/` to prove simulation determinism and domain invariants stay green.
 
-## 7. Error Code Recovery Table
+## 7. Deterministic 3D Physics (`scrim-physics`)
+
+To enable physics in a CLI/scenario game, add `&scrim_physics::PLUGIN` to `Game::plugins` **and** include `"physics"` in `game.toml`'s `plugins = ["physics", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_physics::PLUGIN)`):
+
+- **Scope & constraints:** `RigidBody` simulates **linear/translational** 3D dynamics (no angular velocity, torque, or inertia tensor; `Transform::rotation` stays fixed unless modified by gameplay). All physics entities must use unit `Transform::scale == Vec3::ONE` (size shapes via `Collider` dimensions; non-unit scale fails loudly with `E-PHYSICS`). Never attach a `RigidBody` (Static, Dynamic, or Kinematic) to an entity with `CharacterController` (`E-PHYSICS`).
+- **Components (all paired with `Transform`):**
+  - `RigidBody` (`BodyKind::Static | Dynamic | Kinematic`, `velocity`, `force`, `impulse`, `mass`, `restitution`, `friction`, `linear_damping`, `gravity_scale`, `grounded`; builders `RigidBody::dynamic(mass)`, `static_body()`, `kinematic()`, `.with_restitution()`, `.with_friction()`, `.with_velocity()`, `.apply_force()`, `.apply_impulse()`). Pair contacts combine via `max(restitution_a, restitution_b)` and `sqrt(friction_a * friction_b)`.
+  - `Collider` (`ShapeKind::Sphere | Box | Capsule`, `half_extents`, `radius`, `half_height`, `offset`, `layer`, `mask`, `sensor`; builders `Collider::sphere(r)`, `cuboid(hx, hy, hz)`, `capsule(r, half_h)`, `.with_offset()`, `.with_layer_mask()`, `.as_sensor()`). Entities with `Collider` + `Transform` alone act as immovable static obstacles/sensors.
+  - `CharacterController` (`desired_velocity`, `vertical_velocity`, `max_slope_deg`, `step_height`, `skin_width`, `gravity_scale`, `jump_impulse`, `grounded`, `ground_normal`, `ground_entity`, `ceiling_hit`, `wall_hit`, `wall_normal`; call `cc.request_jump(speed)` — applies unconditionally on next step, so gate on `cc.grounded` in gameplay if air-jumps are undesired).
+- **Resources & Events:** `PhysicsConfig` (`gravity`, `substeps`, `solver_iterations`, `baumgarte`, `slop`, `max_speed`, `min_ground_ny`, `restitution_threshold`, `floor_y`), `PhysicsTelemetry` (`steps`, `active_bodies`, `active_characters`, `broadphase_pairs`, `contact_count`, `max_penetration` measured on final poses), and `ContactEvent` (`a`, `b`, `normal`, `point`, `depth`, `normal_impulse`, `sensor` in canonical `a < b` order).
+- **Schedule:** `physics::step` is scheduled automatically as a `[[tick]]` system. Order gameplay force/input/controller-driving systems with `before = ["physics::step"]`, and if using `core::transforms`, order `core::transforms` with `after = ["physics::step"]`.
+- **Spatial queries (read-only `&World`):** `raycast_world(&world, origin, dir, max_dist, mask, include_sensors)`, `overlap_aabb(&world, aabb, mask, include_sensors)`, `overlap_sphere(&world, center, radius, mask, include_sensors)`.
+- **Built-in scenario assertions (`[[sim.assert]]`):**
+  - `name = "physics::max_penetration"`, `params = { max = 0.02 }` — fails if `steps == 0`, 0 active bodies/characters exist, or true post-step `max_penetration > max`.
+  - `name = "physics::all_grounded"`, `params = {}` — fails if `steps == 0`, 0 dynamic bodies/characters exist, or any is ungrounded.
+
+## 8. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
 | --- | --- |
@@ -484,6 +501,7 @@ Every check fails loudly on zero samples or zero matched instances (`"ok": false
 | `E-SNAPSHOT` | Truncated/corrupt/mismatched snapshot or `DecodeLimits` exceeded |
 | `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, `diff`, or a render extractor perturbed `Sim::hash()` — inspect `first`, `first_world_diff`, and `sections` |
 | `E-INVARIANT` | Invariant, detector, expect, assertion, fuzz check, visual `--check`, or `img-diff` threshold failed (check `samples == 0`, `first_failed_tick`, and `detail` / `why`) |
+| `E-PHYSICS` | Invalid physics state (missing `Transform`/`Collider`, `CharacterController` + `RigidBody` conflict, non-unit `Transform::scale`, non-finite/out-of-range pose/config, zero-length quaternion, or invalid spatial query arguments) |
 | `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |

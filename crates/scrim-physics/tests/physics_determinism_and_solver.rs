@@ -1,0 +1,2553 @@
+#![forbid(unsafe_code)]
+
+use scrim_core::glam::{Quat, Vec3};
+use scrim_core::{App, Config, Ctx, Error, Time, Transform};
+use scrim_math::spatial::{
+    quat_from_axis_angle, quat_from_rotation_x, quat_from_rotation_y, quat_from_rotation_z,
+};
+use scrim_physics::geometry::{
+    Aabb3, WorldShape, clamp_vec3_length, closest_points_segment_segment, collide_box_box,
+    collide_capsule_box, collide_capsule_capsule, collide_capsule_sphere, collide_shape_floor,
+    collide_shapes, collide_sphere_box, collide_sphere_sphere, ray_box, ray_capsule, ray_sphere,
+    try_normalize_vec3, vec3_dot, vec3_len,
+};
+use scrim_physics::{
+    CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry, RigidBody,
+    overlap_aabb, overlap_sphere, raycast_world,
+};
+use serde_json::json;
+
+fn physics_app(tick_hz: u32) -> App {
+    let mut app = App::new();
+    app.tick_hz = tick_hz;
+    app.plugin(&scrim_physics::PLUGIN);
+    app
+}
+
+fn default_sim(app: &App) -> scrim_core::Sim {
+    app.build(&Config {
+        seed: 42,
+        ..Config::default()
+    })
+    .expect("build sim")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Narrowphase geometry (all 6 primitive pairs + swap symmetry + edge cases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn narrowphase_all_six_pairs_and_swap_symmetry() {
+    // 1. Sphere vs Sphere
+    assert!(collide_sphere_sphere(Vec3::ZERO, 0.5, Vec3::new(1.5, 0.0, 0.0), 0.5).is_none());
+    let ss = collide_sphere_sphere(Vec3::new(0.8, 0.0, 0.0), 0.5, Vec3::ZERO, 0.5).expect("ss");
+    assert!((ss.depth - 0.2).abs() < 1e-5);
+    assert!((ss.normal - Vec3::X).length() < 1e-5);
+    // Concentric fallback normal +Y
+    let ss_same = collide_sphere_sphere(Vec3::ZERO, 0.5, Vec3::ZERO, 0.5).expect("concentric");
+    assert_eq!(ss_same.normal, Vec3::Y);
+    assert!((ss_same.depth - 1.0).abs() < 1e-5);
+
+    // 2. Sphere vs Rotated Box (exterior + interior)
+    let box_rot = quat_from_rotation_y(0.6);
+    let sb = collide_sphere_box(
+        Vec3::new(0.0, 0.8, 0.0),
+        0.5,
+        Vec3::ZERO,
+        Vec3::splat(0.5),
+        box_rot,
+    )
+    .expect("sphere box top");
+    assert!((sb.depth - 0.2).abs() < 1e-5);
+    assert!((sb.normal - Vec3::Y).length() < 1e-5);
+    // Interior sphere center inside box
+    let sb_in = collide_sphere_box(
+        Vec3::new(0.0, 0.3, 0.0),
+        0.4,
+        Vec3::ZERO,
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+    )
+    .expect("sphere inside box");
+    assert!((sb_in.depth - 0.6).abs() < 1e-5);
+    assert!((sb_in.normal - Vec3::Y).length() < 1e-5);
+
+    // 3. Oriented Box vs Oriented Box (aligned stack + rotated + edge-edge)
+    let bb = collide_box_box(
+        Vec3::new(0.0, 0.85, 0.0),
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+    )
+    .expect("box stack");
+    assert!((bb.depth - 0.15).abs() < 1e-5);
+    assert!((bb.normal - Vec3::Y).length() < 1e-5);
+    assert!(
+        collide_box_box(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            quat_from_rotation_z(0.5),
+            Vec3::ZERO,
+            Vec3::splat(0.5),
+            Quat::IDENTITY,
+        )
+        .is_none()
+    );
+    // Edge-edge rotated boxes overlapping slightly
+    let bb_edge = collide_box_box(
+        Vec3::new(0.0, 1.32, 0.0),
+        Vec3::new(0.5, 0.5, 0.5),
+        quat_from_rotation_z(std::f32::consts::FRAC_PI_4),
+        Vec3::ZERO,
+        Vec3::new(0.5, 0.5, 0.5),
+        quat_from_rotation_x(std::f32::consts::FRAC_PI_4),
+    )
+    .expect("edge-edge boxes");
+    assert!(bb_edge.depth > 0.0 && bb_edge.normal.y > 0.8);
+
+    // 4. Capsule vs Sphere
+    let cs = collide_capsule_sphere(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.3,
+        Vec3::new(0.5, 0.5, 0.0),
+        0.3,
+    )
+    .expect("capsule sphere");
+    assert!((cs.depth - 0.1).abs() < 1e-5);
+    assert!((cs.normal - Vec3::NEG_X).length() < 1e-5);
+
+    // 5. Capsule vs Capsule (skew + parallel + degenerate)
+    let cc = collide_capsule_capsule(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        0.3,
+        Vec3::new(0.45, 0.5, -1.0),
+        Vec3::new(0.45, 0.5, 1.0),
+        0.3,
+    )
+    .expect("skew capsules");
+    assert!((cc.depth - 0.15).abs() < 1e-5);
+    assert!((cc.normal - Vec3::NEG_X).length() < 1e-5);
+    let (p1, p2) = closest_points_segment_segment(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+    );
+    assert!((vec3_len(p1 - p2) - 1.0).abs() < 1e-5);
+
+    // 6. Capsule vs Oriented Box (exterior, tilted, interior)
+    let cb = collide_capsule_box(
+        Vec3::new(0.0, 0.7, 0.0),
+        Vec3::new(0.0, 1.7, 0.0),
+        0.3,
+        Vec3::ZERO,
+        Vec3::new(2.0, 0.5, 2.0),
+        Quat::IDENTITY,
+    )
+    .expect("capsule on box");
+    assert!((cb.depth - 0.1).abs() < 1e-5);
+    assert!((cb.normal - Vec3::Y).length() < 1e-5);
+
+    // Capsule penetrating box interior
+    let cb_in = collide_capsule_box(
+        Vec3::new(0.0, 0.1, 0.0),
+        Vec3::new(0.0, 1.1, 0.0),
+        0.3,
+        Vec3::ZERO,
+        Vec3::new(2.0, 0.5, 2.0),
+        Quat::IDENTITY,
+    )
+    .expect("capsule interior box");
+    assert!((cb_in.depth - 0.7).abs() < 1e-5);
+    assert!((cb_in.normal - Vec3::Y).length() < 1e-5);
+
+    // Swap symmetry across all 6 shape pairs
+    let shapes = [
+        WorldShape::Sphere {
+            center: Vec3::new(0.2, 0.3, -0.1),
+            radius: 0.65,
+        },
+        WorldShape::Box {
+            center: Vec3::new(-0.25, 0.1, 0.15),
+            half_extents: Vec3::new(0.5, 0.4, 0.45),
+            rotation: quat_from_axis_angle(Vec3::new(0.3, 0.8, -0.5).normalize(), 0.7),
+        },
+        WorldShape::Capsule {
+            a: Vec3::new(0.05, -0.35, 0.0),
+            b: Vec3::new(0.25, 0.65, 0.1),
+            radius: 0.35,
+        },
+    ];
+    for (i, &sa) in shapes.iter().enumerate() {
+        for (j, &sb) in shapes.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let mab = collide_shapes(sa, sb).expect("pair overlaps");
+            let mba = collide_shapes(sb, sa).expect("swapped pair overlaps");
+            assert!(
+                (mab.depth - mba.depth).abs() < 1e-4,
+                "depth asymmetry between shapes {i} and {j}: {} vs {}",
+                mab.depth,
+                mba.depth
+            );
+            assert!(
+                vec3_dot(mab.normal, mba.normal) < -0.999,
+                "normal not negated between shapes {i} and {j}: {:?} vs {:?}",
+                mab.normal,
+                mba.normal
+            );
+        }
+    }
+
+    // Analytic floor check across all 3 shapes
+    let floor_s = collide_shape_floor(
+        WorldShape::Sphere {
+            center: Vec3::new(0.0, 0.3, 0.0),
+            radius: 0.5,
+        },
+        0.0,
+    )
+    .expect("sphere floor");
+    assert!((floor_s.depth - 0.2).abs() < 1e-5);
+    let floor_b = collide_shape_floor(
+        WorldShape::Box {
+            center: Vec3::new(0.0, 0.4, 0.0),
+            half_extents: Vec3::splat(0.5),
+            rotation: quat_from_rotation_z(std::f32::consts::FRAC_PI_4),
+        },
+        0.0,
+    )
+    .expect("rotated box floor");
+    assert!((floor_b.depth - (0.5_f32 * 2.0_f32.sqrt() - 0.4)).abs() < 1e-4);
+    let floor_c = collide_shape_floor(
+        WorldShape::Capsule {
+            a: Vec3::new(0.0, 0.2, 0.0),
+            b: Vec3::new(0.0, 1.2, 0.0),
+            radius: 0.3,
+        },
+        0.0,
+    )
+    .expect("capsule floor");
+    assert!((floor_c.depth - 0.1).abs() < 1e-5);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Analytic raycasts & world spatial queries (including tie-breaking & errors)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raycasts_and_spatial_queries_are_exact_and_canonical() {
+    // Analytic primitive hits
+    let (ts, ns) =
+        ray_sphere(Vec3::new(-3.0, 0.0, 0.0), Vec3::X, 10.0, Vec3::ZERO, 1.0).expect("ray sphere");
+    assert!((ts - 2.0).abs() < 1e-5);
+    assert!((ns - Vec3::NEG_X).length() < 1e-5);
+    assert!(ray_sphere(Vec3::new(-3.0, 0.0, 0.0), Vec3::X, 1.5, Vec3::ZERO, 1.0).is_none());
+    let (ts_in, _) = ray_sphere(Vec3::ZERO, Vec3::X, 10.0, Vec3::ZERO, 1.0).expect("inside sphere");
+    assert_eq!(ts_in, 0.0);
+
+    let (tb, nb) = ray_box(
+        Vec3::new(-4.0, 0.0, 0.0),
+        Vec3::X,
+        10.0,
+        Vec3::ZERO,
+        Vec3::splat(1.0),
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+    )
+    .expect("ray rotated box");
+    assert!((tb - (4.0 - 2.0_f32.sqrt())).abs() < 1e-4);
+    assert!(nb.x < -0.7);
+
+    let (tc_side, nc_side) = ray_capsule(
+        Vec3::new(-2.0, 0.5, 0.0),
+        Vec3::X,
+        10.0,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.5,
+    )
+    .expect("ray capsule side");
+    assert!((tc_side - 1.5).abs() < 1e-5);
+    assert!((nc_side - Vec3::NEG_X).length() < 1e-5);
+
+    let (tc_cap, nc_cap) = ray_capsule(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::NEG_Y,
+        10.0,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.5,
+    )
+    .expect("ray capsule cap");
+    assert!((tc_cap - 1.5).abs() < 1e-5);
+    assert!((nc_cap - Vec3::Y).length() < 1e-5);
+
+    // World spatial queries with sensor filtering, layer masks, and exact tie-breaking
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+
+    let e0 = sim.world.spawn();
+    let e1 = sim.world.spawn();
+    let e_sensor = sim.world.spawn();
+    let e_layer2 = sim.world.spawn();
+
+    // Put e0 and e1 at identical positions to test canonical tie-breaking (e0 < e1).
+    for e in [e0, e1] {
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)));
+        sim.world.insert(e, Collider::sphere(1.0));
+    }
+    sim.world.insert(
+        e_sensor,
+        Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+    );
+    sim.world
+        .insert(e_sensor, Collider::sphere(0.5).as_sensor());
+    sim.world.insert(
+        e_layer2,
+        Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+    );
+    sim.world
+        .insert(e_layer2, Collider::sphere(0.5).with_layer_mask(0b10, 0b10));
+
+    // Without sensors and mask=0b01: must hit e0 (canonical tie-break over e1) at toi=4.0.
+    let hit = raycast_world(&sim.world, Vec3::ZERO, Vec3::X, 20.0, 0b01, false)
+        .expect("raycast")
+        .expect("hit");
+    assert_eq!(hit.entity, e0);
+    assert!((hit.toi - 4.0).abs() < 1e-5);
+    assert!(!hit.toi.is_sign_negative());
+
+    // With sensors enabled: hits e_sensor at toi=1.5 first.
+    let hit_s = raycast_world(&sim.world, Vec3::ZERO, Vec3::X, 20.0, 0b01, true)
+        .expect("raycast sensor")
+        .expect("hit sensor");
+    assert_eq!(hit_s.entity, e_sensor);
+    assert!((hit_s.toi - 1.5).abs() < 1e-5);
+
+    // Layer 0b10 mask hits only e_layer2.
+    let hit_l2 = raycast_world(&sim.world, Vec3::ZERO, Vec3::X, 20.0, 0b10, false)
+        .expect("raycast layer2")
+        .expect("hit layer2");
+    assert_eq!(hit_l2.entity, e_layer2);
+
+    // overlap_aabb vs exact overlap_sphere corner check
+    let corner_box = sim.world.spawn();
+    sim.world.insert(
+        corner_box,
+        Transform::from_translation(Vec3::new(10.0, 10.0, 10.0)),
+    );
+    sim.world
+        .insert(corner_box, Collider::cuboid(1.0, 1.0, 1.0));
+    // Sphere centered at (11.9, 11.9, 11.9) radius 1.0: AABB overlaps [10.9, 12.9]^3 vs [9, 11]^3,
+    // but exact distance to corner (11,11,11) is sqrt(3 * 0.9^2) = 1.5588 > 1.0!
+    let aabb_hits = overlap_aabb(
+        &sim.world,
+        Aabb3 {
+            min: Vec3::splat(10.9),
+            max: Vec3::splat(12.9),
+        },
+        0xffff_ffff,
+        true,
+    )
+    .unwrap();
+    assert_eq!(aabb_hits, vec![corner_box]);
+    let sph_hits = overlap_sphere(&sim.world, Vec3::splat(11.9), 1.0, 0xffff_ffff, true).unwrap();
+    assert!(sph_hits.is_empty());
+
+    // Query validation errors -> E-PHYSICS
+    assert_eq!(
+        raycast_world(&sim.world, Vec3::ZERO, Vec3::ZERO, 10.0, 1, false)
+            .unwrap_err()
+            .code,
+        "E-PHYSICS"
+    );
+    assert_eq!(
+        raycast_world(&sim.world, Vec3::ZERO, Vec3::X, -1.0, 1, false)
+            .unwrap_err()
+            .code,
+        "E-PHYSICS"
+    );
+    assert_eq!(
+        overlap_aabb(
+            &sim.world,
+            Aabb3 {
+                min: Vec3::ONE,
+                max: Vec3::ZERO,
+            },
+            1,
+            false
+        )
+        .unwrap_err()
+        .code,
+        "E-PHYSICS"
+    );
+    assert_eq!(
+        overlap_sphere(&sim.world, Vec3::ZERO, 0.0, 1, false)
+            .unwrap_err()
+            .code,
+        "E-PHYSICS"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Rigid body solver: gravity, bounce, friction, stacking, impulse invariance,
+//    kinematic pusher, sensors, layers, character proxy, pause semantics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rigid_body_bounce_friction_stacking_and_impulse_substep_invariance() {
+    // A. Elastic bounce vs inelastic rest on analytic floor_y
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+
+    let bouncy = sim.world.spawn();
+    sim.world.insert(
+        bouncy,
+        Transform::from_translation(Vec3::new(0.0, 2.5, 0.0)),
+    );
+    sim.world.insert(
+        bouncy,
+        RigidBody::dynamic(1.0)
+            .with_restitution(0.85)
+            .with_damping(0.0),
+    );
+    sim.world.insert(bouncy, Collider::sphere(0.5));
+
+    let dead = sim.world.spawn();
+    sim.world
+        .insert(dead, Transform::from_translation(Vec3::new(3.0, 2.5, 0.0)));
+    sim.world
+        .insert(dead, RigidBody::dynamic(1.0).with_restitution(0.0));
+    sim.world.insert(dead, Collider::sphere(0.5));
+
+    let mut bounced_up = false;
+    for _ in 0..80 {
+        sim.step().unwrap();
+        let vy = sim
+            .world
+            .try_column::<RigidBody>()
+            .unwrap()
+            .get(bouncy)
+            .unwrap()
+            .velocity
+            .y;
+        if vy > 2.5 {
+            bounced_up = true;
+        }
+    }
+    assert!(bounced_up, "elastic sphere should bounce cleanly upward");
+    let dead_rb = sim
+        .world
+        .try_column::<RigidBody>()
+        .unwrap()
+        .get(dead)
+        .unwrap()
+        .clone();
+    let dead_tf = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(dead)
+        .unwrap()
+        .clone();
+    assert!(dead_rb.grounded, "inelastic sphere should settle grounded");
+    assert!(
+        (dead_tf.translation.y - 0.5).abs() < 0.03,
+        "inelastic sphere resting height {}",
+        dead_tf.translation.y
+    );
+
+    // B. Coulomb friction slows sliding box compared to frictionless box
+    let mut sim_f = default_sim(&app);
+    sim_f
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let rough = sim_f.world.spawn();
+    sim_f
+        .world
+        .insert(rough, Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)));
+    sim_f.world.insert(
+        rough,
+        RigidBody::dynamic(1.0)
+            .with_friction(0.9)
+            .with_damping(0.0)
+            .with_velocity(Vec3::new(5.0, 0.0, 0.0)),
+    );
+    sim_f.world.insert(rough, Collider::cuboid(0.5, 0.5, 0.5));
+
+    let slick = sim_f.world.spawn();
+    sim_f
+        .world
+        .insert(slick, Transform::from_translation(Vec3::new(0.0, 0.5, 3.0)));
+    sim_f.world.insert(
+        slick,
+        RigidBody::dynamic(1.0)
+            .with_friction(0.0)
+            .with_damping(0.0)
+            .with_velocity(Vec3::new(5.0, 0.0, 0.0)),
+    );
+    sim_f.world.insert(slick, Collider::cuboid(0.5, 0.5, 0.5));
+
+    for _ in 0..90 {
+        sim_f.step().unwrap();
+    }
+    let vr = sim_f
+        .world
+        .try_column::<RigidBody>()
+        .unwrap()
+        .get(rough)
+        .unwrap()
+        .velocity
+        .x;
+    let vs = sim_f
+        .world
+        .try_column::<RigidBody>()
+        .unwrap()
+        .get(slick)
+        .unwrap()
+        .velocity
+        .x;
+    assert!(
+        vr.abs() < 0.1,
+        "rough box should stop under friction, got {vr}"
+    );
+    assert!(vs > 4.5, "frictionless box should keep gliding, got {vs}");
+
+    // C. 3-box vertical stack stability
+    let mut sim_stack = default_sim(&app);
+    {
+        let mut cfg = sim_stack.world.try_resource_mut::<PhysicsConfig>().unwrap();
+        cfg.floor_y = Some(0.0);
+        cfg.substeps = 3;
+        cfg.solver_iterations = 8;
+    }
+    let mut stack = Vec::new();
+    for i in 0..3 {
+        let e = sim_stack.world.spawn();
+        sim_stack.world.insert(
+            e,
+            Transform::from_translation(Vec3::new(0.0, 0.5 + (i as f32) * 1.0, 0.0)),
+        );
+        sim_stack
+            .world
+            .insert(e, RigidBody::dynamic(1.0).with_friction(0.7));
+        sim_stack.world.insert(e, Collider::cuboid(0.5, 0.5, 0.5));
+        stack.push(e);
+    }
+    for _ in 0..180 {
+        sim_stack.step().unwrap();
+    }
+    for (i, &e) in stack.iter().enumerate() {
+        let tf = sim_stack
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let rb = sim_stack
+            .world
+            .try_column::<RigidBody>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert!(rb.grounded, "stack box {i} should be grounded");
+        let expected_y = 0.5 + (i as f32);
+        assert!(
+            (tf.translation.y - expected_y).abs() < 0.05,
+            "stack box {i} drifted to y={} (expected {expected_y})",
+            tf.translation.y
+        );
+    }
+    let max_pen = sim_stack
+        .world
+        .try_resource::<PhysicsTelemetry>()
+        .unwrap()
+        .max_penetration;
+    assert!(
+        max_pen < 0.03,
+        "stack residual penetration too high: {max_pen}"
+    );
+
+    // D. Impulse substep invariance: substeps=1 vs substeps=4 yield identical velocity
+    let run_impulse = |substeps: u32| -> Vec3 {
+        let mut s = default_sim(&app);
+        {
+            let mut cfg = s.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.substeps = substeps;
+        }
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        let mut rb = RigidBody::dynamic(2.0).with_damping(0.0);
+        rb.apply_impulse(Vec3::new(10.0, -4.0, 6.0));
+        s.world.insert(e, rb);
+        s.world.insert(e, Collider::sphere(0.5));
+        s.step().unwrap();
+        let out = s
+            .world
+            .try_column::<RigidBody>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(out.impulse, Vec3::ZERO);
+        out.velocity
+    };
+    let v1 = run_impulse(1);
+    let v4 = run_impulse(4);
+    assert_eq!(v1, Vec3::new(5.0, -2.0, 3.0));
+    assert_eq!(v1, v4);
+}
+
+#[test]
+fn kinematic_pusher_sensors_layer_masks_and_pause_preservation() {
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .gravity = Vec3::ZERO;
+
+    // Kinematic pusher hits dynamic crate on layer 1
+    let pusher = sim.world.spawn();
+    sim.world.insert(
+        pusher,
+        Transform::from_translation(Vec3::new(-1.5, 0.0, 0.0)),
+    );
+    sim.world.insert(
+        pusher,
+        RigidBody::kinematic().with_velocity(Vec3::new(4.0, 0.0, 0.0)),
+    );
+    sim.world.insert(pusher, Collider::cuboid(0.5, 0.5, 0.5));
+
+    let crate_e = sim.world.spawn();
+    sim.world
+        .insert(crate_e, Transform::from_translation(Vec3::ZERO));
+    sim.world
+        .insert(crate_e, RigidBody::dynamic(1.0).with_damping(0.0));
+    sim.world.insert(crate_e, Collider::cuboid(0.5, 0.5, 0.5));
+
+    // Non-blocking sensor right in front of crate
+    let sensor = sim.world.spawn();
+    sim.world.insert(
+        sensor,
+        Transform::from_translation(Vec3::new(0.8, 0.0, 0.0)),
+    );
+    sim.world
+        .insert(sensor, Collider::cuboid(0.4, 0.5, 0.5).as_sensor());
+
+    // Ghost body on disjoint layer 0b10 overlapping crate at origin -> must never interact
+    let ghost = sim.world.spawn();
+    sim.world
+        .insert(ghost, Transform::from_translation(Vec3::ZERO));
+    sim.world
+        .insert(ghost, RigidBody::dynamic(1.0).with_damping(0.0));
+    sim.world.insert(
+        ghost,
+        Collider::cuboid(0.5, 0.5, 0.5).with_layer_mask(0b10, 0b10),
+    );
+
+    let mut saw_sensor_event = false;
+    for _ in 0..45 {
+        sim.step().unwrap();
+        let evs = sim.world.try_events::<ContactEvent>().unwrap();
+        for ev in evs.iter_window() {
+            assert!(
+                ev.a != ghost && ev.b != Some(ghost),
+                "disjoint layer entity must never emit contact"
+            );
+            if ev.sensor && (ev.a == sensor || ev.b == Some(sensor)) {
+                assert_eq!(ev.normal_impulse, 0.0);
+                saw_sensor_event = true;
+            }
+        }
+    }
+    assert!(saw_sensor_event, "expected sensor ContactEvent");
+    let crate_x = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(crate_e)
+        .unwrap()
+        .translation
+        .x;
+    assert!(
+        crate_x > 1.0,
+        "kinematic pusher should push crate past sensor, got x={crate_x}"
+    );
+    let ghost_x = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(ghost)
+        .unwrap()
+        .translation
+        .x;
+    assert_eq!(ghost_x, 0.0, "disjoint-layer ghost must remain unmoved");
+
+    // Pause preservation: dt == 0 preserves queued force/impulse/jump and freezes steps
+    let mut sim_p = default_sim(&app);
+    sim_p
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .gravity = Vec3::ZERO;
+    sim_p.world.try_resource_mut::<Time>().unwrap().paused = true;
+    let e = sim_p.world.spawn();
+    sim_p.world.insert(e, Transform::default());
+    let mut rb = RigidBody::dynamic(1.0).with_damping(0.0);
+    rb.apply_impulse(Vec3::new(3.0, 0.0, 0.0));
+    sim_p.world.insert(e, rb);
+    sim_p.world.insert(e, Collider::sphere(0.5));
+
+    sim_p.step().unwrap();
+    assert_eq!(
+        sim_p
+            .world
+            .try_resource::<PhysicsTelemetry>()
+            .unwrap()
+            .steps,
+        0
+    );
+    assert_eq!(
+        sim_p
+            .world
+            .try_column::<RigidBody>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .impulse,
+        Vec3::new(3.0, 0.0, 0.0)
+    );
+
+    // Unpause -> queued impulse executes cleanly
+    sim_p.world.try_resource_mut::<Time>().unwrap().paused = false;
+    sim_p.step().unwrap();
+    assert_eq!(
+        sim_p
+            .world
+            .try_resource::<PhysicsTelemetry>()
+            .unwrap()
+            .steps,
+        1
+    );
+    assert_eq!(
+        sim_p
+            .world
+            .try_column::<RigidBody>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity,
+        Vec3::new(3.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn dynamic_body_collides_with_character_controller_proxy() {
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+
+    // Standing character controller on floor (capsule bottom at y=0, top at y=1.6)
+    let hero = sim.world.spawn();
+    sim.world
+        .insert(hero, Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)));
+    sim.world.insert(hero, Collider::capsule(0.3, 0.5));
+    sim.world.insert(hero, CharacterController::default());
+
+    // Dynamic ball falling straight onto the character's head
+    let ball = sim.world.spawn();
+    sim.world
+        .insert(ball, Transform::from_translation(Vec3::new(0.0, 2.4, 0.0)));
+    sim.world
+        .insert(ball, RigidBody::dynamic(1.0).with_restitution(0.0));
+    sim.world.insert(ball, Collider::sphere(0.3));
+
+    for _ in 0..90 {
+        sim.step().unwrap();
+    }
+    let ball_y = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(ball)
+        .unwrap()
+        .translation
+        .y;
+    assert!(
+        ball_y > 1.7,
+        "ball should rest on character head (~1.9), not pass through to floor, got y={ball_y}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Character controller: landing, wall slide, curb step-up, tall wall block,
+//    walkable vs steep ramp, jump + ceiling stop, anti-tunneling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn character_controller_curb_step_up_tall_wall_block_and_low_ceiling() {
+    let app = physics_app(60);
+
+    // A. Capsule climbs 0.24 m curb (<= step_height 0.35 m)
+    let mut sim = default_sim(&app);
+    let floor = sim.world.spawn();
+    sim.world.insert(
+        floor,
+        Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+    );
+    sim.world.insert(floor, Collider::cuboid(20.0, 0.5, 20.0));
+
+    let curb = sim.world.spawn();
+    sim.world
+        .insert(curb, Transform::from_translation(Vec3::new(2.0, 0.12, 0.0)));
+    sim.world.insert(curb, Collider::cuboid(1.0, 0.12, 2.0));
+
+    let hero = sim.world.spawn();
+    sim.world
+        .insert(hero, Transform::from_translation(Vec3::new(0.2, 0.85, 0.0)));
+    sim.world.insert(hero, Collider::capsule(0.3, 0.5));
+    sim.world.insert(
+        hero,
+        CharacterController {
+            desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+            step_height: 0.35,
+            ..CharacterController::default()
+        },
+    );
+
+    for _ in 0..40 {
+        sim.step().unwrap();
+    }
+    let tf = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(hero)
+        .unwrap()
+        .clone();
+    let cc = sim
+        .world
+        .try_column::<CharacterController>()
+        .unwrap()
+        .get(hero)
+        .unwrap()
+        .clone();
+    assert!(
+        tf.translation.x > 1.5 && tf.translation.x < 2.8,
+        "capsule should be atop [1.0, 3.0] curb, got x={}",
+        tf.translation.x
+    );
+    assert!(
+        (tf.translation.y - 1.04).abs() < 0.04,
+        "capsule should stand atop 0.24m curb (y~1.04), got y={}",
+        tf.translation.y
+    );
+    assert!(cc.grounded);
+    assert_eq!(cc.ground_entity, Some(curb));
+
+    // B. Capsule blocked by 0.42 m wall (> step_height 0.35 m; must NOT double-step over it)
+    let mut sim_tall = default_sim(&app);
+    sim_tall
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let tall = sim_tall.world.spawn();
+    sim_tall
+        .world
+        .insert(tall, Transform::from_translation(Vec3::new(2.0, 0.21, 0.0)));
+    sim_tall
+        .world
+        .insert(tall, Collider::cuboid(1.0, 0.21, 2.0));
+
+    let hero_t = sim_tall.world.spawn();
+    sim_tall.world.insert(
+        hero_t,
+        Transform::from_translation(Vec3::new(0.2, 0.85, 0.0)),
+    );
+    sim_tall.world.insert(hero_t, Collider::capsule(0.3, 0.5));
+    sim_tall.world.insert(
+        hero_t,
+        CharacterController {
+            desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+            step_height: 0.35,
+            ..CharacterController::default()
+        },
+    );
+
+    for _ in 0..80 {
+        sim_tall.step().unwrap();
+    }
+    let tf_t = sim_tall
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(hero_t)
+        .unwrap()
+        .clone();
+    let cc_t = sim_tall
+        .world
+        .try_column::<CharacterController>()
+        .unwrap()
+        .get(hero_t)
+        .unwrap()
+        .clone();
+    assert!(
+        tf_t.translation.x < 0.75,
+        "capsule must NOT climb 0.42m wall with step_height=0.35, got x={} y={}",
+        tf_t.translation.x,
+        tf_t.translation.y
+    );
+    assert!(cc_t.wall_hit);
+
+    // C. Low ceiling over 0.24 m curb blocks step-up without ceiling tunneling
+    let mut sim_ceil = default_sim(&app);
+    sim_ceil
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let curb_c = sim_ceil.world.spawn();
+    sim_ceil.world.insert(
+        curb_c,
+        Transform::from_translation(Vec3::new(2.0, 0.12, 0.0)),
+    );
+    sim_ceil
+        .world
+        .insert(curb_c, Collider::cuboid(1.0, 0.12, 2.0));
+    // Thin low ceiling at y in [1.65, 1.75] (character top is at 1.60 -> only 0.05m headroom!)
+    let ceiling = sim_ceil.world.spawn();
+    sim_ceil.world.insert(
+        ceiling,
+        Transform::from_translation(Vec3::new(1.0, 1.70, 0.0)),
+    );
+    sim_ceil
+        .world
+        .insert(ceiling, Collider::cuboid(4.0, 0.05, 3.0));
+
+    let hero_c = sim_ceil.world.spawn();
+    sim_ceil.world.insert(
+        hero_c,
+        Transform::from_translation(Vec3::new(0.2, 0.80, 0.0)),
+    );
+    sim_ceil.world.insert(hero_c, Collider::capsule(0.3, 0.5));
+    sim_ceil.world.insert(
+        hero_c,
+        CharacterController {
+            desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+            step_height: 0.35,
+            ..CharacterController::default()
+        },
+    );
+
+    for _ in 0..60 {
+        sim_ceil.step().unwrap();
+    }
+    let tf_c = sim_ceil
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(hero_c)
+        .unwrap()
+        .clone();
+    assert!(
+        tf_c.translation.y < 1.0 && tf_c.translation.x < 0.78,
+        "low ceiling must block curb step-up without tunneling, got {:?}",
+        tf_c.translation
+    );
+
+    // D. step_height = 0.0 must NOT creep vertically up even a low 0.20 m curb
+    let mut sim_zero = default_sim(&app);
+    sim_zero
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let low_curb = sim_zero.world.spawn();
+    sim_zero.world.insert(
+        low_curb,
+        Transform::from_translation(Vec3::new(2.0, 0.10, 0.0)),
+    );
+    sim_zero
+        .world
+        .insert(low_curb, Collider::cuboid(1.0, 0.10, 2.0));
+    let hero_z = sim_zero.world.spawn();
+    sim_zero.world.insert(
+        hero_z,
+        Transform::from_translation(Vec3::new(0.2, 0.80, 0.0)),
+    );
+    sim_zero.world.insert(hero_z, Collider::capsule(0.3, 0.5));
+    sim_zero.world.insert(
+        hero_z,
+        CharacterController {
+            desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+            step_height: 0.0,
+            ..CharacterController::default()
+        },
+    );
+    for _ in 0..80 {
+        sim_zero.step().unwrap();
+    }
+    let tf_z = sim_zero
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(hero_z)
+        .unwrap()
+        .clone();
+    assert!(
+        tf_z.translation.x < 0.75 && tf_z.translation.y < 0.85,
+        "step_height=0.0 must not creep up 0.20m curb, got {:?}",
+        tf_z.translation
+    );
+}
+
+#[test]
+fn character_vs_character_collision_and_sensor_trigger() {
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+
+    let a = sim.world.spawn();
+    sim.world
+        .insert(a, Transform::from_translation(Vec3::new(-1.0, 0.8, 0.0)));
+    sim.world.insert(a, Collider::capsule(0.3, 0.5));
+    sim.world.insert(
+        a,
+        CharacterController {
+            desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+            step_height: 0.0,
+            ..CharacterController::default()
+        },
+    );
+
+    let b = sim.world.spawn();
+    sim.world
+        .insert(b, Transform::from_translation(Vec3::new(1.0, 0.8, 0.0)));
+    sim.world.insert(b, Collider::capsule(0.3, 0.5));
+    sim.world.insert(
+        b,
+        CharacterController {
+            desired_velocity: Vec3::new(-3.0, 0.0, 0.0),
+            step_height: 0.0,
+            ..CharacterController::default()
+        },
+    );
+
+    let zone = sim.world.spawn();
+    sim.world
+        .insert(zone, Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)));
+    sim.world
+        .insert(zone, Collider::cuboid(0.5, 0.8, 1.0).as_sensor());
+
+    let mut saw_char_contact = false;
+    let mut saw_sensor = false;
+    for _ in 0..60 {
+        sim.step().unwrap();
+        let evs = sim.world.try_events::<ContactEvent>().unwrap();
+        for ev in evs.iter_window() {
+            if let Some(eb) = ev.b {
+                assert!(ev.a < eb, "ContactEvent must enforce canonical a < b order");
+            }
+            if !ev.sensor && ev.a == a && ev.b == Some(b) {
+                saw_char_contact = true;
+            }
+            if ev.sensor && (ev.a == zone || ev.b == Some(zone)) {
+                saw_sensor = true;
+            }
+        }
+    }
+    let ax = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(a)
+        .unwrap()
+        .translation
+        .x;
+    let bx = sim
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(b)
+        .unwrap()
+        .translation
+        .x;
+    assert!(
+        saw_char_contact,
+        "characters should emit solid ContactEvent"
+    );
+    assert!(
+        saw_sensor,
+        "character entering zone should emit sensor ContactEvent"
+    );
+    assert!(
+        bx - ax >= 0.58,
+        "characters must block each other (min separation ~0.60), got ax={ax} bx={bx}"
+    );
+}
+
+#[test]
+fn character_controller_wall_slide_slopes_jump_ceiling_and_anti_tunneling() {
+    let app = physics_app(60);
+
+    // A. Wall collide-and-slide along angled 45° wall
+    let mut sim_wall = default_sim(&app);
+    sim_wall
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let wall = sim_wall.world.spawn();
+    sim_wall.world.insert(
+        wall,
+        Transform {
+            translation: Vec3::new(1.2, 1.0, 0.0),
+            rotation: quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+            scale: Vec3::ONE,
+        },
+    );
+    sim_wall.world.insert(wall, Collider::cuboid(0.2, 1.0, 4.0));
+
+    let hero = sim_wall.world.spawn();
+    sim_wall
+        .world
+        .insert(hero, Transform::from_translation(Vec3::new(0.0, 0.85, 0.0)));
+    sim_wall.world.insert(hero, Collider::capsule(0.3, 0.5));
+    sim_wall.world.insert(
+        hero,
+        CharacterController {
+            desired_velocity: Vec3::new(3.5, 0.0, 0.0),
+            step_height: 0.35,
+            ..CharacterController::default()
+        },
+    );
+
+    let mut saw_wall = false;
+    for _ in 0..60 {
+        sim_wall.step().unwrap();
+        if sim_wall
+            .world
+            .try_column::<CharacterController>()
+            .unwrap()
+            .get(hero)
+            .unwrap()
+            .wall_hit
+        {
+            saw_wall = true;
+        }
+    }
+    let pos_w = sim_wall
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(hero)
+        .unwrap()
+        .translation;
+    assert!(saw_wall, "expected wall_hit during angled wall contact");
+    assert!(
+        pos_w.z.abs() > 0.6,
+        "character should slide laterally along 45 deg wall, got {:?}",
+        pos_w
+    );
+
+    // B. Walkable 25 deg ramp vs steep 65 deg ramp
+    let test_ramp = |deg: f32| -> Vec3 {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let rad = deg * (std::f32::consts::PI / 180.0);
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: Vec3::new(2.2, 0.8, 0.0),
+                rotation: quat_from_rotation_z(rad),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(ramp, Collider::cuboid(2.2, 0.15, 2.0));
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(-0.3, 0.85, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+                max_slope_deg: 45.0,
+                step_height: 0.35,
+                ..CharacterController::default()
+            },
+        );
+        for _ in 0..80 {
+            s.step().unwrap();
+        }
+        s.world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation
+    };
+    let gentle_pos = test_ramp(25.0);
+    let steep_pos = test_ramp(65.0);
+    assert!(
+        gentle_pos.y > 1.3,
+        "character should climb walkable 25 deg ramp, got {:?}",
+        gentle_pos
+    );
+    assert!(
+        steep_pos.y < 1.0,
+        "character must NOT climb steep 65 deg ramp, got {:?}",
+        steep_pos
+    );
+
+    // C. Jump + overhead ceiling stop
+    let mut sim_jump = default_sim(&app);
+    sim_jump
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let ceil = sim_jump.world.spawn();
+    sim_jump
+        .world
+        .insert(ceil, Transform::from_translation(Vec3::new(0.0, 2.5, 0.0)));
+    sim_jump.world.insert(ceil, Collider::cuboid(3.0, 0.2, 3.0));
+
+    let jumper = sim_jump.world.spawn();
+    sim_jump.world.insert(
+        jumper,
+        Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)),
+    );
+    sim_jump.world.insert(jumper, Collider::capsule(0.3, 0.5));
+    let mut cc_j = CharacterController::default();
+    cc_j.request_jump(8.0);
+    sim_jump.world.insert(jumper, cc_j);
+
+    let mut hit_ceil = false;
+    let mut max_y = 0.0_f32;
+    for _ in 0..40 {
+        sim_jump.step().unwrap();
+        let cc = sim_jump
+            .world
+            .try_column::<CharacterController>()
+            .unwrap()
+            .get(jumper)
+            .unwrap()
+            .clone();
+        let y = sim_jump
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(jumper)
+            .unwrap()
+            .translation
+            .y;
+        if y > max_y {
+            max_y = y;
+        }
+        if cc.ceiling_hit {
+            hit_ceil = true;
+            assert!(cc.vertical_velocity <= 0.0);
+        }
+    }
+    assert!(
+        hit_ceil,
+        "jumping into overhead slab should set ceiling_hit"
+    );
+    assert!(
+        max_y < 1.6,
+        "ceiling at y=2.3 should cap jumper center below 1.55, got max_y={max_y}"
+    );
+
+    // D. High-speed anti-tunneling against a thin 0.10m wall
+    let mut sim_fast = default_sim(&app);
+    sim_fast
+        .world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(0.0);
+    let thin_wall = sim_fast.world.spawn();
+    sim_fast.world.insert(
+        thin_wall,
+        Transform::from_translation(Vec3::new(1.5, 1.0, 0.0)),
+    );
+    sim_fast
+        .world
+        .insert(thin_wall, Collider::cuboid(0.05, 1.5, 3.0));
+
+    let runner = sim_fast.world.spawn();
+    sim_fast.world.insert(
+        runner,
+        Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)),
+    );
+    sim_fast.world.insert(runner, Collider::capsule(0.3, 0.5));
+    sim_fast.world.insert(
+        runner,
+        CharacterController {
+            desired_velocity: Vec3::new(40.0, 0.0, 0.0),
+            step_height: 0.0,
+            ..CharacterController::default()
+        },
+    );
+
+    for _ in 0..20 {
+        sim_fast.step().unwrap();
+    }
+    let rx = sim_fast
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(runner)
+        .unwrap()
+        .translation
+        .x;
+    assert!(
+        rx < 1.45,
+        "high-speed character tunneled through thin wall at x=1.5! got x={rx}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Reflection schema, snapshot/restore, diff, and built-in assertions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reflection_schema_snapshot_roundtrip_diff_and_assertions() {
+    fn setup(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        ctx.res_mut::<PhysicsConfig>()?.floor_y = Some(0.0);
+        let box_e = ctx.spawn()?;
+        ctx.insert(box_e, Transform::from_translation(Vec3::new(0.0, 1.2, 0.0)))?;
+        ctx.insert(box_e, RigidBody::dynamic(1.5).with_friction(0.6))?;
+        ctx.insert(box_e, Collider::cuboid(0.4, 0.4, 0.4))?;
+
+        let hero = ctx.spawn()?;
+        ctx.insert(hero, Transform::from_translation(Vec3::new(2.0, 1.2, 0.0)))?;
+        ctx.insert(hero, Collider::capsule(0.3, 0.5))?;
+        ctx.insert(
+            hero,
+            CharacterController {
+                desired_velocity: Vec3::new(0.5, 0.0, 0.0),
+                ..CharacterController::default()
+            },
+        )?;
+        Ok(())
+    }
+
+    let mut app = physics_app(60);
+    app.system("test::setup", setup)
+        .writes::<PhysicsConfig>()
+        .writes::<Transform>()
+        .writes::<RigidBody>()
+        .writes::<Collider>()
+        .writes::<CharacterController>();
+    app.schedule(r#"startup = ["test::setup"]"#).unwrap();
+
+    // Schema introspection contains all physics components/resources/events/systems
+    let schema = app.describe(&Default::default()).unwrap();
+    let schema_str = schema.to_string();
+    for needle in [
+        "rigid_body",
+        "collider",
+        "character_controller",
+        "physics_config",
+        "physics_telemetry",
+        "contact_event",
+        "physics::step",
+    ] {
+        assert!(schema_str.contains(needle), "describe missing `{needle}`");
+    }
+
+    // Built-in assertions must FAIL loudly on 0 steps
+    let mut sim = default_sim(&app);
+    let max_pen_assert = app.assertion("physics::max_penetration").expect("max_pen");
+    let grounded_assert = app
+        .assertion("physics::all_grounded")
+        .expect("all_grounded");
+    assert_eq!(
+        (max_pen_assert.f)(&sim, &json!({ "max": 0.05 })).unwrap()["pass"],
+        false
+    );
+    assert_eq!(
+        (grounded_assert.f)(&sim, &json!({})).unwrap()["pass"],
+        false
+    );
+    // Invalid assertion params -> E-PATH
+    assert_eq!(
+        (max_pen_assert.f)(&sim, &json!({})).unwrap_err().code,
+        "E-PATH"
+    );
+    assert_eq!(
+        (max_pen_assert.f)(&sim, &json!({ "max": -0.1 }))
+            .unwrap_err()
+            .code,
+        "E-PATH"
+    );
+
+    // Step 40 ticks, snapshot, step 60 more ticks, restore and verify bit-exact parity
+    let mut snap = Vec::new();
+    for t in 0..100 {
+        sim.step().unwrap();
+        if t == 39 {
+            snap = sim.try_snapshot().unwrap();
+        }
+    }
+    let mut restored = app
+        .build(&Config {
+            seed: 999,
+            ..Config::default()
+        })
+        .unwrap();
+    restored.restore(&snap).unwrap();
+    for _ in 40..100 {
+        restored.step().unwrap();
+    }
+    assert_eq!(sim.hash().unwrap(), restored.hash().unwrap());
+    assert!(sim.diff(&restored).unwrap().is_none());
+
+    // After settling on floor_y, both built-in assertions pass!
+    assert_eq!(
+        (max_pen_assert.f)(&sim, &json!({ "max": 0.05 })).unwrap()["pass"],
+        true
+    );
+    assert_eq!((grounded_assert.f)(&sim, &json!({})).unwrap()["pass"], true);
+
+    // Empty world with 0 actors: physics::all_grounded must fail loudly even after stepping
+    let empty_app = physics_app(60);
+    let mut empty_sim = default_sim(&empty_app);
+    empty_sim.step().unwrap();
+    assert_eq!(
+        (grounded_assert.f)(&empty_sim, &json!({})).unwrap()["pass"],
+        false
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Negative validation tests (E-PHYSICS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_physics_configurations_fail_with_e_physics() {
+    let app = physics_app(60);
+
+    // 1. CharacterController + Dynamic RigidBody conflict
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, Collider::capsule(0.3, 0.5));
+        s.world.insert(e, RigidBody::dynamic(1.0));
+        s.world.insert(e, CharacterController::default());
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 2. RigidBody without Transform
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, RigidBody::dynamic(1.0));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 3. Collider without Transform
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Collider::sphere(0.5));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 4. CharacterController without Collider
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, CharacterController::default());
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 5. Non-finite Transform translation & degenerate zero quaternion
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(
+            e,
+            Transform::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+        );
+        s.world.insert(e, Collider::sphere(0.5));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(
+            e,
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(e, Collider::sphere(0.5));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 6. Zero dynamic mass & negative sphere radius & invalid PhysicsConfig
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, RigidBody::dynamic(0.0));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, Collider::sphere(-0.5));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        s.world
+            .try_resource_mut::<PhysicsConfig>()
+            .unwrap()
+            .substeps = 0;
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(f32::INFINITY);
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 7. CharacterController with negative jump_impulse fails cleanly
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            e,
+            CharacterController {
+                jump_impulse: -2.0,
+                ..CharacterController::default()
+            },
+        );
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 8. CharacterController + Kinematic/Static RigidBody both fail cleanly (P1-7)
+    for rb in [RigidBody::kinematic(), RigidBody::static_body()] {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, Collider::capsule(0.3, 0.5));
+        s.world.insert(e, rb);
+        s.world.insert(e, CharacterController::default());
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 9. Overflow-inducing tiny/huge numeric bounds rejected (P0-2)
+    for bad_mass in [1e-40_f32, 1e9_f32] {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, RigidBody::dynamic(bad_mass));
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    for bad_col in [
+        Collider::sphere(1e20),
+        Collider::capsule(0.5, 1e10),
+        Collider::cuboid(1e30, 1.0, 1.0),
+    ] {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, bad_col);
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        s.world
+            .try_resource_mut::<PhysicsConfig>()
+            .unwrap()
+            .max_speed = 1e30;
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+    {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::default());
+        s.world.insert(e, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            e,
+            CharacterController {
+                step_height: 100.0,
+                ..CharacterController::default()
+            },
+        );
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 10. Non-unit and NaN Transform::scale rejected in both step_physics and raycast_world (P1-6)
+    for bad_scale in [Vec3::splat(2.0), Vec3::new(1.0, f32::NAN, 1.0)] {
+        let mut s = default_sim(&app);
+        let e = s.world.spawn();
+        s.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(3.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: bad_scale,
+            },
+        );
+        s.world.insert(e, Collider::cuboid(0.5, 0.5, 0.5));
+        assert_eq!(
+            raycast_world(&s.world, Vec3::ZERO, Vec3::X, 10.0, 1, false)
+                .unwrap_err()
+                .code,
+            "E-PHYSICS"
+        );
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 11. Invalid physics entity still fails loudly when Time::paused == true (P2-5)
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<Time>().unwrap().paused = true;
+        let e = s.world.spawn();
+        s.world.insert(e, Collider::sphere(0.5)); // missing Transform
+        assert_eq!(s.step().unwrap_err().code, "E-PHYSICS");
+    }
+
+    // 12. request_jump(NaN) safely ignored (P2-7)
+    let mut cc = CharacterController::default();
+    cc.request_jump(5.0);
+    cc.request_jump(f32::NAN);
+    assert_eq!(cc.jump_impulse, 5.0);
+}
+
+#[test]
+fn regression_true_post_step_penetration_and_assertion_strictness() {
+    let app = physics_app(60);
+    let max_pen_assert = app.assertion("physics::max_penetration").expect("max_pen");
+    let grounded_assert = app
+        .assertion("physics::all_grounded")
+        .expect("all_grounded");
+
+    // P0-1: Sandwiched box between two static walls at x=-0.3 and x=+0.3 with baumgarte=1.0 & 0.25
+    for baumgarte in [1.0_f32, 0.25_f32] {
+        let mut sim = default_sim(&app);
+        {
+            let mut cfg = sim.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.baumgarte = baumgarte;
+        }
+        let wall_l = sim.world.spawn();
+        sim.world.insert(
+            wall_l,
+            Transform::from_translation(Vec3::new(-0.8, 0.0, 0.0)),
+        );
+        sim.world.insert(wall_l, Collider::cuboid(0.5, 1.0, 1.0)); // inner face x = -0.3
+
+        let wall_r = sim.world.spawn();
+        sim.world.insert(
+            wall_r,
+            Transform::from_translation(Vec3::new(0.8, 0.0, 0.0)),
+        );
+        sim.world.insert(wall_r, Collider::cuboid(0.5, 1.0, 1.0)); // inner face x = +0.3
+
+        let box_e = sim.world.spawn();
+        sim.world.insert(box_e, Transform::default());
+        sim.world.insert(box_e, RigidBody::dynamic(1.0));
+        sim.world.insert(box_e, Collider::cuboid(0.5, 0.5, 0.5)); // faces at -0.5, +0.5 -> 0.2m overlap
+
+        sim.step().unwrap();
+        let tel = sim.world.try_resource::<PhysicsTelemetry>().unwrap();
+        assert!(
+            tel.max_penetration >= 0.19,
+            "baumgarte={baumgarte} must measure true residual penetration >= 0.19, got {}",
+            tel.max_penetration
+        );
+        assert_eq!(
+            (max_pen_assert.f)(&sim, &json!({ "max": 0.05 })).unwrap()["pass"],
+            false
+        );
+    }
+
+    // P2-1: Unknown JSON keys rejected & empty world fails max_penetration loudly
+    let mut empty = default_sim(&app);
+    empty.step().unwrap();
+    assert_eq!(
+        (max_pen_assert.f)(&empty, &json!({ "max": 1.0 })).unwrap()["pass"],
+        false
+    );
+    assert_eq!(
+        (max_pen_assert.f)(&empty, &json!({ "max": 1.0, "extra": 2 }))
+            .unwrap_err()
+            .code,
+        "E-PATH"
+    );
+    assert_eq!(
+        (grounded_assert.f)(&empty, &json!({ "extra": true }))
+            .unwrap_err()
+            .code,
+        "E-PATH"
+    );
+}
+
+#[test]
+fn regression_exact_box_clipping_edge_sat_capsule_interior_and_overflow_safe_math() {
+    // P0-2 / P2-2: Overflow-safe clamp_vec3_length, try_normalize_vec3, and long-range ray_sphere
+    assert_eq!(
+        clamp_vec3_length(Vec3::new(1e25, 0.0, 0.0), 500.0),
+        Vec3::new(500.0, 0.0, 0.0)
+    );
+    assert_eq!(try_normalize_vec3(Vec3::new(1e25, 0.0, 0.0)), Some(Vec3::X));
+    let (t_far, n_far) = ray_sphere(Vec3::new(-1e4, 0.0, 0.0), Vec3::X, 2e4, Vec3::ZERO, 0.01)
+        .expect("long-range ray_sphere must not suffer cancellation");
+    assert!((t_far - (1e4 - 0.01)).abs() < 1e-2);
+    assert!((n_far - Vec3::NEG_X).length() < 1e-4);
+
+    // P0-3: Small crate (0.5 he) on huge floor (20.0 he) must report centered contact point
+    let floor_hit = collide_box_box(
+        Vec3::new(0.0, 0.45, 0.0),
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(20.0, 0.5, 20.0),
+        Quat::IDENTITY,
+    )
+    .expect("crate on huge floor");
+    assert!(
+        floor_hit.point.x.abs() <= 0.5 && floor_hit.point.z.abs() <= 0.5,
+        "contact point must lie inside crate footprint, got {:?}",
+        floor_hit.point
+    );
+    assert!((floor_hit.point.y - (-0.025)).abs() < 1e-4);
+
+    // P0-3: Small crate touching a wide 25-deg tilted ramp (10.0 he) -> point stays inside crate!
+    let ramp_hit = collide_box_box(
+        Vec3::new(0.0, 0.6, 0.0),
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.2, 5.0),
+        quat_from_rotation_z(0.4363),
+    )
+    .expect("crate on tilted wide ramp");
+    assert!(
+        ramp_hit.point.x.abs() <= 0.6
+            && ramp_hit.point.y.abs() <= 1.2
+            && ramp_hit.point.z.abs() <= 0.6,
+        "contact point must stay near crate overlap, not ramp corner: {:?}",
+        ramp_hit.point
+    );
+
+    // P1-8: Edge-vs-edge SAT chooses the exact shallowest cross-edge axis (`a2 x b0 = +Y`)
+    // with exact depth `sqrt(2) - 1.33` and contact point at the crossing edges `(0.08, 0.665, 0.02)`.
+    let edge_hit = collide_box_box(
+        Vec3::new(0.08, 1.33, 0.02),
+        Vec3::splat(0.5),
+        quat_from_rotation_z(std::f32::consts::FRAC_PI_4),
+        Vec3::ZERO,
+        Vec3::splat(0.5),
+        quat_from_rotation_x(std::f32::consts::FRAC_PI_4),
+    )
+    .expect("edge-edge contact");
+    let expected_edge_depth = 2.0_f32.sqrt() - 1.33;
+    assert!(
+        (edge_hit.normal - Vec3::Y).length() < 1e-4,
+        "expected cross-edge normal +Y, got {:?}",
+        edge_hit.normal
+    );
+    assert!(
+        (edge_hit.depth - expected_edge_depth).abs() < 1e-4,
+        "expected edge-edge depth {expected_edge_depth}, got {}",
+        edge_hit.depth
+    );
+    assert!(
+        (edge_hit.point - Vec3::new(0.08, 0.665, 0.02)).length() < 0.05,
+        "edge-edge contact point must lie at edge crossing (0.08, 0.665, 0.02), got {:?}",
+        edge_hit.point
+    );
+
+    // P1-3: Exact asymmetric interior capsule-box depth (0.2 + 9.8t == 0.5 - 2.0t -> t=0.3/11.8, depth=0.7491525)
+    let cap_in = collide_capsule_box(
+        Vec3::new(-9.8, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        0.3,
+        Vec3::ZERO,
+        Vec3::new(10.0, 0.5, 10.0),
+        Quat::IDENTITY,
+    )
+    .expect("asymmetric interior capsule-box");
+    let expected_depth = 0.3 + (0.2 + 9.8 * (0.3 / 11.8));
+    assert!(
+        (cap_in.depth - expected_depth).abs() < 1e-4,
+        "asymmetric interior capsule-box depth={}, expected {expected_depth}",
+        cap_in.depth
+    );
+
+    // P2-3: Horizontal capsule resting flat parallel on top of box reports midpoint, not endpoint
+    let cap_flat = collide_capsule_box(
+        Vec3::new(-1.0, 0.7, 0.0),
+        Vec3::new(1.0, 0.7, 0.0),
+        0.3,
+        Vec3::ZERO,
+        Vec3::new(5.0, 0.5, 5.0),
+        Quat::IDENTITY,
+    )
+    .expect("horizontal capsule on box");
+    assert!(
+        cap_flat.point.x.abs() < 1e-4,
+        "parallel capsule contact point should be midpoint x=0, got {:?}",
+        cap_flat.point
+    );
+}
+
+#[test]
+fn regression_character_high_speed_tunneling_sensors_overhangs_ramps_and_shapes() {
+    let app = physics_app(60);
+
+    // P0-4a: r=0.3 capsule at 500 m/s against 0.10 m thin wall -> zero tunneling
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let wall = s.world.spawn();
+        s.world
+            .insert(wall, Transform::from_translation(Vec3::new(1.5, 1.0, 0.0)));
+        s.world.insert(wall, Collider::cuboid(0.05, 2.0, 3.0));
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(1.0, 0.8, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(500.0, 0.0, 0.0),
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+        s.step().unwrap();
+        let x = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation
+            .x;
+        assert!(x < 1.45, "500 m/s capsule tunneled thin wall! x={x}");
+    }
+
+    // P0-4b: r=0.05 capsule at 60 m/s against 0.02 m wall -> zero tunneling
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let wall = s.world.spawn();
+        s.world
+            .insert(wall, Transform::from_translation(Vec3::new(0.5, 0.5, 0.0)));
+        s.world.insert(wall, Collider::cuboid(0.01, 1.0, 2.0));
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(0.2, 0.25, 0.0)));
+        s.world.insert(h, Collider::capsule(0.05, 0.15));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(60.0, 0.0, 0.0),
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+        s.step().unwrap();
+        let x = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation
+            .x;
+        assert!(x < 0.49, "60 m/s tiny capsule tunneled 0.02m wall! x={x}");
+    }
+
+    // P0-4c: vertical_velocity = -500 m/s onto 0.10 m floor slab -> zero tunneling
+    {
+        let mut s = default_sim(&app);
+        let slab = s.world.spawn();
+        s.world
+            .insert(slab, Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+        s.world.insert(slab, Collider::cuboid(5.0, 0.05, 5.0)); // y in [-0.05, 0.05]
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                vertical_velocity: -500.0,
+                ..CharacterController::default()
+            },
+        );
+        s.step().unwrap();
+        let y = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation
+            .y;
+        assert!(
+            y > 0.80,
+            "-500 m/s character tunneled 0.10m floor slab! y={y}"
+        );
+    }
+
+    // P1-1: Sensor CharacterController falls through floor_y while emitting sensor ContactEvent
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let ghost_cc = s.world.spawn();
+        s.world.insert(
+            ghost_cc,
+            Transform::from_translation(Vec3::new(0.0, 0.9, 0.0)),
+        );
+        s.world
+            .insert(ghost_cc, Collider::capsule(0.3, 0.5).as_sensor());
+        s.world.insert(ghost_cc, CharacterController::default());
+
+        let mut saw_floor_sensor = false;
+        for _ in 0..40 {
+            s.step().unwrap();
+            let evs = s.world.try_events::<ContactEvent>().unwrap();
+            for ev in evs.iter_window() {
+                if ev.a == ghost_cc && ev.b.is_none() && ev.sensor {
+                    saw_floor_sensor = true;
+                }
+            }
+        }
+        let y = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(ghost_cc)
+            .unwrap()
+            .translation
+            .y;
+        let cc = s
+            .world
+            .try_column::<CharacterController>()
+            .unwrap()
+            .get(ghost_cc)
+            .unwrap()
+            .clone();
+        assert!(
+            saw_floor_sensor,
+            "sensor CharacterController should emit floor_y sensor event"
+        );
+        assert!(
+            !cc.grounded && y < -0.5,
+            "sensor CharacterController must pass through floor_y, got y={y}"
+        );
+    }
+
+    // P1-5: Fast character (60 m/s) crossing a thin 0.10 m tripwire sensor in 1 tick emits ContactEvent
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let trip = s.world.spawn();
+        s.world
+            .insert(trip, Transform::from_translation(Vec3::new(0.30, 0.8, 0.0)));
+        s.world
+            .insert(trip, Collider::cuboid(0.05, 1.0, 2.0).as_sensor());
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(-0.20, 0.8, 0.0)));
+        s.world.insert(h, Collider::capsule(0.1, 0.2));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(60.0, 0.0, 0.0), // 1.0 m in one tick -> leaps across [0.25, 0.35]
+                ..CharacterController::default()
+            },
+        );
+        s.step().unwrap();
+        let saw_trip = s
+            .world
+            .try_events::<ContactEvent>()
+            .unwrap()
+            .iter_window()
+            .any(|ev| ev.sensor && (ev.a == trip || ev.b == Some(trip)));
+        assert!(
+            saw_trip,
+            "fast character must trigger thin sensor tripwire crossed mid-tick"
+        );
+    }
+
+    // P1-4a: Sloped ceiling overhang (-0.8 normal.y) sets ceiling_hit and slides
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let overhang = s.world.spawn();
+        s.world.insert(
+            overhang,
+            Transform {
+                translation: Vec3::new(1.5, 1.85, 0.0),
+                rotation: quat_from_rotation_z(-0.55), // underside normal points (-sin 0.55, -cos 0.55, 0) ~ (-0.52, -0.85, 0)
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(overhang, Collider::cuboid(1.5, 0.15, 2.0));
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(3.0, 0.0, 1.5),
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+        let mut saw_ceil = false;
+        for _ in 0..50 {
+            s.step().unwrap();
+            if s.world
+                .try_column::<CharacterController>()
+                .unwrap()
+                .get(h)
+                .unwrap()
+                .ceiling_hit
+            {
+                saw_ceil = true;
+            }
+        }
+        let pos = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation;
+        assert!(saw_ceil, "sloped overhang should set ceiling_hit");
+        assert!(
+            pos.z > 0.5,
+            "character should still slide in +Z under overhang, got {:?}",
+            pos
+        );
+    }
+
+    // P1-4b: Walking up a 25 deg walkable ramp while pressed against a vertical side wall
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let rad = 25.0_f32 * (std::f32::consts::PI / 180.0);
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: Vec3::new(2.2, 0.8, 0.0),
+                rotation: quat_from_rotation_z(rad),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(ramp, Collider::cuboid(2.2, 0.15, 2.0));
+
+        let side_wall = s.world.spawn();
+        s.world.insert(
+            side_wall,
+            Transform::from_translation(Vec3::new(1.5, 1.5, 0.65)),
+        );
+        s.world.insert(side_wall, Collider::cuboid(4.0, 2.0, 0.2)); // wall inner face at z = 0.45
+
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(-0.2, 0.85, 0.1)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(3.0, 0.0, 1.5), // pushes into side wall while climbing ramp
+                max_slope_deg: 45.0,
+                step_height: 0.35,
+                ..CharacterController::default()
+            },
+        );
+        for _ in 0..80 {
+            s.step().unwrap();
+        }
+        let pos = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation;
+        assert!(
+            pos.x > 1.5 && pos.y > 1.3 && pos.z < 0.45,
+            "character should climb 25 deg ramp while sliding along side wall, got {:?}",
+            pos
+        );
+    }
+
+    // P1-10: CharacterController works cleanly with Box and Sphere colliders too + Sim::diff detects changes
+    for col in [Collider::cuboid(0.3, 0.5, 0.3), Collider::sphere(0.4)] {
+        let mut s1 = default_sim(&app);
+        let mut s2 = default_sim(&app);
+        for s in [&mut s1, &mut s2] {
+            s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+            let e = s.world.spawn();
+            s.world
+                .insert(e, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)));
+            s.world.insert(e, col.clone());
+            s.world.insert(
+                e,
+                CharacterController {
+                    desired_velocity: Vec3::new(2.0, 0.0, 0.0),
+                    ..CharacterController::default()
+                },
+            );
+        }
+        // Perturb s2's desired_velocity slightly so Sim::diff must report a non-empty physics diff
+        let e2 = s2
+            .world
+            .try_column::<CharacterController>()
+            .unwrap()
+            .entities()[0];
+        s2.world
+            .try_column_mut::<CharacterController>()
+            .unwrap()
+            .get_mut(e2)
+            .unwrap()
+            .desired_velocity
+            .x = 3.0;
+        for _ in 0..30 {
+            s1.step().unwrap();
+            s2.step().unwrap();
+        }
+        assert!(
+            s1.diff(&s2).unwrap().is_some(),
+            "perturbed physics worlds must produce non-empty diff"
+        );
+    }
+}
+
+#[test]
+fn regression_pgs_friction_unwinds_when_contact_unloads() {
+    // P1-2: Box sliding right on floor (friction=1.0) while simultaneously hit upward by a fast
+    // upward-moving dynamic/kinematic lifter beneath it, unloading the floor contact mid-iteration.
+    let app = physics_app(60);
+    let mut sim = default_sim(&app);
+    {
+        let mut cfg = sim.world.try_resource_mut::<PhysicsConfig>().unwrap();
+        cfg.gravity = Vec3::ZERO;
+        cfg.floor_y = Some(0.0);
+        cfg.substeps = 1;
+        cfg.solver_iterations = 8;
+    }
+
+    let box_e = sim.world.spawn();
+    sim.world.insert(
+        box_e,
+        Transform::from_translation(Vec3::new(0.0, 0.48, 0.0)),
+    ); // overlaps floor_y=0.0
+    sim.world.insert(
+        box_e,
+        RigidBody::dynamic(1.0)
+            .with_friction(1.0)
+            .with_damping(0.0)
+            .with_velocity(Vec3::new(4.0, -0.5, 0.0)),
+    );
+    sim.world.insert(box_e, Collider::cuboid(0.5, 0.5, 0.5));
+
+    // Frictionless kinematic lifter shooting upward through the box to unload floor contact
+    let lifter = sim.world.spawn();
+    sim.world.insert(
+        lifter,
+        Transform::from_translation(Vec3::new(0.0, -0.51, 0.0)),
+    );
+    sim.world.insert(
+        lifter,
+        RigidBody::kinematic()
+            .with_friction(0.0)
+            .with_velocity(Vec3::new(0.0, 10.0, 0.0)),
+    );
+    sim.world.insert(lifter, Collider::cuboid(0.5, 0.5, 0.5));
+
+    sim.step().unwrap();
+    let rb = sim
+        .world
+        .try_column::<RigidBody>()
+        .unwrap()
+        .get(box_e)
+        .unwrap()
+        .clone();
+    // Because the frictionless lifter completely lifts the box off floor_y (unloading floor normal impulse to 0),
+    // the stale floor tangent impulse must unwind completely, leaving vx == 4.0!
+    assert!(
+        rb.velocity.y > 5.0,
+        "lifter should launch box upward, got {:?}",
+        rb.velocity
+    );
+    assert!(
+        (rb.velocity.x - 4.0).abs() < 1e-3,
+        "unloaded floor contact must unwind stale tangent impulse to keep vx=4.0, got {:?}",
+        rb.velocity
+    );
+}
+
+#[test]
+fn regression_pass2_broadphase_ramps_crests_and_clamp_edge_cases() {
+    use scrim_core::Reflect;
+    use scrim_math::dmath;
+
+    let app = physics_app(60);
+
+    // P1-NEW-3: clamp_vec3_length preserves NaN/Inf and subnormals without masking or flushing
+    assert!(
+        clamp_vec3_length(Vec3::new(f32::NAN, 0.0, 0.0), 500.0)
+            .x
+            .is_nan()
+    );
+    assert!(
+        clamp_vec3_length(Vec3::new(f32::INFINITY, 0.0, 0.0), 500.0)
+            .x
+            .is_infinite()
+    );
+    assert_eq!(
+        clamp_vec3_length(Vec3::new(1e-40, 0.0, 0.0), 500.0),
+        Vec3::new(1e-40, 0.0, 0.0)
+    );
+    assert_eq!(clamp_vec3_length(Vec3::new(3.0, 4.0, 0.0), 0.0), Vec3::ZERO);
+    let clamped_big = clamp_vec3_length(Vec3::new(1e25, 0.0, 0.0), 500.0);
+    assert!((clamped_big.x - 500.0).abs() < 1e-3 && clamped_big.y == 0.0);
+
+    // P2-5: PhysicsConfig::floor_y declares unit "m" and [-1_000_000..=1_000_000] in reflect!
+    let floor_field = PhysicsConfig::fields()
+        .iter()
+        .find(|f| f.name == "floor_y")
+        .expect("floor_y field");
+    assert_eq!(floor_field.unit, "m");
+    assert_eq!(floor_field.range, Some((-1_000_000.0, 1_000_000.0)));
+    let mut cfg_rt = PhysicsConfig::default();
+    let err = cfg_rt
+        .set("floor_y", &serde_json::json!(2_000_000.0))
+        .unwrap_err();
+    assert_eq!(err.code, "E-RANGE");
+
+    // P0-NEW-1a: Falling at -500 m/s onto a 46-deg steep ramp with desired_velocity = 0 slides
+    // sideways > 2.0 m; wall and sensor at +2.0..+2.6 m MUST NOT be dropped by broadphase.
+    {
+        let mut s = default_sim(&app);
+        let angle = 46.0_f32.to_radians();
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: Vec3::new(0.0, 5.0, 0.0),
+                rotation: quat_from_rotation_z(-angle),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(ramp, Collider::cuboid(10.0, 0.25, 3.0));
+
+        let sensor = s.world.spawn();
+        s.world.insert(
+            sensor,
+            Transform::from_translation(Vec3::new(2.0, 4.0, 0.0)),
+        );
+        s.world
+            .insert(sensor, Collider::cuboid(0.1, 10.0, 3.0).as_sensor());
+
+        let wall = s.world.spawn();
+        s.world
+            .insert(wall, Transform::from_translation(Vec3::new(2.6, 4.0, 0.0)));
+        s.world.insert(wall, Collider::cuboid(0.2, 10.0, 3.0));
+
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(0.0, 6.4, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::ZERO,
+                vertical_velocity: -500.0,
+                max_slope_deg: 45.0,
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+
+        s.step().unwrap();
+        let pos = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation;
+        let cc = s
+            .world
+            .try_column::<CharacterController>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .clone();
+        let saw_sensor = s
+            .world
+            .try_events::<ContactEvent>()
+            .unwrap()
+            .iter_window()
+            .any(|ev| ev.sensor && (ev.a == sensor || ev.b == Some(sensor)));
+        assert!(
+            pos.x > 1.5 && pos.x < 2.4,
+            "steep-slope falling slide must be blocked by wall at x=2.6 (no broadphase drop), got pos={pos:?}"
+        );
+        assert!(cc.wall_hit, "steep-slope slide must register wall_hit");
+        assert!(
+            saw_sensor,
+            "steep-slope falling slide must trigger sensor at x=2.0"
+        );
+    }
+
+    // P0-NEW-1b: Walking up an 85-deg ramp (max_slope_deg=89) at 30 m/s into a ceiling 5 m above
+    // must hit the ceiling without broadphase drop or tunneling.
+    {
+        let mut s = default_sim(&app);
+        let angle = 85.0_f32.to_radians();
+        let n = Vec3::new(-dmath::sin(angle), dmath::cos(angle), 0.0);
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: Vec3::new(0.5, 5.0, 0.0) - n * 0.25,
+                rotation: quat_from_rotation_z(angle),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(ramp, Collider::cuboid(15.0, 0.25, 3.0));
+
+        let ceil = s.world.spawn();
+        s.world
+            .insert(ceil, Transform::from_translation(Vec3::new(0.5, 6.2, 0.0)));
+        s.world.insert(ceil, Collider::cuboid(5.0, 0.1, 3.0)); // underside y = 6.1
+
+        let surface_x_at_1_5 = 0.5 - 3.5 * (dmath::cos(angle) / dmath::sin(angle));
+        let h = s.world.spawn();
+        s.world.insert(
+            h,
+            Transform::from_translation(Vec3::new(surface_x_at_1_5 - 0.305, 1.0, 0.0)),
+        );
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(30.0, 0.0, 0.0),
+                max_slope_deg: 89.0,
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+
+        let mut hit_ceil = false;
+        for _ in 0..4 {
+            s.step().unwrap();
+            let pos = s
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(h)
+                .unwrap()
+                .translation;
+            let cc = s
+                .world
+                .try_column::<CharacterController>()
+                .unwrap()
+                .get(h)
+                .unwrap()
+                .clone();
+            if cc.ceiling_hit {
+                hit_ceil = true;
+            }
+            assert!(
+                pos.y + 0.8 <= 6.15,
+                "85-deg uphill ramp climb tunneled ceiling at y=6.1! pos={pos:?}"
+            );
+        }
+        assert!(
+            hit_ceil,
+            "85-deg uphill ramp climb at 30 m/s must detect ceiling 5 m above"
+        );
+    }
+
+    // P1-NEW-1: Transition from floor_y=0.0 (y=0.799 guaranteeing pre_hits overlap) onto 25-deg
+    // walkable ramp with step_height=0.0 must climb smoothly without freezing.
+    {
+        let mut s = default_sim(&app);
+        s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+        let angle = 25.0_f32.to_radians();
+        let n = Vec3::new(-dmath::sin(angle), dmath::cos(angle), 0.0);
+        let top_mid = Vec3::new(0.5 + 3.0 * dmath::cos(angle), 3.0 * dmath::sin(angle), 0.0);
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: top_mid - n * 0.25,
+                rotation: quat_from_rotation_z(angle),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(ramp, Collider::cuboid(3.0, 0.25, 3.0));
+
+        let h = s.world.spawn();
+        s.world
+            .insert(h, Transform::from_translation(Vec3::new(0.0, 0.799, 0.0)));
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(3.0, 0.0, 0.0),
+                step_height: 0.0,
+                ..CharacterController::default()
+            },
+        );
+
+        s.steps(60).unwrap();
+        let pos = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation;
+        assert!(
+            pos.y > 1.2 && pos.x > 2.0,
+            "character on floor_y=0.0 (y=0.799) must climb 25-deg ramp without freezing, got {pos:?}"
+        );
+    }
+
+    // P1-NEW-2: Walking across 25-deg and 45-deg ramp crests onto a flat platform at 8.0 m/s
+    // stays grounded with zero upward launch spike above crest_y + bottom_offset + skin_width.
+    for angle_deg in [25.0_f32, 45.0_f32] {
+        let mut s = default_sim(&app);
+        let angle = angle_deg.to_radians();
+        let crest_y = 1.5_f32;
+        let crest_x = crest_y / (dmath::sin(angle) / dmath::cos(angle));
+        let ramp_len = crest_y / dmath::sin(angle);
+        let n = Vec3::new(-dmath::sin(angle), dmath::cos(angle), 0.0);
+        let ramp_mid = Vec3::new(crest_x * 0.5, crest_y * 0.5, 0.0);
+
+        let ramp = s.world.spawn();
+        s.world.insert(
+            ramp,
+            Transform {
+                translation: ramp_mid - n * 0.25,
+                rotation: quat_from_rotation_z(angle),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world
+            .insert(ramp, Collider::cuboid(ramp_len * 0.5, 0.25, 3.0));
+
+        let top_plat = s.world.spawn();
+        s.world.insert(
+            top_plat,
+            Transform::from_translation(Vec3::new(crest_x + 3.0, crest_y - 0.25, 0.0)),
+        );
+        s.world.insert(top_plat, Collider::cuboid(3.0, 0.25, 3.0));
+
+        // Spawn capsule resting right on the ramp midway up toward the crest.
+        let start_x = crest_x * 0.4;
+        let start_surf_y = start_x * (dmath::sin(angle) / dmath::cos(angle));
+        let h = s.world.spawn();
+        s.world.insert(
+            h,
+            Transform::from_translation(Vec3::new(start_x, start_surf_y + 0.8 + 0.05, 0.0)),
+        );
+        s.world.insert(h, Collider::capsule(0.3, 0.5));
+        s.world.insert(
+            h,
+            CharacterController {
+                desired_velocity: Vec3::new(8.0, 0.0, 0.0),
+                max_slope_deg: 50.0,
+                step_height: 0.0,
+                skin_width: 0.005,
+                ..CharacterController::default()
+            },
+        );
+
+        let mut max_y = 0.0_f32;
+        for tick in 0..45 {
+            s.step().unwrap();
+            let pos = s
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(h)
+                .unwrap()
+                .translation;
+            let cc = s
+                .world
+                .try_column::<CharacterController>()
+                .unwrap()
+                .get(h)
+                .unwrap()
+                .clone();
+            if pos.y > max_y {
+                max_y = pos.y;
+            }
+            if tick >= 5 {
+                assert!(
+                    cc.grounded,
+                    "{angle_deg}-deg ramp crest lost grounded at tick {tick}, pos={pos:?}"
+                );
+            }
+        }
+        let final_pos = s
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(h)
+            .unwrap()
+            .translation;
+        assert!(
+            final_pos.x > crest_x + 1.5,
+            "{angle_deg}-deg ramp character did not cross crest ({crest_x}), final_pos={final_pos:?}"
+        );
+        let max_allowed_y = crest_y + 0.8 + 0.01;
+        assert!(
+            max_y <= max_allowed_y,
+            "{angle_deg}-deg ramp crest launched character upward! max_y={max_y}, allowed<={max_allowed_y}"
+        );
+    }
+}

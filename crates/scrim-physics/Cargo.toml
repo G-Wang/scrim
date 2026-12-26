@@ -1,0 +1,18 @@
+[package]
+name = "scrim-physics"
+description = "Clean-room, bit-exact cross-architecture deterministic 3D rigid-body physics, character controller, and spatial queries for Scrim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Headless deterministic physics only: zero GPU, windowing, or platform dependencies.
+[dependencies]
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+serde_json = "1"
+
+[lints]
+workspace = true
