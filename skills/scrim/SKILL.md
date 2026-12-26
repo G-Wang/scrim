@@ -1,6 +1,6 @@
 ---
 name: scrim
-description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-render`).
+description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics and 3D navigation, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-physics`, `scrim-nav`, `scrim-render`).
 ---
 
 # Scrim — Agent Skill (v2)
@@ -45,7 +45,8 @@ scrim = { path = "/path/to/scrim/crates/scrim" }
 scrim-core = { path = "/path/to/scrim/crates/scrim-core" }
 scrim-math = { path = "/path/to/scrim/crates/scrim-math" }
 scrim-physics = { path = "/path/to/scrim/crates/scrim-physics" } # Optional: deterministic 3D rigid bodies, character controller, spatial queries
-scrim-render = { path = "/path/to/scrim/crates/scrim-render" } # Optional: 3D Render IR, headless PBR clip capture, visual invariants
+scrim-nav = { path = "/path/to/scrim/crates/scrim-nav" }         # Optional: deterministic 3D navmesh builder, A* + funnel pathfinding, obstacles & crowd avoidance
+scrim-render = { path = "/path/to/scrim/crates/scrim-render" }   # Optional: 3D Render IR, headless PBR clip capture, visual invariants
 serde_json = "1"
 
 [lints.clippy]
@@ -486,7 +487,23 @@ To enable physics in a CLI/scenario game, add `&scrim_physics::PLUGIN` to `Game:
   - `name = "physics::max_penetration"`, `params = { max = 0.02 }` — fails if `steps == 0`, 0 active bodies/characters exist, or true post-step `max_penetration > max`.
   - `name = "physics::all_grounded"`, `params = {}` — fails if `steps == 0`, 0 dynamic bodies/characters exist, or any is ungrounded.
 
-## 8. Error Code Recovery Table
+## 8. Deterministic 3D Navigation (`scrim-nav`)
+
+To enable navigation in a CLI/scenario game, add `&scrim_nav::PLUGIN` to `Game::plugins` **and** include `"nav"` in `game.toml`'s `plugins = ["nav", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_nav::PLUGIN)`):
+
+- **Opaque `NavMesh` store (`"nav::mesh"`):** Build a mesh via `NavMeshBuilder::new(NavBuildConfig::default())` (`add_ground_plane`, `add_box`, `add_triangle`, `add_area_volume`, `.build()`) or directly via `NavMesh::from_polys` / `NavMesh::from_triangles`, then install it in a startup system (declaring `.writes_opaque::<NavMesh>()`) via `ctx.opaque_mut::<NavMesh>()?.replace(mesh)`. Calling `.replace(...)` increments `NavMesh::version()` so active agents automatically replan, and the full mesh persists automatically in `Sim::snapshot()` / `Sim::hash()`. Note: `NavBuildConfig::agent_radius` erodes walkable cells inward by `erode_rings = ceil(agent_radius / cell_size)` rings (minimum navigable corridor width is `(2 * erode_rings + 1) * cell_size`).
+- **Components (paired with `Transform`, requiring unit `Transform::scale == Vec3::ONE`):**
+  - `NavAgent` (`target`, `radius`, `max_speed`, `max_accel`, `arrival_tolerance`, `avoidance_weight`, `avoidance_horizon`, `repath_interval`, `velocity`, `status`, `path`, `waypoint_index`, `mask`; builders `NavAgent::new(r, speed)`, `.with_target()`, `.with_mask()`, `.with_arrival_tolerance()`, `.with_avoidance()`).
+  - `NavObstacle` (`kind: ObstacleShape::Cylinder | Box`, `half_extents`, `enabled`, `blocks_path`; builders `NavObstacle::cylinder(r, half_h)`, `NavObstacle::cuboid(hx, hy, hz)`). `ObstacleShape::Box` projects its horizontal yaw orientation into XZ (pitch/roll are ignored). Moving, toggling, or spawning a blocking obstacle automatically triggers deterministic replanning.
+- **Resources & Events:** `NavConfig` (`integrate_transforms`, `snap_to_surface`, `max_repaths_per_tick`, `max_astar_expansions`, `avoidance_iterations`, `neighbor_dist`, `max_vertical_snap`), `NavTelemetry` (`steps`, `active_agents`, `moving_agents`, `arrived_agents`, `unreachable_agents`, `paths_computed`, `active_obstacles`, `max_agent_overlap`, `peak_agent_overlap`, `repath_cursor`), and `NavEvent` (`agent`, `kind: PathComputed | Repathed | Arrived | Unreachable | Blocked`, `target`, `path_len`, `remaining_distance`).
+- **Physics coupling:** Set `NavConfig.integrate_transforms = false` when pairing with `scrim-physics` `CharacterController`, order a bridge system `after = ["nav::step"]` / `before = ["physics::step"]` copying `NavAgent.velocity` into `CharacterController.desired_velocity`.
+- **Direct queries:** `nearest_point`, `raycast_nav`, `move_along_surface`, and `find_path` (admissible A* with exact multi-obstacle interval union + exact `O(N)` Lee–Preparata deque funnel string-pulling).
+- **Built-in scenario assertions (`[[sim.assert]]`):**
+  - `name = "nav::all_arrived"`, `params = {}` — fails if `steps == 0`, 0 targeted agents exist, or any targeted agent is not `Arrived`.
+  - `name = "nav::no_overlap"`, `params = { max = 0.05 }` — fails if `steps == 0`, 0 active agents exist, or historical `peak_agent_overlap > max`.
+  - `name = "nav::on_navmesh"`, `params = { max_dist = 0.05 }` — fails if `steps == 0`, 0 active agents exist, mesh is empty, or any agent lies further than `max_dist` from a walkable polygon.
+
+## 9. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
 | --- | --- |
@@ -502,6 +519,7 @@ To enable physics in a CLI/scenario game, add `&scrim_physics::PLUGIN` to `Game:
 | `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, `diff`, or a render extractor perturbed `Sim::hash()` — inspect `first`, `first_world_diff`, and `sections` |
 | `E-INVARIANT` | Invariant, detector, expect, assertion, fuzz check, visual `--check`, or `img-diff` threshold failed (check `samples == 0`, `first_failed_tick`, and `detail` / `why`) |
 | `E-PHYSICS` | Invalid physics state (missing `Transform`/`Collider`, `CharacterController` + `RigidBody` conflict, non-unit `Transform::scale`, non-finite/out-of-range pose/config, zero-length quaternion, or invalid spatial query arguments) |
+| `E-NAV` | Invalid navigation state (invalid `NavMesh`/builder geometry, missing `Transform`, non-unit `Transform::scale`, zero-length quaternion, out-of-range `NavAgent`/`NavObstacle`/`NavConfig`, or invalid spatial query arguments) |
 | `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |

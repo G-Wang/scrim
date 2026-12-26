@@ -65,6 +65,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic physics validation error: non-finite pose/config, missing Transform/Collider, or invalid body/controller combination",
     ),
     (
+        "E-NAV",
+        "Deterministic navigation validation error: invalid NavMesh/builder geometry, missing Transform, non-unit scale, or invalid NavAgent/NavObstacle/NavConfig/query input",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),

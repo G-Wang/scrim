@@ -14,7 +14,7 @@ Keep every change small, verifiable, deterministic, and clean-room.
    - Simulation state never depends on rendering, frame rate, windowing, or UI state.
    - Every `Sim` instance must be fully isolated: **no process-wide or thread-local mutable globals**.
 3. **Safety & typed boundaries:**
-   - Every workspace crate (`scrim-math`, `scrim-core`, `scrim`, `scrim-render`, `examples/sandbox`, `examples/outside`, and `xtask`) must carry `#![forbid(unsafe_code)]`.
+   - Every workspace crate (`scrim-math`, `scrim-core`, `scrim`, `scrim-physics`, `scrim-nav`, `scrim-render`, `examples/sandbox`, `examples/outside`, and `xtask`) must carry `#![forbid(unsafe_code)]`.
    - Prefer typed Rust structs/enums over untyped JSON DOMs (`serde_json::Value`) for runtime state and render extraction.
 4. **Clean-room hygiene:**
    - No external proprietary game ports, tuning tables, or assets.

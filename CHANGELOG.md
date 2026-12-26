@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Clean-Room Deterministic 3D Navigation (`scrim-nav`):**
+  - Reflected ECS components, resources, and events (`NavAgent`, `NavAgentStatus`, `NavObstacle`, `ObstacleShape`, `NavConfig`, `NavTelemetry`, `NavEvent`, `NavEventKind`) inspectable via `scrim describe`, overridable via `[sim.set]`, and paired with a snapshot-persisted opaque `"nav::mesh"` store (`NavMesh::to_bytes` / `from_bytes` with DoS-safe bounds and strict geometric/symmetry validation).
+  - Multi-layer 3D voxel heightfield `NavMeshBuilder` supporting triangles, filled solid oriented boxes (floors, pillars, walls, stairs, ramps, bridges, low overhangs), `agent_radius` boundary erosion, custom area/cost volumes, and T-junction-free convex rectangle merging (`<= 16` vertices).
+  - Exact deterministic queries (`nearest_point`, `raycast_nav`, `move_along_surface`, admissible A* + CCW funnel `find_path`), budgeted per-tick replanning on target/mesh/obstacle changes, reciprocal predictive local avoidance with right-hand symmetry breaking, steering-only vs. surface-clamped transform integration, `E-NAV` error catalog entry, built-in assertions (`nav::all_arrived`, `nav::no_overlap`, `nav::on_navmesh`), and `m5::nav_mesh_pathfinding_crowd_and_snapshot` cross-architecture determinism gate.
 - **Clean-Room Deterministic 3D Physics (`scrim-physics`):**
   - Reflected ECS components, resources, and events (`RigidBody`, `BodyKind`, `Collider`, `ShapeKind`, `CharacterController`, `PhysicsConfig`, `PhysicsTelemetry`, `ContactEvent`) inspectable via `scrim describe`, overridable via `[sim.set]`, and bit-exact across `Sim::try_snapshot()` / `Sim::restore()`.
   - Exact narrowphase solvers for all 6 Sphere / Oriented Box (3D SAT with Sutherland–Hodgman face clipping and closest-edge contacts) / Capsule (exact exterior & interior box depth) pairs plus cancellation-safe analytic `ray_sphere`, `ray_box`, and `ray_capsule` intersections.

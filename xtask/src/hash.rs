@@ -495,6 +495,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m5::physics_deterministic_world_and_snapshot".to_string(),
         case_m5_physics_deterministic_world_and_snapshot(),
     );
+    cases.insert(
+        "m5::nav_mesh_pathfinding_crowd_and_snapshot".to_string(),
+        case_m5_nav_mesh_pathfinding_crowd_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2132,6 +2136,185 @@ fn case_m5_physics_deterministic_world_and_snapshot() -> u64 {
     h.finish()
 }
 
+/// Deterministic M5b navigation suite exercising multi-level 3D voxel `NavMeshBuilder`,
+/// canonical binary `NavMesh` codec, admissible A* + funnel string-pulling, nav raycast,
+/// wall-sliding surface clamp, dynamic rotated `NavObstacle` replanning, reciprocal
+/// local avoidance, and mid-run opaque-mesh snapshot/restore bit-exact parity.
+fn case_m5_nav_mesh_pathfinding_crowd_and_snapshot() -> u64 {
+    use scrim_math::glam::Quat;
+    use scrim_nav::{
+        NavAgent, NavBuildConfig, NavEvent, NavMesh, NavMeshBuilder, NavObstacle, PathQuery,
+        find_path, move_along_surface, nearest_point, raycast_nav,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Multi-level courtyard navmesh with central pillar, 6-step staircase + 2.4 m bridge,
+    //    low 1.0 m ceiling overhang, and 8x cost mud zone.
+    let mut builder = NavMeshBuilder::new(NavBuildConfig {
+        cell_size: 0.5,
+        cell_height: 0.1,
+        agent_radius: 0.4,
+        agent_height: 1.8,
+        max_climb: 0.45,
+        max_slope_deg: 45.0,
+        max_cells: 65_536,
+    });
+    builder
+        .add_ground_plane(0.0, 20.0, 0.0, 18.0, 0.0)
+        .expect("ground");
+    builder
+        .add_box(
+            Vec3::new(10.0, 1.5, 7.0),
+            Vec3::new(2.0, 1.5, 2.0),
+            Quat::IDENTITY,
+        )
+        .expect("pillar");
+    for step in 0..6 {
+        let sx = 9.0 + (step as f32) * 0.5 + 0.25;
+        let top_y = (step as f32 + 1.0) * 0.4;
+        builder
+            .add_box(
+                Vec3::new(sx, top_y * 0.5, 14.5),
+                Vec3::new(0.25, top_y * 0.5, 1.5),
+                Quat::IDENTITY,
+            )
+            .expect("stair");
+    }
+    builder
+        .add_box(
+            Vec3::new(15.5, 2.3, 14.5),
+            Vec3::new(3.5, 0.1, 1.5),
+            Quat::IDENTITY,
+        )
+        .expect("bridge");
+    builder
+        .add_box(
+            Vec3::new(3.0, 1.2, 14.5),
+            Vec3::new(2.0, 0.2, 1.5),
+            Quat::IDENTITY,
+        )
+        .expect("overhang");
+    builder
+        .add_area_volume(Vec3::new(7.0, -0.5, 0.0), Vec3::new(13.0, 0.5, 5.0), 2, 8.0)
+        .expect("mud");
+
+    let mesh = builder.build().expect("build navmesh");
+    let mesh_bytes = mesh.to_bytes();
+    let mesh_rt = NavMesh::from_bytes(&mesh_bytes).expect("decode navmesh");
+    assert_eq!(mesh_rt, mesh);
+    h.write_u64(mesh_bytes.len() as u64);
+    for &b in &mesh_bytes {
+        h.write_u8(b);
+    }
+
+    // 2. Hash direct spatial queries (bridge climb, mud detour, raycast, surface clamp).
+    let queries = [
+        (Vec3::new(6.0, 0.0, 14.5), Vec3::new(17.0, 2.4, 14.5)),
+        (Vec3::new(4.0, 0.0, 4.0), Vec3::new(16.0, 0.0, 4.0)),
+    ];
+    for (start, goal) in queries {
+        let p = find_path(&mesh, start, goal, &PathQuery::default()).expect("find_path");
+        h.write_u8(p.status as u8);
+        h.write_u32(p.expansions);
+        h.write_u64(p.waypoints.len() as u64);
+        for wp in &p.waypoints {
+            h.write_vec3(*wp);
+        }
+        for &pi in &p.poly_corridor {
+            h.write_u32(pi);
+        }
+    }
+
+    let start_np = nearest_point(&mesh, Vec3::new(4.0, 0.0, 10.0), 1.0, 0xffff_ffff)
+        .expect("nearest")
+        .expect("snapped");
+    let rhit = raycast_nav(&mesh, start_np, Vec3::new(10.0, 0.0, 7.0), 0xffff_ffff).expect("ray");
+    h.write_bool(rhit.hit_wall);
+    h.write_f32(rhit.toi);
+    h.write_vec3(rhit.point);
+    h.write_vec3(rhit.normal);
+    h.write_u32(rhit.poly);
+
+    let slid =
+        move_along_surface(&mesh, start_np, Vec3::new(10.0, 0.0, 7.0), 0xffff_ffff).expect("slide");
+    h.write_vec3(slid.pos);
+    h.write_u32(slid.poly);
+
+    // 3. Multi-agent Sim with crossing paths + dynamic rotated obstacle + mid-run snapshot parity.
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&scrim_nav::PLUGIN);
+
+    let setup_sim = |s: &mut scrim_core::Sim| {
+        s.world
+            .try_opaque_mut::<NavMesh>()
+            .expect("nav::mesh")
+            .replace(mesh.clone());
+
+        let pairs = [
+            (Vec3::new(3.0, 0.0, 3.0), Vec3::new(17.0, 0.0, 10.5)),
+            (Vec3::new(17.0, 0.0, 10.5), Vec3::new(3.0, 0.0, 3.0)),
+            (Vec3::new(6.0, 0.0, 14.5), Vec3::new(17.0, 2.4, 14.5)),
+            (Vec3::new(16.0, 0.0, 3.5), Vec3::new(4.0, 0.0, 10.5)),
+        ];
+        for (start, goal) in pairs {
+            let e = s.world.spawn();
+            s.world.insert(e, Transform::from_translation(start));
+            s.world.insert(
+                e,
+                NavAgent::new(0.4, 4.5)
+                    .with_target(goal)
+                    .with_arrival_tolerance(0.3),
+            );
+        }
+
+        let obs = s.world.spawn();
+        s.world.insert(
+            obs,
+            Transform {
+                translation: Vec3::new(10.0, 0.5, 11.2),
+                rotation: quat_from_rotation_y(0.4),
+                scale: Vec3::ONE,
+            },
+        );
+        s.world.insert(obs, NavObstacle::cuboid(0.6, 1.2, 0.8));
+    };
+
+    let mut full = app.build(&Config::default()).expect("full nav sim");
+    setup_sim(&mut full);
+    for _ in 0..160 {
+        full.step().expect("full step");
+        let evs = full.world.try_events::<NavEvent>().expect("nav events");
+        for ev in evs.iter_window() {
+            h.write_u32(ev.agent.index);
+            h.write_u32(ev.agent.generation);
+            h.write_u8(ev.kind as u8);
+            h.write_vec3(ev.target);
+            h.write_u32(ev.path_len);
+            h.write_f32(ev.remaining_distance);
+        }
+    }
+    let full_hash = full.hash().expect("full hash");
+
+    let mut split = app.build(&Config::default()).expect("split nav sim");
+    setup_sim(&mut split);
+    split.steps(80).expect("split half 1");
+    let snap = split.snapshot();
+    let mut restored = app.build(&Config::default()).expect("restored nav sim");
+    restored.restore(&snap).expect("restore nav snapshot");
+    assert_eq!(restored.hash().unwrap(), split.hash().unwrap());
+    restored.steps(80).expect("split half 2");
+    assert_eq!(
+        restored.hash().unwrap(),
+        full_hash,
+        "M5b nav mid-run snapshot/restore diverged from uninterrupted run"
+    );
+
+    h.write_str(&full_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -2365,7 +2548,13 @@ mod tests {
                 .get("m5::physics_deterministic_world_and_snapshot"),
             Some(&0x8d13_89c7_5fed_386f)
         );
-        assert_eq!(report.aggregate_hash, 0xc70e_a850_db40_452d);
+        assert_eq!(
+            report
+                .cases
+                .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
+            Some(&0x9eaf_a32f_5ad7_ad0f)
+        );
+        assert_eq!(report.aggregate_hash, 0xb3d4_e043_bdbc_0cf2);
     }
 
     #[test]

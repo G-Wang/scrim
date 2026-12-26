@@ -5,7 +5,7 @@ This document records the non-negotiable architectural invariants that govern ev
 ## 1. Agent-First Ergonomics
 
 - **Inspectable by CLI and data:** Every registered type, field, range, unit, system access declaration, and resolved schedule must be queryable as structured JSON without parsing Rust source files.
-- **Prescriptive error codes:** Failures emit stable codes (`E-USAGE`, `E-IO`, `E-SCENARIO`, `E-RUNNER`, `E-PATH`, `E-RANGE`, `E-ACCESS`, `E-SCHEDULE`, `E-SNAPSHOT`, `E-DETERMINISM`, `E-INVARIANT`, `E-PHYSICS`, `E-RENDER`, `E-SYSTEM`, `E-MATH`, `E-IP-CHECK`, `W-*`) naming the offending symbol and the valid alternatives.
+- **Prescriptive error codes:** Failures emit stable codes (`E-USAGE`, `E-IO`, `E-SCENARIO`, `E-RUNNER`, `E-PATH`, `E-RANGE`, `E-ACCESS`, `E-SCHEDULE`, `E-SNAPSHOT`, `E-DETERMINISM`, `E-INVARIANT`, `E-PHYSICS`, `E-NAV`, `E-RENDER`, `E-SYSTEM`, `E-MATH`, `E-IP-CHECK`, `W-*`) naming the offending symbol and the valid alternatives.
 - **Fast edit-compile-verify loops:** Keep workspace compile times short, dev builds optimized (`opt-level = 1`, dependencies at `opt-level = 3`), and zero heavy binary assets in the engine repository.
 
 ## 2. Bit-Exact Cross-Architecture Determinism
@@ -17,7 +17,7 @@ This document records the non-negotiable architectural invariants that govern ev
 
 ## 3. Strict `sim` / `view` Isolation
 
-- Simulation crates (`scrim-math`, `scrim-core`, `scrim-physics`, and future domain crates) must compile and pass all tests completely headless with zero GPU, windowing, or audio-device dependencies.
+- Simulation crates (`scrim-math`, `scrim-core`, `scrim-physics`, `scrim-nav`, and future domain crates) must compile and pass all tests completely headless with zero GPU, windowing, or audio-device dependencies.
 - Presentation (`scrim-render`, `scrim-audio`) consumes read-only snapshots/deltas and typed Render IR extracted from the simulation.
 - Multiple `Sim` instances must be able to run concurrently in the same process with zero shared mutable global state.
 
