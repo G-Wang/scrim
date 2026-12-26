@@ -884,7 +884,7 @@ impl StoreInfo {
 }
 
 /// Validates a single lowercase ASCII identifier segment `[a-z_][a-z0-9_]*`.
-fn validate_segment(seg: &str, raw: &str, label: &str) -> Result<(), Error> {
+pub(crate) fn validate_segment(seg: &str, raw: &str, label: &str) -> Result<(), Error> {
     if seg.is_empty() {
         return Err(Error::schedule(format!(
             "{label} `{raw}` contains an empty `::` segment"
@@ -904,7 +904,7 @@ fn validate_segment(seg: &str, raw: &str, label: &str) -> Result<(), Error> {
 }
 
 /// Validates a `::`-delimited namespace or store identifier (no `.`, `[`, `]`, or empty segments).
-fn validate_scoped_name(raw: &str, label: &str) -> Result<(), Error> {
+pub(crate) fn validate_scoped_name(raw: &str, label: &str) -> Result<(), Error> {
     if raw.is_empty() {
         return Err(Error::schedule(format!("{label} must not be empty")));
     }
@@ -940,6 +940,15 @@ pub struct World {
 impl Default for World {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl std::fmt::Debug for World {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("World")
+            .field("stores", &self.stores.len())
+            .field("entities_len", &self.entities.try_borrow().map(|e| e.len()))
+            .finish()
     }
 }
 
@@ -1895,6 +1904,22 @@ impl World {
     /// when calling while store borrows may be live.
     pub fn store_hash(&self, store: usize) -> Option<u64> {
         self.try_store_hash(store).expect("World::store_hash")
+    }
+
+    /// Fallibly returns the binary-encoded byte size of one store (for write-cost diagnostics).
+    pub fn try_store_encoded_len(&self, store: usize) -> Result<Option<usize>, Error> {
+        let Some(s) = self.stores.get(store) else {
+            return Ok(None);
+        };
+        let guard = s.try_borrow().map_err(|_| {
+            Error::access(format!(
+                "store `{}` is already borrowed mutably",
+                self.info[store].name
+            ))
+        })?;
+        let mut buf = Vec::new();
+        guard.put(&mut buf);
+        Ok(Some(buf.len()))
     }
 
     /// Reflected JSON view of a single store for diff diagnostics.

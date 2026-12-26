@@ -10,7 +10,9 @@ repository.workspace = true
 # Headless simulation only: zero GPU, windowing, or audio dependencies.
 [dependencies]
 scrim-math = { version = "0.0.1", path = "../scrim-math" }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = "1"
 
 [lints]
 workspace = true
