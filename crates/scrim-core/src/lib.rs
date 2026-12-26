@@ -1,29 +1,50 @@
 //! Scrim's headless deterministic simulation core.
 //!
 //! Built cleanly in milestones with `#![forbid(unsafe_code)]`, zero GPU or
-//! platform dependencies, and zero mutable process/thread-local globals:
+//! platform dependencies, zero `HashMap`/`HashSet`, and zero mutable
+//! process/thread-local globals:
 //! - **M2.1:** Prescriptive [`Error`] codes, zero-global [`reflect!`] and
 //!   [`reflect_enum!`], typed [`Field`] codecs, bit-exact compile-time range
 //!   checks, DoS-safe binary snapshot encoding, and zero-alloc canonical hashing.
-//! - **M2.2 (present):** Sparse-set [`Column<T>`] + [`Mut`] change stamps +
-//!   O(1)-hint joins ([`join`], [`join_mut`], [`join3`], [`join3_mut`]),
-//!   windowed [`Events<T>`] + unhashed [`EventCursor<T>`], and namespaced
-//!   [`World`] with atomic snapshots and zero-alloc streaming [`World::canonical_hash`].
-//! - **M2.3–M2.4 (upcoming):** TOML schedule DAG, `App`/`Sim`/`Ctx`, snapshots,
-//!   replay/diff, invariants, and `ddmin` shrinkable fuzzing.
+//! - **M2.2:** Sparse-set [`Column<T>`] + [`Mut`] change stamps + O(1)-hint
+//!   joins ([`join`], [`join_mut`], [`join3`], [`join3_mut`]), windowed
+//!   [`Events<T>`] + unhashed [`EventCursor<T>`], and namespaced [`World`] with
+//!   atomic snapshots and streaming [`World::canonical_hash`].
+//! - **M2.3 (present):** Declarative TOML schedule DAG ([`ScheduleFile`],
+//!   [`Overrides`], [`resolve`]) with structural `.spawns()` conflict checks,
+//!   [`App`]/[`Sim`]/[`Ctx`]/[`RngKey`], typed reflected [`Command`]s,
+//!   game-seconds [`Time`]/[`Cooldown`]/`Ctx::every`, core transform hierarchy
+//!   (`Transform` → `core::transforms` → `GlobalTransform`), presentation
+//!   [`Tween`]/[`Tweens`], and TOML input [`Bindings`].
+//! - **M2.4 (upcoming):** Full `Sim` snapshots, replay/diff, invariants, and
+//!   `ddmin` shrinkable fuzzing.
 
 #![forbid(unsafe_code)]
 
+pub mod bindings;
 pub mod column;
+pub mod commands;
 mod const_bound;
+pub mod core_types;
+pub mod ctx;
 pub mod error;
 pub mod events;
 pub mod fields;
 pub mod reflect;
+pub mod schedule;
+pub mod sim;
+pub mod time;
+pub mod tween;
 pub mod world;
 
+pub use bindings::{AxisBind, Bindings, Levels, Sink, names_input};
 pub use column::{Column, Mut, join, join_mut, join3, join3_mut};
+pub use commands::{Command, Received};
 pub use const_bound::{ParsedBound, parse_const_bound};
+pub use core_types::{
+    AttachToBone, BoneOffset, GlobalTransform, Mesh, MeshKind, Name, Parent, Time, Transform,
+};
+pub use ctx::{Ctx, RngKey};
 pub use error::Error;
 pub use events::{
     EventCursor, Events, KEPT_MAX, MAX_EVENT_TIME_S, Sent, TAIL_FLOOR_S, TAIL_MAX_S, Tail,
@@ -33,9 +54,18 @@ pub use reflect::{
     MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, dec_json_depth, has_range,
     parse_value, range_error, set_object, snake_case, take_bytes, unknown_field_error, walk_type,
 };
+pub use schedule::{
+    Access, Entry, MAX_SUBSTEPS, Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve,
+};
 pub use scrim_math;
 pub use scrim_math::glam;
 pub use serde_json::Value;
+pub use sim::{
+    App, Assertion, BIG_RESOURCE_BYTES, Config, InputEvent, Method, Plugin, Sim, WRITE_CHECK_MS,
+    drive_at,
+};
+pub use time::Cooldown;
+pub use tween::{Blend, Tween, Tweens};
 pub use world::{
     Entities, Entity, Kind, LoadFn, NonFiniteHit, OutOfRangeHit, SaveFn, Sel, StoreInfo, World,
     field_json,
