@@ -8,13 +8,15 @@ repository.workspace = true
 description = "Clean typed Rust Render IR, deterministic procedural meshes, headless wgpu PBR renderer, contact sheets, and visual frame invariants for Scrim"
 
 [features]
-default = ["gpu"]
+default = ["gpu", "cli"]
 gpu = ["dep:pollster", "dep:wgpu"]
+cli = ["dep:scrim"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
 png = "0.18"
 pollster = { version = "1.0", optional = true }
+scrim = { version = "0.0.1", path = "../scrim", optional = true }
 scrim-core = { version = "0.0.1", path = "../scrim-core" }
 scrim-math = { version = "0.0.1", path = "../scrim-math" }
 serde = { version = "1", features = ["derive"] }

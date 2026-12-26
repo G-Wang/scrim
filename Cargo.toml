@@ -5,6 +5,7 @@ members = [
     "crates/scrim-core",
     "crates/scrim",
     "crates/scrim-render",
+    "examples/sandbox",
     "xtask",
 ]
 default-members = [
@@ -12,6 +13,7 @@ default-members = [
     "crates/scrim-core",
     "crates/scrim",
     "crates/scrim-render",
+    "examples/sandbox",
     "xtask",
 ]
 exclude = ["examples/outside"]

@@ -8,7 +8,9 @@
 use crate::errors::{
     ERROR_CODES, io_err, parse_cli_value, replace_file, scenario_err, toml_to_json, usage,
 };
-use crate::game::{CmdResult, Host, dir_of, find_runner_for_scenario, load_game};
+use crate::game::{
+    CmdResult, Host, dir_of, find_runner_for_scenario, load_game, load_game_if_present,
+};
 use crate::scenario::{
     LoadedScenario, RunOpts, build_app_and_config, execute_scenario, load_scenario, print_paths,
 };
@@ -27,8 +29,8 @@ use std::path::{Component, Path, PathBuf};
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "help",
-        "scrim help",
-        "List built-in commands, game verbs, and error codes as JSON",
+        "scrim help [--game <game.toml>]",
+        "List built-in commands and game verbs as JSON",
     ),
     (
         "describe",
@@ -100,6 +102,10 @@ pub const API: &[(&str, &str)] = &[
         "scrim_math::{dmath, spatial, rng, hash, stats, colour, bits}",
         "Cross-architecture bit-exact math kernel (`x86_64 == arm64`, `dev == release`)",
     ),
+    (
+        "scrim_render::{Frame, Camera, Material, Primitive, Instance, Renderer, VisualCheck, render_verbs!}",
+        "Typed Rust Render IR, headless Lavapipe/GPU PBR renderer, contact sheets, visual invariants, and clip/inspect/img-diff verbs",
+    ),
 ];
 
 /// Dispatches `args` against `host` (`args` excludes argv[0]).
@@ -119,13 +125,185 @@ pub fn dispatch(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             if let Some(verb) = host.game().verb(other) {
                 return (verb.run)(host, rest);
             }
+            if !other.starts_with('-')
+                && host.game().plugins.is_empty()
+                && host.game().verbs.is_empty()
+                && let Some(delegated) = try_delegate_verb(host, args, rest)?
+            {
+                return Ok(delegated);
+            }
             let mut names: Vec<&str> = COMMANDS.iter().map(|(n, _, _)| *n).collect();
             names.extend(host.game().verbs.iter().map(|v| v.name));
+            let hint = if host.game().plugins.is_empty() && host.game().verbs.is_empty() {
+                " (for game-defined verbs such as `clip`, `inspect`, or `img-diff`, pass `--game <game.toml>` or a scenario `.toml`, or run from a directory containing `game.toml`)"
+            } else {
+                ""
+            };
             Err(usage(format!(
-                "unknown command `{other}`; available commands: {names:?}"
+                "unknown command `{other}`; available commands: {names:?}{hint}"
             )))
         }
     }
+}
+
+/// Flags that take a following value token (excluded from scenario `.toml` discovery
+/// when bare `scrim` delegates custom game verbs).
+fn is_known_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--out"
+            | "--inspect-out"
+            | "--frames-dir"
+            | "--set"
+            | "--set-a"
+            | "--set-b"
+            | "--check"
+            | "--invariant"
+            | "--snapshot"
+            | "--record"
+            | "--record-inputs"
+            | "--out-repro"
+            | "--at"
+            | "--backend"
+            | "--seed"
+            | "--seed-a"
+            | "--seed-b"
+            | "--seeds"
+            | "--start-seed"
+            | "--ticks"
+            | "--frames"
+            | "--width"
+            | "--height"
+            | "--shadow-size"
+            | "--cols"
+            | "--pad"
+            | "--amplify"
+            | "--tolerance"
+            | "--max-mae"
+            | "--min-psnr"
+            | "--max-diff-fraction"
+            | "--plugin"
+            | "--tick-hz"
+            | "--print"
+            | "--scenario"
+            | "--filter"
+            | "--expect-hash"
+            | "--rate"
+            | "--burst"
+            | "--shrink-budget"
+    )
+}
+
+/// When invoked through the bare `scrim` engine binary, discovers a game's
+/// `runner` from `--game <game.toml>`, the first existing positional `.toml`
+/// scenario argument, or `./game.toml` in the working directory, and delegates
+/// custom game verbs (such as `clip`, `inspect`, `img-diff`, or game-defined verbs).
+fn try_delegate_verb(
+    host: &mut Host<'_>,
+    full_args: &[String],
+    rest: &[String],
+) -> Result<Option<Value>, Error> {
+    let mut game_arg: Option<PathBuf> = None;
+    let mut scenario_arg: Option<PathBuf> = None;
+    let mut forwarded: Vec<String> = Vec::with_capacity(full_args.len());
+    if let Some(cmd) = full_args.first() {
+        forwarded.push(cmd.clone());
+    }
+
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            forwarded.push(rest[i].clone());
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a == "--game" {
+            if game_arg.is_some() {
+                return Err(usage("duplicate `--game` flag"));
+            }
+            let val = rest
+                .get(i + 1)
+                .ok_or_else(|| usage("`--game` requires a value"))?;
+            if val.is_empty() {
+                return Err(usage("`--game` path must not be empty"));
+            }
+            game_arg = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(val) = a.strip_prefix("--game=") {
+            if game_arg.is_some() {
+                return Err(usage("duplicate `--game` flag"));
+            }
+            if val.is_empty() {
+                return Err(usage("`--game=` requires a non-empty path"));
+            }
+            game_arg = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') {
+            forwarded.push(rest[i].clone());
+            if is_known_value_flag(a) && i + 1 < rest.len() {
+                forwarded.push(rest[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        forwarded.push(rest[i].clone());
+        let p = Path::new(a);
+        if scenario_arg.is_none()
+            && p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            && let Ok(meta) = std::fs::symlink_metadata(p)
+        {
+            if meta.file_type().is_symlink() {
+                return Err(scenario_err(format!(
+                    "{}: scenario must not be a symlink",
+                    p.display()
+                )));
+            }
+            if meta.file_type().is_file() {
+                scenario_arg = Some(PathBuf::from(a));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(gp) = game_arg {
+        let gf = load_game(&gp)?;
+        let Some(runner) = gf.runner else {
+            let cmd = full_args.first().map_or("", String::as_str);
+            return Err(crate::errors::runner_err(format!(
+                "{}: no `runner` declared in `game.toml`; cannot delegate verb `{cmd}`",
+                gp.display()
+            )));
+        };
+        return host.delegate(&gp, &runner, &forwarded).map(Some);
+    }
+
+    if let Some(sp) = scenario_arg {
+        let sc = load_scenario(&sp)?;
+        if let Some((gp, runner)) =
+            find_runner_for_scenario(&sp, sc.game_toml.as_deref(), &sc.plugins)?
+        {
+            return host.delegate(&gp, &runner, full_args).map(Some);
+        }
+    }
+
+    let cwd_game = Path::new("game.toml");
+    if let Some(gf) = load_game_if_present(cwd_game)?
+        && let Some(runner) = gf.runner
+    {
+        return host.delegate(cwd_game, &runner, full_args).map(Some);
+    }
+
+    Ok(None)
 }
 
 fn next_val<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, Error> {
@@ -194,13 +372,53 @@ fn commands_json(bin_name: &str) -> Vec<Value> {
         .collect()
 }
 
-fn cmd_help(host: &Host<'_>, args: &[String]) -> CmdResult {
-    if !args.is_empty() {
-        return Err(usage(format!(
-            "`help` takes no arguments, got `{}`",
-            args.join(" ")
-        )));
+fn cmd_help(host: &mut Host<'_>, args: &[String]) -> CmdResult {
+    let mut game_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--game" => {
+                if game_path.is_some() {
+                    return Err(usage("duplicate `--game` flag for `help`"));
+                }
+                let val = next_val(args, &mut i, "--game")?;
+                if val.is_empty() {
+                    return Err(usage("`--game` path must not be empty"));
+                }
+                game_path = Some(PathBuf::from(val));
+            }
+            a if a.starts_with("--game=") => {
+                if game_path.is_some() {
+                    return Err(usage("duplicate `--game` flag for `help`"));
+                }
+                let val = a.strip_prefix("--game=").unwrap_or("");
+                if val.is_empty() {
+                    return Err(usage("`--game=` requires a non-empty path"));
+                }
+                game_path = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(usage(format!(
+                    "`help` accepts only optional `--game <game.toml>`, got `{other}`"
+                )));
+            }
+        }
+        i += 1;
     }
+
+    if let Some(gp) = &game_path {
+        let gf = load_game(gp)?;
+        if host.game().plugins.is_empty() && host.game().verbs.is_empty() {
+            let Some(runner) = &gf.runner else {
+                return Err(crate::errors::runner_err(format!(
+                    "{}: no `runner` declared in `game.toml`; cannot delegate `help`",
+                    gp.display()
+                )));
+            };
+            return host.delegate(gp, runner, &["help".to_string()]);
+        }
+    }
+
     let bin = host.game().name;
     let commands = commands_json(bin);
     let verbs: Vec<Value> = host
@@ -234,7 +452,24 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     while i < args.len() {
         match args[i].as_str() {
             "--game" => {
-                game_path = Some(PathBuf::from(next_val(args, &mut i, "--game")?));
+                if game_path.is_some() {
+                    return Err(usage("duplicate `--game` flag for `describe`"));
+                }
+                let val = next_val(args, &mut i, "--game")?;
+                if val.is_empty() {
+                    return Err(usage("`--game` path must not be empty"));
+                }
+                game_path = Some(PathBuf::from(val));
+            }
+            a if a.starts_with("--game=") => {
+                if game_path.is_some() {
+                    return Err(usage("duplicate `--game` flag for `describe`"));
+                }
+                let val = a.strip_prefix("--game=").unwrap_or("");
+                if val.is_empty() {
+                    return Err(usage("`--game=` requires a non-empty path"));
+                }
+                game_path = Some(PathBuf::from(val));
             }
             "--plugin" => {
                 plugins.push(next_val(args, &mut i, "--plugin")?.to_string());
@@ -334,7 +569,8 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             }
         }
         let missing = host.missing_plugins(&req_plugins);
-        if !missing.is_empty()
+        let bare_engine = host.game().plugins.is_empty() && host.game().verbs.is_empty();
+        if (!missing.is_empty() || bare_engine)
             && let Some(runner) = &gf.runner
         {
             let mut forwarded = vec!["describe".to_string()];
@@ -408,6 +644,7 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         "commands".into(),
         Value::Array(commands_json(host.game().name)),
     );
+    out.insert("verbs".into(), Value::Array(verbs));
     out.insert(
         "invariants".into(),
         Value::Array(

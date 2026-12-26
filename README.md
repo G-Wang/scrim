@@ -24,7 +24,7 @@ Scrim is being built cleanly from commit #1 in small, verified milestones:
 | **M1** | `scrim-math`: deterministic math kernel + SIMD/libm clippy bans | 150k-op cross-arch bit-exact digest | Done |
 | **M2** | `scrim-core`: ECS, `reflect!`, TOML schedule DAG, snapshots, replay, invariants, `ddmin` shrinker | Standalone tests + 10k-tick cross-arch fuzz parity | Done |
 | **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
-| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe clip capture + procedural sandbox | Headless visual closed-loop fix in CI without a GPU | In progress (M4.1) |
+| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe clip capture + procedural sandbox | Headless visual closed-loop fix in CI without a GPU | Done |
 | **M5–M6** | Clean-room physics, navmesh, animation, streaming, audio, UI | One crate per milestone with snapshot roundtrip & cross-arch hash gate | Planned |
 
 ## Quickstart
@@ -41,6 +41,11 @@ cargo xtask ip-check
 # Emit canonical determinism hashes for this host architecture and diff two runs
 cargo xtask hash --out hashes.json
 cargo xtask hash-diff hashes.json hashes.json
+
+# Capture a headless 3D contact sheet and verify visual invariants on Lavapipe (no hardware GPU needed)
+cargo run -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
+  --frames 4 --width 320 --height 180 --cols 2 --backend software --out courtyard.png \
+  --check not_blank --check motion --check visible:rover_0:0.5:unclipped --check grounded:rover_0:0.0:0.02
 ```
 
 ## Documentation

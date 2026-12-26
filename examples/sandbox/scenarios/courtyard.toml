@@ -1,0 +1,51 @@
+name = "courtyard"
+doc = "Clean 3D courtyard patrol scenario verifying determinism, domain invariants, and visual checks"
+
+[sim]
+game = "../game.toml"
+seed = 7
+ticks = 120
+record_channels = ["rover[*].pos[0]", "rover[*].pos[1]", "sandbox_telemetry.min_beacon_clearance"]
+
+input = [
+  { tick = 20, press = "boost", hold = 30 },
+  { tick = 45, command = "inspect_order", data = { mode = "Patrol", speed_scale = 1.25 } },
+]
+
+[sim.determinism]
+at = [0, 60, 120]
+rates = [30, 60]
+parallel = [false, true]
+replay = true
+snapshot = true
+
+[[sim.invariant]]
+kind = "no_nan"
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = 0.0
+
+[[sim.invariant]]
+kind = "bounded_entities"
+path = "rover"
+max = 4
+leak = 0
+
+[[sim.invariant]]
+kind = "no_stall"
+when = "rover[*].moving"
+path = "rover[*].pos"
+seconds = 0.25
+moved = 0.1
+
+[[sim.expect]]
+channel = "sandbox_telemetry.min_beacon_clearance"
+stat = "min"
+above = 2.0
+from_tick = 1
+
+[[sim.assert]]
+name = "sandbox::all_rovers_clear_of_beacon"
+params = { min_clearance = 2.5 }

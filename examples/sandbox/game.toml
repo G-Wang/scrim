@@ -1,0 +1,8 @@
+name = "sandbox"
+doc = "Zero-asset 3D deterministic courtyard sandbox with patrolling rovers, custom beacon spire, translucent shield, and visual invariants"
+plugins = ["sandbox"]
+runner = "scrim-sandbox"
+tick_hz = 60
+
+[set]
+"sandbox_config.orbit_speed_scale" = 1.0

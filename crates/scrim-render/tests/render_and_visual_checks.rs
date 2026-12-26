@@ -1447,3 +1447,65 @@ fn lavapipe_sim_extraction_and_unaligned_width_never_perturb_sim_hash() {
     let sky_only = renderer.render(&Frame::default()).expect("render sky only");
     assert!(!sky_only.metrics().is_blank);
 }
+
+#[test]
+fn contact_sheet_dimensions_enforces_max_decode_bytes_preflight() {
+    // 9 frames of 2048x2048 in a 3x3 grid stays under MAX_IMAGE_DIMENSION (16384),
+    // yet exceeds MAX_DECODE_BYTES (128 MiB) -> must fail loudly before GPU init.
+    let err = scrim_render::contact_sheet_dimensions(9, 2048, 2048, 3, 6).unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    // Valid smaller sheet passes cleanly.
+    let (w, h) = scrim_render::contact_sheet_dimensions(4, 320, 180, 2, 6).unwrap();
+    assert_eq!(w, 662);
+    assert_eq!(h, 414);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn lavapipe_primitive_cache_hits_at_capacity_and_evicts_cleanly_on_miss() {
+    use scrim_render::{BackendPref, MAX_CACHED_PRIMITIVES, RenderConfig, Renderer};
+
+    let mut renderer = Renderer::new(RenderConfig {
+        width: 96,
+        height: 64,
+        shadow_size: 128,
+        backend: BackendPref::Software,
+    })
+    .expect("Lavapipe renderer");
+
+    // Fill cache to exact MAX_CACHED_PRIMITIVES (512) distinct primitives.
+    let mut frame_512 = Frame::default();
+    for i in 0..MAX_CACHED_PRIMITIVES {
+        let half = 0.2 + (i as f32) * 0.001;
+        frame_512.instances.push(Instance::new(
+            (i + 1) as u64,
+            format!("box_{i}"),
+            Primitive::cube(half, 0.2, 0.2),
+            Vec3::new(((i % 16) as f32) - 8.0, 0.2, ((i / 16) as f32) - 8.0),
+            Material::matte(0.7, 0.5, 0.3, 0.5),
+        ));
+    }
+    let img_a = renderer
+        .render(&frame_512)
+        .expect("render 512 primitives #1");
+    // Second render of exact same 512 primitives hits cache without evicting and produces identical pixels.
+    let img_b = renderer
+        .render(&frame_512)
+        .expect("render 512 primitives #2");
+    assert_eq!(img_a, img_b);
+
+    // Introducing a 513th distinct primitive triggers safe eviction and renders cleanly.
+    let mut frame_513 = Frame::default();
+    frame_513.instances.push(Instance::new(
+        999,
+        "box_513",
+        Primitive::cube(1.75, 0.75, 0.75),
+        Vec3::new(0.0, 0.75, 0.0),
+        Material::matte(0.85, 0.25, 0.20, 0.4),
+    ));
+    let img_c = renderer
+        .render(&frame_513)
+        .expect("render 513th primitive after eviction");
+    assert!(!img_c.metrics().is_blank);
+    assert_ne!(img_c, img_a);
+}

@@ -1,0 +1,14 @@
+name = "visual_bugs"
+doc = "Planted visual regression scenario (floating rover + beacon overlap) used to prove Scrim visual invariants catch bugs"
+
+[sim]
+game = "../game.toml"
+seed = 7
+ticks = 120
+
+[sim.set]
+"sandbox_config.rover_hover_bug" = true
+"sandbox_config.rover_clip_pillar" = true
+
+[[sim.invariant]]
+kind = "no_nan"

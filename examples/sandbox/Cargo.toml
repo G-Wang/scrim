@@ -1,0 +1,19 @@
+[package]
+name = "scrim-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-asset 3D deterministic courtyard sandbox demonstrating Scrim's Render IR, headless Lavapipe clip capture, and visual invariants"
+
+[dependencies]
+scrim = { path = "../../crates/scrim" }
+scrim-core = { path = "../../crates/scrim-core" }
+scrim-math = { path = "../../crates/scrim-math" }
+scrim-render = { path = "../../crates/scrim-render" }
+serde_json = "1"
+
+[lints]
+workspace = true

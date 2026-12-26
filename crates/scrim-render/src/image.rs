@@ -530,6 +530,62 @@ impl RenderedImage {
     }
 }
 
+/// Validates contact sheet grid parameters and returns the resulting `(width, height)`.
+///
+/// Fails loudly with `E-RENDER` if any dimension overflows or exceeds
+/// [`MAX_IMAGE_DIMENSION`].
+pub fn contact_sheet_dimensions(
+    tile_count: usize,
+    tile_w: u32,
+    tile_h: u32,
+    cols: u32,
+    pad: u32,
+) -> Result<(u32, u32), Error> {
+    if tile_count == 0 {
+        return Err(render_err("contact_sheet requires at least 1 tile"));
+    }
+    let tile_count_u32 = u32::try_from(tile_count)
+        .map_err(|_| render_err("contact_sheet tile count exceeds u32::MAX"))?;
+    if tile_w == 0 || tile_w > MAX_IMAGE_DIMENSION || tile_h == 0 || tile_h > MAX_IMAGE_DIMENSION {
+        return Err(render_err(format!(
+            "contact_sheet tile dimensions {tile_w}x{tile_h} must be in 1..={MAX_IMAGE_DIMENSION}"
+        )));
+    }
+    if cols == 0 {
+        return Err(render_err("contact_sheet `cols` must be >= 1"));
+    }
+    if pad > 64 {
+        return Err(render_err(format!(
+            "contact_sheet `pad` = {pad} must be <= 64"
+        )));
+    }
+    let eff_cols = cols.min(tile_count_u32);
+    let rows = tile_count_u32.div_ceil(eff_cols);
+    let header_h = 16u32;
+    let border = 1u32;
+    let cell_w = tile_w
+        .checked_add(border * 2)
+        .ok_or_else(|| render_err("contact_sheet cell width overflow"))?;
+    let cell_h = tile_h
+        .checked_add(header_h + border * 2)
+        .ok_or_else(|| render_err("contact_sheet cell height overflow"))?;
+    let sheet_w = eff_cols
+        .checked_mul(cell_w)
+        .and_then(|v| v.checked_add(pad.checked_mul(eff_cols + 1)?))
+        .ok_or_else(|| render_err("contact_sheet width overflow"))?;
+    let sheet_h = rows
+        .checked_mul(cell_h)
+        .and_then(|v| v.checked_add(pad.checked_mul(rows + 1)?))
+        .ok_or_else(|| render_err("contact_sheet height overflow"))?;
+    if sheet_w > MAX_IMAGE_DIMENSION || sheet_h > MAX_IMAGE_DIMENSION {
+        return Err(render_err(format!(
+            "contact_sheet dimensions {sheet_w}x{sheet_h} exceed MAX_IMAGE_DIMENSION ({MAX_IMAGE_DIMENSION})"
+        )));
+    }
+    let _ = checked_rgba_len(sheet_w, sheet_h)?;
+    Ok((sheet_w, sheet_h))
+}
+
 /// Composes a grid contact sheet from same-sized labeled [`ContactTile`] frames.
 ///
 /// Each tile gets a dark header caption strip rendered with the deterministic
@@ -542,14 +598,6 @@ pub fn contact_sheet(
     if tiles.is_empty() {
         return Err(render_err("contact_sheet requires at least 1 tile"));
     }
-    if cols == 0 {
-        return Err(render_err("contact_sheet `cols` must be >= 1"));
-    }
-    if pad > 64 {
-        return Err(render_err(format!(
-            "contact_sheet `pad` = {pad} must be <= 64"
-        )));
-    }
     let tile_w = tiles[0].image.width;
     let tile_h = tiles[0].image.height;
     for (i, t) in tiles.iter().enumerate().skip(1) {
@@ -560,26 +608,12 @@ pub fn contact_sheet(
             )));
         }
     }
-
+    let (sheet_w, sheet_h) = contact_sheet_dimensions(tiles.len(), tile_w, tile_h, cols, pad)?;
     let eff_cols = cols.min(tiles.len() as u32);
-    let rows = (tiles.len() as u32).div_ceil(eff_cols);
     let header_h = 16u32;
     let border = 1u32;
-    let cell_w = tile_w
-        .checked_add(border * 2)
-        .ok_or_else(|| render_err("contact_sheet cell width overflow"))?;
-    let cell_h = tile_h
-        .checked_add(header_h + border * 2)
-        .ok_or_else(|| render_err("contact_sheet cell height overflow"))?;
-
-    let sheet_w = eff_cols
-        .checked_mul(cell_w)
-        .and_then(|v| v.checked_add(pad.checked_mul(eff_cols + 1)?))
-        .ok_or_else(|| render_err("contact_sheet width overflow"))?;
-    let sheet_h = rows
-        .checked_mul(cell_h)
-        .and_then(|v| v.checked_add(pad.checked_mul(rows + 1)?))
-        .ok_or_else(|| render_err("contact_sheet height overflow"))?;
+    let cell_w = tile_w + border * 2;
+    let cell_h = tile_h + header_h + border * 2;
 
     let mut sheet = RenderedImage::filled(sheet_w, sheet_h, [18, 22, 28, 255])?;
     let border_col = [56, 66, 82, 255];
