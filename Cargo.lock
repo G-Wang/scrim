@@ -731,11 +731,23 @@ dependencies = [
  "bytemuck",
  "png",
  "pollster",
+ "scrim",
  "scrim-core",
  "scrim-math",
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "scrim-sandbox"
+version = "0.0.1"
+dependencies = [
+ "scrim",
+ "scrim-core",
+ "scrim-math",
+ "scrim-render",
+ "serde_json",
 ]
 
 [[package]]

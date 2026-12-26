@@ -196,7 +196,23 @@ fn merge_overrides(base: &Overrides, overlay: &Overrides) -> Overrides {
 }
 
 /// Parses a scenario TOML file and merges its optional `[sim] game` manifest.
+///
+/// Rejects symlinks and non-regular files with `E-SCENARIO`.
 pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(scenario_err(format!(
+            "{}: scenario must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(scenario_err(format!(
+            "{}: expected a regular file for scenario",
+            path.display()
+        )));
+    }
     let text =
         std::fs::read_to_string(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
     let parsed: ScenarioFile =

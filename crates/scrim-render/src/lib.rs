@@ -23,6 +23,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod image;
 pub mod invariants;
 pub mod ir;
@@ -30,9 +32,19 @@ pub mod mesh;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use scrim as __scrim;
+
+#[cfg(all(feature = "cli", feature = "gpu"))]
+pub use cli::run_clip;
+#[cfg(feature = "cli")]
+pub use cli::{
+    MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, parse_visual_check, run_img_diff, run_inspect,
+};
 pub use image::{
     ContactTile, ImageDiff, ImageMetrics, MAX_DECODE_BYTES, MAX_IMAGE_DIMENSION,
-    MAX_PNG_FILE_BYTES, RenderedImage, contact_sheet,
+    MAX_PNG_FILE_BYTES, RenderedImage, contact_sheet, contact_sheet_dimensions,
 };
 pub use invariants::{
     FrameSample, VisualCheck, VisualCheckResult, all_passed, evaluate_clip_checks,

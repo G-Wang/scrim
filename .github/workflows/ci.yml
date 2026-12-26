@@ -40,10 +40,14 @@ jobs:
           echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Run full workspace verification gate
         run: cargo run --locked --package xtask -- verify
-      - name: Verify scrim-render builds and tests cleanly without GPU feature
+      - name: Verify scrim-render optional feature combinations
         run: |
           cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings
           cargo test -p scrim-render --no-default-features --locked
+          cargo clippy -p scrim-render --no-default-features --features cli --all-targets --locked -- -D warnings
+          cargo test -p scrim-render --no-default-features --features cli --locked
+          cargo clippy -p scrim-render --no-default-features --features gpu --all-targets --locked -- -D warnings
+          cargo test -p scrim-render --no-default-features --features gpu --locked
 
   determinism-cross-arch:
     name: Determinism (${{ matrix.arch }})
@@ -145,3 +149,72 @@ jobs:
         run: cargo test --manifest-path examples/outside/Cargo.toml --locked
       - name: Verify bare scrim runner delegation on examples/outside
         run: cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml
+
+  visual-smoke:
+    name: Headless visual closed-loop smoke (Lavapipe)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Lavapipe software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers jq
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.json' -o -name 'lvp_icd.*.json' \) | sort | head -n 1)"
+          test -n "$ICD"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
+      - name: Capture clean courtyard clip, verify all visual checks, and assert bit-exact repeat
+        run: |
+          mkdir -p visual-smoke
+          cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
+            --frames 4 --width 320 --height 180 --cols 2 --backend software \
+            --out visual-smoke/courtyard-sheet-a.png \
+            --inspect-out visual-smoke/courtyard-inspect.json \
+            --check not_blank \
+            --check motion \
+            --check visible:rover_0:0.5:unclipped \
+            --check visible:rover_1:0.25:unclipped \
+            --check visible:beacon_pillar:0.5:unclipped \
+            --check grounded:rover*:0.0:0.02 \
+            --check no_overlap:rover_0:beacon_pillar:0.1 \
+            --check no_overlap:rover_0:rover_1:0.1 \
+            --check no_overlap:rover_0:energy_shield:0.1 > visual-smoke/clip-report.json
+          jq -e '.ok == true and (.frames | length) == 4 and (.checks | length) == 9' visual-smoke/clip-report.json
+          cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
+            --frames 4 --width 320 --height 180 --cols 2 --backend software \
+            --out visual-smoke/courtyard-sheet-b.png > /dev/null
+          cargo run --locked -p scrim-sandbox -- img-diff \
+            visual-smoke/courtyard-sheet-a.png visual-smoke/courtyard-sheet-b.png \
+            --exact > visual-smoke/img-diff-exact.json
+          jq -e '.ok == true and .exact_match == true and .diff_pixels == 0' visual-smoke/img-diff-exact.json
+      - name: Verify planted visual bugs fail loudly while still saving contact sheet
+        run: |
+          set +e
+          cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/visual_bugs.toml \
+            --at 0,60 --width 240 --height 135 --backend software \
+            --out visual-smoke/bugs-sheet.png \
+            --check grounded:rover_0:0.0:0.05 \
+            --check no_overlap:rover_0:beacon_pillar:0.0 > visual-smoke/bugs-report.json
+          STATUS=$?
+          set -e
+          test "$STATUS" -ne 0
+          test -s visual-smoke/bugs-sheet.png
+          jq -e '.ok == false and .code == "E-INVARIANT" and (.checks | length) == 2 and all(.checks[]; .passed == false)' visual-smoke/bugs-report.json
+      - name: Verify bare scrim binary delegates visual inspect verb
+        run: |
+          cargo run --locked -p scrim -- inspect examples/sandbox/scenarios/courtyard.toml --at 60 > visual-smoke/delegated-inspect.json
+          jq -e '.ok == true and .tick == 60' visual-smoke/delegated-inspect.json
+      - name: Upload visual smoke contact sheets and inspect reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-smoke-artifacts
+          path: |
+            visual-smoke/courtyard-sheet-a.png
+            visual-smoke/bugs-sheet.png
+            visual-smoke/courtyard-inspect.json
+            visual-smoke/clip-report.json
+          if-no-files-found: warn
+          retention-days: 7

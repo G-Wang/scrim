@@ -1,9 +1,9 @@
 ---
 name: scrim
-description: Build, inspect, test, diff, replay, and fuzz bit-exact cross-architecture deterministic Rust simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`).
+description: Build, inspect, test, diff, replay, fuzz, and headlessly render & visually verify bit-exact cross-architecture deterministic Rust 3D simulations using the Scrim engine (`scrim`, `scrim-core`, `scrim-math`, `scrim-render`).
 ---
 
-# Scrim — Agent Skill (v1)
+# Scrim — Agent Skill (v2)
 
 Scrim is a bit-exact, cross-architecture (`x86_64 == arm64`, `dev == release`) deterministic simulation engine in Rust designed for coding agents.
 
@@ -44,6 +44,7 @@ publish = false
 scrim = { path = "/path/to/scrim/crates/scrim" }
 scrim-core = { path = "/path/to/scrim/crates/scrim-core" }
 scrim-math = { path = "/path/to/scrim/crates/scrim-math" }
+scrim-render = { path = "/path/to/scrim/crates/scrim-render" } # Optional: 3D Render IR, headless PBR clip capture, visual invariants
 serde_json = "1"
 
 [lints.clippy]
@@ -325,11 +326,12 @@ params = { min = 150 }
 
 ## 5. CLI Verification Workflow
 
-Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` binary (which automatically reads `game.toml`'s `runner` and delegates!):
+Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` binary (`cargo install --path /path/to/scrim/crates/scrim` or `cargo run --manifest-path /path/to/scrim/Cargo.toml -p scrim -- ...`), which automatically reads `game.toml`'s `runner` and delegates!
 
 | Command | Purpose |
 | --- | --- |
-| `my-sim describe --game game.toml` | Full JSON schema + `game_file` metadata (`tick_hz`, `[set]`, `runner`), `components`, `resources`, `events`, `opaque`, `actions`, `commands`, `systems`, `schedule`, `invariants`, `errors` |
+| `my-sim help [--game game.toml]` | List built-in commands and game-defined `verbs` (`scrim help --game game.toml` delegates to the game's runner) |
+| `my-sim describe --game game.toml` | Full JSON schema + `game_file` metadata (`tick_hz`, `[set]`, `runner`), top-level `verbs`, `components`, `resources`, `events`, `opaque`, `actions`, `commands`, `systems`, `schedule`, `invariants`, `errors` |
 | `my-sim describe api` | Stable public Rust API reference |
 | `my-sim describe invariants` | Built-in invariant catalog + parameter lists |
 | `my-sim describe errors` | Machine-readable catalog of all `E-*` error codes |
@@ -343,12 +345,136 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 
 You can also invoke every command in-process in Rust tests via `scrim::exec(&GAME, &args)` with zero global state.
 
-## 6. Error Code Recovery Table
+## 6. Visual Verification & 3D Rendering (`scrim-render`)
+
+Scrim enforces a strict `sim -> view` boundary: rendering takes an immutable `&Sim` and produces a strongly-typed Rust [`Frame`] (never mutating simulation state or `Sim::hash()`).
+
+> **Build-speed tip:** The first cold compile of a standalone workspace linking `scrim-render` (`wgpu`/`naga`/`ash` at `opt-level = 3`) takes ~2 minutes; subsequent incremental builds and Lavapipe clip captures take ~1 second. Sharing `CARGO_TARGET_DIR` across standalone workspaces eliminates repeat cold builds.
+
+### 6.1 Pure Read-Only Scene Extractor (`ExtractFn`) & `render_verbs!`
+
+Implement `fn(&Sim) -> Result<Frame, Error>` and wire `clip`, `inspect`, and `img-diff` into `Game::verbs` in one line (zero global state):
+
+```rust
+use scrim::Verb;
+use scrim_core::{Error, Sim};
+use scrim_core::glam::{Vec2, Vec3};
+use scrim_math::spatial;
+use scrim_render::{
+    Camera, DirectionalLight, Environment, Frame, Instance, Material, PointLight, Primitive,
+};
+
+pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
+    let mut frame = Frame::from_sim(sim)?; // Copies sim.tick() and sim.try_elapsed()?
+    let agents = sim.world.try_column::<Agent>()?;
+
+    frame.camera = Camera {
+        eye: Vec3::new(0.0, 9.5, 16.0),
+        target: Vec3::new(0.0, 1.0, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 48.0,
+        near: 0.1,
+        far: 200.0,
+    };
+    frame.environment = Environment::default();
+    frame.sun = DirectionalLight::default();
+    frame.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 4.0, 0.0),
+        color: [0.2, 0.9, 1.0],
+        intensity: 2.5,
+        range: 16.0,
+    });
+
+    // Checkerboard ground plane at y = 0.0 (checker_scale > 0 enables procedural world-XZ checker).
+    frame.instances.push(
+        Instance::new(
+            1,
+            "ground",
+            Primitive::Plane { half_extents: Vec2::new(12.0, 12.0), subdivisions: 2 },
+            Vec3::ZERO,
+            Material {
+                albedo: [0.36, 0.39, 0.43, 1.0],
+                metallic: 0.04,
+                roughness: 0.82,
+                emissive: [0.0; 3],
+                checker_scale: 0.5,
+            },
+        )
+        .with_cast_shadow(false),
+    );
+
+    // Grounded actor: Primitive::cube(hx, hy, hz) centered at y = ground_y + hy gives exact min.y = ground_y.
+    for (idx, (_e, a)) in agents.iter().enumerate() {
+        frame.instances.push(
+            Instance::new(
+                100 + idx as u64,
+                format!("rover_{idx}"),
+                Primitive::cube(0.7, 0.4, 0.9),
+                Vec3::new(a.pos.x, 0.4, a.pos.y),
+                Material::matte(0.86, 0.30, 0.16, 0.42),
+            )
+            .with_rotation(spatial::quat_from_yaw(0.0)),
+        );
+    }
+    Ok(frame)
+}
+
+pub static VERBS: &[Verb] = scrim_render::render_verbs!(extract_scene);
+```
+
+**Render IR Essentials:**
+- **Primitives:** `Primitive::cube(hx, hy, hz)`, `Primitive::sphere(r)`, `Primitive::cylinder(r, half_h)`, `Primitive::capsule(r, half_h)`, `Primitive::plane(hx, hz)`, or `Primitive::Custom("name".into())` referencing `frame.custom_meshes.insert("name".into(), MeshData { vertices, indices })` (counter-clockwise outward winding, `Vertex::new(pos, normal, uv)`).
+- **Materials:** `Material::matte(r, g, b, roughness)`, `Material::metal(r, g, b, roughness)`, `Material::emissive(r, g, b, strength)`, or struct literal (translucent when `albedo[3] < 1.0` — rendered back-to-front after opaques with depth write disabled; set `.with_cast_shadow(false)` on floors and glass panels).
+- **Label selector matching:** Visual check `<label>` selectors match **exact** instance labels unless they end with a trailing `*` prefix wildcard (`grounded:rover*:0.0` matches `rover_0`, `rover_1`, whereas `grounded:rover:0.0` matches only exact label `"rover"`). Give elevated child attachments distinct prefixes (e.g. `turret_0`, `visor_0`) so `grounded:rover*:0.0` targets only grounded hulls.
+- **CPU-only builds:** `scrim-render` supports `default-features = false` (Render IR, `ir_hash`, projection, PNG/contact-sheet, invariants) and `features = ["cli"]` (`inspect` and `img-diff` without GPU/wgpu); default features are `["gpu", "cli"]`.
+
+### 6.2 Visual CLI Verbs (`inspect`, `clip`, `img-diff`)
+
+All three verbs run through `<game-bin>` OR through bare `scrim` (which delegates via the scenario's `game.toml`, `./game.toml` in the current directory, or `--game <game.toml>`):
+
+| Command | Purpose |
+| --- | --- |
+| `my-sim inspect <scenario.toml> [--at N] [--seed N] [--set path=val]... [--width W] [--height H] [--out inspect.json]` | **CPU-only (instant):** steps to tick `N`, verifies extractor never perturbs `Sim::hash()` and returns `frame.tick == N`, and emits `sim_hash`, `ir_hash`, camera, `scene_aabb`, and per-instance `world_aabb`, `on_screen`, `clipped`, `screen_bbox`, `coverage_pct`. |
+| `my-sim clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N \| --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto\|hardware\|software] [--check SPEC]...` | Renders a headless multi-frame PBR clip (`--backend software` selects Mesa Lavapipe with zero hardware GPU), writes labeled contact sheet / individual PNGs / inspect JSON **even when visual checks fail**, and evaluates all `--check` invariants (each `checks[]` entry includes its exact CLI `"spec"`). |
+| `my-sim img-diff <a.png> <b.png> [--out heatmap.png] [--amplify 1..=32] [--tolerance 0..=255] [--max-mae 0..=1] [--min-psnr >=0] [--max-diff-fraction 0..=1] [--exact] [--game game.toml]` | Compares two PNG renders, emits `exact_match`, `max_channel_diff`, `mean_abs_error`, `rmse`, `psnr_db`, `diff_pixels`, `diff_fraction` (`--tolerance` thresholds per-channel diffs for `diff_pixels`/`diff_fraction` only), writes an optional amplified diff heatmap PNG, and enforces thresholds (exit `1`, `E-INVARIANT` on failure). Works identically on `<game-bin>` and bare `scrim` (auto-discovers `./game.toml` or accepts `--game <game.toml>`). |
+
+### 6.3 `--check <SPEC>` Visual Invariant Grammar
+
+Every check fails loudly on zero samples or zero matched instances (`"ok": false, "code": "E-INVARIANT"`). Selectors (`<label>`) match exact labels, or prefix-match when ending with `*` (e.g. `rover*`):
+
+- `not_blank` or `not_blank:<min_luma_std>,<min_mean_luma>` — rejects solid-color / all-black frames.
+- `motion` or `motion:<min_diff_fraction>,<min_mean_abs_error>` — requires visible pixel change across consecutive clip frames (needs at least 2 frames).
+- `visible:<label>` or `visible:<label>:<min_coverage_pct>` or `visible:<label>:<min_coverage_pct>:unclipped` (or `:clipped_ok`) — asserts matched instances project on-screen with at least `<min_coverage_pct>`% viewport coverage (and optionally zero edge/near-plane clipping).
+- `grounded:<label>:<ground_y>[:<max_gap>[:<max_penetration>]]` — asserts `world_aabb.min.y` rests on `<ground_y>` within `[ground_y - max_penetration, ground_y + max_gap]` (default `0.05` m; catches floating and sinking).
+- `no_overlap:<label_a>:<label_b>[:<margin>]` — asserts distinct matched instances have non-overlapping world AABBs expanded by `<margin>` (catches clipping/interpenetration; supports prefix wildcards such as `no_overlap:rover*:rover*:0.1`).
+
+### 6.4 Agent Visual Closed-Loop Workflow
+
+1. **Triage geometry on CPU first (`inspect`):**
+   ```bash
+   my-sim inspect scenarios/courtyard.toml --at 0
+   ```
+   Check `world_aabb.min[1]` (grounding), `on_screen` / `clipped` / `coverage_pct` (camera framing), and `ir_hash`.
+2. **Capture contact sheet & machine-check visual invariants (`clip`):**
+   ```bash
+   my-sim clip scenarios/courtyard.toml \
+     --frames 4 --width 320 --height 180 --cols 2 --backend software \
+     --out before.png --inspect-out inspect.json \
+     --check not_blank --check motion \
+     --check visible:rover_0:0.5:unclipped \
+     --check grounded:rover_0:0.0:0.02 \
+     --check no_overlap:rover_0:beacon_pillar:0.1
+   ```
+   If any check fails, inspect the exact `first_failed_tick` + `detail` JSON AND open `before.png` (saved even on failure).
+3. **Fix Rust sim or extractor code, re-clip, and diff:**
+   Re-run `clip ... --out after.png --check ...` until `"ok": true`, run `my-sim img-diff before.png after.png --out diff.png` to confirm the exact visual delta, and run `my-sim test scenarios/` to prove simulation determinism and domain invariants stay green.
+
+## 7. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
 | --- | --- |
 | `E-USAGE` | Unknown flag or malformed CLI arg — check `my-sim help` (unknown flags are always rejected, never ignored) |
-| `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, or recording — verify path and permissions |
+| `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, PNG, or recording — verify path and permissions |
 | `E-SCENARIO` | Bad TOML key (`deny_unknown_fields`), missing plugin, invalid `tick_hz`, 0 fuzz targets/ticks, or vacuous `[sim.determinism]` |
 | `E-RUNNER` | Delegated `runner` missing, failed to build, symlink-escaped game dir, or looped (`SCRIM_DELEGATE_DEPTH`) |
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
@@ -356,8 +482,9 @@ You can also invoke every command in-process in Rust tests via `scrim::exec(&GAM
 | `E-ACCESS` | System accessed a store not declared in `.reads::<T>()` / `.writes::<T>()` / `.reads_opaque::<T>()` / `.writes_opaque::<T>()` / `.emits::<T>()` / `.spawns()` |
 | `E-SCHEDULE` | Unknown system in schedule, dependency cycle, or parallel read/write/spawn conflict — add `after = [...]` or fix access |
 | `E-SNAPSHOT` | Truncated/corrupt/mismatched snapshot or `DecodeLimits` exceeded |
-| `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, or `diff` — inspect `first`, `first_world_diff`, and `sections` |
-| `E-INVARIANT` | Invariant, detector, expect, assertion, or fuzz check failed (check `samples == 0` and `why` for vacuous checks) |
+| `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, `diff`, or a render extractor perturbed `Sim::hash()` — inspect `first`, `first_world_diff`, and `sections` |
+| `E-INVARIANT` | Invariant, detector, expect, assertion, fuzz check, visual `--check`, or `img-diff` threshold failed (check `samples == 0`, `first_failed_tick`, and `detail` / `why`) |
+| `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |
 | `E-IP-CHECK` | Clean-room / IP scanner detected forbidden reference tokens, markers, or symlinks |

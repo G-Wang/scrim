@@ -819,6 +819,17 @@ pub struct ProjectedInstance {
 }
 
 impl Frame {
+    /// Creates a new [`Frame`] populated with `sim`'s current tick and elapsed
+    /// game seconds (`sim.tick()`, `sim.try_elapsed()?`) and default camera,
+    /// environment, and directional sunlight.
+    pub fn from_sim(sim: &Sim) -> Result<Self, Error> {
+        Ok(Self {
+            tick: sim.tick(),
+            elapsed_s: sim.try_elapsed()?,
+            ..Self::default()
+        })
+    }
+
     /// Validates every camera, light, environment, custom mesh, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {

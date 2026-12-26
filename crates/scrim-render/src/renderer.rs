@@ -579,9 +579,15 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // Evict stale primitive cache entries if full before preparing this frame.
+        // Evict stale primitive cache entries only when full AND this frame needs a new primitive.
         if self.primitive_cache.len() >= MAX_CACHED_PRIMITIVES {
-            self.primitive_cache.clear();
+            let has_miss = frame.instances.iter().any(|inst| {
+                !matches!(inst.mesh, Primitive::Custom(_))
+                    && !self.primitive_cache.contains_key(&inst.mesh.cache_key())
+            });
+            if has_miss {
+                self.primitive_cache.clear();
+            }
         }
 
         // Upload ONLY custom meshes actually referenced by at least one instance,
