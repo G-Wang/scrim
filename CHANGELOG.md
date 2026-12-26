@@ -4,7 +4,18 @@ All notable changes to Scrim are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-`1.0` alpha releases may contain breaking API changes).
 
-## [0.1.0-alpha.1] - Unreleased
+## [Unreleased]
+
+### Added
+- **Clean-Room Deterministic 3D Physics (`scrim-physics`):**
+  - Reflected ECS components, resources, and events (`RigidBody`, `BodyKind`, `Collider`, `ShapeKind`, `CharacterController`, `PhysicsConfig`, `PhysicsTelemetry`, `ContactEvent`) inspectable via `scrim describe`, overridable via `[sim.set]`, and bit-exact across `Sim::try_snapshot()` / `Sim::restore()`.
+  - Exact narrowphase solvers for all 6 Sphere / Oriented Box (3D SAT with Sutherland–Hodgman face clipping and closest-edge contacts) / Capsule (exact exterior & interior box depth) pairs plus cancellation-safe analytic `ray_sphere`, `ray_box`, and `ray_capsule` intersections.
+  - Sorted X-axis Sweep-and-Prune broadphase, substepped Projected Gauss–Seidel sequential-impulse linear/translational rigid-body solver (restitution, Coulomb friction, Baumgarte stabilization, kinematic bodies, sensor triggers, layer/mask filtering, optional analytic `floor_y`, true post-step penetration telemetry), and swept `CharacterController` (anti-tunneling linear sweeps, collide-and-slide along walls/ramps/overhangs, slope limits, curb/stair step-up, jump, ceiling stop, swept sensor detection).
+  - Read-only spatial queries (`raycast_world`, `overlap_aabb`, `overlap_sphere`), `E-PHYSICS` error catalog entry, built-in physics assertions (`physics::max_penetration`, `physics::all_grounded`), and `m5::physics_deterministic_world_and_snapshot` cross-architecture determinism gate.
+- **Optional Warm Vast.ai GPU Rendering Helper (`scripts/vast_gpu.py`, `docs/GPU_WORKFLOW.md`):**
+  - On-demand hardware Vulkan rendering lifecycle helper (`offers`, `up`, `status`, `render`, `down`) with isolated instance-receipt safety, secret-excluding `rsync`, and offline unit tests in CI.
+
+## [0.1.0-alpha.1] - 2026-12-26
 
 ### Added
 - **Workspace & Verification Foundation (`xtask`, `.devcontainer/`, CI):**

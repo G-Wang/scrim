@@ -725,6 +725,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-physics"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "scrim-core",
+ "scrim-math",
+ "serde_json",
+]
+
+[[package]]
 name = "scrim-render"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1299,6 +1308,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "scrim-core",
  "scrim-math",
+ "scrim-physics",
  "scrim-render",
  "serde_json",
 ]

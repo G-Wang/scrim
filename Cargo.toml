@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/scrim-math",
     "crates/scrim-core",
+    "crates/scrim-physics",
     "crates/scrim",
     "crates/scrim-render",
     "examples/sandbox",
@@ -11,6 +12,7 @@ members = [
 default-members = [
     "crates/scrim-math",
     "crates/scrim-core",
+    "crates/scrim-physics",
     "crates/scrim",
     "crates/scrim-render",
     "examples/sandbox",

@@ -491,6 +491,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m4::render_ir_projection_and_hash".to_string(),
         case_m4_render_ir_projection_and_hash(),
     );
+    cases.insert(
+        "m5::physics_deterministic_world_and_snapshot".to_string(),
+        case_m5_physics_deterministic_world_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1854,6 +1858,280 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises `scrim-physics` cross-architecture determinism across rigid bodies
+/// (Sphere, Box, Capsule), rotated OBB ramp, kinematic platform, sensor trigger,
+/// swept character controller (curb step-up, wall slide, jump), spatial queries
+/// (`raycast_world`, `overlap_aabb`, `overlap_sphere`), and mid-run snapshot/restore parity.
+fn case_m5_physics_deterministic_world_and_snapshot() -> u64 {
+    use scrim_physics::{
+        Aabb3, CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry,
+        RigidBody, overlap_aabb, overlap_sphere, raycast_world,
+    };
+
+    fn setup_world(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        {
+            let mut cfg = ctx.res_mut::<PhysicsConfig>()?;
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 2;
+            cfg.solver_iterations = 6;
+        }
+
+        // Rotated OBB ramp
+        let ramp = ctx.spawn()?;
+        ctx.insert(
+            ramp,
+            Transform {
+                translation: Vec3::new(-3.0, 0.7, 0.0),
+                rotation: quat_from_rotation_z(-0.28),
+                scale: Vec3::ONE,
+            },
+        )?;
+        ctx.insert(ramp, RigidBody::static_body().with_friction(0.3))?;
+        ctx.insert(ramp, Collider::cuboid(2.2, 0.15, 1.5))?;
+
+        // Climbable curb (0.24 m <= default step_height 0.35 m)
+        let curb = ctx.spawn()?;
+        ctx.insert(curb, Transform::from_translation(Vec3::new(2.2, 0.12, 0.0)))?;
+        ctx.insert(curb, Collider::cuboid(1.0, 0.12, 2.0))?;
+
+        // Angled wall for character collide-and-slide
+        let wall = ctx.spawn()?;
+        ctx.insert(
+            wall,
+            Transform {
+                translation: Vec3::new(3.8, 1.0, 0.5),
+                rotation: quat_from_rotation_y(0.45),
+                scale: Vec3::ONE,
+            },
+        )?;
+        ctx.insert(wall, Collider::cuboid(0.25, 1.0, 2.5))?;
+
+        // Sensor trigger zone
+        let sensor = ctx.spawn()?;
+        ctx.insert(
+            sensor,
+            Transform::from_translation(Vec3::new(1.5, 0.6, 0.0)),
+        )?;
+        ctx.insert(sensor, Collider::cuboid(0.6, 0.6, 1.5).as_sensor())?;
+
+        // Dynamic bouncing sphere dropping onto the rotated ramp
+        let ball = ctx.spawn()?;
+        ctx.insert(ball, Transform::from_translation(Vec3::new(-3.4, 3.0, 0.1)))?;
+        ctx.insert(
+            ball,
+            RigidBody::dynamic(1.5)
+                .with_restitution(0.65)
+                .with_friction(0.35),
+        )?;
+        ctx.insert(ball, Collider::sphere(0.35))?;
+
+        // Dynamic box & capsule stack
+        let crate_a = ctx.spawn()?;
+        ctx.insert(
+            crate_a,
+            Transform::from_translation(Vec3::new(-1.0, 1.2, -0.5)),
+        )?;
+        ctx.insert(crate_a, RigidBody::dynamic(2.0).with_friction(0.6))?;
+        ctx.insert(crate_a, Collider::cuboid(0.4, 0.4, 0.4))?;
+
+        let cap = ctx.spawn()?;
+        ctx.insert(
+            cap,
+            Transform {
+                translation: Vec3::new(-0.9, 2.6, -0.45),
+                rotation: quat_from_rotation_x(0.2),
+                scale: Vec3::ONE,
+            },
+        )?;
+        ctx.insert(
+            cap,
+            RigidBody::dynamic(1.2)
+                .with_restitution(0.3)
+                .with_friction(0.5),
+        )?;
+        ctx.insert(cap, Collider::capsule(0.25, 0.35))?;
+
+        // Kinematic pusher sweeping across +Z
+        let pusher = ctx.spawn()?;
+        ctx.insert(
+            pusher,
+            Transform::from_translation(Vec3::new(-1.0, 0.4, -2.0)),
+        )?;
+        ctx.insert(
+            pusher,
+            RigidBody::kinematic().with_velocity(Vec3::new(0.0, 0.0, 1.6)),
+        )?;
+        ctx.insert(pusher, Collider::cuboid(0.5, 0.4, 0.25))?;
+
+        // Swept capsule character controller walking onto the curb, sliding, and jumping
+        let hero = ctx.spawn()?;
+        ctx.insert(hero, Transform::from_translation(Vec3::new(0.3, 0.85, 0.0)))?;
+        ctx.insert(hero, Collider::capsule(0.3, 0.5))?;
+        ctx.insert(
+            hero,
+            CharacterController {
+                desired_velocity: Vec3::new(2.8, 0.0, 0.2),
+                step_height: 0.35,
+                max_slope_deg: 45.0,
+                ..CharacterController::default()
+            },
+        )?;
+
+        Ok(())
+    }
+
+    fn drive_hero(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let tick = ctx.tick();
+        let mut controllers = ctx.write::<CharacterController>()?;
+        for (_e, mut cc) in controllers.iter_mut() {
+            if tick == 45 {
+                cc.request_jump(5.5);
+            }
+            if tick >= 75 {
+                cc.desired_velocity = Vec3::new(1.5, 0.0, -1.8);
+            }
+        }
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&scrim_physics::PLUGIN);
+    app.system("m5::setup", setup_world)
+        .writes::<PhysicsConfig>()
+        .writes::<Transform>()
+        .writes::<RigidBody>()
+        .writes::<Collider>()
+        .writes::<CharacterController>();
+    app.system("m5::drive_hero", drive_hero)
+        .writes::<CharacterController>();
+    app.schedule(
+        r#"
+        startup = ["m5::setup"]
+        [[tick]]
+        name = "m5::drive_hero"
+        before = ["physics::step"]
+        "#,
+    )
+    .expect("m5 physics schedule");
+
+    let cfg = Config {
+        seed: 0x5343_5249_4d5f_4d35,
+        ..Config::default()
+    };
+    let mut sim = app.build(&cfg).expect("m5 sim");
+
+    let mut h = Fnv1a64::new();
+    let mut mid_snap: Option<Vec<u8>> = None;
+    for t in 0..120u64 {
+        sim.step().expect("m5 physics step");
+        if t == 59 {
+            mid_snap = Some(sim.try_snapshot().expect("m5 snapshot"));
+        }
+        if t % 15 == 14 {
+            h.write_str(&sim.hash().expect("m5 sim hash"));
+            let tel = sim
+                .world
+                .try_resource::<PhysicsTelemetry>()
+                .expect("telemetry");
+            h.write_u64(tel.steps);
+            h.write_u32(tel.contact_count);
+            h.write_f32(tel.max_penetration);
+            let evs = sim.world.try_events::<ContactEvent>().expect("contacts");
+            for ev in evs.iter_window() {
+                h.write_u32(ev.a.index);
+                h.write_u32(ev.a.generation);
+                h.write_u8(u8::from(ev.b.is_some()));
+                if let Some(b) = ev.b {
+                    h.write_u32(b.index);
+                    h.write_u32(b.generation);
+                }
+                h.write_vec3(ev.normal);
+                h.write_vec3(ev.point);
+                h.write_f32(ev.depth);
+                h.write_f32(ev.normal_impulse);
+                h.write_u8(u8::from(ev.sensor));
+            }
+        }
+    }
+
+    // Verify mid-run snapshot -> restore produces bit-exact final Sim::hash().
+    let mut restored = app
+        .build(&Config {
+            seed: 999,
+            ..Config::default()
+        })
+        .expect("restored sim");
+    restored
+        .restore(mid_snap.as_deref().expect("mid snapshot"))
+        .expect("restore m5 snapshot");
+    for _ in 60..120u64 {
+        restored.step().expect("restored step");
+    }
+    let final_hash = sim.hash().expect("final m5 hash");
+    assert_eq!(
+        final_hash,
+        restored.hash().expect("restored m5 hash"),
+        "M5 physics snapshot/restore diverged"
+    );
+
+    // Deterministic spatial queries on final world state.
+    let ray_hits = [
+        raycast_world(
+            &sim.world,
+            Vec3::new(-5.0, 2.0, 0.0),
+            Vec3::new(1.0, -0.3, 0.0),
+            20.0,
+            0xffff_ffff,
+            false,
+        )
+        .expect("ray 1"),
+        raycast_world(
+            &sim.world,
+            Vec3::new(0.0, 0.5, -4.0),
+            Vec3::new(0.4, 0.0, 1.0),
+            20.0,
+            0xffff_ffff,
+            true,
+        )
+        .expect("ray 2"),
+    ];
+    for hit in ray_hits {
+        h.write_u8(u8::from(hit.is_some()));
+        if let Some(rh) = hit {
+            h.write_u32(rh.entity.index);
+            h.write_f32(rh.toi);
+            h.write_vec3(rh.point);
+            h.write_vec3(rh.normal);
+        }
+    }
+
+    let box_hits = overlap_aabb(
+        &sim.world,
+        Aabb3 {
+            min: Vec3::new(-4.0, -0.5, -2.0),
+            max: Vec3::new(4.0, 3.0, 2.0),
+        },
+        0xffff_ffff,
+        true,
+    )
+    .expect("overlap_aabb");
+    h.write_u64(box_hits.len() as u64);
+    for e in box_hits {
+        h.write_u32(e.index);
+    }
+
+    let sph_hits = overlap_sphere(&sim.world, Vec3::new(1.5, 0.6, 0.0), 1.8, 0xffff_ffff, true)
+        .expect("overlap_sphere");
+    h.write_u64(sph_hits.len() as u64);
+    for e in sph_hits {
+        h.write_u32(e.index);
+    }
+
+    h.write_str(&final_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -2035,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_m0_m1_m2_m4_digests_are_stable() {
+    fn golden_m0_m1_m2_m4_m5_digests_are_stable() {
         let report = run_suite().unwrap();
         assert_eq!(
             report.cases.get("m0::fnv1a_le_u64"),
@@ -2081,7 +2359,13 @@ mod tests {
             report.cases.get("m4::render_ir_projection_and_hash"),
             Some(&0x7c50_5079_cb09_9607)
         );
-        assert_eq!(report.aggregate_hash, 0x6170_1cbc_d6d8_08e5);
+        assert_eq!(
+            report
+                .cases
+                .get("m5::physics_deterministic_world_and_snapshot"),
+            Some(&0x8d13_89c7_5fed_386f)
+        );
+        assert_eq!(report.aggregate_hash, 0xc70e_a850_db40_452d);
     }
 
     #[test]

@@ -61,6 +61,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic math domain error or invalid numeric invariant violation",
     ),
     (
+        "E-PHYSICS",
+        "Deterministic physics validation error: non-finite pose/config, missing Transform/Collider, or invalid body/controller combination",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),

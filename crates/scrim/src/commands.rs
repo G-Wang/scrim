@@ -103,6 +103,10 @@ pub const API: &[(&str, &str)] = &[
         "Cross-architecture bit-exact math kernel (`x86_64 == arm64`, `dev == release`)",
     ),
     (
+        "scrim_physics::{PLUGIN, RigidBody, Collider, CharacterController, PhysicsConfig, PhysicsTelemetry, ContactEvent, raycast_world, overlap_aabb, overlap_sphere}",
+        "Clean-room deterministic 3D rigid-body physics, swept character controller, exact Sphere/Box/Capsule narrowphase, and spatial queries",
+    ),
+    (
         "scrim_render::{Frame, Camera, Material, Primitive, Instance, Renderer, VisualCheck, render_verbs!}",
         "Typed Rust Render IR, headless Lavapipe/GPU PBR renderer, contact sheets, visual invariants, and clip/inspect/img-diff verbs",
     ),
