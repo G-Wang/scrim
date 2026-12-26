@@ -1,0 +1,53 @@
+# Optional Warm GPU Workflow (Vast.ai)
+
+Scrim runs all simulation tests, fuzzing, CPU-only `inspect`, and small headless Vulkan smoke clips locally via Mesa Lavapipe with **zero hardware GPU required**.
+
+When you need real hardware GPU speed (high-resolution 1080p/4K renders, long multi-frame clips, complex shaders, or real NVIDIA Vulkan driver parity checks), [`scripts/vast_gpu.py`](../scripts/vast_gpu.py) automates renting, bootstrapping, syncing, rendering, and cleanly tearing down a single warm Vast.ai GPU box.
+
+## Safety & Security Guardrails
+
+- **Strict single-instance isolation:** `up` acquires an exclusive lockfile before renting and writes ONLY its own rented `instance_id` to a gitignored `0600` receipt at `.scrim-out/vast-receipt.json` (never committed, never containing API keys or tokens). `down` destroys **only** that recorded `instance_id` and polls Vast.ai (with strict JSON response validation) until the instance disappears — it will never touch any other Vast.ai instance on your account.
+- **No accidental double-renting or billing leaks:** `up` refuses to launch if an active receipt or lock already exists, persists the receipt immediately upon contract creation (destroying immediately if receipt persistence fails), auto-destroys on boot/bootstrap errors or `Ctrl-C` (unless `--keep-on-error`), and enforces a hard `--max-dph` price cap (default `$0.25/hr`, safety cap `$5.00/hr` unless `--allow-expensive`) and `--ttl-minutes` teardown deadline.
+- **Secret-free workspace sync & safe artifact pulls:** `sync` uses `rsync -rtz --no-links --no-devices --no-specials` (preserving source timestamps for fast incremental Cargo builds while skipping symlinks) with case-insensitive exclusions for `.git/`, `target/`, `.scrim-out/`, `.scrim-denylist`, `.env*`, `.envrc`, SSH keys (`id_*`, `*.pem`, `*.key`), cloud credentials (`.aws/`, `.kube/`, `.netrc`), and `*secret*`/`*token*`/`*apikey*`/`*password*` files while preserving the remote `target/` Cargo cache. Artifact pulls from the rented host pass `rsync -rz --no-links --no-devices --no-specials --no-perms --no-owner --no-group` and refuse symlinked local paths.
+- **Hardened SSH & HTTPS:** SSH invocations isolate from `~/.ssh/config` (`-F /dev/null`) with `ForwardAgent=no`, `ForwardX11=no`, and `ClearAllForwardings=yes`. API calls enforce HTTPS on port 443 to Vast.ai hosts only and redact `VAST_API_KEY` from all error messages.
+
+## Prerequisites
+
+- Local **Python 3.11+** (`tomllib`), `ssh`, and `rsync`.
+- Export `VAST_API_KEY` in your shell (never commit it or copy it to the remote box).
+- Create a dedicated Ed25519 SSH key (registered automatically on Vast.ai on first `up`):
+  ```bash
+  ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_vast -N ""
+  chmod 600 ~/.ssh/id_ed25519_vast
+  ```
+- Container images must expose NVIDIA Vulkan ICDs (the default `nvidia/cuda:12.6.3-base-ubuntu24.04` image plus the helper's automatic Vulkan/GLVND bootstrap exposes `DiscreteGpu` Vulkan cleanly).
+
+## Lifecycle Commands
+
+```bash
+# 1. Inspect matching offers (read-only, zero spend)
+python3 scripts/vast_gpu.py offers --gpu "RTX 3060" --max-dph 0.15
+
+# 2. Spin up 1 warm GPU box, install NVIDIA Vulkan/GLVND libs + Rust toolchain matching rust-toolchain.toml
+#    Optional flags: --disk-gb 40 --ttl-minutes 60 --ssh-key ~/.ssh/id_ed25519_vast --no-bootstrap --keep-on-error
+python3 scripts/vast_gpu.py up --gpu "RTX 3060" --max-dph 0.15 --disk-gb 40 --ttl-minutes 60
+
+# 3. Check live status, remaining TTL, and estimated accrued cost
+python3 scripts/vast_gpu.py status
+
+# 4. Sync workspace explicitly (optional; `render` runs this automatically unless `--no-sync` is passed)
+python3 scripts/vast_gpu.py sync
+
+# 5. Sync workspace (secret-free), render a hardware Vulkan clip, and pull PNG + JSON into .scrim-out/vast/
+#    Note: place helper flags (--package, --pull-dir, --no-sync, --ignore-deadline) BEFORE <scenario>;
+#    all flags after <scenario> are forwarded directly to `clip`.
+python3 scripts/vast_gpu.py render --package scrim-sandbox examples/sandbox/scenarios/courtyard.toml \
+  --frames 4 --width 640 --height 360 --cols 2 \
+  --check not_blank --check motion --check visible:rover_0:0.5:unclipped --check grounded:rover*:0.0:0.02
+
+# 6. Run an ad-hoc command on the warm box (e.g. hardware tests or nvidia-smi)
+python3 scripts/vast_gpu.py exec -- nvidia-smi
+
+# 7. Destroy ONLY our recorded instance_id and confirm billing stopped
+python3 scripts/vast_gpu.py down
+```
