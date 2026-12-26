@@ -778,6 +778,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-stream"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "scrim-core",
+ "scrim-math",
+ "serde_json",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1330,6 +1339,7 @@ dependencies = [
  "scrim-nav",
  "scrim-physics",
  "scrim-render",
+ "scrim-stream",
  "serde_json",
 ]
 

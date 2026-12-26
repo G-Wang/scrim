@@ -1,0 +1,18 @@
+[package]
+name = "scrim-stream"
+description = "Clean-room, bit-exact cross-architecture deterministic spatial chunk streaming, hysteresis residency, budgeted commits, checkpoints, and streaming QA telemetry for Scrim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Headless deterministic streaming only: zero OS threads, wall clocks, filesystem, GPU, or windowing deps.
+[dependencies]
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+serde_json = "1"
+
+[lints]
+workspace = true

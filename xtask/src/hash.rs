@@ -503,6 +503,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m5::anim_skeleton_blend_ik_spring_and_snapshot".to_string(),
         case_m5_anim_skeleton_blend_ik_spring_and_snapshot(),
     );
+    cases.insert(
+        "m5::stream_chunk_residency_budgets_and_snapshot".to_string(),
+        case_m5_stream_chunk_residency_budgets_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2522,6 +2526,163 @@ fn case_m5_anim_skeleton_blend_ik_spring_and_snapshot() -> u64 {
     h.finish()
 }
 
+fn case_m5_stream_chunk_residency_budgets_and_snapshot() -> u64 {
+    use scrim_core::{App, Config, Transform};
+    use scrim_math::glam::Vec3;
+    use scrim_stream::{
+        AnchorSample, CellId, ChunkStreamer, StreamAnchor, StreamConfig, StreamEvent,
+        StreamQaBudgets, StreamQaRecorder, StreamStore,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    let make_payload = |c: CellId, len: usize| -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        let seed = (c.x as u32).wrapping_mul(131).wrapping_add(c.z as u32);
+        for (i, slot) in v.iter_mut().enumerate() {
+            *slot = (seed.wrapping_add((i as u32).wrapping_mul(17)) & 0xff) as u8;
+        }
+        v
+    };
+
+    let cfg = StreamConfig {
+        cell_size_m: 32.0,
+        visible_radius_m: 32.0,
+        prefetch_radius_m: 64.0,
+        evict_radius_m: 96.0,
+        velocity_lookahead_s: 1.5,
+        max_resident_bytes: 64 * 1024,
+        max_commit_bytes_per_tick: 8 * 1024,
+        max_inflight: 16,
+        thrash_window_ticks: 40,
+    };
+
+    // 1. Standalone ChunkStreamer traversal + LRU pressure + binary checkpoint parity + QA report.
+    let mut streamer = ChunkStreamer::new(cfg.clone()).expect("valid StreamConfig");
+    let mut qa = StreamQaRecorder::new(StreamQaBudgets::from_config(&cfg));
+    let mut pos = Vec3::new(16.0, 0.0, 16.0);
+    let vel = Vec3::new(18.0, 0.0, 6.0);
+    let dt = 1.0 / 30.0;
+    for tick in 0..90u32 {
+        pos += vel * dt;
+        let a2 = AnchorSample::new(
+            Vec3::new(-40.0 + (tick as f32) * 0.5, 0.0, 48.0),
+            Vec3::ZERO,
+        )
+        .with_radius_scale(0.75);
+        let stats = streamer
+            .update(&[AnchorSample::new(pos, vel), a2], dt, 0.0)
+            .expect("stream update");
+        qa.record_tick(&stats);
+        if tick < 85 {
+            for req in streamer.take_pending_requests() {
+                let bytes = 4096u64;
+                streamer
+                    .complete_load(req.cell, req.generation, bytes, make_payload(req.cell, 48))
+                    .expect("complete load");
+            }
+        }
+    }
+    // Ticks 85..90 leave unfulfilled pending_requests AND queued completions:
+    // verify full checkpoint round-trip covers both sections and drain_all leaves zero leaks.
+    assert!(
+        !streamer.pending_requests().is_empty(),
+        "expected non-empty pending_requests for M5d checkpoint coverage"
+    );
+    let ckpt = streamer.to_bytes();
+    let rt = ChunkStreamer::from_bytes(&ckpt).expect("decode checkpoint");
+    assert_eq!(rt, streamer);
+    h.write_u64(streamer.state_hash());
+    streamer.drain_all();
+    qa.check_drain(&streamer);
+    let rep = qa.report();
+    assert_eq!(rep.leaked_bytes, 0);
+    h.write_u64(rep.ticks);
+    h.write_u64(rep.hitch_count);
+    h.write_u64(rep.popin_count);
+    h.write_u64(rep.thrash_count);
+    h.write_u64(rep.mem_violations);
+    h.write_u64(rep.peak_resident_bytes);
+    h.write_u64(rep.peak_commit_bytes);
+
+    // 2. Full ECS Sim with StreamAnchor + StreamStore + deterministic loader + mid-run snapshot parity.
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&scrim_stream::PLUGIN);
+
+    let setup_sim = |s: &mut scrim_core::Sim| -> scrim_core::Entity {
+        *s.world
+            .try_resource_mut::<StreamConfig>()
+            .expect("StreamConfig") = cfg.clone();
+        let cam = s.world.spawn();
+        s.world
+            .insert(cam, Transform::from_translation(Vec3::new(16.0, 0.0, 16.0)));
+        s.world.insert(
+            cam,
+            StreamAnchor::new().with_velocity(Vec3::new(15.0, 0.0, 5.0)),
+        );
+        cam
+    };
+
+    let drive = |s: &mut scrim_core::Sim,
+                 cam: scrim_core::Entity,
+                 ticks: u32,
+                 hash_evs: Option<&mut Fnv1a64>| {
+        let mut cursor = 0u64;
+        let mut out_hash = hash_evs;
+        for _ in 0..ticks {
+            s.world
+                .try_column_mut::<Transform>()
+                .unwrap()
+                .get_mut(cam)
+                .unwrap()
+                .translation += Vec3::new(15.0 / 60.0, 0.0, 5.0 / 60.0);
+            s.step().expect("stream step");
+            if let Some(ref mut hh) = out_hash {
+                let evs = s.world.try_events::<StreamEvent>().expect("stream events");
+                for ev in evs.read_from(&mut cursor) {
+                    hh.write_u8(ev.kind as u8);
+                    hh.write_u32(ev.cell_x as u32);
+                    hh.write_u32(ev.cell_z as u32);
+                    hh.write_u64(ev.generation);
+                    hh.write_u64(ev.bytes);
+                }
+            }
+            let mut store = s
+                .world
+                .try_opaque_mut::<StreamStore>()
+                .expect("stream::state");
+            for req in store.take_pending_requests() {
+                store
+                    .complete_load(req.cell, req.generation, 4096, make_payload(req.cell, 40))
+                    .expect("complete load");
+            }
+        }
+    };
+
+    let mut full = app.build(&Config::default()).expect("full stream sim");
+    let cam_full = setup_sim(&mut full);
+    drive(&mut full, cam_full, 80, Some(&mut h));
+    let full_hash = full.hash().expect("full stream hash");
+
+    let mut split = app.build(&Config::default()).expect("split stream sim");
+    let cam_split = setup_sim(&mut split);
+    drive(&mut split, cam_split, 40, None);
+    let snap = split.snapshot();
+    let mut restored = app.build(&Config::default()).expect("restored stream sim");
+    restored.restore(&snap).expect("restore stream snap");
+    assert_eq!(restored.hash().unwrap(), split.hash().unwrap());
+    drive(&mut restored, cam_split, 40, None);
+    assert_eq!(
+        restored.hash().unwrap(),
+        full_hash,
+        "M5d stream mid-run snapshot/restore diverged from uninterrupted run"
+    );
+
+    h.write_str(&full_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -2767,7 +2928,13 @@ mod tests {
                 .get("m5::anim_skeleton_blend_ik_spring_and_snapshot"),
             Some(&0x0eaa_ae0f_fca5_e8ab)
         );
-        assert_eq!(report.aggregate_hash, 0xaf72_6581_a94e_0fd9);
+        assert_eq!(
+            report
+                .cases
+                .get("m5::stream_chunk_residency_budgets_and_snapshot"),
+            Some(&0xc03b_0859_c64d_6885)
+        );
+        assert_eq!(report.aggregate_hash, 0x5e50_df0f_8950_1e26);
     }
 
     #[test]

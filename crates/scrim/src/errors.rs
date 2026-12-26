@@ -73,6 +73,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic animation validation error: invalid Skeleton/AnimClip/AnimLibrary, missing skeleton/clip/bone, orphan IK/LookAt/Spring component, non-unit scale, or invalid pose/config input",
     ),
     (
+        "E-STREAM",
+        "Deterministic streaming validation error: invalid StreamConfig/hysteresis rings/ring size cap, missing Transform on StreamAnchor, non-unit scale, cell_size_m change while cells/queued loads/thrash history exist, or invalid complete_load payload/size",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),
