@@ -1,0 +1,470 @@
+#![forbid(unsafe_code)]
+
+mod hash;
+mod ip_check;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn workspace_root() -> Result<PathBuf, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "could not resolve workspace root from CARGO_MANIFEST_DIR".to_string())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Help,
+    Verify {
+        denylist: Option<PathBuf>,
+    },
+    IpCheck {
+        root: Option<PathBuf>,
+        denylist: Option<PathBuf>,
+    },
+    Hash {
+        out: Option<PathBuf>,
+    },
+    HashDiff {
+        left: PathBuf,
+        right: PathBuf,
+    },
+}
+
+fn parse_action(args: &[String]) -> Result<Action, String> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(
+            "missing subcommand (expected `verify`, `ip-check`, `hash`, `hash-diff`, or `help`)"
+                .to_string(),
+        );
+    };
+
+    if matches!(cmd.as_str(), "help" | "--help" | "-h") {
+        if !rest.is_empty() {
+            return Err("usage: cargo xtask help".to_string());
+        }
+        return Ok(Action::Help);
+    }
+
+    let help_requested = rest.iter().any(|a| a == "--help" || a == "-h");
+
+    match cmd.as_str() {
+        "verify" => {
+            if help_requested {
+                Ok(Action::Help)
+            } else {
+                parse_verify_args(rest)
+            }
+        }
+        "ip-check" => {
+            if help_requested {
+                Ok(Action::Help)
+            } else {
+                parse_ip_check_args(rest)
+            }
+        }
+        "hash" => {
+            if help_requested {
+                Ok(Action::Help)
+            } else {
+                parse_hash_args(rest)
+            }
+        }
+        "hash-diff" => {
+            if help_requested {
+                return Ok(Action::Help);
+            }
+            let [a, b] = rest else {
+                return Err("usage: cargo xtask hash-diff <file_a> <file_b>".to_string());
+            };
+            if a.is_empty() || b.is_empty() {
+                return Err("hash-diff file paths must not be empty".to_string());
+            }
+            Ok(Action::HashDiff {
+                left: PathBuf::from(a),
+                right: PathBuf::from(b),
+            })
+        }
+        other => Err(format!("unknown xtask subcommand `{other}`")),
+    }
+}
+
+fn parse_verify_args(args: &[String]) -> Result<Action, String> {
+    let mut denylist = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = args[i].strip_prefix("--denylist=") {
+            set_nonempty_opt(&mut denylist, val, "--denylist")?;
+            i += 1;
+        } else if args[i] == "--denylist" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--denylist`".to_string())?;
+            set_nonempty_opt(&mut denylist, val, "--denylist")?;
+            i += 2;
+        } else {
+            return Err(format!(
+                "unexpected argument `{}` for `verify` (usage: cargo xtask verify [--denylist <path>])",
+                args[i]
+            ));
+        }
+    }
+    Ok(Action::Verify { denylist })
+}
+
+fn parse_ip_check_args(args: &[String]) -> Result<Action, String> {
+    let mut root = None;
+    let mut denylist = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = args[i].strip_prefix("--root=") {
+            set_nonempty_opt(&mut root, val, "--root")?;
+            i += 1;
+        } else if args[i] == "--root" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--root`".to_string())?;
+            set_nonempty_opt(&mut root, val, "--root")?;
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--denylist=") {
+            set_nonempty_opt(&mut denylist, val, "--denylist")?;
+            i += 1;
+        } else if args[i] == "--denylist" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--denylist`".to_string())?;
+            set_nonempty_opt(&mut denylist, val, "--denylist")?;
+            i += 2;
+        } else {
+            return Err(format!(
+                "unexpected argument `{}` for `ip-check` (usage: cargo xtask ip-check [--root <dir>] [--denylist <path>])",
+                args[i]
+            ));
+        }
+    }
+    Ok(Action::IpCheck { root, denylist })
+}
+
+fn parse_hash_args(args: &[String]) -> Result<Action, String> {
+    let mut out = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = args[i].strip_prefix("--out=") {
+            set_nonempty_opt(&mut out, val, "--out")?;
+            i += 1;
+        } else if args[i] == "--out" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--out`".to_string())?;
+            set_nonempty_opt(&mut out, val, "--out")?;
+            i += 2;
+        } else {
+            return Err(format!(
+                "unexpected argument `{}` for `hash` (usage: cargo xtask hash [--out <path>])",
+                args[i]
+            ));
+        }
+    }
+    Ok(Action::Hash { out })
+}
+
+fn set_nonempty_opt(slot: &mut Option<PathBuf>, val: &str, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `{flag}` argument"));
+    }
+    if val.is_empty() {
+        return Err(format!("`{flag}` value must not be empty"));
+    }
+    *slot = Some(PathBuf::from(val));
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let action = match parse_action(args) {
+        Ok(a) => a,
+        Err(msg) => {
+            print_usage();
+            return Err(msg);
+        }
+    };
+
+    match action {
+        Action::Help => {
+            print_usage();
+            Ok(())
+        }
+        Action::Verify { denylist } => cmd_verify(denylist.as_deref()),
+        Action::IpCheck { root, denylist } => cmd_ip_check(root.as_deref(), denylist.as_deref()),
+        Action::Hash { out } => cmd_hash(out.as_deref()),
+        Action::HashDiff { left, right } => cmd_hash_diff(&left, &right),
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: cargo xtask <command> [args]\n\n\
+         Commands:\n  \
+           verify [--denylist <path>]                     Run ip-check, fmt, clippy, test, and determinism self-check\n  \
+           ip-check [--root <dir>] [--denylist <path>]    Scan repository for clean-room / denylist violations\n  \
+           hash [--out <path>]                            Emit canonical cross-arch determinism hashes as JSON\n  \
+           hash-diff <a> <b>                              Verify two canonical hash JSON files match bit-for-bit\n  \
+           help | --help | -h                             Show this usage message"
+    );
+}
+
+fn resolve_denylist(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = explicit {
+        return Ok(Some(p.to_path_buf()));
+    }
+    match env::var_os("SCRIM_IP_DENYLIST") {
+        Some(v) if v.is_empty() => {
+            Err("E-IP-CHECK: SCRIM_IP_DENYLIST is set but empty".to_string())
+        }
+        Some(v) => Ok(Some(PathBuf::from(v))),
+        None => Ok(None),
+    }
+}
+
+fn cmd_ip_check(root: Option<&Path>, denylist: Option<&Path>) -> Result<(), String> {
+    let root = match root {
+        Some(r) => r.to_path_buf(),
+        None => workspace_root()?,
+    };
+    let denylist = resolve_denylist(denylist)?;
+
+    let report = ip_check::scan_workspace(&root, denylist.as_deref())?;
+    if !report.violations.is_empty() {
+        let mut msg = format!(
+            "E-IP-CHECK: found {} violation(s) across {} scanned file(s):\n",
+            report.violations.len(),
+            report.files_scanned
+        );
+        for v in &report.violations {
+            msg.push_str(&format!("  {v}\n"));
+        }
+        return Err(msg.trim_end().to_string());
+    }
+
+    eprintln!(
+        "[xtask ip-check] OK ({} text files scanned, {} binary skipped)",
+        report.files_scanned, report.binary_files_skipped
+    );
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("failed to create directory `{}`: {e}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid output file path `{}`", path.display()))?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp file `{}`: {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit `{}`: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn cmd_hash(out_path: Option<&Path>) -> Result<(), String> {
+    let report = hash::run_suite()?;
+    let json = report.to_canonical_json();
+
+    eprintln!(
+        "[xtask hash] arch={} os={} cases={} aggregate={:016x}",
+        env::consts::ARCH,
+        env::consts::OS,
+        report.cases.len(),
+        report.aggregate_hash
+    );
+
+    if let Some(path) = out_path {
+        write_file_atomic(path, &json)?;
+    } else {
+        print!("{json}");
+    }
+    Ok(())
+}
+
+fn cmd_hash_diff(left: &Path, right: &Path) -> Result<(), String> {
+    let matched = hash::diff_files(left, right)?;
+    eprintln!(
+        "[xtask hash-diff] OK ({} cases identical, aggregate={:016x})",
+        matched.cases.len(),
+        matched.aggregate_hash
+    );
+    Ok(())
+}
+
+fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
+    let root = workspace_root()?;
+    cmd_ip_check(Some(&root), denylist)?;
+
+    run_cargo(&root, &["fmt", "--all", "--", "--check"])?;
+    run_cargo(
+        &root,
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_cargo(&root, &["test", "--workspace", "--locked"])?;
+
+    let first = hash::run_suite()?;
+    let second = hash::run_suite()?;
+    hash::diff_reports(&first, &second)?;
+
+    eprintln!(
+        "[xtask verify] ALL GATES PASSED (arch={} aggregate={:016x})",
+        env::consts::ARCH,
+        first.aggregate_hash
+    );
+    Ok(())
+}
+
+fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    eprintln!("[xtask verify] running: cargo {}", args.join(" "));
+    let status = Command::new(cargo)
+        .args(args)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to spawn cargo {}: {e}", args.join(" ")))?;
+    if !status.success() {
+        return Err(format!(
+            "command `cargo {}` failed with status {status}",
+            args.join(" ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_all_subcommands_and_flags() {
+        assert_eq!(parse_action(&s(&["help"])).unwrap(), Action::Help);
+        assert_eq!(parse_action(&s(&["--help"])).unwrap(), Action::Help);
+        assert_eq!(parse_action(&s(&["-h"])).unwrap(), Action::Help);
+        assert_eq!(parse_action(&s(&["hash", "--help"])).unwrap(), Action::Help);
+        assert_eq!(
+            parse_action(&s(&["verify"])).unwrap(),
+            Action::Verify { denylist: None }
+        );
+        assert_eq!(
+            parse_action(&s(&["verify", "--denylist=foo.txt"])).unwrap(),
+            Action::Verify {
+                denylist: Some(PathBuf::from("foo.txt"))
+            }
+        );
+        assert_eq!(
+            parse_action(&s(&[
+                "ip-check",
+                "--root",
+                "/tmp/a",
+                "--denylist",
+                "/tmp/b"
+            ]))
+            .unwrap(),
+            Action::IpCheck {
+                root: Some(PathBuf::from("/tmp/a")),
+                denylist: Some(PathBuf::from("/tmp/b")),
+            }
+        );
+        assert_eq!(
+            parse_action(&s(&["hash", "--out=out.json"])).unwrap(),
+            Action::Hash {
+                out: Some(PathBuf::from("out.json"))
+            }
+        );
+        assert_eq!(
+            parse_action(&s(&["hash-diff", "a.json", "b.json"])).unwrap(),
+            Action::HashDiff {
+                left: PathBuf::from("a.json"),
+                right: PathBuf::from("b.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cli_arguments() {
+        assert!(parse_action(&s(&[])).is_err());
+        assert!(parse_action(&s(&["unknown"])).is_err());
+        assert!(parse_action(&s(&["unknown", "--help"])).is_err());
+        assert!(parse_action(&s(&["help", "extra"])).is_err());
+        assert!(parse_action(&s(&["verify", "--bad"])).is_err());
+        assert!(parse_action(&s(&["hash", "--out", ""])).is_err());
+        assert!(parse_action(&s(&["hash", "--out="])).is_err());
+        assert!(parse_action(&s(&["hash", "--out"])).is_err());
+        assert!(parse_action(&s(&["hash", "--out", "a", "--out", "b"])).is_err());
+        assert!(parse_action(&s(&["ip-check", "--root", ""])).is_err());
+        assert!(parse_action(&s(&["hash-diff", "only_one"])).is_err());
+        assert!(parse_action(&s(&["hash-diff", "", "b.json"])).is_err());
+    }
+
+    #[test]
+    fn write_file_atomic_fails_cleanly_on_directory_target() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("scrim-xtask-atomic-{}-{nanos}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target_dir = dir.join("existing_dir");
+        fs::create_dir(&target_dir).unwrap();
+
+        assert!(write_file_atomic(&target_dir, "payload").is_err());
+        // Ensure no stray temp files were left behind in parent directory.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
