@@ -1,6 +1,7 @@
 use scrim_core::{
-    DecodeCtx, Entity, Error, Field, Reflect, Tail, World, join_mut, join3_mut, reflect,
-    reflect_enum, set_object,
+    App, Bindings, Command, Config, Cooldown, Ctx, DecodeCtx, Entity, Error, Field,
+    GlobalTransform, InputEvent, Parent, Reflect, Tail, Transform, World, drive_at, join_mut,
+    join3_mut, reflect, reflect_enum, set_object,
 };
 use scrim_math::colour::{bt601, bt601_f32, rec709, rec709_f32, y_of};
 use scrim_math::dmath;
@@ -477,6 +478,10 @@ pub fn run_suite() -> Result<HashReport, String> {
     cases.insert(
         "m2::world_ecs_and_events".to_string(),
         case_m2_world_ecs_and_events(),
+    );
+    cases.insert(
+        "m2::sim_schedule_and_parallel".to_string(),
+        case_m2_sim_schedule_and_parallel(),
     );
     HashReport::from_cases(SUITE_NAME, cases)
 }
@@ -1115,6 +1120,255 @@ fn case_m2_world_ecs_and_events() -> u64 {
     h.finish()
 }
 
+reflect! {
+    struct SimAgent {
+        pub vel: Vec3 ["m/s"] [-50.0..=50.0] = Vec3::ZERO,
+        pub cd: Cooldown,
+        pub energy: u32 [0..=1000] = 100,
+    }
+}
+
+reflect! {
+    struct SimPulse {
+        pub who: Entity,
+        pub energy: u32 [0..=1000] = 0,
+    }
+}
+
+reflect! {
+    struct SimOrder {
+        pub boost: f32 [-5.0..=5.0] = 0.0,
+    }
+}
+
+reflect! {
+    struct SimStats {
+        pub pulses: u32 = 0,
+        pub beats: u32 = 0,
+        pub spawns: u32 = 0,
+        pub sub_steps: u32 = 0,
+    }
+}
+
+/// 240-tick deterministic `App`/`Sim` workload exercising TOML schedules,
+/// `.spawns()`, `substeps = 4`, `core::transforms` parent hierarchies,
+/// `Cooldown`, `Ctx::every`, `Ctx::par_each_mut_min` + `RngKey`, `Command`s,
+/// `Bindings`, and `drive_at`, asserting serial `steps` == parallel `drive_at`.
+fn case_m2_sim_schedule_and_parallel() -> u64 {
+    fn init_world(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let root = ctx.spawn()?;
+        ctx.insert(root, Transform::from_translation(Vec3::new(1.0, 0.0, -1.0)))?;
+        ctx.insert(
+            root,
+            SimAgent {
+                vel: Vec3::new(0.5, 0.0, 0.25),
+                cd: Cooldown::new(0.1),
+                energy: 500,
+            },
+        )?;
+        for i in 0..64u32 {
+            let e = ctx.spawn()?;
+            ctx.insert(
+                e,
+                Transform::from_translation(Vec3::new((i % 8) as f32, 0.0, (i / 8) as f32)),
+            )?;
+            if i % 4 == 0 {
+                ctx.insert(e, Parent { entity: root })?;
+            }
+            ctx.insert(
+                e,
+                SimAgent {
+                    vel: Vec3::new(dmath::sin(i as f32) * 2.0, 0.0, dmath::cos(i as f32) * 2.0),
+                    cd: Cooldown::new(0.05 + ((i % 7) as f32) * 0.03),
+                    energy: 100 + (i * 5),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn steer_and_spawn(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let dt = ctx.dt();
+        let steer = ctx.action("steer");
+        let boost: f32 = ctx.commands::<SimOrder>()?.iter().map(|c| c.boost).sum();
+        let key = ctx.rng_key();
+
+        let mut agents = ctx.write::<SimAgent>()?;
+        let (ents, vals) = agents.parts_mut();
+        ctx.par_each_mut_min(vals, 8, |idx, agent| {
+            let mut r = key.entity(ents[idx]);
+            if agent.cd.advance(dt) {
+                agent.vel.x =
+                    dmath::clamp(agent.vel.x + steer * 0.4 + r.range(-0.5, 0.5), -20.0, 20.0);
+                agent.vel.z =
+                    dmath::clamp(agent.vel.z + boost * 0.2 + r.range(-0.5, 0.5), -20.0, 20.0);
+                agent.energy = agent.energy.saturating_sub(1);
+                agent.cd.start(0.08);
+            }
+        });
+        let count = agents.len();
+        drop(agents);
+
+        if ctx.every(0.5, 99) {
+            ctx.res_mut::<SimStats>()?.beats += 1;
+            if count < 80 {
+                let fresh = ctx.spawn()?;
+                ctx.insert(fresh, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)))?;
+                ctx.insert(
+                    fresh,
+                    SimAgent {
+                        vel: Vec3::new(1.0, 0.0, -1.0),
+                        cd: Cooldown::new(0.1),
+                        energy: 250,
+                    },
+                )?;
+                ctx.res_mut::<SimStats>()?.spawns += 1;
+                ctx.send(SimPulse {
+                    who: fresh,
+                    energy: 250,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sub_integrate(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let dt = ctx.dt();
+        ctx.res_mut::<SimStats>()?.sub_steps += 1;
+        let agents = ctx.read::<SimAgent>()?;
+        let mut xforms = ctx.write::<Transform>()?;
+        for (_, a, mut xf) in join_mut(&agents, &mut xforms) {
+            xf.translation += a.vel * dt;
+        }
+        Ok(())
+    }
+
+    fn count_pulses(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let pulses = ctx.events::<SimPulse>()?;
+        let _globals = ctx.read::<GlobalTransform>()?;
+        ctx.res_mut::<SimStats>()?.pulses += pulses.len() as u32;
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.component::<SimAgent>()
+        .resource(SimStats::default())
+        .event::<SimPulse>()
+        .action("steer", "Steering axis")
+        .command::<SimOrder>("Velocity boost order");
+    app.system("sim::init", init_world)
+        .writes::<Transform>()
+        .writes::<Parent>()
+        .writes::<SimAgent>();
+    app.system("sim::steer", steer_and_spawn)
+        .spawns()
+        .writes::<Transform>()
+        .writes::<SimAgent>()
+        .writes::<SimStats>()
+        .emits::<SimPulse>();
+    app.system("sim::integrate", sub_integrate)
+        .reads::<SimAgent>()
+        .writes::<Transform>()
+        .writes::<SimStats>();
+    app.system("sim::pulses", count_pulses)
+        .reads::<SimPulse>()
+        .reads::<GlobalTransform>()
+        .writes::<SimStats>();
+    app.schedule(
+        r#"
+        startup = ["sim::init"]
+        [[tick]]
+        name = "sim::steer"
+        [[tick]]
+        name = "sim::integrate"
+        after = ["sim::steer"]
+        substeps = 4
+        [[tick]]
+        name = "core::transforms"
+        after = ["sim::integrate"]
+        [[tick]]
+        name = "sim::pulses"
+        after = ["core::transforms"]
+        "#,
+    )
+    .unwrap();
+
+    let cfg_base = Config {
+        seed: 0x5343_5249_4d5f_4d33,
+        inputs: vec![
+            InputEvent {
+                tick: 10,
+                action: "steer".into(),
+                value: 1.0,
+            },
+            InputEvent {
+                tick: 80,
+                action: "steer".into(),
+                value: -0.75,
+            },
+            InputEvent {
+                tick: 160,
+                action: "steer".into(),
+                value: 0.0,
+            },
+        ],
+        commands: vec![
+            Command {
+                tick: 25,
+                from: 0,
+                name: "sim_order".into(),
+                data: json!({ "boost": 2.5 }),
+            },
+            Command {
+                tick: 120,
+                from: 0,
+                name: "sim_order".into(),
+                data: json!({ "boost": -1.5 }),
+            },
+        ],
+        ..Config::default()
+    };
+
+    let mut serial = app.build(&cfg_base).unwrap();
+    let mut par_cfg = cfg_base;
+    par_cfg.parallel = true;
+    let mut parallel = app.build(&par_cfg).unwrap();
+
+    // Feed an identical `Bindings` sequence into both sims at tick 0 before stepping.
+    let bind_toml = r#"
+        [action.steer]
+        axes = [{ input = "Pad.LeftX", deadzone = 0.1, curve = 1.5 }]
+        [command.sim_order]
+        keys = ["Space"]
+        data = { boost = 1.25 }
+    "#;
+    for s in [&mut serial, &mut parallel] {
+        let mut b = Bindings::parse(bind_toml).unwrap();
+        b.check(s).unwrap();
+        b.axis(s, "Pad1.LeftX", 0.65).unwrap();
+        b.press(s, "Space", true).unwrap();
+    }
+
+    let mut h = Fnv1a64::new();
+    let mut par_ticks = 0u64;
+    drive_at(&mut parallel, 240, 144.0, &mut |s| {
+        par_ticks += 1;
+        if s.tick() % 60 == 0 {
+            h.write_u64(s.state_hash().unwrap());
+        }
+    })
+    .unwrap();
+    assert_eq!(par_ticks, 240);
+
+    serial.steps(240).unwrap();
+    let h_serial = serial.state_hash().unwrap();
+    let h_par = parallel.state_hash().unwrap();
+    assert_eq!(h_serial, h_par, "serial steps != parallel drive_at");
+    h.write_u64(h_serial);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -1330,7 +1584,11 @@ mod tests {
             report.cases.get("m2::world_ecs_and_events"),
             Some(&0x9ac2_ff9c_239c_5cec)
         );
-        assert_eq!(report.aggregate_hash, 0x2d38_7c4e_756d_6ecf);
+        assert_eq!(
+            report.cases.get("m2::sim_schedule_and_parallel"),
+            Some(&0xb20f_e9eb_89bf_7786)
+        );
+        assert_eq!(report.aggregate_hash, 0x0385_3ff2_7c6c_f77b);
     }
 
     #[test]
