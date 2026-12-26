@@ -30,8 +30,20 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Lavapipe software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.json' -o -name 'lvp_icd.*.json' \) | sort | head -n 1)"
+          test -n "$ICD"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Run full workspace verification gate
         run: cargo run --locked --package xtask -- verify
+      - name: Verify scrim-render builds and tests cleanly without GPU feature
+        run: |
+          cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings
+          cargo test -p scrim-render --no-default-features --locked
 
   determinism-cross-arch:
     name: Determinism (${{ matrix.arch }})
@@ -50,6 +62,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Lavapipe software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.json' -o -name 'lvp_icd.*.json' \) | sort | head -n 1)"
+          test -n "$ICD"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Run clippy on ${{ matrix.arch }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests on ${{ matrix.arch }}

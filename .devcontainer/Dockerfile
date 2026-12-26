@@ -15,7 +15,7 @@ RUN rustup component add rustfmt clippy
 # to an arch-neutral path outside /usr/share/vulkan/icd.d/, and verify it loads.
 RUN set -eux; \
     mkdir -p /etc/vulkan; \
-    ICD_MATCHES="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd.*.json' | sort)"; \
+    ICD_MATCHES="$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.json' -o -name 'lvp_icd.*.json' \) | sort)"; \
     COUNT="$(printf '%s\n' "$ICD_MATCHES" | grep -c .)"; \
     test "$COUNT" -eq 1; \
     ln -s "$ICD_MATCHES" /etc/vulkan/scrim-lvp.json; \

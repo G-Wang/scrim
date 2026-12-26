@@ -1,0 +1,1336 @@
+//! Clean, strongly-typed Rust Render IR (`Frame`, `Camera`, `Environment`,
+//! `DirectionalLight`, `PointLight`, `Material`, `Primitive`, `Instance`).
+//!
+//! Replaces stringly-typed JSON scene trees with explicit, validated Rust
+//! structures. JSON is produced strictly on demand via [`Frame::to_inspect_json`]
+//! for agent diagnostics — never mutated as live frame state.
+//!
+//! [`Frame::ir_hash`] computes a bit-exact cross-architecture (`x86_64 == arm64`)
+//! FNV-1a digest of the validated Render IR, proving the `sim -> view`
+//! extraction boundary is deterministic before any GPU draw call runs.
+
+use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
+use scrim_core::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use scrim_core::{Error, Sim, Value};
+use scrim_math::dmath;
+use scrim_math::hash::Fnv1a64;
+use scrim_math::spatial;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::f32::consts::PI;
+
+/// Maximum point lights supported per frame.
+pub const MAX_POINT_LIGHTS: usize = 8;
+/// Maximum draw instances accepted per frame.
+pub const MAX_INSTANCES: usize = 65_536;
+/// Maximum custom meshes registered per frame.
+pub const MAX_CUSTOM_MESHES: usize = 1_024;
+/// Maximum tessellation segments/rings/subdivisions for procedural primitives.
+pub const MAX_PRIMITIVE_DETAIL: u16 = 256;
+
+/// Constructs a prescriptive `E-RENDER` error.
+#[inline]
+pub fn render_err(msg: impl Into<String>) -> Error {
+    Error::new("E-RENDER", msg)
+}
+
+/// Pure read-only extraction function from immutable [`Sim`] state to a typed [`Frame`].
+///
+/// Taking `&Sim` guarantees rendering can never mutate simulation state or
+/// perturb `Sim::hash()`.
+pub type ExtractFn = fn(&Sim) -> Result<Frame, Error>;
+
+/// Trait for stateful or closure-based read-only `sim -> Frame` extractors.
+pub trait SceneExtractor: Send + Sync {
+    fn extract(&self, sim: &Sim) -> Result<Frame, Error>;
+}
+
+impl<F> SceneExtractor for F
+where
+    F: Fn(&Sim) -> Result<Frame, Error> + Send + Sync,
+{
+    fn extract(&self, sim: &Sim) -> Result<Frame, Error> {
+        (self)(sim)
+    }
+}
+
+/// Perspective camera in right-handed Y-up world coordinates (`+Y` up).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub eye: Vec3,
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub target: Vec3,
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub up: Vec3,
+    /// Vertical field of view in degrees (`1.0..=179.0`).
+    pub fov_y_deg: f32,
+    /// Near clip plane (`> 0.0`).
+    pub near: f32,
+    /// Far clip plane (`> near`).
+    pub far: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            eye: Vec3::new(0.0, 8.0, 14.0),
+            target: Vec3::new(0.0, 1.0, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 50.0,
+            near: 0.1,
+            far: 200.0,
+        }
+    }
+}
+
+impl Camera {
+    /// Validates camera parameters against degenerate positions, zero/inverted
+    /// clip ranges, out-of-range FOV, or collinear up vectors.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !vec3_finite(self.eye) || !vec3_finite(self.target) || !vec3_finite(self.up) {
+            return Err(render_err("camera contains non-finite vector component"));
+        }
+        let fwd = self.target - self.eye;
+        let fwd_len = fwd.length();
+        if !fwd_len.is_finite() || fwd_len <= 1e-6 {
+            return Err(render_err(
+                "camera `eye` and `target` must not coincide (distance <= 1e-6)",
+            ));
+        }
+        let up_len = self.up.length();
+        if !up_len.is_finite() || up_len <= 1e-6 {
+            return Err(render_err("camera `up` vector must be non-zero"));
+        }
+        let fwd_n = fwd / fwd_len;
+        let up_n = self.up / up_len;
+        let side = fwd_n.cross(up_n);
+        if side.length() <= 1e-5 {
+            return Err(render_err(
+                "camera `up` vector is collinear with viewing direction `target - eye`",
+            ));
+        }
+        if !self.fov_y_deg.is_finite() || !(1.0..=179.0).contains(&self.fov_y_deg) {
+            return Err(render_err(format!(
+                "camera `fov_y_deg` = {} must be in [1.0, 179.0]",
+                self.fov_y_deg
+            )));
+        }
+        if !self.near.is_finite() || self.near <= 0.0 {
+            return Err(render_err(format!(
+                "camera `near` = {} must be finite and > 0.0",
+                self.near
+            )));
+        }
+        if !self.far.is_finite() || self.far <= self.near {
+            return Err(render_err(format!(
+                "camera `far` = {} must be finite and > near ({})",
+                self.far, self.near
+            )));
+        }
+        let inv_range = 1.0 / (self.near - self.far);
+        if !inv_range.is_finite()
+            || !(self.far * inv_range).is_finite()
+            || !(self.near * self.far * inv_range).is_finite()
+        {
+            return Err(render_err(format!(
+                "camera clip range ({}, {}) overflows projection matrix entries",
+                self.near, self.far
+            )));
+        }
+        if !mat4_finite(self.view_matrix()) || !mat4_finite(self.projection_matrix(1.0)) {
+            return Err(render_err(
+                "camera parameters produce non-finite view or projection matrix",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deterministic right-handed look-at view matrix.
+    pub fn view_matrix(&self) -> Mat4 {
+        let f = (self.target - self.eye).normalize();
+        let s = f.cross(self.up.normalize()).normalize();
+        let u = s.cross(f);
+        Mat4::from_cols(
+            Vec4::new(s.x, u.x, -f.x, 0.0),
+            Vec4::new(s.y, u.y, -f.y, 0.0),
+            Vec4::new(s.z, u.z, -f.z, 0.0),
+            Vec4::new(-s.dot(self.eye), -u.dot(self.eye), f.dot(self.eye), 1.0),
+        )
+    }
+
+    /// Deterministic right-handed perspective projection into WebGPU NDC (`z ∈ [0, 1]`).
+    pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
+        let half_rad = (self.fov_y_deg * 0.5) * (PI / 180.0);
+        let (sin_h, cos_h) = dmath::sin_cos(half_rad);
+        let f = cos_h / sin_h;
+        let inv_range = 1.0 / (self.near - self.far);
+        Mat4::from_cols(
+            Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, f, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, self.far * inv_range, -1.0),
+            Vec4::new(0.0, 0.0, self.near * self.far * inv_range, 0.0),
+        )
+    }
+
+    /// Combined `projection * view` transform for aspect ratio `width / height`.
+    pub fn view_projection(&self, width: u32, height: u32) -> Mat4 {
+        let aspect = (width as f32) / (height.max(1) as f32);
+        self.projection_matrix(aspect) * self.view_matrix()
+    }
+}
+
+/// Sky dome gradient, hemisphere ambient, and distance fog settings (linear RGB).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    pub sky_top: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub ground_color: [f32; 3],
+    pub ambient_intensity: f32,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            sky_top: [0.06, 0.16, 0.42],
+            sky_horizon: [0.28, 0.40, 0.56],
+            ground_color: [0.06, 0.06, 0.07],
+            ambient_intensity: 0.32,
+            fog_color: [0.26, 0.37, 0.52],
+            fog_density: 0.006,
+        }
+    }
+}
+
+impl Environment {
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_rgb("environment.sky_top", self.sky_top)?;
+        validate_rgb("environment.sky_horizon", self.sky_horizon)?;
+        validate_rgb("environment.ground_color", self.ground_color)?;
+        validate_rgb("environment.fog_color", self.fog_color)?;
+        if !self.ambient_intensity.is_finite() || self.ambient_intensity < 0.0 {
+            return Err(render_err(format!(
+                "environment.ambient_intensity = {} must be finite and >= 0.0",
+                self.ambient_intensity
+            )));
+        }
+        if !self.fog_density.is_finite() || self.fog_density < 0.0 {
+            return Err(render_err(format!(
+                "environment.fog_density = {} must be finite and >= 0.0",
+                self.fog_density
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Primary directional sun light (with optional PCF shadow map).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DirectionalLight {
+    /// Direction rays travel (e.g., `(-0.4, -0.85, -0.35)` shines downward).
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub direction: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub casts_shadow: bool,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            direction: Vec3::new(-0.45, -0.82, -0.35),
+            color: [1.0, 0.96, 0.88],
+            intensity: 2.6,
+            casts_shadow: true,
+        }
+    }
+}
+
+impl DirectionalLight {
+    pub fn validate(&self) -> Result<(), Error> {
+        let len = self.direction.length();
+        if !vec3_finite(self.direction) || !len.is_finite() || len <= 1e-6 {
+            return Err(render_err(
+                "sun.direction must have finite non-zero length without overflow",
+            ));
+        }
+        validate_rgb("sun.color", self.color)?;
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(render_err(format!(
+                "sun.intensity = {} must be finite and >= 0.0",
+                self.intensity
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Local omnidirectional point light with smooth distance attenuation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PointLight {
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+impl PointLight {
+    pub fn validate(&self, idx: usize) -> Result<(), Error> {
+        if !vec3_finite(self.position) {
+            return Err(render_err(format!(
+                "point_lights[{idx}].position contains non-finite component"
+            )));
+        }
+        validate_rgb(&format!("point_lights[{idx}].color"), self.color)?;
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(render_err(format!(
+                "point_lights[{idx}].intensity = {} must be finite and >= 0.0",
+                self.intensity
+            )));
+        }
+        if !self.range.is_finite() || self.range <= 0.0 {
+            return Err(render_err(format!(
+                "point_lights[{idx}].range = {} must be finite and > 0.0",
+                self.range
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Metallic-roughness PBR surface material (linear RGB colors).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Material {
+    pub albedo: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    /// When `> 0.0`, modulates albedo with a world-space XZ checker of this cell
+    /// frequency (tiles per meter) for crisp spatial grounding without external textures.
+    pub checker_scale: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            albedo: [0.75, 0.76, 0.78, 1.0],
+            metallic: 0.05,
+            roughness: 0.55,
+            emissive: [0.0, 0.0, 0.0],
+            checker_scale: 0.0,
+        }
+    }
+}
+
+impl Material {
+    /// Convenience constructor for a matte/dielectric PBR material.
+    pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
+        Self {
+            albedo: [r, g, b, 1.0],
+            metallic: 0.0,
+            roughness,
+            emissive: [0.0, 0.0, 0.0],
+            checker_scale: 0.0,
+        }
+    }
+
+    /// Convenience constructor for a metallic PBR material.
+    pub const fn metal(r: f32, g: f32, b: f32, roughness: f32) -> Self {
+        Self {
+            albedo: [r, g, b, 1.0],
+            metallic: 0.85,
+            roughness,
+            emissive: [0.0, 0.0, 0.0],
+            checker_scale: 0.0,
+        }
+    }
+
+    /// Convenience constructor for a glowing emissive material.
+    pub const fn emissive(r: f32, g: f32, b: f32, strength: f32) -> Self {
+        Self {
+            albedo: [r, g, b, 1.0],
+            metallic: 0.0,
+            roughness: 0.35,
+            emissive: [r * strength, g * strength, b * strength],
+            checker_scale: 0.0,
+        }
+    }
+
+    pub fn validate(&self, ctx: &str) -> Result<(), Error> {
+        for (c, &v) in self.albedo.iter().enumerate() {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(render_err(format!(
+                    "{ctx}.albedo[{c}] = {v} must be finite in [0.0, 1.0]"
+                )));
+            }
+        }
+        if !self.metallic.is_finite() || !(0.0..=1.0).contains(&self.metallic) {
+            return Err(render_err(format!(
+                "{ctx}.metallic = {} must be finite in [0.0, 1.0]",
+                self.metallic
+            )));
+        }
+        if !self.roughness.is_finite() || !(0.04..=1.0).contains(&self.roughness) {
+            return Err(render_err(format!(
+                "{ctx}.roughness = {} must be finite in [0.04, 1.0]",
+                self.roughness
+            )));
+        }
+        validate_rgb(&format!("{ctx}.emissive"), self.emissive)?;
+        if !self.checker_scale.is_finite() || self.checker_scale < 0.0 {
+            return Err(render_err(format!(
+                "{ctx}.checker_scale = {} must be finite and >= 0.0",
+                self.checker_scale
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Strongly-typed procedural or custom mesh specification (zero magic strings).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Primitive {
+    Cube {
+        #[serde(with = "crate::mesh::serde_vec3")]
+        half_extents: Vec3,
+    },
+    Sphere {
+        radius: f32,
+        segments: u16,
+        rings: u16,
+    },
+    Cylinder {
+        radius: f32,
+        half_height: f32,
+        segments: u16,
+    },
+    Capsule {
+        radius: f32,
+        half_height: f32,
+        segments: u16,
+        rings: u16,
+    },
+    Plane {
+        #[serde(with = "crate::mesh::serde_vec2")]
+        half_extents: Vec2,
+        subdivisions: u16,
+    },
+    /// Key into [`Frame::custom_meshes`].
+    Custom(String),
+}
+
+impl Primitive {
+    pub fn cube(hx: f32, hy: f32, hz: f32) -> Self {
+        Self::Cube {
+            half_extents: Vec3::new(hx, hy, hz),
+        }
+    }
+
+    pub fn sphere(radius: f32) -> Self {
+        Self::Sphere {
+            radius,
+            segments: 20,
+            rings: 12,
+        }
+    }
+
+    pub fn cylinder(radius: f32, half_height: f32) -> Self {
+        Self::Cylinder {
+            radius,
+            half_height,
+            segments: 20,
+        }
+    }
+
+    pub fn capsule(radius: f32, half_height: f32) -> Self {
+        Self::Capsule {
+            radius,
+            half_height,
+            segments: 20,
+            rings: 8,
+        }
+    }
+
+    pub fn plane(hx: f32, hz: f32) -> Self {
+        Self::Plane {
+            half_extents: Vec2::new(hx, hz),
+            subdivisions: 1,
+        }
+    }
+
+    /// Canonical cache key (`String`) for deduplicating identical procedural meshes.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn cache_key(&self) -> String {
+        match self {
+            Self::Cube { half_extents: h } => format!(
+                "cube:{:08x}:{:08x}:{:08x}",
+                f32_bits(h.x),
+                f32_bits(h.y),
+                f32_bits(h.z)
+            ),
+            Self::Sphere {
+                radius,
+                segments,
+                rings,
+            } => format!("sphere:{:08x}:{segments}:{rings}", f32_bits(*radius)),
+            Self::Cylinder {
+                radius,
+                half_height,
+                segments,
+            } => format!(
+                "cyl:{:08x}:{:08x}:{segments}",
+                f32_bits(*radius),
+                f32_bits(*half_height)
+            ),
+            Self::Capsule {
+                radius,
+                half_height,
+                segments,
+                rings,
+            } => format!(
+                "cap:{:08x}:{:08x}:{segments}:{rings}",
+                f32_bits(*radius),
+                f32_bits(*half_height)
+            ),
+            Self::Plane {
+                half_extents: h,
+                subdivisions,
+            } => format!(
+                "plane:{:08x}:{:08x}:{subdivisions}",
+                f32_bits(h.x),
+                f32_bits(h.y)
+            ),
+            Self::Custom(name) => format!("custom:{name}"),
+        }
+    }
+
+    pub fn validate(
+        &self,
+        ctx: &str,
+        custom_meshes: &BTreeMap<String, MeshData>,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Cube { half_extents: h } => {
+                if !vec3_finite(*h)
+                    || h.x <= 0.0
+                    || h.y <= 0.0
+                    || h.z <= 0.0
+                    || !(h.x * 2.0).is_finite()
+                    || !(h.y * 2.0).is_finite()
+                    || !(h.z * 2.0).is_finite()
+                {
+                    return Err(render_err(format!(
+                        "{ctx}: Cube half_extents ({}, {}, {}) must be finite, > 0, and non-overflowing",
+                        h.x, h.y, h.z
+                    )));
+                }
+            }
+            Self::Sphere {
+                radius,
+                segments,
+                rings,
+            } => {
+                if !radius.is_finite() || *radius <= 0.0 || !(*radius * 2.0).is_finite() {
+                    return Err(render_err(format!(
+                        "{ctx}: Sphere radius {radius} must be finite, > 0, and non-overflowing"
+                    )));
+                }
+                if *segments < 3 || *segments > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Sphere segments {segments} must be in 3..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+                if *rings < 2 || *rings > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Sphere rings {rings} must be in 2..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+            }
+            Self::Cylinder {
+                radius,
+                half_height,
+                segments,
+            } => {
+                if !radius.is_finite() || *radius <= 0.0 || !(*radius * 2.0).is_finite() {
+                    return Err(render_err(format!(
+                        "{ctx}: Cylinder radius {radius} must be finite, > 0, and non-overflowing"
+                    )));
+                }
+                if !half_height.is_finite()
+                    || *half_height <= 0.0
+                    || !(*half_height * 2.0).is_finite()
+                {
+                    return Err(render_err(format!(
+                        "{ctx}: Cylinder half_height {half_height} must be finite, > 0, and non-overflowing"
+                    )));
+                }
+                if *segments < 3 || *segments > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Cylinder segments {segments} must be in 3..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+            }
+            Self::Capsule {
+                radius,
+                half_height,
+                segments,
+                rings,
+            } => {
+                if !radius.is_finite() || *radius <= 0.0 || !(*radius * 2.0).is_finite() {
+                    return Err(render_err(format!(
+                        "{ctx}: Capsule radius {radius} must be finite, > 0, and non-overflowing"
+                    )));
+                }
+                if !half_height.is_finite()
+                    || *half_height < 0.0
+                    || !(*half_height + *radius).is_finite()
+                    || !(2.0 * (*half_height + *radius)).is_finite()
+                {
+                    return Err(render_err(format!(
+                        "{ctx}: Capsule half_height {half_height} + radius {radius} must be finite and non-overflowing"
+                    )));
+                }
+                if *segments < 3 || *segments > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Capsule segments {segments} must be in 3..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+                if *rings < 2 || *rings > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Capsule rings {rings} must be in 2..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+            }
+            Self::Plane {
+                half_extents: h,
+                subdivisions,
+            } => {
+                if !h.x.is_finite()
+                    || !h.y.is_finite()
+                    || h.x <= 0.0
+                    || h.y <= 0.0
+                    || !(h.x * 2.0).is_finite()
+                    || !(h.y * 2.0).is_finite()
+                {
+                    return Err(render_err(format!(
+                        "{ctx}: Plane half_extents ({}, {}) must be finite, > 0, and non-overflowing",
+                        h.x, h.y
+                    )));
+                }
+                if *subdivisions < 1 || *subdivisions > MAX_PRIMITIVE_DETAIL {
+                    return Err(render_err(format!(
+                        "{ctx}: Plane subdivisions {subdivisions} must be in 1..={MAX_PRIMITIVE_DETAIL}"
+                    )));
+                }
+            }
+            Self::Custom(name) => {
+                if !custom_meshes.contains_key(name) {
+                    return Err(render_err(format!(
+                        "{ctx}: Primitive::Custom({name:?}) not found in Frame::custom_meshes"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One renderable 3D instance in a [`Frame`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    /// Stable entity or draw identifier.
+    pub id: u64,
+    /// Semantic label used by `inspect` and spatial invariants (`grounded`, `subject_visible`, `no_aabb_overlap`).
+    pub label: String,
+    pub mesh: Primitive,
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub position: Vec3,
+    #[serde(with = "crate::mesh::serde_quat")]
+    pub rotation: Quat,
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub scale: Vec3,
+    pub material: Material,
+    pub cast_shadow: bool,
+}
+
+impl Instance {
+    /// Convenience constructor at `(position, Quat::IDENTITY, Vec3::ONE)` with shadow casting enabled.
+    pub fn new(
+        id: u64,
+        label: impl Into<String>,
+        mesh: Primitive,
+        position: Vec3,
+        material: Material,
+    ) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            mesh,
+            position,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            material,
+            cast_shadow: true,
+        }
+    }
+
+    /// Builder helper to set rotation.
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Builder helper to set non-uniform scale.
+    pub fn with_scale(mut self, scale: Vec3) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Builder helper to toggle shadow casting.
+    pub fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+
+    pub fn validate(
+        &self,
+        idx: usize,
+        custom_meshes: &BTreeMap<String, MeshData>,
+    ) -> Result<(), Error> {
+        let ctx = format!("instances[{idx}] ({})", self.label);
+        if !vec3_finite(self.position) {
+            return Err(render_err(format!("{ctx}: non-finite position")));
+        }
+        let q_len_sq = spatial::length_squared4(self.rotation);
+        if !quat_finite(self.rotation) || !q_len_sq.is_finite() || q_len_sq <= 1e-12 {
+            return Err(render_err(format!(
+                "{ctx}: non-finite, zero-length, or overflowing rotation quaternion"
+            )));
+        }
+        if !vec3_finite(self.scale)
+            || self.scale.x <= 0.0
+            || self.scale.y <= 0.0
+            || self.scale.z <= 0.0
+            || !(1.0 / self.scale.x).is_finite()
+            || !(1.0 / self.scale.y).is_finite()
+            || !(1.0 / self.scale.z).is_finite()
+        {
+            return Err(render_err(format!(
+                "{ctx}: scale ({}, {}, {}) must be finite, strictly positive, and have finite inverse",
+                self.scale.x, self.scale.y, self.scale.z
+            )));
+        }
+        if !mat4_finite(self.model_matrix()) || !mat4_finite(self.normal_matrix()) {
+            return Err(render_err(format!(
+                "{ctx}: transform produces non-finite model or normal matrix"
+            )));
+        }
+        self.mesh.validate(&ctx, custom_meshes)?;
+        self.material.validate(&ctx)?;
+        Ok(())
+    }
+
+    /// Deterministic TRS model matrix (`T * R * S`) using `scrim_math::spatial::normalize4`.
+    pub fn model_matrix(&self) -> Mat4 {
+        let q = spatial::normalize4(self.rotation);
+        Mat4::from_scale_rotation_translation(self.scale, q, self.position)
+    }
+
+    /// Inverse-transpose of the upper 3x3 model matrix (padded to 4x4) for accurate
+    /// world-space lighting normals under non-uniform scaling.
+    pub fn normal_matrix(&self) -> Mat4 {
+        let q = spatial::normalize4(self.rotation);
+        let inv_scale = Vec3::new(1.0 / self.scale.x, 1.0 / self.scale.y, 1.0 / self.scale.z);
+        Mat4::from_scale_rotation_translation(inv_scale, q, Vec3::ZERO)
+    }
+
+    /// Transforms the 8 corners of `local_aabb` by this instance's model matrix into
+    /// a conservative world-space AABB.
+    ///
+    /// Note: rotating round primitives (spheres, cylinders, capsules) off-axis
+    /// transforms their bounding box corners and may inflate extents by up to `sqrt(2)`.
+    pub fn world_aabb(&self, local_aabb: Aabb) -> Aabb {
+        let m = self.model_matrix();
+        let corners = local_aabb.corners();
+        let p0 = m.transform_point3(corners[0]);
+        let mut min = p0;
+        let mut max = p0;
+        for c in &corners[1..] {
+            let p = m.transform_point3(*c);
+            min.x = dmath::min(min.x, p.x);
+            min.y = dmath::min(min.y, p.y);
+            min.z = dmath::min(min.z, p.z);
+            max.x = dmath::max(max.x, p.x);
+            max.y = dmath::max(max.y, p.y);
+            max.z = dmath::max(max.z, p.z);
+        }
+        Aabb { min, max }
+    }
+}
+
+/// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub tick: u64,
+    pub elapsed_s: f64,
+    pub camera: Camera,
+    pub environment: Environment,
+    pub sun: DirectionalLight,
+    pub point_lights: Vec<PointLight>,
+    pub custom_meshes: BTreeMap<String, MeshData>,
+    pub instances: Vec<Instance>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            elapsed_s: 0.0,
+            camera: Camera::default(),
+            environment: Environment::default(),
+            sun: DirectionalLight::default(),
+            point_lights: Vec::new(),
+            custom_meshes: BTreeMap::new(),
+            instances: Vec::new(),
+        }
+    }
+}
+
+/// Projected screen-space summary of one [`Instance`] for agent inspection and visual invariants.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectedInstance {
+    pub id: u64,
+    pub label: String,
+    pub world_aabb: Aabb,
+    pub on_screen: bool,
+    pub clipped: bool,
+    /// Minimum WebGPU NDC depth in `[0.0, 1.0]` when in front of the camera, or `-1.0` when completely behind the near plane.
+    pub depth_min: f32,
+    /// Maximum WebGPU NDC depth in `[0.0, 1.0]` when in front of the camera, or `-1.0` when completely behind the near plane.
+    pub depth_max: f32,
+    /// Clamped viewport rectangle `[x0, y0, x1, y1]` in pixels (when `on_screen` is true).
+    pub screen_bbox: Option<[f32; 4]>,
+    /// Percentage (`0.0..=100.0`) of viewport pixels covered by `screen_bbox`.
+    pub coverage_pct: f32,
+}
+
+impl Frame {
+    /// Validates every camera, light, environment, custom mesh, and instance field.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
+            return Err(render_err(format!(
+                "frame.elapsed_s = {} must be finite and >= 0.0",
+                self.elapsed_s
+            )));
+        }
+        self.camera.validate()?;
+        self.environment.validate()?;
+        self.sun.validate()?;
+        if self.point_lights.len() > MAX_POINT_LIGHTS {
+            return Err(render_err(format!(
+                "frame has {} point lights (maximum is {MAX_POINT_LIGHTS})",
+                self.point_lights.len()
+            )));
+        }
+        for (i, pl) in self.point_lights.iter().enumerate() {
+            pl.validate(i)?;
+        }
+        if self.custom_meshes.len() > MAX_CUSTOM_MESHES {
+            return Err(render_err(format!(
+                "frame has {} custom meshes (maximum is {MAX_CUSTOM_MESHES})",
+                self.custom_meshes.len()
+            )));
+        }
+        for (name, mesh) in &self.custom_meshes {
+            if name.trim().is_empty() {
+                return Err(render_err("custom_meshes key must not be empty"));
+            }
+            mesh.validate(&format!("custom_meshes[{name:?}]"))?;
+        }
+        if self.instances.len() > MAX_INSTANCES {
+            return Err(render_err(format!(
+                "frame has {} instances (maximum is {MAX_INSTANCES})",
+                self.instances.len()
+            )));
+        }
+        for (i, inst) in self.instances.iter().enumerate() {
+            inst.validate(i, &self.custom_meshes)?;
+        }
+        Ok(())
+    }
+
+    /// Computes the world-space AABB for `inst`, looking up custom meshes if needed.
+    pub fn instance_world_aabb(&self, inst: &Instance) -> Result<Aabb, Error> {
+        let local = match &inst.mesh {
+            Primitive::Custom(name) => {
+                let mesh = self.custom_meshes.get(name).ok_or_else(|| {
+                    render_err(format!(
+                        "instance {:?}: unknown custom mesh {name:?}",
+                        inst.label
+                    ))
+                })?;
+                mesh.local_aabb()?
+            }
+            other => {
+                primitive_local_aabb(other).expect("non-custom primitive always has local AABB")
+            }
+        };
+        let wb = inst.world_aabb(local);
+        if !aabb_finite(wb) {
+            return Err(render_err(format!(
+                "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
+                inst.label, inst.id
+            )));
+        }
+        Ok(wb)
+    }
+
+    /// Computes the union world-space AABB across all instances (or a default unit box if empty).
+    pub fn scene_aabb(&self) -> Result<Aabb, Error> {
+        let mut iter = self.instances.iter();
+        let Some(first) = iter.next() else {
+            return Ok(Aabb {
+                min: Vec3::splat(-5.0),
+                max: Vec3::splat(5.0),
+            });
+        };
+        let mut bounds = self.instance_world_aabb(first)?;
+        for inst in iter {
+            bounds = bounds.union(self.instance_world_aabb(inst)?);
+        }
+        Ok(bounds)
+    }
+
+    /// Projects every instance in this frame into screen-space pixel coordinates
+    /// for viewport `(width, height)`.
+    pub fn project_instances(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<ProjectedInstance>, Error> {
+        self.validate()?;
+        self.project_instances_validated(width, height)
+    }
+
+    fn project_instances_validated(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<ProjectedInstance>, Error> {
+        if width == 0 || height == 0 {
+            return Err(render_err(format!(
+                "viewport dimensions must be > 0, got {width}x{height}"
+            )));
+        }
+        let vp = self.camera.view_projection(width, height);
+        if !mat4_finite(vp) {
+            return Err(render_err(
+                "camera view-projection matrix overflowed to non-finite values",
+            ));
+        }
+        let wf = width as f32;
+        let hf = height as f32;
+        let area = wf * hf;
+        let w_eps = self.camera.near * 0.5;
+
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (2, 3),
+            (4, 5),
+            (6, 7),
+            (0, 2),
+            (1, 3),
+            (4, 6),
+            (5, 7),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+
+        let mut out = Vec::with_capacity(self.instances.len());
+        for inst in &self.instances {
+            let world_aabb = self.instance_world_aabb(inst)?;
+            let corners = world_aabb.corners();
+            let mut clip_corners = [Vec4::ZERO; 8];
+            let mut all_in_frustum = true;
+
+            for (dst, c) in clip_corners.iter_mut().zip(corners) {
+                let clip = vp * Vec4::new(c.x, c.y, c.z, 1.0);
+                if !vec4_finite(clip) {
+                    return Err(render_err(format!(
+                        "instance {:?} (id={}): projected clip coordinate is non-finite",
+                        inst.label, inst.id
+                    )));
+                }
+                *dst = clip;
+                // Positive NaN-safe frustum membership test.
+                if !(clip.w >= self.camera.near
+                    && clip.z >= 0.0
+                    && clip.z <= clip.w
+                    && clip.x.abs() <= clip.w
+                    && clip.y.abs() <= clip.w)
+                {
+                    all_in_frustum = false;
+                }
+            }
+
+            let mut any_in_front = false;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut depth_min = f32::INFINITY;
+            let mut depth_max = f32::NEG_INFINITY;
+
+            let mut accumulate = |clip: Vec4| {
+                if clip.w >= w_eps {
+                    let ndc_x = clip.x / clip.w;
+                    let ndc_y = clip.y / clip.w;
+                    let ndc_z = clip.z / clip.w;
+                    if ndc_x.is_finite() && ndc_y.is_finite() && ndc_z.is_finite() {
+                        any_in_front = true;
+                        let px = (ndc_x * 0.5 + 0.5) * wf;
+                        let py = (0.5 - ndc_y * 0.5) * hf;
+                        min_x = dmath::min(min_x, px);
+                        max_x = dmath::max(max_x, px);
+                        min_y = dmath::min(min_y, py);
+                        max_y = dmath::max(max_y, py);
+                        depth_min = dmath::min(depth_min, ndc_z);
+                        depth_max = dmath::max(depth_max, ndc_z);
+                    }
+                }
+            };
+
+            for &c in &clip_corners {
+                if c.z >= 0.0 && c.w >= w_eps {
+                    accumulate(c);
+                }
+            }
+            // Clip edges crossing the near plane (`clip.z == 0.0`) so large surfaces
+            // extending behind the camera still cover the foreground viewport accurately.
+            // Analytically, `clip.z == 0.0` implies `view_z == -near` => `clip.w == near`,
+            // eliminating catastrophic cancellation on huge world extents.
+            for (i, j) in EDGES {
+                let a = clip_corners[i];
+                let b = clip_corners[j];
+                let a_in = a.z >= 0.0 && a.w >= w_eps;
+                let b_in = b.z >= 0.0 && b.w >= w_eps;
+                if a_in != b_in {
+                    let denom = a.z - b.z;
+                    if denom.abs() > 0.0 && denom.is_finite() {
+                        let t = dmath::clamp(a.z / denom, 0.0, 1.0);
+                        let p = Vec4::new(
+                            a.x + (b.x - a.x) * t,
+                            a.y + (b.y - a.y) * t,
+                            0.0,
+                            self.camera.near,
+                        );
+                        accumulate(p);
+                    }
+                }
+            }
+
+            let (on_screen, screen_bbox, coverage_pct) =
+                if any_in_front && depth_max >= 0.0 && depth_min <= 1.0 {
+                    let cx0 = dmath::clamp(min_x, 0.0, wf);
+                    let cy0 = dmath::clamp(min_y, 0.0, hf);
+                    let cx1 = dmath::clamp(max_x, 0.0, wf);
+                    let cy1 = dmath::clamp(max_y, 0.0, hf);
+                    let bw = dmath::max(0.0, cx1 - cx0);
+                    let bh = dmath::max(0.0, cy1 - cy0);
+                    let visible = bw > 0.0 && bh > 0.0;
+                    let cov = if visible {
+                        (bw * bh / area) * 100.0
+                    } else {
+                        0.0
+                    };
+                    (visible, visible.then_some([cx0, cy0, cx1, cy1]), cov)
+                } else {
+                    (false, None, 0.0)
+                };
+
+            out.push(ProjectedInstance {
+                id: inst.id,
+                label: inst.label.clone(),
+                world_aabb,
+                on_screen,
+                clipped: on_screen && !all_in_frustum,
+                depth_min: if depth_min.is_finite() {
+                    depth_min
+                } else {
+                    -1.0
+                },
+                depth_max: if depth_max.is_finite() {
+                    depth_max
+                } else {
+                    -1.0
+                },
+                screen_bbox,
+                coverage_pct,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Computes a canonical 64-bit FNV-1a hex digest of this validated Render IR
+    /// (bit-identical across `x86_64` and `arm64`, `dev` and `release`).
+    pub fn ir_hash(&self) -> Result<String, Error> {
+        self.validate()?;
+        Ok(self.ir_hash_validated())
+    }
+
+    fn ir_hash_validated(&self) -> String {
+        let mut h = Fnv1a64::new();
+        h.write_str("scrim-render-ir-v1");
+        h.write_u64(self.tick);
+        h.write_f64(self.elapsed_s);
+
+        // Camera
+        hash_vec3(&mut h, self.camera.eye);
+        hash_vec3(&mut h, self.camera.target);
+        hash_vec3(&mut h, self.camera.up);
+        h.write_f32(self.camera.fov_y_deg);
+        h.write_f32(self.camera.near);
+        h.write_f32(self.camera.far);
+
+        // Environment
+        hash_f32_slice(&mut h, &self.environment.sky_top);
+        hash_f32_slice(&mut h, &self.environment.sky_horizon);
+        hash_f32_slice(&mut h, &self.environment.ground_color);
+        h.write_f32(self.environment.ambient_intensity);
+        hash_f32_slice(&mut h, &self.environment.fog_color);
+        h.write_f32(self.environment.fog_density);
+
+        // Sun
+        hash_vec3(&mut h, self.sun.direction);
+        hash_f32_slice(&mut h, &self.sun.color);
+        h.write_f32(self.sun.intensity);
+        h.write_u8(u8::from(self.sun.casts_shadow));
+
+        // Point lights
+        h.write_u64(self.point_lights.len() as u64);
+        for pl in &self.point_lights {
+            hash_vec3(&mut h, pl.position);
+            hash_f32_slice(&mut h, &pl.color);
+            h.write_f32(pl.intensity);
+            h.write_f32(pl.range);
+        }
+
+        // Custom meshes (BTreeMap iteration order is deterministic)
+        h.write_u64(self.custom_meshes.len() as u64);
+        for (name, mesh) in &self.custom_meshes {
+            h.write_str(name);
+            h.write_u64(mesh.vertices.len() as u64);
+            for v in &mesh.vertices {
+                hash_f32_slice(&mut h, &v.position);
+                hash_f32_slice(&mut h, &v.normal);
+                hash_f32_slice(&mut h, &v.uv);
+            }
+            h.write_u64(mesh.indices.len() as u64);
+            for &idx in &mesh.indices {
+                h.write_u32(idx);
+            }
+        }
+
+        // Instances
+        h.write_u64(self.instances.len() as u64);
+        for inst in &self.instances {
+            h.write_u64(inst.id);
+            h.write_str(&inst.label);
+            match &inst.mesh {
+                Primitive::Cube { half_extents } => {
+                    h.write_u8(1);
+                    hash_vec3(&mut h, *half_extents);
+                }
+                Primitive::Sphere {
+                    radius,
+                    segments,
+                    rings,
+                } => {
+                    h.write_u8(2);
+                    h.write_f32(*radius);
+                    h.write_u32(u32::from(*segments));
+                    h.write_u32(u32::from(*rings));
+                }
+                Primitive::Cylinder {
+                    radius,
+                    half_height,
+                    segments,
+                } => {
+                    h.write_u8(3);
+                    h.write_f32(*radius);
+                    h.write_f32(*half_height);
+                    h.write_u32(u32::from(*segments));
+                }
+                Primitive::Capsule {
+                    radius,
+                    half_height,
+                    segments,
+                    rings,
+                } => {
+                    h.write_u8(4);
+                    h.write_f32(*radius);
+                    h.write_f32(*half_height);
+                    h.write_u32(u32::from(*segments));
+                    h.write_u32(u32::from(*rings));
+                }
+                Primitive::Plane {
+                    half_extents,
+                    subdivisions,
+                } => {
+                    h.write_u8(5);
+                    h.write_f32(half_extents.x);
+                    h.write_f32(half_extents.y);
+                    h.write_u32(u32::from(*subdivisions));
+                }
+                Primitive::Custom(name) => {
+                    h.write_u8(6);
+                    h.write_str(name);
+                }
+            }
+            hash_vec3(&mut h, inst.position);
+            h.write_f32(inst.rotation.x);
+            h.write_f32(inst.rotation.y);
+            h.write_f32(inst.rotation.z);
+            h.write_f32(inst.rotation.w);
+            hash_vec3(&mut h, inst.scale);
+            hash_f32_slice(&mut h, &inst.material.albedo);
+            h.write_f32(inst.material.metallic);
+            h.write_f32(inst.material.roughness);
+            hash_f32_slice(&mut h, &inst.material.emissive);
+            h.write_f32(inst.material.checker_scale);
+            h.write_u8(u8::from(inst.cast_shadow));
+        }
+
+        format!("{:016x}", h.finish())
+    }
+
+    /// Emits a structured JSON inspection snapshot (camera, lights, `ir_hash`,
+    /// scene bounds, and per-instance projected screen-space bounding boxes) for
+    /// coding agents to verify visual framing and spatial placement numerically.
+    pub fn to_inspect_json(&self, width: u32, height: u32) -> Result<Value, Error> {
+        self.validate()?;
+        let ir_hash = self.ir_hash_validated();
+        let projected = self.project_instances_validated(width, height)?;
+        let scene_aabb = if let Some(first) = projected.first() {
+            let mut b = first.world_aabb;
+            for p in &projected[1..] {
+                b = b.union(p.world_aabb);
+            }
+            b
+        } else {
+            Aabb {
+                min: Vec3::splat(-5.0),
+                max: Vec3::splat(5.0),
+            }
+        };
+        let visible_count = projected.iter().filter(|p| p.on_screen).count();
+        Ok(json!({
+            "tick": self.tick,
+            "elapsed_s": self.elapsed_s,
+            "viewport": [width, height],
+            "ir_hash": ir_hash,
+            "camera": {
+                "eye": self.camera.eye.to_array(),
+                "target": self.camera.target.to_array(),
+                "up": self.camera.up.to_array(),
+                "fov_y_deg": self.camera.fov_y_deg,
+                "near": self.camera.near,
+                "far": self.camera.far,
+            },
+            "sun": {
+                "direction": self.sun.direction.to_array(),
+                "color": self.sun.color,
+                "intensity": self.sun.intensity,
+                "casts_shadow": self.sun.casts_shadow,
+            },
+            "point_light_count": self.point_lights.len(),
+            "custom_mesh_count": self.custom_meshes.len(),
+            "instance_count": self.instances.len(),
+            "visible_instance_count": visible_count,
+            "scene_aabb": {
+                "min": scene_aabb.min.to_array(),
+                "max": scene_aabb.max.to_array(),
+            },
+            "instances": projected.iter().map(|p| json!({
+                "id": p.id,
+                "label": p.label,
+                "on_screen": p.on_screen,
+                "clipped": p.clipped,
+                "depth_min": p.depth_min,
+                "depth_max": p.depth_max,
+                "screen_bbox": p.screen_bbox,
+                "coverage_pct": p.coverage_pct,
+                "world_aabb": {
+                    "min": p.world_aabb.min.to_array(),
+                    "max": p.world_aabb.max.to_array(),
+                },
+            })).collect::<Vec<_>>(),
+        }))
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+fn vec4_finite(v: Vec4) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.w.is_finite()
+}
+
+#[inline]
+fn quat_finite(q: Quat) -> bool {
+    q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite()
+}
+
+#[inline]
+fn mat4_finite(m: Mat4) -> bool {
+    m.to_cols_array().iter().all(|v| v.is_finite())
+}
+
+#[inline]
+fn aabb_finite(b: Aabb) -> bool {
+    vec3_finite(b.min) && vec3_finite(b.max)
+}
+
+fn validate_rgb(ctx: &str, rgb: [f32; 3]) -> Result<(), Error> {
+    for (c, &v) in rgb.iter().enumerate() {
+        if !v.is_finite() || v < 0.0 {
+            return Err(render_err(format!(
+                "{ctx}[{c}] = {v} must be finite and >= 0.0"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn hash_vec3(h: &mut Fnv1a64, v: Vec3) {
+    h.write_f32(v.x);
+    h.write_f32(v.y);
+    h.write_f32(v.z);
+}
+
+#[inline]
+fn hash_f32_slice(h: &mut Fnv1a64, vals: &[f32]) {
+    for &v in vals {
+        h.write_f32(v);
+    }
+}

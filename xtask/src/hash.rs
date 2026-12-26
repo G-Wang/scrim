@@ -487,6 +487,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m2::monkey_fuzz_10k_and_replay".to_string(),
         case_m2_monkey_fuzz_10k_and_replay(),
     );
+    cases.insert(
+        "m4::render_ir_projection_and_hash".to_string(),
+        case_m4_render_ir_projection_and_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1643,6 +1647,213 @@ fn case_m2_monkey_fuzz_10k_and_replay() -> u64 {
     h.finish()
 }
 
+fn case_m4_render_ir_projection_and_hash() -> u64 {
+    use scrim_render::{
+        Camera, ContactTile, DirectionalLight, Environment, Frame, FrameSample, Instance, Material,
+        MeshData, PointLight, Primitive, RenderedImage, Vertex, VisualCheck, all_passed,
+        contact_sheet, evaluate_clip_checks, generate_primitive,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Deterministic procedural geometry across all 5 primitives.
+    let prims = [
+        Primitive::cube(1.25, 0.75, 0.5),
+        Primitive::sphere(0.65),
+        Primitive::cylinder(0.45, 1.1),
+        Primitive::capsule(0.35, 0.5),
+        Primitive::plane(18.0, 18.0),
+    ];
+    for prim in &prims {
+        let mesh = generate_primitive(prim).expect("generate primitive");
+        mesh.validate("xtask-prim").expect("valid primitive");
+        h.write_u64(mesh.vertices.len() as u64);
+        for v in &mesh.vertices {
+            for c in v.position {
+                h.write_f32(c);
+            }
+            for c in v.normal {
+                h.write_f32(c);
+            }
+            for c in v.uv {
+                h.write_f32(c);
+            }
+        }
+        h.write_u64(mesh.indices.len() as u64);
+        for &idx in &mesh.indices {
+            h.write_u32(idx);
+        }
+    }
+
+    let mut custom_meshes = BTreeMap::new();
+    custom_meshes.insert(
+        "fin".to_string(),
+        MeshData {
+            vertices: vec![
+                Vertex::new([-0.3, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+                Vertex::new([0.3, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+                Vertex::new([0.0, 0.8, 0.0], [0.0, 0.0, 1.0], [0.5, 1.0]),
+            ],
+            indices: vec![0, 1, 2],
+        },
+    );
+
+    // 2. Render IR hash + near-plane clipped projection across 4 simulated camera/rover ticks.
+    let mut frames = Vec::with_capacity(4);
+    let mut images = Vec::with_capacity(4);
+    for step in 0..4u64 {
+        let t = (step as f32) * 0.5;
+        let frame = Frame {
+            tick: step * 15,
+            elapsed_s: f64::from(t),
+            camera: Camera {
+                eye: Vec3::new(dmath::sin(t * 0.4) * 3.0, 6.5, 12.0),
+                target: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::Y,
+                fov_y_deg: 50.0,
+                near: 0.1,
+                far: 150.0,
+            },
+            environment: Environment::default(),
+            sun: DirectionalLight::default(),
+            point_lights: vec![PointLight {
+                position: Vec3::new(0.0, 3.0, -2.0),
+                color: [0.3, 0.85, 1.0],
+                intensity: 5.0,
+                range: 10.0,
+            }],
+            custom_meshes: custom_meshes.clone(),
+            instances: vec![
+                Instance::new(
+                    1,
+                    "ground",
+                    Primitive::plane(20.0, 20.0),
+                    Vec3::ZERO,
+                    Material::matte(0.2, 0.22, 0.2, 0.85),
+                ),
+                Instance::new(
+                    2,
+                    "rover_0",
+                    Primitive::cube(0.6, 0.4, 0.5),
+                    Vec3::new(-2.0 + t * 2.0, 0.4, 1.5),
+                    Material::matte(0.85, 0.3, 0.2, 0.45),
+                )
+                .with_rotation(quat_from_rotation_y(t * 0.35)),
+                Instance::new(
+                    3,
+                    "pillar",
+                    Primitive::cylinder(0.5, 1.4),
+                    Vec3::new(0.0, 1.4, -2.5),
+                    Material::metal(0.7, 0.72, 0.78, 0.3),
+                ),
+                Instance::new(
+                    4,
+                    "beacon_fin",
+                    Primitive::Custom("fin".to_string()),
+                    Vec3::new(0.0, 2.8, -2.5),
+                    Material::emissive(0.25, 0.85, 1.0, 1.5),
+                ),
+            ],
+        };
+
+        let ir_hex = frame.ir_hash().expect("ir_hash");
+        h.write_str(&ir_hex);
+        let projected = frame.project_instances(640, 360).expect("project");
+        for p in &projected {
+            h.write_u64(p.id);
+            h.write_u8(u8::from(p.on_screen));
+            h.write_u8(u8::from(p.clipped));
+            h.write_f32(p.depth_min);
+            h.write_f32(p.depth_max);
+            h.write_f32(p.coverage_pct);
+            if let Some(bb) = p.screen_bbox {
+                for c in bb {
+                    h.write_f32(c);
+                }
+            }
+        }
+
+        // Synthetic moving tile image for deterministic metrics/diff/PNG/contact-sheet hashing.
+        let mut img = RenderedImage::filled(48, 32, [24, 34, 48, 255]).expect("filled");
+        for y in 0..32u32 {
+            for x in 0..48u32 {
+                let r = (((x + (step as u32) * 7) * 5) % 256) as u8;
+                let g = ((y * 7 + (step as u32) * 19) % 256) as u8;
+                let b = (((x ^ y) * 3) % 256) as u8;
+                img.set_pixel(x, y, [r, g, b, 255]);
+            }
+        }
+        let metrics = img.metrics();
+        h.write_str(&metrics.pixel_hash);
+        h.write_f64(metrics.mean_luma);
+        h.write_f64(metrics.luma_std);
+
+        frames.push(frame);
+        images.push(img);
+    }
+
+    // 3. Visual invariants, ImageDiff, contact sheet, and lossless PNG roundtrip (hash RGBA, not deflate stream).
+    let samples: Vec<FrameSample<'_>> = frames
+        .iter()
+        .zip(&images)
+        .map(|(frame, image)| FrameSample { frame, image })
+        .collect();
+    let results = evaluate_clip_checks(
+        &samples,
+        &[
+            VisualCheck::not_blank(),
+            VisualCheck::motion_detected(),
+            VisualCheck::SubjectVisible {
+                label: "rover*".to_string(),
+                min_coverage_pct: 0.5,
+                require_unclipped: true,
+            },
+            VisualCheck::Grounded {
+                label: "rover*".to_string(),
+                ground_y: 0.0,
+                max_gap: 0.01,
+                max_penetration: 0.01,
+            },
+            VisualCheck::NoAabbOverlap {
+                label_a: "rover*".to_string(),
+                label_b: "pillar".to_string(),
+                margin: 0.0,
+            },
+        ],
+    )
+    .expect("evaluate clip checks");
+    assert!(
+        all_passed(&results),
+        "M4 xtask visual checks failed: {results:#?}"
+    );
+
+    let diff = images[0].diff(&images[3]).expect("image diff");
+    h.write_u64(diff.diff_pixels);
+    h.write_f64(diff.mean_abs_error);
+    h.write_f64(diff.rmse);
+    if let Some(psnr) = diff.psnr_db {
+        h.write_f64(psnr);
+    }
+
+    let tiles: Vec<ContactTile<'_>> = frames
+        .iter()
+        .zip(&images)
+        .map(|(f, img)| ContactTile {
+            label: format!("T={:03}", f.tick),
+            image: img,
+        })
+        .collect();
+    let sheet = contact_sheet(&tiles, 2, 4).expect("contact sheet");
+    let png_bytes = sheet.encode_png().expect("encode png");
+    let decoded = RenderedImage::decode_png(&png_bytes).expect("decode png");
+    assert_eq!(decoded, sheet);
+    h.write_u32(sheet.width());
+    h.write_u32(sheet.height());
+    h.write_bytes(sheet.rgba());
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -1824,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_m0_m1_m2_digests_are_stable() {
+    fn golden_m0_m1_m2_m4_digests_are_stable() {
         let report = run_suite().unwrap();
         assert_eq!(
             report.cases.get("m0::fnv1a_le_u64"),
@@ -1866,7 +2077,11 @@ mod tests {
             report.cases.get("m2::monkey_fuzz_10k_and_replay"),
             Some(&0x8cb3_de4e_7d0b_e54d)
         );
-        assert_eq!(report.aggregate_hash, 0xfbfa_439d_555b_1227);
+        assert_eq!(
+            report.cases.get("m4::render_ir_projection_and_hash"),
+            Some(&0x7c50_5079_cb09_9607)
+        );
+        assert_eq!(report.aggregate_hash, 0x6170_1cbc_d6d8_08e5);
     }
 
     #[test]
