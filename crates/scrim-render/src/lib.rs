@@ -11,9 +11,13 @@
 //! - [`mesh`]: Deterministic procedural 3D meshes (`Cube`, `Sphere`, `Cylinder`,
 //!   `Capsule`, `Plane`) computed via `scrim-math::dmath` so vertices and AABBs
 //!   match bit-for-bit across `x86_64` and `arm64`.
-//! - `renderer` (enabled by default feature `gpu`): Headless offscreen
+//! - `renderer` (enabled by default feature `gpu`): Offscreen and host-target
 //!   `wgpu` PBR + 3x3 PCF shadow + sky/fog renderer with zero window/display
-//!   server requirements and zero process-wide mutable globals.
+//!   server requirements and zero process-wide mutable globals. A host with
+//!   its own device uses `Renderer::from_device` and `Renderer::render_to_view`
+//!   for direct presentation. It supplies the default surface texture view and
+//!   physical pixel size each frame, skips minimized (zero-sized) windows,
+//!   and presents afterwards. `Renderer::render` remains a synchronous capture.
 //! - [`image`]: Tightly-packed RGBA8 [`RenderedImage`], pure-Rust PNG I/O,
 //!   [`ImageMetrics`], [`ImageDiff`], diff heatmaps, and labeled [`contact_sheet`]
 //!   composition with a built-in 5x7 ASCII bitmap font.
