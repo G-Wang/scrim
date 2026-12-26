@@ -69,6 +69,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic navigation validation error: invalid NavMesh/builder geometry, missing Transform, non-unit scale, or invalid NavAgent/NavObstacle/NavConfig/query input",
     ),
     (
+        "E-ANIM",
+        "Deterministic animation validation error: invalid Skeleton/AnimClip/AnimLibrary, missing skeleton/clip/bone, orphan IK/LookAt/Spring component, non-unit scale, or invalid pose/config input",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),

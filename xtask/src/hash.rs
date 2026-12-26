@@ -499,6 +499,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m5::nav_mesh_pathfinding_crowd_and_snapshot".to_string(),
         case_m5_nav_mesh_pathfinding_crowd_and_snapshot(),
     );
+    cases.insert(
+        "m5::anim_skeleton_blend_ik_spring_and_snapshot".to_string(),
+        case_m5_anim_skeleton_blend_ik_spring_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2315,6 +2319,209 @@ fn case_m5_nav_mesh_pathfinding_crowd_and_snapshot() -> u64 {
     h.finish()
 }
 
+/// Deterministic M5c skeletal animation workload exercising topological `Skeleton` FK,
+/// `SkinPalette`, `AnimClip` cross-fade + 1D locomotion blend + masked additive layer +
+/// loop-aware root motion + timed markers, analytical 2-bone IK, clamped look-at,
+/// fixed-substep spring bones, `AnimLibrary`/`AnimPoseStore` binary codecs, and
+/// mid-run snapshot/restore parity.
+fn case_m5_anim_skeleton_blend_ik_spring_and_snapshot() -> u64 {
+    use scrim_anim::{
+        AnimClip, AnimEvent, AnimLibrary, AnimLookAt, AnimPlayer, AnimPoseStore, AnimSpringBone,
+        AnimTwoBoneIk, BlendCurve, BoneTrack, Keyframe, LoopMode, MotionAnalyzer, MotionFrame,
+        Skeleton,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Build canonical AnimLibrary with procedural biped skeleton + walk/run/idle/wave clips.
+    let mut lib = AnimLibrary::new();
+    let biped = Skeleton::humanoid_biped("biped");
+    lib.add_skeleton(biped.clone()).expect("add biped");
+
+    let walk = AnimClip::procedural_walk_cycle("walk", 1.0, 1.4, 0.45).expect("walk");
+    let run = AnimClip::procedural_walk_cycle("run", 0.65, 2.2, 0.72).expect("run");
+    let idle = AnimClip::procedural_idle("idle", 2.0).expect("idle");
+    let wave = AnimClip::new(
+        "wave",
+        0.8,
+        None,
+        vec![BoneTrack::new("forearm_r").with_rotations(vec![
+            Keyframe::new(0.0, quat_from_rotation_x(-0.3)),
+            Keyframe::new(0.4, quat_from_rotation_x(-0.9)),
+            Keyframe::new(0.8, quat_from_rotation_x(-0.3)),
+        ])],
+        Vec::new(),
+    )
+    .expect("wave");
+    lib.add_clip(walk).expect("add walk");
+    lib.add_clip(run).expect("add run");
+    lib.add_clip(idle).expect("add idle");
+    lib.add_clip(wave).expect("add wave");
+
+    let lib_bytes = lib.to_bytes();
+    let lib_rt = AnimLibrary::from_bytes(&lib_bytes).expect("decode AnimLibrary");
+    assert_eq!(lib_rt, lib);
+    h.write_u64(lib_bytes.len() as u64);
+    for &b in &lib_bytes {
+        h.write_u8(b);
+    }
+
+    // 2. Build deterministic 60 Hz Sim with 3 animated bipeds (cross-fade, 1D blend, additive,
+    //    root motion, world-space rigid 2-bone IK, stretchy model-space 2-bone IK, clamped
+    //    look-at, reverse ping-pong + spring bone, LoopMode::Once completion, and foot tracking).
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&scrim_anim::PLUGIN);
+
+    let setup_sim = |s: &mut scrim_core::Sim| -> scrim_core::Entity {
+        s.world
+            .try_opaque_mut::<AnimLibrary>()
+            .expect("anim::library")
+            .replace(lib.clone());
+
+        // Actor 0: walking biped with 1D run blend, upper-body additive wave, root motion,
+        // world-space rigid 2-bone IK reach on rotated/translated actor, head look-at, and foot tracking.
+        let a0 = s.world.spawn();
+        s.world.insert(
+            a0,
+            Transform {
+                translation: Vec3::new(1.5, 0.0, -0.5),
+                rotation: quat_from_rotation_y(0.25),
+                scale: Vec3::ONE,
+            },
+        );
+        let mut p0 = AnimPlayer::new("biped", "idle")
+            .with_blend_clip("run", 0.35)
+            .with_additive("wave", 0.6, Some("chest"))
+            .with_root_motion(true)
+            .with_feet("foot_l", "foot_r");
+        p0.transition_to("walk", 0.35, LoopMode::Loop, BlendCurve::Inertial);
+        s.world.insert(a0, p0);
+        s.world.insert(
+            a0,
+            AnimTwoBoneIk::new(
+                "hand_l",
+                Vec3::new(1.85, 1.25, 0.05),
+                Vec3::new(1.95, 1.0, -0.8),
+            )
+            .in_world(true)
+            .with_weight(0.85),
+        );
+        s.world.insert(
+            a0,
+            AnimLookAt::new("head", Vec3::new(3.0, 1.8, 5.0)).with_limits(65.0, 35.0),
+        );
+
+        // Actor 1: reverse ping-pong walker (`speed < 0`) with secondary-motion spring bone on `hand_r`.
+        let a1 = s.world.spawn();
+        s.world
+            .insert(a1, Transform::from_translation(Vec3::new(-2.0, 0.0, 0.0)));
+        let mut p1 = AnimPlayer::new("biped", "walk")
+            .with_loop_mode(LoopMode::PingPong)
+            .with_speed(-1.2)
+            .with_root_motion(true);
+        p1.time = 0.7;
+        s.world.insert(a1, p1);
+        s.world.insert(
+            a1,
+            AnimSpringBone::new("hand_r", Vec3::new(0.0, -0.25, 0.0)),
+        );
+
+        // Actor 2: LoopMode::Once walker with stretchy model-space 2-bone IK (`max_stretch = 1.15`).
+        let a2 = s.world.spawn();
+        s.world
+            .insert(a2, Transform::from_translation(Vec3::new(3.0, 0.0, 1.0)));
+        s.world.insert(
+            a2,
+            AnimPlayer::new("biped", "walk").with_loop_mode(LoopMode::Once),
+        );
+        let mut stretch_ik = AnimTwoBoneIk::new(
+            "hand_r",
+            Vec3::new(-0.2, 1.52, 0.65),
+            Vec3::new(-0.4, 1.1, -0.3),
+        )
+        .in_world(false);
+        stretch_ik.max_stretch = 1.15;
+        s.world.insert(a2, stretch_ik);
+
+        a0
+    };
+
+    let mut full = app.build(&Config::default()).expect("full anim sim");
+    let a0 = setup_sim(&mut full);
+    let mut ev_cursor = 0u64;
+    let mut frames = Vec::with_capacity(120);
+    for _ in 0..120 {
+        full.step().expect("anim step");
+        let evs = full.world.try_events::<AnimEvent>().expect("anim events");
+        for ev in evs.read_from(&mut ev_cursor) {
+            h.write_u32(ev.entity.index);
+            h.write_u32(ev.entity.generation);
+            h.write_u8(ev.kind as u8);
+            h.write_str(&ev.clip);
+            h.write_str(&ev.name);
+            h.write_f32(ev.clip_time);
+        }
+        let poses = full
+            .world
+            .try_opaque::<AnimPoseStore>()
+            .expect("anim::poses");
+        let xf0 = full
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(a0)
+            .unwrap()
+            .clone();
+        if let Some(st) = poses.get(a0) {
+            frames.push(MotionFrame {
+                dt: 1.0 / 60.0,
+                body_pos: xf0.translation,
+                body_rot: xf0.rotation,
+                model_bones: st.model.bones.clone(),
+                local_bones: Some(st.local.bones.clone()),
+            });
+        }
+    }
+    let summary = MotionAnalyzer::analyze(
+        &frames,
+        Some([
+            biped.bone_index("foot_l").unwrap(),
+            biped.bone_index("foot_r").unwrap(),
+        ]),
+        Some(&biped),
+        1e-4,
+    );
+    h.write_f32(summary.body_speed);
+    h.write_f32(summary.foot_swing);
+    h.write_f32(summary.foot_lift);
+    h.write_f32(summary.slide_ratio);
+    h.write_f32(summary.cadence_hz);
+    h.write_f32(summary.peak_bone_jerk);
+    h.write_u64(summary.bind_pose_frames as u64);
+    h.write_u32(summary.max_zigzag_jitter);
+
+    let full_hash = full.hash().expect("full anim hash");
+
+    // 3. Mid-run snapshot / restore at tick 60 must reproduce full_hash bit-for-bit.
+    let mut split = app.build(&Config::default()).expect("split anim sim");
+    setup_sim(&mut split);
+    split.steps(60).expect("anim split 1");
+    let snap = split.snapshot();
+    let mut restored = app.build(&Config::default()).expect("restored anim sim");
+    restored.restore(&snap).expect("restore anim snap");
+    assert_eq!(restored.hash().unwrap(), split.hash().unwrap());
+    restored.steps(60).expect("anim split 2");
+    assert_eq!(
+        restored.hash().unwrap(),
+        full_hash,
+        "M5c anim mid-run snapshot/restore diverged from uninterrupted run"
+    );
+
+    h.write_str(&full_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -2554,7 +2761,13 @@ mod tests {
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
             Some(&0x9eaf_a32f_5ad7_ad0f)
         );
-        assert_eq!(report.aggregate_hash, 0xb3d4_e043_bdbc_0cf2);
+        assert_eq!(
+            report
+                .cases
+                .get("m5::anim_skeleton_blend_ik_spring_and_snapshot"),
+            Some(&0x0eaa_ae0f_fca5_e8ab)
+        );
+        assert_eq!(report.aggregate_hash, 0xaf72_6581_a94e_0fd9);
     }
 
     #[test]

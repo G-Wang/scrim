@@ -66,3 +66,8 @@ a PR is merged.
   & G. W. Hodgman, *Communications of the ACM*, 1974), radius erosion, and T-junction-free convex
   rectangle merging following published heightfield navigation mesh principles (M. Mononen, *Study:
   Navigation Mesh Generation*, 2009), implemented from scratch with zero copied code.
+
+- **Analytical Two-Bone Inverse Kinematics & Quintic Smootherstep** (`crates/scrim-anim/src/ik.rs`, `crates/scrim-anim/src/clip.rs`):
+  Standard trigonometric law-of-cosines two-bone IK with explicit pole plane and Ken Perlin's
+  quintic C2 interpolation curve `6t^5 - 15t^4 + 10t^3` ("Improving Noise", *SIGGRAPH*, 2002),
+  implemented cleanly from published equations.

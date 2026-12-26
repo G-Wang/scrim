@@ -1,0 +1,249 @@
+//! Clean-room, bit-exact cross-architecture (`x86_64 == arm64`, `dev == release`)
+//! deterministic 3D skeletal animation, blending, IK, secondary-motion springs, and
+//! agent-first motion-quality telemetry crate for **Scrim**.
+//!
+//! # Design, Scope & Guarantees
+//! - `#![forbid(unsafe_code)]`, zero GPU/window/audio dependencies, zero
+//!   `HashMap`/`HashSet`, and zero mutable process-wide or thread-local globals.
+//! - All math flows strictly through `scrim-math` (`dmath`, `spatial`, scalar
+//!   `glam`) under the workspace `clippy.toml` bans.
+//! - **Flat topological skeletons ([`skeleton`]):** [`Skeleton`] validates
+//!   `parent < child` order so forward kinematics (`LocalPose -> ModelPose -> SkinPalette`)
+//!   runs in a single cache-friendly linear pass with bit-exact scalar 4×4 matrix multiplication.
+//! - **Keyframe clips, blending & opaque library ([`clip`]):** [`AnimClip`] supports
+//!   `Once`/`Loop`/`PingPong` playback (forward & reverse), smooth `Linear`/`Smoothstep`/`Inertial`
+//!   cross-fades, phase-synced 1D locomotion blending, subtree-masked additive layers,
+//!   exact loop-aware root-motion extraction, and timed event markers — all stored in Scrim's
+//!   snapshot-persisted opaque `"anim::library"` store ([`AnimLibrary`]).
+//! - **Clean-room procedural pose modifiers ([`ik`]):** Exact law-of-cosines 2-bone IK
+//!   ([`AnimTwoBoneIk`]), yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
+//!   cone-clamped spring bones ([`AnimSpringBone`]).
+//! - **Motion-quality telemetry & assertions ([`metrics`], [`PLUGIN`]):** Snapshot-persisted
+//!   opaque `"anim::poses"` store ([`AnimPoseStore`]), standalone [`MotionAnalyzer`], rich
+//!   [`AnimTelemetry`] (`bind_pose_frames`, `peak_bone_jerk`, `peak_foot_slide`,
+//!   `peak_ik_stretch`), and built-in scenario assertions (`anim::no_bind_flash`,
+//!   `anim::max_jerk`, `anim::max_foot_slide`, `anim::no_ik_stretch`).
+
+#![forbid(unsafe_code)]
+
+pub mod clip;
+pub mod ik;
+pub mod metrics;
+pub mod skeleton;
+pub mod system;
+pub mod types;
+
+pub use clip::{
+    AnimClip, AnimLibrary, AnimMarker, BoneTrack, CursorStep, Keyframe, MAX_ANIM_MARKERS_PER_STEP,
+    MAX_CLIP_MARKERS, MAX_CLIP_TRACKS, MAX_LIBRARY_CLIPS, MAX_LIBRARY_SKELETONS, MAX_NAME_LEN,
+    MAX_TRACK_KEYS, MIN_CLIP_DURATION, advance_cursor, collect_crossed_markers, eval_blend_curve,
+    fold_sample_time,
+};
+pub use ik::{IkSolveResult, solve_look_at, solve_two_bone_ik, step_spring_bone};
+pub use metrics::{
+    AnimPoseStore, EntityPoseState, MAX_POSE_COORD, MAX_POSE_ENTITIES, MAX_POSE_SCALE,
+    MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary,
+};
+pub use skeleton::{
+    Bone, LocalPose, MAX_SKELETON_BONES, ModelPose, Skeleton, SkinPalette, Trs, mat4_mul_scalar,
+};
+pub use types::{
+    AnimConfig, AnimEvent, AnimEventKind, AnimLookAt, AnimPlayer, AnimSpringBone, AnimTelemetry,
+    AnimTwoBoneIk, BlendCurve, LoopMode, MAX_ANIM_COORD, MAX_BONE_SCALE, MIN_BONE_SCALE,
+    validate_anim_transform,
+};
+
+use scrim_core::{App, Assertion, Error, Plugin, Sim, Transform, Value};
+use serde_json::json;
+
+/// Constructs a prescriptive `E-ANIM` error.
+#[inline]
+pub fn anim_err(msg: impl Into<String>) -> Error {
+    Error::new("E-ANIM", msg)
+}
+
+fn reject_unknown_params(
+    assertion_name: &str,
+    params: &Value,
+    allowed: &[&str],
+) -> Result<(), Error> {
+    let Some(obj) = params.as_object() else {
+        return Err(Error::path(format!(
+            "{assertion_name} params must be a JSON object, got {params}"
+        )));
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::path(format!(
+                "{assertion_name} received unknown parameter `{key}` (allowed: {allowed:?})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_non_neg_f32(assertion_name: &str, params: &Value, field: &str) -> Result<f32, Error> {
+    let raw = params.get(field).ok_or_else(|| {
+        Error::path(format!(
+            "{assertion_name} requires float parameter `{field}`"
+        ))
+    })?;
+    let v = raw.as_f64().ok_or_else(|| {
+        Error::path(format!(
+            "{assertion_name} `{field}` must be a number, got {raw}"
+        ))
+    })? as f32;
+    if !v.is_finite() || v < 0.0 {
+        return Err(Error::path(format!(
+            "{assertion_name} `{field}` = {v} must be finite and >= 0.0"
+        )));
+    }
+    Ok(if v == 0.0 { 0.0 } else { v })
+}
+
+fn assert_no_bind_flash(sim: &Sim, params: &Value) -> Result<Value, Error> {
+    reject_unknown_params("anim::no_bind_flash", params, &[])?;
+    let tel = sim.world.try_resource::<AnimTelemetry>()?;
+    let pass = tel.steps > 0 && tel.active_players > 0 && tel.bind_pose_frames == 0;
+    Ok(json!({
+        "pass": pass,
+        "steps": tel.steps,
+        "active_players": tel.active_players,
+        "bind_pose_frames": tel.bind_pose_frames,
+    }))
+}
+
+fn assert_max_jerk(sim: &Sim, params: &Value) -> Result<Value, Error> {
+    reject_unknown_params("anim::max_jerk", params, &["max"])?;
+    let max_allowed = parse_non_neg_f32("anim::max_jerk", params, "max")?;
+    let tel = sim.world.try_resource::<AnimTelemetry>()?;
+    let pass = tel.steps > 0
+        && tel.active_players > 0
+        && tel.jerk_samples > 0
+        && tel.peak_bone_jerk <= max_allowed;
+    Ok(json!({
+        "pass": pass,
+        "steps": tel.steps,
+        "active_players": tel.active_players,
+        "jerk_samples": tel.jerk_samples,
+        "peak_bone_jerk": tel.peak_bone_jerk,
+        "max_bone_jerk": tel.max_bone_jerk,
+        "max_allowed": max_allowed,
+    }))
+}
+
+fn assert_max_foot_slide(sim: &Sim, params: &Value) -> Result<Value, Error> {
+    reject_unknown_params("anim::max_foot_slide", params, &["max"])?;
+    let max_allowed = parse_non_neg_f32("anim::max_foot_slide", params, "max")?;
+    let tel = sim.world.try_resource::<AnimTelemetry>()?;
+    let pass = tel.steps > 0
+        && tel.tracked_foot_players > 0
+        && tel.foot_slide_samples > 0
+        && tel.peak_foot_slide <= max_allowed;
+    Ok(json!({
+        "pass": pass,
+        "steps": tel.steps,
+        "tracked_foot_players": tel.tracked_foot_players,
+        "foot_slide_samples": tel.foot_slide_samples,
+        "peak_foot_slide": tel.peak_foot_slide,
+        "max_foot_slide": tel.max_foot_slide,
+        "max_allowed": max_allowed,
+    }))
+}
+
+fn assert_no_ik_stretch(sim: &Sim, params: &Value) -> Result<Value, Error> {
+    reject_unknown_params("anim::no_ik_stretch", params, &["max"])?;
+    let max_allowed = parse_non_neg_f32("anim::no_ik_stretch", params, "max")?;
+    let tel = sim.world.try_resource::<AnimTelemetry>()?;
+    let pass = tel.steps > 0 && tel.active_ik_solves > 0 && tel.peak_ik_stretch <= max_allowed;
+    Ok(json!({
+        "pass": pass,
+        "steps": tel.steps,
+        "active_ik_solves": tel.active_ik_solves,
+        "peak_ik_stretch": tel.peak_ik_stretch,
+        "max_ik_stretch": tel.max_ik_stretch,
+        "max_allowed": max_allowed,
+    }))
+}
+
+static ASSERTIONS: &[Assertion] = &[
+    Assertion {
+        name: "no_bind_flash",
+        params: "{}",
+        doc: "Assert anim stepped at least once with >= 1 active player and zero unexpected rest bind-pose flashes",
+        f: assert_no_bind_flash,
+    },
+    Assertion {
+        name: "max_jerk",
+        params: "{ max: f32 }",
+        doc: "Assert anim recorded >= 1 bone jerk sample (>= 3 stepped ticks) and historical peak bone jerk stayed <= `max` m/s",
+        f: assert_max_jerk,
+    },
+    Assertion {
+        name: "max_foot_slide",
+        params: "{ max: f32 }",
+        doc: "Assert anim recorded >= 1 foot-slide sample (>= 2 stepped ticks) and historical peak planted foot slide stayed <= `max` m/s",
+        f: assert_max_foot_slide,
+    },
+    Assertion {
+        name: "no_ik_stretch",
+        params: "{ max: f32 }",
+        doc: "Assert anim ran >= 1 active weighted 2-bone IK solve and historical peak bone-length stretch error stayed <= `max` meters",
+        f: assert_no_ik_stretch,
+    },
+];
+
+fn build_plugin(app: &mut App) {
+    app.component::<AnimPlayer>()
+        .component::<AnimTwoBoneIk>()
+        .component::<AnimLookAt>()
+        .component::<AnimSpringBone>()
+        .resource(AnimConfig::default())
+        .resource(AnimTelemetry::default())
+        .event::<AnimEvent>()
+        .opaque(
+            "anim::library",
+            |_| AnimLibrary::new(),
+            AnimLibrary::to_bytes,
+            |bytes, _| AnimLibrary::from_bytes(bytes),
+        )
+        .opaque(
+            "anim::poses",
+            |_| AnimPoseStore::new(),
+            AnimPoseStore::to_bytes,
+            |bytes, _| AnimPoseStore::from_bytes(bytes),
+        );
+
+    app.system("anim::step", system::step_anim)
+        .doc("deterministic skeletal clip playback, blending, IK, look-at, spring bones, and motion telemetry")
+        .reads::<AnimConfig>()
+        .reads::<AnimLookAt>()
+        .reads_opaque::<AnimLibrary>()
+        .writes::<Transform>()
+        .writes::<AnimPlayer>()
+        .writes::<AnimTwoBoneIk>()
+        .writes::<AnimSpringBone>()
+        .writes_opaque::<AnimPoseStore>()
+        .writes::<AnimTelemetry>()
+        .emits::<AnimEvent>();
+
+    app.schedule(
+        r#"
+        [[tick]]
+        name = "anim::step"
+        "#,
+    )
+    .expect("valid scrim-anim schedule");
+}
+
+/// Core `anim` simulation plugin registering reflected skeletal animation components,
+/// opaque `"anim::library"` and `"anim::poses"` stores, `anim::step`, and built-in
+/// motion-quality assertions (`anim::no_bind_flash`, `anim::max_jerk`,
+/// `anim::max_foot_slide`, `anim::no_ik_stretch`).
+pub static PLUGIN: Plugin = Plugin {
+    name: "anim",
+    doc: "Clean-room deterministic 3D skeletal animation, clip blending, 2-bone IK, look-at, spring bones, and motion telemetry",
+    build: build_plugin,
+    methods: &[],
+    assertions: ASSERTIONS,
+};

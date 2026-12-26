@@ -1,0 +1,16 @@
+[package]
+name = "scrim-anim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room, bit-exact cross-architecture deterministic 3D skeletal animation, blending, IK, and motion telemetry for Scrim"
+
+[dependencies]
+scrim-core = { path = "../scrim-core" }
+scrim-math = { path = "../scrim-math" }
+serde_json = "1"
+
+[lints]
+workspace = true
