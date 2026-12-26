@@ -49,6 +49,8 @@ jobs:
           cargo test -p scrim-render --no-default-features --features cli --locked
           cargo clippy -p scrim-render --no-default-features --features gpu --all-targets --locked -- -D warnings
           cargo test -p scrim-render --no-default-features --features gpu --locked
+      - name: Run offline helper script unit tests
+        run: python3 -B -m unittest discover -s scripts -p "test_*.py" -v
 
   determinism-cross-arch:
     name: Determinism (${{ matrix.arch }})

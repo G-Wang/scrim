@@ -155,6 +155,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 - [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
 - [`AGENTS.md`](AGENTS.md) — Repository engineering contract and verification workflow.
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` isolation, and error codes.
+- [`docs/GPU_WORKFLOW.md`](docs/GPU_WORKFLOW.md) — Optional warm Vast.ai GPU helper for high-resolution hardware Vulkan clips.
 - [`examples/sandbox/README.md`](examples/sandbox/README.md) — 3D courtyard sandbox and visual CLI walkthrough.
 - [`examples/outside/README.md`](examples/outside/README.md) — Standalone out-of-tree game workspace example.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching rules, adversarial review gate, and CI checks.
