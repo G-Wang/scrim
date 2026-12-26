@@ -1449,3 +1449,630 @@ fn runner_delegation_security_loop_guard_and_error_forwarding() {
         assert_eq!(err_fwd.message, "domain boom");
     }
 }
+
+scrim_core::reflect! {
+    struct BigBlob {
+        data: Vec<u8> = Vec::new(),
+        count: u32 = 0,
+    }
+}
+
+scrim_core::reflect! {
+    struct BlobEvent {
+        tick_index: u32 = 0,
+    }
+}
+
+fn big_blob_init(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    ctx.res_mut::<BigBlob>()?.data = vec![7u8; 20 * 1024];
+    Ok(())
+}
+
+fn big_blob_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    let mut blob = ctx.res_mut::<BigBlob>()?;
+    if let Some(first) = blob.data.first_mut() {
+        *first = first.wrapping_add(1);
+    }
+    blob.count = blob.count.saturating_add(1);
+    let idx = blob.count;
+    drop(blob);
+    ctx.send(BlobEvent { tick_index: idx })?;
+    Ok(())
+}
+
+fn big_blob_build(app: &mut App) {
+    app.resource(BigBlob::default()).event::<BlobEvent>();
+    app.system("blob::init", big_blob_init).writes::<BigBlob>();
+    app.system("blob::step", big_blob_step)
+        .writes::<BigBlob>()
+        .emits::<BlobEvent>();
+    app.schedule(
+        r#"
+        startup = ["blob::init"]
+        [[tick]]
+        name = "blob::step"
+        "#,
+    )
+    .unwrap();
+}
+
+static BIG_BLOB_PLUGIN: Plugin = Plugin {
+    name: "big_blob",
+    doc: "Writes a >16 KiB reflected resource and emits BlobEvent every tick.",
+    build: big_blob_build,
+    methods: &[],
+    assertions: &[],
+};
+
+static BIG_BLOB_GAME: Game = Game {
+    name: "blob-sim",
+    doc: "Write-cost and event telemetry test game",
+    plugins: &[&BIG_BLOB_PLUGIN],
+    verbs: &[],
+    root: ".",
+};
+
+#[test]
+fn run_emits_perf_telemetry_write_costs_and_keeps_hash_only_minimal() {
+    let dir = TempDir::new("telemetry_run");
+    let sc = dir.0.join("rover.toml");
+    fs::write(&sc, "[sim]\nplugins = [\"rover\"]\nseed = 7\nticks = 10\n").unwrap();
+
+    let full = exec(&ROVER_GAME, &s(&["run", sc.to_str().unwrap()])).unwrap();
+    assert_eq!(full["ok"], true, "{full}");
+    assert!(full["wall_ms"].as_f64().unwrap() >= 0.0);
+    assert!(full["ticks_per_s"].as_f64().unwrap() >= 0.0);
+    let systems = full["systems"].as_array().unwrap();
+    assert!(!systems.is_empty());
+    assert_eq!(systems[0]["ticks"], 10);
+    assert!(full.get("write_costs").is_none());
+
+    let hash_only = exec(
+        &ROVER_GAME,
+        &s(&["run", sc.to_str().unwrap(), "--hash-only"]),
+    )
+    .unwrap();
+    assert_eq!(hash_only["ok"], true);
+    assert_eq!(hash_only["hash"], full["hash"]);
+    assert!(hash_only.get("wall_ms").is_none());
+    assert!(hash_only.get("ticks_per_s").is_none());
+    assert!(hash_only.get("systems").is_none());
+    assert!(hash_only.get("write_costs").is_none());
+
+    let sc_big = dir.0.join("big.toml");
+    fs::write(
+        &sc_big,
+        "[sim]\nplugins = [\"big_blob\"]\nseed = 0\nticks = 4\n",
+    )
+    .unwrap();
+    let big_rep = exec(&BIG_BLOB_GAME, &s(&["run", sc_big.to_str().unwrap()])).unwrap();
+    assert_eq!(big_rep["ok"], true, "{big_rep}");
+    let wc = big_rep["write_costs"]
+        .as_array()
+        .expect("large reflected resource must emit write_costs warning");
+    assert_eq!(wc.len(), 1);
+    assert!(
+        wc[0]["warning"]
+            .as_str()
+            .unwrap()
+            .starts_with("W-BIG-REFLECTED-WRITE"),
+        "unexpected warning: {wc:?}"
+    );
+}
+
+#[test]
+fn run_multi_seed_events_cadence_and_trace_contracts() {
+    let dir = TempDir::new("run_diag");
+    let sc = dir.0.join("blob_diag.toml");
+    fs::write(
+        &sc,
+        r#"
+name = "diag"
+[sim]
+plugins = ["big_blob"]
+seed = 10
+ticks = 9
+"#,
+    )
+    .unwrap();
+
+    // 1. --seeds N runs N consecutive seeds and aggregates counts & wall_ms.
+    let sweep = exec(
+        &BIG_BLOB_GAME,
+        &s(&["run", sc.to_str().unwrap(), "--seed", "10", "--seeds", "3"]),
+    )
+    .unwrap();
+    assert_eq!(sweep["ok"], true, "{sweep}");
+    assert_eq!(sweep["start_seed"], 10);
+    assert_eq!(sweep["seeds"], 3);
+    assert_eq!(sweep["passed"], 3);
+    assert_eq!(sweep["failed"], 0);
+    let runs = sweep["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["seed"], 10);
+    assert_eq!(runs[1]["seed"], 11);
+    assert_eq!(runs[2]["seed"], 12);
+
+    // 2. --events + --every 3 + --print + --trace captures ALL events and sampled JSONL trace.
+    let trace_path = dir.0.join("trace.jsonl");
+    let out = exec(
+        &BIG_BLOB_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--events",
+            "--every",
+            "3",
+            "--print",
+            "big_blob.count",
+            "--trace",
+            trace_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["printed"]["big_blob.count"], 9);
+    let samples = out["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0]["tick"], 3);
+    assert_eq!(samples[0]["values"]["big_blob.count"], 3);
+    assert_eq!(samples[1]["tick"], 6);
+    assert_eq!(samples[2]["tick"], 9);
+    // Events on ALL 9 ticks are captured even though cadence is 3.
+    let events = out["events"].as_array().unwrap();
+    assert_eq!(
+        events.len(),
+        9,
+        "expected all 9 BlobEvent entries: {events:?}"
+    );
+    assert_eq!(events[0]["tick"], 1);
+    assert_eq!(events[0]["event"], "blob_event");
+    assert_eq!(events[0]["data"]["tick_index"], 1);
+    assert_eq!(events[8]["tick"], 9);
+    assert_eq!(out["events_total"], 9);
+    assert!(out.get("events_truncated").is_none());
+    assert_eq!(out["artifacts"]["trace"]["lines"], 3);
+
+    let trace_text = fs::read_to_string(&trace_path).unwrap();
+    let trace_lines: Vec<Value> = trace_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(trace_lines.len(), 3);
+    assert_eq!(trace_lines[0]["tick"], 3);
+    assert_eq!(trace_lines[2]["values"]["big_blob.count"], 9);
+    // Every cadence row flushes the full window `(prev_tick, tick]`, so all 9 events appear in trace.jsonl.
+    let total_trace_events: usize = trace_lines
+        .iter()
+        .map(|row| row["events"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total_trace_events, 9);
+    assert_eq!(trace_lines[0]["events"].as_array().unwrap().len(), 3);
+    assert_eq!(trace_lines[0]["events"][0]["tick"], 1);
+    assert_eq!(trace_lines[2]["events"][2]["data"]["tick_index"], 9);
+
+    // 3. --trace is still written atomically on E-INVARIANT failure, and --seeds 1 --trace works.
+    let sc_fail = dir.0.join("fail.toml");
+    fs::write(
+        &sc_fail,
+        r#"
+[sim]
+plugins = ["big_blob"]
+ticks = 5
+[[sim.expect]]
+channel = "big_blob.count"
+stat = "max"
+above = 999.0
+"#,
+    )
+    .unwrap();
+    let fail_trace = dir.0.join("fail_trace.jsonl");
+    let fail_out = exec(
+        &BIG_BLOB_GAME,
+        &s(&[
+            "run",
+            sc_fail.to_str().unwrap(),
+            "--trace",
+            fail_trace.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(fail_out["ok"], false);
+    assert_eq!(fail_out["code"], "E-INVARIANT");
+    assert_eq!(fs::read_to_string(&fail_trace).unwrap().lines().count(), 5);
+
+    // --seeds > 1 with failing seeds aggregates ok=false, failed=2, code=E-INVARIANT.
+    let fail_sweep = exec(
+        &BIG_BLOB_GAME,
+        &s(&["run", sc_fail.to_str().unwrap(), "--seeds", "2"]),
+    )
+    .unwrap();
+    assert_eq!(fail_sweep["ok"], false);
+    assert_eq!(fail_sweep["code"], "E-INVARIANT");
+    assert_eq!(fail_sweep["passed"], 0);
+    assert_eq!(fail_sweep["failed"], 2);
+
+    // --seeds 1 with --trace is permitted and writes trace cleanly.
+    let one_seed_trace = dir.0.join("one_seed.jsonl");
+    let one_seed = exec(
+        &BIG_BLOB_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--seeds",
+            "1",
+            "--trace",
+            one_seed_trace.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(one_seed["ok"], true);
+    assert_eq!(one_seed["seeds"], 1);
+    assert_eq!(
+        fs::read_to_string(&one_seed_trace).unwrap().lines().count(),
+        9
+    );
+
+    // ticks == 0 with --events --every 1 --print --trace emits tick-0 sample and trace line cleanly.
+    let t0_trace = dir.0.join("t0.jsonl");
+    let t0 = exec(
+        &BIG_BLOB_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--ticks",
+            "0",
+            "--events",
+            "--every",
+            "1",
+            "--print",
+            "big_blob.count",
+            "--trace",
+            t0_trace.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(t0["ok"], true);
+    assert_eq!(t0["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(t0["samples"][0]["tick"], 0);
+    assert_eq!(t0["events_total"], 0);
+    assert_eq!(fs::read_to_string(&t0_trace).unwrap().lines().count(), 1);
+
+    // --every N > ticks writes 0 trace lines without error.
+    let gt_trace = dir.0.join("gt.jsonl");
+    let gt = exec(
+        &BIG_BLOB_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--ticks",
+            "5",
+            "--every",
+            "10",
+            "--trace",
+            gt_trace.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(gt["ok"], true);
+    assert_eq!(gt["artifacts"]["trace"]["lines"], 0);
+
+    // 4. Invalid flag combinations and typos fail fast with E-USAGE / E-PATH.
+    let sc_s = sc.to_str().unwrap();
+    let trace_s = trace_path.to_str().unwrap();
+    for bad in [
+        s(&["run", sc_s, "--seeds", "0"]),
+        s(&[
+            "run",
+            sc_s,
+            "--seed",
+            "18446744073709551615",
+            "--seeds",
+            "2",
+        ]),
+        s(&["run", sc_s, "--seeds", "2", "--trace", trace_s]),
+        s(&["run", sc_s, "--seeds", "2", "--snapshot", trace_s]),
+        s(&["run", sc_s, "--every", "0", "--print", "big_blob.count"]),
+        s(&["run", sc_s, "--every", "2"]),
+        s(&["run", sc_s, "--print", ""]),
+        s(&["run", sc_s, "--print", "big_blob.count,,big_blob.count"]),
+        s(&["run", sc_s, "--hash-only", "--events"]),
+        s(&["run", sc_s, "--hash-only", "--trace", trace_s]),
+        s(&[
+            "run",
+            sc_s,
+            "--hash-only",
+            "--every",
+            "2",
+            "--print",
+            "big_blob.count",
+        ]),
+        s(&["run", sc_s, "--trace", &format!("{}/", dir.0.display())]),
+    ] {
+        let err = exec(&BIG_BLOB_GAME, &bad).unwrap_err();
+        assert_eq!(err.code, "E-USAGE", "for {bad:?}, got {err:?}");
+    }
+
+    let bad_path = exec(
+        &BIG_BLOB_GAME,
+        &s(&["run", sc_s, "--print", "big_blob.does_not_exist"]),
+    )
+    .unwrap_err();
+    assert_eq!(bad_path.code, "E-PATH");
+}
+
+scrim_core::reflect! {
+    struct LateUnit {
+        hp: u32 = 10,
+    }
+}
+
+scrim_core::reflect! {
+    struct SpamEvent {
+        seq: u32 = 0,
+    }
+}
+
+fn late_spawn_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    if ctx.tick() == 1 {
+        let e = ctx.spawn()?;
+        ctx.insert(e, LateUnit { hp: 77 })?;
+    }
+    for seq in 0..2_501u32 {
+        ctx.send(SpamEvent { seq })?;
+    }
+    Ok(())
+}
+
+fn late_spawn_build(app: &mut App) {
+    app.component::<LateUnit>().event::<SpamEvent>();
+    app.system("late::step", late_spawn_step)
+        .writes::<LateUnit>()
+        .emits::<SpamEvent>()
+        .spawns();
+    app.schedule("[[tick]]\nname = \"late::step\"\n").unwrap();
+}
+
+static LATE_PLUGIN: Plugin = Plugin {
+    name: "late",
+    doc: "Spawns LateUnit on tick 1 (not startup) and emits burst events.",
+    build: late_spawn_build,
+    methods: &[],
+    assertions: &[],
+};
+
+static LATE_GAME: Game = Game {
+    name: "late-sim",
+    doc: "Dynamic spawn and event truncation regression game",
+    plugins: &[&LATE_PLUGIN],
+    verbs: &[],
+    root: ".",
+};
+
+#[test]
+fn run_supports_late_spawned_entity_print_and_enforces_event_truncation_cap() {
+    let dir = TempDir::new("late_and_trunc");
+    let sc = dir.0.join("late.toml");
+    fs::write(&sc, "[sim]\nplugins = [\"late\"]\nticks = 4\n").unwrap();
+
+    // 1. Entity 0 does not exist at tick 0 (spawns on tick 1): `--print late_unit[0].hp` MUST succeed!
+    let ok = exec(
+        &LATE_GAME,
+        &s(&["run", sc.to_str().unwrap(), "--print", "late_unit[0].hp"]),
+    )
+    .unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["printed"]["late_unit[0].hp"], 77);
+
+    // 2. Typo on a dynamically spawned component (`late_unit[0].bogus`) still fails pre-tick-0 with E-PATH.
+    let bad = exec(
+        &LATE_GAME,
+        &s(&["run", sc.to_str().unwrap(), "--print", "late_unit[0].bogus"]),
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, "E-PATH");
+
+    // 3. Burst events exceeding MAX_COLLECTED_EVENTS (4 * 2501 = 10_004 > 10_000) truncate cleanly.
+    let trunc = exec(&LATE_GAME, &s(&["run", sc.to_str().unwrap(), "--events"])).unwrap();
+    assert_eq!(trunc["ok"], true);
+    assert_eq!(
+        trunc["events"].as_array().unwrap().len(),
+        scrim::MAX_COLLECTED_EVENTS
+    );
+    assert_eq!(trunc["events_total"], 10_004);
+    assert_eq!(trunc["events_truncated"], true);
+}
+
+#[test]
+fn plot_recording_stats_deterministic_png_and_error_guards() {
+    let dir = TempDir::new("plot_cli");
+    let sc = dir.0.join("rec_sc.toml");
+    fs::write(
+        &sc,
+        r#"
+[sim]
+plugins = ["rover"]
+seed = 5
+ticks = 20
+record_channels = ["rover[*].pos[0]", "mission.samples"]
+input = [
+  { tick = 2, press = "thrust", hold = 12 },
+  { tick = 5, command = "drive_cmd", data = { gear = "High", throttle = 1.0, arm = false } },
+]
+"#,
+    )
+    .unwrap();
+    let rec_path = dir.0.join("flight.rec");
+    let run_out = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            sc.to_str().unwrap(),
+            "--record",
+            rec_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_out["ok"], true, "{run_out}");
+
+    // 1. Default `scrim plot <rec>` on bare `Game::ENGINE` emits per-channel stats.
+    let stats_out = exec(&Game::ENGINE, &s(&["plot", rec_path.to_str().unwrap()])).unwrap();
+    assert_eq!(stats_out["ok"], true, "{stats_out}");
+    assert_eq!(stats_out["ticks"], 20);
+    assert_eq!(stats_out["stats"].as_array().unwrap().len(), 2);
+    assert!(stats_out.get("png").is_none());
+
+    // 2. `--png` produces byte-identical RGBA8 PNG across repeated invocations.
+    let png_a = dir.0.join("chart_a.png");
+    let png_b = dir.0.join("chart_b.png");
+    let p_a = exec(
+        &Game::ENGINE,
+        &s(&[
+            "plot",
+            rec_path.to_str().unwrap(),
+            "--fields",
+            "rover[*].pos[0],mission.samples",
+            "--stats",
+            "--png",
+            png_a.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "320",
+        ]),
+    )
+    .unwrap();
+    let p_b = exec(
+        &Game::ENGINE,
+        &s(&[
+            "plot",
+            rec_path.to_str().unwrap(),
+            "--fields",
+            "rover[*].pos[0],mission.samples",
+            "--png",
+            png_b.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "320",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(p_a["ok"], true, "{p_a}");
+    assert_eq!(p_b["ok"], true, "{p_b}");
+    assert_eq!(p_a["png"]["series"], 2);
+    assert_eq!(p_a["png"]["non_finite_samples"], 0);
+    assert!(p_b.get("stats").is_none());
+    let bytes_a = fs::read(&png_a).unwrap();
+    let bytes_b = fs::read(&png_b).unwrap();
+    assert!(bytes_a.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(bytes_a, bytes_b, "scrim plot PNG must be byte-identical");
+
+    // 3. Leading-dash filename works via `--`.
+    let dash_rec = dir.0.join("-leading.rec");
+    fs::copy(&rec_path, &dash_rec).unwrap();
+    let dash_out = exec(
+        &Game::ENGINE,
+        &s(&["plot", "--", dash_rec.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(dash_out["ok"], true);
+
+    // 4. Corrupt / truncated / trailing-byte recordings fail with E-SNAPSHOT.
+    let bad_rec = dir.0.join("corrupt.rec");
+    fs::write(&bad_rec, b"not a valid recording\n").unwrap();
+    assert_eq!(
+        exec(&Game::ENGINE, &s(&["plot", bad_rec.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SNAPSHOT"
+    );
+    let mut with_trail = fs::read(&rec_path).unwrap();
+    with_trail.push(0x99);
+    let trail_rec = dir.0.join("trail.rec");
+    fs::write(&trail_rec, &with_trail).unwrap();
+    assert_eq!(
+        exec(&Game::ENGINE, &s(&["plot", trail_rec.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SNAPSHOT"
+    );
+
+    // 5. Validation guards: unknown field -> E-PATH, bad/duplicate flags/limits -> E-USAGE, dir/symlink -> E-IO.
+    let rec_s = rec_path.to_str().unwrap();
+    assert_eq!(
+        exec(
+            &Game::ENGINE,
+            &s(&["plot", rec_s, "--fields", "no_such_ch"])
+        )
+        .unwrap_err()
+        .code,
+        "E-PATH"
+    );
+    for bad in [
+        s(&["plot"]),
+        s(&["plot", rec_s, "--bogus"]),
+        s(&["plot", rec_s, "--fields", ""]),
+        s(&[
+            "plot",
+            rec_s,
+            "--fields",
+            "rover[*].pos[0],,mission.samples",
+        ]),
+        s(&["plot", rec_s, "--fields", "rover[*].pos[0],rover[*].pos[0]"]),
+        s(&["plot", rec_s, "--width", "100"]),
+        s(&["plot", rec_s, "--height", "5000"]),
+        s(&["plot", rec_s, "--width", "640", "--width", "800"]),
+        s(&["plot", rec_s, "--height", "320", "--height", "480"]),
+        s(&[
+            "plot",
+            rec_s,
+            "--png",
+            png_a.to_str().unwrap(),
+            "--png",
+            png_b.to_str().unwrap(),
+        ]),
+        s(&["plot", rec_s, "--png", &format!("{}/", dir.0.display())]),
+    ] {
+        let err = exec(&Game::ENGINE, &bad).unwrap_err();
+        assert_eq!(err.code, "E-USAGE", "for {bad:?}, got {err:?}");
+    }
+    assert_eq!(
+        exec(&Game::ENGINE, &s(&["plot", dir.0.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-IO"
+    );
+
+    // > 16 series with --png fails cleanly with E-USAGE advising --fields.
+    let many_channels: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+    let many_rec = scrim_core::Recording::new(&many_channels, 1);
+    let many_path = dir.0.join("many.rec");
+    fs::write(&many_path, many_rec.to_bytes()).unwrap();
+    assert_eq!(
+        exec(
+            &Game::ENGINE,
+            &s(&[
+                "plot",
+                many_path.to_str().unwrap(),
+                "--png",
+                png_a.to_str().unwrap(),
+            ]),
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_rec = dir.0.join("sym.rec");
+        std::os::unix::fs::symlink(&rec_path, &sym_rec).unwrap();
+        assert_eq!(
+            exec(&Game::ENGINE, &s(&["plot", sym_rec.to_str().unwrap()]))
+                .unwrap_err()
+                .code,
+            "E-IO"
+        );
+    }
+}

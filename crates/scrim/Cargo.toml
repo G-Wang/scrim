@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+png = "0.18"
 scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
 scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
 serde = { version = "1", features = ["derive"] }

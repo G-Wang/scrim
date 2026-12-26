@@ -339,8 +339,11 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 | `my-sim describe api` | Stable public Rust API reference |
 | `my-sim describe invariants` | Built-in invariant catalog + parameter lists |
 | `my-sim describe errors` | Machine-readable catalog of all `E-*` error codes |
-| `my-sim run scenarios/smoke.toml --det --print economy.gold` | Run one scenario with determinism suite & print paths |
-| `my-sim run scenarios/smoke.toml --record-inputs out.json --snapshot snap.bin` | Capture input record and binary snapshot |
+| `my-sim run scenarios/smoke.toml --det --print economy.gold` | Run one scenario with determinism suite, print paths, and perf telemetry (`wall_ms`, `ticks_per_s`, `systems`, plus `write_costs` when `W-BIG-REFLECTED-WRITE` triggers) |
+| `my-sim run scenarios/smoke.toml --seeds 5 --events` | Run multi-seed sweeps (`--seeds N`, cannot combine `N > 1` with single-file output flags) and collect per-tick events (`--events`, capped at `10_000` with `events_total` and `events_truncated`) |
+| `my-sim run scenarios/smoke.toml --events --every 10 --print economy.gold --trace trace.jsonl` | Sample `--print` paths every `N` ticks (`--every N`) and write atomic JSONL traces (`--trace`, capped at `64 MiB` `E-IO`, written even on invariant failure; `--events` flushes each sampled window `(prev_tick, tick]` into its trace row) |
+| `my-sim run scenarios/smoke.toml --record-inputs out.json --record flight.rec --snapshot snap.bin` | Capture input record, flight recording, and binary snapshot |
+| `scrim plot flight.rec [--fields a,b] [--stats] [--png chart.png] [--width 1024] [--height 512]` | Inspect a binary `.rec` recording: emit per-channel stats JSON and/or render a pure-Rust deterministic RGBA8 PNG chart (works directly on bare `scrim`) |
 | `my-sim test scenarios/` | Discover and run every scenario (with `[sim.determinism]` enabled by default; `--no-det` to skip) |
 | `my-sim replay out.json --scenario scenarios/smoke.toml --expect-hash <HEX>` | Replay recorded inputs using the scenario's `game.toml`, `[sim.schedule]`, `[sim.set]`, `tick_hz`, and default `ticks` (or pass `--game game.toml --ticks N --set ...`) |
 | `my-sim diff a.toml b.toml --seed-a 1 --seed-b 2 --set-a k=v --set-b k=v` | Compare two runs; returns exit `0` (`ok: true`) when identical or exit `1` (`ok: false, code: "E-DETERMINISM"`) with `first`, `first_world_diff` (when `first` is metadata like `seed`), and differing `sections` |
@@ -543,7 +546,7 @@ To enable chunk streaming in a CLI/scenario game, add `&scrim_stream::PLUGIN` to
 | Code | Meaning & Immediate Fix |
 | --- | --- |
 | `E-USAGE` | Unknown flag or malformed CLI arg — check `my-sim help` (unknown flags are always rejected, never ignored) |
-| `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, PNG, or recording — verify path and permissions |
+| `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, trace, PNG, or recording — verify path and permissions |
 | `E-SCENARIO` | Bad TOML key (`deny_unknown_fields`), missing plugin, invalid `tick_hz`, 0 fuzz targets/ticks, or vacuous `[sim.determinism]` |
 | `E-RUNNER` | Delegated `runner` missing, failed to build, symlink-escaped game dir, or looped (`SCRIM_DELEGATE_DEPTH`) |
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
