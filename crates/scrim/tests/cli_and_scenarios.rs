@@ -2602,16 +2602,35 @@ printf '{"ok":true,"delegated":true}'
 
 #[test]
 fn command_help_round_trips_through_a_real_runner() {
-    let dir = TempDir::new("help_binary");
-    let name = format!("runner{}", std::env::consts::EXE_SUFFIX);
-    fs::copy(env!("CARGO_BIN_EXE_scrim"), dir.0.join(&name)).unwrap();
-    let file = dir.0.join("game.toml");
-    fs::write(
-        &file,
-        format!("name = \"test\"\nplugins = [\"rover\"]\nrunner = \"./{name}\"\n"),
+    use std::io::Write;
+
+    // Use Cargo's already closed executable. A concurrent fork while
+    // copying a runner can leave an inherited writer and make exec fail
+    // with ETXTBSY. Only create a manifest beside the original binary.
+    struct Manifest(PathBuf);
+    impl Drop for Manifest {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let runner = std::path::Path::new(env!("CARGO_BIN_EXE_scrim"));
+    let name = runner.file_name().unwrap().to_str().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = runner.with_file_name(format!(".scrim-help-{}-{nonce}.toml", std::process::id()));
+    let mut file = fs::File::create_new(&path).unwrap();
+    let manifest = Manifest(path);
+    writeln!(
+        file,
+        "name = \"test\"\nplugins = [\"rover\"]\nrunner = \"./{name}\""
     )
     .unwrap();
-    let p = file.to_str().unwrap();
+    drop(file);
+
+    let p = manifest.0.to_str().unwrap();
     let expected = exec(&Game::ENGINE, &s(&["help", "run"])).unwrap();
     let delegated = exec(&Game::ENGINE, &s(&["run", "--help", "--game", p])).unwrap();
     assert_eq!(delegated, expected);
