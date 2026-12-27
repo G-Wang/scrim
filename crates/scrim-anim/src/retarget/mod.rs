@@ -7,10 +7,23 @@
 //! (`dmath` + `spatial`) for 4-way cross-platform bit-exact determinism.
 
 pub mod adapter;
+pub mod constraints;
+pub mod fit;
 
 pub use adapter::{
     AmbiguousBoneMatch, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide, RetargetAdapter,
     RetargetClipConfig, RetargetConfig, match_bone_names,
+};
+pub use constraints::{
+    CouplingMode, JointAxisKind, JointLimitSpec, LinearJointCoupling, LocalRotationJacobian,
+    MAX_ACTIVE_DOFS, MAX_COUPLING_ROWS, apply_couplings_q, coupling_residual_and_weight,
+    validate_coupling_system,
+};
+pub use fit::{
+    BoneCapsuleSpec, FittedCapsule, LeverArmSeatConfig, LeverArmSeatReport, MAX_CAPSULE_SPECS,
+    MAX_LEVER_ARM_ITERS, MAX_SELF_COLLISION_PAIRS, MAX_SMOOTH_HALF_WINDOW, SmoothingKernel,
+    WindowEdgeMode, WindowSmoothConfig, fit_capsule_from_samples, seat_chain_lever_arm_sdf,
+    smooth_quat_window, smooth_vec3_window,
 };
 
 use scrim_core::Error;
@@ -56,7 +69,8 @@ pub fn enforce_hemisphere_continuity(rotations: &mut [Quat]) -> Result<(), Error
         *first = canon_quat(*first);
     }
     for i in 1..normalized.len() {
-        if dot4(normalized[i - 1], normalized[i]) < 0.0 {
+        let d = dot4(normalized[i - 1], normalized[i]);
+        if d < 0.0 {
             let q = normalized[i];
             normalized[i] = Quat::from_xyzw(
                 canon_f32(-q.x),
@@ -64,6 +78,8 @@ pub fn enforce_hemisphere_continuity(rotations: &mut [Quat]) -> Result<(), Error
                 canon_f32(-q.z),
                 canon_f32(-q.w),
             );
+        } else if d == 0.0 {
+            normalized[i] = canon_quat(normalized[i]);
         }
     }
     rotations.copy_from_slice(&normalized);

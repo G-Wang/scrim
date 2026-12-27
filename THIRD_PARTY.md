@@ -65,10 +65,10 @@ a PR is merged.
   2007) and E. Penner, "Pre-Integrated Skin Shading" (*SIGGRAPH*, 2011); distance
   roughness folding follows M. Toksvig (2005) and M. Olano & D. Baker (2010).
 
-- **15-Tap Golden-Angle Depth-Buffer Contact AO & Canonical Basis-Aligned Skeleton Retargeter** (`crates/scrim-render/src/post_fx.wgsl`, `crates/scrim-anim/src/retarget/mod.rs`, `crates/scrim-anim/src/retarget/adapter.rs`):
-  Clean-room WGSL and Rust ports adapted from `kevintngo/handcraft` (`preview/studio.js` and
-  `retarget/adapter.js`, <https://github.com/kevintngo/handcraft>), Copyright (c) 2026 Kevin Ngo,
-  MIT License.
+- **15-Tap Golden-Angle Depth-Buffer Contact AO, Canonical Basis-Aligned Skeleton Retargeter & Lever-Arm SDF Seating** (`crates/scrim-render/src/post_fx.wgsl`, `crates/scrim-anim/src/retarget/mod.rs`, `crates/scrim-anim/src/retarget/adapter.rs`, `crates/scrim-anim/src/retarget/fit.rs`):
+  Clean-room WGSL and Rust ports adapted from `kevintngo/handcraft` (`preview/studio.js`,
+  `retarget/adapter.js`, and `retarget/fit.js`, <https://github.com/kevintngo/handcraft>),
+  Copyright (c) 2026 Kevin Ngo, MIT License.
 
 - **Analytic Specular IBL `envBRDFApprox` & Deterministic TPDF Quantization Dither** (`crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
   Clean-room WGSL ports adapted from `gokayfem/glsl-studies` (`fn-189` and `fn-282`,
@@ -76,12 +76,13 @@ a PR is merged.
   License. `envBRDFApprox` follows B. Karis, "Physically Based Shading on Mobile"
   (*SIGGRAPH Courses*, 2014).
 
-- **Schur-Complement KKT Active-Set 4-Influence Skin Weight Compressor (`compress_best_four`)** (`crates/scrim-render/src/mesh/skin.rs`):
-  Clean-room deterministic Rust port adapted from `bestFour` in `gokayfem/conceptual-smooth-rigging`
+- **Schur-Complement KKT Active-Set 4-Influence Skin Weight Compressor (`compress_best_four`) & Quantile Capsule Fitting (`fit_capsule_from_samples`)** (`crates/scrim-render/src/mesh/skin.rs`, `crates/scrim-anim/src/retarget/fit.rs`):
+  Clean-room deterministic Rust ports adapted from `bestFour` and quantile capsule-fitting patterns
+  in `gokayfem/conceptual-smooth-rigging`
   (<https://github.com/gokayfem/conceptual-smooth-rigging>), Copyright (c) 2026 Gökay Aydoğan,
   MIT License.
 
-- **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
+- **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-math/src/sdf.rs`, `crates/scrim-physics/src/geometry.rs`):
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.
 
