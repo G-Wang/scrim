@@ -224,6 +224,9 @@ impl<T: Field + Default, const N: usize> Field for [T; N] {
     fn variants() -> &'static [&'static str] {
         T::variants()
     }
+    fn subfields() -> &'static [crate::FieldInfo] {
+        T::subfields()
+    }
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("[{}; {N}]", T::schema_with(seen))
     }
@@ -307,6 +310,9 @@ impl<T: Field> Field for Vec<T> {
     }
     fn variants() -> &'static [&'static str] {
         T::variants()
+    }
+    fn subfields() -> &'static [crate::FieldInfo] {
+        T::subfields()
     }
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("Vec<{}>", T::schema_with(seen))
@@ -422,6 +428,9 @@ impl<T: Field> Field for Option<T> {
     }
     fn variants() -> &'static [&'static str] {
         T::variants()
+    }
+    fn subfields() -> &'static [crate::FieldInfo] {
+        T::subfields()
     }
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("Option<{}>", T::schema_with(seen))

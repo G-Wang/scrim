@@ -68,7 +68,7 @@ pub use perf::{
     AbComparison, AbOpts, AbVerdict, BudgetReport, MAX_AB_BLOCKS, MAX_BOOT_ITERS, MIN_AB_BLOCKS,
     MIN_BOOT_ITERS, PerfBudget, SampleStats, TimingLane, check_budget, compare_ab, compute_stats,
 };
-pub use record::{Channel, Detector, Expect, Expecting, Recording, Watching};
+pub use record::{Channel, Detector, Expect, Expecting, MAX_CHANNEL_DEPTH, Recording, Watching};
 pub use reflect::{
     DecodeCtx, DecodeLimits, Field, FieldInfo, MAX_JSON_DEPTH, MAX_SNAPSHOT_ALLOC_BYTES,
     MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, dec_json_depth, has_range,

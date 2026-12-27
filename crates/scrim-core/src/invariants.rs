@@ -648,14 +648,10 @@ type SampledVec = (Option<Entity>, Vec<f64>);
 fn sample_vectors(world: &World, ch: &Channel) -> Result<Vec<SampledVec>, Error> {
     let v = world.get(ch.base())?;
     let who = world.path_entities(ch.base())?;
-    let elem = ch.elem();
     let num = |x: &Value| x.as_f64().unwrap_or(f64::NAN);
-    let to_vec = |x: &Value| match elem {
-        Some(k) => vec![x.get(k).map_or(f64::NAN, num)],
-        None => match x {
-            Value::Array(a) => a.iter().map(num).collect(),
-            other => vec![num(other)],
-        },
+    let to_vec = |x: &Value| match ch.navigate(x) {
+        Value::Array(a) => a.iter().map(num).collect(),
+        other => vec![num(other)],
     };
     Ok(match (who, &v) {
         (Some(es), Value::Array(a)) => es.into_iter().map(Some).zip(a.iter().map(to_vec)).collect(),
