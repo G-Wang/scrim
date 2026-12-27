@@ -1583,6 +1583,20 @@ pub enum Primitive {
         half_extents: Vec2,
         subdivisions: u16,
     },
+    /// Upright camera-facing card centered at [`Instance::position`] (`+Y` world up).
+    ///
+    /// [`Instance::rotation`] is ignored by upright billboards; `half_extents` are
+    /// scaled by `instance.scale.xy`. Each view (including [`crate::MultiviewCapture`]
+    /// and horizontal planar reflections) orients the card independently in the vertex
+    /// shader while shadow passes (directional and point-light) orient toward the
+    /// directional sun (`+Z` fallback when the sun is strictly vertical) so shadows
+    /// stay camera-independent. Pure emissive FX cards should typically set
+    /// `cast_shadow = false`. All billboard instances share one unit quad mesh so cards
+    /// of different sizes with matching materials batch into a single instanced draw call.
+    Billboard {
+        #[serde(with = "crate::mesh::serde_vec2")]
+        half_extents: Vec2,
+    },
     /// Key into [`Frame::custom_meshes`].
     Custom(String),
 }
@@ -1623,6 +1637,13 @@ impl Primitive {
         Self::Plane {
             half_extents: Vec2::new(hx, hz),
             subdivisions: 1,
+        }
+    }
+
+    /// Creates an upright (`+Y`) camera-facing billboard card with local half-extents `(hx, hy)`.
+    pub fn billboard(hx: f32, hy: f32) -> Self {
+        Self::Billboard {
+            half_extents: Vec2::new(hx, hy),
         }
     }
 
@@ -1668,6 +1689,7 @@ impl Primitive {
                 f32_bits(h.x),
                 f32_bits(h.y)
             ),
+            Self::Billboard { .. } => "billboard".to_string(),
             Self::Custom(name) => format!("custom:{name}"),
         }
     }
@@ -1791,6 +1813,20 @@ impl Primitive {
                     )));
                 }
             }
+            Self::Billboard { half_extents: h } => {
+                if !h.x.is_finite()
+                    || !h.y.is_finite()
+                    || h.x <= 0.0
+                    || h.y <= 0.0
+                    || !(h.x * 2.0).is_finite()
+                    || !(h.y * 2.0).is_finite()
+                {
+                    return Err(render_err(format!(
+                        "{ctx}: Billboard half_extents ({}, {}) must be finite, > 0, and non-overflowing",
+                        h.x, h.y
+                    )));
+                }
+            }
             Self::Custom(name) => {
                 if !custom_meshes.contains_key(name) {
                     return Err(render_err(format!(
@@ -1905,6 +1941,20 @@ impl Instance {
             )));
         }
         self.mesh.validate(&ctx, custom_meshes)?;
+        if let Primitive::Billboard { half_extents: h } = self.mesh {
+            let r_xz = h.x * self.scale.x.abs();
+            let hy = h.y * self.scale.y.abs();
+            let half = Vec3::new(r_xz, hy, r_xz);
+            let wb = Aabb {
+                min: self.position - half,
+                max: self.position + half,
+            };
+            if !r_xz.is_finite() || !hy.is_finite() || !aabb_finite(wb) {
+                return Err(render_err(format!(
+                    "{ctx}: billboard scaled extents overflow to non-finite world bounds"
+                )));
+            }
+        }
         self.material.validate(&ctx)?;
         Ok(())
     }
@@ -3280,9 +3330,32 @@ impl Frame {
     /// Computes the world-space AABB for `inst`, looking up custom meshes and applying
     /// bound skinning palettes if present.
     pub fn instance_world_aabb(&self, inst: &Instance) -> Result<Aabb, Error> {
-        let local = match &inst.mesh {
+        match &inst.mesh {
             Primitive::Custom(name) => {
-                self.custom_local_aabb(name, inst.skin_palette, &inst.label)?
+                let local = self.custom_local_aabb(name, inst.skin_palette, &inst.label)?;
+                projected_world_bounds(inst, local)
+            }
+            Primitive::Billboard { half_extents: h } => {
+                if let Some(pkey) = inst.skin_palette {
+                    return Err(render_err(format!(
+                        "instance {:?} (id={}): skin_palette={pkey} is only supported on custom meshes",
+                        inst.label, inst.id
+                    )));
+                }
+                let r_xz = h.x * inst.scale.x.abs();
+                let hy = h.y * inst.scale.y.abs();
+                let half = Vec3::new(r_xz, hy, r_xz);
+                let wb = Aabb {
+                    min: inst.position - half,
+                    max: inst.position + half,
+                };
+                if !r_xz.is_finite() || !hy.is_finite() || !aabb_finite(wb) {
+                    return Err(render_err(format!(
+                        "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
+                        inst.label, inst.id
+                    )));
+                }
+                Ok(wb)
             }
             other => {
                 if let Some(pkey) = inst.skin_palette {
@@ -3291,10 +3364,11 @@ impl Frame {
                         inst.label, inst.id
                     )));
                 }
-                primitive_local_aabb(other).expect("non-custom primitive always has local AABB")
+                let local = primitive_local_aabb(other)
+                    .expect("non-custom primitive always has local AABB");
+                projected_world_bounds(inst, local)
             }
-        };
-        projected_world_bounds(inst, local)
+        }
     }
 
     /// Computes the union world-space AABB across all instances (or a default unit box if empty).
@@ -3648,6 +3722,11 @@ impl Frame {
                 Primitive::Custom(name) => {
                     h.write_u8(6);
                     h.write_str(name);
+                }
+                Primitive::Billboard { half_extents } => {
+                    h.write_u8(7);
+                    h.write_f32(half_extents.x);
+                    h.write_f32(half_extents.y);
                 }
             }
             hash_vec3(&mut h, inst.position);

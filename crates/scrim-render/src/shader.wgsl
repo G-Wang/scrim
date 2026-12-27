@@ -36,6 +36,7 @@ struct InstanceGpu {
     surface_fuzz: vec4<f32>, // xyz = fuzz_color (linear), w = fuzz_strength
     contact_shading: vec4<f32>,     // x = blanch_intensity, y = shear_norm, z = crease_darkening, w = motion_fold_slope
     contact_shading_ext: vec4<f32>, // x = contact_ao_weight, y = tension_norm, z = subcutaneous_contrast, w = fold_frequency
+    billboard: vec4<f32>,           // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = 0
 }
 
 @group(0) @binding(0)
@@ -105,13 +106,70 @@ struct SkinIn {
     @location(4) weights: vec4<f32>,
 }
 
+struct BillboardBasis {
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+}
+
+fn safe_normalize_xz(v: vec2<f32>, eps: f32) -> vec3<f32> {
+    let m = max(abs(v.x), abs(v.y));
+    let finite = (bitcast<u32>(m) & 0x7F800000u) != 0x7F800000u;
+    if !(m > eps) || !finite {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let s = v / m;
+    let n = s * inverseSqrt(dot(s, s));
+    return vec3<f32>(n.x, n.y, 1.0);
+}
+
+fn eval_upright_billboard(
+    local_xy: vec2<f32>,
+    center: vec3<f32>,
+    half_xy: vec2<f32>,
+    target_xz: vec2<f32>,
+    fallback_right_xz: vec2<f32>,
+) -> BillboardBasis {
+    var fwd_xz: vec2<f32>;
+    let primary = safe_normalize_xz(target_xz, 1e-4);
+    if primary.z > 0.5 {
+        fwd_xz = primary.xy;
+    } else {
+        // Pole fallback: align card horizontal right (+X) with camera horizontal right (+cam_right.xz).
+        let fb = safe_normalize_xz(fallback_right_xz, 1e-4);
+        if fb.z > 0.5 {
+            fwd_xz = vec2<f32>(-fb.y, fb.x);
+        } else {
+            fwd_xz = vec2<f32>(0.0, 1.0);
+        }
+    }
+    let right = vec3<f32>(fwd_xz.y, 0.0, -fwd_xz.x);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    var out: BillboardBasis;
+    out.world_pos = center + right * (local_xy.x * half_xy.x) + up * (local_xy.y * half_xy.y);
+    out.world_normal = vec3<f32>(fwd_xz.x, 0.0, fwd_xz.y);
+    return out;
+}
+
 // ---------- Pass 0: Directional Shadow Map ----------
 
 @vertex
 fn vs_shadow(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> @builtin(position) vec4<f32> {
     let inst = instances[inst_idx];
-    let world_pos = inst.model * vec4<f32>(v.position, 1.0);
-    return frame.light_view_proj * world_pos;
+    var world_pos: vec3<f32>;
+    if inst.billboard.x > 0.5 {
+        // Shadow passes orient upright billboards toward the directional sun (camera-independent).
+        let b = eval_upright_billboard(
+            v.position.xy,
+            inst.model[3].xyz,
+            inst.billboard.yz,
+            frame.sun_dir.xz,
+            vec2<f32>(0.0, 0.0),
+        );
+        world_pos = b.world_pos;
+    } else {
+        world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
+    }
+    return frame.light_view_proj * vec4<f32>(world_pos, 1.0);
 }
 
 // ---------- Pass 1a: Full-Screen Sky Backdrop ----------
@@ -229,9 +287,24 @@ fn safe_normalize_normal(n_raw: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     let inst = instances[inst_idx];
-    let world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
-    let n_raw = (inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
-    let world_n = safe_normalize_normal(n_raw);
+    var world_pos: vec3<f32>;
+    var world_n: vec3<f32>;
+    if inst.billboard.x > 0.5 {
+        let center = inst.model[3].xyz;
+        let b = eval_upright_billboard(
+            v.position.xy,
+            center,
+            inst.billboard.yz,
+            frame.camera_pos.xz - center.xz,
+            frame.cam_right.xz,
+        );
+        world_pos = b.world_pos;
+        world_n = b.world_normal;
+    } else {
+        world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
+        let n_raw = (inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
+        world_n = safe_normalize_normal(n_raw);
+    }
     var out: MainOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;

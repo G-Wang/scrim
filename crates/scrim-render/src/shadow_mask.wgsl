@@ -36,6 +36,7 @@ struct InstanceGpu {
     surface_fuzz: vec4<f32>,
     contact_shading: vec4<f32>,
     contact_shading_ext: vec4<f32>,
+    billboard: vec4<f32>, // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = 0
 }
 
 @group(0) @binding(0)
@@ -70,12 +71,40 @@ struct ShadowMaskOut {
     @location(1) @interpolate(flat) inst_idx: u32,
 }
 
+fn eval_upright_billboard_shadow(
+    local_xy: vec2<f32>,
+    center: vec3<f32>,
+    half_xy: vec2<f32>,
+    sun_xz: vec2<f32>,
+) -> vec3<f32> {
+    let m = max(abs(sun_xz.x), abs(sun_xz.y));
+    let finite = (bitcast<u32>(m) & 0x7F800000u) != 0x7F800000u;
+    var fwd_xz = vec2<f32>(0.0, 1.0);
+    if m > 1e-4 && finite {
+        let s = sun_xz / m;
+        fwd_xz = s * inverseSqrt(dot(s, s));
+    }
+    let right = vec3<f32>(fwd_xz.y, 0.0, -fwd_xz.x);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    return center + right * (local_xy.x * half_xy.x) + up * (local_xy.y * half_xy.y);
+}
+
 @vertex
 fn vs_shadow_mask(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> ShadowMaskOut {
     let inst = instances[inst_idx];
-    let world_pos = inst.model * vec4<f32>(v.position, 1.0);
+    var world_pos: vec3<f32>;
+    if inst.billboard.x > 0.5 {
+        world_pos = eval_upright_billboard_shadow(
+            v.position.xy,
+            inst.model[3].xyz,
+            inst.billboard.yz,
+            frame.sun_dir.xz,
+        );
+    } else {
+        world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
+    }
     var out: ShadowMaskOut;
-    out.clip_pos = frame.light_view_proj * world_pos;
+    out.clip_pos = frame.light_view_proj * vec4<f32>(world_pos, 1.0);
     // Untextured custom meshes may carry arbitrary finite UVs; zero them before interpolation.
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
