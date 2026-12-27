@@ -19,6 +19,9 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+mod frustum;
+#[cfg(test)]
+mod frustum_tests;
 mod highlight;
 #[cfg(test)]
 mod highlight_tests;
@@ -164,8 +167,15 @@ pub struct FrameRenderingTelemetry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ViewRenderStats {
-    /// Number of scene instances supplied for this view.
+    /// Number of scene instances supplied for this view (`visible_instances + culled_instances`).
     pub instance_count: usize,
+    /// Number of instances that survived per-view frustum culling and entered the main pass.
+    #[serde(default)]
+    pub visible_instances: usize,
+    /// Number of instances rejected by per-view frustum culling in the main pass
+    /// (shadow casters still participate in Pass 0 directional shadows).
+    #[serde(default)]
+    pub culled_instances: usize,
     /// Total 3D geometry draw calls in the main pass (`opaque_draws + translucent_draws`,
     /// excluding the fullscreen sky backdrop).
     pub main_draws: usize,
@@ -1408,15 +1418,54 @@ impl Renderer {
         }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
-        let shadow_aabb = match frame.sun.shadow_bounds {
-            Some(bounds) => {
-                // Automatic fitting also checks world-space transforms. Keep that
-                // guard for custom geometry and extreme transforms, independently
-                // of the projection. Ordinary primitives need no corner scan.
-                prepared.bounds_for(instances, needs_world_overflow_check)?;
-                bounds
+        // Compute world AABBs once via PreparedFrame (reusing cached posed local bounds).
+        // Non-shadow-casting instances whose world AABB overflows fail open in culling
+        // (stay visible) so callers like `scrim clip` still save diagnostic sheets before
+        // projection checks report the overflow, while shadow-required bounds preserve
+        // exact error behavior.
+        let mut world_aabbs: Vec<Option<Aabb>> = Vec::with_capacity(instances.len());
+        let mut caster_bounds = None::<Aabb>;
+        let mut all_bounds = None::<Aabb>;
+        let mut first_all_err = None::<Error>;
+        for (idx, inst) in instances.iter().enumerate() {
+            let is_caster = inst.cast_shadow && !texture::translucent(frame, &inst.material);
+            match prepared.instance_world_aabb(idx, inst) {
+                Ok(b) => {
+                    world_aabbs.push(Some(b));
+                    all_bounds = Some(all_bounds.map_or(b, |a| a.union(b)));
+                    if is_caster {
+                        caster_bounds = Some(caster_bounds.map_or(b, |a| a.union(b)));
+                    }
+                }
+                Err(e) => {
+                    let required_for_shadow = match frame.sun.shadow_bounds {
+                        Some(_) => needs_world_overflow_check(inst),
+                        None => is_caster,
+                    };
+                    if required_for_shadow {
+                        return Err(e);
+                    }
+                    if first_all_err.is_none() {
+                        first_all_err = Some(e);
+                    }
+                    world_aabbs.push(None);
+                }
             }
-            None => shadow_caster_aabb(prepared, instances)?,
+        }
+        let shadow_aabb = match frame.sun.shadow_bounds {
+            Some(bounds) => bounds,
+            None => match caster_bounds {
+                Some(b) => b,
+                None => {
+                    if let Some(e) = first_all_err {
+                        return Err(e);
+                    }
+                    match all_bounds {
+                        Some(b) => b,
+                        None => prepared.instances_aabb(&[])?,
+                    }
+                }
+            },
         };
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
@@ -1783,6 +1832,7 @@ impl Renderer {
         };
         let mut images = Vec::new();
         let mut submission: Option<wgpu::SubmissionIndex> = None;
+        let mut visible_mask = Vec::with_capacity(instances.len());
         for (view, camera) in cameras.iter().enumerate() {
             #[cfg(test)]
             {
@@ -1792,6 +1842,21 @@ impl Renderer {
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+            let frustum =
+                frustum::Frustum::from_view_proj(Mat4::from_cols_array_2d(&uniforms.view_proj));
+            visible_mask.clear();
+            let mut view_visible = 0usize;
+            for &aabb in &world_aabbs {
+                let vis = match (frustum, aabb) {
+                    (Some(f), Some(b)) => f.intersects_aabb(b),
+                    _ => true,
+                };
+                visible_mask.push(vis);
+                view_visible += usize::from(vis);
+            }
+            let view_culled = instances.len() - view_visible;
+
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2046,6 +2111,10 @@ impl Renderer {
                 let mut i = 0usize;
                 while i < draw_items.len() {
                     let item = &draw_items[i];
+                    if !visible_mask[item.idx as usize] {
+                        i += 1;
+                        continue;
+                    }
                     if item.translucent {
                         let d2 =
                             (instances[item.idx as usize].position - camera.eye).length_squared();
@@ -2058,7 +2127,8 @@ impl Renderer {
                     let mut j = i + 1;
                     while j < draw_items.len() {
                         let next = &draw_items[j];
-                        if next.translucent
+                        if !visible_mask[next.idx as usize]
+                            || next.translucent
                             || next.idx != end
                             || next.is_custom != item.is_custom
                             || next.key != item.key
@@ -2232,6 +2302,8 @@ impl Renderer {
             frame_stats.shadow_draws += view_shadow_draws;
             frame_stats.per_view.push(ViewRenderStats {
                 instance_count: instances.len(),
+                visible_instances: view_visible,
+                culled_instances: view_culled,
                 main_draws: view_main_draws,
                 opaque_draws: view_opaque_draws,
                 translucent_draws: view_translucent_draws,
@@ -2572,6 +2644,7 @@ fn needs_world_overflow_check(inst: &Instance) -> bool {
         && local.max.cmple(limit).all())
 }
 
+#[cfg(test)]
 fn shadow_caster_aabb(prepared: &PreparedFrame<'_>, instances: &[Instance]) -> Result<Aabb, Error> {
     let bounds = prepared.bounds_for(instances, |i| {
         i.cast_shadow && !texture::translucent(prepared.frame(), &i.material)
