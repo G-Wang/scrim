@@ -66,6 +66,7 @@ pub(super) struct SkinState {
     pub(super) shadow_mask_pipeline: wgpu::RenderPipeline,
     pub(super) opaque_pipeline: wgpu::RenderPipeline,
     pub(super) translucent_pipeline: wgpu::RenderPipeline,
+    pub(super) transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) hdr_opaque_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
 }
@@ -190,9 +191,42 @@ impl SkinState {
             shadow_mask_pipeline,
             opaque_pipeline,
             translucent_pipeline,
+            transparent_translucent_pipeline: None,
             hdr_opaque_pipeline: None,
             hdr_translucent_pipeline: None,
         }
+    }
+
+    pub(super) fn ensure_transparent_translucent_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+    ) {
+        if self.transparent_translucent_pipeline.is_some() {
+            return;
+        }
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-skin-transparent-main-layout"),
+            bind_group_layouts: &[
+                Some(frame_bgl),
+                Some(shadow_bgl),
+                Some(material_bgl),
+                Some(&self.bgl),
+            ],
+            immediate_size: 0,
+        });
+        self.transparent_translucent_pipeline = Some(create_skin_translucent_pipeline(
+            device,
+            &main_pl,
+            scene_shader,
+            target_format,
+            "scrim-skin-transparent",
+            true,
+        ));
     }
 
     pub(super) fn ensure_hdr_pipelines(
@@ -283,9 +317,37 @@ fn create_main_skin_pipelines(
         cache: None,
     });
 
-    let translucent = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let translucent =
+        create_skin_translucent_pipeline(device, &main_pl, scene_shader, format, prefix, false);
+
+    (opaque, translucent)
+}
+
+fn create_skin_translucent_pipeline(
+    device: &wgpu::Device,
+    main_pl: &wgpu::PipelineLayout,
+    scene_shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    prefix: &str,
+    transparent_background: bool,
+) -> wgpu::RenderPipeline {
+    let buffers = [Some(vertex_layout_base()), Some(vertex_layout_skin())];
+    let alpha_blend = if transparent_background {
+        wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        }
+    } else {
+        wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        }
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&format!("{prefix}-translucent-pipeline")),
-        layout: Some(&main_pl),
+        layout: Some(main_pl),
         vertex: wgpu::VertexState {
             module: scene_shader,
             entry_point: Some("vs_main_skin"),
@@ -321,20 +383,14 @@ fn create_main_skin_pipelines(
                         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                         operation: wgpu::BlendOperation::Add,
                     },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
+                    alpha: alpha_blend,
                 }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
         multiview_mask: None,
         cache: None,
-    });
-
-    (opaque, translucent)
+    })
 }
 
 /// Validated, pre-aligned dynamic UBO packing plan computed before mutating renderer state.

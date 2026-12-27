@@ -171,6 +171,7 @@ fn dark_studio_frame(instances: Vec<Instance>) -> Frame {
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, -1.0, 0.0),
@@ -446,6 +447,7 @@ fn hdr_depth_fog_attenuates_far_geometry_without_fogging_sky() {
             ambient_intensity: 0.0,
             fog_color: [0.05, 0.9, 0.1],
             fog_density: 0.06,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,
@@ -522,6 +524,7 @@ fn hdr_depth_fog_attenuates_far_geometry_without_fogging_sky() {
             ambient_intensity: 0.0,
             fog_color: [0.05, 0.9, 0.1],
             fog_density: 0.0005,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,
@@ -587,6 +590,7 @@ fn hdr_depth_outline_marks_silhouette_and_keeps_flat_interior_and_borders_clean(
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,
@@ -962,6 +966,7 @@ fn hdr_translucent_instances_preserve_inline_fog_emissive_bloom_and_opaque_alpha
             ambient_intensity: 0.0,
             fog_color: [0.05, 0.9, 0.1],
             fog_density: 0.25,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,

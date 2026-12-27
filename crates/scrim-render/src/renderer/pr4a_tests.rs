@@ -207,6 +207,7 @@ fn sss_terminator_warms_skin_and_grazing_fuzz_brightens_rim() {
             ambient_intensity: 0.05,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(-1.0, 0.0, 0.0), // shines from +X toward -X
@@ -348,6 +349,7 @@ fn micro_detail_perturbs_closeup_and_widens_distant_roughness() {
             ambient_intensity: 0.05,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             // Mirror reflection straight into camera at (0, 35, 35) for a +Y normal.
@@ -403,6 +405,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             ambient_intensity: 0.45,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, -1.0, -0.15),
@@ -487,6 +490,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             ambient_intensity: 0.1,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, -1.0, 0.0),
@@ -665,6 +669,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             ambient_intensity: 0.0,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, 0.0, -1.0),
@@ -763,6 +768,7 @@ fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
             ambient_intensity: 0.45,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, -1.0, -0.15),
@@ -835,6 +841,7 @@ fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
             ambient_intensity: 0.6,
             fog_color: [0.0; 3],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(-0.3, -1.0, -0.4),
