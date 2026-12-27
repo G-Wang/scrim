@@ -1246,10 +1246,12 @@ impl Renderer {
     /// queue's optional [`wgpu::SubmissionIndex`] for bounded frame pacing without
     /// flushing the whole queue or reading pixels back.
     ///
-    /// Returns `Ok(Some(index))` on native backends and `Ok(None)` when the active
-    /// backend (such as WebGPU) does not expose submission indices. On any validation
-    /// or preparation error before submission, returns `Err` without submitting or
-    /// leaking a submission index from a previous frame.
+    /// Returns `Ok(Some(index))` on native `wgpu-core` backends and `Ok(None)` when
+    /// the active backend (such as WebGPU) does not expose submission indices. On any
+    /// validation or preparation error before submission — or when a native `wgpu-core`
+    /// backend rejects the submission and returns `None` (for example, a destroyed host
+    /// texture) — returns `Err` (`E-RENDER`) without leaking a submission index from a
+    /// previous frame.
     ///
     /// Pair with [`FramePacer`] to bound concurrent work on the GPU:
     ///
@@ -2122,7 +2124,14 @@ impl Renderer {
                 );
             }
             if target.is_some() {
-                submission = self.queue.submit([encoder.finish()]);
+                let submitted = self.queue.submit([encoder.finish()]);
+                #[cfg(not(target_family = "wasm"))]
+                if submitted.is_none() && self.device.as_core().is_some() {
+                    return Err(render_err(
+                        "wgpu queue submission failed without returning a submission index",
+                    ));
+                }
+                submission = submitted;
             } else {
                 images.push(self.readback(encoder, &self.color_tex).map_err(|e| {
                     render_err(format!("camera index {view} (zero-based): {}", e.message))

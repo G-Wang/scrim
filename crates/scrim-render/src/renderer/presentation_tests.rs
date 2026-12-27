@@ -599,4 +599,72 @@ fn render_to_view_paced_bounds_in_flight_and_never_leaks_on_error() {
     let paced_img = renderer.readback(enc, &target_tex).unwrap();
     let ref_img = renderer.render(&last_frame).unwrap();
     assert_eq!(paced_img.rgba(), ref_img.rgba());
+
+    // Native wgpu-core edge case: if the host texture is destroyed while its view stays alive,
+    // `Queue::submit` rejects the work and returns `None`. Both `render_to_view_paced` and
+    // `render_to_view_prepared_paced` must surface `E-RENDER` (never `Ok(None)` and never
+    // leaking a prior submission index), while the validation error scope captures the cause.
+    let prepared = PreparedFrame::prepare(&last_frame).unwrap();
+    let ok_sub = renderer
+        .render_to_view_prepared_paced(&prepared, &target_view, cfg.width, cfg.height)
+        .unwrap();
+    assert!(ok_sub.is_some());
+    pacer.pace(&device, ok_sub).unwrap();
+    pacer.drain(&device).unwrap();
+
+    target_tex.destroy();
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let err = renderer
+        .render_to_view_paced(&last_frame, &target_view, cfg.width, cfg.height)
+        .unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message.contains("submission"),
+        "unexpected error message: {}",
+        err.message
+    );
+    let scope_err = pollster::block_on(scope.pop());
+    assert!(
+        matches!(scope_err, Some(wgpu::Error::Validation { .. })),
+        "expected wgpu validation error for destroyed target, got {scope_err:?}"
+    );
+
+    let prep_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let prep_err = renderer
+        .render_to_view_prepared_paced(&prepared, &target_view, cfg.width, cfg.height)
+        .unwrap_err();
+    assert_eq!(prep_err.code, "E-RENDER");
+    let prep_scope_err = pollster::block_on(prep_scope.pop());
+    assert!(
+        matches!(prep_scope_err, Some(wgpu::Error::Validation { .. })),
+        "expected wgpu validation error on prepared draw, got {prep_scope_err:?}"
+    );
+
+    // Renderer recovers cleanly on a fresh valid host texture.
+    let fresh_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("paced-target-recovery"),
+        size: wgpu::Extent3d {
+            width: cfg.width,
+            height: cfg.height,
+            depth_or_array_layers: 1,
+        },
+        dimension: wgpu::TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        format: renderer.target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let fresh_view = fresh_tex.create_view(&Default::default());
+    let recovery_sub = renderer
+        .render_to_view_prepared_paced(&prepared, &fresh_view, cfg.width, cfg.height)
+        .unwrap();
+    assert!(recovery_sub.is_some());
+    pacer.pace(&device, recovery_sub).unwrap();
+    pacer.drain(&device).unwrap();
+    let enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let recovered_img = renderer.readback(enc2, &fresh_tex).unwrap();
+    assert_eq!(recovered_img.rgba(), ref_img.rgba());
 }
