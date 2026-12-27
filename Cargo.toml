@@ -30,7 +30,7 @@ default-members = [
     "examples/sandbox",
     "xtask",
 ]
-exclude = ["examples/outside", "examples/web-three/wasm"]
+exclude = ["crates/scrim-platform", "examples/outside", "examples/web-three/wasm"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"

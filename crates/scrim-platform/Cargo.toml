@@ -1,0 +1,52 @@
+# Standalone opt-in desktop presentation workspace for Scrim (Issue #17 Slice 2).
+#
+# Kept outside the root Cargo workspace so `scrim-core`, `scrim-render`, and the
+# default headless CI build never pull in windowing/display-server dependencies
+# (`winit`), while still reusing `scrim-render`'s `Renderer::from_device` and
+# `Renderer::render_to_view` seam.
+[workspace]
+
+[package]
+name = "scrim-platform"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/G-Wang/scrim"
+publish = false
+description = "Opt-in live desktop player, fixed-step loop, and InputRecord capture for Scrim."
+
+[features]
+# Default build is 100% display-free (fixed-step clock, canonical key/mouse
+# translation, focus-loss release, resize/occlusion guards, InputRecord replay).
+default = []
+# Opt-in desktop windowing + wgpu surface presentation via winit + scrim-render/gpu.
+window = ["dep:scrim-render", "dep:pollster", "dep:wgpu", "dep:winit"]
+
+[dependencies]
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+
+scrim-render = { version = "0.1.0-alpha.1", path = "../scrim-render", default-features = false, features = ["gpu"], optional = true }
+pollster = { version = "1.0", optional = true }
+wgpu = { version = "31.0", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"], optional = true }
+# Omit `wayland-csd-adwaita` so transitive `ttf-parser` (unmaintained advisory)
+# is never pulled into the dependency graph.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "deny"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3

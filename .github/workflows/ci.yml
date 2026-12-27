@@ -156,8 +156,36 @@ jobs:
       - name: Check licenses, bans, sources, and advisories
         run: |
           cargo deny --locked check
+          cargo deny --locked --config deny.toml --manifest-path crates/scrim-platform/Cargo.toml check
           cargo deny --locked --config deny.toml --manifest-path examples/outside/Cargo.toml check
           cargo deny --locked --config deny.toml --manifest-path examples/web-three/wasm/Cargo.toml check
+
+  platform-check:
+    name: Opt-in desktop platform workspace (crates/scrim-platform)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/scrim-platform -> target
+      - name: Verify crates/scrim-platform clippy.toml matches root
+        run: diff -u clippy.toml crates/scrim-platform/clippy.toml
+      - name: Check formatting of crates/scrim-platform
+        run: cargo fmt --manifest-path crates/scrim-platform/Cargo.toml -- --check
+      - name: Lint crates/scrim-platform (default and --all-features)
+        run: |
+          cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --all-features --locked -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --all-features --no-deps --locked
+      - name: Test crates/scrim-platform display-free (default and --all-features)
+        run: |
+          cargo test --manifest-path crates/scrim-platform/Cargo.toml --locked
+          cargo test --manifest-path crates/scrim-platform/Cargo.toml --all-features --locked
 
   outside-build:
     name: Out-of-tree game workspace (examples/outside)
