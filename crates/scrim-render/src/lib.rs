@@ -10,7 +10,8 @@
 //!   inspection ([`Frame::to_inspect_json`]).
 //! - [`mesh`]: Deterministic procedural 3D meshes (`Cube`, `Sphere`, `Cylinder`,
 //!   `Capsule`, `Plane`) computed via `scrim-math::dmath` so vertices and AABBs
-//!   match bit-for-bit across `x86_64` and `arm64`.
+//!   match bit-for-bit across `x86_64` and `arm64`. Use [`build_loft`] to skin
+//!   matching profile rings with optional creases and flat caps.
 //! - `renderer` (enabled by default feature `gpu`): Offscreen and host-target
 //!   `wgpu` PBR + 3x3 PCF shadow + sky/fog renderer with zero window/display
 //!   server requirements and zero process-wide mutable globals. A host with
@@ -91,8 +92,9 @@ pub use ir::{
     SceneExtractor, TextureData, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
-    Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, build_capsule, build_cube,
-    build_cylinder, build_plane, build_sphere, generate_primitive, primitive_local_aabb,
+    Aabb, LoftOptions, LoftSection, LoftVMode, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH,
+    MeshData, Vertex, build_capsule, build_cube, build_cylinder, build_loft, build_plane,
+    build_sphere, generate_primitive, primitive_local_aabb,
 };
 pub use multiview::{
     InstanceSelection, MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, MultiviewConfig, ResolvedViews,

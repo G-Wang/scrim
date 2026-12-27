@@ -12,6 +12,9 @@ use scrim_math::dmath;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
+mod loft;
+pub use loft::{LoftOptions, LoftSection, LoftVMode, build_loft};
+
 /// Maximum vertices accepted in a single custom or generated mesh.
 pub const MAX_VERTICES_PER_MESH: usize = 1_000_000;
 /// Maximum indices accepted in a single custom or generated mesh.
