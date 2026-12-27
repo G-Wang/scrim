@@ -89,6 +89,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
             color: [1.0, 0.96, 0.88],
             intensity: 2.8,
             casts_shadow: true,
+            shadow_bounds: None,
         },
         point_lights: vec![PointLight {
             position: Vec3::new(0.0, 3.6, -2.5),
@@ -1607,6 +1608,7 @@ fn lavapipe_metallic_specular_ibl_reflects_sky_and_respects_zero_ambient() {
             color: [1.0, 1.0, 1.0],
             intensity: 0.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![Instance::new(
             1,
@@ -1674,6 +1676,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
             color: [1.0, 1.0, 1.0],
             intensity: 3.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(
@@ -1725,6 +1728,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
                 color: [1.0, 0.95, 0.9],
                 intensity: 2.5,
                 casts_shadow: false,
+                shadow_bounds: None,
             },
             instances: vec![
                 Instance::new(
@@ -1772,6 +1776,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
             color: [1.0, 1.0, 1.0],
             intensity: 1e38,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(

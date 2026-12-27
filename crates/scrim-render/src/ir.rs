@@ -246,6 +246,11 @@ pub struct DirectionalLight {
     pub color: [f32; 3],
     pub intensity: f32,
     pub casts_shadow: bool,
+    /// Fixed world-space box for the shadow projection. By default the renderer
+    /// fits shadow casters every frame, falling back to scene bounds.
+    /// See [`Self::with_shadow_bounds`] for coverage limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_bounds: Option<Aabb>,
 }
 
 impl Default for DirectionalLight {
@@ -255,17 +260,45 @@ impl Default for DirectionalLight {
             color: [1.0, 0.96, 0.88],
             intensity: 2.6,
             casts_shadow: true,
+            shadow_bounds: None,
         }
     }
 }
 
 impl DirectionalLight {
+    /// Stabilize the sun projection across frames, cameras and random seeks.
+    /// Enclose the relevant casters and receivers. This is a projection fit,
+    /// not a filter on which instances cast shadows.
+    ///
+    /// The orthographic half-width and half-height are
+    /// `radius = clamp(half_diagonal * 1.15, 4.0, 120.0)` in world units.
+    /// The eye is two radii toward the sun from the box center. The near
+    /// distance is 0.1 and the far distance is `radius * 4.5`. A large box
+    /// can therefore extend outside the projection.
+    #[must_use]
+    pub fn with_shadow_bounds(mut self, bounds: Aabb) -> Self {
+        self.shadow_bounds = Some(bounds);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         let len = self.direction.length();
         if !vec3_finite(self.direction) || !len.is_finite() || len <= 1e-6 {
             return Err(render_err(
                 "sun.direction must have finite non-zero length without overflow",
             ));
+        }
+        if let Some(bounds) = self.shadow_bounds {
+            if !aabb_finite(bounds) || !bounds.min.cmplt(bounds.max).all() {
+                return Err(render_err(
+                    "sun.shadow_bounds must be finite with min < max on every axis",
+                ));
+            }
+            if bounds.center_and_half_diagonal().is_none() {
+                return Err(render_err(
+                    "sun.shadow_bounds center or half-diagonal overflowed",
+                ));
+            }
         }
         validate_rgb("sun.color", self.color)?;
         if !self.intensity.is_finite() || self.intensity < 0.0 {
@@ -2860,6 +2893,11 @@ impl Frame {
         hash_f32_slice(&mut h, &self.sun.color);
         h.write_f32(self.sun.intensity);
         h.write_u8(u8::from(self.sun.casts_shadow));
+        if let Some(bounds) = self.sun.shadow_bounds {
+            h.write_str("scrim-render-ir-sun-shadow-bounds-v1");
+            hash_vec3(&mut h, bounds.min);
+            hash_vec3(&mut h, bounds.max);
+        }
 
         // Point lights
         h.write_u64(self.point_lights.len() as u64);
@@ -3255,6 +3293,7 @@ impl Frame {
                 "color": self.sun.color,
                 "intensity": self.sun.intensity,
                 "casts_shadow": self.sun.casts_shadow,
+                "shadow_bounds": self.sun.shadow_bounds,
             },
             "post_fx": self.post_fx,
             "point_light_count": self.point_lights.len(),
@@ -3346,6 +3385,77 @@ fn hash_f32_slice(h: &mut Fnv1a64, vals: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_sun_bounds_are_optional_inspectable_and_hashed() {
+        let mut f = Frame::default();
+        let automatic = f.ir_hash().unwrap();
+        let legacy = serde_json::to_value(&f).unwrap();
+        assert!(legacy["sun"].get("shadow_bounds").is_none());
+        let old: Frame = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.sun.shadow_bounds, None);
+        assert_eq!(old.ir_hash().unwrap(), automatic);
+        let bounds = Aabb {
+            min: Vec3::new(-5.0, -1.0, -5.0),
+            max: Vec3::new(11.0, 4.0, 5.0),
+        };
+        f.sun = f.sun.with_shadow_bounds(bounds);
+        let fixed = f.ir_hash().unwrap();
+        assert_ne!(fixed, automatic);
+        let json = f.to_inspect_json(320, 200).unwrap();
+        assert_eq!(
+            json["sun"]["shadow_bounds"],
+            serde_json::to_value(bounds).unwrap()
+        );
+        let stored: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(stored.sun.shadow_bounds, Some(bounds));
+        assert_eq!(stored.ir_hash().unwrap(), fixed);
+        for axis in 0..3 {
+            for min in [false, true] {
+                let mut moved = bounds;
+                if min {
+                    moved.min[axis] -= 0.25;
+                } else {
+                    moved.max[axis] += 0.25;
+                }
+                f.sun.shadow_bounds = Some(moved);
+                assert_ne!(f.ir_hash().unwrap(), fixed);
+            }
+        }
+        f.sun.shadow_bounds = None;
+        assert_eq!(f.ir_hash().unwrap(), automatic);
+    }
+
+    #[test]
+    fn invalid_fixed_sun_bounds_fail_in_ir_even_if_shadows_are_off() {
+        let mut f = Frame::default();
+        f.sun.casts_shadow = false;
+        for axis in 0..3 {
+            for (lo, hi) in [
+                (f32::NAN, 1.0),
+                (0.0, f32::NAN),
+                (f32::NEG_INFINITY, 1.0),
+                (0.0, f32::INFINITY),
+                (1.0, 0.0),
+                (-0.0, 0.0),
+                (f32::MAX * 0.75, f32::MAX),
+                (-f32::MAX, f32::MAX),
+                (-1.0e20, 1.0e20),
+            ] {
+                let mut bounds = Aabb {
+                    min: Vec3::ZERO,
+                    max: Vec3::ONE,
+                };
+                bounds.min[axis] = lo;
+                bounds.max[axis] = hi;
+                f.sun.shadow_bounds = Some(bounds);
+                let error = f.validate().unwrap_err();
+                assert_eq!(error.code, "E-RENDER");
+                assert!(error.message.contains("sun.shadow_bounds"));
+                assert!(f.ir_hash().is_err());
+            }
+        }
+    }
 
     #[test]
     fn srgb_to_linear_handles_boundaries_neg_zero_and_invalid_inputs() {

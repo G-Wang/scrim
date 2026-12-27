@@ -111,6 +111,14 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    /// Use the same arithmetic for shadow validation and projection, including
+    /// overflow in intermediate sums, differences or the squared length.
+    pub(crate) fn center_and_half_diagonal(self) -> Option<(Vec3, f32)> {
+        let center = (self.min + self.max) * 0.5;
+        let half_diag = ((self.max - self.min) * 0.5).length();
+        (center.is_finite() && half_diag.is_finite()).then_some((center, half_diag))
+    }
+
     /// Returns the 8 corner points of this bounding box in deterministic order.
     pub fn corners(&self) -> [Vec3; 8] {
         [
