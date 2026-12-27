@@ -340,6 +340,17 @@ impl App {
     /// Validates all registrations, schedule DAG constraints, scripted inputs/commands,
     /// applies initial sets, and runs startup systems to produce a ready [`Sim`].
     pub fn build(&self, cfg: &Config) -> Result<Sim, Error> {
+        self.build_with_scene(cfg, None)
+    }
+
+    /// Like [`App::build`], optionally loading a pre-parsed [`crate::scene::ResolvedScene`]
+    /// with deterministic precedence:
+    /// `app defaults -> scene [resources] -> early resource cfg.sets -> scene entities -> startup systems -> late component cfg.sets`.
+    pub fn build_with_scene(
+        &self,
+        cfg: &Config,
+        scene: Option<&crate::scene::ResolvedScene>,
+    ) -> Result<Sim, Error> {
         if self.tick_hz == 0 {
             return Err(Error::schedule(
                 "App::tick_hz must be > 0 (default is 120 Hz)",
@@ -421,6 +432,12 @@ impl App {
             tick_hz: self.tick_hz,
         };
 
+        // Pass 0: validate scene atomically against the initial world before applying any sets.
+        let validated_scene = match scene {
+            Some(sc) => Some(crate::scene::validate_scene(sc, &sim.world)?),
+            None => None,
+        };
+
         // Partition `cfg.sets`: resource overrides apply before startup systems;
         // component/action/other overrides apply after startup systems spawn entities.
         let is_resource_path = |path: &str| {
@@ -432,8 +449,15 @@ impl App {
         let (early, late): (Vec<_>, Vec<_>) =
             cfg.sets.iter().partition(|(p, _)| is_resource_path(p));
 
+        let resources_applied = match &validated_scene {
+            Some(plan) => crate::scene::apply_validated_resources(plan, &mut sim.world)?,
+            None => 0,
+        };
         for (p, v) in early {
             sim.set(p, v)?;
+        }
+        if let Some(plan) = &validated_scene {
+            crate::scene::spawn_validated_entities(plan, &mut sim.world, resources_applied)?;
         }
         for k in 0..sim.resolved.startup.len() {
             sim.run_startup(k)?;

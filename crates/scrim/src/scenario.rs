@@ -8,7 +8,7 @@ use crate::errors::{
 use crate::game::{GameFile, Host, dir_of, load_game};
 use scrim_core::{
     App, Checking, Config, Detector, Error, Expect, Expecting, Invariant, Overrides, Recording,
-    Script, Sim, Value, Watching, drive_at,
+    ResolvedScene, Script, Sim, Value, Watching, drive_at, load_scene, scene_err,
 };
 use serde::Deserialize;
 use serde_json::{Map, json};
@@ -39,6 +39,9 @@ pub struct SimSpec {
     /// Optional path to `game.toml` (relative paths resolve against the scenario's directory).
     #[serde(default)]
     pub game: Option<String>,
+    /// Optional path to a declarative TOML scene file (relative to the scenario's directory).
+    #[serde(default)]
+    pub scene: Option<String>,
     /// Additional plugin names to register (merged with `game.toml`'s `plugins`).
     #[serde(default)]
     pub plugins: Vec<String>,
@@ -136,6 +139,8 @@ pub struct LoadedScenario {
     pub doc: String,
     pub game_toml: Option<PathBuf>,
     pub game_file: Option<GameFile>,
+    pub scene_path: Option<PathBuf>,
+    pub scene: Option<ResolvedScene>,
     pub plugins: Vec<String>,
     pub seed: u64,
     pub ticks: u64,
@@ -242,6 +247,21 @@ pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
         None => (None, None),
     };
 
+    let (scene_path, scene) = match &spec.scene {
+        Some(rel) => {
+            if rel.trim().is_empty() {
+                return Err(scene_err(format!(
+                    "{}: `[sim] scene` path must not be empty",
+                    path.display()
+                )));
+            }
+            let sp = dir_of(path).join(rel);
+            let loaded = load_scene(&sp)?;
+            (Some(sp), Some(loaded))
+        }
+        None => (None, None),
+    };
+
     let mut plugins = Vec::new();
     if let Some(gf) = &game_file {
         for p in &gf.plugins {
@@ -320,6 +340,8 @@ pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
         doc: parsed.doc.unwrap_or_default(),
         game_toml,
         game_file,
+        scene_path,
+        scene,
         plugins,
         seed: spec.seed,
         ticks: spec.ticks,
@@ -401,7 +423,7 @@ pub fn build_app_and_config(
 }
 
 /// Convenience helper for custom game verbs and tests: builds a scenario's
-/// [`Sim`] at tick 0 (with startup systems already executed) and returns
+/// [`Sim`] at tick 0 (with scene + startup systems already executed) and returns
 /// `(App, Sim, scenario.ticks)`.
 pub fn scenario_sim(
     host: &Host<'_>,
@@ -410,7 +432,7 @@ pub fn scenario_sim(
 ) -> Result<(App, Sim, u64), Error> {
     let sc = load_scenario(path)?;
     let (app, cfg) = build_app_and_config(host, &sc, sc.seed, sc.parallel, extra_sets, None)?;
-    let sim = app.build(&cfg)?;
+    let sim = app.build_with_scene(&cfg, sc.scene.as_ref())?;
     Ok((app, sim, sc.ticks))
 }
 
@@ -543,7 +565,7 @@ pub fn execute_scenario(
     let ticks = opts.ticks.unwrap_or(scenario.ticks);
     let parallel = opts.parallel.unwrap_or(scenario.parallel);
     let (app, cfg) = build_app_and_config(host, scenario, seed, parallel, &opts.extra_sets, None)?;
-    let mut sim = app.build(&cfg)?;
+    let mut sim = app.build_with_scene(&cfg, scenario.scene.as_ref())?;
 
     // Pre-validate every `--print` path before tick 0 so typos fail immediately
     // without breaking dynamically spawned `<comp>[N].<field>` paths on final-tick prints.
@@ -1045,7 +1067,7 @@ fn run_determinism_suite(
     };
 
     let run_combo = |parallel: bool, rate: u32| -> Result<(Vec<(u64, String)>, Sim), Error> {
-        let mut sim = app.build(&make_cfg(seed, parallel))?;
+        let mut sim = app.build_with_scene(&make_cfg(seed, parallel), scenario.scene.as_ref())?;
         let mut sampled: Vec<(u64, String)> = Vec::with_capacity(at.len());
         let mut hash_err: Option<Error> = None;
         if at_set.contains(&0) {
@@ -1113,9 +1135,11 @@ fn run_determinism_suite(
             .zip(&runs[0].hashes)
             .find(|(a, b)| a != b)
             .map_or(last, |((t, _), _)| *t);
-        let mut sim_a = app.build(&make_cfg(seed, bad.parallel))?;
+        let mut sim_a =
+            app.build_with_scene(&make_cfg(seed, bad.parallel), scenario.scene.as_ref())?;
         drive_at(&mut sim_a, div_tick, f64::from(bad.rate), &mut |_| {})?;
-        let mut sim_b = app.build(&make_cfg(seed, runs[0].parallel))?;
+        let mut sim_b =
+            app.build_with_scene(&make_cfg(seed, runs[0].parallel), scenario.scene.as_ref())?;
         drive_at(&mut sim_b, div_tick, f64::from(runs[0].rate), &mut |_| {})?;
         let diff = sim_a.diff(&sim_b)?;
         matrix_detail.insert(
@@ -1144,14 +1168,17 @@ fn run_determinism_suite(
         for (k, v) in extra_sets {
             set_map.insert(k.clone(), v.clone());
         }
-        let mut replayed = app.build(&Config {
-            seed: rec.seed,
-            overrides: scenario.schedule.clone(),
-            parallel: false,
-            sets: set_map.into_iter().collect(),
-            inputs: rec_script.inputs,
-            commands: rec_script.commands,
-        })?;
+        let mut replayed = app.build_with_scene(
+            &Config {
+                seed: rec.seed,
+                overrides: scenario.schedule.clone(),
+                parallel: false,
+                sets: set_map.into_iter().collect(),
+                inputs: rec_script.inputs,
+                commands: rec_script.commands,
+            },
+            scenario.scene.as_ref(),
+        )?;
         replayed.steps(last)?;
         let rep_hash = replayed.hash()?;
         let pass = rep_hash == ref_hash;
@@ -1175,12 +1202,12 @@ fn run_determinism_suite(
 
     if det.snapshot {
         let mid = last / 2;
-        let mut src = app.build(&make_cfg(seed, false))?;
+        let mut src = app.build_with_scene(&make_cfg(seed, false), scenario.scene.as_ref())?;
         src.steps(mid)?;
         let mid_hash = src.hash()?;
         let snap_bytes = src.try_snapshot()?;
 
-        // Restore into a sim initialized with a DIFFERENT seed to prove full overwrite.
+        // Restore into a sim initialized with a DIFFERENT seed (and no scene) to prove full overwrite.
         let mut dst = app.build(&make_cfg(seed.wrapping_add(1), false))?;
         dst.restore(&snap_bytes)?;
         let restored_mid_hash = dst.hash()?;

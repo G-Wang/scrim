@@ -2076,3 +2076,232 @@ input = [
         );
     }
 }
+
+#[test]
+fn declarative_scene_describe_run_det_replay_diff_and_fuzz_repro() {
+    let dir = TempDir::new("scene_cli");
+    let scenes_dir = dir.0.join("scenes");
+    let scenarios_dir = dir.0.join("scenarios");
+    fs::create_dir_all(&scenes_dir).unwrap();
+    fs::create_dir_all(&scenarios_dir).unwrap();
+
+    let base_scene = scenes_dir.join("base.toml");
+    fs::write(
+        &base_scene,
+        r#"
+name = "base_field"
+
+[resources.mission]
+samples = 10
+
+[prefab.scout]
+[prefab.scout.components.rover]
+battery = 75.0
+gear = "High"
+"#,
+    )
+    .unwrap();
+
+    let scene_a = scenes_dir.join("alpha.toml");
+    fs::write(
+        &scene_a,
+        r#"
+name = "alpha_field"
+extends = "base.toml"
+
+[[entity]]
+name = "extra_scout"
+prefab = "scout"
+[entity.components.rover]
+pos = [5.0, 2.0]
+"#,
+    )
+    .unwrap();
+
+    let scene_b = scenes_dir.join("beta.toml");
+    fs::write(
+        &scene_b,
+        r#"
+name = "beta_field"
+extends = "base.toml"
+
+[[entity]]
+name = "extra_scout"
+prefab = "scout"
+[entity.components.rover]
+pos = [9.0, 2.0]
+"#,
+    )
+    .unwrap();
+
+    let bad_scene = scenes_dir.join("bad.toml");
+    fs::write(
+        &bad_scene,
+        "[[entity]]\nname = \"x\"\n[entity.components.nonexistent]\na = 1\n",
+    )
+    .unwrap();
+
+    // 1. `describe scene` without file -> schema JSON + components/resources
+    let d0 = exec(&ROVER_GAME, &s(&["describe", "scene"])).unwrap();
+    assert_eq!(d0["ok"], true);
+    assert_eq!(d0["topic"], "scene");
+    assert_eq!(d0["schema"]["format"], "scrim-scene-v1");
+    assert!(d0.get("scene").is_none());
+
+    // 2. `describe scene <scene.toml>` -> validates and emits resolved scene + hash
+    let d1 = exec(
+        &ROVER_GAME,
+        &s(&["describe", "scene", scene_a.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(d1["ok"], true);
+    assert_eq!(d1["scene"]["name"], "alpha_field");
+    assert_eq!(d1["scene"]["entity_count"], 1);
+    assert_eq!(d1["scene"]["resources"]["mission"]["samples"], 10);
+
+    // 3. `describe scene <bad.toml>` -> E-SCENE
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&["describe", "scene", bad_scene.to_str().unwrap()]),
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENE"
+    );
+
+    // 4. `run --det` + `--record-inputs` with `[sim] scene = "../scenes/alpha.toml"`
+    let sc_a = scenarios_dir.join("a.toml");
+    fs::write(
+        &sc_a,
+        r#"
+name = "scene_a_run"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/alpha.toml"
+seed = 5
+ticks = 20
+
+[sim.determinism]
+at = [0, 10, 20]
+rates = [30, 60]
+parallel = [false, true]
+replay = true
+snapshot = true
+"#,
+    )
+    .unwrap();
+
+    let sc_b = scenarios_dir.join("b.toml");
+    fs::write(
+        &sc_b,
+        r#"
+name = "scene_b_run"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/beta.toml"
+seed = 5
+ticks = 20
+"#,
+    )
+    .unwrap();
+
+    let inputs_path = dir.0.join("inputs.json");
+    let run_a = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            sc_a.to_str().unwrap(),
+            "--det",
+            "--print",
+            "mission.samples,rover[*].pos",
+            "--record-inputs",
+            inputs_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_a["ok"], true, "{run_a}");
+    // 1 scene entity (pos starts at [5.0, 2.0]) + 2 startup rovers = 3 rovers total!
+    let rover_positions = run_a["printed"]["rover[*].pos"].as_array().unwrap();
+    assert_eq!(
+        rover_positions.len(),
+        3,
+        "expected 1 scene rover + 2 startup rovers: {run_a}"
+    );
+    assert_eq!(run_a["printed"]["mission.samples"], 10); // preserved from base scene [resources.mission]
+
+    // 5. `replay --scenario` reproduces exact run_a hash
+    let hash_a = run_a["hash"].as_str().unwrap();
+    let rep = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            inputs_path.to_str().unwrap(),
+            "--scenario",
+            sc_a.to_str().unwrap(),
+            "--expect-hash",
+            hash_a,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(rep["ok"], true, "{rep}");
+    assert_eq!(rep["hash"], hash_a);
+
+    // 6. `diff` across two scenarios pointing at different scenes detects the exact scene delta
+    let diff_res = exec(
+        &ROVER_GAME,
+        &s(&["diff", sc_a.to_str().unwrap(), sc_b.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(diff_res["ok"], false);
+    assert_eq!(diff_res["identical"], false);
+    assert_ne!(diff_res["hash_a"], diff_res["hash_b"]);
+
+    // 7. `fuzz --out-repro` preserves portable `scene = "..."` and reproduces the failure cleanly
+    //    (scene scout starts at battery=75.0 while startup rovers start at 100.0; min=80.0 fails ONLY because of the scene!)
+    let sc_fuzz = scenarios_dir.join("fuzz_scene.toml");
+    fs::write(
+        &sc_fuzz,
+        r#"
+name = "fuzz_scene_bug"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/alpha.toml"
+seed = 0
+ticks = 30
+[[sim.invariant]]
+kind = "in_bounds"
+path = "rover[*].battery"
+min = 80.0
+max = 100.0
+"#,
+    )
+    .unwrap();
+    let repro_path = dir.0.join("repro_out.toml");
+    let fuzz_res = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            sc_fuzz.to_str().unwrap(),
+            "--seeds",
+            "2",
+            "--out-repro",
+            repro_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        fuzz_res["ok"], false,
+        "expected bounds failure from scene scout battery=75.0: {fuzz_res}"
+    );
+    let repro_text = fs::read_to_string(&repro_path).unwrap();
+    assert!(
+        repro_text.contains("scene = \"scenes/alpha.toml\""),
+        "repro TOML must preserve portable scene path:\n{repro_text}"
+    );
+    let repro_run = exec(&ROVER_GAME, &s(&["run", repro_path.to_str().unwrap()])).unwrap();
+    assert_eq!(
+        repro_run["ok"], false,
+        "repro scenario must reproduce scene failure"
+    );
+}

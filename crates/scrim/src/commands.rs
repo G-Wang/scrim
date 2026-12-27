@@ -19,8 +19,8 @@ use scrim_core::monkey::{
     self, Event as MonkeyEvent, Params as MonkeyParams, Target as MonkeyTarget,
 };
 use scrim_core::{
-    App, Checking, Config, Error, INVARIANT_KINDS, InputRecord, Invariant, Overrides, Value,
-    Watching,
+    App, Checking, Config, Error, INVARIANT_KINDS, InputRecord, Invariant, Overrides,
+    ResolvedScene, Value, Watching, describe_scene_json, load_scene, validate_scene,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +35,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "describe",
-        "scrim describe [game|api|invariants|errors] [--game <game.toml>] [--plugin <name>]... [--tick-hz <N>]",
-        "Emit machine-readable schema (components, resources, events, commands, actions, schedule, invariants, API)",
+        "scrim describe [game|scene|api|invariants|errors] [scene.toml] [--game <game.toml>] [--plugin <name>]... [--tick-hz <N>]",
+        "Emit machine-readable schema (components, resources, events, commands, actions, schedule, scenes, invariants, API)",
     ),
     (
         "run",
@@ -90,7 +90,7 @@ pub const API: &[(&str, &str)] = &[
     ),
     (
         "scrim::scenario_sim(&Host, &Path, &[(String, Value)]) -> Result<(App, Sim, u64), Error>",
-        "Builds a scenario's Sim at tick 0 with startup systems executed (for custom verbs & tests)",
+        "Builds a scenario's Sim at tick 0 with scene + startup systems executed (for custom verbs & tests)",
     ),
     (
         "scrim::plot::{PlotOpts, run_plot, render_plot_png, load_recording_file}",
@@ -99,6 +99,10 @@ pub const API: &[(&str, &str)] = &[
     (
         "scrim_core::{reflect!, reflect_enum!, App, Plugin, Method, Assertion, Sim, Ctx, Entity, Error, Value}",
         "Zero-global reflection, sparse-set ECS, TOML schedule DAG, and deterministic fixed-step runtime",
+    ),
+    (
+        "scrim_core::scene::{SceneSpec, PrefabSpec, EntitySpec, ResolvedScene, SceneReport, load_scene, parse_scene_str, validate_scene, spawn_scene, describe_scene_json}",
+        "Declarative TOML scenes/prefabs with extends, nested children, symbolic { ref = \"...\" } links, and 2-pass atomic validation",
     ),
     (
         "scrim_core::{Command, Received, Script, InputRecord, Bindings, EventCursor, Tail, Tween, Tweens, Cooldown}",
@@ -479,6 +483,7 @@ fn cmd_help(host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
 fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut target: Option<&str> = None;
+    let mut scene_arg: Option<PathBuf> = None;
     let mut game_path: Option<PathBuf> = None;
     let mut plugins: Vec<String> = Vec::new();
     let mut tick_hz: Option<u32> = None;
@@ -522,12 +527,15 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                 )));
             }
             pos => {
-                if target.is_some() {
+                if target.is_none() {
+                    target = Some(pos);
+                } else if target == Some("scene") && scene_arg.is_none() {
+                    scene_arg = Some(PathBuf::from(pos));
+                } else {
                     return Err(usage(format!(
-                        "`describe` accepts at most one topic (`game`, `api`, `invariants`, `errors`), got extra `{pos}`"
+                        "`describe` accepts topic (`game`, `scene [scene.toml]`, `api`, `invariants`, `errors`), got extra `{pos}`"
                     )));
                 }
-                target = Some(pos);
             }
         }
         i += 1;
@@ -576,10 +584,10 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                     .collect::<Vec<_>>(),
             }));
         }
-        Some("game") | None => {}
+        Some("game") | Some("scene") | None => {}
         Some(other) => {
             return Err(usage(format!(
-                "unknown describe topic `{other}` (expected `game`, `api`, `invariants`, or `errors`)"
+                "unknown describe topic `{other}` (expected `game`, `scene`, `api`, `invariants`, or `errors`)"
             )));
         }
     }
@@ -639,6 +647,30 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     }
 
     let app = host.app(&req_plugins, resolved_hz)?;
+    if target == Some("scene") {
+        let world = app.world()?;
+        let loaded_scene = match &scene_arg {
+            Some(sp) => {
+                let sc = load_scene(sp)?;
+                validate_scene(&sc, &world)?;
+                Some(sc)
+            }
+            None => None,
+        };
+        let mut out = Map::new();
+        out.insert("ok".into(), json!(true));
+        out.insert("topic".into(), json!("scene"));
+        if let Some(gf_meta) = game_file_meta {
+            out.insert("game_file".into(), gf_meta);
+        }
+        if let Value::Object(scene_desc) = describe_scene_json(&world, loaded_scene.as_ref()) {
+            for (k, v) in scene_desc {
+                out.insert(k, v);
+            }
+        }
+        return Ok(Value::Object(out));
+    }
+
     let schema = app.describe(&overrides)?;
     let linked_plugins: Vec<Value> = host
         .game()
@@ -1250,6 +1282,7 @@ struct AppSelection {
     app: App,
     overrides: Overrides,
     sets: BTreeMap<String, Value>,
+    scene: Option<ResolvedScene>,
 }
 
 fn select_app(
@@ -1305,6 +1338,7 @@ fn select_app(
         app,
         overrides,
         sets,
+        scene: None,
     }))
 }
 
@@ -1393,6 +1427,7 @@ fn cmd_replay(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                 app,
                 overrides: sc.schedule,
                 sets,
+                scene: sc.scene,
             },
             Some(sc.ticks),
         )
@@ -1432,14 +1467,17 @@ fn cmd_replay(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     }
 
     let rec_script = record.script();
-    let mut sim = sel.app.build(&Config {
-        seed: record.seed,
-        overrides: sel.overrides,
-        parallel: false,
-        sets: sets.into_iter().collect(),
-        inputs: rec_script.inputs,
-        commands: rec_script.commands,
-    })?;
+    let mut sim = sel.app.build_with_scene(
+        &Config {
+            seed: record.seed,
+            overrides: sel.overrides,
+            parallel: false,
+            sets: sets.into_iter().collect(),
+            inputs: rec_script.inputs,
+            commands: rec_script.commands,
+        },
+        sel.scene.as_ref(),
+    )?;
     sim.steps(target_ticks)?;
     let hash = sim.hash()?;
     let matches_expected = expect_hash.as_deref().is_none_or(|want| want == hash);
@@ -1619,8 +1657,8 @@ fn cmd_diff(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             &sets_b,
             None,
         )?;
-        let mut sa = app_a.build(&cfg_a)?;
-        let mut sb = app_b.build(&cfg_b)?;
+        let mut sa = app_a.build_with_scene(&cfg_a, sc_a.scene.as_ref())?;
+        let mut sb = app_b.build_with_scene(&cfg_b, sc_b.scene.as_ref())?;
         sa.steps(ticks.unwrap_or(sc_a.ticks))?;
         sb.steps(ticks.unwrap_or(sc_b.ticks))?;
         (sa, sb)
@@ -1740,14 +1778,17 @@ fn eval_fuzz_run(
     check_zero_samples: bool,
 ) -> Result<Option<Value>, Error> {
     let script = monkey::expand(events);
-    let mut sim = env.app.build(&Config {
-        seed,
-        overrides: env.scenario.schedule.clone(),
-        parallel: false,
-        sets: env.sets.to_vec(),
-        inputs: script.inputs,
-        commands: script.commands,
-    })?;
+    let mut sim = env.app.build_with_scene(
+        &Config {
+            seed,
+            overrides: env.scenario.schedule.clone(),
+            parallel: false,
+            sets: env.sets.to_vec(),
+            inputs: script.inputs,
+            commands: script.commands,
+        },
+        env.scenario.scene.as_ref(),
+    )?;
     let mut detectors: Vec<Watching> = env
         .scenario
         .detectors
@@ -2012,6 +2053,10 @@ fn format_repro_scenario_toml(
         let game_ref = portable_game_path(repro_path, gp);
         sim_tbl.insert("game".into(), toml::Value::String(game_ref));
     }
+    if let Some(sp) = &scenario.scene_path {
+        let scene_ref = portable_game_path(repro_path, sp);
+        sim_tbl.insert("scene".into(), toml::Value::String(scene_ref));
+    }
     let extra_plugins: Vec<String> = match &scenario.game_file {
         Some(gf) => scenario
             .plugins
@@ -2224,13 +2269,16 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
     // Pre-validate invariants and detectors on a tick-0 simulation before running any fuzz seed!
     {
-        let probe = app.build(&Config {
-            seed: start_seed,
-            overrides: sc.schedule.clone(),
-            parallel: false,
-            sets: merged_sets.clone(),
-            ..Config::default()
-        })?;
+        let probe = app.build_with_scene(
+            &Config {
+                seed: start_seed,
+                overrides: sc.schedule.clone(),
+                parallel: false,
+                sets: merged_sets.clone(),
+                ..Config::default()
+            },
+            sc.scene.as_ref(),
+        )?;
         for d in &sc.detectors {
             Watching::new(d.clone(), &probe)?;
         }

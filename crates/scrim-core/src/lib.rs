@@ -40,6 +40,7 @@ pub mod invariants;
 pub mod monkey;
 pub mod record;
 pub mod reflect;
+pub mod scene;
 pub mod schedule;
 pub mod sim;
 pub mod snapshot;
@@ -67,6 +68,12 @@ pub use reflect::{
     DecodeCtx, DecodeLimits, Field, FieldInfo, MAX_JSON_DEPTH, MAX_SNAPSHOT_ALLOC_BYTES,
     MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, dec_json_depth, has_range,
     parse_value, range_error, set_object, snake_case, take_bytes, unknown_field_error, walk_type,
+};
+pub use scene::{
+    EntitySpec, MAX_CHILD_DEPTH, MAX_PREFAB_DEPTH, MAX_SCENE_DEPTH, MAX_SCENE_ENTITIES,
+    MAX_SCENE_FILE_BYTES, PrefabSpec, ResolvedEntity, ResolvedScene, SceneReport, SceneSpec,
+    ValidatedScene, describe_scene_json, load_scene, load_scene_with, parse_scene_str, scene_err,
+    spawn_scene, validate_scene,
 };
 pub use schedule::{
     Access, Entry, MAX_SUBSTEPS, Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve,
