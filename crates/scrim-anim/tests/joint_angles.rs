@@ -62,6 +62,13 @@ fn plane(flip_normal: bool) -> JointAngleLimit {
 fn audit(f: &[MotionFrame], rules: &[JointAngleLimit]) -> JointAngleReport {
     MotionAnalyzer::analyze_joint_angles(f, rules, &[]).unwrap()
 }
+fn same_bits(a: &JointAngleReport, b: &JointAngleReport) {
+    assert_eq!(a, b);
+    for (v, w) in a.violations.iter().zip(&b.violations) {
+        assert_eq!(v.measured_deg.to_bits(), w.measured_deg.to_bits());
+        assert_eq!(v.overshoot_deg.to_bits(), w.overshoot_deg.to_bits());
+    }
+}
 fn near(actual: f32, want: f32) {
     assert!((actual - want).abs() < 0.0002, "{actual} != {want}");
 }
@@ -105,6 +112,7 @@ fn parent_twist_keeps_the_flex_axis_and_respects_the_neutral_offset() {
     let mut f = sample();
     let mut l = limit();
     l.neutral_offset = ry(0.47);
+    l.lateral_deg = [0., 0.]; // Up to 0.0001 degree roundoff.
     f.model_bones[1].rotation = rx(0.29);
     f.model_bones[2].rotation = quat_mul(
         quat_mul(f.model_bones[1].rotation, l.neutral_offset),
@@ -129,7 +137,7 @@ fn parent_twist_keeps_the_flex_axis_and_respects_the_neutral_offset() {
         if m & 4 != 0 {
             check.neutral_offset = -check.neutral_offset;
         }
-        assert_eq!(r, audit(&[each], &[check]));
+        same_bits(&r, &audit(&[each], &[check]));
     }
 }
 
@@ -235,8 +243,8 @@ fn half_turn_twist_has_a_single_canonical_sign() {
     let mut f = sample();
     let mut l = limit();
     l.twist_deg = [-0., 0.];
-    for sign in [1., -1.] {
-        f.model_bones[2].rotation = Quat::from_xyzw(0., 0., sign, -0.);
+    for (sign, w) in [(1., 0.), (1., -0.), (-1., 0.), (-1., -0.)] {
+        f.model_bones[2].rotation = Quat::from_xyzw(0., 0., sign, w);
         let r = audit(&[f.clone()], &[l]);
         assert_eq!(r.violations.len(), 1);
         let v = r.violations[0];
@@ -262,6 +270,7 @@ fn bad_geometry_or_configuration_rejects_the_recording() {
         |l| l.frame.lateral_axis.x = f32::INFINITY,
         |l| l.twist_singularity_eps = f32::NAN,
         |l| l.twist_singularity_eps = 0.,
+        |l| l.twist_singularity_eps = 1e-8,
         |l| l.twist_singularity_eps = 1.,
         |l| l.neutral_offset.x = f32::INFINITY,
         |l| {
@@ -276,26 +285,6 @@ fn bad_geometry_or_configuration_rejects_the_recording() {
                 child: 3,
             }
         },
-        |l| {
-            l.reference = JointReference::FlexionPlane {
-                proximal: 0,
-                mid: 0,
-                distal: 1,
-                child: 2,
-                min_bend_deg: 1.,
-                flip_normal: false,
-            }
-        },
-        |l| {
-            l.reference = JointReference::FlexionPlane {
-                proximal: 0,
-                mid: 1,
-                distal: 2,
-                child: 2,
-                min_bend_deg: 90.,
-                flip_normal: false,
-            }
-        },
     ];
     for edit in edits {
         let mut l = limit();
@@ -307,6 +296,50 @@ fn bad_geometry_or_configuration_rejects_the_recording() {
         limit_index: 0,
         rotation_model: Quat::IDENTITY,
     };
+    invalid(&[], limit(), &[&[a]]);
+    for (i, j, k, child, deg) in [
+        (0, 0, 2, 2, 5.),
+        (0, 1, 1, 2, 5.),
+        (0, 1, 0, 2, 5.),
+        (0, 1, 2, 3, 5.),
+        (0, 1, 2, 2, 90.),
+        (0, 1, 2, 2, -1.),
+        (0, 1, 2, 2, f32::NAN),
+        (0, 1, 2, 2, f32::INFINITY),
+    ] {
+        let mut l = plane(false);
+        l.reference = JointReference::FlexionPlane {
+            proximal: i,
+            mid: j,
+            distal: k,
+            child,
+            min_bend_deg: deg,
+            flip_normal: false,
+        };
+        invalid(&[sample()], l, &[]);
+    }
+    for q in [
+        bad,
+        Quat::from_xyzw(0., 0., 0., 0.),
+        Quat::from_xyzw(f32::NAN, 0., 0., 1.),
+    ] {
+        invalid(
+            &[sample()],
+            JointAngleLimit {
+                neutral_offset: q,
+                ..limit()
+            },
+            &[],
+        );
+        invalid(
+            &[sample()],
+            limit(),
+            &[&[EffectorOverride {
+                rotation_model: q,
+                ..a
+            }]],
+        );
+    }
     invalid(&[sample()], limit(), &[&[], &[]]);
     invalid(&[sample()], limit(), &[&[a, a]]);
     invalid(
@@ -316,30 +349,6 @@ fn bad_geometry_or_configuration_rejects_the_recording() {
             limit_index: 1,
             ..a
         }]],
-    );
-    invalid(
-        &[sample()],
-        limit(),
-        &[&[EffectorOverride {
-            rotation_model: bad,
-            ..a
-        }]],
-    );
-    invalid(
-        &[MotionFrame {
-            body_rot: bad,
-            ..f.clone()
-        }],
-        limit(),
-        &[],
-    );
-    invalid(
-        &[MotionFrame {
-            body_pos: Vec3::splat(f32::NAN),
-            ..f.clone()
-        }],
-        limit(),
-        &[],
     );
     for dt in [f32::NAN, 0., f32::INFINITY, -0.1] {
         invalid(&[MotionFrame { dt, ..f.clone() }], limit(), &[]);
@@ -357,17 +366,24 @@ fn bad_geometry_or_configuration_rejects_the_recording() {
             &[],
         );
     }
-    invalid(
-        &[MotionFrame {
-            local_bones: Some(vec![]),
-            ..f.clone()
-        }],
-        limit(),
-        &[],
-    );
-    let mut bad_frame = f.clone();
-    bad_frame.model_bones[0].scale.x = 0.;
-    invalid(&[bad_frame], limit(), &[]);
+    for n in [0, 1, 4] {
+        invalid(
+            &[MotionFrame {
+                local_bones: Some(vec![Trs::IDENTITY; n]),
+                ..f.clone()
+            }],
+            limit(),
+            &[],
+        );
+    }
+    for scale in [0., -1.] {
+        let mut wrong = sample();
+        wrong.model_bones[0].scale.x = scale;
+        invalid(&[wrong], limit(), &[]);
+    }
+    let mut wrong = sample();
+    wrong.model_bones[1].translation.y = f32::INFINITY;
+    invalid(&[wrong], limit(), &[]);
     let mut bones = f.model_bones.clone();
     bones[2].rotation = bad;
     invalid(
@@ -401,17 +417,27 @@ fn inclusive_limits_tolerate_roundoff_but_reject_angular_excess() {
 
 #[test]
 fn preserve_the_side_of_a_near_half_turn() {
-    for sign in [-1., 1.] {
-        let mut f = sample();
-        f.model_bones[2].rotation = Quat::from_xyzw(0., 0., sign, 1.2e-7);
-        let mut rule = limit();
-        rule.twist_deg = if sign < 0. { [-180., 0.] } else { [0., 180.] };
-        assert!(audit(&[f.clone()], &[rule]).violations.is_empty());
-        let measured = audit(&[f], &[limit()]).violations[0].measured_deg;
-        assert!(
-            measured * sign > 179.9999 && measured.abs() < 180.,
-            "{measured}"
-        );
+    for w in [1.2e-7, 1e-8] {
+        let mut pair = [0.; 2];
+        for (i, sign) in [-1., 1.].into_iter().enumerate() {
+            let mut f = sample();
+            let q = Quat::from_xyzw(0., 0., sign, w);
+            f.model_bones[2].rotation = q;
+            let mut rule = limit();
+            let edge = 179.999_9;
+            rule.twist_deg = if sign < 0. { [-edge, 0.] } else { [0., edge] };
+            assert!(audit(&[f.clone()], &[rule]).violations.is_empty());
+            let a = audit(&[f.clone()], &[limit()]);
+            f.model_bones[2].rotation = -q;
+            same_bits(&a, &audit(&[f], &[limit()]));
+            let measured = a.violations[0].measured_deg;
+            assert!(
+                measured * sign > 179.9999 && measured.abs() < 180.,
+                "{measured}"
+            );
+            pair[i] = measured * sign;
+        }
+        assert_eq!(pair[0].to_bits(), pair[1].to_bits());
     }
 }
 
@@ -428,5 +454,161 @@ fn simultaneous_bends_use_signed_exponential_coordinates_after_twist() {
     assert_eq!(report.violations.len(), 3);
     for (v, expected) in report.violations.iter().zip([90., 30., 40.]) {
         near(v.measured_deg, expected);
+    }
+}
+
+#[test]
+fn tolerated_axis_roundoff_keeps_the_same_inclusive_bounds() {
+    let mut f = sample();
+    f.model_bones[2].rotation = rx(40f32.to_radians());
+    let mut l = limit();
+    l.frame.lateral_axis += Vec3::X * 0.00008;
+    l.lateral_deg = [0., 0.];
+    l.flex_deg = [-40., 40.];
+    assert!(audit(&[f], &[l]).violations.is_empty());
+    for rot in [rx, ry] {
+        let mut f = sample();
+        let mut rule = limit();
+        rule.frame.flex_axis *= 1.000_045;
+        rule.frame.lateral_axis *= 1.000_045;
+        rule.flex_deg = [-40., 40.];
+        rule.lateral_deg = rule.flex_deg;
+        f.model_bones[2].rotation = rot(40f32.to_radians());
+        assert!(audit(&[f], &[rule]).violations.is_empty());
+    }
+}
+
+#[test]
+fn malformed_frames_point_to_the_fault_before_the_limit() {
+    let mut f = sample();
+    let reject = |frame: MotionFrame, field: &str| {
+        let e = MotionAnalyzer::analyze_joint_angles(&[frame], &[limit()], &[]).unwrap_err();
+        assert_eq!(e.code, "E-ANIM");
+        assert!(
+            e.message.contains("frame 0") && e.message.contains(field),
+            "{}",
+            e.message
+        );
+    };
+    for n in [0, MAX_SKELETON_BONES + 1] {
+        reject(
+            MotionFrame {
+                model_bones: vec![Trs::IDENTITY; n],
+                ..sample()
+            },
+            "model_bones",
+        );
+    }
+    f.body_rot.w = 0.5;
+    reject(f, "body_rot");
+    reject(
+        MotionFrame {
+            body_pos: Vec3::splat(f32::NAN),
+            ..sample()
+        },
+        "body_pos",
+    );
+}
+
+#[test]
+fn plane_axes_and_attachment_follow_the_joint_offset_in_each_frame() {
+    // The reference frame's long axis is Z and proximal lies along Y.
+    // The joint uses local flex X, so the plane rotates it to Y.
+    let mut l = limit();
+    l.reference = plane(false).reference;
+    l.neutral_offset = rz(0.24);
+    l.flex_deg = [0., 0.];
+    l.lateral_deg = [0., 0.];
+    let base = quat_mul(rz(90f32.to_radians()), l.neutral_offset);
+    let report = |sign: f32| {
+        let grip = |r| EffectorOverride {
+            limit_index: 0,
+            rotation_model: quat_mul(base, r) * sign,
+        };
+        let f = grip(rx(41f32.to_radians()));
+        let g = grip(ry(-34f32.to_radians()));
+        MotionAnalyzer::analyze_joint_angles(&[sample(), sample()], &[l], &[&[f], &[g]]).unwrap()
+    };
+    let a = report(1.);
+    same_bits(&a, &report(-1.));
+    assert_eq!(a.violations.len(), 2);
+    for (index, (axis, bend)) in [(AngleAxis::Flex, 41.), (AngleAxis::Lateral, -34.)]
+        .into_iter()
+        .enumerate()
+    {
+        let v = a.violations[index];
+        assert_eq!((v.frame_index, v.axis), (index, axis));
+        near(v.measured_deg, bend);
+    }
+}
+
+#[test]
+fn one_measurable_rule_keeps_a_frame_with_an_ambiguous_plane() {
+    for (p, reason) in [
+        (Vec3::ZERO, AmbiguousReason::DegenerateLink),
+        (
+            Vec3::new(0., 0.012, 0.29),
+            AmbiguousReason::CollinearFlexionPlane,
+        ),
+    ] {
+        let mut f = sample();
+        f.model_bones[0].translation = p;
+        let r = audit(&[f], &[plane(false), limit()]);
+        assert_eq!(
+            (r.valid_samples, r.ambiguous_samples, r.skipped_frames),
+            (1, 1, 0)
+        );
+        assert_eq!(r.ambiguous[0].reason, reason);
+    }
+}
+
+#[test]
+fn a_half_swing_in_a_rotated_basis_cannot_fabricate_twist() {
+    use scrim_math::spatial::quat_rotate_vec3;
+    let r = quat_mul(rx(0.59), ry(-0.85));
+    let mut l = limit();
+    let axis = |v| quat_rotate_vec3(r, v);
+    l.frame = JointFrame {
+        long_axis: axis(Vec3::Z),
+        flex_axis: axis(Vec3::X),
+        lateral_axis: axis(Vec3::Y),
+    };
+    l.twist_singularity_eps = 1e-6;
+    let v = l.frame.flex_axis;
+    for w in [0., 5e-7, -5e-7] {
+        let mut f = sample();
+        f.model_bones[2].rotation = Quat::from_xyzw(v.x, v.y, v.z, w);
+        let report = audit(&[f], &[l]);
+        assert_eq!(
+            report.ambiguous[0].reason,
+            AmbiguousReason::TwistSingularity
+        );
+        assert!(report.violations.is_empty());
+    }
+}
+
+#[test]
+fn a_half_turn_stays_exact_in_a_rotated_parent_or_neutral_frame() {
+    let r = Quat::from_xyzw(0.5, 0.5, -0.02, 0.706_823_9);
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let mut l = limit();
+        l.frame = JointFrame {
+            long_axis: axis,
+            flex_axis: Vec3::new(axis.z, axis.x, axis.y),
+            lateral_axis: Vec3::new(axis.y, axis.z, axis.x),
+        };
+        l.twist_deg = [0., 90.];
+        let half = Quat::from_xyzw(axis.x, axis.y, axis.z, 0.);
+        for (parent, offset) in [(r, Quat::IDENTITY), (Quat::IDENTITY, r)] {
+            let mut f = sample();
+            f.model_bones[1].rotation = parent;
+            l.neutral_offset = offset;
+            f.model_bones[2].rotation = quat_mul(r, half);
+            let report = audit(&[f], &[l]);
+            assert_eq!(report.violations.len(), 1);
+            let v = report.violations[0];
+            assert_eq!(v.axis, AngleAxis::Twist);
+            assert_eq!(v.measured_deg, 180.);
+        }
     }
 }

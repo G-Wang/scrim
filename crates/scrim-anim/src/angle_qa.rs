@@ -11,7 +11,7 @@ use scrim_core::Error;
 use scrim_math::{
     dmath,
     glam::{Mat3, Quat, Vec3},
-    spatial::{is_normalized4, normalize4, quat_mul, rotation},
+    spatial::{dot4, is_normalized4, normalize4, orthonormalized, quat_mul, rotation},
 };
 
 /// Unit axes in the joint's neutral coordinates. `long × flex = lateral`.
@@ -43,11 +43,13 @@ pub enum JointReference {
 }
 
 /// Signed inclusive ranges in degrees, within [-180, 180].
+/// Twist wraps to (-180°, 180°]. Both exact half turns measure +180°.
 /// Overshoots up to 0.0001° are ignored to absorb f32 rotation roundoff.
 /// A reported overshoot always uses the supplied bound without that tolerance.
 /// `neutral_offset` is the child's rest rotation in the reference frame.
 /// `twist_singularity_eps` thresholds the norm of the unnormalized twist
-/// quaternion. A small positive value such as 1e-5 rejects unstable half turns.
+/// quaternion. Set it in [1e-6, 1) to stay above f32 dot product noise.
+/// For example, 1e-5 rejects unstable half turns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointAngleLimit {
     pub reference: JointReference,
@@ -228,25 +230,34 @@ impl JointAngleLimit {
                 return Err(anim_err("angles require -180 <= min <= max <= 180"));
             }
         }
-        if !(0. < self.twist_singularity_eps && self.twist_singularity_eps < 1.) {
-            return Err(anim_err("twist_singularity_eps must be in (0, 1)"));
+        if !(1e-6..1.).contains(&self.twist_singularity_eps) {
+            return Err(anim_err(
+                "twist_singularity_eps must be in [1e-6, 1) above f32 dot product noise",
+            ));
         }
         Ok(())
     }
 
     fn measure(self, bones: &[Trs], child: Quat) -> Result<[f32; 3], AmbiguousReason> {
         let reference = self.reference.orientation(bones, self.frame)?;
-        let joint = quat_mul(quat_conjugate(reference), unit(child));
-        let q = unit(quat_mul(quat_conjugate(unit(self.neutral_offset)), joint));
-        let JointFrame {
-            long_axis,
-            flex_axis,
-            lateral_axis,
-        } = self.frame;
-        // The validated basis bounds the length away from zero.
-        let long = long_axis * (1. / vec3_len(long_axis));
+        let rest = quat_mul(reference, unit(self.neutral_offset));
+        let child = unit(child);
+        let mut delta = quat_mul(quat_conjugate(rest), child);
+        // This scalar is the dot product. The paired sum cancels exactly
+        // for a half turn about any coordinate axis in a rotated frame.
+        // An unpaired sum may leave a tiny negative scalar at the seam.
+        delta.w = dot4(rest, child);
+        let q = unit(delta);
+        // Accept small input rounding errors, but measure in the same unit
+        // frame that rotation() uses to construct the flexion reference.
+        let axes = orthonormalized(Mat3::from_cols(
+            self.frame.long_axis,
+            self.frame.flex_axis,
+            self.frame.lateral_axis,
+        ));
+        let long = axes.x_axis;
         let axial = vec3_dot(Vec3::new(q.x, q.y, q.z), long);
-        let mag = (axial * axial + q.w * q.w).sqrt();
+        let mag = dmath::hypot(axial, q.w);
         if mag <= self.twist_singularity_eps {
             return Err(AmbiguousReason::TwistSingularity);
         }
@@ -269,18 +280,14 @@ impl JointAngleLimit {
             180.
         } else if axial.abs() > q.w {
             let abs_turn = 180. - degrees(2. * dmath::atan2(q.w, axial.abs()));
-            abs_turn.copysign(axial)
+            dmath::min(abs_turn, 180f32.next_down()).copysign(axial)
         } else {
             degrees(2. * dmath::atan2(axial, q.w))
         };
         Ok([
-            if turn <= -180. {
-                (-180f32).next_up()
-            } else {
-                turn
-            },
-            degrees(k * vec3_dot(vector, flex_axis)),
-            degrees(k * vec3_dot(vector, lateral_axis)),
+            turn,
+            degrees(k * vec3_dot(vector, axes.y_axis)),
+            degrees(k * vec3_dot(vector, axes.z_axis)),
         ])
     }
 }
@@ -289,15 +296,13 @@ fn validate_frame(frame: &MotionFrame, count: usize) -> Result<(), Error> {
     if !(frame.dt.is_finite() && frame.dt > 0.) {
         return Err(anim_err("dt must be positive and finite"));
     }
-    if count == 0
-        || count > MAX_SKELETON_BONES
-        || frame.model_bones.len() != count
+    if frame.model_bones.len() != count
         || frame
             .local_bones
             .as_ref()
             .is_some_and(|bones| bones.len() != count)
     {
-        return Err(anim_err("inconsistent, empty or oversized bone buffers"));
+        return Err(anim_err("inconsistent bone buffers"));
     }
     let check = |t: Trs| {
         if !is_normalized4(t.rotation) {
@@ -306,7 +311,11 @@ fn validate_frame(frame: &MotionFrame, count: usize) -> Result<(), Error> {
         t.validated_with_bounds(MAX_POSE_COORD, MIN_POSE_SCALE, MAX_POSE_SCALE, "transform")
             .map(|_| ())
     };
-    check(Trs::from_tr(frame.body_pos, frame.body_rot))?;
+    if !is_normalized4(frame.body_rot) {
+        return Err(anim_err("body_rot must be a unit quaternion"));
+    }
+    check(Trs::from_tr(frame.body_pos, Quat::IDENTITY))
+        .map_err(|e| anim_err(format!("body_pos: {}", e.message)))?;
     for (kind, bones) in [
         ("model", frame.model_bones.as_slice()),
         ("local", frame.local_bones.as_deref().unwrap_or_default()),
@@ -325,6 +334,7 @@ impl MotionAnalyzer {
     /// slice keeps all sampled rotations. Within each frame supply at most
     /// one override per limit, in any order. Pass `&[]` for bone-only QA.
     /// Every transform is validated, even for an overridden or unused bone.
+    /// Each frame's `dt` must be finite and greater than zero.
     pub fn analyze_joint_angles(
         frames: &[MotionFrame],
         limits: &[JointAngleLimit],
@@ -338,6 +348,11 @@ impl MotionAnalyzer {
         let count = frames
             .first()
             .map_or(MAX_SKELETON_BONES, |f| f.model_bones.len());
+        if count == 0 || count > MAX_SKELETON_BONES {
+            return Err(anim_err(format!(
+                "frame 0: model_bones length {count} must be in 1..={MAX_SKELETON_BONES}"
+            )));
+        }
         for (i, limit) in limits.iter().enumerate() {
             limit
                 .validate(count)
