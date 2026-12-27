@@ -22,6 +22,9 @@ use wgpu::wgc::resource::ParentDevice;
 mod highlight;
 #[cfg(test)]
 mod highlight_tests;
+mod mesh_cache;
+#[cfg(test)]
+mod mesh_cache_tests;
 #[cfg(test)]
 mod pbr_material_tests;
 mod post_fx;
@@ -35,6 +38,7 @@ mod skin_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
+pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
 
 /// Maximum offscreen viewport width or height.
@@ -198,10 +202,20 @@ pub struct FrameRenderStats {
     /// Number of shadow depth passes executed (`1` per frame submission, shared across
     /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
     pub shadow_passes: usize,
-    /// Number of custom meshes uploaded to GPU buffers for this submission.
+    /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
     pub mesh_uploads: usize,
-    /// Number of instance storage buffer uploads for this submission (`1`).
+    /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
+    pub custom_mesh_cache_hits: usize,
+    /// Number of distinct referenced custom meshes that missed the renderer cache and required GPU upload
+    /// (including skin-only influence upgrades; `custom_mesh_cache_hits + custom_mesh_cache_misses`
+    /// equals the number of distinct custom meshes referenced by this submission).
+    pub custom_mesh_cache_misses: usize,
+    /// Total resident GPU bytes currently held by the renderer's custom mesh cache after this submission.
+    pub custom_mesh_cache_bytes: u64,
+    /// Number of instance storage buffer uploads for this submission (`0` when unchanged, `1` when dirty).
     pub instance_uploads: usize,
+    /// Number of bytes written to the persistent instance storage buffer for this submission (`0` when unchanged).
+    pub instance_uploaded_bytes: usize,
     /// Number of skin palette buffer uploads for this submission (`0` or `1`).
     pub skin_uploads: usize,
     /// Per-view draw breakdown in camera order (`per_view.len() == views`).
@@ -534,6 +548,10 @@ pub struct Renderer {
     translucent_pipeline: wgpu::RenderPipeline,
     transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
     uniform_buf: wgpu::Buffer,
+    inst_buf: wgpu::Buffer,
+    inst_buf_cap: usize,
+    inst_shadow: Vec<InstanceGpu>,
+    frame_bg: wgpu::BindGroup,
     target_format: wgpu::TextureFormat,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
@@ -542,6 +560,7 @@ pub struct Renderer {
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,
+    custom_mesh_cache: mesh_cache::CustomMeshCache,
     #[cfg(test)]
     pub(crate) passes: PassCounts,
     textures: texture::TextureCache,
@@ -1076,6 +1095,15 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let inst_buf_cap = 1usize;
+        let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-instances-buf"),
+            size: (inst_buf_cap * size_of::<InstanceGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let frame_bg = create_frame_bind_group(&device, &frame_bgl, &uniform_buf, &inst_buf);
+
         Ok(Self {
             cfg,
             adapter_summary,
@@ -1095,6 +1123,10 @@ impl Renderer {
             translucent_pipeline,
             transparent_translucent_pipeline: None,
             uniform_buf,
+            inst_buf,
+            inst_buf_cap,
+            inst_shadow: Vec::new(),
+            frame_bg,
             target_format,
             color_tex,
             color_view,
@@ -1103,6 +1135,7 @@ impl Renderer {
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
+            custom_mesh_cache: mesh_cache::CustomMeshCache::new(),
             #[cfg(test)]
             passes: PassCounts::default(),
             textures,
@@ -1164,6 +1197,18 @@ impl Renderer {
     #[inline]
     pub fn cached_primitive_count(&self) -> usize {
         self.primitive_cache.len()
+    }
+
+    /// Returns the number of cached custom GPU meshes currently retained.
+    #[inline]
+    pub fn cached_custom_mesh_count(&self) -> usize {
+        self.custom_mesh_cache.len()
+    }
+
+    /// Returns the total resident GPU bytes currently retained by the custom mesh cache.
+    #[inline]
+    pub fn cached_custom_mesh_bytes(&self) -> u64 {
+        self.custom_mesh_cache.bytes()
     }
 
     /// Submit shadow, sky and scene passes to a host-owned target without polling
@@ -1375,16 +1420,23 @@ impl Renderer {
         };
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
-        let max_storage = self.device.limits().max_storage_buffer_binding_size;
+        let limits = self.device.limits();
+        let max_storage = limits.max_storage_buffer_binding_size;
+        let max_buf = limits.max_buffer_size;
         if storage_bytes as u64 > max_storage {
             return Err(render_err(format!(
                 "instance storage buffer ({storage_bytes} bytes) exceeds device limit max_storage_buffer_binding_size={max_storage}"
             )));
         }
+        if storage_bytes as u64 > max_buf {
+            return Err(render_err(format!(
+                "instance storage buffer ({storage_bytes} bytes) exceeds device limit max_buffer_size={max_buf}"
+            )));
+        }
         let skin_plan = skin::SkinUploadPlan::build(&self.device, frame, instances)?;
 
-        // Upload ONLY custom meshes actually referenced by at least one instance,
-        // enforcing both per-buffer device limits and a total per-frame byte budget.
+        // Stage ONLY referenced custom mesh misses (or skin-influence-only upgrades)
+        // against the immutable cache, enforcing per-buffer device limits and total byte budget.
         let mut referenced_custom: BTreeSet<&str> = BTreeSet::new();
         let mut referenced_skinned_custom: BTreeSet<&str> = BTreeSet::new();
         for inst in instances {
@@ -1395,46 +1447,12 @@ impl Renderer {
                 }
             }
         }
-        let mut custom_bytes_total = 0u64;
-        for &name in &referenced_custom {
-            let mesh = frame
-                .custom_meshes
-                .get(name)
-                .ok_or_else(|| render_err(format!("referenced custom mesh {name:?} missing")))?;
-            let skin_bytes = if referenced_skinned_custom.contains(name) {
-                let inf = frame.skin_influences.get(name).ok_or_else(|| {
-                    render_err(format!(
-                        "referenced skinned custom mesh {name:?} missing skin_influences"
-                    ))
-                })?;
-                inf.byte_size() as u64
-            } else {
-                0
-            };
-            let mesh_bytes = (mesh.vertices.len() as u64)
-                .saturating_mul(size_of::<Vertex>() as u64)
-                .saturating_add((mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64))
-                .saturating_add(skin_bytes);
-            custom_bytes_total = custom_bytes_total.saturating_add(mesh_bytes);
-            if custom_bytes_total > MAX_CUSTOM_MESH_FRAME_BYTES {
-                return Err(render_err(format!(
-                    "referenced custom meshes ({custom_bytes_total} bytes) exceed per-frame budget {MAX_CUSTOM_MESH_FRAME_BYTES} bytes"
-                )));
-            }
-        }
-        let mut custom_gpu = BTreeMap::new();
-        for name in referenced_custom {
-            let mesh = &frame.custom_meshes[name];
-            let influences = if referenced_skinned_custom.contains(name) {
-                Some(frame.skin_influences[name].influences())
-            } else {
-                None
-            };
-            custom_gpu.insert(
-                name.to_string(),
-                upload_mesh(&self.device, name, mesh, influences)?,
-            );
-        }
+        let custom_stage = self.custom_mesh_cache.stage(
+            &self.device,
+            frame,
+            &referenced_custom,
+            &referenced_skinned_custom,
+        )?;
 
         // Stage misses locally. A rejected draw must not evict the previous
         // frame's resources, resize its depth attachment or submit uniform writes.
@@ -1548,8 +1566,7 @@ impl Renderer {
             instance_gpu.push(InstanceGpu::zeroed());
         }
 
-        let inst_bytes = bytemuck::cast_slice(&instance_gpu);
-        debug_assert_eq!(inst_bytes.len(), storage_bytes);
+        debug_assert_eq!(instance_gpu.len() * size_of::<InstanceGpu>(), storage_bytes);
         // All fallible preparation passed. Under pressure retain this frame's hits,
         // promote staged misses and draw excess primitives from the temporary map.
         if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
@@ -1698,52 +1715,68 @@ impl Renderer {
                 .any(|(i, _)| draw_items[*i].skin_palette.is_some());
             self.prepare_highlight(cfg, skinned);
         }
-        let highlight = self.highlight.as_ref().zip(cue);
-        let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scrim-instances-buf"),
-            size: inst_bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&inst_buf, 0, inst_bytes);
-        #[cfg(test)]
-        {
-            self.passes.mesh_uploads += custom_gpu.len();
-            self.passes.instance_uploads += 1;
+        let custom_hits = custom_stage.hits;
+        let custom_misses = custom_stage.misses;
+        self.custom_mesh_cache.commit(custom_stage);
+        let custom_cache_bytes = self.custom_mesh_cache.bytes();
+
+        if instance_gpu.len() > self.inst_buf_cap {
+            let max_slots = (max_storage.min(max_buf) / (size_of::<InstanceGpu>() as u64)) as usize;
+            let new_cap = instance_gpu
+                .len()
+                .next_power_of_two()
+                .min(max_slots)
+                .max(instance_gpu.len());
+            self.inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scrim-instances-buf"),
+                size: (new_cap * size_of::<InstanceGpu>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.inst_buf_cap = new_cap;
+            self.frame_bg = create_frame_bind_group(
+                &self.device,
+                &self.frame_bgl,
+                &self.uniform_buf,
+                &self.inst_buf,
+            );
+            self.inst_shadow.clear();
         }
 
-        let frame_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scrim-frame-bg"),
-            layout: &self.frame_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: inst_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let lookup_mesh = |item: &DrawItem| -> Option<&GpuMesh> {
-            if item.is_custom {
-                custom_gpu.get(&item.key)
+        let (instance_uploads, instance_uploaded_bytes) =
+            if let Some((first, last)) = diff_instance_span(&self.inst_shadow, &instance_gpu) {
+                let dirty_slice = bytemuck::cast_slice(&instance_gpu[first..=last]);
+                let byte_offset = (first * size_of::<InstanceGpu>()) as u64;
+                self.queue
+                    .write_buffer(&self.inst_buf, byte_offset, dirty_slice);
+                if self.inst_shadow.len() < instance_gpu.len() {
+                    self.inst_shadow
+                        .resize(instance_gpu.len(), InstanceGpu::zeroed());
+                }
+                self.inst_shadow[first..=last].copy_from_slice(&instance_gpu[first..=last]);
+                (1usize, dirty_slice.len())
             } else {
-                self.primitive_cache
-                    .get(&item.key)
-                    .or_else(|| pending.get(&item.key))
-            }
-        };
+                (0usize, 0usize)
+            };
+
+        #[cfg(test)]
+        {
+            self.passes.mesh_uploads += custom_misses;
+            self.passes.instance_uploads += instance_uploads;
+        }
+        let highlight = self.highlight.as_ref().zip(cue);
 
         // Each camera gets its own submit before the next uniform write. Meshes,
         // instances, materials, skin palettes, and the light-space shadow texture are shared.
         let mut frame_stats = FrameRenderStats {
             views: cameras.len(),
             instance_count: instances.len(),
-            mesh_uploads: custom_gpu.len(),
-            instance_uploads: 1,
+            mesh_uploads: custom_misses,
+            custom_mesh_cache_hits: custom_hits,
+            custom_mesh_cache_misses: custom_misses,
+            custom_mesh_cache_bytes: custom_cache_bytes,
+            instance_uploads,
+            instance_uploaded_bytes,
             skin_uploads: usize::from(skin_upload.is_some()),
             per_view: Vec::with_capacity(cameras.len()),
             ..FrameRenderStats::default()
@@ -1796,7 +1829,7 @@ impl Renderer {
                     let mut solid = RunEmitter::new(
                         &self.shadow_pipeline,
                         self.skin.as_ref().map(|s| &s.shadow_pipeline),
-                        &frame_bg,
+                        &self.frame_bg,
                         None,
                         &self.textures,
                         skin_upload.as_ref(),
@@ -1832,7 +1865,13 @@ impl Renderer {
                             end += 1;
                             j += 1;
                         }
-                        if let Some(m) = lookup_mesh(item) {
+                        if let Some(m) = if item.is_custom {
+                            self.custom_mesh_cache.get(&item.key)
+                        } else {
+                            self.primitive_cache
+                                .get(&item.key)
+                                .or_else(|| pending.get(&item.key))
+                        } {
                             solid.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
                         }
                         i = j;
@@ -1843,7 +1882,7 @@ impl Renderer {
                         let mut masked = RunEmitter::new(
                             &self.shadow_mask_pipeline,
                             self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
-                            &frame_bg,
+                            &self.frame_bg,
                             None,
                             &self.textures,
                             skin_upload.as_ref(),
@@ -1875,7 +1914,13 @@ impl Renderer {
                                 end += 1;
                                 j += 1;
                             }
-                            if let Some(m) = lookup_mesh(item) {
+                            if let Some(m) = if item.is_custom {
+                                self.custom_mesh_cache.get(&item.key)
+                            } else {
+                                self.primitive_cache
+                                    .get(&item.key)
+                                    .or_else(|| pending.get(&item.key))
+                            } {
                                 masked.emit(
                                     &mut pass,
                                     m,
@@ -1981,7 +2026,7 @@ impl Renderer {
                 // Sky gradient backdrop (writes alpha = 1.0 across entire target; skipped when transparent)
                 if !transparent_bg {
                     pass.set_pipeline(sky_pipe);
-                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.set_bind_group(0, &self.frame_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
 
@@ -1990,7 +2035,7 @@ impl Renderer {
                 let mut opaque = RunEmitter::new(
                     opaque_pipe,
                     skin_opaque_pipe,
-                    &frame_bg,
+                    &self.frame_bg,
                     Some(&self.shadow_bind_group),
                     &self.textures,
                     skin_upload.as_ref(),
@@ -2025,7 +2070,13 @@ impl Renderer {
                         end += 1;
                         j += 1;
                     }
-                    if let Some(m) = lookup_mesh(item) {
+                    if let Some(m) = if item.is_custom {
+                        self.custom_mesh_cache.get(&item.key)
+                    } else {
+                        self.primitive_cache
+                            .get(&item.key)
+                            .or_else(|| pending.get(&item.key))
+                    } {
                         opaque.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
                     }
                     i = j;
@@ -2040,7 +2091,7 @@ impl Renderer {
                     let mut translucent = RunEmitter::new(
                         translucent_pipe,
                         skin_translucent_pipe,
-                        &frame_bg,
+                        &self.frame_bg,
                         Some(&self.shadow_bind_group),
                         &self.textures,
                         skin_upload.as_ref(),
@@ -2066,7 +2117,13 @@ impl Renderer {
                             end += 1;
                             j += 1;
                         }
-                        if let Some(m) = lookup_mesh(item) {
+                        if let Some(m) = if item.is_custom {
+                            self.custom_mesh_cache.get(&item.key)
+                        } else {
+                            self.primitive_cache
+                                .get(&item.key)
+                                .or_else(|| pending.get(&item.key))
+                        } {
                             translucent.emit(
                                 &mut pass,
                                 m,
@@ -2121,7 +2178,7 @@ impl Renderer {
                 let mut silhouette = RunEmitter::new(
                     &h.rigid,
                     h.skinned.as_ref(),
-                    &frame_bg,
+                    &self.frame_bg,
                     Some(&self.shadow_bind_group),
                     &self.textures,
                     skin_upload.as_ref(),
@@ -2130,7 +2187,13 @@ impl Renderer {
                 );
                 for &(idx, end) in &selected {
                     let d = &draw_items[idx];
-                    if let Some(mesh) = lookup_mesh(d) {
+                    if let Some(mesh) = if d.is_custom {
+                        self.custom_mesh_cache.get(&d.key)
+                    } else {
+                        self.primitive_cache
+                            .get(&d.key)
+                            .or_else(|| pending.get(&d.key))
+                    } {
                         silhouette.emit(&mut pass, mesh, d.skin_palette, d.mat_key, d.idx, end);
                     }
                 }
@@ -2354,6 +2417,87 @@ fn request_adapter(instance: &wgpu::Instance, pref: BackendPref) -> Result<wgpu:
     }
 }
 
+fn create_frame_bind_group(
+    device: &wgpu::Device,
+    frame_bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    inst_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scrim-frame-bg"),
+        layout: frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: inst_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Computes the minimal inclusive `[first, last]` slot span of `next` whose raw bytes
+/// differ from the GPU shadow buffer `prev` (or extend beyond `prev.len()`).
+///
+/// Returns `None` when every slot in `0..next.len()` is already resident and byte-identical.
+fn diff_instance_span(prev: &[InstanceGpu], next: &[InstanceGpu]) -> Option<(usize, usize)> {
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    for (i, n) in next.iter().enumerate() {
+        let same = prev
+            .get(i)
+            .is_some_and(|p| bytemuck::bytes_of(p) == bytemuck::bytes_of(n));
+        if !same {
+            if first.is_none() {
+                first = Some(i);
+            }
+            last = i;
+        }
+    }
+    first.map(|f| (f, last))
+}
+
+fn upload_skin_vb(
+    device: &wgpu::Device,
+    label: &str,
+    vertex_count: usize,
+    influences: &[SkinInfluence],
+) -> Result<wgpu::Buffer, Error> {
+    if influences.len() != vertex_count {
+        return Err(render_err(format!(
+            "skin influence count {} does not match vertex count {vertex_count} for `{label}`",
+            influences.len()
+        )));
+    }
+    let bytes = bytemuck::cast_slice(influences);
+    let max_buf = device.limits().max_buffer_size;
+    if (bytes.len() as u64) > max_buf {
+        return Err(render_err(format!(
+            "skin influence buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
+            bytes.len()
+        )));
+    }
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("skin_vb:{label}")),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    buf.slice(..)
+        .get_mapped_range_mut()
+        .map_err(|e| {
+            render_err(format!(
+                "skin influence buffer map failed for `{label}`: {e}"
+            ))
+        })?
+        .copy_from_slice(bytes);
+    buf.unmap();
+    Ok(buf)
+}
+
 fn upload_mesh(
     device: &wgpu::Device,
     label: &str,
@@ -2375,22 +2519,8 @@ fn upload_mesh(
             i_bytes.len()
         )));
     }
-    let s_bytes: Option<&[u8]> = if let Some(inf) = influences {
-        if inf.len() != mesh.vertices.len() {
-            return Err(render_err(format!(
-                "skin influence count {} does not match vertex count {} for `{label}`",
-                inf.len(),
-                mesh.vertices.len()
-            )));
-        }
-        let bytes = bytemuck::cast_slice(inf);
-        if (bytes.len() as u64) > max_buf {
-            return Err(render_err(format!(
-                "skin influence buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
-                bytes.len()
-            )));
-        }
-        Some(bytes)
+    let skin_vb = if let Some(inf) = influences {
+        Some(upload_skin_vb(device, label, mesh.vertices.len(), inf)?)
     } else {
         None
     };
@@ -2406,27 +2536,6 @@ fn upload_mesh(
         .map_err(|e| render_err(format!("vertex buffer map failed for `{label}`: {e}")))?
         .copy_from_slice(v_bytes);
     vb.unmap();
-
-    let skin_vb = if let Some(bytes) = s_bytes {
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("skin_vb:{label}")),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        buf.slice(..)
-            .get_mapped_range_mut()
-            .map_err(|e| {
-                render_err(format!(
-                    "skin influence buffer map failed for `{label}`: {e}"
-                ))
-            })?
-            .copy_from_slice(bytes);
-        buf.unmap();
-        Some(buf)
-    } else {
-        None
-    };
 
     let ib = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(&format!("ib:{label}")),
@@ -2995,7 +3104,23 @@ mod tests {
             .render_to_view(&alternating, &target_view, cfg.width, cfg.height)
             .unwrap();
         let host_st_alt = renderer.last_render_stats().unwrap().clone();
-        assert_eq!(host_st_alt, st_alt);
+        // `grouped` shares slot 0 and slot 1023 with `alternating`, so switching back
+        // uploads only the 1022 changed interior slots while draw counts match identically.
+        assert_eq!(
+            st_alt.instance_uploaded_bytes,
+            1024 * size_of::<InstanceGpu>()
+        );
+        assert_eq!(
+            st_grp.instance_uploaded_bytes,
+            1022 * size_of::<InstanceGpu>()
+        );
+        assert_eq!(
+            host_st_alt,
+            FrameRenderStats {
+                instance_uploaded_bytes: 1022 * size_of::<InstanceGpu>(),
+                ..st_alt.clone()
+            }
+        );
         let enc_alt = renderer
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
