@@ -89,6 +89,7 @@ pub mod mesh;
 pub mod multiview;
 #[cfg(feature = "gpu")]
 pub mod renderer;
+pub mod sss_lut;
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]
@@ -107,12 +108,12 @@ pub use invariants::{
     evaluate_frame_checks,
 };
 pub use ir::{
-    BloomConfig, Camera, DirectionalLight, Environment, ExtractFn, Frame, Instance,
-    MAX_CUSTOM_MESHES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
+    BloomConfig, Camera, ContactAoConfig, DirectionalLight, DofConfig, Environment, ExtractFn,
+    Frame, Instance, MAX_CUSTOM_MESHES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
     MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_TEXTURE_BYTES,
     MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OutlineConfig, PointLight,
-    PostFxConfig, Primitive, ProjectedInstance, SceneExtractor, TextureColorSpace, TextureData,
-    TonemapMode, render_err, srgb_to_linear_channel,
+    PostFxConfig, Primitive, ProjectedInstance, SceneExtractor, SpatialAaConfig, SsgiConfig,
+    TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole, LoftVertexSource,
@@ -132,4 +133,8 @@ pub use renderer::{
     AdapterSummary, BackendPref, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
     MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE,
     RenderConfig, Renderer,
+};
+pub use sss_lut::{
+    SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,
+    f32_to_f16_bits, sss_lut_hash,
 };

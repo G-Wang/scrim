@@ -14,6 +14,11 @@ struct PostFxUniforms {
     params0: vec4<f32>,               // x = exposure, y = near, z = far, w = tonemap_id (0=Aces, 1=Reinhard, 2=AgX)
     params1: vec4<f32>,               // x = bloom_threshold, y = bloom_soft_knee, z = bloom_intensity, w = outline_depth_threshold
     flags: vec4<f32>,                 // x = depth_fog, y = bloom_enabled, z = outline_enabled, w = hardware_srgb
+    ao_params: vec4<f32>,             // x = radius_px, y = world_radius, z = bias, w = strength
+    ssgi_params: vec4<f32>,           // x = radius_px, y = intensity, z = depth_falloff, w = ssgi_enabled
+    dof_params: vec4<f32>,            // x = focus_dist, y = focus_range, z = max_blur_px, w = dof_enabled
+    aa_params: vec4<f32>,             // x = strength, y = edge_threshold, z = spatial_aa_enabled, w = dither_enabled
+    tint_key: vec4<f32>,              // xyz = linear tint_key multipliers, w = contact_ao_enabled
 }
 
 @group(0) @binding(0)
@@ -108,6 +113,60 @@ fn linear_depth(d: f32, near: f32, far: f32) -> f32 {
     return clamp(near / denom, near, far);
 }
 
+fn view_pos_at(c: vec2<i32>, dims_f: vec2<f32>, near: f32, far: f32) -> vec4<f32> {
+    let d = textureLoad(scene_depth_tex, c, 0);
+    let z = linear_depth(d, near, far);
+    let uv = (vec2<f32>(c) + vec2<f32>(0.5)) / max(dims_f, vec2<f32>(1.0));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ray = post.cam_fwd.xyz + ndc.x * post.cam_right.xyz + ndc.y * post.cam_up.xyz;
+    return vec4<f32>(ray * z, z);
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let peak = max(abs(v.x), max(abs(v.y), abs(v.z)));
+    if !(peak > 0.0) {
+        return fallback;
+    }
+    let s = v / peak;
+    let len = length(s);
+    return select(fallback, s / max(len, 1e-6), len > 1e-6);
+}
+
+fn estimate_normal(
+    coord: vec2<i32>,
+    max_coord: vec2<i32>,
+    dims_f: vec2<f32>,
+    center_pos: vec4<f32>,
+    near: f32,
+    far: f32,
+) -> vec3<f32> {
+    let cl = clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0), max_coord);
+    let cr = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
+    let cu = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), max_coord);
+    let cd = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
+
+    let pl = view_pos_at(cl, dims_f, near, far);
+    let pr = view_pos_at(cr, dims_f, near, far);
+    let pu = view_pos_at(cu, dims_f, near, far);
+    let pd = view_pos_at(cd, dims_f, near, far);
+
+    // Avoid choosing clamped self-taps at viewport borders so all 4 frame edges keep true normals.
+    let use_r = (cl.x == coord.x)
+        || (cr.x != coord.x && abs(pr.w - center_pos.w) < abs(pl.w - center_pos.w));
+    let use_d = (cu.y == coord.y)
+        || (cd.y != coord.y && abs(pd.w - center_pos.w) < abs(pu.w - center_pos.w));
+    let inv_z = 1.0 / max(center_pos.w, 1e-30);
+    let dx = select(center_pos.xyz - pl.xyz, pr.xyz - center_pos.xyz, use_r) * inv_z;
+    let dy = select(center_pos.xyz - pu.xyz, pd.xyz - center_pos.xyz, use_d) * inv_z;
+    var n = safe_normalize(cross(dy, dx), -post.cam_fwd.xyz);
+    // Guarantee outward normal faces toward the camera without overflowing on large-scale cameras.
+    let to_cam = safe_normalize(-center_pos.xyz, -post.cam_fwd.xyz);
+    if dot(n, to_cam) < 0.0 {
+        n = -n;
+    }
+    return n;
+}
+
 fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
     let v = sanitize_hdr(x);
     let a = 2.51;
@@ -163,6 +222,23 @@ fn tonemap_agx(x: vec3<f32>) -> vec3<f32> {
     return clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn apply_tint_and_tonemap(hdr_in: vec3<f32>, mode: u32) -> vec3<f32> {
+    var exposed = sanitize_hdr(hdr_in * post.params0.x);
+    let tk = post.tint_key.xyz;
+    if tk.x != 1.0 || tk.y != 1.0 || tk.z != 1.0 {
+        let tinted = sanitize_hdr(exposed * tk);
+        let l_in = dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let l_out = dot(tinted, vec3<f32>(0.2126, 0.7152, 0.0722));
+        exposed = select(tinted, sanitize_hdr(tinted * (l_in / max(l_out, 1e-6))), l_out > 1e-6);
+    }
+    if mode == 1u {
+        return tonemap_reinhard(exposed);
+    } else if mode == 2u {
+        return tonemap_agx(exposed);
+    }
+    return tonemap_aces(exposed);
+}
+
 fn linear_to_srgb_channel(c: f32) -> f32 {
     let cl = clamp(c, 0.0, 1.0);
     if cl <= 0.0031308 {
@@ -171,10 +247,15 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     return 1.055 * pow(cl, 1.0 / 2.4) - 0.055;
 }
 
-fn encode_target(rgb: vec3<f32>) -> vec3<f32> {
-    if post.flags.w > 0.5 {
-        return rgb;
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let cl = clamp(c, 0.0, 1.0);
+    if cl <= 0.04045 {
+        return cl / 12.92;
     }
+    return pow((cl + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         linear_to_srgb_channel(rgb.x),
         linear_to_srgb_channel(rgb.y),
@@ -182,9 +263,78 @@ fn encode_target(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(rgb.x),
+        srgb_to_linear_channel(rgb.y),
+        srgb_to_linear_channel(rgb.z),
+    );
+}
+
+fn encode_target(rgb: vec3<f32>) -> vec3<f32> {
+    if post.flags.w > 0.5 {
+        return rgb;
+    }
+    return linear_to_srgb(rgb);
+}
+
+// Deterministic integer PCG/Wang pixel hash -> monochrome TPDF ±1-LSB dither
+// (adapted from gokayfem/glsl-studies fn-282, MIT; zero temporal frame jitter).
+fn pcg_hash(v_in: u32) -> u32 {
+    let state = v_in * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn tpdf_dither_srgb(pixel: vec2<u32>) -> f32 {
+    let seed = pixel.x * 1973u ^ pixel.y * 9277u ^ 0x9E3779B9u;
+    let h0 = pcg_hash(seed);
+    let h1 = pcg_hash(h0 ^ 0x85EBCA6Bu);
+    let u0 = f32(h0 & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    let u1 = f32(h1 & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    return (u0 + u1 - 1.0) / 255.0;
+}
+
+const GOLDEN_ANGLE: f32 = 2.39996323;
+
+fn eval_aa_neighbor_ldr(
+    sc: vec2<i32>,
+    dims_f: vec2<f32>,
+    near: f32,
+    far: f32,
+    mode: u32,
+    ao_factor: f32,
+    ssgi_add: vec3<f32>,
+    bloom_add: vec3<f32>,
+    center_view_z: f32,
+) -> vec3<f32> {
+    var nh = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+    let nd = textureLoad(scene_depth_tex, sc, 0);
+    let nz = linear_depth(nd, near, far);
+    if nd < 1.0 {
+        let rel_dz = abs(nz - center_view_z) / max(min(nz, center_view_z), near);
+        if rel_dz < 0.15 {
+            nh = sanitize_hdr(nh * ao_factor + ssgi_add);
+        }
+    }
+    nh = sanitize_hdr(nh + bloom_add);
+    let fog_density = post.fog_color_density.w;
+    if post.flags.x > 0.5 && fog_density > 0.0 && nd < 1.0 {
+        let uv = (vec2<f32>(sc) + vec2<f32>(0.5)) / max(dims_f, vec2<f32>(1.0));
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let ray = post.cam_fwd.xyz + ndc.x * post.cam_right.xyz + ndc.y * post.cam_up.xyz;
+        let world_dist = nz * length(ray);
+        let fog_factor = clamp(1.0 - exp(max(-world_dist * fog_density, -80.0)), 0.0, 1.0);
+        let fog_rgb = sanitize_hdr(post.fog_color_density.xyz);
+        nh = mix(nh, fog_rgb, fog_factor);
+    }
+    return apply_tint_and_tonemap(nh, mode);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
+    let dims_f = vec2<f32>(dims);
     let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
     let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), max_coord);
 
@@ -192,14 +342,154 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
 
     // Sample bloom unconditionally in uniform control flow, then gate contribution.
     let bloom_sample = sanitize_hdr(textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb);
-    if post.flags.y > 0.5 {
-        hdr = sanitize_hdr(hdr + bloom_sample * post.params1.z);
-    }
 
     let near = post.params0.y;
     let far = post.params0.z;
     let d_center = textureLoad(scene_depth_tex, coord, 0);
     let view_z = linear_depth(d_center, near, far);
+
+    let want_ao = post.tint_key.w > 0.5 && post.ao_params.w > 0.0 && d_center < 1.0;
+    let want_ssgi = post.ssgi_params.w > 0.5 && post.ssgi_params.y > 0.0 && d_center < 1.0;
+
+    var center_pos = vec4<f32>(0.0);
+    var n_est = -post.cam_fwd.xyz;
+    if want_ao || want_ssgi {
+        center_pos = view_pos_at(coord, dims_f, near, far);
+        n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
+    }
+
+    // Optional Depth-of-Field bokeh blur in linear HDR (12-tap Vogel disk with near-field
+    // bleed guard; adapted from azakhary/humanoit, MIT).
+    var center_coc = 0.0;
+    var blur_r = 0.0;
+    if post.dof_params.w > 0.5 && post.dof_params.z > 0.0 {
+        let focus_dist = post.dof_params.x;
+        let focus_range = max(post.dof_params.y, 1e-4);
+        let max_blur_px = post.dof_params.z;
+        center_coc = clamp((view_z - focus_dist) / focus_range, -1.0, 1.0);
+        blur_r = abs(center_coc) * max_blur_px;
+        if blur_r > 0.25 {
+            var acc = hdr;
+            var w_sum = 1.0;
+            for (var i: i32 = 0; i < 12; i = i + 1) {
+                let fi = f32(i);
+                let r = sqrt((fi + 0.5) / 12.0) * blur_r;
+                let ang = fi * GOLDEN_ANGLE;
+                let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+                if off.x == 0 && off.y == 0 {
+                    continue;
+                }
+                let sc = coord + off;
+                if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+                    continue;
+                }
+                let ds = textureLoad(scene_depth_tex, sc, 0);
+                let zs = linear_depth(ds, near, far);
+                let coc_s = clamp((zs - focus_dist) / focus_range, -1.0, 1.0);
+                // Near-field bleed guard: reject sharp foreground taps bleeding into blurred background.
+                if zs < view_z - 0.1 && abs(coc_s) < abs(center_coc) * 0.5 {
+                    continue;
+                }
+                let sample_c = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+                acc = acc + sample_c;
+                w_sum = w_sum + 1.0;
+            }
+            hdr = sanitize_hdr(acc / w_sum);
+        }
+    }
+
+    // Optional 15-tap golden-angle depth-buffer contact AO (adapted from kevintngo/handcraft, MIT).
+    var ao_factor = 1.0;
+    if want_ao {
+        let radius_px = post.ao_params.x;
+        let world_r = max(post.ao_params.y, 1e-4);
+        let bias = post.ao_params.z;
+        let strength = post.ao_params.w;
+        var occ = 0.0;
+        var valid_taps = 0.0;
+        for (var i: i32 = 0; i < 15; i = i + 1) {
+            let fi = f32(i);
+            let r = sqrt((fi + 0.5) / 15.0) * radius_px;
+            let ang = fi * GOLDEN_ANGLE;
+            let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+            if off.x == 0 && off.y == 0 {
+                continue;
+            }
+            let sc = coord + off;
+            if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+                continue;
+            }
+            let ds = textureLoad(scene_depth_tex, sc, 0);
+            if ds >= 1.0 {
+                continue;
+            }
+            valid_taps = valid_taps + 1.0;
+            let sp = view_pos_at(sc, dims_f, near, far);
+            let diff = sp.xyz - center_pos.xyz;
+            // Reject out-of-range taps by L_inf norm first so `length(diff)` never overflows on huge cameras.
+            let peak = max(abs(diff.x), max(abs(diff.y), abs(diff.z)));
+            if peak <= world_r {
+                let dist = length(diff);
+                if dist > 1e-4 && dist < world_r {
+                    let horiz = dot(diff, n_est);
+                    if horiz > bias {
+                        let range_w = clamp(1.0 - dist / world_r, 0.0, 1.0);
+                        let sin_h = clamp((horiz - bias) / dist, 0.0, 1.0);
+                        occ = occ + range_w * sin_h;
+                    }
+                }
+            }
+        }
+        let ao_ratio = occ / max(valid_taps, 1.0);
+        ao_factor = clamp(1.0 - ao_ratio * strength * 2.0, 0.0, 1.0);
+        hdr = sanitize_hdr(hdr * ao_factor);
+    }
+
+    // Optional 10-tap golden-angle depth-buffer indirect bounce (SSGI; adapted from azakhary/humanoit, MIT).
+    var ssgi_add = vec3<f32>(0.0);
+    if want_ssgi {
+        let radius_px = post.ssgi_params.x;
+        let intensity = post.ssgi_params.y;
+        let falloff = max(post.ssgi_params.z, 1e-4);
+        var bounce = vec3<f32>(0.0);
+        var w_sum = 0.0;
+        for (var i: i32 = 0; i < 10; i = i + 1) {
+            let fi = f32(i);
+            let r = sqrt((fi + 0.5) / 10.0) * radius_px;
+            let ang = fi * GOLDEN_ANGLE;
+            let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+            if off.x == 0 && off.y == 0 {
+                continue;
+            }
+            let sc = coord + off;
+            if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+                continue;
+            }
+            let ds = textureLoad(scene_depth_tex, sc, 0);
+            if ds >= 1.0 {
+                continue;
+            }
+            let sp = view_pos_at(sc, dims_f, near, far);
+            let dz = abs(sp.w - center_pos.w);
+            let depth_w = exp(max(-dz / falloff, -40.0));
+            let diff = sp.xyz - center_pos.xyz;
+            let diff_dir = safe_normalize(diff, n_est);
+            let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
+            let w = depth_w * facing;
+            bounce = bounce + sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb) * w;
+            w_sum = w_sum + w;
+        }
+        if w_sum > 1e-4 {
+            ssgi_add = sanitize_hdr((bounce / max(w_sum, 1.0)) * intensity);
+            hdr = sanitize_hdr(hdr + ssgi_add);
+        }
+    }
+
+    var bloom_add = vec3<f32>(0.0);
+    if post.flags.y > 0.5 {
+        bloom_add = sanitize_hdr(bloom_sample * post.params1.z);
+        hdr = sanitize_hdr(hdr + bloom_add);
+    }
 
     // Optional post-pass exponential fog using true reconstructed Euclidean ray distance.
     // Sky pixels never write depth (`depth_write_enabled = false`), so cleared depth == 1.0 exactly.
@@ -213,6 +503,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     // Optional depth-discontinuity silhouette outline.
+    var outline_blend = 0.0;
     let outline_strength = post.outline_color_strength.w;
     if post.flags.z > 0.5 && outline_strength > 0.0 {
         let dl = linear_depth(
@@ -243,19 +534,52 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         let thresh = max(post.params1.w, 1e-4);
         let high = max(thresh * 1.5, thresh + 1e-6);
         let edge = smoothstep(thresh, high, max_rel);
+        outline_blend = edge * outline_strength;
         let outline_rgb = sanitize_hdr(post.outline_color_strength.xyz);
-        hdr = mix(hdr, outline_rgb, edge * outline_strength);
+        hdr = mix(hdr, outline_rgb, outline_blend);
     }
 
-    let exposed = sanitize_hdr(hdr * post.params0.x);
     let mode = u32(post.params0.w + 0.5);
-    var ldr: vec3<f32>;
-    if mode == 1u {
-        ldr = tonemap_reinhard(exposed);
-    } else if mode == 2u {
-        ldr = tonemap_agx(exposed);
-    } else {
-        ldr = tonemap_aces(exposed);
+    var ldr = apply_tint_and_tonemap(hdr, mode);
+
+    // Optional single-pass edge-aware spatial AA (skipped when pixel is DoF-blurred
+    // or touched by a silhouette outline; adapted from azakhary/humanoit, MIT).
+    if post.aa_params.z > 0.5 && post.aa_params.x > 0.0 && blur_r <= 0.5 && outline_blend < 0.01 {
+        let cl = clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0), max_coord);
+        let cr = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
+        let cu = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), max_coord);
+        let cd = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
+        let rgb_l = eval_aa_neighbor_ldr(cl, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
+        let rgb_r = eval_aa_neighbor_ldr(cr, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
+        let rgb_u = eval_aa_neighbor_ldr(cu, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
+        let rgb_d = eval_aa_neighbor_ldr(cd, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
+        let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let lc = dot(ldr, luma_w);
+        let ll = dot(rgb_l, luma_w);
+        let lr = dot(rgb_r, luma_w);
+        let lu = dot(rgb_u, luma_w);
+        let ld = dot(rgb_d, luma_w);
+        let l_min = min(lc, min(min(ll, lr), min(lu, ld)));
+        let l_max = max(lc, max(max(ll, lr), max(lu, ld)));
+        let contrast = l_max - l_min;
+        let thresh = max(post.aa_params.y, 1e-4);
+        if contrast > thresh {
+            let horiz_edge = abs(lu + ld - 2.0 * lc);
+            let vert_edge = abs(ll + lr - 2.0 * lc);
+            let neighbor_avg = select((rgb_u + rgb_d) * 0.5, (rgb_l + rgb_r) * 0.5, vert_edge > horiz_edge);
+            let blend = smoothstep(thresh, thresh * 2.0, contrast) * post.aa_params.x * 0.5;
+            ldr = mix(ldr, neighbor_avg, blend);
+        }
     }
+
+    if post.aa_params.w > 0.5 {
+        let tri = tpdf_dither_srgb(vec2<u32>(coord));
+        let srgb_dithered = clamp(linear_to_srgb(ldr) + vec3<f32>(tri), vec3<f32>(0.0), vec3<f32>(1.0));
+        if post.flags.w > 0.5 {
+            return vec4<f32>(srgb_to_linear(srgb_dithered), 1.0);
+        }
+        return vec4<f32>(srgb_dithered, 1.0);
+    }
+
     return vec4<f32>(encode_target(ldr), 1.0);
 }

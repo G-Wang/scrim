@@ -12,8 +12,8 @@ pub const MAX_TEXTURE_CACHE_BYTES: usize = crate::ir::MAX_FRAME_TEXTURE_BYTES;
 /// single validated frame simultaneously references more distinct tuples).
 pub(super) const MAX_CACHED_GROUPS: usize = 512;
 
-/// Canonical 4-slot material binding tuple: `[base_color, normal, metallic_roughness, emissive]`.
-pub(super) type MaterialTextureKey = [Option<u64>; 4];
+/// Canonical 5-slot material binding tuple: `[base_color, normal, metallic_roughness, emissive, micro_detail]`.
+pub(super) type MaterialTextureKey = [Option<u64>; 5];
 
 pub(super) fn material_key(m: &Material) -> MaterialTextureKey {
     [
@@ -21,6 +21,7 @@ pub(super) fn material_key(m: &Material) -> MaterialTextureKey {
         m.normal_texture,
         m.metallic_roughness_texture,
         m.emissive_texture,
+        m.micro_detail_texture,
     ]
 }
 
@@ -91,6 +92,7 @@ impl TextureCache {
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
+                tex_entry(5),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -136,6 +138,7 @@ impl TextureCache {
             &flat_normal,
             &white_linear,
             &white_srgb,
+            &flat_normal,
         );
         Self {
             layout,
@@ -167,7 +170,7 @@ impl TextureCache {
         let mut used_tuples = BTreeSet::new();
         for inst in instances {
             let tuple = material_key(&inst.material);
-            if tuple != [None; 4] {
+            if tuple != [None; 5] {
                 used_tuples.insert(tuple);
                 for key in tuple.into_iter().flatten() {
                     used_keys.insert(key);
@@ -247,6 +250,7 @@ impl TextureCache {
             let normal_v = tuple[1].map_or(&self.flat_normal, |k| &self.images[&k].view);
             let mr_v = tuple[2].map_or(&self.white_linear, |k| &self.images[&k].view);
             let emissive_v = tuple[3].map_or(&self.white_srgb, |k| &self.images[&k].view);
+            let micro_v = tuple[4].map_or(&self.flat_normal, |k| &self.images[&k].view);
             let group = create_material_group(
                 device,
                 &self.layout,
@@ -255,6 +259,7 @@ impl TextureCache {
                 normal_v,
                 mr_v,
                 emissive_v,
+                micro_v,
             );
             self.groups.insert(
                 tuple,
@@ -285,7 +290,7 @@ impl TextureCache {
     }
 
     pub(super) fn group(&self, key: MaterialTextureKey) -> &wgpu::BindGroup {
-        if key == [None; 4] {
+        if key == [None; 5] {
             &self.default_group
         } else {
             &self.groups[&key].group
@@ -294,7 +299,7 @@ impl TextureCache {
 
     #[cfg(test)]
     pub(super) fn base_group(&self, key: Option<u64>) -> &wgpu::BindGroup {
-        self.group([key, None, None, None])
+        self.group([key, None, None, None, None])
     }
 
     #[cfg(test)]
@@ -396,6 +401,7 @@ fn upload_image(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_material_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -404,6 +410,7 @@ fn create_material_group(
     normal: &wgpu::TextureView,
     metallic_roughness: &wgpu::TextureView,
     emissive: &wgpu::TextureView,
+    micro_detail: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         layout,
@@ -428,6 +435,10 @@ fn create_material_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(emissive),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(micro_detail),
             },
         ],
     })

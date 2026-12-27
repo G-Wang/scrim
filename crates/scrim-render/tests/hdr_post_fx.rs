@@ -518,6 +518,7 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
                 strength: 0.0,
                 depth_threshold: 1e-4,
             },
+            ..PostFxConfig::default()
         },
         ..Frame::default()
     };
@@ -542,6 +543,7 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
                 strength: 1.0,
                 depth_threshold: 10.0,
             },
+            ..PostFxConfig::default()
         },
         ..Frame::default()
     };
