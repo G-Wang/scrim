@@ -97,6 +97,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
             range: 12.0,
         }],
         custom_meshes,
+        textures: Default::default(),
         instances: vec![
             Instance::new(
                 1,
@@ -109,6 +110,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
                     roughness: 0.85,
                     emissive: [0.0, 0.0, 0.0],
                     checker_scale: 0.5,
+                    ..Default::default()
                 },
             )
             .with_cast_shadow(false),
@@ -1074,6 +1076,7 @@ fn lavapipe_renders_pbr_shadows_point_lights_hdr_emissive_and_translucency() {
                 roughness: 0.5,
                 emissive: [1e20, 1e20, 1e20],
                 checker_scale: 0.0,
+                ..Default::default()
             },
         )],
         ..Frame::default()
@@ -1109,6 +1112,7 @@ fn lavapipe_renders_pbr_shadows_point_lights_hdr_emissive_and_translucency() {
                     roughness: 0.2,
                     emissive: [0.0, 0.05, 0.25],
                     checker_scale: 0.0,
+                    ..Default::default()
                 },
             ),
             // Opaque bright red cube behind the glass (`z = 0.0`)

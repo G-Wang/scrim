@@ -19,6 +19,11 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+mod texture;
+#[cfg(test)]
+mod texture_tests;
+pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
+
 /// Maximum offscreen viewport width or height.
 pub const MAX_DIMENSION: u32 = 4096;
 /// Minimum shadow map resolution.
@@ -128,6 +133,7 @@ struct InstanceGpu {
     albedo: [f32; 4],
     pbr: [f32; 4],
     emissive: [f32; 4],
+    uv_transform: [f32; 4],
 }
 
 struct GpuMesh {
@@ -159,6 +165,7 @@ pub struct Renderer {
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,
+    textures: texture::TextureCache,
 }
 
 // Device limits, not adapter limits, are enforced after device creation.
@@ -166,7 +173,8 @@ pub struct Renderer {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The shadow map is a sampled depth texture, never a storage texture.
+    // The comparison sampler and the base-color sampler use two sampled
+    // textures total, in groups 1 and 2. Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -436,9 +444,10 @@ impl Renderer {
             cache: None,
         });
 
+        let textures = texture::TextureCache::new(&device, &queue);
         let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-main-layout"),
-            bind_group_layouts: &[Some(&frame_bgl), Some(&shadow_bgl)],
+            bind_group_layouts: &[Some(&frame_bgl), Some(&shadow_bgl), Some(&textures.layout)],
             immediate_size: 0,
         });
         let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -632,6 +641,7 @@ impl Renderer {
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
+            textures,
         })
     }
 
@@ -726,6 +736,7 @@ impl Renderer {
         cfg: RenderConfig,
     ) -> Result<wgpu::CommandEncoder, Error> {
         frame.validate()?;
+        texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
         // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
         let shadow_aabb = shadow_caster_aabb(frame)?;
@@ -797,18 +808,28 @@ impl Renderer {
                 let gpu = upload_mesh(&self.device, &key, &mesh)?;
                 pending.insert(key.clone(), gpu);
             }
-            let translucent = inst.material.albedo[3] < 1.0;
+            let translucent = texture::translucent(frame, &inst.material);
             let to_inst = inst.position - frame.camera.eye;
             let dist_sq = to_inst.length_squared();
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
                 albedo: inst.material.albedo,
+                uv_transform: [
+                    inst.material.uv_scale[0],
+                    inst.material.uv_scale[1],
+                    inst.material.uv_offset[0],
+                    inst.material.uv_offset[1],
+                ],
                 pbr: [
                     inst.material.metallic,
                     inst.material.roughness,
                     inst.material.checker_scale,
-                    0.0,
+                    if inst.material.base_color_texture.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ],
                 emissive: [
                     inst.material.emissive[0],
@@ -859,6 +880,8 @@ impl Renderer {
         }
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        self.textures
+            .prepare(&self.device, &self.queue, frame, MAX_TEXTURE_CACHE_BYTES);
         let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-instances-buf"),
             size: inst_bytes.len() as u64,
@@ -962,6 +985,16 @@ impl Renderer {
             pass.set_bind_group(0, &frame_bg, &[]);
             pass.draw(0..3, 0..1);
 
+            // Both PBR pipelines share the same layout. Bind once per run of
+            // equal images without reordering opaque draws or alpha blending.
+            let mut bound = None;
+            let mut bind_material = |pass: &mut wgpu::RenderPass<'_>, idx: u32| {
+                let key = frame.instances[idx as usize].material.base_color_texture;
+                if bound != Some(key) {
+                    pass.set_bind_group(2, self.textures.group(key), &[]);
+                    bound = Some(key);
+                }
+            };
             // Opaque 3D geometry (depth write enabled)
             pass.set_pipeline(&self.opaque_pipeline);
             pass.set_bind_group(0, &frame_bg, &[]);
@@ -973,6 +1006,7 @@ impl Renderer {
                     continue;
                 }
                 if let Some(m) = lookup_mesh(item) {
+                    bind_material(&mut pass, item.idx);
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
@@ -991,6 +1025,7 @@ impl Renderer {
                 pass.set_bind_group(1, &self.shadow_bind_group, &[]);
                 for item in translucent_order {
                     if let Some(m) = lookup_mesh(item) {
+                        bind_material(&mut pass, item.idx);
                         pass.set_vertex_buffer(0, m.vb.slice(..));
                         pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
@@ -1213,7 +1248,7 @@ fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<Gp
 fn shadow_caster_aabb(frame: &Frame) -> Result<Aabb, Error> {
     let mut bounds: Option<Aabb> = None;
     for inst in &frame.instances {
-        if !inst.cast_shadow || inst.material.albedo[3] < 1.0 {
+        if !inst.cast_shadow || texture::translucent(frame, &inst.material) {
             continue;
         }
         let wb = frame.instance_world_aabb(inst)?;
@@ -1408,10 +1443,10 @@ mod tests {
                 wgpu::TextureFormat::Rgba8Unorm.target_pixel_byte_cost(),
                 Some(8)
             );
-            assert!(required.max_bind_groups >= 2);
+            assert!(required.max_bind_groups >= 3);
             assert!(required.max_uniform_buffers_per_shader_stage >= 1);
-            assert!(required.max_sampled_textures_per_shader_stage >= 1);
-            assert!(required.max_samplers_per_shader_stage >= 1);
+            assert!(required.max_sampled_textures_per_shader_stage >= 2);
+            assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);
             assert!(required.max_inter_stage_shader_variables >= 4);

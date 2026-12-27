@@ -534,6 +534,20 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
     Ok(Value::Object(report))
 }
 
+// Images, inspection and hashes have already consumed the material state.
+// Clip checks retain geometry for later projection. Avoid keeping a separate
+// set of source pixels for every tick even when the extractor decodes afresh.
+#[cfg(feature = "gpu")]
+fn clip_geometry(mut frame: Frame) -> Frame {
+    if !frame.textures.is_empty() {
+        frame.textures.clear();
+        for inst in &mut frame.instances {
+            inst.material.base_color_texture = None;
+        }
+    }
+    frame
+}
+
 /// Executes the headless GPU/Lavapipe `clip` verb: runs a scenario, captures a
 /// multi-frame clip, optionally writes individual PNGs + a labeled contact sheet
 /// + inspection JSON, and evaluates all requested [`VisualCheck`] invariants.
@@ -840,7 +854,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
         }
 
         frame_summaries.push(summary);
-        captured_frames.push(frame);
+        captured_frames.push(clip_geometry(frame));
         captured_images.push(img);
     }
 
@@ -1134,6 +1148,31 @@ mod tests {
         let p = dir.join(filename);
         std::fs::write(&p, "[sim]\nplugins = [\"cli_test\"]\nticks = 10\n").unwrap();
         p
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn clip_releases_input_pixels_before_collecting_the_next_frame() {
+        use crate::{Instance, Material, Primitive, TextureData};
+        use std::sync::Arc;
+        let pixels: Arc<[u8]> = Arc::from([15, 43, 88, 255]);
+        let alive = Arc::downgrade(&pixels);
+        let mut frame = Frame::default();
+        frame
+            .textures
+            .insert(5, TextureData::from_rgba_srgb(1, 1, pixels).unwrap());
+        frame.instances.push(Instance::new(
+            1,
+            "tile",
+            Primitive::cube(1., 1., 1.),
+            scrim_core::glam::Vec3::ZERO,
+            Material::default().with_base_color_texture(5, [1.; 2], [0.; 2]),
+        ));
+        let geometry = frame.project_instances(64, 64).unwrap();
+        assert!(alive.upgrade().is_some());
+        let held = clip_geometry(frame);
+        assert!(alive.upgrade().is_none());
+        assert_eq!(held.project_instances(64, 64).unwrap(), geometry);
     }
 
     fn dummy_extract(sim: &Sim) -> Result<Frame, Error> {

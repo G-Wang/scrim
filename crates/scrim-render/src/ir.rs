@@ -302,6 +302,193 @@ impl PointLight {
     }
 }
 
+/// Per-image limits for tightly packed RGBA8 sRGB data.
+pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
+/// 64 MiB, including the linear alpha channel.
+pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum registered images, including those unused by this view.
+pub const MAX_TEXTURES: usize = 256;
+/// Logical byte cap across all registered keys, even shared or unused images.
+pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+/// Absolute limit on a texture scale, offset or sampled source UV. This leaves
+/// headroom for interpolation, affine transforms and the sampler's derivatives.
+pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
+/// Maximum distinct base-color keys used by one frame.
+pub const MAX_FRAME_TEXTURES: usize = 128;
+/// Maximum total bytes of distinct images used by one frame.
+pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
+/// The game is responsible for decoding. RGB is sRGB and alpha is straight, linear.
+/// Cloning shares storage. Neither validation nor hashing a frame scans the pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureData {
+    width: u32,
+    height: u32,
+    rgba: std::sync::Arc<[u8]>,
+    content_hash: [u64; 2],
+    has_alpha: bool,
+}
+
+impl TextureData {
+    pub fn from_rgba_srgb(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        // Reject invalid borrowed lengths before allocating an owned copy.
+        // A custom Into implementation can differ, so check the stored bytes too.
+        Self::check_size(width, height, rgba.as_ref().len())?;
+        let rgba = rgba.into();
+        Self::check_size(width, height, rgba.len())?;
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x8422_2325_cbf2_9ce4);
+        a.write_bytes(&rgba);
+        b.write_bytes(&rgba);
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+        Ok(Self {
+            width,
+            height,
+            rgba,
+            has_alpha,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    fn check_size(w: u32, h: u32, len: usize) -> Result<(), Error> {
+        if !(1..=MAX_TEXTURE_DIMENSION).contains(&w) || !(1..=MAX_TEXTURE_DIMENSION).contains(&h) {
+            return Err(render_err(format!(
+                "texture dimensions {w}x{h} must each be in 1..={MAX_TEXTURE_DIMENSION}"
+            )));
+        }
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4));
+        if bytes != Some(len) || len > MAX_TEXTURE_BYTES {
+            return Err(render_err(format!(
+                "texture {w}x{h} requires {} tightly packed RGBA bytes, got {len}",
+                u64::from(w) * u64::from(h) * 4
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+    pub fn byte_size(&self) -> usize {
+        self.rgba.len()
+    }
+    pub fn has_alpha(&self) -> bool {
+        self.has_alpha
+    }
+    /// Two FNV-1a lanes over the pixel bytes. Dimensions are separate cache inputs.
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for TextureData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("TextureData", 3)?;
+        fields.serialize_field("width", &self.width)?;
+        fields.serialize_field("height", &self.height)?;
+        fields.serialize_field("rgba", self.rgba())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TextureData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "TextureData", deny_unknown_fields)]
+        struct Pixels {
+            width: u32,
+            height: u32,
+            #[serde(deserialize_with = "bounded_rgba")]
+            rgba: Vec<u8>,
+        }
+        let p = Pixels::deserialize(d)?;
+        Self::from_rgba_srgb(p.width, p.height, p.rgba).map_err(serde::de::Error::custom)
+    }
+}
+
+// A caller can provide JSON directly. Do not allocate an arbitrary BTreeMap
+// before validation, or silently replace a duplicate key with its last value.
+fn bounded_textures<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, TextureData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<u64, TextureData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique texture keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut images = BTreeMap::new();
+            let mut remaining = MAX_REGISTERED_TEXTURE_BYTES;
+            while let Some(key) = map.next_key::<u64>()? {
+                if images.len() == MAX_TEXTURES {
+                    return Err(serde::de::Error::custom("textures exceed MAX_TEXTURES"));
+                }
+                if images.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate texture key {key}"
+                    )));
+                }
+                let image = map.next_value::<TextureData>()?;
+                remaining = remaining.checked_sub(image.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom("textures exceed MAX_REGISTERED_TEXTURE_BYTES")
+                })?;
+                images.insert(key, image);
+            }
+            Ok(images)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
+// Enforce the byte limit even for an untrusted sequence without a size hint.
+fn bounded_rgba<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    struct Bytes;
+    impl<'de> serde::de::Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("tightly packed RGBA8 pixels")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(b) = seq.next_element()? {
+                if bytes.len() == MAX_TEXTURE_BYTES {
+                    return Err(serde::de::Error::custom(
+                        "RGBA8 texture exceeds MAX_TEXTURE_BYTES",
+                    ));
+                }
+                bytes.push(b);
+            }
+            Ok(bytes)
+        }
+    }
+    d.deserialize_seq(Bytes)
+}
+
+const fn default_uv_scale() -> [f32; 2] {
+    [1.; 2]
+}
+
 /// Metallic-roughness PBR surface material (linear RGB colors).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -312,6 +499,14 @@ pub struct Material {
     /// When `> 0.0`, modulates albedo with a world-space XZ checker of this cell
     /// frequency (tiles per meter) for crisp spatial grounding without external textures.
     pub checker_scale: f32,
+    /// Key into [`Frame::textures`]. Samples multiply the linear base color and alpha.
+    #[serde(default)]
+    pub base_color_texture: Option<u64>,
+    /// Repeating, bilinearly sampled UVs are scaled before translation.
+    #[serde(default = "default_uv_scale")]
+    pub uv_scale: [f32; 2],
+    #[serde(default)]
+    pub uv_offset: [f32; 2],
 }
 
 impl Default for Material {
@@ -322,6 +517,9 @@ impl Default for Material {
             roughness: 0.55,
             emissive: [0.0, 0.0, 0.0],
             checker_scale: 0.0,
+            base_color_texture: None,
+            uv_scale: default_uv_scale(),
+            uv_offset: [0.; 2],
         }
     }
 }
@@ -346,6 +544,20 @@ pub fn srgb_to_linear_channel(c: f32) -> f32 {
 }
 
 impl Material {
+    /// Sample `mesh_uv * uv_scale + uv_offset` using the keyed image.
+    #[must_use]
+    pub const fn with_base_color_texture(
+        mut self,
+        key: u64,
+        uv_scale: [f32; 2],
+        uv_offset: [f32; 2],
+    ) -> Self {
+        self.base_color_texture = Some(key);
+        self.uv_scale = uv_scale;
+        self.uv_offset = uv_offset;
+        self
+    }
+
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
@@ -354,6 +566,9 @@ impl Material {
             roughness,
             emissive: [0.0, 0.0, 0.0],
             checker_scale: 0.0,
+            base_color_texture: None,
+            uv_scale: default_uv_scale(),
+            uv_offset: [0.; 2],
         }
     }
 
@@ -376,6 +591,9 @@ impl Material {
             roughness,
             emissive: [0.0, 0.0, 0.0],
             checker_scale: 0.0,
+            base_color_texture: None,
+            uv_scale: default_uv_scale(),
+            uv_offset: [0.; 2],
         }
     }
 
@@ -398,6 +616,9 @@ impl Material {
             roughness: 0.35,
             emissive: [r * strength, g * strength, b * strength],
             checker_scale: 0.0,
+            base_color_texture: None,
+            uv_scale: default_uv_scale(),
+            uv_offset: [0.; 2],
         }
     }
 
@@ -422,6 +643,16 @@ impl Material {
             )));
         }
         validate_rgb(&format!("{ctx}.emissive"), self.emissive)?;
+        for (name, values) in [("uv_scale", self.uv_scale), ("uv_offset", self.uv_offset)] {
+            if !values
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_UV_MAGNITUDE)
+            {
+                return Err(render_err(format!(
+                    "{ctx}.{name} must be finite with magnitude <= {MAX_UV_MAGNITUDE}"
+                )));
+            }
+        }
         if !self.checker_scale.is_finite() || self.checker_scale < 0.0 {
             return Err(render_err(format!(
                 "{ctx}.checker_scale = {} must be finite and >= 0.0",
@@ -823,6 +1054,9 @@ pub struct Frame {
     pub sun: DirectionalLight,
     pub point_lights: Vec<PointLight>,
     pub custom_meshes: BTreeMap<String, MeshData>,
+    /// Decoded, shareable images, ordered by the caller's stable key.
+    #[serde(default, deserialize_with = "bounded_textures")]
+    pub textures: BTreeMap<u64, TextureData>,
     pub instances: Vec<Instance>,
 }
 
@@ -836,6 +1070,7 @@ impl Default for Frame {
             sun: DirectionalLight::default(),
             point_lights: Vec::new(),
             custom_meshes: BTreeMap::new(),
+            textures: BTreeMap::new(),
             instances: Vec::new(),
         }
     }
@@ -909,8 +1144,53 @@ impl Frame {
                 self.instances.len()
             )));
         }
+        if self.textures.len() > MAX_TEXTURES {
+            return Err(render_err(format!(
+                "frame has {} textures (maximum is {MAX_TEXTURES})",
+                self.textures.len()
+            )));
+        }
+        let mut remaining = MAX_REGISTERED_TEXTURE_BYTES;
+        for tex in self.textures.values() {
+            TextureData::check_size(tex.width, tex.height, tex.byte_size())?;
+            remaining = remaining.checked_sub(tex.byte_size()).ok_or_else(|| {
+                render_err(format!(
+                    "registered texture bytes exceed {MAX_REGISTERED_TEXTURE_BYTES}"
+                ))
+            })?;
+        }
+        let mut sampled_meshes = std::collections::BTreeSet::new();
+        let mut used = std::collections::BTreeSet::new();
+        let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate(i, &self.custom_meshes)?;
+            let Some(key) = inst.material.base_color_texture else {
+                continue;
+            };
+            // Check textured meshes only, once per mesh regardless of key reuse.
+            if let Primitive::Custom(name) = &inst.mesh
+                && sampled_meshes.insert(name)
+                && self.custom_meshes[name]
+                    .vertices
+                    .iter()
+                    .any(|v| v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE))
+            {
+                return Err(render_err(format!(
+                    "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
+                )));
+            }
+            if used.insert(key) {
+                let tex = self.textures.get(&key).ok_or_else(|| {
+                    render_err(format!("instances[{i}].material.base_color_texture references missing texture key {key}"))
+                })?;
+                bytes += tex.byte_size();
+                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                    return Err(render_err(format!(
+                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                        used.len()
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1259,6 +1539,35 @@ impl Frame {
             h.write_u8(u8::from(inst.cast_shadow));
         }
 
+        // Leave the entire v1 byte stream intact on frames without texture state.
+        if !self.textures.is_empty()
+            || self.instances.iter().any(|i| {
+                let m = &i.material;
+                m.base_color_texture.is_some()
+                    || m.uv_scale != default_uv_scale()
+                    || m.uv_offset != [0.; 2]
+            })
+        {
+            h.write_str("scrim-render-ir-tex-ext-v1");
+            h.write_u64(self.textures.len() as u64);
+            for (&key, t) in &self.textures {
+                h.write_u64(key);
+                h.write_u32(t.width);
+                h.write_u32(t.height);
+                for word in t.content_hash {
+                    h.write_u64(word);
+                }
+            }
+            for inst in &self.instances {
+                let m = &inst.material;
+                h.write_bool(m.base_color_texture.is_some());
+                if let Some(key) = m.base_color_texture {
+                    h.write_u64(key);
+                }
+                hash_f32_slice(&mut h, &m.uv_scale);
+                hash_f32_slice(&mut h, &m.uv_offset);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -1303,14 +1612,23 @@ impl Frame {
             },
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
+            "texture_count":self.textures.len(),
+            "textures":self.textures.iter().map(|(key,tex)|json!({
+                "key":key,"width":tex.width,"height":tex.height,"byte_size":tex.byte_size(),
+                "has_alpha":tex.has_alpha,
+                "content_hash":format!("{:016x}{:016x}",tex.content_hash[0],tex.content_hash[1]),
+            })).collect::<Vec<_>>(),
             "instance_count": self.instances.len(),
             "visible_instance_count": visible_count,
             "scene_aabb": {
                 "min": scene_aabb.min.to_array(),
                 "max": scene_aabb.max.to_array(),
             },
-            "instances": projected.iter().map(|p| json!({
+            "instances": projected.iter().zip(&self.instances).map(|(p,inst)| json!({
                 "id": p.id,
+                "base_color_texture": inst.material.base_color_texture,
+                "uv_scale": inst.material.uv_scale,
+                "uv_offset": inst.material.uv_offset,
                 "label": p.label,
                 "on_screen": p.on_screen,
                 "clipped": p.clipped,
