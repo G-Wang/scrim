@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Live & Headless Render Batch Diagnostics (`scrim-render`, `scrim`, closes #70):**
+  - Added public `#[non_exhaustive]` `FrameRenderStats`, `ViewRenderStats`, and `Renderer::last_render_stats()` exposing per-view and aggregate geometry draw counts (`instance_count`, `main_draws = opaque_draws + translucent_draws` excluding fullscreen sky, `shadow_draws`, `shadow_passes`, `mesh_uploads`, `instance_uploads`, `skin_uploads`) across `Renderer::render`, `Renderer::render_prepared`, `Renderer::render_to_view`, `Renderer::render_to_view_prepared`, and `MultiviewCapture::capture_frame`, resetting cleanly per frame and preserving prior stats on rejected draws.
+  - Added `ViewMetadata::render_stats` in `MultiviewCapture`, per-frame `"render_stats"` in `scrim clip` JSON, and `LowerIsBetter` `frames.<idx>.render_stats.*_draws` extraction in `scrim metrics extract` / `compare`.
 - **Nested Reflected Struct Telemetry Channels (`scrim-core`, closes #76):**
   - Added static `Field::subfields()` and `FieldInfo::subfields` (forwarded through `[T; N]`, `Vec<T>`, and `Option<T>`, safe on self-referential reflected structs with zero schema/hash drift) and bounded nested path resolution (`MAX_CHANNEL_DEPTH = 32`) in `Channel::resolve`, supporting nested scalar/bool/enum/vector-element leaves (`field_state.avatar.hp`, `field_state.party[0].hp`, `unit[*].avatar.pos`, `hit_event.detail.damage`) across `Recording`, `Watching`, `Expecting`, and `Checking` (`no_stall`), preserving exact `i128` 64-bit integer precision and keeping shrunk-list / `Option::None` samples as `NaN`/`null` distinct from `0`.
 - `scrim-render` supports fixed directional shadow coverage with `DirectionalLight::with_shadow_bounds`. Old JSON and hashes keep automatic fitting. Add `shadow_bounds: None` to exhaustive Rust light literals.

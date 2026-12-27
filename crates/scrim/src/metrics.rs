@@ -862,6 +862,25 @@ fn extract_clip_json(obj: &Map<String, Value>) -> ExtractedArtifact {
                     }
                 }
             }
+            if let Some(Value::Object(stats)) = fr.get("render_stats") {
+                for skey in [
+                    "main_draws",
+                    "opaque_draws",
+                    "translucent_draws",
+                    "shadow_draws",
+                ] {
+                    if let Some(v) = stats.get(skey).and_then(Value::as_f64) {
+                        insert_metric(&mut out, format!("frames.{idx}.render_stats.{skey}"), v);
+                        out.series.push(SeriesRow {
+                            metric: format!("render_stats.{skey}"),
+                            tick,
+                            elapsed_s,
+                            value: canon_zero(v),
+                            unit: String::new(),
+                        });
+                    }
+                }
+            }
         }
     }
     if let Some(Value::Object(sheet)) = obj.get("sheet") {
@@ -1570,6 +1589,10 @@ fn default_direction(key: &str) -> Option<MetricDir> {
         || key == "snapshot_bytes"
         || key.ends_with(".snapshot_bytes")
         || key.starts_with("write_costs.")
+        || key.ends_with(".render_stats.main_draws")
+        || key.ends_with(".render_stats.opaque_draws")
+        || key.ends_with(".render_stats.translucent_draws")
+        || key.ends_with(".render_stats.shadow_draws")
         || matches!(
             key,
             "mean_abs_error"
@@ -2324,5 +2347,81 @@ mod img_diff_metric_tests {
             default_direction("largest_diff_region.pixels"),
             Some(MetricDir::LowerIsBetter)
         );
+    }
+
+    #[test]
+    fn extract_clip_json_reads_render_stats_and_sets_lower_is_better() {
+        let clip = json!({
+            "frames": [
+                {
+                    "index": 0,
+                    "tick": 10,
+                    "elapsed_s": 0.5,
+                    "mean_luma": 0.4,
+                    "luma_std": 0.1,
+                    "instance_count": 1024,
+                    "render_stats": {
+                        "instance_count": 1024,
+                        "main_draws": 1024,
+                        "opaque_draws": 1020,
+                        "translucent_draws": 4,
+                        "shadow_draws": 1020
+                    }
+                }
+            ],
+            "sheet": { "width": 64, "height": 64 }
+        });
+        let ex = extract_clip_json(clip.as_object().unwrap());
+        assert_eq!(
+            ex.metrics.get("frames.0.render_stats.main_draws"),
+            Some(&1024.0)
+        );
+        assert_eq!(
+            ex.metrics.get("frames.0.render_stats.opaque_draws"),
+            Some(&1020.0)
+        );
+        assert_eq!(
+            ex.metrics.get("frames.0.render_stats.translucent_draws"),
+            Some(&4.0)
+        );
+        assert_eq!(
+            ex.metrics.get("frames.0.render_stats.shadow_draws"),
+            Some(&1020.0)
+        );
+        for key in [
+            "frames.0.render_stats.main_draws",
+            "frames.0.render_stats.opaque_draws",
+            "frames.0.render_stats.translucent_draws",
+            "frames.0.render_stats.shadow_draws",
+        ] {
+            assert_eq!(
+                default_direction(key),
+                Some(MetricDir::LowerIsBetter),
+                "{key}"
+            );
+            assert!(
+                is_deterministic_metric(key, MetricDir::LowerIsBetter),
+                "{key}"
+            );
+        }
+
+        let legacy_clip = json!({
+            "frames": [
+                {
+                    "index": 0,
+                    "tick": 0,
+                    "elapsed_s": 0.0,
+                    "mean_luma": 0.25,
+                    "instance_count": 2
+                }
+            ]
+        });
+        let legacy = extract_clip_json(legacy_clip.as_object().unwrap());
+        assert!(
+            !legacy
+                .metrics
+                .contains_key("frames.0.render_stats.main_draws")
+        );
+        assert_eq!(legacy.metrics.get("frames.0.instance_count"), Some(&2.0));
     }
 }

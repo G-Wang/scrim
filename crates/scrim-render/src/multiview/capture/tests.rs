@@ -173,6 +173,18 @@ fn check_device(backend: BackendPref) {
         assert_eq!(meta.camera, expected.cameras[j % 3]);
         assert_eq!(meta.pixel_hash, out.images[j].metrics().pixel_hash);
         assert_eq!(meta.view_name, cfg.views[j % 3].name);
+        // fixture() has 3 instances matching ids 10..=11 (all sharing custom mesh "piece",
+        // with texture 5 on the middle instance): main pass splits into 3 material runs while
+        // the solid shadow pass coalesces all 3 into 1 draw on view 0 and 0 on secondary views.
+        assert_eq!(meta.render_stats.instance_count, 3);
+        assert_eq!(meta.render_stats.main_draws, 3);
+        assert_eq!(meta.render_stats.opaque_draws, 3);
+        assert_eq!(meta.render_stats.translucent_draws, 0);
+        assert_eq!(
+            meta.render_stats.shadow_draws,
+            if j % 3 == 0 { 1 } else { 0 },
+            "tile {j}"
+        );
         assert_ne!(meta.view_ir_hash, meta.source_ir_hash);
         let mut reference = frame.clone();
         reference.instances.retain(|i| i.id != 23);
@@ -291,5 +303,16 @@ fn opposite_transparency(renderer: &mut Renderer) {
         frame.camera = c.clone();
         assert_eq!(out.images[i], renderer.render(&frame).unwrap());
         assert_eq!(out.metadata[i].view_ir_hash, frame.ir_hash().unwrap());
+        // North view sorts translucent instances [1, 0] (non-contiguous -> 2 draws);
+        // south view sorts [0, 1] (contiguous with shared mesh + texture key -> 1 draw).
+        let expected_draws = if i == 0 { 2 } else { 1 };
+        assert_eq!(out.metadata[i].render_stats.instance_count, 2);
+        assert_eq!(out.metadata[i].render_stats.opaque_draws, 0);
+        assert_eq!(
+            out.metadata[i].render_stats.translucent_draws,
+            expected_draws
+        );
+        assert_eq!(out.metadata[i].render_stats.main_draws, expected_draws);
+        assert_eq!(out.metadata[i].render_stats.shadow_draws, 0);
     }
 }
