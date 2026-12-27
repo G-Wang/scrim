@@ -104,7 +104,7 @@ pub struct LoftProvenance {
 /// use scrim_render::{LoftSection, SkinInfluence, build_loft_with_provenance};
 /// let ring = [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z];
 /// let top = ring.map(|p| p + Vec3::Y);
-/// let rows = [&ring, &top].map(|positions| LoftSection {positions, hard_edge:false});
+/// let rows = [&ring, &top].map(|positions| LoftSection { positions, hard_edge: false });
 /// let (mesh, src) = build_loft_with_provenance(&rows, Default::default())?;
 /// let weights: Vec<_> = src.vertices.iter()
 ///     .map(|v| SkinInfluence::rigid(v.section as u16)).collect();

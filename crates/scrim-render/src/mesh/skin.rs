@@ -45,14 +45,20 @@ impl SkinInfluence {
     /// Normalize finite, nonnegative weights with nonzero total.
     /// Unlike a raw struct literal, this also checks the global index bound.
     pub fn try_normalized(joints: [u16; 4], weights: [f32; 4]) -> Result<Self, Error> {
-        if joints.iter().any(|&i| usize::from(i) >= MAX_SKIN_BONES) {
-            return Err(render_err("skin joint exceeds the palette limit"));
+        for (lane, joint) in joints.into_iter().enumerate() {
+            if usize::from(joint) >= MAX_SKIN_BONES {
+                return Err(render_err(format!(
+                    "skin joint[{lane}]={joint} exceeds the palette index limit (< {MAX_SKIN_BONES})"
+                )));
+            }
         }
         // Scaling first covers subnormals and sums larger than f32::MAX.
         let mut largest = 0.;
-        for w in weights {
+        for (lane, w) in weights.into_iter().enumerate() {
             if !w.is_finite() || w < 0. {
-                return Err(render_err("skin weights must be finite and nonnegative"));
+                return Err(render_err(format!(
+                    "skin weight[{lane}]={w} must be finite and nonnegative"
+                )));
             }
             if w > largest {
                 largest = w;
@@ -97,8 +103,7 @@ pub fn validate_skin_palette(palette: &[[f32; 16]]) -> Result<(), Error> {
                 "skin matrix[{i}] must be finite and affine"
             )));
         }
-        let det = triple([m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]);
-        if det <= 1e-12 {
+        if !positive_det([m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]) {
             return Err(render_err(format!(
                 "skin matrix[{i}] needs positive determinant > 1e-12"
             )));
@@ -147,8 +152,9 @@ type Triple = [f32; 3];
 // a · (b × c). Products of two f32s are exact in f64. For six
 // three-factor terms, allow one rounding per final product and five
 // additions, with margin for summing the absolute values. Reject
-// unresolved signs instead of amplifying cancellation on normalization.
-fn triple(a: Triple, b: Triple, c: Triple) -> f64 {
+// results indistinguishable from the requested floor, including when a
+// nearly cancelled determinant rounds up across the positive threshold.
+fn triple(a: Triple, b: Triple, c: Triple, floor: f64) -> f64 {
     let [x, y, z] = a.map(f64::from);
     let [p, q, r] = b.map(f64::from);
     let [u, v, w] = c.map(f64::from);
@@ -162,19 +168,24 @@ fn triple(a: Triple, b: Triple, c: Triple) -> f64 {
     ];
     let value = terms.iter().sum::<f64>();
     let magnitude = terms.map(f64::abs).iter().sum::<f64>();
-    if value.abs() <= 8. * f64::EPSILON * magnitude {
+    if value.abs() <= floor + 8. * f64::EPSILON * magnitude {
         0.
     } else {
         value
     }
 }
+fn positive_det(x: Triple, y: Triple, z: Triple) -> bool {
+    let det = triple(x, y, z, 1e-12);
+    det.is_finite() && det > 0.
+}
+
 fn apply(cols: [Triple; 3], [a, b, c]: Triple) -> Triple {
     std::array::from_fn(|k| (a * cols[0][k] + b * cols[1][k]) + c * cols[2][k])
 }
 
 // Explicit scalar order for host and wasm. Validation and output run
 // exactly this same function over immutable inputs.
-fn transform(v: &Vertex, inf: &SkinInfluence, palette: &[[f32; 16]]) -> Vertex {
+fn blend(inf: &SkinInfluence, palette: &[[f32; 16]]) -> [Triple; 4] {
     let m = inf.joints.map(|j| &palette[usize::from(j)]);
     let col = |i| {
         std::array::from_fn(|k| {
@@ -182,11 +193,15 @@ fn transform(v: &Vertex, inf: &SkinInfluence, palette: &[[f32; 16]]) -> Vertex {
             sum(std::array::from_fn(|l| inf.weights[l] * m[l][at]))
         })
     };
-    let [x, y, z, t]: [Triple; 4] = std::array::from_fn(col);
+    std::array::from_fn(col)
+}
+
+fn transform(v: &Vertex, [x, y, z, t]: [Triple; 4]) -> Vertex {
     let p = apply([x, y, z], v.position);
     // Row i of the cofactor matrix is row i+1 crossed with row i+2.
     let row = |i: usize| [x[i], y[i], z[i]];
-    let n = std::array::from_fn(|i| triple(v.normal, row((i + 1) % 3), row((i + 2) % 3)) as f32);
+    let n =
+        std::array::from_fn(|i| triple(v.normal, row((i + 1) % 3), row((i + 2) % 3), 0.) as f32);
     Vertex::new(std::array::from_fn(|k| p[k] + t[k]), n, v.uv)
 }
 
@@ -201,7 +216,9 @@ fn norm_sq([x, y, z]: Triple) -> f32 {
 /// This function validates all streams and all transformed vertices
 /// before the first output write. No scratch buffers or heap allocations
 /// on success. Failure returns `E-RENDER` with the output untouched.
-/// A blend can collapse a normal even if every joint is invertible.
+/// A blend can mirror or flatten the mesh even if all joints are valid.
+/// The linear part at every vertex must pass the same determinant check
+/// as [`validate_skin_palette`], independent of the bind normal.
 /// Reject non-finite results, overflow in squared lengths and normals
 /// of length at most 1e-6. Output normals have unit length. The blend
 /// is pairwise f32. Cofactors use wider intermediates, treating a
@@ -230,7 +247,13 @@ pub fn skin_vertices_into(
         {
             return Err(render_err(format!("invalid skin bind vertex[{i}]")));
         }
-        let mapped = transform(v, inf, palette);
+        let cols = blend(inf, palette);
+        if !positive_det(cols[0], cols[1], cols[2]) {
+            return Err(render_err(format!(
+                "skin vertex[{i}] blend needs positive determinant > 1e-12"
+            )));
+        }
+        let mapped = transform(v, cols);
         let len = norm_sq(mapped.normal);
         if !mapped.position.iter().all(|x| x.is_finite()) || !len.is_finite() || len <= 1e-12 {
             return Err(render_err(format!(
@@ -239,7 +262,7 @@ pub fn skin_vertices_into(
         }
     }
     for ((v, inf), dest) in bind_vertices.iter().zip(influences).zip(out_vertices) {
-        let mut mapped = transform(v, inf, palette);
+        let mut mapped = transform(v, blend(inf, palette));
         let length = norm_sq(mapped.normal).sqrt();
         mapped.normal = mapped.normal.map(|x| c0(x / length));
         *dest = mapped;

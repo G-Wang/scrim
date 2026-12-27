@@ -188,6 +188,7 @@ fn transformed_normal_is_perpendicular_to_both_deformed_edges() {
 fn vertex_stream_layout_and_normalization_are_stable() {
     use std::mem::{offset_of, size_of};
     assert_eq!(size_of::<Weight>(), 24);
+    assert_eq!(std::mem::align_of::<Weight>(), 4);
     assert_eq!(offset_of!(Weight, joints), 0);
     assert_eq!(offset_of!(Weight, weights), 8);
     assert_eq!(MAX_SKIN_BONES, 256);
@@ -297,9 +298,11 @@ fn rejects_malformed_and_partial_streams_before_any_write() {
     tiny[0] = 1e-7;
     atomic_error(&bind, &indices, &[I, tiny], 2);
     for i in 0..8 {
-        let mut v = bind;
-        bytemuck::cast_slice_mut::<Vertex, f32>(&mut v)[8 + i] = f32::NAN;
-        atomic_error(&v, &indices, &palette, 2);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut v = bind;
+            bytemuck::cast_slice_mut::<Vertex, f32>(&mut v)[8 + i] = bad;
+            atomic_error(&v, &indices, &palette, 2);
+        }
     }
     let mut v = bind;
     v[1].normal = [0.; 3];
@@ -407,4 +410,132 @@ fn pairwise_weights_and_matrix_blend_have_fixed_order() {
     });
     skin_vertices_into(&[v], &[raw([0.25; 4])], &translations, &mut out).unwrap();
     assert_eq!(out[0].position, [0.; 3]);
+}
+
+#[test]
+fn blended_orientation_is_validated_even_for_surviving_normals() {
+    let diagonal = |x, y, z| {
+        let mut m = I;
+        m[0] = x;
+        m[5] = y;
+        m[10] = z;
+        m
+    };
+    // Both the inverted and flat transforms leave the cofactor normal
+    // nonzero. All original joints have positive determinant.
+    let cases = [
+        (
+            [I, diagonal(-2., -1., 1.), I, I],
+            [0.6, 0.4, 0., 0.],
+            Vec3::Z,
+        ),
+        (
+            [I, diagonal(-1., 2., -0.5), I, I],
+            [0.5, 0.5, 0., 0.],
+            Vec3::X,
+        ),
+        (
+            [
+                I,
+                diagonal(-1., -1., 1.),
+                diagonal(-1., 1., -1.),
+                diagonal(1., -1., -1.),
+            ],
+            [0.1, 0.3, 0.3, 0.3],
+            Vec3::Y,
+        ),
+    ];
+    for (palette, weights, normal) in cases {
+        validate_skin_palette(&palette).unwrap();
+        let v = Vertex::new([1.; 3], normal.to_array(), [0.; 2]);
+        let second = Weight::try_normalized([0, 1, 2, 3], weights).unwrap();
+        atomic_error(&[v, v], &[Weight::rigid(0), second], &palette, 2);
+    }
+}
+
+#[test]
+fn duplicate_indices_contribute_in_each_lane() {
+    let v = Vertex::new([0.; 3], Vec3::Z.to_array(), [0.; 2]);
+    let mut out = [v; 2];
+    let weights = [
+        Weight::from_two(0, 0.5, 1, 0.5).unwrap(),
+        Weight::try_normalized([0, 0, 1, 1], [1.; 4]).unwrap(),
+    ];
+    skin_vertices_into(&[v; 2], &weights, &[I, BEND], &mut out).unwrap();
+    assert_eq!(bytes(&out[..1]), bytes(&out[1..]));
+}
+
+#[test]
+fn neighboring_creases_keep_distinct_section_indices() {
+    let [a, b, c] = sleeve();
+    let d = c.map(|p| p + Vec3::Y);
+    let mut rows = [&a, &b, &c, &d].map(|positions| LoftSection {
+        positions,
+        hard_edge: false,
+    });
+    rows[1].hard_edge = true;
+    rows[2].hard_edge = true;
+    let (_, src) = build_loft_with_provenance(
+        &rows,
+        LoftOptions {
+            cap_start: false,
+            cap_end: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = [
+        (0, SideSmooth),
+        (1, SideCreaseIn),
+        (1, SideCreaseOut),
+        (2, SideCreaseIn),
+        (2, SideCreaseOut),
+        (3, SideSmooth),
+    ];
+    assert_eq!(src.vertices.len(), expected.len() * 5);
+    for (ring, (section, role)) in src.vertices.chunks(5).zip(expected) {
+        assert!(ring.iter().all(|s| s.section == section && s.role == role));
+    }
+}
+
+#[test]
+fn determinant_guard_includes_roundoff_at_the_positive_floor() {
+    // The exact determinant is 256*a^2 + d. Near a=0, evaluating
+    // (256 + d) - 256 in f64 rounds a sub-threshold result above 1e-12.
+    let d = 9.99e-13_f32;
+    let m = |a: f32| {
+        [
+            1. + a,
+            1. + 2. * a,
+            0.,
+            0.,
+            1.,
+            1. + a,
+            -d,
+            0.,
+            0.,
+            1.,
+            256.,
+            0.,
+            0.,
+            0.,
+            0.,
+            1.,
+        ]
+    };
+    let palette = [m(-0.5), m(0.5)];
+    validate_skin_palette(&palette).unwrap();
+    let v = Vertex::new([1.; 3], Vec3::X.to_array(), [0.; 2]);
+    let rigid = Weight::rigid(0);
+    atomic_error(
+        &[v, v],
+        &[rigid, Weight::from_two(0, 1., 1, 1.).unwrap()],
+        &palette,
+        2,
+    );
+    must_fail(validate_skin_palette(&[m(0.)]));
+
+    let mut stable = I;
+    stable[0] = 1.01e-12;
+    skin_vertices_into(&[v], &[rigid], &[stable], &mut [v]).unwrap();
 }
