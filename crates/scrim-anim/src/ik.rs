@@ -24,11 +24,36 @@ pub struct IkSolveResult {
     pub stretch_error: f32,
 }
 
+// Standalone callers supply both buffers. Checking just the bone index
+// against the rig does not make it safe to index either pose.
+fn check_poses(
+    solver: &str,
+    skeleton: &Skeleton,
+    local: &LocalPose,
+    model: &ModelPose,
+) -> Result<(), Error> {
+    let n = skeleton.bone_count();
+    if local.bones.len() != n || model.bones.len() != n {
+        return Err(anim_err(format!(
+            "{solver}: expected {n} bones in each pose for skeleton `{}`, got local={}, model={}. \
+             Start with Skeleton::bind_local_pose and call Skeleton::eval_model_pose before solving.",
+            skeleton.name(),
+            local.bones.len(),
+            model.bones.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Solves clean-room analytical 2-bone IK on `root -> mid -> end_bone_idx` using the exact
 /// law of cosines in the bend plane spanned by `target_model - p_root` and `pole_model`.
 ///
 /// When `max_stretch == 1.0`, only local bone rotations are modified so bone lengths are
 /// strictly conserved (`stretch_error ~ 0.0`). Re-evaluates `model` after updating `local`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_two_bone_ik(
     skeleton: &Skeleton,
@@ -40,6 +65,7 @@ pub fn solve_two_bone_ik(
     weight: f32,
     max_stretch: f32,
 ) -> Result<IkSolveResult, Error> {
+    check_poses("solve_two_bone_ik", skeleton, local, model)?;
     let bones = skeleton.bones();
     if end_bone_idx >= bones.len() {
         return Err(anim_err(format!(
@@ -183,6 +209,10 @@ pub fn solve_two_bone_ik(
 /// Applies a clean-room clamped yaw/pitch look-at constraint to `bone_idx`, rotating the bone
 /// relative to its animated orientation within `[-max_yaw_deg, max_yaw_deg]` and
 /// `[-max_pitch_deg, max_pitch_deg]`, then refreshes `model`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_look_at(
     skeleton: &Skeleton,
@@ -196,6 +226,7 @@ pub fn solve_look_at(
     max_pitch_deg: f32,
     weight: f32,
 ) -> Result<(), Error> {
+    check_poses("solve_look_at", skeleton, local, model)?;
     let bones = skeleton.bones();
     if bone_idx >= bones.len() {
         return Err(anim_err(format!(
@@ -250,6 +281,10 @@ pub fn solve_look_at(
 
 /// Steps a deterministic fixed-substep secondary-motion spring bone and applies its
 /// cone-clamped swing rotation to `bone_idx`, refreshing `model`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn step_spring_bone(
     skeleton: &Skeleton,
@@ -262,6 +297,7 @@ pub fn step_spring_bone(
     dt: f32,
     substeps: u32,
 ) -> Result<(), Error> {
+    check_poses("step_spring_bone", skeleton, local, model)?;
     let bones = skeleton.bones();
     if bone_idx >= bones.len() {
         return Err(anim_err(format!(
