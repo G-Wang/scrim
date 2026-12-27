@@ -816,3 +816,898 @@ fn validate_scaled_gram_psd(a: &mut [f64], n: usize) -> Result<(), Error> {
     }
     Ok(())
 }
+
+// ============================================================================
+// Tier A Stateless Dual Quaternion Skinning (DQS) & Analytical Soft-Tissue
+// ============================================================================
+
+/// Maximum adjacent-bone capsule crease pairs processed in one Tier A DQS pass.
+pub const MAX_TIER_A_CREASE_PAIRS: usize = 64;
+
+/// Maximum viscoelastic soft-pad contact descriptors processed in one Tier A DQS pass.
+pub const MAX_TIER_A_SOFT_PADS: usize = 64;
+
+/// Maximum Hill muscle-belly bulge descriptors processed in one Tier A DQS pass.
+pub const MAX_TIER_A_MUSCLES: usize = 64;
+
+/// Maximum spatial coordinate magnitude accepted by Tier A deformation descriptors (`m`).
+const MAX_TIER_A_COORD: f32 = 1.0e6;
+
+/// Adjacent-bone capsule pair driving simplified Vaillant crease self-intersection
+/// clamping and localized inner-crease rim bulge (pure value struct; zero `scrim-anim` coupling).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapsuleCreasePair {
+    /// First bone index in the active skin palette.
+    pub bone_a: u16,
+    /// Second bone index in the active skin palette (`bone_b != bone_a`).
+    pub bone_b: u16,
+    /// Posed capsule A segment start point (in skinned mesh space).
+    pub a_start: Vec3,
+    /// Posed capsule A segment end point (in skinned mesh space).
+    pub a_end: Vec3,
+    /// Capsule A skin rest radius (`> 1e-5`).
+    pub a_radius: f32,
+    /// Posed capsule B segment start point (in skinned mesh space).
+    pub b_start: Vec3,
+    /// Posed capsule B segment end point (in skinned mesh space).
+    pub b_end: Vec3,
+    /// Capsule B skin rest radius (`> 1e-5`).
+    pub b_radius: f32,
+    /// Joint bend angle in radians `[0.0, PI]` (smoothstep ramp across `[0.35, 1.57]`).
+    pub bend_angle_rad: f32,
+    /// Maximum outward crease rim bulge amplitude (`>= 0.0`, `<= 1.0` m).
+    pub bulge_height: f32,
+    /// Scalar field iso-band half-width `(1e-4, 1.0]` around `f_a == f_b` (typical `0.25`).
+    pub crease_band: f32,
+    /// Optional unit dorsal direction (attenuates crease bulge on dorsal/knuckle surfaces).
+    pub dorsal_dir: Option<Vec3>,
+}
+
+/// Closed-form soft-pad indentation & volume-preserving lateral annular bulge descriptor
+/// mirroring `scrim-anim::retarget::soft_pad::SoftPadEvalOutput` with zero Cargo coupling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftPadDeformSpec {
+    /// Optional owning bone index (`< palette.len()`): when `Some(b)`, multiplies vertex
+    /// displacement by the vertex's normalized skin weight on bone `b` so adjacent limbs stay untouched.
+    pub bone_idx: Option<u16>,
+    /// Posed contact center on the contacting prop surface (in skinned mesh space).
+    pub contact_center: Vec3,
+    /// Unit outward normal of the prop pointing into the pad (`sdf_normal`).
+    pub prop_normal: Vec3,
+    /// Unit palmar direction of the pad (opposite rigid dorsal bone/nail backing).
+    pub palmar_dir: Vec3,
+    /// Clamped geometric indentation depth `δ_geom >= 0.0` (`m`).
+    pub indentation: f32,
+    /// Contact indentation patch radius `a >= 0.0` (`m`).
+    pub patch_radius: f32,
+    /// Inner radius of the volume-preserving annular bulge ring (`>= 0.0` m).
+    pub bulge_inner_radius: f32,
+    /// Outer radius of the volume-preserving annular bulge ring (`>= bulge_inner_radius` m).
+    pub bulge_outer_radius: f32,
+    /// Peak radial lateral bulge amplitude (`>= 0.0` m) evaluated with `16 u^2 (1 - u)^2`.
+    pub peak_radial_bulge: f32,
+    /// Outward normal flare weight `[0.0, 1.0]` blended with the radial bulge vector (default `0.15`).
+    pub axial_flare: f32,
+}
+
+/// Closed-form Hill muscle-belly constant-volume radial bulge descriptor mirroring
+/// `scrim-anim::retarget::soft_pad::HillMuscleEval` with zero Cargo coupling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MuscleBellyDeformSpec {
+    /// Optional owning bone index (`< palette.len()`) gating vertex participation by skin weight.
+    pub bone_idx: Option<u16>,
+    /// Posed muscle belly origin point (in skinned mesh space).
+    pub origin: Vec3,
+    /// Posed muscle belly insertion point (`||insertion - origin|| > 1e-5`).
+    pub insertion: Vec3,
+    /// Radial spatial influence radius around the muscle axis (`> 1e-5` m).
+    pub belly_radius: f32,
+    /// Constant-volume radial bulge ratio `clamp(1 / sqrt(l̃_M) - 1, -0.20, 0.35)`.
+    pub bulge_ratio: f32,
+    /// Normalized muscle tension `[0.0, 1.0]` modulating belly firmness `(0.3 + 0.7 * tension_norm)`.
+    pub tension_norm: f32,
+    /// Peak radial displacement scale (`>= 0.0` m, typically `belly_radius`).
+    pub peak_displacement: f32,
+}
+
+/// Optional Tier A closed-form analytical soft-tissue modifiers layered atop Dual Quaternion Skinning.
+#[derive(Clone, Copy, Debug)]
+pub struct TierADeformParams<'a> {
+    /// Adjacent-bone capsule crease clamp & bulge pairs (`<= MAX_TIER_A_CREASE_PAIRS`).
+    pub crease_pairs: &'a [CapsuleCreasePair],
+    /// Soft-pad contact indentation & annular lateral bulge specs (`<= MAX_TIER_A_SOFT_PADS`).
+    pub soft_pads: &'a [SoftPadDeformSpec],
+    /// Hill muscle-belly radial bulge specs (`<= MAX_TIER_A_MUSCLES`).
+    pub muscles: &'a [MuscleBellyDeformSpec],
+    /// When `true` and at least one crease/pad/muscle modifier is active, recomputes deformed
+    /// vertex normals via zero-topology local tangent-frame finite differences.
+    pub recompute_normals_fd: bool,
+}
+
+impl Default for TierADeformParams<'_> {
+    fn default() -> Self {
+        Self {
+            crease_pairs: &[],
+            soft_pads: &[],
+            muscles: &[],
+            recompute_normals_fd: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DualQuatBone {
+    /// Unit rotation quaternion `[x, y, z, w]` in `f64`.
+    qr: [f64; 4],
+    /// Dual translation quaternion `[x, y, z, w]` (`0.5 * (0, t) * qr`) in `f64`.
+    qd: [f64; 4],
+    /// Positive per-axis scale `[sx, sy, sz]` extracted from linear columns.
+    scale: [f64; 3],
+}
+
+#[inline]
+fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
+}
+
+#[inline]
+fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn d3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn d3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn d3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn d3_len(a: [f64; 3]) -> f64 {
+    d3_dot(a, a).sqrt()
+}
+
+#[inline]
+fn d4_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3])
+}
+
+#[inline]
+fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let u = dmath::clamp_f64((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+#[inline]
+fn vec3_to_d3(v: Vec3) -> [f64; 3] {
+    [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+}
+
+#[inline]
+fn vec3_in_tier_a_range(v: Vec3) -> bool {
+    v.x.is_finite()
+        && v.y.is_finite()
+        && v.z.is_finite()
+        && v.x.abs() <= MAX_TIER_A_COORD
+        && v.y.abs() <= MAX_TIER_A_COORD
+        && v.z.abs() <= MAX_TIER_A_COORD
+}
+
+#[inline]
+fn vec3_is_unit(v: Vec3) -> bool {
+    if !v.is_finite() {
+        return false;
+    }
+    let d = vec3_to_d3(v);
+    let l2 = d3_dot(d, d);
+    l2.is_finite() && (l2 - 1.0).abs() <= 1e-4
+}
+
+/// Pure `f64` Shepperd extraction of a canonical unit quaternion `[x, y, z, w]` from a
+/// right-handed orthonormal 3×3 rotation matrix stored column-major (`[c0, c1, c2]`).
+fn mat3_to_unit_quat_f64(cols: [[f64; 3]; 3]) -> [f64; 4] {
+    let r00 = cols[0][0];
+    let r10 = cols[0][1];
+    let r20 = cols[0][2];
+    let r01 = cols[1][0];
+    let r11 = cols[1][1];
+    let r21 = cols[1][2];
+    let r02 = cols[2][0];
+    let r12 = cols[2][1];
+    let r22 = cols[2][2];
+
+    let tr = (r00 + r11) + r22;
+    let (mut x, mut y, mut z, mut w) = if tr > 0.0 {
+        let s = 2.0 * dmath::max_f64(1.0 + tr, 1e-30).sqrt();
+        ((r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s)
+    } else if r00 >= r11 && r00 >= r22 {
+        let s = 2.0 * dmath::max_f64(1.0 + r00 - r11 - r22, 1e-30).sqrt();
+        (0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s)
+    } else if r11 >= r22 {
+        let s = 2.0 * dmath::max_f64(1.0 + r11 - r00 - r22, 1e-30).sqrt();
+        ((r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s)
+    } else {
+        let s = 2.0 * dmath::max_f64(1.0 + r22 - r00 - r11, 1e-30).sqrt();
+        ((r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s)
+    };
+
+    let n = d4_dot([x, y, z, w], [x, y, z, w]).sqrt();
+    if n > 1e-15 && n.is_finite() {
+        x /= n;
+        y /= n;
+        z /= n;
+        w /= n;
+    } else {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    // Canonical hemisphere sign for cross-platform bit determinism.
+    let flip = if w.abs() > 1e-12 {
+        w < 0.0
+    } else if x.abs() > 1e-12 {
+        x < 0.0
+    } else if y.abs() > 1e-12 {
+        y < 0.0
+    } else {
+        z < 0.0
+    };
+    if flip { [-x, -y, -z, -w] } else { [x, y, z, w] }
+}
+
+fn decompose_bone_dual_quat(m: &[f32; 16], bone_idx: usize) -> Result<DualQuatBone, Error> {
+    let c0 = [f64::from(m[0]), f64::from(m[1]), f64::from(m[2])];
+    let c1 = [f64::from(m[4]), f64::from(m[5]), f64::from(m[6])];
+    let c2 = [f64::from(m[8]), f64::from(m[9]), f64::from(m[10])];
+    let t = [f64::from(m[12]), f64::from(m[13]), f64::from(m[14])];
+
+    let s0 = d3_len(c0);
+    let s1 = d3_len(c1);
+    let s2 = d3_len(c2);
+    if !s0.is_finite()
+        || !s1.is_finite()
+        || !s2.is_finite()
+        || s0 <= 1e-6
+        || s1 <= 1e-6
+        || s2 <= 1e-6
+    {
+        return Err(render_err(format!(
+            "dqs skin matrix[{bone_idx}] has degenerate column scale"
+        )));
+    }
+
+    // Orthonormalize linear basis in pure f64 and reject sheared affine transforms loudly.
+    let u0 = d3_scale(c0, 1.0 / s0);
+    let n1 = d3_scale(c1, 1.0 / s1);
+    let n2 = d3_scale(c2, 1.0 / s2);
+    let dot01 = d3_dot(u0, n1);
+    let dot02 = d3_dot(u0, n2);
+    let dot12 = d3_dot(n1, n2);
+    if !dot01.is_finite()
+        || !dot02.is_finite()
+        || !dot12.is_finite()
+        || dot01.abs() > 1e-3
+        || dot02.abs() > 1e-3
+        || dot12.abs() > 1e-3
+    {
+        return Err(render_err(format!(
+            "dqs skin matrix[{bone_idx}] has sheared linear columns (dots=({dot01:.4}, {dot02:.4}, {dot12:.4})); dual quaternion skinning requires orthogonal TRS transforms (use skin_vertices_into for sheared matrices)"
+        )));
+    }
+    let c1_orth = d3_sub(n1, d3_scale(u0, dot01));
+    let l1 = d3_len(c1_orth);
+    if !l1.is_finite() || l1 <= 1e-6 {
+        return Err(render_err(format!(
+            "dqs skin matrix[{bone_idx}] has collinear linear columns"
+        )));
+    }
+    let u1 = d3_scale(c1_orth, 1.0 / l1);
+    let u2 = d3_cross(u0, u1);
+    if d3_dot(u2, c2) <= 0.0 {
+        return Err(render_err(format!(
+            "dqs skin matrix[{bone_idx}] must be orientation-preserving (det > 0)"
+        )));
+    }
+
+    let qr = mat3_to_unit_quat_f64([u0, u1, u2]);
+    let [rx, ry, rz, rw] = qr;
+    // Dual part `q_d = 0.5 * (0, t) * q_r`.
+    let qd = [
+        0.5 * ((t[0] * rw + t[1] * rz) - t[2] * ry),
+        0.5 * ((-t[0] * rz + t[1] * rw) + t[2] * rx),
+        0.5 * ((t[0] * ry - t[1] * rx) + t[2] * rw),
+        0.5 * ((-t[0] * rx - t[1] * ry) - t[2] * rz),
+    ];
+    Ok(DualQuatBone {
+        qr,
+        qd,
+        scale: [s0, s1, s2],
+    })
+}
+
+fn validate_tier_a_deform(deform: &TierADeformParams<'_>, palette_len: usize) -> Result<(), Error> {
+    if deform.crease_pairs.len() > MAX_TIER_A_CREASE_PAIRS {
+        return Err(render_err(format!(
+            "TierADeformParams: {} crease_pairs exceeds MAX_TIER_A_CREASE_PAIRS ({MAX_TIER_A_CREASE_PAIRS})",
+            deform.crease_pairs.len()
+        )));
+    }
+    if deform.soft_pads.len() > MAX_TIER_A_SOFT_PADS {
+        return Err(render_err(format!(
+            "TierADeformParams: {} soft_pads exceeds MAX_TIER_A_SOFT_PADS ({MAX_TIER_A_SOFT_PADS})",
+            deform.soft_pads.len()
+        )));
+    }
+    if deform.muscles.len() > MAX_TIER_A_MUSCLES {
+        return Err(render_err(format!(
+            "TierADeformParams: {} muscles exceeds MAX_TIER_A_MUSCLES ({MAX_TIER_A_MUSCLES})",
+            deform.muscles.len()
+        )));
+    }
+
+    for (idx, cp) in deform.crease_pairs.iter().enumerate() {
+        if usize::from(cp.bone_a) >= palette_len
+            || usize::from(cp.bone_b) >= palette_len
+            || cp.bone_a == cp.bone_b
+        {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: bones ({}, {}) must be distinct and < {palette_len}",
+                cp.bone_a, cp.bone_b
+            )));
+        }
+        if !vec3_in_tier_a_range(cp.a_start)
+            || !vec3_in_tier_a_range(cp.a_end)
+            || !vec3_in_tier_a_range(cp.b_start)
+            || !vec3_in_tier_a_range(cp.b_end)
+        {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: capsule endpoints must be finite and in [-{MAX_TIER_A_COORD}, {MAX_TIER_A_COORD}]"
+            )));
+        }
+        if !cp.a_radius.is_finite()
+            || cp.a_radius <= 1e-5
+            || cp.a_radius > MAX_TIER_A_COORD
+            || !cp.b_radius.is_finite()
+            || cp.b_radius <= 1e-5
+            || cp.b_radius > MAX_TIER_A_COORD
+        {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: capsule radii must be finite and in (1e-5, {MAX_TIER_A_COORD}]"
+            )));
+        }
+        if !cp.bend_angle_rad.is_finite()
+            || !(0.0..=std::f32::consts::PI).contains(&cp.bend_angle_rad)
+        {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: bend_angle_rad={} must be finite in [0, PI]",
+                cp.bend_angle_rad
+            )));
+        }
+        if !cp.bulge_height.is_finite() || !(0.0..=1.0).contains(&cp.bulge_height) {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: bulge_height={} must be finite in [0.0, 1.0]",
+                cp.bulge_height
+            )));
+        }
+        if !cp.crease_band.is_finite() || cp.crease_band <= 1e-4 || cp.crease_band > 1.0 {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: crease_band={} must be finite in (1e-4, 1.0]",
+                cp.crease_band
+            )));
+        }
+        if let Some(d) = cp.dorsal_dir
+            && !vec3_is_unit(d)
+        {
+            return Err(render_err(format!(
+                "crease_pairs[{idx}]: dorsal_dir={d:?} must be a finite unit vector"
+            )));
+        }
+    }
+
+    for (idx, pad) in deform.soft_pads.iter().enumerate() {
+        if let Some(bi) = pad.bone_idx
+            && usize::from(bi) >= palette_len
+        {
+            return Err(render_err(format!(
+                "soft_pads[{idx}]: bone_idx={bi} >= palette_len ({palette_len})"
+            )));
+        }
+        if !vec3_in_tier_a_range(pad.contact_center) {
+            return Err(render_err(format!(
+                "soft_pads[{idx}]: contact_center out of finite range"
+            )));
+        }
+        if !vec3_is_unit(pad.prop_normal) || !vec3_is_unit(pad.palmar_dir) {
+            return Err(render_err(format!(
+                "soft_pads[{idx}]: prop_normal and palmar_dir must be finite unit vectors"
+            )));
+        }
+        if !pad.indentation.is_finite()
+            || pad.indentation < 0.0
+            || pad.indentation > MAX_TIER_A_COORD
+            || !pad.patch_radius.is_finite()
+            || pad.patch_radius < 0.0
+            || pad.patch_radius > MAX_TIER_A_COORD
+            || !pad.bulge_inner_radius.is_finite()
+            || pad.bulge_inner_radius < 0.0
+            || pad.bulge_inner_radius > MAX_TIER_A_COORD
+            || !pad.bulge_outer_radius.is_finite()
+            || pad.bulge_outer_radius < pad.bulge_inner_radius
+            || pad.bulge_outer_radius > MAX_TIER_A_COORD
+            || !pad.peak_radial_bulge.is_finite()
+            || pad.peak_radial_bulge < 0.0
+            || pad.peak_radial_bulge > MAX_TIER_A_COORD
+        {
+            return Err(render_err(format!(
+                "soft_pads[{idx}]: indentation/radius/bulge scalars must be finite, non-negative, and ordered"
+            )));
+        }
+        if !pad.axial_flare.is_finite() || !(0.0..=1.0).contains(&pad.axial_flare) {
+            return Err(render_err(format!(
+                "soft_pads[{idx}]: axial_flare={} must be finite in [0.0, 1.0]",
+                pad.axial_flare
+            )));
+        }
+    }
+
+    for (idx, mus) in deform.muscles.iter().enumerate() {
+        if let Some(bi) = mus.bone_idx
+            && usize::from(bi) >= palette_len
+        {
+            return Err(render_err(format!(
+                "muscles[{idx}]: bone_idx={bi} >= palette_len ({palette_len})"
+            )));
+        }
+        if !vec3_in_tier_a_range(mus.origin) || !vec3_in_tier_a_range(mus.insertion) {
+            return Err(render_err(format!(
+                "muscles[{idx}]: origin/insertion out of finite range"
+            )));
+        }
+        let seg_len = d3_len(d3_sub(vec3_to_d3(mus.insertion), vec3_to_d3(mus.origin)));
+        if !seg_len.is_finite() || seg_len <= 1e-5 {
+            return Err(render_err(format!(
+                "muscles[{idx}]: origin and insertion must be separated by > 1e-5 m"
+            )));
+        }
+        if !mus.belly_radius.is_finite()
+            || mus.belly_radius <= 1e-5
+            || mus.belly_radius > MAX_TIER_A_COORD
+        {
+            return Err(render_err(format!(
+                "muscles[{idx}]: belly_radius={} must be finite in (1e-5, {MAX_TIER_A_COORD}]",
+                mus.belly_radius
+            )));
+        }
+        if !mus.bulge_ratio.is_finite() || !(-0.20..=0.35).contains(&mus.bulge_ratio) {
+            return Err(render_err(format!(
+                "muscles[{idx}]: bulge_ratio={} must be finite in [-0.20, 0.35]",
+                mus.bulge_ratio
+            )));
+        }
+        if !mus.tension_norm.is_finite() || !(0.0..=1.0).contains(&mus.tension_norm) {
+            return Err(render_err(format!(
+                "muscles[{idx}]: tension_norm={} must be finite in [0.0, 1.0]",
+                mus.tension_norm
+            )));
+        }
+        if !mus.peak_displacement.is_finite()
+            || mus.peak_displacement < 0.0
+            || mus.peak_displacement > MAX_TIER_A_COORD
+        {
+            return Err(render_err(format!(
+                "muscles[{idx}]: peak_displacement={} must be finite in [0, {MAX_TIER_A_COORD}]",
+                mus.peak_displacement
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn bone_weight_for(inf: &SkinInfluence, bone: u16) -> f64 {
+    let mut w = 0.0_f64;
+    for l in 0..4 {
+        if inf.joints[l] == bone {
+            w += f64::from(inf.weights[l]);
+        }
+    }
+    w
+}
+
+/// Evaluates the closed-form Tier A analytical soft-tissue displacement `Δp(p, n)` for one
+/// DQS-skinned sample point `p` with unit DQS normal `n` and bone influence `inf`.
+fn eval_tier_a_displacement(
+    p: [f64; 3],
+    n_dqs: [f64; 3],
+    inf: &SkinInfluence,
+    deform: &TierADeformParams<'_>,
+) -> Result<[f64; 3], Error> {
+    let mut pos = p;
+
+    // Stage 2: Simplified Vaillant adjacent-bone capsule crease clamp & rim bulge.
+    for cp in deform.crease_pairs {
+        let a0 = vec3_to_d3(cp.a_start);
+        let a1 = vec3_to_d3(cp.a_end);
+        let b0 = vec3_to_d3(cp.b_start);
+        let b1 = vec3_to_d3(cp.b_end);
+        let ra = f64::from(cp.a_radius);
+        let rb = f64::from(cp.b_radius);
+        let (ca, _) = scrim_math::sdf::closest_point_on_segment_f64(a0, a1, pos)
+            .map_err(|e| render_err(format!("dqs crease capsule A query failed: {e}")))?;
+        let (cb, _) = scrim_math::sdf::closest_point_on_segment_f64(b0, b1, pos)
+            .map_err(|e| render_err(format!("dqs crease capsule B query failed: {e}")))?;
+        let va = d3_sub(pos, ca);
+        let vb = d3_sub(pos, cb);
+        let da = d3_len(va);
+        let db = d3_len(vb);
+        let fa_lin = dmath::max_f64(0.0, 1.0 - da / (2.0 * ra));
+        let fb_lin = dmath::max_f64(0.0, 1.0 - db / (2.0 * rb));
+        let fa = fa_lin * fa_lin;
+        let fb = fb_lin * fb_lin;
+        if fa <= 0.0 || fb <= 0.0 {
+            continue;
+        }
+        let ga = if da > 1e-12 {
+            d3_scale(va, 1.0 / da)
+        } else {
+            n_dqs
+        };
+        let gb = if db > 1e-12 {
+            d3_scale(vb, 1.0 / db)
+        } else {
+            n_dqs
+        };
+        let g_dot = dmath::clamp_f64(d3_dot(ga, gb), -1.0, 1.0);
+
+        // Crease self-intersection clamp onto Voronoi separating surface `d_a - r_a == d_b - r_b`.
+        if fa > 0.25 && fb > 0.25 && g_dot < 0.0 {
+            let sa = da - ra;
+            let sb = db - rb;
+            let wa = bone_weight_for(inf, cp.bone_a);
+            let wb = bone_weight_for(inf, cp.bone_b);
+            if wa > wb || ((wa - wb).abs() <= 1e-9 && sa > sb) {
+                if sb < sa {
+                    pos = d3_add(pos, d3_scale(gb, 0.5 * (sa - sb)));
+                }
+            } else if sa < sb {
+                pos = d3_add(pos, d3_scale(ga, 0.5 * (sb - sa)));
+            }
+        }
+
+        // Localized crease rim bulge modulated by joint bend and gradient angle.
+        let band = f64::from(cp.crease_band);
+        let u = dmath::max_f64(0.0, 1.0 - (fa - fb).abs() / band);
+        if u > 0.0 && cp.bulge_height > 0.0 {
+            let bend_gate = smoothstep_f64(0.35, 1.57, f64::from(cp.bend_angle_rad));
+            let theta = f64::from(dmath::acos_clamped(g_dot as f32));
+            let ang_gate = smoothstep_f64(0.6, 2.5, theta);
+            let dorsal_gate = match cp.dorsal_dir {
+                Some(d) => 1.0 - smoothstep_f64(-0.15, 0.35, d3_dot(n_dqs, vec3_to_d3(d))),
+                None => 1.0,
+            };
+            let amp = f64::from(cp.bulge_height) * bend_gate * (u * u) * ang_gate * dorsal_gate;
+            pos = d3_add(pos, d3_scale(n_dqs, amp));
+        }
+    }
+
+    // Stage 3: Soft-pad indentation flattening + exact `16 u^2 (1 - u)^2` annular lateral bulge.
+    for pad in deform.soft_pads {
+        if pad.indentation <= 0.0 && pad.peak_radial_bulge <= 0.0 {
+            continue;
+        }
+        let w_bone = match pad.bone_idx {
+            Some(bi) => bone_weight_for(inf, bi),
+            None => 1.0,
+        };
+        if w_bone <= 0.0 {
+            continue;
+        }
+        let center = vec3_to_d3(pad.contact_center);
+        let n_prop = vec3_to_d3(pad.prop_normal);
+        let palmar = vec3_to_d3(pad.palmar_dir);
+        let m_palmar = smoothstep_f64(-0.15, 0.35, d3_dot(n_dqs, palmar));
+        if m_palmar <= 0.0 {
+            continue;
+        }
+        let d_vec = d3_sub(pos, center);
+        let h = d3_dot(d_vec, n_prop);
+        let d_tan = d3_sub(d_vec, d3_scale(n_prop, h));
+        let r = d3_len(d_tan);
+
+        // Indentation flatten inside contact patch when vertex penetrates below prop plane (`h < 0`).
+        let a_patch = f64::from(pad.patch_radius);
+        let delta = f64::from(pad.indentation);
+        if a_patch > 1e-12 && delta > 0.0 && r < a_patch && h < 0.0 {
+            let rho = r / a_patch;
+            let taper = 1.0 - rho * rho;
+            let lift = dmath::min_f64(-h, delta) * taper * m_palmar * w_bone;
+            pos = d3_add(pos, d3_scale(n_prop, lift));
+        }
+
+        // Volume-preserving `C^1` annular lateral bulge ring (`r_in < r < r_out`).
+        let r_in = f64::from(pad.bulge_inner_radius);
+        let r_out = f64::from(pad.bulge_outer_radius);
+        let peak = f64::from(pad.peak_radial_bulge);
+        if peak > 0.0 && r_out > r_in && r > r_in && r < r_out {
+            let axial_band = 1.0 - smoothstep_f64(0.75 * r_out, 2.0 * r_out, h.abs());
+            if axial_band > 0.0 {
+                let u = (r - r_in) / (r_out - r_in);
+                let om = 1.0 - u;
+                let bell = 16.0 * (u * u) * (om * om);
+                let e_r = d3_scale(d_tan, 1.0 / r);
+                let flare = d3_add(e_r, d3_scale(n_prop, f64::from(pad.axial_flare)));
+                let amp = peak * bell * m_palmar * w_bone * axial_band;
+                pos = d3_add(pos, d3_scale(flare, amp));
+            }
+        }
+    }
+
+    // Stage 4: Constant-volume Hill muscle-belly radial bulge.
+    for mus in deform.muscles {
+        let w_bone = match mus.bone_idx {
+            Some(bi) => bone_weight_for(inf, bi),
+            None => 1.0,
+        };
+        if w_bone <= 0.0 || mus.peak_displacement <= 0.0 || mus.bulge_ratio == 0.0 {
+            continue;
+        }
+        let o = vec3_to_d3(mus.origin);
+        let ins = vec3_to_d3(mus.insertion);
+        let (closest, t) = scrim_math::sdf::closest_point_on_segment_f64(o, ins, pos)
+            .map_err(|e| render_err(format!("dqs muscle belly query failed: {e}")))?;
+        let d_rad = d3_len(d3_sub(pos, closest));
+        let r_belly = f64::from(mus.belly_radius);
+        if d_rad >= r_belly {
+            continue;
+        }
+        let bell_t = 4.0 * t * (1.0 - t);
+        let e_long = bell_t * bell_t;
+        let rad_lin = 1.0 - d_rad / r_belly;
+        let e_rad = rad_lin * rad_lin;
+        let w_m = w_bone * e_long * e_rad;
+        let tension_mod = 0.3 + 0.7 * f64::from(mus.tension_norm);
+        let amp = w_m * f64::from(mus.peak_displacement) * f64::from(mus.bulge_ratio) * tension_mod;
+        pos = d3_add(pos, d3_scale(n_dqs, amp));
+    }
+
+    Ok(d3_sub(pos, p))
+}
+
+/// Deforms a bind mesh into `out_vertices` using pure-`f64` **Dual Quaternion Skinning**
+/// (Kavan et al. 2008 — zero candy-wrapper twist collapse) followed by optional closed-form
+/// Tier A analytical soft-tissue modifiers (Vaillant-inspired capsule crease clamping/bulge,
+/// soft-pad indentation + volume-preserving lateral bulge, Hill muscle-belly bulge, and
+/// zero-topology tangent-frame FD normal recomputation).
+///
+/// Atomic on error: validates all buffers, bone decompositions, deformation descriptors, and
+/// transformed outputs before writing `out_vertices`. Fails with `E-RENDER` leaving
+/// `out_vertices` untouched.
+pub fn skin_vertices_dqs_into(
+    bind_vertices: &[Vertex],
+    influences: &[SkinInfluence],
+    palette: &[[f32; 16]],
+    deform: &TierADeformParams<'_>,
+    out_vertices: &mut [Vertex],
+) -> Result<(), Error> {
+    if bind_vertices.len() != out_vertices.len() || bind_vertices.len() != influences.len() {
+        return Err(render_err(format!(
+            "dqs skin buffer lengths differ: {} bind, {} influences, {} output",
+            bind_vertices.len(),
+            influences.len(),
+            out_vertices.len()
+        )));
+    }
+    validate_skin_palette(palette)?;
+    validate_skin_influences(influences, palette.len())?;
+    validate_tier_a_deform(deform, palette.len())?;
+
+    let mut dq_bones = Vec::with_capacity(palette.len());
+    for (bi, mat) in palette.iter().enumerate() {
+        dq_bones.push(decompose_bone_dual_quat(mat, bi)?);
+    }
+
+    let has_deform = !deform.crease_pairs.is_empty()
+        || !deform.soft_pads.is_empty()
+        || !deform.muscles.is_empty();
+    let mut staged = Vec::with_capacity(bind_vertices.len());
+
+    for (i, (v, inf)) in bind_vertices.iter().zip(influences).enumerate() {
+        let len_n = norm_sq(v.normal);
+        if !v.uv.iter().chain(&v.position).all(|c| c.is_finite())
+            || !len_n.is_finite()
+            || len_n <= 1e-12
+        {
+            return Err(render_err(format!("invalid dqs bind vertex[{i}]")));
+        }
+
+        // Deterministic antipodality reference: highest weight lane, tie-break smallest joint then lane.
+        let mut ref_lane = 0usize;
+        for l in 1..4 {
+            let wl = inf.weights[l];
+            let wr = inf.weights[ref_lane];
+            if wl > wr || (wl == wr && inf.joints[l] < inf.joints[ref_lane]) {
+                ref_lane = l;
+            }
+        }
+        let q_ref = dq_bones[usize::from(inf.joints[ref_lane])].qr;
+
+        let mut br = [0.0_f64; 4];
+        let mut bd = [0.0_f64; 4];
+        let mut b_scale = [0.0_f64; 3];
+        for l in 0..4 {
+            let w = f64::from(inf.weights[l]);
+            if w == 0.0 {
+                continue;
+            }
+            let bone = dq_bones[usize::from(inf.joints[l])];
+            let sign = if d4_dot(bone.qr, q_ref) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let ws = w * sign;
+            for k in 0..4 {
+                br[k] += ws * bone.qr[k];
+                bd[k] += ws * bone.qd[k];
+            }
+            for k in 0..3 {
+                b_scale[k] += w * bone.scale[k];
+            }
+        }
+
+        let norm_r = d4_dot(br, br).sqrt();
+        if !norm_r.is_finite() || norm_r <= 1e-6 {
+            return Err(render_err(format!(
+                "dqs vertex[{i}] blended dual quaternion norm {norm_r} is degenerate"
+            )));
+        }
+        let inv_r = 1.0 / norm_r;
+        let r = [br[0] * inv_r, br[1] * inv_r, br[2] * inv_r, br[3] * inv_r];
+        let d_raw = [bd[0] * inv_r, bd[1] * inv_r, bd[2] * inv_r, bd[3] * inv_r];
+        // Enforce exact unit-dual-quaternion orthogonality `r · d == 0`.
+        let rd = d4_dot(r, d_raw);
+        let d = [
+            d_raw[0] - r[0] * rd,
+            d_raw[1] - r[1] * rd,
+            d_raw[2] - r[2] * rd,
+            d_raw[3] - r[3] * rd,
+        ];
+
+        let vr = [r[0], r[1], r[2]];
+        let wr = r[3];
+        let vd = [d[0], d[1], d[2]];
+        let wd = d[3];
+
+        // Scale bind position & cofactor-scale bind normal before unit-quaternion rotation.
+        let p_s = [
+            f64::from(v.position[0]) * b_scale[0],
+            f64::from(v.position[1]) * b_scale[1],
+            f64::from(v.position[2]) * b_scale[2],
+        ];
+        let p_rot = d3_add(
+            p_s,
+            d3_scale(
+                d3_cross(vr, d3_add(d3_cross(vr, p_s), d3_scale(p_s, wr))),
+                2.0,
+            ),
+        );
+        let t_dqs = d3_scale(
+            d3_add(d3_sub(d3_scale(vd, wr), d3_scale(vr, wd)), d3_cross(vr, vd)),
+            2.0,
+        );
+        let p_dqs = d3_add(p_rot, t_dqs);
+
+        let n_cof = [
+            f64::from(v.normal[0]) * (b_scale[1] * b_scale[2]),
+            f64::from(v.normal[1]) * (b_scale[2] * b_scale[0]),
+            f64::from(v.normal[2]) * (b_scale[0] * b_scale[1]),
+        ];
+        let n_rot = d3_add(
+            n_cof,
+            d3_scale(
+                d3_cross(vr, d3_add(d3_cross(vr, n_cof), d3_scale(n_cof, wr))),
+                2.0,
+            ),
+        );
+        let n_rot_len = d3_len(n_rot);
+        if !n_rot_len.is_finite() || n_rot_len <= 1e-12 {
+            return Err(render_err(format!(
+                "dqs vertex[{i}] produced degenerate rotated normal"
+            )));
+        }
+        let n_dqs = d3_scale(n_rot, 1.0 / n_rot_len);
+
+        let (p_final, n_final) = if has_deform {
+            let disp0 = eval_tier_a_displacement(p_dqs, n_dqs, inf, deform)?;
+            let p_def = d3_add(p_dqs, disp0);
+            let n_def = if deform.recompute_normals_fd {
+                // Meter-scale finite-difference tangent step (0.1 mm, tuned for anatomical
+                // finger/hand/limb meshes in SI meters).
+                const FD_EPS: f64 = 1.0e-4;
+                let ref_axis = if n_dqs[1].abs() < 0.9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let t1_raw = d3_cross(ref_axis, n_dqs);
+                let t1_len = d3_len(t1_raw);
+                if t1_len > 1e-12 {
+                    let t1 = d3_scale(t1_raw, 1.0 / t1_len);
+                    let t2 = d3_cross(n_dqs, t1);
+                    let p1_base = d3_add(p_dqs, d3_scale(t1, FD_EPS));
+                    let p2_base = d3_add(p_dqs, d3_scale(t2, FD_EPS));
+                    let p1 = d3_add(
+                        p1_base,
+                        eval_tier_a_displacement(p1_base, n_dqs, inf, deform)?,
+                    );
+                    let p2 = d3_add(
+                        p2_base,
+                        eval_tier_a_displacement(p2_base, n_dqs, inf, deform)?,
+                    );
+                    let e1 = d3_sub(p1, p_def);
+                    let e2 = d3_sub(p2, p_def);
+                    let c = d3_cross(e1, e2);
+                    let cl = d3_len(c);
+                    if cl.is_finite() && cl > 1e-12 {
+                        let cand = d3_scale(c, 1.0 / cl);
+                        if d3_dot(cand, n_dqs) > 0.0 {
+                            cand
+                        } else {
+                            n_dqs
+                        }
+                    } else {
+                        n_dqs
+                    }
+                } else {
+                    n_dqs
+                }
+            } else {
+                n_dqs
+            };
+            (p_def, n_def)
+        } else {
+            (p_dqs, n_dqs)
+        };
+
+        let out_pos = [
+            c0(p_final[0] as f32),
+            c0(p_final[1] as f32),
+            c0(p_final[2] as f32),
+        ];
+        let out_nrm = [n_final[0] as f32, n_final[1] as f32, n_final[2] as f32];
+        let out_n_sq = norm_sq(out_nrm);
+        if !out_pos.iter().all(|c| c.is_finite())
+            || !out_nrm.iter().all(|c| c.is_finite())
+            || !out_n_sq.is_finite()
+            || out_n_sq <= 1e-12
+        {
+            return Err(render_err(format!(
+                "dqs vertex[{i}] produced non-finite position or degenerate normal"
+            )));
+        }
+        let inv_n32 = 1.0 / out_n_sq.sqrt();
+        staged.push(Vertex::new(
+            out_pos,
+            [
+                c0(out_nrm[0] * inv_n32),
+                c0(out_nrm[1] * inv_n32),
+                c0(out_nrm[2] * inv_n32),
+            ],
+            [c0(v.uv[0]), c0(v.uv[1])],
+        ));
+    }
+
+    out_vertices.copy_from_slice(&staged);
+    Ok(())
+}

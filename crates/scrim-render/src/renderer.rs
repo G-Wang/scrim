@@ -147,7 +147,10 @@ struct InstanceGpu {
     pbr_ext: [f32; 4],
     surface_sss: [f32; 4],
     surface_fuzz: [f32; 4],
+    contact_shading: [f32; 4],
+    contact_shading_ext: [f32; 4],
 }
+const _: () = assert!(size_of::<InstanceGpu>() == 272);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -1185,6 +1188,18 @@ impl Renderer {
                     inst.material.fuzz_color[1],
                     inst.material.fuzz_color[2],
                     inst.material.fuzz_strength,
+                ],
+                contact_shading: [
+                    inst.material.contact_shading.blanch_intensity,
+                    inst.material.contact_shading.shear_norm,
+                    inst.material.contact_shading.crease_darkening,
+                    inst.material.contact_shading.motion_fold_slope,
+                ],
+                contact_shading_ext: [
+                    inst.material.contact_shading.contact_ao_weight,
+                    inst.material.contact_shading.tension_norm,
+                    inst.material.contact_shading.subcutaneous_contrast,
+                    inst.material.contact_shading.fold_frequency,
                 ],
             });
             draw_items.push(DrawItem {

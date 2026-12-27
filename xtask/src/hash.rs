@@ -545,6 +545,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::soft_pad_and_hill_mtu_hash".to_string(),
         case_m8_soft_pad_and_hill_mtu_hash(),
     );
+    cases.insert(
+        "m8::dqs_skinning_and_contact_shading_hash".to_string(),
+        case_m8_dqs_skinning_and_contact_shading_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -5343,6 +5347,150 @@ fn case_m8_soft_pad_and_hill_mtu_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministically hashes M8.3b-A pure-`f64` Dual Quaternion Skinning (150 deg forearm twist),
+/// Tier A analytical capsule crease clamping/bulge, soft-pad indentation & lateral annular bulge,
+/// Hill muscle-belly radial bulge, tangent-frame FD normal recomputation, and Layer 4
+/// `ContactShadingConfig` Render IR serde + `ir_hash()` stability.
+fn case_m8_dqs_skinning_and_contact_shading_hash() -> u64 {
+    use scrim_core::glam::{Mat4, Quat};
+    use scrim_render::{
+        CapsuleCreasePair, ContactShadingConfig, Frame, Instance, Material, MuscleBellyDeformSpec,
+        Primitive, SkinInfluence, SoftPadDeformSpec, TierADeformParams, Vertex,
+        skin_vertices_dqs_into,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. 150 deg forearm twist cylinder skinned via DQS + crease + soft-pad + muscle bulge.
+    let rings = 6usize;
+    let segs = 12usize;
+    let r_cyl = 0.045_f32;
+    let height = 0.20_f32;
+    let mut verts = Vec::with_capacity((rings + 1) * segs);
+    let mut infs = Vec::with_capacity((rings + 1) * segs);
+    for r in 0..=rings {
+        let vf = (r as f32) / (rings as f32);
+        let y = vf * height;
+        for s in 0..segs {
+            let ang = std::f32::consts::TAU * (s as f32) / (segs as f32);
+            let (sn, cs) = dmath::sin_cos(ang);
+            verts.push(Vertex::new(
+                [r_cyl * cs, y, r_cyl * sn],
+                [cs, 0.0, sn],
+                [(s as f32) / (segs as f32), vf],
+            ));
+            infs.push(SkinInfluence::from_two(0, 1.0 - vf, 1, vf).unwrap());
+        }
+    }
+    let palette = [
+        Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::IDENTITY, Vec3::ZERO)
+            .to_cols_array(),
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(1.05),
+            quat_from_rotation_y(150.0_f32.to_radians()) * quat_from_rotation_x(0.35),
+            Vec3::new(0.01, 0.0, 0.02),
+        )
+        .to_cols_array(),
+    ];
+    let crease = CapsuleCreasePair {
+        bone_a: 0,
+        bone_b: 1,
+        a_start: Vec3::new(0.0, 0.0, 0.0),
+        a_end: Vec3::new(0.0, 0.09, 0.0),
+        a_radius: 0.045,
+        b_start: Vec3::new(0.0, 0.11, 0.0),
+        b_end: Vec3::new(0.0, 0.20, 0.03),
+        b_radius: 0.045,
+        bend_angle_rad: 1.1,
+        bulge_height: 0.004,
+        crease_band: 0.25,
+        dorsal_dir: Some(Vec3::NEG_Z),
+    };
+    let pad = SoftPadDeformSpec {
+        bone_idx: Some(1),
+        contact_center: Vec3::new(0.0, 0.16, 0.055),
+        prop_normal: Vec3::NEG_Z,
+        palmar_dir: Vec3::Z,
+        indentation: 0.0025,
+        patch_radius: 0.012,
+        bulge_inner_radius: 0.012,
+        bulge_outer_radius: 0.026,
+        peak_radial_bulge: 0.0018,
+        axial_flare: 0.15,
+    };
+    let muscle = MuscleBellyDeformSpec {
+        bone_idx: Some(0),
+        origin: Vec3::new(0.0, 0.01, 0.0),
+        insertion: Vec3::new(0.0, 0.12, 0.0),
+        belly_radius: 0.075,
+        bulge_ratio: 0.22,
+        tension_norm: 0.80,
+        peak_displacement: 0.025,
+    };
+    let mut out = vec![Vertex::new([0.0; 3], [0.0, 1.0, 0.0], [0.0; 2]); verts.len()];
+    skin_vertices_dqs_into(
+        &verts,
+        &infs,
+        &palette,
+        &TierADeformParams {
+            crease_pairs: &[crease],
+            soft_pads: &[pad],
+            muscles: &[muscle],
+            recompute_normals_fd: true,
+        },
+        &mut out,
+    )
+    .unwrap();
+    for v in &out {
+        for c in v.position.into_iter().chain(v.normal).chain(v.uv) {
+            h.write_f32(c);
+        }
+    }
+
+    // 2. Layer 4 ContactShadingConfig Render IR serde & ir_hash stability.
+    let frame = Frame {
+        tick: 77,
+        elapsed_s: 1.25,
+        instances: vec![
+            Instance::new(
+                1,
+                "skin_hand",
+                Primitive::sphere(0.25),
+                Vec3::new(0.0, 0.5, 0.0),
+                Material::matte(0.76, 0.44, 0.36, 0.45)
+                    .with_sss(0.85, 0.65)
+                    .with_contact_shading(ContactShadingConfig {
+                        blanch_intensity: 0.68,
+                        shear_norm: 0.42,
+                        crease_darkening: 0.55,
+                        motion_fold_slope: 0.60,
+                        contact_ao_weight: 0.48,
+                        tension_norm: 0.75,
+                        subcutaneous_contrast: 0.52,
+                        fold_frequency: 20.0,
+                    }),
+            ),
+            Instance::new(
+                2,
+                "prop_cylinder",
+                Primitive::cylinder(0.04, 0.12),
+                Vec3::new(0.0, 0.5, 0.2),
+                Material::metal(0.65, 0.68, 0.72, 0.3),
+            ),
+        ],
+        ..Default::default()
+    };
+    let ir_hex = frame.ir_hash().unwrap();
+    let json_bytes = serde_json::to_vec(&frame).unwrap();
+    let round: Frame = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().unwrap(), ir_hex);
+    h.write_str(&ir_hex);
+    h.write_u64(json_bytes.len() as u64);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -5638,7 +5786,13 @@ mod tests {
             report.cases.get("m8::soft_pad_and_hill_mtu_hash"),
             Some(&0xe64c_8aea_9d24_3772)
         );
-        assert_eq!(report.aggregate_hash, 0x6027_f765_faad_a59f);
+        assert_eq!(
+            report
+                .cases
+                .get("m8::dqs_skinning_and_contact_shading_hash"),
+            Some(&0xaf4d_61a6_199f_4c65)
+        );
+        assert_eq!(report.aggregate_hash, 0xd4d9_9be9_8754_c909);
     }
 
     #[test]

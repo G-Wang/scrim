@@ -140,6 +140,14 @@ a PR is merged.
   "Flexing Computational Muscle: Modeling and Simulation of Musculotendon Dynamics" (*ASME J.
   Biomech. Eng.*, 2013). Zero third-party code was copied.
 
+- **Dual Quaternion Skinning & Simplified Capsule Crease Implicit Skinning** (`crates/scrim-render/src/mesh/skin.rs`):
+  Clean-room deterministic pure-`f64` Rust implementations of published skinning formulations:
+  unit dual quaternion linear blending (DLB) with shortest-hemisphere antipodality alignment from
+  L. Kavan, S. Collins, J. Žára, and C. O'Sullivan, "Geometric Skinning with Approximate Dual
+  Quaternion Blending" (*ACM Transactions on Graphics*, 2008); and simplified closed-form scalar
+  capsule crease clamping & rim bulge inspired by R. Vaillant et al., "Implicit Skinning: Real-Time
+  Skin Deformation with Contact Modeling" (*ACM SIGGRAPH*, 2013). Zero third-party code was copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

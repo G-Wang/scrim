@@ -954,6 +954,114 @@ pub struct Material {
     /// Micro-detail perturbation and distance-roughness folding strength in `[0.0, 2.0]` (default `0.0`).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub micro_detail_strength: f32,
+    /// Opt-in Layer 4 contact-driven skin & tissue shading channels (default all-zero, omitted on wire).
+    #[serde(default, skip_serializing_if = "ContactShadingConfig::is_default")]
+    pub contact_shading: ContactShadingConfig,
+}
+
+const fn default_contact_fold_frequency() -> f32 {
+    16.0
+}
+
+fn is_default_contact_fold_frequency(v: &f32) -> bool {
+    *v == default_contact_fold_frequency()
+}
+
+/// Opt-in Layer 4 contact-driven skin & tissue shading parameters on [`Material`].
+///
+/// Mirrors the plain value structs emitted by Layer 3a (`scrim-anim::retarget::soft_pad`)
+/// with zero Cargo coupling. At its default (all modulation weights `0.0`, `fold_frequency = 16.0`),
+/// the GPU shader skips Layer 4 shading entirely and `Frame::ir_hash` omits the extension block so
+/// non-contact scenes remain bit-identical.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContactShadingConfig {
+    /// Capillary blood-blanching intensity `[0.0, 1.0]` driven by peak Hertz contact pressure.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub blanch_intensity: f32,
+    /// Tangential contact shear loading ratio `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub shear_norm: f32,
+    /// Localized skin-crease darkening weight `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub crease_darkening: f32,
+    /// Relief fold slope modulation `[0.0, 1.0]` driving WGSL `motion_fold_slope`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub motion_fold_slope: f32,
+    /// Contact footprint ambient-occlusion opacity weight `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub contact_ao_weight: f32,
+    /// Normalized subcutaneous tendon/muscle tension `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub tension_norm: f32,
+    /// Subcutaneous specular/normal relief contrast `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub subcutaneous_contrast: f32,
+    /// World-space fold relief frequency in `[1e-3, 256.0]` folds/meter (default `16.0`).
+    #[serde(
+        default = "default_contact_fold_frequency",
+        skip_serializing_if = "is_default_contact_fold_frequency"
+    )]
+    pub fold_frequency: f32,
+}
+
+impl Default for ContactShadingConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl ContactShadingConfig {
+    /// Neutral default configuration (all Layer 4 modulation weights zero; zero GPU/hash overhead).
+    pub const DEFAULT: Self = Self {
+        blanch_intensity: 0.0,
+        shear_norm: 0.0,
+        crease_darkening: 0.0,
+        motion_fold_slope: 0.0,
+        contact_ao_weight: 0.0,
+        tension_norm: 0.0,
+        subcutaneous_contrast: 0.0,
+        fold_frequency: default_contact_fold_frequency(),
+    };
+
+    /// Returns `true` when every field equals [`Self::DEFAULT`].
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.blanch_intensity == 0.0
+            && self.shear_norm == 0.0
+            && self.crease_darkening == 0.0
+            && self.motion_fold_slope == 0.0
+            && self.contact_ao_weight == 0.0
+            && self.tension_norm == 0.0
+            && self.subcutaneous_contrast == 0.0
+            && self.fold_frequency == default_contact_fold_frequency()
+    }
+
+    /// Validates all Layer 4 shading fields, failing with `E-RENDER` on non-finite or out-of-range values.
+    pub fn validate(&self, ctx: &str) -> Result<(), Error> {
+        for (name, val) in [
+            ("blanch_intensity", self.blanch_intensity),
+            ("shear_norm", self.shear_norm),
+            ("crease_darkening", self.crease_darkening),
+            ("motion_fold_slope", self.motion_fold_slope),
+            ("contact_ao_weight", self.contact_ao_weight),
+            ("tension_norm", self.tension_norm),
+            ("subcutaneous_contrast", self.subcutaneous_contrast),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(render_err(format!(
+                    "{ctx}.contact_shading.{name} = {val} must be finite in [0.0, 1.0]"
+                )));
+            }
+        }
+        if !self.fold_frequency.is_finite() || !(1e-3..=256.0).contains(&self.fold_frequency) {
+            return Err(render_err(format!(
+                "{ctx}.contact_shading.fold_frequency = {} must be finite in [1e-3, 256.0]",
+                self.fold_frequency
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Material {
@@ -979,6 +1087,7 @@ impl Default for Material {
             micro_detail_texture: None,
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
+            contact_shading: ContactShadingConfig::DEFAULT,
         }
     }
 }
@@ -1080,6 +1189,13 @@ impl Material {
         self
     }
 
+    /// Sets opt-in Layer 4 contact-driven skin & tissue shading channels.
+    #[must_use]
+    pub const fn with_contact_shading(mut self, config: ContactShadingConfig) -> Self {
+        self.contact_shading = config;
+        self
+    }
+
     /// Returns `true` if any UV-sampled texture channel is bound on this material.
     #[must_use]
     pub const fn has_uv_texture(&self) -> bool {
@@ -1107,6 +1223,12 @@ impl Material {
             || self.micro_detail_strength != 0.0
     }
 
+    /// Returns `true` if any Layer 4 contact shading parameter differs from its default.
+    #[must_use]
+    pub const fn has_contact_shading(&self) -> bool {
+        !self.contact_shading.is_default()
+    }
+
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
@@ -1130,6 +1252,7 @@ impl Material {
             micro_detail_texture: None,
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
+            contact_shading: ContactShadingConfig::DEFAULT,
         }
     }
 
@@ -1167,6 +1290,7 @@ impl Material {
             micro_detail_texture: None,
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
+            contact_shading: ContactShadingConfig::DEFAULT,
         }
     }
 
@@ -1204,6 +1328,7 @@ impl Material {
             micro_detail_texture: None,
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
+            contact_shading: ContactShadingConfig::DEFAULT,
         }
     }
 
@@ -1293,6 +1418,7 @@ impl Material {
                 self.micro_detail_strength
             )));
         }
+        self.contact_shading.validate(ctx)?;
         Ok(())
     }
 }
@@ -3000,6 +3126,22 @@ impl Frame {
                 }
             }
         }
+
+        // Gated M8.3b-A Layer 4 contact shading block (preserves all 26 prior golden digests).
+        if instances.iter().any(|i| i.material.has_contact_shading()) {
+            h.write_str("scrim-render-ir-contact-shading-v1");
+            for inst in instances {
+                let cs = &inst.material.contact_shading;
+                h.write_f32(cs.blanch_intensity);
+                h.write_f32(cs.shear_norm);
+                h.write_f32(cs.crease_darkening);
+                h.write_f32(cs.motion_fold_slope);
+                h.write_f32(cs.contact_ao_weight);
+                h.write_f32(cs.tension_norm);
+                h.write_f32(cs.subcutaneous_contrast);
+                h.write_f32(cs.fold_frequency);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -3060,6 +3202,10 @@ impl Frame {
                 m.insert("sss_curvature".into(), json!(inst.material.sss_curvature));
                 m.insert("fuzz_color".into(), json!(inst.material.fuzz_color));
                 m.insert("fuzz_strength".into(), json!(inst.material.fuzz_strength));
+                m.insert(
+                    "contact_shading".into(),
+                    json!(inst.material.contact_shading),
+                );
                 m.insert("alpha_cutoff".into(), json!(inst.material.alpha_cutoff));
                 m.insert("uv_scale".into(), json!(inst.material.uv_scale));
                 m.insert("uv_offset".into(), json!(inst.material.uv_offset));
