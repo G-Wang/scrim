@@ -516,6 +516,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m6::ui_layout_focus_raster_and_snapshot".to_string(),
         case_m6_ui_layout_focus_raster_and_snapshot(),
     );
+    cases.insert(
+        "m7::pbr_material_ir_hash".to_string(),
+        case_m7_pbr_material_ir_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1915,6 +1919,90 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
     h.write_u32(sheet.height());
     h.write_bytes(sheet.rgba());
 
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 extended PBR material channels (`TextureColorSpace::Srgb`
+/// & `Linear`, normal/metallic-roughness/emissive maps, `alpha_cutoff`), JSON serde
+/// round-trip parity, `ir_hash()` stability, and `to_inspect_json` projection.
+fn case_m7_pbr_material_ir_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{Frame, Instance, Material, Primitive, TextureData};
+
+    let mut h = Fnv1a64::new();
+    let mut frame = Frame {
+        tick: 12,
+        elapsed_s: 0.2,
+        ..Default::default()
+    };
+    frame.textures.insert(
+        10,
+        TextureData::from_rgba_srgb(
+            2,
+            2,
+            [
+                220, 180, 140, 255, 200, 160, 120, 255, 180, 140, 100, 0, 240, 200, 160, 255,
+            ],
+        )
+        .expect("srgb base texture"),
+    );
+    frame.textures.insert(
+        20,
+        TextureData::from_rgba_linear(2, 1, [200, 140, 230, 255, 60, 128, 220, 255])
+            .expect("linear normal texture"),
+    );
+    frame.textures.insert(
+        30,
+        TextureData::from_rgba_linear(1, 2, [0, 180, 40, 255, 0, 64, 240, 255])
+            .expect("linear metallic-roughness texture"),
+    );
+    frame.textures.insert(
+        40,
+        TextureData::from_rgba_srgb(1, 1, [255, 190, 64, 255]).expect("srgb emissive texture"),
+    );
+
+    let full_mat = Material::matte(1.0, 1.0, 1.0, 0.85)
+        .with_base_color_texture(10, [2.0, -1.0], [0.25, 1.0])
+        .with_normal_texture(20, 0.75)
+        .with_metallic_roughness_texture(30)
+        .with_emissive_texture(40, [1.5, 1.0, 0.5])
+        .with_alpha_cutoff(0.5);
+    frame.instances.push(Instance::new(
+        1,
+        "pbr_panel",
+        Primitive::plane(2.0, 2.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        full_mat,
+    ));
+    frame.instances.push(Instance::new(
+        2,
+        "pbr_pillar",
+        Primitive::cube(0.5, 1.2, 0.5),
+        Vec3::new(1.5, 1.2, -1.0),
+        Material::metal(0.8, 0.85, 0.9, 0.35)
+            .with_normal_texture(20, 1.25)
+            .with_uv_transform([3.0, 3.0], [0.0, 0.5]),
+    ));
+
+    let ir_hex = frame.ir_hash().expect("pbr ir_hash");
+    let json_bytes = serde_json::to_vec(&frame).expect("pbr frame serde");
+    let round: Frame = serde_json::from_slice(&json_bytes).expect("pbr frame round-trip");
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().expect("round ir_hash"), ir_hex);
+
+    let inspect = frame.to_inspect_json(160, 90).expect("pbr to_inspect_json");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+    assert_eq!(inspect["texture_count"], 4);
+
+    h.write_str(&ir_hex);
+    h.write_u64(json_bytes.len() as u64);
+    for inst in &frame.instances {
+        h.write_u64(inst.id);
+        h.write_f32(inst.material.normal_scale);
+        if let Some(c) = inst.material.alpha_cutoff {
+            h.write_f32(c);
+        }
+    }
     h.finish()
 }
 
@@ -3598,7 +3686,11 @@ mod tests {
             report.cases.get("m6::ui_layout_focus_raster_and_snapshot"),
             Some(&0x708e_e719_d58b_5a06)
         );
-        assert_eq!(report.aggregate_hash, 0xe74a_671b_c123_ba61);
+        assert_eq!(
+            report.cases.get("m7::pbr_material_ir_hash"),
+            Some(&0x497e_65f4_614b_5237)
+        );
+        assert_eq!(report.aggregate_hash, 0xa4ad_fc7b_c9f8_d1d0);
     }
 
     #[test]

@@ -302,7 +302,7 @@ impl PointLight {
     }
 }
 
-/// Per-image limits for tightly packed RGBA8 sRGB data.
+/// Per-image limits for tightly packed RGBA8 data (`Srgb` or `Linear`).
 pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 /// 64 MiB, including the linear alpha channel.
 pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -313,28 +313,60 @@ pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute limit on a texture scale, offset or sampled source UV. This leaves
 /// headroom for interpolation, affine transforms and the sampler's derivatives.
 pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
-/// Maximum distinct base-color keys used by one frame.
+/// Maximum distinct texture keys referenced across all material slots in one frame.
 pub const MAX_FRAME_TEXTURES: usize = 128;
 /// Maximum total bytes of distinct images used by one frame.
 pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Color-space interpretation for RGBA8 pixels stored in [`TextureData`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureColorSpace {
+    /// sRGB RGB with straight linear alpha (`base_color_texture`, `emissive_texture`).
+    #[default]
+    Srgb,
+    /// Linear RGBA data without gamma decoding (`normal_texture`, `metallic_roughness_texture`).
+    Linear,
+}
+
 /// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
-/// The game is responsible for decoding. RGB is sRGB and alpha is straight, linear.
+/// The game is responsible for decoding. Color maps use [`TextureColorSpace::Srgb`]
+/// (sRGB RGB + straight linear alpha) and data maps use [`TextureColorSpace::Linear`].
 /// Cloning shares storage. Neither validation nor hashing a frame scans the pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureData {
     width: u32,
     height: u32,
+    color_space: TextureColorSpace,
     rgba: std::sync::Arc<[u8]>,
     content_hash: [u64; 2],
     has_alpha: bool,
 }
 
 impl TextureData {
+    /// Creates an sRGB color texture (base color, emissive) from tightly packed RGBA8 pixels.
     pub fn from_rgba_srgb(
         width: u32,
         height: u32,
         rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Srgb)
+    }
+
+    /// Creates a linear data texture (normal map, metallic-roughness map) from tightly packed RGBA8 pixels.
+    pub fn from_rgba_linear(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Linear)
+    }
+
+    fn from_rgba_with_space(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+        color_space: TextureColorSpace,
     ) -> Result<Self, Error> {
         // Reject invalid borrowed lengths before allocating an owned copy.
         // A custom Into implementation can differ, so check the stored bytes too.
@@ -349,6 +381,7 @@ impl TextureData {
         Ok(Self {
             width,
             height,
+            color_space,
             rgba,
             has_alpha,
             content_hash: [a.finish(), b.finish()],
@@ -379,6 +412,9 @@ impl TextureData {
     pub fn height(&self) -> u32 {
         self.height
     }
+    pub fn color_space(&self) -> TextureColorSpace {
+        self.color_space
+    }
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
     }
@@ -388,7 +424,7 @@ impl TextureData {
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
     }
-    /// Two FNV-1a lanes over the pixel bytes. Dimensions are separate cache inputs.
+    /// Two FNV-1a lanes over the pixel bytes. Dimensions and color space are separate cache inputs.
     pub fn content_hash(&self) -> [u64; 2] {
         self.content_hash
     }
@@ -397,10 +433,18 @@ impl TextureData {
 impl Serialize for TextureData {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = s.serialize_struct("TextureData", 3)?;
+        let field_count = if self.color_space == TextureColorSpace::Srgb {
+            3
+        } else {
+            4
+        };
+        let mut fields = s.serialize_struct("TextureData", field_count)?;
         fields.serialize_field("width", &self.width)?;
         fields.serialize_field("height", &self.height)?;
         fields.serialize_field("rgba", self.rgba())?;
+        if self.color_space != TextureColorSpace::Srgb {
+            fields.serialize_field("color_space", &self.color_space)?;
+        }
         fields.end()
     }
 }
@@ -414,9 +458,12 @@ impl<'de> Deserialize<'de> for TextureData {
             height: u32,
             #[serde(deserialize_with = "bounded_rgba")]
             rgba: Vec<u8>,
+            #[serde(default)]
+            color_space: TextureColorSpace,
         }
         let p = Pixels::deserialize(d)?;
-        Self::from_rgba_srgb(p.width, p.height, p.rgba).map_err(serde::de::Error::custom)
+        Self::from_rgba_with_space(p.width, p.height, p.rgba, p.color_space)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -489,6 +536,10 @@ const fn default_uv_scale() -> [f32; 2] {
     [1.; 2]
 }
 
+const fn default_normal_scale() -> f32 {
+    1.0
+}
+
 /// Metallic-roughness PBR surface material (linear RGB colors).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -499,14 +550,31 @@ pub struct Material {
     /// When `> 0.0`, modulates albedo with a world-space XZ checker of this cell
     /// frequency (tiles per meter) for crisp spatial grounding without external textures.
     pub checker_scale: f32,
-    /// Key into [`Frame::textures`]. Samples multiply the linear base color and alpha.
+    /// Key into [`Frame::textures`] (`Srgb`). Samples multiply linear base color and alpha.
     #[serde(default)]
     pub base_color_texture: Option<u64>,
-    /// Repeating, bilinearly sampled UVs are scaled before translation.
+    /// Repeating, bilinearly sampled UVs are scaled before translation (shared across all maps).
     #[serde(default = "default_uv_scale")]
     pub uv_scale: [f32; 2],
     #[serde(default)]
     pub uv_offset: [f32; 2],
+    /// Key into [`Frame::textures`] (`Linear`). glTF 2.0 tangent-space normal map (`+X` right, `+Y` up).
+    #[serde(default)]
+    pub normal_texture: Option<u64>,
+    /// Multiplier on tangent-space X/Y normal map components (finite, `>= 0.0`, default `1.0`).
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    /// Key into [`Frame::textures`] (`Linear`). glTF 2.0 packing: `G` multiplies `roughness`, `B` multiplies `metallic`.
+    #[serde(default)]
+    pub metallic_roughness_texture: Option<u64>,
+    /// Key into [`Frame::textures`] (`Srgb`). Samples multiply linear `emissive`.
+    #[serde(default)]
+    pub emissive_texture: Option<u64>,
+    /// Optional alpha-test cutoff in `[0.0, 1.0]`. When `Some(c)`, fragments with `alpha < c`
+    /// are discarded in both the main opaque pass and the directional shadow pass, and
+    /// surviving fragments render opaque (overriding alpha blending).
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
 }
 
 impl Default for Material {
@@ -520,6 +588,11 @@ impl Default for Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
         }
     }
 }
@@ -544,7 +617,7 @@ pub fn srgb_to_linear_channel(c: f32) -> f32 {
 }
 
 impl Material {
-    /// Sample `mesh_uv * uv_scale + uv_offset` using the keyed image.
+    /// Sample `mesh_uv * uv_scale + uv_offset` using the keyed sRGB base-color image.
     #[must_use]
     pub const fn with_base_color_texture(
         mut self,
@@ -558,6 +631,53 @@ impl Material {
         self
     }
 
+    /// Sets the shared UV scale and offset applied across all material texture maps.
+    #[must_use]
+    pub const fn with_uv_transform(mut self, uv_scale: [f32; 2], uv_offset: [f32; 2]) -> Self {
+        self.uv_scale = uv_scale;
+        self.uv_offset = uv_offset;
+        self
+    }
+
+    /// Binds a linear tangent-space normal map and sets `normal_scale`.
+    #[must_use]
+    pub const fn with_normal_texture(mut self, key: u64, normal_scale: f32) -> Self {
+        self.normal_texture = Some(key);
+        self.normal_scale = normal_scale;
+        self
+    }
+
+    /// Binds a linear glTF metallic-roughness map (`G = roughness`, `B = metallic`).
+    #[must_use]
+    pub const fn with_metallic_roughness_texture(mut self, key: u64) -> Self {
+        self.metallic_roughness_texture = Some(key);
+        self
+    }
+
+    /// Binds an sRGB emissive map and sets the linear `emissive` multiplier.
+    #[must_use]
+    pub const fn with_emissive_texture(mut self, key: u64, emissive: [f32; 3]) -> Self {
+        self.emissive_texture = Some(key);
+        self.emissive = emissive;
+        self
+    }
+
+    /// Enables alpha-cutout masking (`alpha < cutoff` discarded) in both main and shadow passes.
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = Some(cutoff);
+        self
+    }
+
+    /// Returns `true` if any texture channel is bound on this material.
+    #[must_use]
+    pub const fn has_any_texture(&self) -> bool {
+        self.base_color_texture.is_some()
+            || self.normal_texture.is_some()
+            || self.metallic_roughness_texture.is_some()
+            || self.emissive_texture.is_some()
+    }
+
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
@@ -569,6 +689,11 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
         }
     }
 
@@ -594,6 +719,11 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
         }
     }
 
@@ -619,6 +749,11 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
         }
     }
 
@@ -657,6 +792,19 @@ impl Material {
             return Err(render_err(format!(
                 "{ctx}.checker_scale = {} must be finite and >= 0.0",
                 self.checker_scale
+            )));
+        }
+        if !self.normal_scale.is_finite() || self.normal_scale < 0.0 {
+            return Err(render_err(format!(
+                "{ctx}.normal_scale = {} must be finite and >= 0.0",
+                self.normal_scale
+            )));
+        }
+        if let Some(cutoff) = self.alpha_cutoff
+            && (!cutoff.is_finite() || !(0.0..=1.0).contains(&cutoff))
+        {
+            return Err(render_err(format!(
+                "{ctx}.alpha_cutoff = {cutoff} must be finite in [0.0, 1.0]"
             )));
         }
         Ok(())
@@ -1164,9 +1312,9 @@ impl Frame {
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate(i, &self.custom_meshes)?;
-            let Some(key) = inst.material.base_color_texture else {
+            if !inst.material.has_any_texture() {
                 continue;
-            };
+            }
             // Check textured meshes only, once per mesh regardless of key reuse.
             if let Primitive::Custom(name) = &inst.mesh
                 && sampled_meshes.insert(name)
@@ -1179,16 +1327,51 @@ impl Frame {
                     "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
                 )));
             }
-            if used.insert(key) {
+            let slots = [
+                (
+                    "base_color_texture",
+                    inst.material.base_color_texture,
+                    TextureColorSpace::Srgb,
+                ),
+                (
+                    "normal_texture",
+                    inst.material.normal_texture,
+                    TextureColorSpace::Linear,
+                ),
+                (
+                    "metallic_roughness_texture",
+                    inst.material.metallic_roughness_texture,
+                    TextureColorSpace::Linear,
+                ),
+                (
+                    "emissive_texture",
+                    inst.material.emissive_texture,
+                    TextureColorSpace::Srgb,
+                ),
+            ];
+            for (slot_name, opt_key, expected_space) in slots {
+                let Some(key) = opt_key else {
+                    continue;
+                };
                 let tex = self.textures.get(&key).ok_or_else(|| {
-                    render_err(format!("instances[{i}].material.base_color_texture references missing texture key {key}"))
+                    render_err(format!(
+                        "instances[{i}].material.{slot_name} references missing texture key {key}"
+                    ))
                 })?;
-                bytes += tex.byte_size();
-                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                if tex.color_space != expected_space {
                     return Err(render_err(format!(
-                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
-                        used.len()
+                        "instances[{i}].material.{slot_name} expects {expected_space:?} texture, but textures[{key}] is {:?}",
+                        tex.color_space
                     )));
+                }
+                if used.insert(key) {
+                    bytes += tex.byte_size();
+                    if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                        return Err(render_err(format!(
+                            "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                            used.len()
+                        )));
+                    }
                 }
             }
         }
@@ -1609,6 +1792,52 @@ impl Frame {
                 hash_f32_slice(&mut h, &m.uv_offset);
             }
         }
+
+        // Leave both v1 and tex-ext-v1 byte streams intact when no v2 PBR channel
+        // or Linear texture is present.
+        if self
+            .textures
+            .values()
+            .any(|t| t.color_space != TextureColorSpace::Srgb)
+            || instances.iter().any(|i| {
+                let m = &i.material;
+                m.normal_texture.is_some()
+                    || m.normal_scale != default_normal_scale()
+                    || m.metallic_roughness_texture.is_some()
+                    || m.emissive_texture.is_some()
+                    || m.alpha_cutoff.is_some()
+            })
+        {
+            h.write_str("scrim-render-ir-pbr-ext-v2");
+            h.write_u64(self.textures.len() as u64);
+            for (&key, t) in &self.textures {
+                h.write_u64(key);
+                h.write_u8(match t.color_space {
+                    TextureColorSpace::Srgb => 0,
+                    TextureColorSpace::Linear => 1,
+                });
+            }
+            for inst in instances {
+                let m = &inst.material;
+                h.write_bool(m.normal_texture.is_some());
+                if let Some(key) = m.normal_texture {
+                    h.write_u64(key);
+                }
+                h.write_f32(m.normal_scale);
+                h.write_bool(m.metallic_roughness_texture.is_some());
+                if let Some(key) = m.metallic_roughness_texture {
+                    h.write_u64(key);
+                }
+                h.write_bool(m.emissive_texture.is_some());
+                if let Some(key) = m.emissive_texture {
+                    h.write_u64(key);
+                }
+                h.write_bool(m.alpha_cutoff.is_some());
+                if let Some(cutoff) = m.alpha_cutoff {
+                    h.write_f32(cutoff);
+                }
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -1656,6 +1885,7 @@ impl Frame {
             "texture_count":self.textures.len(),
             "textures":self.textures.iter().map(|(key,tex)|json!({
                 "key":key,"width":tex.width,"height":tex.height,"byte_size":tex.byte_size(),
+                "color_space":tex.color_space,
                 "has_alpha":tex.has_alpha,
                 "content_hash":format!("{:016x}{:016x}",tex.content_hash[0],tex.content_hash[1]),
             })).collect::<Vec<_>>(),
@@ -1668,6 +1898,11 @@ impl Frame {
             "instances": projected.iter().zip(&self.instances).map(|(p,inst)| json!({
                 "id": p.id,
                 "base_color_texture": inst.material.base_color_texture,
+                "normal_texture": inst.material.normal_texture,
+                "normal_scale": inst.material.normal_scale,
+                "metallic_roughness_texture": inst.material.metallic_roughness_texture,
+                "emissive_texture": inst.material.emissive_texture,
+                "alpha_cutoff": inst.material.alpha_cutoff,
                 "uv_scale": inst.material.uv_scale,
                 "uv_offset": inst.material.uv_offset,
                 "label": p.label,

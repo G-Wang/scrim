@@ -43,6 +43,12 @@ a PR is merged.
   <https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/>,
   public domain / CC0), implemented directly in WGSL.
 
+- **Screen-Space Derivative Cotangent Frame Normal Mapping** (`crates/scrim-render/src/shader.wgsl`):
+  Tangent-space normal perturbation without precomputed vertex tangents following
+  Christian Schüler ("Followup: Normal Mapping Without Precomputed Tangents",
+  <https://www.thetenthplanet.de/archives/1180>, 2013) and glTF 2.0 §3.9.3 tangent-space
+  conventions, implemented cleanly from published equations in WGSL.
+
 - **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.
