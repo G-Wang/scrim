@@ -1743,6 +1743,7 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
                 range: 10.0,
             }],
             custom_meshes: custom_meshes.clone(),
+            textures: Default::default(),
             instances: vec![
                 Instance::new(
                     1,

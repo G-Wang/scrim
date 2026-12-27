@@ -24,6 +24,33 @@
 //! - [`invariants`]: Machine-checkable [`VisualCheck`] suite (`NotBlank`,
 //!   `MotionDetected`, `SubjectVisible`, `Grounded`, `NoAabbOverlap`) that fails
 //!   loudly on 0 samples or 0 matched entities.
+//!
+//! # Base-color textures
+//!
+//! Decode files in the game. Create a [`TextureData`] once from straight-alpha
+//! RGBA8 (sRGB color, linear alpha) and clone it into [`Frame::textures`] by a
+//! stable numeric key. Cloning shares pixels. The renderer binds only referenced
+//! keys and replaces an upload when dimensions or pixel content change.
+//!
+//! ```
+//! use scrim_render::{Frame, Material, TextureData};
+//! let mut frame = Frame::default();
+//! frame.textures.insert(42,TextureData::from_rgba_srgb(1,1,[176,131,97,255]).unwrap());
+//! let wood=Material::matte(1.,1.,1.,0.7).with_base_color_texture(42, [3.,1.], [0.;2]);
+//! ```
+//!
+//! RGB multiplies linear albedo and alpha multiplies opacity. White albedo
+//! preserves source color. Even a single non-opaque pixel routes the entire
+//! instance through sorted blending without shadow casting or depth writes.
+//! Sampling is bilinear with repeat addressing. The first row maps to V=0,
+//! which runs along the *bottom* of a cube side. To stand an upright image
+//! there use scale `[1., -1.]`, offset `[0., 1.]`. The scale and offset apply
+//! before wrapping. Each component and each textured input UV is bounded by
+//! [`MAX_UV_MAGNITUDE`]. Mipmapping and cutout shadows are outside this slice.
+//!
+//! Existing constructors and serialized frames default to white sampling,
+//! unchanged UVs and an empty registry. When migrating exhaustive `Frame` or
+//! `Material` literals, add `..Default::default()` or spell out the new fields.
 
 #![forbid(unsafe_code)]
 
@@ -56,8 +83,10 @@ pub use invariants::{
 };
 pub use ir::{
     Camera, DirectionalLight, Environment, ExtractFn, Frame, Instance, MAX_CUSTOM_MESHES,
-    MAX_INSTANCES, MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, Material, PointLight, Primitive,
-    ProjectedInstance, SceneExtractor, render_err, srgb_to_linear_channel,
+    MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_POINT_LIGHTS,
+    MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION,
+    MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, PointLight, Primitive, ProjectedInstance,
+    SceneExtractor, TextureData, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, build_capsule, build_cube,
@@ -65,6 +94,7 @@ pub use mesh::{
 };
 #[cfg(feature = "gpu")]
 pub use renderer::{
-    AdapterSummary, BackendPref, MAX_CACHED_PRIMITIVES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION,
-    MIN_SHADOW_SIZE, RenderConfig, Renderer,
+    AdapterSummary, BackendPref, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
+    MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE,
+    RenderConfig, Renderer,
 };

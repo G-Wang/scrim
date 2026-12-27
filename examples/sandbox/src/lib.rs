@@ -356,6 +356,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                 roughness: 0.72,
                 emissive: [0.0, 0.0, 0.0],
                 checker_scale: 0.5,
+                ..Default::default()
             },
         )
         .with_cast_shadow(false),
@@ -458,6 +459,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                 roughness: 0.10,
                 emissive: [0.03, 0.16, 0.26],
                 checker_scale: 0.0,
+                ..Default::default()
             },
         )
         .with_cast_shadow(false),

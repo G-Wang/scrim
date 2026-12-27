@@ -27,8 +27,9 @@ struct InstanceGpu {
     model: mat4x4<f32>,
     normal_mat: mat4x4<f32>,
     albedo: vec4<f32>,   // linear rgba
-    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = 0
+    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = has base texture
     emissive: vec4<f32>, // xyz = linear emissive rgb, w = 0
+    uv_transform: vec4<f32>, // xy = scale, zw = offset
 }
 
 @group(0) @binding(0)
@@ -42,6 +43,12 @@ var shadow_map: texture_depth_2d;
 
 @group(1) @binding(1)
 var shadow_sampler: sampler_comparison;
+
+@group(2) @binding(0)
+var base_color_tex: texture_2d<f32>;
+
+@group(2) @binding(1)
+var base_color_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -167,7 +174,9 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.world_normal = world_n;
-    out.uv = v.uv;
+    // Untextured custom meshes may have arbitrary finite UVs. Keep such
+    // varyings out of interpolation and sampling even for the white fallback.
+    out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr.w > 0.5);
     out.inst_idx = inst_idx;
     return out;
 }
@@ -270,7 +279,10 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let cam_len = length(to_cam);
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(cam_len, 1e-6), cam_len > 1e-6);
 
-    var albedo = inst.albedo.xyz;
+    // A one-pixel white image keeps implicit derivatives in uniform control flow.
+    let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
+    let texel = textureSample(base_color_tex, base_color_sampler, tex_uv);
+    var albedo = inst.albedo.xyz * texel.rgb;
     let checker_scale = inst.pbr.z;
     if checker_scale > 0.0 {
         let cx = floor(in.world_pos.x * checker_scale);
@@ -356,5 +368,5 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
 
     let ldr = encode_target(tonemap_aces(hdr));
-    return vec4<f32>(ldr, inst.albedo.w);
+    return vec4<f32>(ldr, inst.albedo.w * texel.a);
 }
