@@ -64,10 +64,11 @@ pub use ik::{
     solve_two_bone_ik, solve_two_bone_socket_ik, step_spring_bone,
 };
 pub use metrics::{
-    AnimPoseStore, AnnotatedMotionSummary, ContactPhase, ContactSlipReport, EntityPoseState,
-    FootContactAnnotation, FootSide, FrameFootContacts, MAX_POSE_COORD, MAX_POSE_ENTITIES,
-    MAX_POSE_SCALE, MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary, SlipSource,
-    SupportKind, WorstContactEvent,
+    AnimPoseStore, AnnotatedMotionSummary, AttachmentClearanceReport, AttachmentSamplePoint,
+    ContactPhase, ContactSlipReport, EntityPoseState, FootContactAnnotation, FootSide,
+    FrameFootContacts, MAX_POSE_COORD, MAX_POSE_ENTITIES, MAX_POSE_SCALE, MIN_POSE_SCALE,
+    MotionAnalyzer, MotionFrame, MotionSummary, SlipSource, SupportKind, SupportPlane,
+    WorstClearanceEvent, WorstContactEvent,
 };
 pub use retarget::{
     AmbiguousBoneMatch, BoneCapsuleSpec, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide,
