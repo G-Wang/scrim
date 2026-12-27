@@ -29,12 +29,15 @@
 //!   `MotionDetected`, `SubjectVisible`, `Grounded`, `NoAabbOverlap`) that fails
 //!   loudly on 0 samples or 0 matched entities.
 //!
-//! # Base-color textures
+//! # PBR textures and alpha-cutout shadows
 //!
-//! Decode files in the game. Create a [`TextureData`] once from straight-alpha
-//! RGBA8 (sRGB color, linear alpha) and clone it into [`Frame::textures`] by a
-//! stable numeric key. Cloning shares pixels. The renderer binds only referenced
-//! keys and replaces an upload when dimensions or pixel content change.
+//! Decode files in the game. Create a [`TextureData`] once from tightly-packed
+//! RGBA8 pixels — [`TextureData::from_rgba_srgb`] for color maps (`base_color_texture`,
+//! `emissive_texture`) or [`TextureData::from_rgba_linear`] for data maps
+//! (`normal_texture`, `metallic_roughness_texture`) — and clone it into
+//! [`Frame::textures`] by a stable numeric key. Cloning shares pixels. The
+//! renderer binds only referenced keys and replaces an upload when dimensions,
+//! color space, or pixel content change.
 //!
 //! ```
 //! use scrim_render::{Frame, Material, TextureData};
@@ -43,16 +46,22 @@
 //! let wood=Material::matte(1.,1.,1.,0.7).with_base_color_texture(42, [3.,1.], [0.;2]);
 //! ```
 //!
-//! RGB multiplies linear albedo and alpha multiplies opacity. White albedo
-//! preserves source color. Even a single non-opaque pixel routes the entire
-//! instance through sorted blending without shadow casting or depth writes.
+//! Channel conventions follow glTF 2.0:
+//! - `base_color_texture` (sRGB): RGB multiplies linear `albedo`, alpha multiplies opacity.
+//! - `normal_texture` (Linear): tangent-space RGB (`+X` right / `+∇U`, `+Y` up / `-∇V`, `+Z` out) scaled by `normal_scale`.
+//! - `metallic_roughness_texture` (Linear): `G` multiplies `roughness`, `B` multiplies `metallic`.
+//! - `emissive_texture` (sRGB): RGB multiplies linear `emissive` (set non-zero `emissive` to glow).
+//! - `alpha_cutoff: Some(c)`: alpha-tested (`alpha < c` discarded) opaque pass + cutout shadow pass; overrides alpha blending.
+//!
+//! Without `alpha_cutoff`, even a single non-opaque pixel in `base_color_texture`
+//! routes the instance through sorted blending without shadow casting or depth writes.
 //! Sampling is bilinear with repeat addressing. The first row maps to V=0,
 //! which runs along the *bottom* of a cube side. To stand an upright image
 //! there use scale `[1., -1.]`, offset `[0., 1.]`. The scale and offset apply
 //! before wrapping. Each component and each textured input UV is bounded by
-//! [`MAX_UV_MAGNITUDE`]. Mipmapping and cutout shadows are outside this slice.
+//! [`MAX_UV_MAGNITUDE`]. Mipmapping is outside this slice.
 //!
-//! Existing constructors and serialized frames default to white sampling,
+//! Existing constructors and serialized frames default to neutral fallbacks,
 //! unchanged UVs and an empty registry. When migrating exhaustive `Frame` or
 //! `Material` literals, add `..Default::default()` or spell out the new fields.
 
@@ -89,7 +98,7 @@ pub use ir::{
     MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_POINT_LIGHTS,
     MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION,
     MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, PointLight, Primitive, ProjectedInstance,
-    SceneExtractor, TextureData, render_err, srgb_to_linear_channel,
+    SceneExtractor, TextureColorSpace, TextureData, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, LoftOptions, LoftSection, LoftVMode, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH,

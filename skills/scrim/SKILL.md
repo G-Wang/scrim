@@ -410,6 +410,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
                 roughness: 0.82,
                 emissive: [0.0; 3],
                 checker_scale: 0.5,
+                ..Default::default()
             },
         )
         .with_cast_shadow(false),
@@ -435,8 +436,8 @@ pub static VERBS: &[Verb] = scrim_render::render_verbs!(extract_scene);
 ```
 
 **Render IR Essentials:**
-- **Primitives:** `Primitive::cube(hx, hy, hz)`, `Primitive::sphere(r)`, `Primitive::cylinder(r, half_h)`, `Primitive::capsule(r, half_h)`, `Primitive::plane(hx, hz)`, or `Primitive::Custom("name".into())` referencing `frame.custom_meshes.insert("name".into(), MeshData { vertices, indices })` (counter-clockwise outward winding, `Vertex::new(pos, normal, uv)`).
-- **Materials:** `Material::matte(r, g, b, roughness)` / `Material::matte_srgb(r, g, b, roughness)` (linear vs. perceptual sRGB), `Material::metal(r, g, b, roughness)` / `Material::metal_srgb(r, g, b, roughness)`, `Material::emissive(r, g, b, strength)`, or struct literal (translucent when `albedo[3] < 1.0` — rendered back-to-front after opaques with depth write disabled; set `.with_cast_shadow(false)` on floors and glass panels).
+- **Primitives:** `Primitive::cube(hx, hy, hz)`, `Primitive::sphere(r)`, `Primitive::cylinder(r, half_h)`, `Primitive::capsule(r, half_h)`, `Primitive::plane(hx, hz)`, `build_loft(sections, opts)`, or `Primitive::Custom("name".into())` referencing `frame.custom_meshes.insert("name".into(), MeshData { vertices, indices })` (counter-clockwise outward winding, `Vertex::new(pos, normal, uv)`).
+- **Materials & PBR Textures (glTF 2.0):** `Material::matte(r, g, b, roughness)` / `Material::matte_srgb(...)`, `Material::metal(...)` / `Material::metal_srgb(...)`, `Material::emissive(r, g, b, strength)`, or struct literal (`..Default::default()`). Register RGBA8 images in `frame.textures` with strict color spaces: `TextureData::from_rgba_srgb` for `.with_base_color_texture(key, uv_scale, uv_offset)` and `.with_emissive_texture(key, emissive_rgb)`; `TextureData::from_rgba_linear` for `.with_normal_texture(key, normal_scale)` (`+X` right / `+∇U`, `+Y` up / `-∇V`) and `.with_metallic_roughness_texture(key)` (`G = roughness`, `B = metallic`); use `.with_uv_transform(uv_scale, uv_offset)` when binding non-base maps without `base_color_texture`. Set `.with_alpha_cutoff(0.5)` for alpha-tested foliage/grating (opaque depth write + perforated shadows, overriding alpha blending); otherwise `albedo[3] < 1.0` or non-opaque base-color alpha routes to back-to-front translucency without shadow casting.
 - **Label selector matching:** Visual check `<label>` selectors match **exact** instance labels unless they end with a trailing `*` prefix wildcard (`grounded:rover*:0.0` matches `rover_0`, `rover_1`, whereas `grounded:rover:0.0` matches only exact label `"rover"`). Give elevated child attachments distinct prefixes (e.g. `turret_0`, `visor_0`) so `grounded:rover*:0.0` targets only grounded hulls.
 - **CPU-only builds:** `scrim-render` supports `default-features = false` (Render IR, `ir_hash`, projection, PNG/contact-sheet, invariants) and `features = ["cli"]` (`inspect` and `img-diff` without GPU/wgpu); default features are `["gpu", "cli"]`.
 

@@ -19,6 +19,8 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+#[cfg(test)]
+mod pbr_material_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
@@ -134,6 +136,7 @@ struct InstanceGpu {
     pbr: [f32; 4],
     emissive: [f32; 4],
     uv_transform: [f32; 4],
+    pbr_ext: [f32; 4],
 }
 
 struct GpuMesh {
@@ -153,6 +156,7 @@ pub struct Renderer {
     frame_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_mask_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
@@ -184,8 +188,9 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and the base-color sampler use two sampled
-    // textures total, in groups 1 and 2. Neither requires a storage texture.
+    // The comparison sampler and material sampler use five sampled textures
+    // total (shadow + base_color, normal, metallic_roughness, emissive) in
+    // groups 1 and 2. Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -456,6 +461,55 @@ impl Renderer {
         });
 
         let textures = texture::TextureCache::new(&device, &queue);
+        let shadow_mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scrim-shadow-mask-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shadow_mask.wgsl").into()),
+        });
+        let shadow_mask_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-shadow-mask-layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&textures.layout)],
+            immediate_size: 0,
+        });
+        let shadow_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-shadow-mask-pipeline"),
+            layout: Some(&shadow_mask_pl),
+            vertex: wgpu::VertexState {
+                module: &shadow_mask_shader,
+                entry_point: Some("vs_shadow_mask"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_mask_shader,
+                entry_point: Some("fs_shadow_mask"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-main-layout"),
             bind_group_layouts: &[Some(&frame_bgl), Some(&shadow_bgl), Some(&textures.layout)],
@@ -640,6 +694,7 @@ impl Renderer {
             frame_bgl,
             shadow_bind_group,
             shadow_pipeline,
+            shadow_mask_pipeline,
             sky_pipeline,
             opaque_pipeline,
             translucent_pipeline,
@@ -827,6 +882,7 @@ impl Renderer {
             key: String,
             is_custom: bool,
             cast_shadow: bool,
+            alpha_masked: bool,
             translucent: bool,
         }
         let mut draw_items: Vec<DrawItem> = Vec::with_capacity(instances.len());
@@ -841,6 +897,7 @@ impl Renderer {
                 pending.insert(key.clone(), gpu);
             }
             let translucent = texture::translucent(frame, &inst.material);
+            let alpha_masked = inst.material.alpha_cutoff.is_some();
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
@@ -855,17 +912,27 @@ impl Renderer {
                     inst.material.metallic,
                     inst.material.roughness,
                     inst.material.checker_scale,
-                    if inst.material.base_color_texture.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    },
+                    0.0,
                 ],
                 emissive: [
                     inst.material.emissive[0],
                     inst.material.emissive[1],
                     inst.material.emissive[2],
                     0.0,
+                ],
+                pbr_ext: [
+                    inst.material.normal_scale,
+                    inst.material.alpha_cutoff.unwrap_or(-1.0),
+                    if inst.material.normal_texture.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if inst.material.has_any_texture() {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ],
             });
             draw_items.push(DrawItem {
@@ -876,6 +943,7 @@ impl Renderer {
                 },
                 is_custom,
                 cast_shadow: inst.cast_shadow && !translucent,
+                alpha_masked,
                 translucent,
             });
         }
@@ -969,7 +1037,7 @@ impl Renderer {
                     label: Some("scrim-render-encoder"),
                 });
 
-            // Pass 0: Shadow depth map (opaque shadow casters only)
+            // Pass 0: Shadow depth map (opaque + alpha-cutout shadow casters)
             if view == 0 {
                 #[cfg(test)]
                 {
@@ -991,16 +1059,42 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 if frame.sun.casts_shadow {
+                    let mut has_masked_casters = false;
                     pass.set_pipeline(&self.shadow_pipeline);
                     pass.set_bind_group(0, &frame_bg, &[]);
                     for item in &draw_items {
                         if !item.cast_shadow {
                             continue;
                         }
+                        if item.alpha_masked {
+                            has_masked_casters = true;
+                            continue;
+                        }
                         if let Some(m) = lookup_mesh(item) {
                             pass.set_vertex_buffer(0, m.vb.slice(..));
                             pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                             pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                        }
+                    }
+                    if has_masked_casters {
+                        let mut bound = None;
+                        pass.set_pipeline(&self.shadow_mask_pipeline);
+                        pass.set_bind_group(0, &frame_bg, &[]);
+                        for item in &draw_items {
+                            if !item.cast_shadow || !item.alpha_masked {
+                                continue;
+                            }
+                            if let Some(m) = lookup_mesh(item) {
+                                let mat_key =
+                                    texture::material_key(&instances[item.idx as usize].material);
+                                if bound != Some(mat_key) {
+                                    pass.set_bind_group(1, self.textures.group(mat_key), &[]);
+                                    bound = Some(mat_key);
+                                }
+                                pass.set_vertex_buffer(0, m.vb.slice(..));
+                                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                            }
                         }
                     }
                 }
@@ -1038,10 +1132,10 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
 
                 // Both PBR pipelines share the same layout. Bind once per run of
-                // equal images without reordering opaque draws or alpha blending.
+                // equal texture tuples without reordering opaque draws or alpha blending.
                 let mut bound = None;
                 let mut bind_material = |pass: &mut wgpu::RenderPass<'_>, idx: u32| {
-                    let key = instances[idx as usize].material.base_color_texture;
+                    let key = texture::material_key(&instances[idx as usize].material);
                     if bound != Some(key) {
                         pass.set_bind_group(2, self.textures.group(key), &[]);
                         bound = Some(key);
@@ -1504,7 +1598,7 @@ mod tests {
             );
             assert!(required.max_bind_groups >= 3);
             assert!(required.max_uniform_buffers_per_shader_stage >= 1);
-            assert!(required.max_sampled_textures_per_shader_stage >= 2);
+            assert!(required.max_sampled_textures_per_shader_stage >= 5);
             assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);
