@@ -36,11 +36,16 @@ fn fs_cue(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if cue.params.z > 0.0 && separation(s, d) <= cue.params.z {
         discard;
     }
+    // Hardware blends linear RGB on *UnormSrgb attachments. Plain
+    // *Unorm attachments already hold sRGB-encoded scene colors, so
+    // encode the tint first and blend in that same space.
     let rgb = cue.tint.rgb;
     if cue.params.w > 0.5 {
         return cue.tint;
     }
-    let encoded = select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+    // select evaluates both paths, including the power at black.
+    let curved = pow(max(rgb, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4));
+    let encoded = select(1.055 * curved - 0.055,
                          rgb * 12.92, rgb <= vec3<f32>(0.0031308));
     return vec4<f32>(encoded, cue.tint.a);
 }

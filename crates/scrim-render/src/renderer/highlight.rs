@@ -117,15 +117,23 @@ impl Renderer {
                 }),
             });
         }
-        if skin && self.highlight.as_ref().is_some_and(|h| h.skinned.is_none()) {
-            // The selected item has already passed palette validation and upload.
-            let pipe = self.silhouette_pipeline(Some(&self.skin.as_ref().unwrap().bgl));
-            self.highlight.as_mut().unwrap().skinned = Some(pipe);
-        }
-        let h = self.highlight.as_mut().unwrap();
-        if (h.selected.texture().width(), h.selected.texture().height()) != (cfg.width, cfg.height)
+        let skinned = if skin
+            && let Some(skin_state) = self.skin.as_ref()
+            && self.highlight.as_ref().is_some_and(|h| h.skinned.is_none())
         {
-            h.selected = make_sampleable_depth(&self.device, cfg.width, cfg.height);
+            Some(self.silhouette_pipeline(Some(&skin_state.bgl)))
+        } else {
+            None
+        };
+        if let Some(h) = self.highlight.as_mut() {
+            if let Some(pipe) = skinned {
+                h.skinned = Some(pipe);
+            }
+            if (h.selected.texture().width(), h.selected.texture().height())
+                != (cfg.width, cfg.height)
+            {
+                h.selected = make_sampleable_depth(&self.device, cfg.width, cfg.height);
+            }
         }
     }
 }

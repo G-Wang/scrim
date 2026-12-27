@@ -2312,11 +2312,17 @@ impl PostFxConfig {
 #[serde(deny_unknown_fields)]
 pub struct OccludedHighlightConfig {
     /// One to 64 distinct instance IDs. Matching happens after view isolation.
+    /// The IR hash preserves the list order. Sort IDs before submitting if
+    /// differently ordered selections should produce the same hash.
     #[serde(deserialize_with = "bounded_highlight_ids")]
     pub ids: Vec<u64>,
     /// Linear display RGB in [0, 1], applied after post-processing.
     pub color: [f32; 3],
     /// Fraction of the highlight color blended over the image, in [0, 1].
+    /// The hardware blends in linear light on `*UnormSrgb` targets and
+    /// in sRGB-encoded space on `*Unorm` targets (including headless
+    /// `Rgba8Unorm`). Half green over black gives green byte 188 or 128,
+    /// respectively. The destination alpha is preserved.
     pub opacity: f32,
     /// Minimum separation in view-space metres. Must be finite and nonnegative.
     pub depth_threshold: f32,

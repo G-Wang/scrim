@@ -190,6 +190,49 @@ fn check_skin_and_cutouts(r: &mut Renderer) {
 }
 
 #[test]
+fn highlight_cold_resized_unorm_host_blends_encoded_bytes_and_preserves_alpha() {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (device, queue, mut r) = post_fx_tests::host_device(format, 103, 83);
+    let (host, view) = post_fx_tests::make_target(&device, format, 97, 91);
+    let pixel = || {
+        post_fx_tests::readback_texture(&device, &queue, &host, 97, 91, format)
+            .pixel(48, 45)
+            .unwrap()
+    };
+    let mut f = stack();
+    f.occluded_highlight = Some(OccludedHighlightConfig {
+        opacity: 0.5,
+        color: [0., 0.5, 1.],
+        ..cue(&[2])
+    });
+    assert!(r.highlight.is_none());
+    assert!(
+        !r.depth_view
+            .texture()
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    );
+    r.render_to_view(&f, &view, 97, 91).unwrap();
+    let mixed = pixel();
+    let depth = r.depth_view.texture();
+    assert!(depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+    assert_eq!((depth.width(), depth.height()), (97, 91));
+
+    f.occluded_highlight = None;
+    r.render_to_view(&f, &view, 97, 91).unwrap();
+    let base = pixel();
+    assert_eq!(base[3], mixed[3]);
+    // The linear tint encodes to [0, 188, 255] before hardware blending.
+    for (channel, tint) in [0., 188., 255.].into_iter().enumerate() {
+        let expected = (f32::from(base[channel]) + tint) * 0.5;
+        assert!(
+            (f32::from(mixed[channel]) - expected).abs() <= 1.5,
+            "base={base:?} mixed={mixed:?} channel={channel}"
+        );
+    }
+}
+
+#[test]
 fn highlight_srgb_host_blends_in_linear_light_and_skips_blended_geometry() {
     let (device, queue, mut r) =
         post_fx_tests::host_device(wgpu::TextureFormat::Bgra8UnormSrgb, 97, 97);
