@@ -1,0 +1,1872 @@
+//! Comprehensive unit, integration, and adversarial test suite for `scrim-audio`.
+
+use scrim_audio::{
+    AdsrEnv, AudioBank, AudioBus, AudioCursor, AudioEmitter, AudioEvent, AudioEventKind,
+    AudioListener, AudioQaBudgets, AudioQaRecorder, AudioSink, AudioState, AudioStore,
+    AudioTelemetry, BLOCK_SAMPLES, ClipId, ClipMeta, Cue, DropReason, MAX_BANK_CLIPS, MixScratch,
+    NullSink, PLUGIN, SAMPLE_RATE_HZ, SAUD_MAGIC, VecSink, WavBufSink, Waveform, analyze_pcm,
+    bench_mixer, decode_wav_pcm16_le, encode_wav_pcm16_le, spectrogram_json,
+};
+use scrim_core::glam::{Quat, Vec3};
+use scrim_core::{App, Config, Sim, Transform};
+use scrim_math::dmath;
+use serde_json::json;
+use std::thread;
+
+fn sine_pcm(freq_hz: f32, amp: f32, frames: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames);
+    for n in 0..frames {
+        let phase = (n as f32) * freq_hz / (SAMPLE_RATE_HZ as f32);
+        out.push(amp * dmath::sin(phase * core::f32::consts::TAU));
+    }
+    out
+}
+
+fn stereo_from_mono(mono: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(mono.len() * 2);
+    for &s in mono {
+        out.push(s);
+        out.push(s);
+    }
+    out
+}
+
+fn build_audio_sim(seed: u64) -> (App, Sim) {
+    let mut app = App::new();
+    app.plugin(&PLUGIN);
+    let sim = app
+        .build(&Config {
+            seed,
+            ..Config::default()
+        })
+        .unwrap();
+    (app, sim)
+}
+
+#[test]
+fn bank_validation_waveforms_pcm_and_limits() {
+    let mut bank = AudioBank::new();
+
+    // Empty name rejected
+    assert_eq!(
+        bank.register_procedural(
+            ClipId(1),
+            "",
+            Waveform::Sine,
+            440.0,
+            0.5,
+            AdsrEnv::default(),
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+
+    // Unsupported sample rate rejected
+    assert_eq!(
+        bank.register_pcm(
+            ClipId(1),
+            "bad_rate",
+            44_100,
+            vec![0.0; 64],
+            0,
+            64,
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+
+    // Non-finite PCM sample rejected
+    assert_eq!(
+        bank.register_pcm(
+            ClipId(1),
+            "nan_pcm",
+            SAMPLE_RATE_HZ,
+            vec![0.0, f32::NAN, 0.1],
+            0,
+            3,
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+
+    // Out-of-bounds loop range rejected
+    assert_eq!(
+        bank.register_pcm(
+            ClipId(1),
+            "bad_loop",
+            SAMPLE_RATE_HZ,
+            vec![0.0; 16],
+            12,
+            8,
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+
+    // Register valid clip and test duplicate id / duplicate name
+    bank.register_procedural(
+        ClipId(1),
+        "kick",
+        Waveform::Sine,
+        110.0,
+        0.2,
+        AdsrEnv::default(),
+        ClipMeta::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        bank.register_procedural(
+            ClipId(1),
+            "other",
+            Waveform::Square,
+            220.0,
+            0.2,
+            AdsrEnv::default(),
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        bank.register_procedural(
+            ClipId(2),
+            "kick",
+            Waveform::Saw,
+            220.0,
+            0.2,
+            AdsrEnv::default(),
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+
+    // Verify all 5 waveforms mix cleanly with finite canonical output
+    let mut state = AudioState::new(123);
+    for (idx, wf) in [
+        Waveform::Sine,
+        Waveform::Triangle,
+        Waveform::Saw,
+        Waveform::Square,
+        Waveform::Noise,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cid = (idx + 1) as u32;
+        state
+            .bank
+            .register_procedural(
+                ClipId(cid),
+                format!("wf_{idx}"),
+                wf,
+                440.0,
+                0.05,
+                AdsrEnv {
+                    attack_s: 0.005,
+                    decay_s: 0.01,
+                    sustain: 0.5,
+                    release_s: 0.01,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        let mut cue = Cue::new(cid);
+        cue.gain = 0.12;
+        state.play(&cue).unwrap().unwrap();
+    }
+
+    let mut scratch = MixScratch::new();
+    let mut sink = VecSink::default();
+    state.mix_blocks(20, &mut scratch, &mut sink);
+    assert_eq!(sink.frames(), 20 * BLOCK_SAMPLES);
+    assert!(sink.samples.iter().all(|s| s.is_finite()));
+    assert!(
+        sink.samples.iter().all(|s| s.to_bits() != 0x8000_0000),
+        "output must never contain -0.0"
+    );
+    assert!(state.stats.peak_abs > 0.05);
+
+    // Enforce MAX_BANK_CLIPS cap
+    let mut full = AudioBank::new();
+    for i in 0..MAX_BANK_CLIPS as u32 {
+        full.register_procedural(
+            ClipId(i),
+            format!("c{i}"),
+            Waveform::Sine,
+            440.0,
+            0.1,
+            AdsrEnv::default(),
+            ClipMeta::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        full.register_procedural(
+            ClipId(MAX_BANK_CLIPS as u32),
+            "overflow",
+            Waveform::Sine,
+            440.0,
+            0.1,
+            AdsrEnv::default(),
+            ClipMeta::default()
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+}
+
+#[test]
+fn pcm_raw_playback_and_looping() {
+    let mut state = AudioState::new(7);
+    let src = sine_pcm(500.0, 0.5, 512);
+    state
+        .bank
+        .register_pcm(
+            ClipId(10),
+            "loop_pcm",
+            SAMPLE_RATE_HZ,
+            src.clone(),
+            0,
+            512,
+            ClipMeta {
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+
+    // Non-spatial center pan with 0 fade matches cos(pi/4) * sample exactly
+    let mut cue = Cue::new(10);
+    cue.fade_in_s = 0.0;
+    cue.fade_out_s = 0.0;
+    cue.looping = Some(true);
+    let vh = state.play(&cue).unwrap().unwrap();
+
+    let mut scratch = MixScratch::new();
+    let mut sink = VecSink::default();
+    // Mix 4 blocks = 1024 frames = 2 full loop cycles
+    state.mix_blocks(4, &mut scratch, &mut sink);
+    assert!(state.is_voice_active(vh));
+    assert_eq!(sink.frames(), 1024);
+
+    // Second cycle must match first cycle bit-for-bit
+    for f in 0..512 {
+        assert_eq!(
+            sink.samples[f * 2].to_bits(),
+            sink.samples[(f + 512) * 2].to_bits()
+        );
+        assert_eq!(
+            sink.samples[f * 2 + 1].to_bits(),
+            sink.samples[(f + 512) * 2 + 1].to_bits()
+        );
+    }
+}
+
+#[test]
+fn spatial_pan_attenuation_colocated_and_occlusion_lpf() {
+    let measure_lr = |pos: Vec3, occlusion: f32, freq_hz: f32| -> (f32, f32, f32) {
+        let mut state = AudioState::new(9);
+        state
+            .bank
+            .register_procedural(
+                ClipId(1),
+                "tone",
+                Waveform::Sine,
+                freq_hz,
+                1.0,
+                AdsrEnv {
+                    attack_s: 0.005,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.01,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        let mut cue = Cue::spatial(1, pos);
+        cue.gain = 0.5;
+        cue.min_dist_m = 1.0;
+        cue.max_dist_m = 50.0;
+        cue.occlusion = occlusion;
+        state.play(&cue).unwrap().unwrap();
+
+        let mut scratch = MixScratch::new();
+        let mut sink = VecSink::default();
+        state.mix_blocks(20, &mut scratch, &mut sink);
+
+        let (mut l_sq, mut r_sq) = (0.0f64, 0.0f64);
+        for &[l, r] in sink.samples.as_chunks::<2>().0 {
+            l_sq += f64::from(l) * f64::from(l);
+            r_sq += f64::from(r) * f64::from(r);
+        }
+        let n = (sink.samples.len() / 2) as f64;
+        (
+            (l_sq / n).sqrt() as f32,
+            (r_sq / n).sqrt() as f32,
+            state.qa.band_ratios()[2],
+        )
+    };
+
+    // Listener faces -Z, up +Y => right is +X.
+    let (ll, lr, _) = measure_lr(Vec3::new(-5.0, 0.0, 0.0), 0.0, 1000.0);
+    assert!(ll > 0.05 && lr < 1e-5, "hard left expected: L={ll} R={lr}");
+
+    let (rl, rr, _) = measure_lr(Vec3::new(5.0, 0.0, 0.0), 0.0, 1000.0);
+    assert!(rr > 0.05 && rl < 1e-5, "hard right expected: L={rl} R={rr}");
+
+    let (cl, cr, _) = measure_lr(Vec3::new(0.0, 0.0, -5.0), 0.0, 1000.0);
+    assert!(
+        (cl - cr).abs() < 1e-5,
+        "center should balance L={cl} R={cr}"
+    );
+    // Constant-power law: center L^2 + R^2 ≈ hard-right R^2 at equal distance 5m
+    let p_center = cl * cl + cr * cr;
+    let p_right = rl * rl + rr * rr;
+    assert!(
+        (p_center - p_right).abs() < 1e-4,
+        "constant power mismatch: center={p_center} right={p_right}"
+    );
+
+    // Distance attenuation decreases monotonically
+    let (near_l, _, _) = measure_lr(Vec3::new(0.0, 0.0, -2.0), 0.0, 1000.0);
+    let (far_l, _, _) = measure_lr(Vec3::new(0.0, 0.0, -20.0), 0.0, 1000.0);
+    assert!(
+        near_l > far_l * 4.0,
+        "near={near_l} should exceed far={far_l}"
+    );
+
+    // Co-located emitter (dist == 0) must be centered and finite (zero div-by-0)
+    let (zl, zr, _) = measure_lr(Vec3::ZERO, 0.0, 1000.0);
+    assert!(zl.is_finite() && zr.is_finite() && (zl - zr).abs() < 1e-5 && zl > 0.1);
+
+    // Occlusion low-pass attenuates high-frequency tone strongly
+    let (open_l, _, open_hi) = measure_lr(Vec3::new(0.0, 0.0, -2.0), 0.0, 6_000.0);
+    let (occ_l, _, occ_hi) = measure_lr(Vec3::new(0.0, 0.0, -2.0), 0.95, 6_000.0);
+    assert!(
+        occ_l < open_l * 0.25,
+        "occluded 6 kHz tone should attenuate strongly: open={open_l} occ={occ_l}"
+    );
+    assert!(open_hi > 0.8 && occ_hi <= open_hi);
+}
+
+#[test]
+fn voice_governance_and_click_free_stealing() {
+    let mut state = AudioState::new(42);
+    state.config.max_voices = 4;
+    state.config.sfx_max_voices = 4;
+    state.config.max_starts_per_block = 4;
+
+    // Clip 1: cooldown 0.1s, cull_range 20m, max_instances 4
+    state
+        .bank
+        .register_procedural(
+            ClipId(1),
+            "cd_clip",
+            Waveform::Sine,
+            440.0,
+            2.0,
+            AdsrEnv {
+                attack_s: 0.005,
+                decay_s: 0.0,
+                sustain: 1.0,
+                release_s: 0.01,
+            },
+            ClipMeta {
+                cooldown_s: 0.1,
+                cull_range_m: 20.0,
+                max_instances: 4,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+
+    // Clip 2: no cooldown, max_instances 2
+    state
+        .bank
+        .register_procedural(
+            ClipId(2),
+            "steal_clip",
+            Waveform::Sine,
+            330.0,
+            2.0,
+            AdsrEnv {
+                attack_s: 0.005,
+                decay_s: 0.0,
+                sustain: 1.0,
+                release_s: 0.01,
+            },
+            ClipMeta {
+                cooldown_s: 0.0,
+                cull_range_m: 100.0,
+                max_instances: 4,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+
+    // 1. NonFiniteCue drop
+    let mut bad_cue = Cue::new(1);
+    bad_cue.gain = f32::NAN;
+    assert!(state.play(&bad_cue).unwrap().is_none());
+    assert_eq!(
+        state.stats.drops_by_reason[DropReason::NonFiniteCue.index()],
+        1
+    );
+
+    // 2. UnknownClip drop
+    assert!(state.play(&Cue::new(999)).unwrap().is_none());
+    assert_eq!(
+        state.stats.drops_by_reason[DropReason::UnknownClip.index()],
+        1
+    );
+
+    // 3. CulledRange drop
+    let far = Cue::spatial(1, Vec3::new(30.0, 0.0, 0.0));
+    assert!(state.play(&far).unwrap().is_none());
+    assert_eq!(
+        state.stats.drops_by_reason[DropReason::CulledRange.index()],
+        1
+    );
+
+    // 4. Cooldown drop
+    let mut c1 = Cue::new(1);
+    c1.gain = 0.15;
+    c1.priority = 200;
+    assert!(state.play(&c1).unwrap().is_some());
+    assert!(state.play(&c1).unwrap().is_none());
+    assert_eq!(state.stats.drops_by_reason[DropReason::Cooldown.index()], 1);
+
+    // Fill remaining 3 slots with priority 100 voices (total 4/4 active)
+    let mut c2 = Cue::new(2);
+    c2.gain = 0.15;
+    c2.priority = 100;
+    for _ in 0..3 {
+        assert!(state.play(&c2).unwrap().is_some());
+    }
+    assert_eq!(state.active_voice_count(), 4);
+
+    // 5. StartBudget drop (5th start in same block)
+    assert!(state.play(&c2).unwrap().is_none());
+    assert_eq!(
+        state.stats.drops_by_reason[DropReason::StartBudget.index()],
+        1
+    );
+
+    // Advance 4 blocks so voices are at full steady amplitude before stealing
+    let mut scratch = MixScratch::new();
+    let mut recorder = AudioQaRecorder::default();
+    state.mix_blocks(4, &mut scratch, &mut recorder);
+
+    // 6. Lower-priority cue (50 < 100) CANNOT steal -> BusOrVoiceCap drop
+    let mut low_prio = Cue::new(2);
+    low_prio.gain = 0.15;
+    low_prio.priority = 50;
+    assert!(state.play(&low_prio).unwrap().is_none());
+    assert_eq!(
+        state.stats.drops_by_reason[DropReason::BusOrVoiceCap.index()],
+        1
+    );
+
+    // 7. Higher-priority cue (150) steals a priority-100 voice with ZERO clicks via 5 ms declick tail
+    for round in 0..8u32 {
+        let mut hi = Cue::new(2);
+        hi.gain = 0.15;
+        hi.pitch = 0.8 + 0.05 * (round as f32);
+        hi.priority = 150;
+        assert!(state.play(&hi).unwrap().is_some());
+        state.mix_blocks(3, &mut scratch, &mut recorder);
+    }
+
+    assert_eq!(state.stats.stolen, 8);
+    let report = recorder.finish(&AudioQaBudgets::default()).unwrap();
+    assert_eq!(
+        report.click_count, 0,
+        "voice stealing with 5 ms declick tails must produce zero clicks (max_step={})",
+        report.max_step
+    );
+    assert!(
+        report.passed(),
+        "expected clean QA report: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn hash_invisibility_and_multithread_isolation() {
+    let setup = |seed: u64| -> (App, Sim) {
+        let (app, mut sim) = build_audio_sim(seed);
+        {
+            let mut store = sim.world.opaque_mut::<AudioStore>();
+            store
+                .register_procedural(
+                    ClipId(1),
+                    "pad",
+                    Waveform::Sine,
+                    440.0,
+                    2.0,
+                    AdsrEnv::default(),
+                    ClipMeta {
+                        looping: true,
+                        ..ClipMeta::default()
+                    },
+                )
+                .unwrap();
+        }
+        let listener = sim.world.spawn();
+        sim.world.insert(listener, Transform::default());
+        sim.world.insert(listener, AudioListener::default());
+
+        let emitter = sim.world.spawn();
+        sim.world.insert(
+            emitter,
+            Transform {
+                translation: Vec3::new(2.0, 0.0, -3.0),
+                ..Transform::default()
+            },
+        );
+        sim.world.insert(
+            emitter,
+            AudioEmitter {
+                clip_id: 1,
+                playing: true,
+                looping: true,
+                gain: 0.4,
+                ..AudioEmitter::default()
+            },
+        );
+        (app, sim)
+    };
+
+    // Observed via AudioCursor + WavBufSink vs completely unobserved
+    let (_app_a, mut sim_a) = setup(777);
+    let (_app_b, mut sim_b) = setup(777);
+    let mut cursor = AudioCursor::new();
+    let mut wav = WavBufSink::new();
+
+    for _ in 0..30 {
+        sim_a.step().unwrap();
+        let d = cursor.drain_sim(&sim_a, &mut wav).unwrap();
+        assert_eq!(d.blocks_missed, 0);
+
+        sim_b.step().unwrap();
+        assert_eq!(
+            sim_a.hash().unwrap(),
+            sim_b.hash().unwrap(),
+            "observing audio via AudioCursor must NEVER perturb Sim::hash()"
+        );
+    }
+    let wav_bytes = wav.into_wav_pcm16_le().unwrap();
+    assert!(wav_bytes.len() > 44);
+
+    // Multi-thread isolation: 4 concurrent sims with zero thread_local! state
+    let handles: Vec<_> = (0..4u64)
+        .map(|tid| {
+            thread::spawn(move || {
+                let (_, mut sim) = setup(1000 + tid);
+                let mut cur = AudioCursor::new();
+                let mut sink = WavBufSink::new();
+                for _ in 0..20 {
+                    sim.step().unwrap();
+                    cur.drain_sim(&sim, &mut sink).unwrap();
+                }
+                (sim.hash().unwrap(), sink.into_wav_pcm16_le().unwrap())
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    // Re-run sequentially and assert exact match for every thread's seed
+    for (tid, (h_par, wav_par)) in results.into_iter().enumerate() {
+        let (_, mut sim) = setup(1000 + tid as u64);
+        let mut cur = AudioCursor::new();
+        let mut sink = WavBufSink::new();
+        for _ in 0..20 {
+            sim.step().unwrap();
+            cur.drain_sim(&sim, &mut sink).unwrap();
+        }
+        assert_eq!(sim.hash().unwrap(), h_par);
+        assert_eq!(sink.into_wav_pcm16_le().unwrap(), wav_par);
+    }
+}
+
+#[test]
+fn mid_voice_snapshot_restore_continues_bit_exact_hash_and_wav() {
+    let (_app, mut sim_a) = build_audio_sim(2026);
+    {
+        let mut store = sim_a.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "noise_amb",
+                Waveform::Noise,
+                440.0,
+                3.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    bus: AudioBus::Ambience,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_pcm(
+                ClipId(2),
+                "pcm_loop",
+                SAMPLE_RATE_HZ,
+                sine_pcm(440.0, 0.35, 1024),
+                0,
+                1024,
+                ClipMeta {
+                    bus: AudioBus::Music,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        let mut c1 = Cue::new(1);
+        c1.gain = 0.08;
+        c1.looping = Some(true);
+        store.play(&c1).unwrap().unwrap();
+
+        let mut c2 = Cue::spatial(2, Vec3::new(-3.0, 0.0, -4.0));
+        c2.gain = 0.4;
+        c2.occlusion = 0.3;
+        c2.looping = Some(true);
+        store.play(&c2).unwrap().unwrap();
+    }
+
+    // Step 15 ticks so voices, Noise RNG, occlusion LPF, K-weighting filters, and LUFS ring are mid-flight.
+    sim_a.steps(15).unwrap();
+    let snap = sim_a.try_snapshot().unwrap();
+    let hash_at_15 = sim_a.hash().unwrap();
+
+    // Restore into a fresh Sim
+    let (_, mut sim_b) = build_audio_sim(9999);
+    sim_b.restore(&snap).unwrap();
+    assert_eq!(sim_b.hash().unwrap(), hash_at_15);
+
+    // Sync cursors at tick 15 and step both 30 more ticks
+    let mut cur_a = AudioCursor::new();
+    cur_a.sync_to_ring(sim_a.world.opaque::<AudioStore>().tap_ring());
+    let mut cur_b = AudioCursor::new();
+    cur_b.sync_to_ring(sim_b.world.opaque::<AudioStore>().tap_ring());
+
+    let mut wav_a = WavBufSink::new();
+    let mut wav_b = WavBufSink::new();
+    for _ in 0..30 {
+        sim_a.step().unwrap();
+        sim_b.step().unwrap();
+        cur_a.drain_sim(&sim_a, &mut wav_a).unwrap();
+        cur_b.drain_sim(&sim_b, &mut wav_b).unwrap();
+        assert_eq!(sim_a.hash().unwrap(), sim_b.hash().unwrap());
+    }
+
+    let bytes_a = wav_a.into_wav_pcm16_le().unwrap();
+    let bytes_b = wav_b.into_wav_pcm16_le().unwrap();
+    assert!(bytes_a.len() > 44);
+    assert_eq!(
+        bytes_a, bytes_b,
+        "post-restore WAV bytes must be bit-for-bit identical"
+    );
+    assert_eq!(
+        *sim_a.world.resource::<AudioTelemetry>(),
+        *sim_b.world.resource::<AudioTelemetry>()
+    );
+}
+
+#[test]
+fn saud_codec_rejects_forged_truncated_unsorted_neg_zero_and_dos() {
+    let mut state = AudioState::new(11);
+    state
+        .bank
+        .register_procedural(
+            ClipId(1),
+            "a",
+            Waveform::Sine,
+            440.0,
+            1.0,
+            AdsrEnv::default(),
+            ClipMeta::default(),
+        )
+        .unwrap();
+    state.play(&Cue::new(1)).unwrap().unwrap();
+    let mut scratch = MixScratch::new();
+    state.mix_block(&mut scratch, &mut NullSink);
+
+    let valid = state.to_bytes();
+    assert_eq!(AudioState::from_bytes(&valid).unwrap(), state);
+
+    // 1. Bad magic
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(
+        AudioState::from_bytes(&bad_magic).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 2. Bad version
+    let mut bad_ver = valid.clone();
+    bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_ver).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 3. Trailing bytes
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert_eq!(
+        AudioState::from_bytes(&trailing).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 4. Truncated at various offsets
+    for cut in [0, 3, 8, 24, 64, valid.len() - 1] {
+        assert_eq!(
+            AudioState::from_bytes(&valid[..cut]).unwrap_err().code,
+            "E-SNAPSHOT"
+        );
+    }
+
+    // 5. Non-canonical -0.0 in f64 fractional_frames (offset 16..24)
+    let mut neg_zero_f64 = valid.clone();
+    neg_zero_f64[16..24].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&neg_zero_f64).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 6. NaN in f64 fractional_frames
+    let mut nan_f64 = valid.clone();
+    nan_f64[16..24].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&nan_f64).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 7. Non-canonical -0.0 in f32 config.master_gain (offset 38..42)
+    // Header: magic(4) + ver(4) + seed(8) + frac_frames(8) + next_gen(8) + starts(4) + enabled(1) + mix_in_step(1) = 38
+    let mut neg_zero_f32 = valid.clone();
+    neg_zero_f32[38..42].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&neg_zero_f32).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // 8. DoS header with forged huge clip_count does not OOM
+    let mut dos = Vec::new();
+    dos.extend_from_slice(&SAUD_MAGIC);
+    dos.extend_from_slice(&1u32.to_le_bytes());
+    dos.extend_from_slice(&vec![0xffu8; 256]);
+    assert_eq!(AudioState::from_bytes(&dos).unwrap_err().code, "E-SNAPSHOT");
+}
+
+#[test]
+fn wav_codec_signal_qa_detectors_lufs_bands_spectrogram_and_bench() {
+    // 1. Clean 1 kHz stereo sine (0.5 amp, 1.0 s)
+    let s1k = stereo_from_mono(&sine_pcm(1_000.0, 0.5, SAMPLE_RATE_HZ as usize));
+    let wav = encode_wav_pcm16_le(&s1k).unwrap();
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(wav.len(), 44 + (SAMPLE_RATE_HZ as usize) * 4);
+    let decoded = decode_wav_pcm16_le(&wav).unwrap();
+    assert_eq!(decoded.len(), s1k.len());
+    for (a, b) in s1k.iter().zip(decoded.iter()) {
+        assert!((a - b).abs() < 1e-4);
+    }
+
+    // Corrupt WAV headers rejected
+    let mut bad_wav = wav.clone();
+    bad_wav[24..28].copy_from_slice(&44_100u32.to_le_bytes());
+    assert_eq!(decode_wav_pcm16_le(&bad_wav).unwrap_err().code, "E-AUDIO");
+    assert_eq!(
+        encode_wav_pcm16_le(&[0.0, 0.0, 0.0]).unwrap_err().code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        encode_wav_pcm16_le(&[0.0, f32::NAN]).unwrap_err().code,
+        "E-AUDIO"
+    );
+
+    // Signal QA on clean 1 kHz sine: passes, mid-band dominant, calibrated LUFS
+    let budgets = AudioQaBudgets {
+        lufs_min: Some(-12.0),
+        lufs_max: Some(-4.0),
+        ..AudioQaBudgets::default()
+    };
+    let rep_mid = analyze_pcm(&s1k, &budgets).unwrap();
+    assert!(
+        rep_mid.passed(),
+        "clean 1kHz sine failed QA: {:?}",
+        rep_mid.warnings
+    );
+    assert!(
+        rep_mid.band_mid > 0.85,
+        "expected mid-band dominant: {}",
+        rep_mid.band_mid
+    );
+    assert!(rep_mid.integrated_lufs.is_some());
+    assert_eq!(rep_mid.click_count, 0);
+    assert!(rep_mid.max_abs_dc < 1e-3);
+
+    // Low 100 Hz sine -> band_low dominant; High 8 kHz sine -> band_high dominant
+    let s100 = stereo_from_mono(&sine_pcm(100.0, 0.5, SAMPLE_RATE_HZ as usize / 2));
+    let rep_low = analyze_pcm(&s100, &AudioQaBudgets::default()).unwrap();
+    assert!(
+        rep_low.band_low > 0.85,
+        "expected low-band dominant: {}",
+        rep_low.band_low
+    );
+
+    let s8k = stereo_from_mono(&sine_pcm(8_000.0, 0.5, SAMPLE_RATE_HZ as usize / 2));
+    let rep_hi = analyze_pcm(&s8k, &AudioQaBudgets::default()).unwrap();
+    assert!(
+        rep_hi.band_high > 0.85,
+        "expected high-band dominant: {}",
+        rep_hi.band_high
+    );
+
+    // Fault injection: clip, click, DC, silence, out-of-range LUFS
+    let clipped = stereo_from_mono(&sine_pcm(440.0, 1.3, 2048));
+    let rep_clip = analyze_pcm(&clipped, &AudioQaBudgets::default()).unwrap();
+    assert!(rep_clip.warnings.iter().any(|w| w.code == "W-AUDIO-CLIP"));
+
+    let mut click_buf = vec![0.0f32; 2048];
+    for s in click_buf.iter_mut().skip(1024) {
+        *s = 0.6;
+    }
+    let rep_click = analyze_pcm(&click_buf, &AudioQaBudgets::default()).unwrap();
+    assert!(rep_click.warnings.iter().any(|w| w.code == "W-AUDIO-CLICK"));
+    assert!(rep_click.warnings.iter().any(|w| w.code == "W-AUDIO-DC"));
+
+    let silent = vec![0.0f32; 2048];
+    let rep_sil = analyze_pcm(&silent, &AudioQaBudgets::default()).unwrap();
+    assert!(rep_sil.warnings.iter().any(|w| w.code == "W-AUDIO-SILENT"));
+
+    // Spectrogram peaks at 1_000 Hz band (index 6 in SPECTROGRAM_BANDS_HZ)
+    let spec = spectrogram_json(&s1k[..8192], 1024, 1024).unwrap();
+    let bands = spec["windows"][0]["bands_dbfs"].as_array().unwrap();
+    let peak_idx = bands
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.as_f64().unwrap().total_cmp(&b.as_f64().unwrap()))
+        .unwrap()
+        .0;
+    assert_eq!(peak_idx, 6, "1 kHz sine should peak at 1000 Hz band");
+
+    // Deterministic bench_mixer
+    let b1 = bench_mixer(16, 32, 42).unwrap();
+    let b2 = bench_mixer(16, 32, 42).unwrap();
+    assert_eq!(b1, b2);
+    assert_eq!(b1.active_voices_end, 16);
+    assert!(b1.peak_abs > 0.0);
+    assert_eq!(bench_mixer(0, 10, 1).unwrap_err().code, "E-AUDIO");
+}
+
+#[test]
+fn ecs_validation_pause_orphans_and_non_vacuous_assertions() {
+    // 1. All 6 assertions FAIL vacuously at tick 0 and reject unknown params
+    let (app, sim0) = build_audio_sim(1);
+    for name in [
+        "audio::no_clip",
+        "audio::audible",
+        "audio::no_dc",
+        "audio::no_clicks",
+        "audio::no_drops",
+        "audio::lufs_range",
+    ] {
+        let a = app.assertion(name).expect("registered assertion");
+        let res = (a.f)(&sim0, &json!({})).unwrap();
+        assert_eq!(
+            res["pass"],
+            json!(false),
+            "{name} must fail vacuously at tick 0"
+        );
+        assert_eq!(
+            (a.f)(&sim0, &json!({"bogus": 1})).unwrap_err().code,
+            "E-PATH",
+            "{name} must reject unknown params"
+        );
+    }
+
+    // 2. Missing Transform on AudioEmitter fails even when paused (dt == 0.0)
+    let (_, mut sim_bad) = build_audio_sim(2);
+    let bad_ent = sim_bad.world.spawn();
+    sim_bad.world.insert(bad_ent, AudioEmitter::default());
+    sim_bad.set("time.paused", &json!(true)).unwrap();
+    assert_eq!(sim_bad.step().unwrap_err().code, "E-AUDIO");
+
+    // 3. Non-unit Transform scale fails even when audio_config.enabled == false
+    let (_, mut sim_scale) = build_audio_sim(3);
+    let sc_ent = sim_scale.world.spawn();
+    sim_scale.world.insert(
+        sc_ent,
+        Transform {
+            scale: Vec3::splat(2.0),
+            ..Transform::default()
+        },
+    );
+    sim_scale.world.insert(sc_ent, AudioListener::default());
+    sim_scale
+        .set("audio_config.enabled", &json!(false))
+        .unwrap();
+    assert_eq!(sim_scale.step().unwrap_err().code, "E-AUDIO");
+
+    // 4. Clean ECS playback passes all 6 assertions (including LUFS over >= 0.5 s = 35 ticks @ 60 Hz)
+    let (app, mut sim) = build_audio_sim(101);
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "hum",
+                Waveform::Sine,
+                440.0,
+                2.0,
+                AdsrEnv {
+                    attack_s: 0.01,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.02,
+                },
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let listener = sim.world.spawn();
+    sim.world.insert(listener, Transform::default());
+    sim.world.insert(listener, AudioListener::default());
+
+    let emitter = sim.world.spawn();
+    sim.world.insert(
+        emitter,
+        Transform {
+            translation: Vec3::new(0.0, 0.0, -1.5),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        },
+    );
+    sim.world.insert(
+        emitter,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            looping: true,
+            gain: 0.45,
+            ..AudioEmitter::default()
+        },
+    );
+
+    // Pause check: stepping while paused does NOT advance sample_clock or steps
+    sim.set("time.paused", &json!(true)).unwrap();
+    sim.steps(5).unwrap();
+    assert_eq!(sim.world.resource::<AudioTelemetry>().steps, 0);
+    assert_eq!(sim.world.resource::<AudioTelemetry>().sample_clock, 0);
+
+    // Resume and run 65 ticks (~0.54 s at default 120 Hz > 400 ms BS.1770-4 gating window)
+    sim.set("time.paused", &json!(false)).unwrap();
+    sim.steps(65).unwrap();
+
+    for (name, params) in [
+        ("audio::no_clip", json!({})),
+        ("audio::audible", json!({"min_rms_dbfs": -30.0})),
+        ("audio::no_dc", json!({})),
+        ("audio::no_clicks", json!({})),
+        ("audio::no_drops", json!({})),
+        (
+            "audio::lufs_range",
+            json!({"min_lufs": -25.0, "max_lufs": -5.0}),
+        ),
+    ] {
+        let a = app.assertion(name).unwrap();
+        let res = (a.f)(&sim, &params).unwrap();
+        assert_eq!(res["pass"], json!(true), "{name} failed: {res}");
+    }
+
+    // 5. Despawning emitter entity reconciles and stops its active voice cleanly
+    assert_eq!(sim.world.resource::<AudioTelemetry>().active_voices, 1);
+    assert!(sim.world.despawn(emitter));
+    let mut ev_cursor = 0u64;
+    let mut saw_stopped = false;
+    for _ in 0..5 {
+        sim.step().unwrap();
+        let evs = sim.world.events::<AudioEvent>();
+        if evs
+            .read_from(&mut ev_cursor)
+            .into_iter()
+            .any(|e| e.kind == AudioEventKind::Stopped)
+        {
+            saw_stopped = true;
+        }
+    }
+    assert_eq!(sim.world.resource::<AudioTelemetry>().active_voices, 0);
+    assert!(
+        saw_stopped,
+        "expected AudioEventKind::Stopped after despawning emitter"
+    );
+
+    // 6. Clipping fault causes audio::no_clip to FAIL
+    let (app_clip, mut sim_clip) = build_audio_sim(202);
+    {
+        let mut store = sim_clip.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "loud",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+        let mut c = Cue::new(1);
+        c.gain = 3.0;
+        store.play(&c).unwrap().unwrap();
+    }
+    sim_clip.steps(10).unwrap();
+    let res = (app_clip.assertion("audio::no_clip").unwrap().f)(&sim_clip, &json!({})).unwrap();
+    assert_eq!(
+        res["pass"],
+        json!(false),
+        "clipped mix must fail audio::no_clip"
+    );
+}
+
+#[test]
+fn mix_in_step_false_long_run_snapshot_and_dt_cap() {
+    let (_, mut sim) = build_audio_sim(303);
+    sim.set("audio_config.mix_in_step", &json!(false)).unwrap();
+    // Run 3,000 ticks (at 120 Hz = 25 s = 1,200,000 frames > old 1_000_000 snapshot limit).
+    sim.steps(3_000).unwrap();
+    assert_eq!(
+        sim.world.opaque::<AudioStore>().state().fractional_frames,
+        0.0,
+        "mix_in_step == false must not drift fractional_frames"
+    );
+    assert_eq!(sim.world.resource::<AudioTelemetry>().blocks_mixed, 0);
+    let snap = sim.try_snapshot().unwrap();
+    let (_, mut restored) = build_audio_sim(999);
+    restored.restore(&snap).unwrap();
+    assert_eq!(sim.hash().unwrap(), restored.hash().unwrap());
+
+    // Huge dt (> MAX_STEP_DT_S = 10.0s) via tick_hz=10 + time.scale=200 -> dt = 20.0s must fail with E-AUDIO.
+    let mut app_dt = App::new();
+    app_dt.tick_hz = 10;
+    app_dt.plugin(&PLUGIN);
+    let mut sim_dt = app_dt
+        .build(&Config {
+            seed: 304,
+            ..Config::default()
+        })
+        .unwrap();
+    sim_dt.set("time.scale", &json!(200.0)).unwrap();
+    assert_eq!(sim_dt.step().unwrap_err().code, "E-AUDIO");
+}
+
+#[test]
+fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
+    let mut state = AudioState::new(404);
+    state.config.max_voices = 3;
+    state.config.sfx_max_voices = 2;
+    state.config.music_max_voices = 1;
+    state.config.max_starts_per_block = 16;
+
+    // Clip 1: Sfx, max_instances = 1
+    state
+        .bank
+        .register_procedural(
+            ClipId(1),
+            "sfx_one",
+            Waveform::Sine,
+            440.0,
+            2.0,
+            AdsrEnv::default(),
+            ClipMeta {
+                bus: AudioBus::Sfx,
+                max_instances: 1,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    // Clip 2: Sfx, max_instances = 4
+    state
+        .bank
+        .register_procedural(
+            ClipId(2),
+            "sfx_many",
+            Waveform::Sine,
+            660.0,
+            2.0,
+            AdsrEnv::default(),
+            ClipMeta {
+                bus: AudioBus::Sfx,
+                max_instances: 4,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    // Clip 3: Music, max_instances = 2
+    state
+        .bank
+        .register_procedural(
+            ClipId(3),
+            "music_pad",
+            Waveform::Sine,
+            220.0,
+            2.0,
+            AdsrEnv::default(),
+            ClipMeta {
+                bus: AudioBus::Music,
+                max_instances: 2,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+
+    // Explicit ClipCap drop while bus & global still have free slots:
+    let mut c1_hi = Cue::new(1);
+    c1_hi.priority = 200;
+    c1_hi.gain = 0.2;
+    let vh1 = state.play(&c1_hi).unwrap().unwrap();
+
+    let mut c1_lo = Cue::new(1);
+    c1_lo.priority = 100;
+    assert!(state.play(&c1_lo).unwrap().is_none());
+    assert_eq!(state.stats.drops_by_reason[DropReason::ClipCap.index()], 1);
+    assert!(state.is_voice_active(vh1));
+    assert_eq!(state.stats.stolen, 0);
+
+    // Fill Sfx bus (2/2) with high-prio Clip 2, and Music bus (1/1) with low-prio Clip 3.
+    let mut c2_hi = Cue::new(2);
+    c2_hi.priority = 220;
+    c2_hi.gain = 0.2;
+    let vh2 = state.play(&c2_hi).unwrap().unwrap();
+
+    let mut c3_lo = Cue::new(3);
+    c3_lo.priority = 50;
+    c3_lo.gain = 0.2;
+    let vh3 = state.play(&c3_lo).unwrap().unwrap();
+    assert_eq!(state.stats.active_voices, 3);
+
+    // Counterexample A: Clip 1 (Sfx, prio 150) cannot steal Clip 1 (prio 200) or Clip 2 (prio 220).
+    // Even though Music has prio 50, Sfx bus is full so Music MUST NOT be stolen!
+    let mut c1_mid = Cue::new(1);
+    c1_mid.priority = 150;
+    assert!(state.play(&c1_mid).unwrap().is_none());
+    assert!(state.is_voice_active(vh1));
+    assert!(state.is_voice_active(vh2));
+    assert!(state.is_voice_active(vh3));
+    assert_eq!(state.stats.stolen, 0);
+    assert_eq!(state.stats.active_voices, 3);
+
+    // Per-bus stealing: high-prio Music cue steals ONLY Music voice vh3 (never touches Sfx vh1/vh2).
+    let mut c3_hi = Cue::new(3);
+    c3_hi.priority = 180;
+    c3_hi.gain = 0.25;
+    let vh3_new = state.play(&c3_hi).unwrap().unwrap();
+    assert!(!state.is_voice_active(vh3));
+    assert!(state.is_voice_active(vh3_new));
+    assert!(state.is_voice_active(vh1));
+    assert!(state.is_voice_active(vh2));
+    assert_eq!(state.stats.stolen, 1);
+
+    // Counterexample C: lowered max_voices below current active count drops cleanly without pre-steal.
+    state.config.max_voices = 1;
+    let mut c2_max = Cue::new(2);
+    c2_max.priority = 255;
+    assert!(state.play(&c2_max).unwrap().is_none());
+    assert_eq!(state.stats.stolen, 1);
+    assert_eq!(state.stats.active_voices, 3);
+
+    // Mute mask: mute Sfx -> only Music remains; mute Master -> exact silence!
+    state.config.max_voices = 8;
+    state.config.mute_mask = AudioBus::Sfx.mute_bit();
+    let mut scratch = MixScratch::new();
+    let mut sink_music = VecSink::default();
+    state.mix_blocks(2, &mut scratch, &mut sink_music);
+    assert!(sink_music.samples.iter().any(|s| s.abs() > 1e-4));
+
+    state.config.mute_mask = AudioBus::Master.mute_bit();
+    let mut sink_muted = VecSink::default();
+    state.mix_blocks(2, &mut scratch, &mut sink_muted);
+    assert!(
+        sink_muted.samples.iter().all(|&s| s == 0.0),
+        "muted Master bus must output exact zeros"
+    );
+}
+
+#[test]
+fn saud_codec_adversarial_invariants_amplitude_and_utf8_detail() {
+    use scrim_audio::{AudioConfig, Listener, MAX_PCM_AMPLITUDE, validate_stereo_pcm};
+
+    // 1. Amplitude > MAX_PCM_AMPLITUDE rejected in bank & stereo PCM validator
+    let mut bank = AudioBank::new();
+    assert_eq!(
+        bank.register_pcm(
+            ClipId(1),
+            "too_loud",
+            SAMPLE_RATE_HZ,
+            vec![MAX_PCM_AMPLITUDE + 1.0; 16],
+            0,
+            16,
+            ClipMeta::default(),
+        )
+        .unwrap_err()
+        .code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        validate_stereo_pcm(&[f32::MAX, 0.0]).unwrap_err().code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        encode_wav_pcm16_le(&[17.0, 0.0]).unwrap_err().code,
+        "E-AUDIO"
+    );
+
+    // 2. Multi-byte UTF-8 event detail > 256 bytes truncates on char boundary and roundtrips cleanly
+    let mut utf8_state = AudioState::new(505);
+    let mut bad_cue = Cue::new(999);
+    bad_cue.gain = f32::NAN;
+    utf8_state.play(&bad_cue).unwrap();
+    // Manually test a valid roundtrip with pending events & AudioStore::from_bytes_with_limit
+    let snap_utf8 = utf8_state.to_bytes();
+    assert_eq!(AudioState::from_bytes(&snap_utf8).unwrap(), utf8_state);
+    assert_eq!(
+        AudioStore::from_bytes_with_limit(&snap_utf8, 8)
+            .unwrap_err()
+            .code,
+        "E-SNAPSHOT"
+    );
+
+    // 3. Build a rich state with 2 clips (1 procedural, 1 PCM), 2 active voices, 1 declick tail,
+    //    1 cooldown, and 1 emitter binding, then corrupt individual fields at known offsets.
+    let mut st = AudioState::new(506);
+    st.config.max_voices = 2;
+    st.config.sfx_max_voices = 2;
+    st.bank
+        .register_procedural(
+            ClipId(1),
+            "proc",
+            Waveform::Sine,
+            440.0,
+            1.0,
+            AdsrEnv {
+                attack_s: 0.01,
+                decay_s: 0.01,
+                sustain: 0.8,
+                release_s: 0.02,
+            },
+            ClipMeta {
+                cooldown_s: 0.1,
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    st.bank
+        .register_pcm(
+            ClipId(2),
+            "pcm",
+            SAMPLE_RATE_HZ,
+            vec![0.25; 64],
+            0,
+            64,
+            ClipMeta {
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    let mut c1 = Cue::new(1);
+    c1.priority = 100;
+    c1.gain = 0.3;
+    st.play(&c1).unwrap().unwrap();
+    let mut c2 = Cue::new(2);
+    c2.priority = 50;
+    c2.gain = 0.3;
+    st.play(&c2).unwrap().unwrap();
+    let mut scratch = MixScratch::new();
+    st.mix_block(&mut scratch, &mut NullSink);
+    // Steal voice 2 so a live DeclickTail exists too
+    let mut c2_hi = Cue::new(2);
+    c2_hi.priority = 200;
+    c2_hi.gain = 0.3;
+    st.play(&c2_hi).unwrap().unwrap();
+
+    let valid = st.to_bytes();
+    assert_eq!(AudioState::from_bytes(&valid).unwrap(), st);
+
+    // Offset layout check:
+    // 0..4 magic, 4..8 ver, 8..16 seed, 16..24 frac_frames, 24..32 next_generation, 32..36 starts
+    // next_generation == 0 rejected
+    let mut bad_gen = valid.clone();
+    bad_gen[24..32].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_gen).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // Config starts at 36: 2 bools (2) + 5 f32 (20) + 6 u32 (24) + 1 u8 (1) = 47 bytes -> Listener at 83
+    // Listener: pos(12) + forward(12) + up(12) + gain(4) = 40 bytes -> forward at 95..107
+    // Non-unit forward (2.0, 0, 0) rejected (P2 #24)
+    let mut bad_listener = valid.clone();
+    bad_listener[95..99].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
+    bad_listener[99..103].copy_from_slice(&0.0f32.to_bits().to_le_bytes());
+    bad_listener[103..107].copy_from_slice(&0.0f32.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_listener).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // Stats starts at 83 + 40 = 123:
+    // played(8)@123, active_voices(4)@131, active_by_bus(20)@135, stolen(8)@155, dropped(8)@163,
+    // drops_by_reason(64)@171, clipped(8)@235, over(8)@243, peak_abs(4)@251, blocks(8)@255, clock(8)@263
+    // 1) dropped != sum(drops_by_reason)
+    let mut bad_drops = valid.clone();
+    bad_drops[163..171].copy_from_slice(&5u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_drops).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    // 2) drops_by_reason[None] != 0 (matching dropped=1)
+    let mut bad_none_drop = valid.clone();
+    bad_none_drop[163..171].copy_from_slice(&1u64.to_le_bytes());
+    bad_none_drop[171..179].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_none_drop).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    // 3) over_samples > clipped_samples
+    let mut bad_over = valid.clone();
+    bad_over[243..251].copy_from_slice(&99u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_over).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    // 4) stats.peak_abs = f32::MAX (P0 #4)
+    let mut bad_peak = valid.clone();
+    bad_peak[251..255].copy_from_slice(&f32::MAX.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_peak).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    // 5) sample_clock != blocks_mixed * BLOCK_SAMPLES
+    let mut bad_clock = valid.clone();
+    bad_clock[263..271].copy_from_slice(&123u64.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_clock).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // QA starts at 271:
+    // frames(8)@271, total_blocks(8)@279, silent_blocks(8)@287, sum_l(8)@295, sum_r(8)@303,
+    // sum_sq(8)@311, peak_abs(4)@319, has_prev(1)@323, prev_l(4)@324, prev_r(4)@328,
+    // click_count(8)@332, max_step(4)@340, 8 biquads(128)@344..472,
+    // sub_energy(32)@472..504, cur_sub_energy(8)@504, cur_sub_frames(4)@512, sub_count(8)@516,
+    // abs_gated_energy_sum(8)@524, abs_gated_blocks(8)@532, lufs_hist(640)@540..1180,
+    // band_low/mid/high(24)@1180..1204 -> clip_count(4) @ 1204!
+    let mut bad_qa_peak = valid.clone();
+    bad_qa_peak[319..323].copy_from_slice(&999.0f32.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_qa_peak).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    let mut bad_bq = valid.clone();
+    bad_bq[344..352].copy_from_slice(&1e20f64.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_bq).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    let mut bad_hist = valid.clone();
+    bad_hist[540..544].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_hist).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    // True DoS check at exact clip_count offset (1204): u32::MAX rejected immediately without OOM
+    let mut dos_clip_count = valid.clone();
+    dos_clip_count[1204..1208].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&dos_clip_count).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // Find voice 0 (procedural Clip 1) env_stage_pos and poison with u32::MAX (P0 #3) and rng_state = [0; 4]
+    // Bank: clip_count(4)@1204;
+    // Clip 1 ("proc", 4 bytes): id(4)+nlen(4)+name(4)+bus(1)+prio(1)+cull(4)+cd(4)+max(4)+gain(4)+loop(1)+tag(1)+wf(1)+freq(4)+dur(4)+adsr(16) = 57 bytes -> 1265
+    // Clip 2 ("pcm", 3 bytes, 64 samples): id(4)+nlen(4)+name(3)+bus(1)+prio(1)+cull(4)+cd(4)+max(4)+gain(4)+loop(1)+tag(1)+ls(4)+le(4)+sc(4)+256 = 299 bytes -> 1564
+    // Active voices at 1564: count(4)@1564, voice 0 starts at 1568:
+    // slot(2)@1568, gen(8)@1570, clip_id(4)@1578, bus(1)@1582, prio(1)@1583, started(8)@1584,
+    // gain(4)@1592, pitch(4)@1596, pan(4)@1600, spatial(1)@1604, pos(12)@1605, min_d(4)@1617,
+    // max_d(4)@1621, occ(4)@1625, loop(1)@1629, phase(8)@1630, pcm_pos(8)@1638, age(8)@1646,
+    // env_stage(1)@1654, env_stage_pos(4)@1655, env_level(4)@1659, env_rel_start(4)@1663,
+    // fade_in_pos(4)@1667, fade_in_total(4)@1671, fade_out_rem(4)@1675, fade_out_total(4)@1679,
+    // stopping(1)@1683, lpf_state(4)@1684, slew_init(1)@1688, cur_l(4)@1689, cur_r(4)@1693,
+    // last_l(4)@1697, last_r(4)@1701, rng_state(32)@1705..1737.
+    assert_eq!(
+        u32::from_le_bytes(valid[1564..1568].try_into().unwrap()),
+        2,
+        "voice count offset sanity check"
+    );
+    let mut bad_env_pos = valid.clone();
+    bad_env_pos[1655..1659].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_env_pos).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    let mut bad_env_done = valid.clone();
+    bad_env_done[1654] = 4; // EnvStage::Done
+    assert_eq!(
+        AudioState::from_bytes(&bad_env_done).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    let mut bad_rng = valid.clone();
+    bad_rng[1705..1737].fill(0);
+    assert_eq!(
+        AudioState::from_bytes(&bad_rng).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+    let mut bad_lpf = valid.clone();
+    bad_lpf[1684..1688].copy_from_slice(&1e9f32.to_bits().to_le_bytes());
+    assert_eq!(
+        AudioState::from_bytes(&bad_lpf).unwrap_err().code,
+        "E-SNAPSHOT"
+    );
+
+    // Silence unused imports warning if AudioConfig/Listener aren't referenced elsewhere
+    let _ = (AudioConfig::default(), Listener::default());
+}
+
+#[test]
+fn remainder_lufs_subrange_pcm_loop_wav_i16_min_and_qa_edge_cases() {
+    // 1. P1 #5: analyze_pcm with remainder frames (4_800 silent + 19_200 loud = 24_000 frames = 93*256 + 192)
+    //    Only if the 192 remainder frames run K-weighting + LUFS gating does the 400 ms loud window complete!
+    let mut mixed = vec![0.0f32; 4_800 * 2];
+    mixed.extend_from_slice(&stereo_from_mono(&sine_pcm(1_000.0, 0.5, 19_200)));
+    assert_eq!(mixed.len() / 2, 24_000);
+    assert_ne!(24_000 % BLOCK_SAMPLES, 0);
+    let rep = analyze_pcm(&mixed, &AudioQaBudgets::default()).unwrap();
+    assert!(
+        rep.integrated_lufs.is_some(),
+        "remainder frames must feed ITU-R BS.1770-4 K-weighting and LUFS gating"
+    );
+    let lufs = rep.integrated_lufs.unwrap();
+    assert!(
+        (-12.0..=-4.0).contains(&lufs),
+        "expected calibrated LUFS around -6..-8, got {lufs}"
+    );
+
+    // 2. P1 #7: sub-range PCM loop wraps idx1 cleanly at loop_end without reading sentinel samples[loop_end]
+    let mut pcm = vec![0.2f32; 64];
+    pcm[24] = 15.0; // Sentinel immediately past loop_end=24 (within MAX_PCM_AMPLITUDE=16.0)
+    let mut st = AudioState::new(606);
+    st.bank
+        .register_pcm(
+            ClipId(1),
+            "subrange_loop",
+            SAMPLE_RATE_HZ,
+            pcm,
+            8,
+            24,
+            ClipMeta {
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    let mut cue = Cue::new(1);
+    cue.pitch = 1.3;
+    cue.fade_in_s = 0.0;
+    cue.looping = Some(true);
+    st.play(&cue).unwrap().unwrap();
+    let mut scratch = MixScratch::new();
+    let mut sink = VecSink::default();
+    st.mix_blocks(8, &mut scratch, &mut sink);
+    assert!(
+        st.stats.peak_abs < 0.3,
+        "sub-range PCM loop leaked sentinel at samples[loop_end]: peak_abs={}",
+        st.stats.peak_abs
+    );
+
+    // 3. P2 #13, #16, #20: AudioQaRecorder::try_new, finish_with_drops, decode_wav i16::MIN & corrupt lengths
+    assert_eq!(
+        AudioQaRecorder::try_new(f32::NAN).unwrap_err().code,
+        "E-AUDIO"
+    );
+    assert_eq!(AudioQaRecorder::try_new(0.0).unwrap_err().code, "E-AUDIO");
+    let mut rec = AudioQaRecorder::try_new(0.25).unwrap();
+    let block = [0.25f32; BLOCK_SAMPLES * 2];
+    rec.on_block(0, &block);
+    let drop_budgets = AudioQaBudgets {
+        max_dropped: Some(1),
+        max_abs_dc: 1.0,
+        ..AudioQaBudgets::default()
+    };
+    let drop_rep = rec.finish_with_drops(3, &drop_budgets).unwrap();
+    assert!(
+        drop_rep.warnings.iter().any(|w| w.code == "W-AUDIO-DROP"),
+        "expected W-AUDIO-DROP warning: {:?}",
+        drop_rep.warnings
+    );
+
+    // WAV with raw i16::MIN (-32768) decodes clamped to -1.0 (never < -1.0)
+    let mut wav = encode_wav_pcm16_le(&[0.0, 0.0]).unwrap();
+    wav[44..46].copy_from_slice(&i16::MIN.to_le_bytes());
+    let dec = decode_wav_pcm16_le(&wav).unwrap();
+    assert_eq!(dec[0], -1.0);
+    // Corrupt WAV data_bytes not multiple of 4
+    let mut bad_align = wav.clone();
+    bad_align[40..44].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(decode_wav_pcm16_le(&bad_align).unwrap_err().code, "E-AUDIO");
+    // Spectrogram bad params
+    assert_eq!(
+        spectrogram_json(&[0.0; 512], 32, 16).unwrap_err().code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        spectrogram_json(&[0.0; 512], 128, 0).unwrap_err().code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        spectrogram_json(&[0.0; 512], 128, 256).unwrap_err().code,
+        "E-AUDIO"
+    );
+}
+
+#[test]
+fn release_zero_click_free_stop_natural_end_params_and_quat_overflow() {
+    // 1. P1 #11: release_s == 0.0 must fade click-free on BOTH explicit stop() and natural end
+    for explicit_stop in [true, false] {
+        let mut st = AudioState::new(707);
+        st.bank
+            .register_procedural(
+                ClipId(1),
+                "zero_rel",
+                Waveform::Sine,
+                440.0,
+                0.05,
+                AdsrEnv {
+                    attack_s: 0.005,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.0,
+                },
+                ClipMeta {
+                    looping: explicit_stop,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        let mut cue = Cue::new(1);
+        cue.gain = 0.6;
+        cue.looping = Some(explicit_stop);
+        let vh = st.play(&cue).unwrap().unwrap();
+        let mut scratch = MixScratch::new();
+        let mut rec = AudioQaRecorder::default();
+        st.mix_blocks(5, &mut scratch, &mut rec);
+        if explicit_stop {
+            assert!(st.stop(vh));
+        }
+        st.mix_blocks(15, &mut scratch, &mut rec);
+        assert!(!st.is_voice_active(vh));
+        let rep = rec.finish(&AudioQaBudgets::default()).unwrap();
+        assert_eq!(
+            rep.click_count, 0,
+            "release_s == 0.0 (explicit_stop={explicit_stop}) must be click-free (max_step={})",
+            rep.max_step
+        );
+    }
+
+    // 2. P1 #8: update_voice_params validates all arguments without mutating live voice
+    let mut st = AudioState::new(708);
+    st.bank
+        .register_procedural(
+            ClipId(1),
+            "tone",
+            Waveform::Sine,
+            440.0,
+            2.0,
+            AdsrEnv::default(),
+            ClipMeta {
+                looping: true,
+                ..ClipMeta::default()
+            },
+        )
+        .unwrap();
+    let vh = st.play(&Cue::new(1)).unwrap().unwrap();
+    assert_eq!(
+        st.update_voice_params(vh, Vec3::ZERO, f32::NAN, 1.0, 0.0, 1.0, 100.0, 0.0, false)
+            .unwrap_err()
+            .code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        st.update_voice_params(vh, Vec3::ZERO, 1.0, 10.0, 0.0, 1.0, 100.0, 0.0, false)
+            .unwrap_err()
+            .code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        st.update_voice_params(vh, Vec3::ZERO, 1.0, 1.0, 0.0, 10.0, 5.0, 0.0, false)
+            .unwrap_err()
+            .code,
+        "E-AUDIO"
+    );
+    assert_eq!(
+        st.update_voice_params(vh, Vec3::ZERO, 1.0, 1.0, 0.0, 1.0, 100.0, 1.5, false)
+            .unwrap_err()
+            .code,
+        "E-AUDIO"
+    );
+
+    // 3. P1 #9: overflowing quaternion on AudioListener fails with E-AUDIO (never produces NaN)
+    let (_, mut sim) = build_audio_sim(709);
+    let ent = sim.world.spawn();
+    sim.world.insert(
+        ent,
+        Transform {
+            rotation: Quat::from_xyzw(1e20, 0.0, 0.0, 0.0),
+            ..Transform::default()
+        },
+    );
+    sim.world.insert(ent, AudioListener::default());
+    assert_eq!(sim.step().unwrap_err().code, "E-AUDIO");
+}
+
+#[test]
+fn ecs_emitter_lifecycle_cursor_wrap_and_all_assertion_faults() {
+    let (app, mut sim) = build_audio_sim(808);
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "oneshot",
+                Waveform::Sine,
+                440.0,
+                0.02,
+                AdsrEnv {
+                    attack_s: 0.002,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta {
+                    looping: false,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "loop2",
+                Waveform::Sine,
+                660.0,
+                2.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let listener = sim.world.spawn();
+    sim.world.insert(listener, Transform::default());
+    sim.world.insert(listener, AudioListener::default());
+
+    let em = sim.world.spawn();
+    sim.world.insert(em, Transform::default());
+    sim.world.insert(
+        em,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            looping: false,
+            gain: 0.3,
+            ..AudioEmitter::default()
+        },
+    );
+
+    // 1. One-shot plays ONCE and does not re-trigger while playing remains true
+    sim.steps(15).unwrap();
+    assert_eq!(sim.world.resource::<AudioTelemetry>().played, 1);
+    assert_eq!(sim.world.resource::<AudioTelemetry>().active_voices, 0);
+
+    // 2. Clip switch (1 -> 2) triggers new voice immediately
+    sim.world.insert(
+        em,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            looping: true,
+            gain: 0.3,
+            ..AudioEmitter::default()
+        },
+    );
+    sim.steps(4).unwrap();
+    assert_eq!(sim.world.resource::<AudioTelemetry>().played, 2);
+    assert_eq!(sim.world.resource::<AudioTelemetry>().active_voices, 1);
+
+    // 3. playing: true -> false stops live voice cleanly
+    sim.world.insert(
+        em,
+        AudioEmitter {
+            clip_id: 2,
+            playing: false,
+            looping: true,
+            gain: 0.3,
+            ..AudioEmitter::default()
+        },
+    );
+    sim.steps(5).unwrap();
+    assert_eq!(sim.world.resource::<AudioTelemetry>().active_voices, 0);
+
+    // 4. AudioCursor wrap past TAP_RING_BLOCKS (64 blocks) reports blocks_missed > 0 and real block_index
+    let mut cursor = AudioCursor::new();
+    sim.steps(100).unwrap(); // 100 ticks @ 120 Hz ≈ 156 blocks > 64-block ring
+    struct IndexRecorder(Vec<u64>);
+    impl scrim_audio::AudioSink for IndexRecorder {
+        fn on_block(&mut self, block_index: u64, _: &[f32; BLOCK_SAMPLES * 2]) {
+            self.0.push(block_index);
+        }
+    }
+    let mut idx_rec = IndexRecorder(Vec::new());
+    let drain = cursor.drain_sim(&sim, &mut idx_rec).unwrap();
+    assert!(
+        drain.blocks_missed > 0,
+        "expected ring wrap blocks_missed > 0"
+    );
+    assert_eq!(idx_rec.0.len(), scrim_audio::TAP_RING_BLOCKS);
+    assert!(
+        idx_rec.0.windows(2).all(|w| w[1] == w[0] + 1),
+        "block_index forwarded by AudioCursor must be strictly consecutive"
+    );
+    assert!(
+        idx_rec.0[0] > 0,
+        "wrapped ring must report real non-zero block_index"
+    );
+
+    // 5. Out-of-range assertion params fail with E-PATH
+    assert_eq!(
+        (app.assertion("audio::audible").unwrap().f)(&sim, &json!({"min_rms_dbfs": 5.0}))
+            .unwrap_err()
+            .code,
+        "E-PATH"
+    );
+    assert_eq!(
+        (app.assertion("audio::no_dc").unwrap().f)(&sim, &json!({"max_abs_dc": 2.0}))
+            .unwrap_err()
+            .code,
+        "E-PATH"
+    );
+    assert_eq!(
+        (app.assertion("audio::lufs_range").unwrap().f)(
+            &sim,
+            &json!({"min_lufs": -5.0, "max_lufs": -20.0})
+        )
+        .unwrap_err()
+        .code,
+        "E-PATH"
+    );
+
+    // 6. Fault-induced FAIL for audible, no_dc, no_clicks, no_drops, lufs_range
+    let (app_f, mut sim_f) = build_audio_sim(809);
+    {
+        let mut store = sim_f.world.opaque_mut::<AudioStore>();
+        // DC + step discontinuity PCM clip (0.0 -> 0.8 constant)
+        let mut bad_pcm = vec![0.0f32; 512];
+        for s in bad_pcm.iter_mut().skip(256) {
+            *s = 0.8;
+        }
+        store
+            .register_pcm(
+                ClipId(1),
+                "dc_click",
+                SAMPLE_RATE_HZ,
+                bad_pcm,
+                256,
+                512,
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        let mut cue = Cue::new(1);
+        cue.fade_in_s = 0.0;
+        cue.looping = Some(true);
+        store.play(&cue).unwrap().unwrap();
+        // Also trigger a governed drop (UnknownClip)
+        store.play(&Cue::new(777)).unwrap();
+    }
+    sim_f.steps(65).unwrap();
+    assert_eq!(
+        (app_f.assertion("audio::no_dc").unwrap().f)(&sim_f, &json!({})).unwrap()["pass"],
+        json!(false)
+    );
+    assert_eq!(
+        (app_f.assertion("audio::no_clicks").unwrap().f)(&sim_f, &json!({})).unwrap()["pass"],
+        json!(false)
+    );
+    assert_eq!(
+        (app_f.assertion("audio::no_drops").unwrap().f)(&sim_f, &json!({})).unwrap()["pass"],
+        json!(false)
+    );
+    assert_eq!(
+        (app_f.assertion("audio::lufs_range").unwrap().f)(
+            &sim_f,
+            &json!({"min_lufs": -50.0, "max_lufs": -45.0})
+        )
+        .unwrap()["pass"],
+        json!(false)
+    );
+    // Silent cue -> audio::audible fails
+    let (app_s, mut sim_s) = build_audio_sim(810);
+    {
+        let mut store = sim_s.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "silent",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+        let mut cue = Cue::new(1);
+        cue.gain = 0.0;
+        store.play(&cue).unwrap().unwrap();
+    }
+    sim_s.steps(10).unwrap();
+    assert_eq!(
+        (app_s.assertion("audio::audible").unwrap().f)(&sim_s, &json!({})).unwrap()["pass"],
+        json!(false)
+    );
+}

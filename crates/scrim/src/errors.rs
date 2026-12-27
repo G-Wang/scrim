@@ -77,6 +77,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic streaming validation error: invalid StreamConfig/hysteresis rings/ring size cap, missing Transform on StreamAnchor, non-unit scale, cell_size_m change while cells/queued loads/thrash history exist, or invalid complete_load payload/size",
     ),
     (
+        "E-AUDIO",
+        "Deterministic audio validation error: invalid AudioBank/Clip/Cue/Listener/AudioConfig/AudioEmitter/AudioListener, missing Transform, non-unit scale, unsupported sample rate, or invalid WAV/spectrogram/QA parameters",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),
