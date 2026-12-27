@@ -248,6 +248,9 @@ fn main() -> std::process::ExitCode {
 - **Drop resource guards before borrowing other stores** if the same system later borrows the same resource again (`drop(econ);`).
 - **Verify `game.toml` in a unit test:** `scrim::Host::new(&GAME).check_game_file(Path::new("game.toml"), Some("my-sim")).unwrap();`.
 
+**Pause for equipment.** Run `cargo run -p scrim-core --example paused_equipment` for local previews, frozen combat and replayable typed commits. A pause requested this tick applies to the next one.
+See `crates/scrim-platform/tests/paused_equipment.rs` for held controls and clock reset. Paused ticks consume taps and age the two-tick event window. Include them in replay length.
+
 ## 4. Writing Declarative TOML Scenarios (`scenarios/*.toml`)
 
 ```toml
@@ -335,6 +338,7 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 | Command | Purpose |
 | --- | --- |
 | `my-sim help [--game game.toml]` | List built-in commands and game-defined `verbs` (`scrim help --game game.toml` delegates to the game's runner) |
+| `my-sim help clip`, `my-sim clip --help`, `my-sim clip -h` | Read one command's `name`, `usage`, `doc` and `kind` without executing it. Bare `scrim help clip --game game.toml` asks the configured runner. Help takes precedence over other command arguments. Use `--` before a filename like `--help`. |
 | `my-sim describe --game game.toml` | Full JSON schema + `game_file` metadata (`tick_hz`, `[set]`, `runner`), top-level `verbs`, `components`, `resources`, `events`, `opaque`, `actions`, `commands`, `systems`, `schedule`, `invariants`, `errors` |
 | `my-sim describe scene [scene.toml] [--game game.toml]` | Declarative TOML scene schema (`extends`, `[resources.*]`, `[prefab.*]`, `[[entity]]`, nested `children`, `{ ref = "<name>" }` links) + valid component/resource stores; when `scene.toml` is given, runs 2-pass validation and emits resolved entities + `scene_hash` |
 | `my-sim describe api` | Stable public Rust API reference |

@@ -22,7 +22,8 @@ fn failed_second_sample_preserves_first_and_can_retry() {
     let base = buffers(&f);
     let mut capture = MultiviewCapture::new(config()).unwrap();
     let fake = || RenderedImage::filled(131, 89, [9; 4]).unwrap();
-    let ok = |_: &[Instance], cameras: &[Camera]| Ok(vec![fake(); cameras.len()]);
+    let ok =
+        |_: &PreparedFrame<'_>, _: &[Instance], cameras: &[Camera]| Ok(vec![fake(); cameras.len()]);
     capture.capture(&f, ok).unwrap();
     assert_eq!(f, original);
     let first = capture.metadata.clone();
@@ -30,7 +31,7 @@ fn failed_second_sample_preserves_first_and_can_retry() {
     f.tick = 2;
     f.elapsed_s = 0.2;
     let failure = capture
-        .capture(&f, |instances, cameras| {
+        .capture(&f, |_, instances, cameras| {
             assert_eq!(instances.len(), 3);
             assert_eq!(cameras.len(), 3);
             assert_eq!(instances[0].material.base_color_texture, Some(1));
@@ -45,7 +46,7 @@ fn failed_second_sample_preserves_first_and_can_retry() {
         })
         .unwrap_err();
     assert!(failure.message.contains("tick 2") && failure.message.contains("second camera failed"));
-    assert!(capture.capture(&f, |_, _| Ok(vec![fake()])).is_err());
+    assert!(capture.capture(&f, |_, _, _| Ok(vec![fake()])).is_err());
     assert_eq!(buffers(&f), base);
     assert_eq!(capture.metadata, first);
     assert_eq!(capture.images, first_images);
@@ -55,7 +56,7 @@ fn failed_second_sample_preserves_first_and_can_retry() {
         f.tick = tick;
         f.elapsed_s = elapsed_s;
         let e = capture
-            .capture(&f, |_, _| panic!("out of order"))
+            .capture(&f, |_, _, _| panic!("out of order"))
             .unwrap_err();
         assert_eq!(e.code, "E-RENDER");
     }
@@ -220,7 +221,7 @@ fn narrow_sheet_numbers_similar_view_names_and_enforces_device_dimensions() {
     cfg.cols = 2;
     let mut capture = MultiviewCapture::new(cfg).unwrap();
     capture
-        .capture(&fixture(), |_, _| {
+        .capture(&fixture(), |_, _, _| {
             Ok(vec![RenderedImage::filled(44, 89, [0; 4])?; 2])
         })
         .unwrap();

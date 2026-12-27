@@ -2450,3 +2450,190 @@ max = 100.0
         assert_eq!(delegated["cmd"], "describe scene", "{delegated}");
     }
 }
+
+#[test]
+fn command_help_preserves_catalog_and_renders_the_current_binary() {
+    let catalog = exec(&ROVER_GAME, &[]).unwrap();
+    for alias in ["help", "--help", "-h"] {
+        assert_eq!(exec(&ROVER_GAME, &s(&[alias])).unwrap(), catalog);
+    }
+    for spec in catalog["commands"].as_array().unwrap() {
+        let name = spec["name"].as_str().unwrap();
+        let page = exec(&ROVER_GAME, &s(&["help", name])).unwrap();
+        assert_eq!(page["game"], catalog["game"]);
+        assert_eq!(page["ok"], true);
+        assert_eq!(page["command"]["kind"], "builtin");
+        for key in ["name", "usage", "doc"] {
+            assert_eq!(page["command"][key], spec[key]);
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(exec(&ROVER_GAME, &s(&[name, flag])).unwrap(), page);
+        }
+    }
+    let run = exec(&ROVER_GAME, &s(&["run", "--help"])).unwrap();
+    assert!(
+        run["command"]["usage"]
+            .as_str()
+            .unwrap()
+            .starts_with("rover-cli run ")
+    );
+    // A real help flag suppresses execution even if the command line is
+    // incomplete. A misspelling by itself still fails normal validation.
+    assert_eq!(
+        exec(&ROVER_GAME, &s(&["run", "--hlep", "--help"])).unwrap(),
+        run
+    );
+    assert_eq!(
+        exec(&ROVER_GAME, &s(&["run", "--hlep"])).unwrap_err().code,
+        "E-USAGE"
+    );
+    let perf = exec(&ROVER_GAME, &s(&["perf", "run", "--help"])).unwrap();
+    assert_eq!(perf["command"]["name"], "perf");
+    for bad in [
+        s(&["help", "nope"]),
+        s(&["nope", "--help"]),
+        s(&["help", "ping", "extra"]),
+        s(&["help", "--unknown"]),
+        s(&["help", "perf", "--game"]),
+        s(&["ping", "--help", "--game="]),
+        s(&["ping", "--game=a", "--game=b", "--help"]),
+        s(&["help", "--game=one", "ping", "--game", "two"]),
+    ] {
+        assert_eq!(
+            exec(&ROVER_GAME, &bad).unwrap_err().code,
+            "E-USAGE",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn command_help_never_invokes_host_code_and_skips_values_and_literals() {
+    let guarded = Game {
+        verbs: &[Verb {
+            name: "publish",
+            usage: "sample publish [--out FILE]",
+            doc: "Write the output",
+            run: |_, _| panic!("help must not invoke a verb"),
+        }],
+        ..Game::ENGINE
+    };
+    let unusual = Game {
+        verbs: &[Verb {
+            name: "--publish",
+            usage: "sample --publish",
+            doc: "Option-shaped verb",
+            run: |_, _| panic!("help must not invoke an option-shaped verb"),
+        }],
+        ..Game::ENGINE
+    };
+    let error = exec(&unusual, &s(&["--publish", "--help"])).unwrap_err();
+    assert_eq!(error.code, "E-USAGE");
+    let expected = exec(&guarded, &s(&["help", "publish"])).unwrap();
+    assert_eq!(expected["command"]["kind"], "verb");
+    for args in [
+        s(&["publish", "--help"]),
+        s(&["publish", "--out", "file", "-h"]),
+        s(&["publish", "--set", "name=abc", "--help", "--", "other"]),
+        s(&["publish", "--out", "--help", "-h"]),
+    ] {
+        assert_eq!(exec(&guarded, &args).unwrap(), expected);
+    }
+    for args in [
+        s(&["--", "--help", "b.png"]),
+        s(&["--out", "-h"]),
+        s(&["--set", "foo=--help"]),
+        s(&["--game", "--help"]),
+        s(&["--tag", "--help", "--", "-h"]),
+    ] {
+        let mut call = s(&["ping"]);
+        call.extend_from_slice(&args);
+        assert_eq!(exec(&ROVER_GAME, &call).unwrap()["echo"], json!(args));
+    }
+    let dir = TempDir::new("help_value");
+    let missing = dir.0.join("missing.toml");
+    let result = exec(
+        &ROVER_GAME,
+        &s(&["run", missing.to_str().unwrap(), "--set", "foo=--help"]),
+    );
+    assert!(result.is_err(), "run must process its scenario");
+}
+
+#[test]
+#[cfg(unix)]
+fn command_help_delegates_only_the_topic_to_a_game_runner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("help_delegate");
+    let runner = dir.0.join("runner.sh");
+    fs::write(
+        &runner,
+        r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = help ] && [ "$2" = ping ] || exit 1
+printf '{"ok":true,"delegated":true}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = dir.0.join("game.toml");
+    fs::write(
+        &file,
+        "name = \"test\"\nplugins = [\"rover\"]\nrunner = \"./runner.sh\"\n",
+    )
+    .unwrap();
+    let p = file.to_str().unwrap();
+    for args in [
+        s(&["help", "ping", "--game", p]),
+        s(&["help", "--game", p, "ping"]),
+        s(&["ping", "--help", "--game", p]),
+        s(&[
+            "ping",
+            &format!("--game={p}"),
+            "--out",
+            "unsafe-to-run",
+            "-h",
+        ]),
+    ] {
+        let result = exec(&Game::ENGINE, &args).unwrap();
+        assert_eq!(result["delegated"], true, "{args:?}");
+    }
+    let result = exec(&ROVER_GAME, &s(&["help", "--game", p, "ping"])).unwrap();
+    assert_eq!(result["command"]["name"], "ping");
+}
+
+#[test]
+fn command_help_round_trips_through_a_real_runner() {
+    use std::io::Write;
+
+    // Use Cargo's already closed executable. A concurrent fork while
+    // copying a runner can leave an inherited writer and make exec fail
+    // with ETXTBSY. Only create a manifest beside the original binary.
+    struct Manifest(PathBuf);
+    impl Drop for Manifest {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let runner = std::path::Path::new(env!("CARGO_BIN_EXE_scrim"));
+    let name = runner.file_name().unwrap().to_str().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = runner.with_file_name(format!(".scrim-help-{}-{nonce}.toml", std::process::id()));
+    let mut file = fs::File::create_new(&path).unwrap();
+    let manifest = Manifest(path);
+    writeln!(
+        file,
+        "name = \"test\"\nplugins = [\"rover\"]\nrunner = \"./{name}\""
+    )
+    .unwrap();
+    drop(file);
+
+    let p = manifest.0.to_str().unwrap();
+    let expected = exec(&Game::ENGINE, &s(&["help", "run"])).unwrap();
+    let delegated = exec(&Game::ENGINE, &s(&["run", "--help", "--game", p])).unwrap();
+    assert_eq!(delegated, expected);
+    let bad = exec(&Game::ENGINE, &s(&["help", "nope", "--game", p])).unwrap_err();
+    assert_eq!(bad.code, "E-USAGE");
+}

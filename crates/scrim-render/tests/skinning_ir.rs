@@ -2,8 +2,9 @@
 
 use scrim_core::glam::{Mat4, Vec3};
 use scrim_render::{
-    Camera, Frame, Instance, MAX_SKIN_BONES, Material, MeshData, Primitive, SkinInfluence,
-    SkinInfluenceData, SkinPaletteData, Vertex, compress_best_four, skin_vertices_into,
+    Camera, Frame, Instance, MAX_SKIN_BONES, Material, MeshData, PreparedFrame, Primitive,
+    SkinInfluence, SkinInfluenceData, SkinPaletteData, Vertex, compress_best_four,
+    skin_vertices_into,
 };
 
 fn make_quad_mesh() -> MeshData {
@@ -323,6 +324,12 @@ fn frame_skin_ir_json_roundtrip_and_gated_ir_hash() {
 
 #[test]
 fn frame_skin_validation_rejects_invalid_combinations() {
+    fn rejects_both(f: &Frame) {
+        let err = f.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        let prepared = PreparedFrame::prepare(f).unwrap_err();
+        assert_eq!((prepared.code, prepared.message), (err.code, err.message));
+    }
     let mesh = make_quad_mesh();
     let inf_ok = SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 4]).unwrap();
     let pal_1 = SkinPaletteData::new(vec![identity_mat()]).unwrap();
@@ -340,7 +347,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(1),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 
     // 2) Missing skin_palette key.
     let mut f = Frame::default();
@@ -356,7 +363,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(99),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 
     // 3) Missing skin_influences for skinned custom mesh.
     let mut f = Frame::default();
@@ -372,7 +379,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(1),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 
     // 4) Influence vertex count mismatch.
     let mut f = Frame::default();
@@ -392,7 +399,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(1),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 
     // 5) Joint index out of palette bounds.
     let mut f = Frame::default();
@@ -412,7 +419,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(1),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 
     // 6) Two individually valid rotation matrices (0 deg and 180 deg around Z) whose 50/50
     // blend collapses the XY linear part to zero determinant -> rejected at Frame::validate().
@@ -437,7 +444,7 @@ fn frame_skin_validation_rejects_invalid_combinations() {
         )
         .with_skin_palette(1),
     );
-    assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+    rejects_both(&f);
 }
 
 #[test]

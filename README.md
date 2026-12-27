@@ -106,7 +106,9 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
   ```bash
   sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
   ```
-  Or open the repository in the preconfigured [`.devcontainer/`](.devcontainer) (Rust `1.100.0` + Lavapipe preinstalled). On **macOS / Windows**, pass `--backend auto` to `clip` to use Metal / DX12 / Vulkan.
+  Use Ubuntu 24.04 with Mesa 25.2+ as the Linux software rendering baseline. On older hosts, see [choosing a Vulkan driver](docs/GPU_WORKFLOW.md#local-linux-vulkan) before diagnosing a normal-map test failure.
+
+  The optional Debian [`.devcontainer/`](.devcontainer) includes Rust `1.100.0` and Lavapipe. Its Mesa version may differ from CI. On **macOS / Windows**, pass `--backend auto` to `clip` to use Metal / DX12 / Vulkan.
 - **First build note:** The initial cold compile linking `scrim-render` (`wgpu`/`naga`/`ash` at `opt-level = 3`) takes ~2 minutes; subsequent incremental builds and Lavapipe captures take ~1 second.
 
 ### Run Verification & Examples
