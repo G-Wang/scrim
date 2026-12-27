@@ -157,6 +157,7 @@ jobs:
         run: |
           cargo deny --locked check
           cargo deny --locked --config deny.toml --manifest-path examples/outside/Cargo.toml check
+          cargo deny --locked --config deny.toml --manifest-path examples/web-three/wasm/Cargo.toml check
 
   outside-build:
     name: Out-of-tree game workspace (examples/outside)
@@ -181,6 +182,120 @@ jobs:
         run: cargo test --manifest-path examples/outside/Cargo.toml --locked
       - name: Verify bare scrim runner delegation on examples/outside
         run: cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml
+
+  web-three-wasm:
+    name: Standalone Three.js viewer WASM bridge (examples/web-three)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            examples/web-three/wasm -> target
+      - name: Verify examples/web-three/wasm clippy.toml matches root
+        run: diff -u clippy.toml examples/web-three/wasm/clippy.toml
+      - name: Check JS module syntax and Rust formatting
+        run: |
+          node --input-type=module --check < examples/web-three/viewer.js
+          cargo fmt --manifest-path examples/web-three/wasm/Cargo.toml -- --check
+      - name: Lint and test examples/web-three/wasm natively
+        run: |
+          cargo clippy --manifest-path examples/web-three/wasm/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path examples/web-three/wasm/Cargo.toml --locked
+      - name: Lint and build wasm32-unknown-unknown cdylib
+        run: |
+          cargo clippy --manifest-path examples/web-three/wasm/Cargo.toml --target wasm32-unknown-unknown --lib --locked -- -D warnings
+          cargo build --manifest-path examples/web-three/wasm/Cargo.toml --target wasm32-unknown-unknown --lib --release --locked
+      - name: Instantiate raw .wasm with zero host imports and verify ABI safety & replay parity
+        run: |
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync("examples/web-three/wasm/target/wasm32-unknown-unknown/release/scrim_web_three_wasm.wasm");
+            (async () => {
+              const { instance } = await WebAssembly.instantiate(bytes, {});
+              const ex = instance.exports;
+              const dec = new TextDecoder();
+              const enc = new TextEncoder();
+              const readOut = (h) => dec.decode(new Uint8Array(ex.memory.buffer, ex.wasm_out_ptr(h) >>> 0, ex.wasm_out_len(h) >>> 0).slice());
+              const readLastErr = () => dec.decode(new Uint8Array(ex.memory.buffer, ex.wasm_last_err_ptr() >>> 0, ex.wasm_last_err_len() >>> 0).slice());
+              const writeIn = (s) => { const b = enc.encode(s); const p = ex.wasm_in_prepare(b.length) >>> 0; new Uint8Array(ex.memory.buffer, p, b.length).set(b); return [p, b.length]; };
+              const assertErrJson = (txt, ctx) => { const o = JSON.parse(txt); if (o.ok !== false || !o.code) throw new Error(ctx + ": bad error json " + txt); };
+
+              // Verify tick_hz == 0 is rejected (not silently coerced) and records LAST_ERR.
+              if ((ex.wasm_create(7, 0, 0) >>> 0) !== 0) throw new Error("expected tick_hz=0 to fail");
+              assertErrJson(readLastErr(), "tick_hz=0");
+
+              // Verify u64::MAX seed round-trips as exact decimal string.
+              const hMax = ex.wasm_create(0xffffffff, 0xffffffff, 60) >>> 0;
+              if (!hMax || !ex.wasm_frame_json(hMax)) throw new Error(readLastErr() || readOut(hMax));
+              const envMax = JSON.parse(readOut(hMax));
+              if (envMax.seed !== "18446744073709551615") throw new Error("u64::MAX seed mismatch: " + envMax.seed);
+              ex.wasm_destroy(hMax);
+
+              const h1 = ex.wasm_create(7, 0, 60) >>> 0;
+              if (!h1) throw new Error("wasm_create failed: " + readLastErr());
+
+              // Out-of-bounds / null pointer ABI safety checks (must return 0 with JSON error, never trap or UB).
+              if (ex.wasm_input(h1, 0xfffffff0, 32, 1.0) !== 0) throw new Error("expected OOB wasm_input to fail");
+              assertErrJson(readOut(h1), "oob wasm_input");
+              if (ex.wasm_input(h1, 0, 4, 1.0) !== 0) throw new Error("expected null wasm_input to fail");
+              assertErrJson(readOut(h1), "null wasm_input");
+              if (ex.wasm_command(h1, 0xfffffff0, 8, 0xfffffff8, 8) !== 0) throw new Error("expected OOB wasm_command to fail");
+              assertErrJson(readOut(h1), "oob wasm_command");
+              if (ex.wasm_input(999, 0, 0, 1.0) !== 0) throw new Error("expected invalid handle to fail");
+              assertErrJson(readLastErr(), "invalid handle");
+
+              // Drive inputs + command + step + inspect + custom mesh + seek + replay parity.
+              const [ap, al] = writeIn("forward");
+              if (!ex.wasm_input(h1, ap, al, 1.0)) throw new Error(readOut(h1));
+              const nameB = enc.encode("pulse_cmd");
+              const dataB = enc.encode(JSON.stringify({ strength: 2.5 }));
+              const cp = ex.wasm_in_prepare(nameB.length + dataB.length) >>> 0;
+              const cm = new Uint8Array(ex.memory.buffer, cp, nameB.length + dataB.length);
+              cm.set(nameB, 0);
+              cm.set(dataB, nameB.length);
+              if (!ex.wasm_command(h1, cp, nameB.length, cp + nameB.length, dataB.length)) throw new Error(readOut(h1));
+              if (!ex.wasm_step(h1, 60)) throw new Error(readOut(h1));
+              if (!ex.wasm_frame_json(h1)) throw new Error(readOut(h1));
+              const env1 = JSON.parse(readOut(h1));
+              if (env1.tick !== 60 || env1.sim_hash.length !== 16 || env1.ir_hash.length !== 16) throw new Error("bad envelope");
+              if ((ex.wasm_texture_rgba_len(h1, 101, 0) >>> 0) !== 32 * 32 * 4) throw new Error("bad tex 101 len");
+              if ((ex.wasm_texture_rgba_len(h1, 202, 0) >>> 0) !== 32 * 32 * 4) throw new Error("bad tex 202 len");
+
+              // Entity JSON & custom mesh binary buffers.
+              if (!ex.wasm_entity_json(h1, 0)) throw new Error(readOut(h1));
+              const ent0 = JSON.parse(readOut(h1));
+              if (ent0.entity_index !== 0 || !ent0.components.rover) throw new Error("bad entity_json");
+              const [mp, ml] = writeIn("beacon_pyramid");
+              if (!ex.wasm_custom_mesh_prepare(h1, mp, ml)) throw new Error(readOut(h1));
+              if ((ex.wasm_custom_mesh_verts_len(h1) >>> 0) !== 18 * 32 || (ex.wasm_custom_mesh_idx_len(h1) >>> 0) !== 18 * 4) {
+                throw new Error("bad custom mesh byte sizes");
+              }
+
+              // Seek back and forward -> exact hash parity.
+              if (!ex.wasm_seek(h1, 15, 0) || !ex.wasm_seek(h1, 60, 0)) throw new Error(readOut(h1));
+              if (!ex.wasm_frame_json(h1)) throw new Error(readOut(h1));
+              const envAfterSeek = JSON.parse(readOut(h1));
+              if (envAfterSeek.sim_hash !== env1.sim_hash || envAfterSeek.ir_hash !== env1.ir_hash) throw new Error("seek hash mismatch");
+
+              // Export InputRecord and replay in fresh session -> exact hash parity.
+              if (!ex.wasm_record_json(h1)) throw new Error(readOut(h1));
+              const rec = readOut(h1);
+              const [rp, rl] = writeIn(rec);
+              const h2 = ex.wasm_create_from_record(rp, rl) >>> 0;
+              if (!h2 || !ex.wasm_step(h2, 60) || !ex.wasm_frame_json(h2)) throw new Error(readLastErr() || readOut(h2));
+              const env2 = JSON.parse(readOut(h2));
+              if (env2.sim_hash !== env1.sim_hash || env2.ir_hash !== env1.ir_hash) throw new Error("replay hash mismatch");
+              ex.wasm_destroy(h1);
+              ex.wasm_destroy(h2);
+              console.log("WASM ABI & parity OK:", { sim_hash: env1.sim_hash, ir_hash: env1.ir_hash });
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
 
   visual-smoke:
     name: Headless visual closed-loop smoke (Lavapipe)

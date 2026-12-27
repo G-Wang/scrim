@@ -78,3 +78,11 @@ a PR is merged.
   gating procedure from Recommendation ITU-R BS.1770-4 ("Algorithms to measure audio programme
   loudness and true-peak audio level", 2015), implemented cleanly from the published standard.
 
+## Optional Browser Example Dependencies (Not Linked into Rust Core)
+
+- **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):
+  Optional client-side WebGL renderer (`three.module.min.js`, `three.core.min.js`, and
+  `examples/jsm/controls/OrbitControls.js`) loaded via browser ES import map (or optionally
+  vendored into gitignored `examples/web-three/vendor/` with SHA-256 verification).
+  Copyright © 2010–2025 three.js authors, MIT License (<https://github.com/mrdoob/three.js>).
+
