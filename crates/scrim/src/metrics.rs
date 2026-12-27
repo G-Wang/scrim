@@ -888,6 +888,15 @@ fn extract_img_diff_json(obj: &Map<String, Value>) -> ExtractedArtifact {
             insert_metric(&mut out, k, v);
         }
     }
+    match obj.get("largest_diff_region") {
+        Some(Value::Null) => insert_metric(&mut out, "largest_diff_region.pixels", 0.0),
+        Some(Value::Object(region)) => {
+            if let Some(pixels) = region.get("pixels").and_then(Value::as_f64) {
+                insert_metric(&mut out, "largest_diff_region.pixels", pixels);
+            }
+        }
+        _ => {}
+    }
     if let Some(v) = obj.get("exact_match") {
         out.exact.insert("exact_match".into(), v.clone());
     }
@@ -1563,7 +1572,12 @@ fn default_direction(key: &str) -> Option<MetricDir> {
         || key.starts_with("write_costs.")
         || matches!(
             key,
-            "mean_abs_error" | "rmse" | "max_channel_diff" | "diff_pixels" | "diff_fraction"
+            "mean_abs_error"
+                | "rmse"
+                | "max_channel_diff"
+                | "diff_pixels"
+                | "diff_fraction"
+                | "largest_diff_region.pixels"
         )
     {
         return Some(MetricDir::LowerIsBetter);
@@ -2270,4 +2284,45 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
         replace_file(p, text.as_bytes())?;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod img_diff_metric_tests {
+    use super::*;
+
+    #[test]
+    fn extract_img_diff_json_reads_largest_diff_region_pixels_and_handles_null_or_absent() {
+        let with_region = json!({
+            "exact_match": false,
+            "max_channel_diff": 25,
+            "mean_abs_error": 0.01,
+            "rmse": 0.02,
+            "psnr_db": 34.0,
+            "diff_pixels": 12,
+            "diff_fraction": 0.003,
+            "largest_diff_region": { "pixels": 7, "bbox": [2, 3, 4, 6] }
+        });
+        let ex1 = extract_img_diff_json(with_region.as_object().unwrap());
+        assert_eq!(ex1.metrics.get("largest_diff_region.pixels"), Some(&7.0));
+
+        let with_null = json!({
+            "exact_match": true,
+            "diff_pixels": 0,
+            "largest_diff_region": null
+        });
+        let ex2 = extract_img_diff_json(with_null.as_object().unwrap());
+        assert_eq!(ex2.metrics.get("largest_diff_region.pixels"), Some(&0.0));
+
+        let legacy = json!({
+            "exact_match": false,
+            "diff_pixels": 4
+        });
+        let ex3 = extract_img_diff_json(legacy.as_object().unwrap());
+        assert!(!ex3.metrics.contains_key("largest_diff_region.pixels"));
+
+        assert_eq!(
+            default_direction("largest_diff_region.pixels"),
+            Some(MetricDir::LowerIsBetter)
+        );
+    }
 }

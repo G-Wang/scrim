@@ -333,8 +333,8 @@ pub fn run_inspect(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> 
 
 /// Executes the CPU-only `img-diff` verb: compares two PNG files, computes
 /// quantitative error metrics (`exact_match`, `max_channel_diff`, `mean_abs_error`,
-/// `rmse`, `psnr_db`, `diff_pixels`, `diff_fraction`), optionally writes an
-/// amplified visual diff heatmap PNG, and enforces any requested thresholds.
+/// `rmse`, `psnr_db`, `diff_pixels`, `diff_fraction`, `largest_diff_region`),
+/// optionally writes an amplified visual diff heatmap PNG, and enforces any requested thresholds.
 pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut out_heatmap: Option<PathBuf> = None;
@@ -344,6 +344,7 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut max_mae: Option<f64> = None;
     let mut min_psnr: Option<f64> = None;
     let mut max_diff_fraction: Option<f64> = None;
+    let mut max_contiguous_pixels: Option<u64> = None;
     let mut require_exact = false;
 
     let mut i = 0;
@@ -436,6 +437,15 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
                     i += 1;
                     continue;
                 }
+                "--max-contiguous-pixels" => {
+                    let v = parse_u64(
+                        next_val(args, &mut i, "--max-contiguous-pixels")?,
+                        "--max-contiguous-pixels",
+                    )?;
+                    max_contiguous_pixels = Some(v);
+                    i += 1;
+                    continue;
+                }
                 "--exact" => {
                     require_exact = true;
                     i += 1;
@@ -443,7 +453,7 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
                 }
                 a if a.starts_with('-') => {
                     return Err(usage(format!(
-                        "unknown flag `{a}` for `img-diff` (expected `--out`, `--amplify`, `--tolerance`, `--max-mae`, `--min-psnr`, `--max-diff-fraction`, `--exact`, `--game`)"
+                        "unknown flag `{a}` for `img-diff` (expected `--out`, `--amplify`, `--tolerance`, `--max-mae`, `--min-psnr`, `--max-diff-fraction`, `--max-contiguous-pixels`, `--exact`, `--game`)"
                     )));
                 }
                 _ => {}
@@ -455,7 +465,7 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
     if paths.len() != 2 {
         return Err(usage(
-            "usage: <game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--exact] [--game game.toml]",
+            "usage: <game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--max-contiguous-pixels N] [--exact] [--game game.toml]",
         ));
     }
     if let Some(gp) = &game_path {
@@ -503,6 +513,14 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
             diff.diff_fraction
         ));
     }
+    if let Some(lim) = max_contiguous_pixels {
+        let largest = diff.largest_diff_region.map_or(0, |r| r.pixels);
+        if largest > lim {
+            failures.push(format!(
+                "largest_diff_region.pixels {largest} exceeds --max-contiguous-pixels {lim}"
+            ));
+        }
+    }
 
     let ok = failures.is_empty();
     let mut report = Map::new();
@@ -522,6 +540,10 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
     report.insert("psnr_db".into(), json!(diff.psnr_db));
     report.insert("diff_pixels".into(), json!(diff.diff_pixels));
     report.insert("diff_fraction".into(), json!(diff.diff_fraction));
+    report.insert(
+        "largest_diff_region".into(),
+        json!(diff.largest_diff_region),
+    );
     if let Some(out) = &out_heatmap {
         report.insert("heatmap".into(), json!(out.display().to_string()));
     }
@@ -829,6 +851,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
         let ir_hash = frame.ir_hash()?;
         let img = renderer.render(&frame)?;
         let metrics = img.metrics();
+        let rendering = renderer.frame_rendering_telemetry(&frame);
 
         let mut summary = json!({
             "index": frame_idx,
@@ -841,6 +864,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
             "luma_std": metrics.luma_std,
             "is_blank": metrics.is_blank,
             "instance_count": frame.instances.len(),
+            "rendering": rendering,
         });
 
         if let Some(dir) = &frames_dir {
@@ -1047,7 +1071,7 @@ macro_rules! render_verbs {
             },
             $crate::__scrim::Verb {
                 name: "img-diff",
-                usage: "<game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--exact] [--game game.toml]",
+                usage: "<game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--max-contiguous-pixels N] [--exact] [--game game.toml]",
                 doc: "Compare two PNG renders, emit quantitative diff metrics and optional heatmap, and enforce thresholds",
                 run: |host, args| $crate::cli::run_img_diff(host, args),
             },
@@ -1070,7 +1094,7 @@ macro_rules! render_verbs {
             },
             $crate::__scrim::Verb {
                 name: "img-diff",
-                usage: "<game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--exact] [--game game.toml]",
+                usage: "<game> img-diff <a.png> <b.png> [--out heatmap.png] [--amplify N] [--tolerance N] [--max-mae F] [--min-psnr F] [--max-diff-fraction F] [--max-contiguous-pixels N] [--exact] [--game game.toml]",
                 doc: "Compare two PNG renders, emit quantitative diff metrics and optional heatmap, and enforce thresholds",
                 run: |host, args| $crate::cli::run_img_diff(host, args),
             },
@@ -1605,5 +1629,242 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dash_ok["ok"], true, "{dash_ok}");
+    }
+
+    #[test]
+    fn img_diff_largest_region_and_max_contiguous_pixels_cli() {
+        let dir = TempDir::new("img-diff-region");
+        let a_path = dir.path().join("a.png");
+        let b_path = dir.path().join("b.png");
+
+        let base = vec![40u8; 8 * 8 * 4];
+        let mut modified = base.clone();
+        // Diagonal 3-pixel 8-connected cluster: (1,1), (2,2), (3,2) with strong delta,
+        // plus one weak delta=2 pixel at (4,2) that tolerance=2 strips away.
+        for &(x, y, val) in &[(1u32, 1u32, 200u8), (2, 2, 200), (3, 2, 200), (4, 2, 42)] {
+            let idx = ((y * 8 + x) as usize) * 4;
+            modified[idx] = val;
+        }
+        RenderedImage::new(8, 8, base)
+            .unwrap()
+            .write_png(&a_path)
+            .unwrap();
+        RenderedImage::new(8, 8, modified)
+            .unwrap()
+            .write_png(&b_path)
+            .unwrap();
+
+        let mut host = Host::new(&TEST_GAME);
+        let a_s = a_path.to_str().unwrap();
+        let b_s = b_path.to_str().unwrap();
+
+        // Identical files -> largest_diff_region is null and --max-contiguous-pixels 0 passes.
+        let same =
+            run_img_diff(&mut host, &s(&[a_s, a_s, "--max-contiguous-pixels", "0"])).unwrap();
+        assert_eq!(same["ok"], true);
+        assert!(same["largest_diff_region"].is_null());
+
+        // Tolerance 0: all 4 pixels connect -> pixels=4, bbox=[1,1,4,2]; limit 4 passes, limit 3 fails E-INVARIANT.
+        let pass_eq =
+            run_img_diff(&mut host, &s(&[a_s, b_s, "--max-contiguous-pixels", "4"])).unwrap();
+        assert_eq!(pass_eq["ok"], true);
+        assert_eq!(pass_eq["largest_diff_region"]["pixels"], 4);
+        assert_eq!(pass_eq["largest_diff_region"]["bbox"], json!([1, 1, 4, 2]));
+
+        let fail_lim =
+            run_img_diff(&mut host, &s(&[a_s, b_s, "--max-contiguous-pixels", "3"])).unwrap();
+        assert_eq!(fail_lim["ok"], false);
+        assert_eq!(fail_lim["code"], "E-INVARIANT");
+
+        // Tolerance 2 strips pixel (4,2) -> pixels=3, bbox=[1,1,3,2]; limit 3 now passes!
+        let tol_pass = run_img_diff(
+            &mut host,
+            &s(&[a_s, b_s, "--tolerance", "2", "--max-contiguous-pixels", "3"]),
+        )
+        .unwrap();
+        assert_eq!(tol_pass["ok"], true);
+        assert_eq!(tol_pass["largest_diff_region"]["pixels"], 3);
+        assert_eq!(tol_pass["largest_diff_region"]["bbox"], json!([1, 1, 3, 2]));
+
+        // Invalid values rejected with E-USAGE.
+        for bad in ["-1", "abc", "1.5"] {
+            let err = run_img_diff(&mut host, &s(&[a_s, b_s, "--max-contiguous-pixels", bad]))
+                .unwrap_err();
+            assert_eq!(err.code, "E-USAGE", "bad value `{bad}` must fail E-USAGE");
+        }
+        let missing =
+            run_img_diff(&mut host, &s(&[a_s, b_s, "--max-contiguous-pixels"])).unwrap_err();
+        assert_eq!(missing.code, "E-USAGE");
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn clip_emits_per_frame_rendering_telemetry_ldr_and_hdr() {
+        use crate::ir::{
+            BloomConfig, ContactAoConfig, DofConfig, Instance, Material, PostFxConfig, Primitive,
+            SpatialAaConfig, SsgiConfig,
+        };
+        use scrim_math::glam::Vec3;
+
+        fn ldr_or_hdr_extract(sim: &scrim_core::Sim) -> Result<Frame, Error> {
+            let mut f = dummy_extract(sim)?;
+            if sim.tick() == 0 {
+                // Frame 0: LDR, shadows on, no SSS.
+                f.sun.casts_shadow = true;
+                f.post_fx = PostFxConfig::default();
+            } else if sim.tick() == 1 {
+                // Frame 1: HDR with every post-FX enabled + SSS instance + shadows off.
+                f.sun.casts_shadow = false;
+                f.post_fx = PostFxConfig {
+                    hdr_pipeline: true,
+                    bloom: BloomConfig {
+                        enabled: true,
+                        intensity: 0.25,
+                        mip_levels: 3,
+                        ..BloomConfig::default()
+                    },
+                    contact_ao: ContactAoConfig {
+                        enabled: true,
+                        strength: 0.5,
+                        ..ContactAoConfig::default()
+                    },
+                    ssgi: SsgiConfig {
+                        enabled: true,
+                        intensity: 0.3,
+                        ..SsgiConfig::default()
+                    },
+                    dof: DofConfig {
+                        enabled: true,
+                        max_blur_px: 4.0,
+                        ..DofConfig::default()
+                    },
+                    spatial_aa: SpatialAaConfig {
+                        enabled: true,
+                        strength: 0.5,
+                        ..SpatialAaConfig::default()
+                    },
+                    dither: true,
+                    ..PostFxConfig::default()
+                };
+                let mut skin_mat = Material::matte(0.8, 0.6, 0.5, 0.5);
+                skin_mat.sss_strength = 0.6;
+                f.instances.push(Instance::new(
+                    99,
+                    "sss_prop",
+                    Primitive::Sphere {
+                        radius: 0.3,
+                        segments: 8,
+                        rings: 8,
+                    },
+                    Vec3::new(0.0, 0.5, 0.0),
+                    skin_mat,
+                ));
+            } else {
+                // Frame 2: HDR enabled, but enabled sub-passes have zero strength/intensity/blur
+                // so shader guards skip them -> telemetry must truthfully report false.
+                f.sun.casts_shadow = true;
+                f.post_fx = PostFxConfig {
+                    hdr_pipeline: true,
+                    bloom: BloomConfig {
+                        enabled: true,
+                        intensity: 0.0,
+                        mip_levels: 3,
+                        ..BloomConfig::default()
+                    },
+                    contact_ao: ContactAoConfig {
+                        enabled: true,
+                        strength: 0.0,
+                        ..ContactAoConfig::default()
+                    },
+                    ssgi: SsgiConfig {
+                        enabled: true,
+                        intensity: 0.0,
+                        ..SsgiConfig::default()
+                    },
+                    dof: DofConfig {
+                        enabled: true,
+                        max_blur_px: 0.0,
+                        ..DofConfig::default()
+                    },
+                    spatial_aa: SpatialAaConfig {
+                        enabled: true,
+                        strength: 0.0,
+                        ..SpatialAaConfig::default()
+                    },
+                    dither: false,
+                    ..PostFxConfig::default()
+                };
+            }
+            Ok(f)
+        }
+
+        let dir = TempDir::new("clip-rendering-telemetry");
+        let sc_path = dir.path().join("s.toml");
+        std::fs::write(&sc_path, "[sim]\nseed = 1\nticks = 5\n").unwrap();
+
+        let mut host = Host::new(&TEST_GAME);
+        let backend_flag = if cfg!(target_os = "macos") {
+            "auto"
+        } else {
+            "software"
+        };
+        let rep = run_clip(
+            &mut host,
+            &s(&[
+                sc_path.to_str().unwrap(),
+                "--at",
+                "0,1,2",
+                "--width",
+                "64",
+                "--height",
+                "64",
+                "--backend",
+                backend_flag,
+            ]),
+            ldr_or_hdr_extract,
+        )
+        .unwrap();
+        assert_eq!(rep["ok"], true, "{rep}");
+        let frames = rep["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+
+        // Frame 0 (LDR, shadows=true, sss_lut=false)
+        let r0 = &frames[0]["rendering"];
+        assert!(r0["backend"].as_str().is_some_and(|b| !b.is_empty()));
+        assert_eq!(r0["hdr_active"], false);
+        assert!(r0["hdr_fallback_reason"].is_null());
+        assert_eq!(r0["bloom"], false);
+        assert_eq!(r0["contact_ao"], false);
+        assert_eq!(r0["ssgi"], false);
+        assert_eq!(r0["dof"], false);
+        assert_eq!(r0["spatial_aa"], false);
+        assert_eq!(r0["dither"], false);
+        assert_eq!(r0["sss_lut"], false);
+        assert_eq!(r0["shadows"], true);
+
+        // Frame 1 (HDR + all post-FX + sss_lut=true + shadows=false)
+        let r1 = &frames[1]["rendering"];
+        assert_eq!(r1["hdr_active"], true);
+        assert!(r1["hdr_fallback_reason"].is_null());
+        assert_eq!(r1["bloom"], true);
+        assert_eq!(r1["contact_ao"], true);
+        assert_eq!(r1["ssgi"], true);
+        assert_eq!(r1["dof"], true);
+        assert_eq!(r1["spatial_aa"], true);
+        assert_eq!(r1["dither"], true);
+        assert_eq!(r1["sss_lut"], true);
+        assert_eq!(r1["shadows"], false);
+
+        // Frame 2 (HDR active, zero-strength sub-passes reported false)
+        let r2 = &frames[2]["rendering"];
+        assert_eq!(r2["hdr_active"], true);
+        assert_eq!(r2["bloom"], false);
+        assert_eq!(r2["contact_ao"], false);
+        assert_eq!(r2["ssgi"], false);
+        assert_eq!(r2["dof"], false);
+        assert_eq!(r2["spatial_aa"], false);
+        assert_eq!(r2["dither"], false);
+        assert_eq!(r2["sss_lut"], false);
+        assert_eq!(r2["shadows"], true);
     }
 }

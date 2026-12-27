@@ -100,7 +100,7 @@ pub use cli::run_clip;
 #[cfg(feature = "cli")]
 pub use cli::{parse_visual_check, run_img_diff, run_inspect};
 pub use image::{
-    ContactTile, ImageDiff, ImageMetrics, MAX_DECODE_BYTES, MAX_IMAGE_DIMENSION,
+    ContactTile, DiffRegion, ImageDiff, ImageMetrics, MAX_DECODE_BYTES, MAX_IMAGE_DIMENSION,
     MAX_PNG_FILE_BYTES, RenderedImage, contact_sheet, contact_sheet_dimensions,
 };
 pub use invariants::{
@@ -134,9 +134,9 @@ pub use multiview::{
 pub use multiview::{MultiviewCapture, MultiviewOutput, ViewMetadata};
 #[cfg(feature = "gpu")]
 pub use renderer::{
-    AdapterSummary, BackendPref, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
-    MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE,
-    RenderConfig, Renderer,
+    AdapterSummary, BackendPref, FrameRenderingTelemetry, MAX_CACHED_PRIMITIVES,
+    MAX_CACHED_TEXTURES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_TEXTURE_CACHE_BYTES,
+    MIN_SHADOW_SIZE, RenderConfig, Renderer,
 };
 pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,

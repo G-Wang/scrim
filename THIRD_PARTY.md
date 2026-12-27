@@ -170,6 +170,14 @@ a PR is merged.
   RFC 4648 Section 4 strict Base64 decoding, and Shepperd's 1978 matrix-to-quaternion extraction.
   Zero third-party glTF parser code was copied.
 
+- **Per-Frame Active-Path Rendering Telemetry & 8-Connected `largest_diff_region` Metric** (`crates/scrim-render/src/renderer.rs`, `crates/scrim-render/src/image.rs`, `crates/scrim-render/src/cli.rs`):
+  Clean-room pure-Rust design concepts adapted from `georgevibing/raysynapse`
+  (`docs/agent-json.md` `"rendering"` block and `docs/engineering/motion-review.md`
+  `worstContiguousRegion` / `--max-contiguous-pixels`,
+  <https://github.com/georgevibing/raysynapse>, commit
+  `c28623ab58b2402c139b2c2873ba525537c9f0d1`), Copyright (c) 2026 georgevibing and
+  contributors, MIT License. Zero third-party code was copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):
