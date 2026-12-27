@@ -178,6 +178,8 @@ pub struct FieldInfo {
     pub schema: fn() -> String,
     /// Variant names if the field is a `reflect_enum!`, else empty.
     pub variants: fn() -> &'static [&'static str],
+    /// Subfield metadata if the field is (or wraps) a reflected struct, else empty.
+    pub subfields: fn() -> &'static [FieldInfo],
     /// Inline physical unit declared as `["m"]`, or `""` when omitted.
     pub unit: &'static str,
     /// Inclusive numeric bounds as `(lo, hi)` (open ends as `±f64::INFINITY`), or `None`.
@@ -308,6 +310,12 @@ pub trait Field: Sized + 'static {
 
     /// Variant names for `reflect_enum!` types (empty otherwise).
     fn variants() -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Subfield metadata when this type is (or wraps via `[T; N]`, `Vec<T>`, or `Option<T>`)
+    /// a reflected struct; empty otherwise.
+    fn subfields() -> &'static [FieldInfo] {
         &[]
     }
 
@@ -1201,6 +1209,7 @@ macro_rules! __reflect_struct {
                     ty: <$t as $crate::Field>::ty,
                     schema: <$t as $crate::Field>::schema,
                     variants: <$t as $crate::Field>::variants,
+                    subfields: <$t as $crate::Field>::subfields,
                     unit: $crate::__unit_str!($($unit)?),
                     range: match $crate::__reflect_range_const!($($range)*) {
                         ::core::option::Option::Some(r) => {
@@ -1319,6 +1328,9 @@ macro_rules! __reflect_struct {
 
             fn ty() -> ::std::string::String {
                 ::std::string::ToString::to_string(::core::stringify!($name))
+            }
+            fn subfields() -> &'static [$crate::FieldInfo] {
+                <$name as $crate::Reflect>::fields()
             }
             #[allow(unused_variables)]
             fn schema_with(seen: &mut ::std::vec::Vec<::core::any::TypeId>) -> ::std::string::String {
