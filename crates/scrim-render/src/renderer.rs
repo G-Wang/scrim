@@ -21,6 +21,9 @@ use wgpu::wgc::resource::ParentDevice;
 
 #[cfg(test)]
 mod pbr_material_tests;
+mod post_fx;
+#[cfg(test)]
+mod post_fx_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
@@ -153,7 +156,9 @@ pub struct Renderer {
     label_passes: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    scene_shader: wgpu::ShaderModule,
     frame_bgl: wgpu::BindGroupLayout,
+    shadow_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_mask_pipeline: wgpu::RenderPipeline,
@@ -172,6 +177,8 @@ pub struct Renderer {
     #[cfg(test)]
     pub(crate) passes: PassCounts,
     textures: texture::TextureCache,
+    hdr_caps: post_fx::HdrCaps,
+    hdr: Option<post_fx::HdrState>,
 }
 
 #[cfg(test)]
@@ -249,12 +256,14 @@ impl Renderer {
             ))
         })?;
 
-        Self::from_device(
+        let hdr_caps = post_fx::HdrCaps::from_adapter_and_device(&adapter, &device);
+        Self::from_device_with_caps(
             device,
             queue,
             adapter_summary,
             wgpu::TextureFormat::Rgba8Unorm,
             cfg,
+            hdr_caps,
         )
     }
 
@@ -274,6 +283,18 @@ impl Renderer {
         adapter_summary: AdapterSummary,
         target_format: wgpu::TextureFormat,
         cfg: RenderConfig,
+    ) -> Result<Self, Error> {
+        let hdr_caps = post_fx::HdrCaps::from_device(&device);
+        Self::from_device_with_caps(device, queue, adapter_summary, target_format, cfg, hdr_caps)
+    }
+
+    fn from_device_with_caps(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_summary: AdapterSummary,
+        target_format: wgpu::TextureFormat,
+        cfg: RenderConfig,
+        hdr_caps: post_fx::HdrCaps,
     ) -> Result<Self, Error> {
         cfg.validate()?;
         if !matches!(
@@ -691,7 +712,9 @@ impl Renderer {
             label_passes,
             device,
             queue,
+            scene_shader: shader,
             frame_bgl,
+            shadow_bgl,
             shadow_bind_group,
             shadow_pipeline,
             shadow_mask_pipeline,
@@ -710,6 +733,8 @@ impl Renderer {
             #[cfg(test)]
             passes: PassCounts::default(),
             textures,
+            hdr_caps,
+            hdr: None,
         })
     }
 
@@ -723,6 +748,13 @@ impl Renderer {
     #[inline]
     pub fn adapter_summary(&self) -> &AdapterSummary {
         &self.adapter_summary
+    }
+
+    /// Returns `true` when this device supports the opt-in linear HDR (`Rgba16Float`)
+    /// and sampleable `Depth32Float` post-FX pipeline (`PostFxConfig::hdr_pipeline`).
+    #[inline]
+    pub fn hdr_supported(&self) -> bool {
+        self.hdr_caps.supported
     }
 
     /// Returns the number of cached procedural GPU meshes currently retained.
@@ -823,6 +855,13 @@ impl Renderer {
         cfg: RenderConfig,
     ) -> Result<Vec<RenderedImage>, Error> {
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
+        let use_hdr = frame.post_fx.hdr_pipeline;
+        if use_hdr && !self.hdr_caps.supported {
+            return Err(render_err(format!(
+                "post_fx.hdr_pipeline is not supported on this device: {}",
+                self.hdr_caps.reason
+            )));
+        }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
         // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
@@ -971,9 +1010,30 @@ impl Renderer {
             };
             self.primitive_cache.insert(key, mesh);
         }
-        let depth = self.depth_view.texture();
-        if depth.width() != cfg.width || depth.height() != cfg.height {
-            self.depth_view = make_depth(&self.device, cfg);
+        if use_hdr {
+            if let Some(hdr) = self.hdr.as_mut() {
+                hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
+            } else {
+                let mut hdr = post_fx::HdrState::new(
+                    &self.device,
+                    &self.queue,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                    self.target_format,
+                    self.hdr_caps.filterable_hdr,
+                    cfg.width,
+                    cfg.height,
+                );
+                hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
+                self.hdr = Some(hdr);
+            }
+        } else {
+            let depth = self.depth_view.texture();
+            if depth.width() != cfg.width || depth.height() != cfg.height {
+                self.depth_view = make_depth(&self.device, cfg);
+            }
         }
         self.textures.prepare(
             &self.device,
@@ -1100,12 +1160,33 @@ impl Renderer {
                 }
             }
 
+            let final_color_view = target.unwrap_or(&self.color_view);
+            let hdr_state = if use_hdr { self.hdr.as_ref() } else { None };
+            let (main_color_view, main_depth_view, sky_pipe, opaque_pipe, translucent_pipe) =
+                if let Some(hdr) = hdr_state {
+                    (
+                        &hdr.scene_hdr_view,
+                        &hdr.scene_depth_view,
+                        &hdr.hdr_sky_pipeline,
+                        &hdr.hdr_opaque_pipeline,
+                        &hdr.hdr_translucent_pipeline,
+                    )
+                } else {
+                    (
+                        final_color_view,
+                        &self.depth_view,
+                        &self.sky_pipeline,
+                        &self.opaque_pipeline,
+                        &self.translucent_pipeline,
+                    )
+                };
+
             // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-main-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target.unwrap_or(&self.color_view),
+                        view: main_color_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -1114,7 +1195,7 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
+                        view: main_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -1127,7 +1208,7 @@ impl Renderer {
                 });
 
                 // Sky gradient backdrop (writes alpha = 1.0 across entire target)
-                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_pipeline(sky_pipe);
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.draw(0..3, 0..1);
 
@@ -1142,7 +1223,7 @@ impl Renderer {
                     }
                 };
                 // Opaque 3D geometry (depth write enabled)
-                pass.set_pipeline(&self.opaque_pipeline);
+                pass.set_pipeline(opaque_pipe);
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.set_bind_group(1, &self.shadow_bind_group, &[]);
                 let mut translucent_order = Vec::new();
@@ -1166,7 +1247,7 @@ impl Renderer {
                     translucent_order.sort_by(|(da, a), (db, b)| {
                         db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx))
                     });
-                    pass.set_pipeline(&self.translucent_pipeline);
+                    pass.set_pipeline(translucent_pipe);
                     pass.set_bind_group(0, &frame_bg, &[]);
                     pass.set_bind_group(1, &self.shadow_bind_group, &[]);
                     for (_, item) in translucent_order {
@@ -1178,6 +1259,21 @@ impl Renderer {
                         }
                     }
                 }
+            }
+
+            // Pass 2 (optional bloom pyramid) + Pass 3 (composite + tonemap + sRGB encode)
+            if let Some(hdr) = hdr_state {
+                hdr.encode_post_passes(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.label_passes,
+                    frame,
+                    camera,
+                    &uniforms,
+                    self.target_format,
+                    final_color_view,
+                );
             }
 
             if target.is_some() {
@@ -1498,9 +1594,14 @@ fn build_frame_uniforms(
             camera.eye.z,
             frame.environment.fog_density,
         ],
-        cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
+        cam_right: [
+            cam_right.x,
+            cam_right.y,
+            cam_right.z,
+            f32::from(frame.post_fx.hdr_pipeline && frame.post_fx.depth_fog),
+        ],
         cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
-        cam_fwd: [f.x, f.y, f.z, 0.0],
+        cam_fwd: [f.x, f.y, f.z, f32::from(frame.post_fx.hdr_pipeline)],
         sun_dir: [
             to_sun.x,
             to_sun.y,

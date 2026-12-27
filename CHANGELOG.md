@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Opt-in Linear HDR (`Rgba16Float`), Sampleable Depth & Unified Post-FX (`scrim-render` v2 PR 2, closes #28):**
+  - Added `PostFxConfig`, `BloomConfig`, `OutlineConfig`, and `TonemapMode::{Aces, Reinhard, AgX}` on `Frame::post_fx` (`#[serde(default)]`) with strict `E-RENDER` validation, `to_inspect_json` reporting, and gated `scrim-render-ir-postfx-v2` `ir_hash()` encoding preserving all prior golden digests.
+  - Added lazy `Rgba16Float` scene color + sampleable `Depth32Float` targets (`Renderer::hdr_supported()`, zero VRAM/pass overhead when `hdr_pipeline == false`, zero raised WebGPU `required_limits`), dynamic NPOT/tiny target resizing, and unified `post_fx.wgsl` passes (4-tap soft-knee bloom pyramid, reconstructed Euclidean `depth_fog` excluding sky, depth-discontinuity `outline`, `exposure`, and `Aces`/`Reinhard`/`AgX` tone mapping with single sRGB encoding) shared identically across `render()`, `render_to_view()`, and `MultiviewCapture`.
 - **Extended PBR Material Channels & Alpha-Cutout Shadows (`scrim-render` v2 PR 1):**
   - Added [`TextureColorSpace::{Srgb, Linear}`], `TextureData::from_rgba_linear`, and backward-compatible serde (`"color_space"` omitted when `Srgb`, `deny_unknown_fields` preserved) with strict per-channel color-space validation (`base_color_texture`/`emissive_texture` = `Srgb`; `normal_texture`/`metallic_roughness_texture` = `Linear`) and shared `MAX_FRAME_TEXTURES` / `MAX_FRAME_TEXTURE_BYTES` working-set budgets.
   - Extended `Material` (`Copy`, `#[serde(default)]`) with glTF 2.0 `normal_texture`, `normal_scale`, `metallic_roughness_texture` (`G = roughness`, `B = metallic`), `emissive_texture`, `alpha_cutoff`, `const fn` builders, `has_any_texture()`, `to_inspect_json` fields, and gated `scrim-render-ir-pbr-ext-v2` `ir_hash()` encoding preserving all prior golden/PR #27 digests.

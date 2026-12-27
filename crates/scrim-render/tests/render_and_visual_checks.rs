@@ -151,6 +151,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
                 Material::metal(0.95, 0.78, 0.22, 0.22),
             ),
         ],
+        post_fx: Default::default(),
     }
 }
 
