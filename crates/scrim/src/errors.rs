@@ -14,7 +14,7 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (
         "E-IO",
-        "Filesystem read/write failure when loading or writing a scenario, game.toml, snapshot, recording, trace, or PNG",
+        "Filesystem read/write failure when loading or writing a scenario, game.toml, snapshot, recording, trace, metrics store, CSV/TSV, SVG, or PNG",
     ),
     (
         "E-SCENARIO",
@@ -258,6 +258,79 @@ pub fn validate_output_file_arg(path: &Path, flag: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// TOCTOU-resistant bounded regular-file reader rejecting symlinks, non-regular
+/// files, concurrent symlink swaps (Unix `(dev, ino)` equality check), and
+/// payloads exceeding `max_bytes`.
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+
+    let lmeta =
+        fs::symlink_metadata(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(io_err(format!(
+            "{}: {kind} must not be a symlink",
+            path.display()
+        )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(io_err(format!(
+            "{}: {kind} path must be a regular file",
+            path.display()
+        )));
+    }
+    if lmeta.len() > max_bytes {
+        return Err(io_err(format!(
+            "{}: {kind} size {} bytes exceeds limit ({max_bytes} bytes)",
+            path.display(),
+            lmeta.len()
+        )));
+    }
+
+    let file = fs::File::open(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
+    if !fmeta.file_type().is_file() {
+        return Err(io_err(format!(
+            "{}: {kind} path must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(io_err(format!(
+                "{}: {kind} changed concurrently while opening (possible symlink swap)",
+                path.display()
+            )));
+        }
+    }
+    if fmeta.len() > max_bytes {
+        return Err(io_err(format!(
+            "{}: {kind} size {} bytes exceeds limit ({max_bytes} bytes)",
+            path.display(),
+            fmeta.len()
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(io_err(format!(
+            "{}: {kind} size exceeds limit ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Writes `bytes` to `path` atomically (`O_EXCL` temp file in parent directory
