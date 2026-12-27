@@ -28,7 +28,7 @@ cargo xtask verify
 
 This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, and a determinism hash self-check.
 
-CI enforces these 9 checks on every pull request:
+CI enforces these 10 checks on every pull request:
 - `Check, lint & test (x86_64)`
 - `Determinism (x86_64)` (Linux x86_64)
 - `Determinism (arm64)` (Linux ARM64)
@@ -37,4 +37,13 @@ CI enforces these 9 checks on every pull request:
 - `Cross-arch bit-exact hash diff (x86_64 == arm64)` (4-way Linux/macOS/Windows, dev == release)
 - `Supply-chain & license check (cargo-deny)`
 - `Out-of-tree game workspace (examples/outside)`
+- `Standalone Three.js viewer WASM bridge (examples/web-three)`
 - `Headless visual closed-loop smoke (Lavapipe)`
+
+### Troubleshooting Linux Lavapipe GPU Tests
+
+On older Linux Vulkan stacks where the system loader (`libvulkan1`) + Mesa Lavapipe version lags behind a newer Vulkan SDK `VK_LAYER_KHRONOS_validation` layer, running multiple `scrim-render` GPU tests concurrently in one process can intermittently crash inside the validation layer (see [#34](https://github.com/G-Wang/scrim/issues/34)). Keep validation enabled and serialize the GPU test suite when running locally on affected Lavapipe stacks:
+
+```bash
+cargo test -p scrim-render -- --test-threads=1
+```

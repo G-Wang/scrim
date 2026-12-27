@@ -11,9 +11,9 @@ struct FrameUniforms {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,   // xyz = world eye, w = fog_density
-    cam_right: vec4<f32>,    // xyz = right * aspect * tan(fov/2), w = 0
+    cam_right: vec4<f32>,    // xyz = right * aspect * tan(fov/2), w = skip_inline_fog (1 when hdr_pipeline && depth_fog)
     cam_up: vec4<f32>,       // xyz = up * tan(fov/2), w = 0
-    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = 0
+    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = hdr_linear_output (1 when hdr_pipeline)
     sun_dir: vec4<f32>,      // xyz = unit vector TOWARD sun, w = casts_shadow (0 or 1)
     sun_color: vec4<f32>,    // xyz = linear rgb, w = intensity
     sky_top: vec4<f32>,      // xyz = linear rgb, w = ambient_intensity
@@ -27,9 +27,10 @@ struct InstanceGpu {
     model: mat4x4<f32>,
     normal_mat: mat4x4<f32>,
     albedo: vec4<f32>,   // linear rgba
-    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = has base texture
+    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = reserved (0)
     emissive: vec4<f32>, // xyz = linear emissive rgb, w = 0
     uv_transform: vec4<f32>, // xy = scale, zw = offset
+    pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_any_tex
 }
 
 @group(0) @binding(0)
@@ -48,7 +49,16 @@ var shadow_sampler: sampler_comparison;
 var base_color_tex: texture_2d<f32>;
 
 @group(2) @binding(1)
-var base_color_sampler: sampler;
+var material_sampler: sampler;
+
+@group(2) @binding(2)
+var normal_tex: texture_2d<f32>;
+
+@group(2) @binding(3)
+var metallic_roughness_tex: texture_2d<f32>;
+
+@group(2) @binding(4)
+var emissive_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -86,8 +96,13 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
     return out;
 }
 
+fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
+    let clean = select(vec3<f32>(0.0), c, c >= vec3<f32>(0.0));
+    return clamp(clean, vec3<f32>(0.0), vec3<f32>(65504.0));
+}
+
 fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
-    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let v = sanitize_hdr(x);
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;
@@ -143,7 +158,10 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let s128 = s64 * s64;
     let s256 = s128 * s128;
     let halo = s32 * 0.25 + s256 * 0.9;
-    let hdr = sky + frame.sun_color.xyz * halo * min(frame.sun_color.w, 3.0) * 0.35;
+    let hdr = sanitize_hdr(sky + frame.sun_color.xyz * halo * min(frame.sun_color.w, 3.0) * 0.35);
+    if frame.cam_fwd.w > 0.5 {
+        return vec4<f32>(hdr, 1.0);
+    }
     return vec4<f32>(encode_target(tonemap_aces(hdr)), 1.0);
 }
 
@@ -175,8 +193,8 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     out.world_pos = world_pos;
     out.world_normal = world_n;
     // Untextured custom meshes may have arbitrary finite UVs. Keep such
-    // varyings out of interpolation and sampling even for the white fallback.
-    out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr.w > 0.5);
+    // varyings out of interpolation and sampling even for neutral fallbacks.
+    out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
     return out;
 }
@@ -238,6 +256,56 @@ fn eval_brdf(
     return (diff + spec) * radiance * n_dot_l;
 }
 
+fn perturb_normal(
+    geo_n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    normal_texel: vec3<f32>,
+    normal_scale: f32,
+) -> vec3<f32> {
+    // glTF 2.0 §3.9.3 tangent-space normal map: +X right (+∇U), +Y up (-∇V), +Z out.
+    // Guard outward hemisphere so malformed/uninitialized texels (B <= 127) never flip
+    // the shading normal inside-out.
+    let raw_z = normal_texel.z * 2.0 - 1.0;
+    if raw_z <= 0.0 {
+        return geo_n;
+    }
+    // Cap effective scale well below FTZ subnormal reciprocal limits while preserving
+    // arbitrarily steep grazing normal perturbations without Inf/NaN.
+    let raw_xy = normal_texel.xy * 2.0 - vec2<f32>(1.0);
+    let eff_scale = min(normal_scale, 1e18);
+    let ts_raw = vec3<f32>(raw_xy * eff_scale, raw_z);
+    let ts_max = max(abs(ts_raw.x), max(abs(ts_raw.y), abs(ts_raw.z)));
+    let ts_scaled = ts_raw / max(ts_max, 1e-30);
+    let ts_len = length(ts_scaled);
+    let ts_n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        ts_scaled / max(ts_len, 1e-6),
+        ts_max > 0.0 && ts_len > 1e-6,
+    );
+
+    // Christian Schüler cotangent frame from screen-space derivatives.
+    // In WebGPU/WGSL, dpdx = screen +right and dpdy = screen +down, so
+    // dot(cross(dp2, dp1), geo_n) > 0 for front-facing triangles.
+    // dp2perp = cross(geo_n, dp2), dp1perp = cross(dp1, geo_n) align t with +∇U
+    // and negate b so +G points toward -∇V (up in top-left-origin texture space).
+    let dp2perp = cross(geo_n, dp2);
+    let dp1perp = cross(dp1, geo_n);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = -(dp2perp * duv1.y + dp1perp * duv2.y);
+
+    let max_len_sq = max(dot(t, t), dot(b, b));
+    if !(max_len_sq > 1e-20 && max_len_sq < 1e30) {
+        return geo_n;
+    }
+    let scale = inverseSqrt(max_len_sq);
+    let perturbed = t * (scale * ts_n.x) + b * (scale * ts_n.y) + geo_n * ts_n.z;
+    let p_len = length(perturbed);
+    return select(geo_n, perturbed / max(p_len, 1e-6), p_len > 1e-6);
+}
+
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
     // Small normal offset reduces self-shadowing artifacts on grazing surfaces.
     let biased_pos = world_pos + world_n * 0.02;
@@ -274,15 +342,42 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
     let n_len = length(in.world_normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / max(n_len, 1e-6), n_len > 1e-6);
+    let geo_n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / max(n_len, 1e-6), n_len > 1e-6);
     let to_cam = frame.camera_pos.xyz - in.world_pos;
     let cam_len = length(to_cam);
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(cam_len, 1e-6), cam_len > 1e-6);
 
-    // A one-pixel white image keeps implicit derivatives in uniform control flow.
+    // Evaluate all implicit-derivative operations (textureSample, textureSampleCompare,
+    // dpdx/dpdy) unconditionally BEFORE any alpha-cutoff discard for strict WGSL uniformity.
     let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
-    let texel = textureSample(base_color_tex, base_color_sampler, tex_uv);
-    var albedo = inst.albedo.xyz * texel.rgb;
+    let base_texel = textureSample(base_color_tex, material_sampler, tex_uv);
+    let normal_texel = textureSample(normal_tex, material_sampler, tex_uv);
+    let mr_texel = textureSample(metallic_roughness_tex, material_sampler, tex_uv);
+    let emissive_texel = textureSample(emissive_tex, material_sampler, tex_uv);
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(tex_uv);
+    let duv2 = dpdy(tex_uv);
+    // Use geometric normal for shadow receiver bias to avoid acne on steep normal-map ridges.
+    let shadow = sample_shadow_pcf(in.world_pos, geo_n);
+
+    let alpha = inst.albedo.w * base_texel.a;
+    if inst.pbr_ext.y >= 0.0 && alpha < inst.pbr_ext.y {
+        discard;
+    }
+
+    let perturbed_n = perturb_normal(
+        geo_n,
+        dp1,
+        dp2,
+        duv1,
+        duv2,
+        normal_texel.rgb,
+        inst.pbr_ext.x,
+    );
+    let n = select(geo_n, perturbed_n, inst.pbr_ext.z > 0.5 && inst.pbr_ext.x > 0.0);
+
+    var albedo = inst.albedo.xyz * base_texel.rgb;
     let checker_scale = inst.pbr.z;
     if checker_scale > 0.0 {
         let cx = floor(in.world_pos.x * checker_scale);
@@ -292,12 +387,12 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         albedo = clamp(albedo * factor, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    let metallic = clamp(inst.pbr.x, 0.0, 1.0);
-    let roughness = clamp(inst.pbr.y, 0.04, 1.0);
+    // glTF 2.0 metallic-roughness packing: G = roughness, B = metallic.
+    let metallic = clamp(inst.pbr.x * mr_texel.b, 0.0, 1.0);
+    let roughness = clamp(inst.pbr.y * mr_texel.g, 0.04, 1.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // Directional sun + 3x3 PCF shadow (always sampled in uniform control flow).
-    let shadow = sample_shadow_pcf(in.world_pos, n);
+    // Directional sun + 3x3 PCF shadow
     let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;
     var lo = eval_brdf(n, v, frame.sun_dir.xyz, albedo, metallic, roughness, f0, sun_radiance) * shadow;
 
@@ -356,17 +451,22 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         + sun_ibl * fresnel_env * smoothness2;
     let ambient = diffuse_ibl + specular_ibl;
 
-    var hdr = clamp(ambient + lo + inst.emissive.xyz, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let emissive = inst.emissive.xyz * emissive_texel.rgb;
+    var hdr = sanitize_hdr(ambient + lo + emissive);
 
-    // Exponential distance fog (clamped before mix so extreme HDR values never produce Inf * 0 = NaN)
+    // Exponential distance fog (skipped when HDR post-pass depth_fog owns fog).
     let fog_density = frame.camera_pos.w;
-    if fog_density > 0.0 {
+    if fog_density > 0.0 && frame.cam_right.w < 0.5 {
         let cam_dist = length(frame.camera_pos.xyz - in.world_pos);
         let fog_factor = 1.0 - exp(max(-cam_dist * fog_density, -80.0));
-        let fog_rgb = clamp(frame.fog_color.xyz, vec3<f32>(0.0), vec3<f32>(65504.0));
+        let fog_rgb = sanitize_hdr(frame.fog_color.xyz);
         hdr = mix(hdr, fog_rgb, clamp(fog_factor, 0.0, 1.0));
     }
 
+    let out_alpha = select(alpha, 1.0, inst.pbr_ext.y >= 0.0);
+    if frame.cam_fwd.w > 0.5 {
+        return vec4<f32>(sanitize_hdr(hdr), out_alpha);
+    }
     let ldr = encode_target(tonemap_aces(hdr));
-    return vec4<f32>(ldr, inst.albedo.w * texel.a);
+    return vec4<f32>(ldr, out_alpha);
 }

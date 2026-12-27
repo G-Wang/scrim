@@ -102,7 +102,7 @@ fn close(a: &RenderedImage, b: &RenderedImage, allowed: u8) {
 fn sampling(r: &mut Renderer) {
     let mut f = frame();
     let first = both(r, &f);
-    let group = r.textures.group(Some(42)).clone();
+    let group = r.textures.base_group(Some(42)).clone();
     assert_eq!(r.cached_texture_bytes(), 16);
     assert_eq!(r.cached_texture_count(), 1);
     let check = |picture: &RenderedImage, x, y, channel: usize| {
@@ -123,7 +123,7 @@ fn sampling(r: &mut Renderer) {
     let flip = both(r, &f);
     check(&flip, 72, 24, 2);
     check(&flip, 24, 72, 1);
-    assert_eq!(r.textures.group(Some(42)), &group);
+    assert_eq!(r.textures.base_group(Some(42)), &group);
 
     // Both the center and the repeating seam lie halfway between black and
     // white. Linear-light filtering should match a constant 0.5 albedo.
@@ -151,8 +151,8 @@ fn sampling(r: &mut Renderer) {
     right.material.albedo = [0.82, 0.13, 0.34, 1.];
     f.instances = vec![tile, right];
     let tinted = both(r, &f);
-    assert_ne!(r.textures.group(Some(42)), &group);
-    let updated = r.textures.group(Some(42)).clone();
+    assert_ne!(r.textures.base_group(Some(42)), &group);
+    let updated = r.textures.base_group(Some(42)).clone();
     assert_eq!(r.cached_texture_count(), 1);
     check(&tinted, 24, 24, 1);
     check(&tinted, 72, 24, 0);
@@ -169,7 +169,7 @@ fn sampling(r: &mut Renderer) {
     f.textures
         .insert(42, image(4, 1, &[188, 188, 188, 255].repeat(4)));
     close(&tinted, &both(r, &f), 0);
-    assert_ne!(r.textures.group(Some(42)), &updated);
+    assert_ne!(r.textures.base_group(Some(42)), &updated);
     f.textures.insert(42, image(1, 1, &[255; 4]));
     let neutral = both(r, &f);
     assert_eq!(r.cached_texture_bytes(), 4);
@@ -216,12 +216,12 @@ fn sampling(r: &mut Renderer) {
 
 fn cache(r: &mut Renderer) {
     let mut f = frame();
-    let cold = r.textures.group(Some(42)).clone();
+    let cold = r.textures.base_group(Some(42)).clone();
     let original = r.cached_texture_bytes();
     // An error on a different key must not replace the existing binding.
     let reject = |r: &mut Renderer, f: &Frame| {
         assert_eq!(r.render(f).unwrap_err().code, "E-RENDER");
-        assert_eq!(r.textures.group(Some(42)), &cold);
+        assert_eq!(r.textures.base_group(Some(42)), &cold);
         assert_eq!(r.cached_texture_bytes(), original);
     };
     f.instances.push(floor(2, 999));
@@ -250,9 +250,9 @@ fn cache(r: &mut Renderer) {
         f.instances.push(floor(k, k));
     }
     r.render(&f).unwrap();
-    let first = r.textures.group(Some(0)).clone();
-    let second = r.textures.group(Some(1)).clone();
-    let third = r.textures.group(Some(2)).clone();
+    let first = r.textures.base_group(Some(0)).clone();
+    let second = r.textures.base_group(Some(1)).clone();
+    let third = r.textures.base_group(Some(2)).clone();
     f.instances = vec![floor(1, 1)];
     r.render(&f).unwrap(); // 1 is recent, 0 will be pinned.
     f.textures.insert(u64::MAX, one.clone());
@@ -260,11 +260,11 @@ fn cache(r: &mut Renderer) {
     r.render(&f).unwrap();
     assert_eq!(r.cached_texture_count(), MAX_CACHED_TEXTURES);
     assert_eq!(r.cached_texture_bytes(), 4 * MAX_CACHED_TEXTURES);
-    assert_eq!(&first, r.textures.group(Some(0)));
-    assert_eq!(&second, r.textures.group(Some(1)));
+    assert_eq!(&first, r.textures.base_group(Some(0)));
+    assert_eq!(&second, r.textures.base_group(Some(1)));
     f.instances = vec![floor(4, 2)];
     r.render(&f).unwrap();
-    assert_ne!(&third, r.textures.group(Some(2)));
+    assert_ne!(&third, r.textures.base_group(Some(2)));
 
     // A same-key replacement grows while an earlier cache hit is pinned.
     // A tiny byte budget exercises eviction below the key-count limit.
@@ -275,17 +275,17 @@ fn cache(r: &mut Renderer) {
         f.textures.insert(key, one.clone());
     }
     small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
-    let keep = small.group(Some(1)).clone();
-    let replace = small.group(Some(2)).clone();
-    let victim = small.group(Some(3)).clone();
+    let keep = small.base_group(Some(1)).clone();
+    let replace = small.base_group(Some(2)).clone();
+    let victim = small.base_group(Some(3)).clone();
     f.instances.pop();
     f.textures.insert(2, image(2, 1, &[255; 8]));
     small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
-    assert_eq!(small.group(Some(1)), &keep);
-    assert_ne!(small.group(Some(2)), &replace);
+    assert_eq!(small.base_group(Some(1)), &keep);
+    assert_ne!(small.base_group(Some(2)), &replace);
     f.instances = vec![floor(3, 3)];
     small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
-    assert_ne!(small.group(Some(3)), &victim);
+    assert_ne!(small.base_group(Some(3)), &victim);
 }
 
 #[test]
