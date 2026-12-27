@@ -160,6 +160,7 @@ fn env_json(ticks: u64, tick_hz: u32) -> Value {
         "os": std::env::consts::OS,
         "tick_hz": tick_hz,
         "ticks": ticks,
+        "has_clock": scrim_core::HAS_CLOCK,
     })
 }
 
@@ -170,7 +171,13 @@ fn delegate_if_missing(
     args: &[String],
 ) -> Result<Option<Value>, Error> {
     let mut combined_missing: Vec<String> = Vec::new();
+    let mut combined_required: Vec<String> = Vec::new();
     for sc in scenarios {
+        for p in &sc.plugins {
+            if !combined_required.contains(p) {
+                combined_required.push(p.clone());
+            }
+        }
         for p in host.missing_plugins(&sc.plugins) {
             if !combined_missing.contains(&p) {
                 combined_missing.push(p);
@@ -186,7 +193,7 @@ fn delegate_if_missing(
 
     for sc in scenarios {
         if let Some((game_toml, runner)) =
-            find_runner_for_scenario(&sc.path, sc.game_toml.as_deref(), &combined_missing)?
+            find_runner_for_scenario(&sc.path, sc.game_toml.as_deref(), &combined_required)?
         {
             return host.delegate(&game_toml, &runner, &forward).map(Some);
         }
@@ -194,7 +201,7 @@ fn delegate_if_missing(
 
     let have: Vec<&str> = host.game().plugins.iter().map(|p| p.name).collect();
     Err(scenario_err(format!(
-        "`perf {sub}` requires plugin(s) {combined_missing:?} not linked in `{}` (linked: {have:?}), and no single `game.toml` runner provides all required plugins",
+        "`perf {sub}` requires plugin(s) {combined_missing:?} not linked in `{}` (linked: {have:?}), and no single `game.toml` runner provides all required plugins {combined_required:?}",
         host.game().name
     )))
 }
@@ -560,6 +567,14 @@ fn cmd_perf_run(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             warmup.saturating_add(iters)
         )));
     }
+    if ticks == Some(0) {
+        return Err(usage("`perf run`: `--ticks` must be >= 1, got 0"));
+    }
+    if let Some(sp) = &scene_override
+        && sp.as_os_str().is_empty()
+    {
+        return Err(usage("`--scene` path must not be empty"));
+    }
     if let Some(p) = &out_path {
         validate_output_file_arg(p, "--out")?;
     }
@@ -580,6 +595,12 @@ fn cmd_perf_run(host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
     let seed = seed.unwrap_or(sc.seed);
     let ticks = ticks.unwrap_or(sc.ticks);
+    if ticks == 0 {
+        return Err(scenario_err(format!(
+            "{}: `perf run` requires `ticks >= 1` (got 0; pass `--ticks N` or update `[sim] ticks`)",
+            sc.path.display()
+        )));
+    }
     let parallel = parallel.unwrap_or(sc.parallel);
     let do_snapshot = measure_snapshot || budget.max_snapshot_bytes.is_some();
 
@@ -935,6 +956,19 @@ fn cmd_perf_ab(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             ab_opts.boot_iters
         )));
     }
+    if ticks == Some(0) {
+        return Err(usage("`perf ab`: `--ticks` must be >= 1, got 0"));
+    }
+    if let Some(sp) = &scene_a
+        && sp.as_os_str().is_empty()
+    {
+        return Err(usage("`--scene-a` path must not be empty"));
+    }
+    if let Some(sp) = &scene_b
+        && sp.as_os_str().is_empty()
+    {
+        return Err(usage("`--scene-b` path must not be empty"));
+    }
     if let Some(p) = &out_path {
         validate_output_file_arg(p, "--out")?;
     }
@@ -965,11 +999,27 @@ fn cmd_perf_ab(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let seed_b = seed_b.unwrap_or(sc_b.seed);
     let ticks_a = ticks.unwrap_or(sc_a.ticks);
     let ticks_b = ticks.unwrap_or(sc_b.ticks);
+    if ticks_a == 0 || ticks_b == 0 {
+        return Err(scenario_err(format!(
+            "`perf ab` requires `ticks >= 1` for both scenarios (got a={ticks_a}, b={ticks_b}; pass `--ticks N`)"
+        )));
+    }
+    if ticks_a != ticks_b {
+        return Err(scenario_err(format!(
+            "`perf ab` cannot compare raw step timings across differing tick counts (a={ticks_a}, b={ticks_b}); pass `--ticks N` to match them"
+        )));
+    }
     let par_a = parallel_a.unwrap_or(sc_a.parallel);
     let par_b = parallel_b.unwrap_or(sc_b.parallel);
 
     let (app_a, cfg_a) = build_app_and_config(host, &sc_a, seed_a, par_a, &sets_a, None)?;
     let (app_b, cfg_b) = build_app_and_config(host, &sc_b, seed_b, par_b, &sets_b, None)?;
+    if app_a.tick_hz != app_b.tick_hz {
+        return Err(scenario_err(format!(
+            "`perf ab` cannot compare scenarios with different `tick_hz` (a={} Hz, b={} Hz)",
+            app_a.tick_hz, app_b.tick_hz
+        )));
+    }
 
     let scfg_a = SampleConfig {
         app: &app_a,
@@ -1237,6 +1287,79 @@ pub fn split_axis_values(raw: &str) -> Result<Vec<String>, Error> {
     Ok(parts)
 }
 
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // `..` immediately after root/prefix resolves to the root itself.
+                }
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn canonical_json_key(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("bool:{b}"),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                format!("u:{u}")
+            } else if let Some(i) = n.as_i64() {
+                if i >= 0 {
+                    format!("u:{i}")
+                } else {
+                    format!("i:{i}")
+                }
+            } else if let Some(f) = n.as_f64() {
+                let c = canon_zero(f);
+                // Match exact integer keys when an f64 holds an exact integer within [-2^53, 2^53].
+                if c.is_finite()
+                    && c.fract() == 0.0
+                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&c)
+                {
+                    if c >= 0.0 {
+                        format!("u:{}", c as u64)
+                    } else {
+                        format!("i:{}", c as i64)
+                    }
+                } else {
+                    format!("f:{:016x}", c.to_bits())
+                }
+            } else {
+                format!("num_raw:{n}")
+            }
+        }
+        Value::String(s) => format!("str:{s:?}"),
+        Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(canonical_json_key).collect();
+            format!("arr:[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<String> = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                entries.push(format!("{k:?}:{}", canonical_json_key(val)));
+            }
+            entries.sort();
+            format!("obj:{{{}}}", entries.join(","))
+        }
+    }
+}
+
 fn parse_axis_spec(spec: &str) -> Result<SweepAxis, Error> {
     let Some((key_raw, vals_raw)) = spec.split_once('=') else {
         return Err(usage(format!(
@@ -1249,40 +1372,67 @@ fn parse_axis_spec(spec: &str) -> Result<SweepAxis, Error> {
             "`--axis` key before `=` must not be empty in `{spec}`"
         )));
     }
-    let raw_values = split_axis_values(vals_raw)?;
+    let split_raw = split_axis_values(vals_raw)?;
+    let mut display_values = Vec::with_capacity(split_raw.len());
     let kind = match key {
         "ticks" => {
-            let mut vals = Vec::with_capacity(raw_values.len());
-            for r in &raw_values {
-                vals.push(parse_u64_flag(r, "--axis ticks")?);
+            let mut seen = BTreeSet::new();
+            let mut vals = Vec::with_capacity(split_raw.len());
+            for r in &split_raw {
+                let n = parse_u64_flag(r, "--axis ticks")?;
+                if n == 0 {
+                    return Err(usage("`--axis ticks` values must be >= 1, got 0"));
+                }
+                if !seen.insert(n) {
+                    return Err(usage(format!(
+                        "duplicate parsed value `{n}` in `--axis ticks` (`{r}`)"
+                    )));
+                }
+                display_values.push(n.to_string());
+                vals.push(n);
             }
             AxisKind::Ticks(vals)
         }
         "seed" => {
-            let mut vals = Vec::with_capacity(raw_values.len());
-            for r in &raw_values {
-                vals.push(parse_u64_flag(r, "--axis seed")?);
+            let mut seen = BTreeSet::new();
+            let mut vals = Vec::with_capacity(split_raw.len());
+            for r in &split_raw {
+                let n = parse_u64_flag(r, "--axis seed")?;
+                if !seen.insert(n) {
+                    return Err(usage(format!(
+                        "duplicate parsed value `{n}` in `--axis seed` (`{r}`)"
+                    )));
+                }
+                display_values.push(n.to_string());
+                vals.push(n);
             }
             AxisKind::Seed(vals)
         }
         "parallel" => {
-            let mut vals = Vec::with_capacity(raw_values.len());
-            for r in &raw_values {
-                match r.as_str() {
-                    "true" => vals.push(true),
-                    "false" => vals.push(false),
+            let mut seen = BTreeSet::new();
+            let mut vals = Vec::with_capacity(split_raw.len());
+            for r in &split_raw {
+                let b = match r.as_str() {
+                    "true" => true,
+                    "false" => false,
                     other => {
                         return Err(usage(format!(
                             "`--axis parallel` expects `true` or `false`, got `{other}`"
                         )));
                     }
+                };
+                if !seen.insert(b) {
+                    return Err(usage(format!("duplicate value `{b}` in `--axis parallel`")));
                 }
+                display_values.push(b.to_string());
+                vals.push(b);
             }
             AxisKind::Parallel(vals)
         }
         "scene" => {
-            let mut vals = Vec::with_capacity(raw_values.len());
-            for r in &raw_values {
+            let mut seen = BTreeSet::new();
+            let mut vals = Vec::with_capacity(split_raw.len());
+            for r in &split_raw {
                 let unquoted = if r.starts_with('"') && r.ends_with('"') {
                     serde_json::from_str::<String>(r).map_err(|e| {
                         usage(format!(
@@ -1292,17 +1442,37 @@ fn parse_axis_spec(spec: &str) -> Result<SweepAxis, Error> {
                 } else {
                     r.clone()
                 };
-                if unquoted.is_empty() {
+                if unquoted.trim().is_empty() {
                     return Err(usage("`--axis scene` path must not be empty"));
                 }
+                let norm = normalize_lexical_path(Path::new(&unquoted));
+                if !seen.insert(norm.clone()) {
+                    return Err(usage(format!(
+                        "duplicate normalized scene path `{}` in `--axis scene`",
+                        norm.display()
+                    )));
+                }
+                display_values.push(unquoted.clone());
                 vals.push(PathBuf::from(unquoted));
             }
             AxisKind::Scene(vals)
         }
         _ => {
-            let mut vals = Vec::with_capacity(raw_values.len());
-            for r in &raw_values {
-                vals.push(parse_cli_value(r)?);
+            let mut seen = BTreeSet::new();
+            let mut vals = Vec::with_capacity(split_raw.len());
+            for r in &split_raw {
+                let v = parse_cli_value(r)?;
+                let canon_k = canonical_json_key(&v);
+                if !seen.insert(canon_k) {
+                    return Err(usage(format!(
+                        "duplicate parsed value `{r}` in `--axis {key}`"
+                    )));
+                }
+                display_values.push(match &v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
+                vals.push(v);
             }
             AxisKind::Reflected(vals)
         }
@@ -1310,7 +1480,7 @@ fn parse_axis_spec(spec: &str) -> Result<SweepAxis, Error> {
 
     Ok(SweepAxis {
         key: key.to_string(),
-        raw_values,
+        raw_values: display_values,
         kind,
     })
 }
@@ -1328,8 +1498,8 @@ fn axis_value_json(axis: &SweepAxis, idx: usize) -> Value {
 fn axis_value_numeric(axis: &SweepAxis, idx: usize) -> Option<f64> {
     match &axis.kind {
         AxisKind::Ticks(v) => Some(v[idx] as f64),
-        AxisKind::Seed(v) => Some(v[idx] as f64),
-        AxisKind::Parallel(_) | AxisKind::Scene(_) => None,
+        // Seed IDs are categorical RNG identifiers, not a quantitative scaling axis.
+        AxisKind::Seed(_) | AxisKind::Parallel(_) | AxisKind::Scene(_) => None,
         AxisKind::Reflected(v) => v[idx].as_f64().filter(|x| x.is_finite()),
     }
 }
@@ -1385,6 +1555,8 @@ fn escape_xml(raw: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // Strip illegal XML 1.0 C0 control characters.
+            '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' => out.push('?'),
             other => out.push(other),
         }
     }
@@ -1393,6 +1565,107 @@ fn escape_xml(raw: &str) -> String {
 
 fn hex_rgba(c: [u8; 4]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+/// Computes overflow-safe `(y_lo, y_hi, y_step)` and normalized `t in [0, 1]`
+/// mapping across arbitrary finite `f64` ranges (including tiny `1e-13` spans
+/// and huge `[0.0, f64::MAX]` spans).
+fn compute_y_bounds(y_lo_in: f64, y_hi_in: f64) -> (f64, f64, f64) {
+    if !y_lo_in.is_finite() || !y_hi_in.is_finite() {
+        return (0.0, 1.0, 0.2);
+    }
+    let y_lo = min_f64(y_lo_in, 0.0);
+    let mut y_hi = y_hi_in;
+    if y_hi <= y_lo {
+        let pad = if y_lo.abs() > 1.0 {
+            let p = y_lo.abs() * 0.1;
+            if p.is_finite() { p } else { 1.0 }
+        } else {
+            1.0
+        };
+        let cand = y_lo + pad;
+        y_hi = if cand.is_finite() && cand > y_lo {
+            cand
+        } else {
+            f64::MAX
+        };
+    } else {
+        let span = y_hi - y_lo;
+        if span.is_finite() {
+            let padded = y_hi + span * 0.08;
+            if padded.is_finite() {
+                y_hi = padded;
+            }
+        }
+    }
+    let span = y_hi - y_lo;
+    let y_step = if span.is_finite() && span > 0.0 {
+        nice_step(span, 5)
+    } else {
+        let half_span = y_hi * 0.5 - y_lo * 0.5;
+        let half_step = nice_step(half_span, 5);
+        let full = half_step * 2.0;
+        if full.is_finite() && full > 0.0 {
+            full
+        } else {
+            half_step
+        }
+    };
+    (y_lo, y_hi, y_step)
+}
+
+#[inline]
+fn norm_y(v: f64, y_lo: f64, y_hi: f64) -> f64 {
+    let span = y_hi - y_lo;
+    let t = if span.is_finite() && span > 0.0 {
+        (v - y_lo) / span
+    } else {
+        let half_span = y_hi * 0.5 - y_lo * 0.5;
+        if half_span.is_finite() && half_span > 0.0 {
+            (v * 0.5 - y_lo * 0.5) / half_span
+        } else {
+            0.5
+        }
+    };
+    clamp_f64(t, 0.0, 1.0)
+}
+
+fn generate_y_ticks(y_lo: f64, y_hi: f64, y_step: f64) -> Vec<f64> {
+    if !y_step.is_finite() || y_step <= 0.0 {
+        return vec![y_lo, y_hi];
+    }
+    let start_idx = (y_lo / y_step).ceil();
+    if !start_idx.is_finite() {
+        return vec![y_lo, y_hi];
+    }
+    let mut ticks = Vec::new();
+    let mut val = start_idx * y_step;
+    let mut guard = 0usize;
+    while val.is_finite() && guard < 16 {
+        let slack = y_step * 1e-6;
+        let limit = if (y_hi + slack).is_finite() {
+            y_hi + slack
+        } else {
+            y_hi
+        };
+        if val > limit {
+            break;
+        }
+        ticks.push(canon_zero(val));
+        let next = val + y_step;
+        if !next.is_finite() || next <= val {
+            break;
+        }
+        val = next;
+        guard += 1;
+    }
+    if ticks.is_empty() {
+        ticks.push(y_lo);
+        if y_hi != y_lo {
+            ticks.push(y_hi);
+        }
+    }
+    ticks
 }
 
 struct SweepCurve {
@@ -1426,35 +1699,33 @@ pub fn render_sweep_svg(
 
     let left = 72.0_f64;
     let right = 24.0_f64;
-    let top = 48.0_f64 + ((curves.len().max(1).div_ceil(4)) as f64) * 16.0;
-    let bottom = 52.0_f64;
     let pw = max_f64(f64::from(width) - left - right, 40.0);
+    let bottom = 44.0_f64;
+    let legend_start = 34.0_f64;
+    let row_h = 13.0_f64;
+    let legend_cols = (((pw / 54.0).floor() as usize).clamp(1, 4)).min(curves.len().max(1));
+    let max_legend_rows = max_f64(
+        ((f64::from(height) - bottom - 56.0 - legend_start) / row_h).floor(),
+        1.0,
+    ) as usize;
+    let needed_rows = curves.len().max(1).div_ceil(legend_cols);
+    let drawn_rows = needed_rows.min(max_legend_rows);
+    let top = legend_start + (drawn_rows as f64) * row_h + 4.0;
     let ph = max_f64(f64::from(height) - top - bottom, 40.0);
 
-    let mut y_lo = f64::INFINITY;
-    let mut y_hi = f64::NEG_INFINITY;
+    let mut raw_lo = f64::INFINITY;
+    let mut raw_hi = f64::NEG_INFINITY;
     for (_, pts) in curves {
         for &(_, y) in pts {
             if y.is_finite() {
                 let c = canon_zero(y);
-                y_lo = min_f64(y_lo, c);
-                y_hi = max_f64(y_hi, c);
+                raw_lo = min_f64(raw_lo, c);
+                raw_hi = max_f64(raw_hi, c);
             }
         }
     }
-    if !y_lo.is_finite() || !y_hi.is_finite() {
-        y_lo = 0.0;
-        y_hi = 1.0;
-    } else {
-        y_lo = min_f64(y_lo, 0.0);
-        if (y_hi - y_lo).abs() <= 1e-12 {
-            y_hi = y_lo + 1.0;
-        } else {
-            y_hi += (y_hi - y_lo) * 0.08;
-        }
-    }
+    let (y_lo, y_hi, y_step) = compute_y_bounds(raw_lo, raw_hi);
 
-    let y_step = nice_step(y_hi - y_lo, 5);
     let mut svg = String::with_capacity(4096);
     let _ = writeln!(
         svg,
@@ -1471,19 +1742,26 @@ pub fn render_sweep_svg(
         hex_rgba(PANE_COLOR),
         hex_rgba(AXIS_COLOR)
     );
+    let title_max_chars = ((pw / 8.0).floor() as usize).clamp(12, 80);
     let _ = writeln!(
         svg,
-        "  <text x=\"{left:.1}\" y=\"24\" fill=\"{}\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\">{}</text>",
+        "  <text x=\"{left:.1}\" y=\"22\" fill=\"{}\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\">{}</text>",
         hex_rgba(TEXT_COLOR),
-        escape_xml(title)
+        escape_xml(&truncate_label(title, title_max_chars))
     );
 
-    // Legend
+    // Legend sized dynamically to column width and capped to available height so 320x200 with 16 curves stays inside viewBox.
+    let col_w = pw / (legend_cols as f64);
+    let max_legend_chars = (((col_w - 20.0) / 6.6).floor() as usize).clamp(4, 24);
+    let max_drawn_items = drawn_rows * legend_cols;
     for (idx, (label, _)) in curves.iter().enumerate() {
-        let col = idx % 4;
-        let row = idx / 4;
-        let lx = left + (col as f64) * (pw / 4.0);
-        let ly = 40.0 + (row as f64) * 16.0;
+        if idx >= max_drawn_items {
+            break;
+        }
+        let col = idx % legend_cols;
+        let row = idx / legend_cols;
+        let lx = left + (col as f64) * col_w;
+        let ly = legend_start + (row as f64) * row_h + 8.0;
         let color = hex_rgba(PALETTE[idx % PALETTE.len()]);
         let dash = if idx >= PALETTE.len() {
             " stroke-dasharray=\"5,3\""
@@ -1502,18 +1780,13 @@ pub fn render_sweep_svg(
             "  <text x=\"{:.1}\" y=\"{ly:.1}\" fill=\"{}\" font-family=\"monospace\" font-size=\"11\">{}</text>",
             lx + 18.0,
             hex_rgba(TEXT_COLOR),
-            escape_xml(&truncate_label(label, 22))
+            escape_xml(&truncate_label(label, max_legend_chars))
         );
     }
 
     // Horizontal Y gridlines & labels
-    let map_y = |v: f64| -> f64 {
-        let t = clamp_f64((v - y_lo) / (y_hi - y_lo), 0.0, 1.0);
-        canon_zero(top + ph * (1.0 - t))
-    };
-    let mut y_tick = (y_lo / y_step).ceil() * y_step;
-    let mut guard = 0usize;
-    while y_tick <= y_hi + y_step * 1e-6 && guard < 32 {
+    let map_y = |v: f64| -> f64 { canon_zero(top + ph * (1.0 - norm_y(v, y_lo, y_hi))) };
+    for y_tick in generate_y_ticks(y_lo, y_hi, y_step) {
         let py = map_y(y_tick);
         let _ = writeln!(
             svg,
@@ -1529,8 +1802,6 @@ pub fn render_sweep_svg(
             hex_rgba(MUTED_TEXT_COLOR),
             escape_xml(&format_axis_num(y_tick, y_step))
         );
-        y_tick += y_step;
-        guard += 1;
     }
 
     // X ticks
@@ -1542,6 +1813,7 @@ pub fn render_sweep_svg(
             left + pw * ((idx as f64) / ((nx - 1) as f64))
         }
     };
+    let x_max_chars = ((pw / (nx as f64) / 6.5).floor() as usize).clamp(4, 14);
     for (idx, lbl) in x_ticks.iter().enumerate() {
         let px = map_x(idx);
         let _ = writeln!(
@@ -1555,7 +1827,7 @@ pub fn render_sweep_svg(
             "  <text x=\"{px:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">{}</text>",
             top + ph + 16.0,
             hex_rgba(MUTED_TEXT_COLOR),
-            escape_xml(&truncate_label(lbl, 14))
+            escape_xml(&truncate_label(lbl, x_max_chars))
         );
     }
     let _ = writeln!(
@@ -1648,54 +1920,41 @@ fn render_sweep_png(
     let mut canvas = Canvas::new(width, height, BG_COLOR)?;
     let left: i32 = 72;
     let right: i32 = 18;
-    let bottom: i32 = 36;
-    let legend_rows = curves.len().max(1).div_ceil(4) as i32;
-    let top: i32 = 24 + legend_rows * 12;
+    let bottom: i32 = 34;
     let x1 = (width as i32) - right;
-    let y1 = (height as i32) - bottom;
     let pw = (x1 - left).max(16);
+    let legend_cols = (((pw / 76).clamp(1, 4)) as usize).min(curves.len().max(1));
+    let max_legend_rows = ((((height as i32) - bottom - 64 - 22).max(12)) / 10) as usize;
+    let needed_rows = curves.len().max(1).div_ceil(legend_cols);
+    let drawn_rows = needed_rows.min(max_legend_rows.max(1));
+    let top: i32 = 20 + (drawn_rows as i32) * 10;
+    let y1 = (height as i32) - bottom;
     let ph = (y1 - top).max(16);
 
     canvas.fill_rect(left, top, pw, ph, PANE_COLOR);
-    canvas.draw_text(left, 6, &truncate_label(title, 60), TEXT_COLOR, 1);
+    let title_chars = ((pw / 6).max(8)) as usize;
+    canvas.draw_text(left, 6, &truncate_label(title, title_chars), TEXT_COLOR, 1);
 
-    let mut y_lo = f64::INFINITY;
-    let mut y_hi = f64::NEG_INFINITY;
+    let mut raw_lo = f64::INFINITY;
+    let mut raw_hi = f64::NEG_INFINITY;
     for c in curves {
         for &(_, y) in &c.points {
             if y.is_finite() {
                 let cv = canon_zero(y);
-                y_lo = min_f64(y_lo, cv);
-                y_hi = max_f64(y_hi, cv);
+                raw_lo = min_f64(raw_lo, cv);
+                raw_hi = max_f64(raw_hi, cv);
             }
         }
     }
-    if !y_lo.is_finite() || !y_hi.is_finite() {
-        y_lo = 0.0;
-        y_hi = 1.0;
-    } else {
-        y_lo = min_f64(y_lo, 0.0);
-        if (y_hi - y_lo).abs() <= 1e-12 {
-            y_hi = y_lo + 1.0;
-        } else {
-            y_hi += (y_hi - y_lo) * 0.08;
-        }
-    }
+    let (y_lo, y_hi, y_step) = compute_y_bounds(raw_lo, raw_hi);
 
-    let y_step = nice_step(y_hi - y_lo, 5);
-    let map_y = |v: f64| -> i32 {
-        let t = clamp_f64((v - y_lo) / (y_hi - y_lo), 0.0, 1.0);
-        top + ((f64::from(ph) * (1.0 - t)).round() as i32)
-    };
-    let mut y_tick = (y_lo / y_step).ceil() * y_step;
-    let mut guard = 0usize;
-    while y_tick <= y_hi + y_step * 1e-6 && guard < 32 {
+    let map_y =
+        |v: f64| -> i32 { top + ((f64::from(ph) * (1.0 - norm_y(v, y_lo, y_hi))).round() as i32) };
+    for y_tick in generate_y_ticks(y_lo, y_hi, y_step) {
         let py = map_y(y_tick);
         canvas.draw_hline(left, x1, py, GRID_COLOR);
         let lbl = format_axis_num(y_tick, y_step);
         canvas.draw_text(6, py - 3, &truncate_label(&lbl, 10), MUTED_TEXT_COLOR, 1);
-        y_tick += y_step;
-        guard += 1;
     }
 
     let nx = x_ticks.len().max(1);
@@ -1706,13 +1965,14 @@ fn render_sweep_png(
             left + ((f64::from(pw) * ((idx as f64) / ((nx - 1) as f64))).round() as i32)
         }
     };
+    let x_chars = ((pw / (nx as i32) / 6).clamp(3, 10)) as usize;
     for (idx, lbl) in x_ticks.iter().enumerate() {
         let px = map_x(idx);
         canvas.draw_vline(px, top, y1, GRID_COLOR);
         canvas.draw_text(
-            (px - 18).max(4),
+            (px - (x_chars as i32) * 3).max(4),
             y1 + 8,
-            &truncate_label(lbl, 8),
+            &truncate_label(lbl, x_chars),
             MUTED_TEXT_COLOR,
             1,
         );
@@ -1721,21 +1981,26 @@ fn render_sweep_png(
     canvas.draw_hline(left, x1, y1, AXIS_COLOR);
     canvas.draw_vline(left, top, y1, AXIS_COLOR);
 
+    let col_w = (pw / (legend_cols as i32)).max(24);
+    let max_legend_chars = (((col_w - 16) / 6).max(3)) as usize;
+    let max_drawn_items = drawn_rows * legend_cols;
     for (c_idx, curve) in curves.iter().enumerate() {
         let color = PALETTE[c_idx % PALETTE.len()];
         let dashed = c_idx >= PALETTE.len();
-        let col = (c_idx % 4) as i32;
-        let row = (c_idx / 4) as i32;
-        let lx = left + col * (pw / 4).max(60);
-        let ly = 18 + row * 12;
-        canvas.draw_hline(lx, lx + 10, ly + 3, color);
-        canvas.draw_text(
-            lx + 14,
-            ly,
-            &truncate_label(&curve.label, 14),
-            TEXT_COLOR,
-            1,
-        );
+        if c_idx < max_drawn_items {
+            let col = (c_idx % legend_cols) as i32;
+            let row = (c_idx / legend_cols) as i32;
+            let lx = left + col * col_w;
+            let ly = 18 + row * 10;
+            canvas.draw_line(lx, ly + 3, lx + 10, ly + 3, color, dashed);
+            canvas.draw_text(
+                lx + 13,
+                ly,
+                &truncate_label(&curve.label, max_legend_chars),
+                TEXT_COLOR,
+                1,
+            );
+        }
 
         let mut prev: Option<(i32, i32)> = None;
         for &(xi, y) in &curve.points {
@@ -1936,6 +2201,14 @@ fn cmd_perf_sweep(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             "`--iters` must be in 1..={MAX_SWEEP_ITERS}, got {iters}"
         )));
     }
+    if ticks == Some(0) {
+        return Err(usage("`perf sweep`: `--ticks` must be >= 1, got 0"));
+    }
+    if let Some(sp) = &scene_override
+        && sp.as_os_str().is_empty()
+    {
+        return Err(usage("`--scene` path must not be empty"));
+    }
     let total_points: usize = axes
         .iter()
         .try_fold(1usize, |acc, ax| acc.checked_mul(ax.raw_values.len()))
@@ -2006,6 +2279,13 @@ fn cmd_perf_sweep(host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
     let base_seed = seed.unwrap_or(sc.seed);
     let base_ticks = ticks.unwrap_or(sc.ticks);
+    let has_ticks_axis = axes.iter().any(|a| matches!(a.kind, AxisKind::Ticks(_)));
+    if !has_ticks_axis && base_ticks == 0 {
+        return Err(scenario_err(format!(
+            "{}: `perf sweep` requires `ticks >= 1` (got 0; pass `--ticks N` or `--axis ticks=...`)",
+            sc.path.display()
+        )));
+    }
     let base_parallel = parallel.unwrap_or(sc.parallel);
 
     let len0 = axes[0].raw_values.len();
@@ -2186,4 +2466,108 @@ fn cmd_perf_sweep(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         write_json_out(p, &report)?;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_png_and_svg_handle_extreme_spans_and_compact_16_curves() {
+        let ticks = vec!["1".to_string(), "2".to_string()];
+
+        // Extreme f64::MAX range must not overflow or produce NaN/inf.
+        let extreme_curves = vec![SweepCurve {
+            label: "extreme".to_string(),
+            points: vec![(0, -f64::MAX * 0.5), (1, f64::MAX * 0.5)],
+        }];
+        let png = render_sweep_png("Extreme", &ticks, &extreme_curves, 320, 200).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Tiny sub-1e-12 span must produce finite ticks without hanging.
+        let tiny_curves = vec![SweepCurve {
+            label: "tiny".to_string(),
+            points: vec![(0, 1.0), (1, 1.0 + 5e-13)],
+        }];
+        let tiny_png = render_sweep_png("Tiny", &ticks, &tiny_curves, 320, 200).unwrap();
+        assert!(tiny_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 16 curves at minimum 320x200 dimensions must render cleanly for both PNG and SVG.
+        let curves_16: Vec<SweepCurve> = (0..16)
+            .map(|i| SweepCurve {
+                label: format!("series_long_{i}"),
+                points: vec![(0, (i + 1) as f64), (1, (i + 2) as f64)],
+            })
+            .collect();
+        let compact_png = render_sweep_png("16 curves", &ticks, &curves_16, 320, 200).unwrap();
+        assert!(compact_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let svg_curves: Vec<(String, Vec<(usize, f64)>)> = curves_16
+            .iter()
+            .map(|c| (c.label.clone(), c.points.clone()))
+            .collect();
+        let compact_svg =
+            render_sweep_svg("16 curves", "ticks", &ticks, &svg_curves, 320, 200).unwrap();
+        assert!(compact_svg.starts_with("<svg "));
+        assert!(compact_svg.ends_with("</svg>\n"));
+        assert!(!compact_svg.contains("NaN"));
+        assert!(!compact_svg.contains("inf"));
+    }
+
+    #[test]
+    fn normalize_lexical_path_preserves_leading_parent_dirs_and_root() {
+        assert_eq!(
+            normalize_lexical_path(Path::new("../../a.toml")),
+            PathBuf::from("../../a.toml")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("../a/../../b.toml")),
+            PathBuf::from("../../b.toml")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/../a.toml")),
+            PathBuf::from("/a.toml")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/../b.toml")),
+            PathBuf::from("b.toml")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("./s1.scene.toml")),
+            PathBuf::from("s1.scene.toml")
+        );
+        assert!(parse_axis_spec("scene=../../s1.scene.toml,s1.scene.toml").is_ok());
+        assert_eq!(
+            parse_axis_spec("scene=./s1.scene.toml,s1.scene.toml")
+                .unwrap_err()
+                .code,
+            "E-USAGE"
+        );
+    }
+
+    #[test]
+    fn canonical_json_key_handles_ints_above_2_53_and_equivalent_forms() {
+        // Equivalent numeric/object forms collide intentionally:
+        assert_eq!(
+            canonical_json_key(&json!(1)),
+            canonical_json_key(&json!(1.0))
+        );
+        assert_eq!(
+            canonical_json_key(&json!(-0.0)),
+            canonical_json_key(&json!(0))
+        );
+        assert_eq!(
+            canonical_json_key(&json!({"a": 1, "b": 2})),
+            canonical_json_key(&json!({"b": 2, "a": 1}))
+        );
+        // Distinct 64-bit integers above 2^53 stay distinct:
+        assert_ne!(
+            canonical_json_key(&json!(u64::MAX)),
+            canonical_json_key(&json!(u64::MAX - 1))
+        );
+        assert_ne!(
+            canonical_json_key(&json!(i64::MIN)),
+            canonical_json_key(&json!(i64::MIN + 1))
+        );
+    }
 }

@@ -137,8 +137,12 @@ pub const API: &[(&str, &str)] = &[
         "Artifact metric extraction (`json|csv|tsv`), atomic JSONL store recording, and directional baseline regression checks",
     ),
     (
-        "scrim_core::perf::{StopWatch, TimingLane, SampleStats, PerfBudget, BudgetReport, AbOpts, AbVerdict, AbComparison, compute_stats, check_budget, compare_ab}",
-        "WASM-safe wall-clock stopwatch, Welford/quantile sample statistics, budget gating, and exact Wilcoxon + SplitMix bootstrap A/B testing",
+        "scrim_core::time::{Cooldown, StopWatch, HAS_CLOCK}",
+        "Game-seconds timers and WASM-safe unhashed wall-clock stopwatch",
+    ),
+    (
+        "scrim_core::perf::{TimingLane, SampleStats, PerfBudget, BudgetReport, AbOpts, AbVerdict, AbComparison, MIN_AB_BLOCKS, MAX_AB_BLOCKS, MIN_BOOT_ITERS, MAX_BOOT_ITERS, compute_stats, check_budget, compare_ab}",
+        "Pure Welford/quantile sample statistics, budget gating, and exact Wilcoxon + SplitMix bootstrap A/B testing",
     ),
     (
         "scrim_core::{reflect!, reflect_enum!, App, Plugin, Method, Assertion, Sim, Ctx, Entity, Error, Value}",

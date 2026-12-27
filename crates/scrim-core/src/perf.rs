@@ -48,6 +48,11 @@ impl TimingLane {
 }
 
 /// Robust summary statistics over finite `f64` samples.
+///
+/// Note on even-length inputs: `median` is the arithmetic midpoint of the two
+/// center samples (matching [`scrim_math::stats::median`]), whereas `p50`,
+/// `p95`, `p99`, and `iqr` (`p75 - p25`) use nearest-rank order statistics
+/// (matching [`scrim_math::stats::percentile`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SampleStats {
     pub n: usize,
@@ -152,6 +157,8 @@ pub struct AbComparison {
     pub verdict: AbVerdict,
     pub power_sufficient: bool,
     pub n_eff: usize,
+    /// Count of pairs where relative percentage change is undefined (`a_i == 0.0`
+    /// or `100.0 * (b_i - a_i) / a_i` overflows `f64`).
     pub zero_baseline_pairs: usize,
     pub median_delta_ms: f64,
     pub median_ratio: Option<f64>,
@@ -170,13 +177,17 @@ pub struct AbComparison {
 
 impl AbComparison {
     /// Returns `true` iff this comparison breaches the strict-lane regression gate.
+    ///
+    /// When `verdict == Slower` and `paired_median_pct` is `None` (infinite relative
+    /// slowdown over zero-baseline pairs), any finite `max_regress_pct` cap fails
+    /// conservatively.
     pub fn is_strict_failure(&self, opts: &AbOpts) -> bool {
         if opts.lane != TimingLane::Strict || self.verdict != AbVerdict::Slower {
             return false;
         }
         match opts.max_regress_pct {
             None => true,
-            Some(cap) => self.paired_median_pct.is_some_and(|pct| pct > cap),
+            Some(cap) => self.paired_median_pct.is_none_or(|pct| pct > cap),
         }
     }
 }
@@ -194,7 +205,34 @@ fn math_err(msg: impl Into<String>) -> Error {
 #[inline]
 fn sample_index(rng: &mut SplitMix, len: usize) -> usize {
     debug_assert!(len > 0);
-    ((u128::from(rng.next_u64()) * (len as u128)) >> 64) as usize
+    let n = len as u64;
+    let threshold = n.wrapping_neg() % n;
+    loop {
+        let m = u128::from(rng.next_u64()) * u128::from(n);
+        if (m as u64) >= threshold {
+            return (m >> 64) as usize;
+        }
+    }
+}
+
+/// Computes midpoint median on an already-sorted non-empty slice without re-sorting.
+#[inline]
+fn median_sorted(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    debug_assert!(n > 0);
+    if n % 2 == 1 {
+        canon_zero(sorted[n / 2])
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        let sum = a + b;
+        let mid = if sum.is_infinite() && a.is_finite() && b.is_finite() {
+            a * 0.5 + b * 0.5
+        } else {
+            sum * 0.5
+        };
+        canon_zero(mid)
+    }
 }
 
 /// Computes Welford `(mean, sample_variance)` over a non-empty finite slice.
@@ -260,7 +298,7 @@ pub fn compute_stats(raw: &[f64]) -> Result<SampleStats, Error> {
     clean.sort_by(f64::total_cmp);
     let min = clean[0];
     let max = clean[n - 1];
-    let med = canon_zero(median(&mut clean).ok_or_else(|| math_err("empty median input"))?);
+    let med = median_sorted(&clean);
     let p25 = canon_zero(percentile(&clean, 0.25).ok_or_else(|| math_err("p25 failed"))?);
     let p50 = canon_zero(percentile(&clean, 0.50).ok_or_else(|| math_err("p50 failed"))?);
     let p75 = canon_zero(percentile(&clean, 0.75).ok_or_else(|| math_err("p75 failed"))?);
@@ -316,6 +354,7 @@ fn validate_non_neg_bound(val: Option<f64>, name: &str) -> Result<(), Error> {
 
 /// Evaluates deterministic and wall-clock budgets against run statistics.
 ///
+/// Rejects empty (`n == 0`) or non-finite input statistics with `E-MATH`.
 /// Deterministic constraints (`max_entities`, `max_snapshot_bytes`) are always
 /// enforced in `breaches`. Wall-clock constraints (`max_median_ms`,
 /// `max_p95_ms`, `max_p99_ms`, `min_ticks_per_s`) fail the gate in
@@ -329,6 +368,22 @@ pub fn check_budget(
     budget: &PerfBudget,
     lane: TimingLane,
 ) -> Result<BudgetReport, Error> {
+    if step.n == 0 {
+        return Err(math_err("`check_budget` requires step.n >= 1, got 0"));
+    }
+    if tps.n == 0 {
+        return Err(math_err("`check_budget` requires tps.n >= 1, got 0"));
+    }
+    if !step.median.is_finite() || !step.p95.is_finite() || !step.p99.is_finite() {
+        return Err(math_err(
+            "`check_budget` requires finite step_ms.{median, p95, p99}",
+        ));
+    }
+    if !tps.median.is_finite() {
+        return Err(math_err(
+            "`check_budget` requires finite ticks_per_s.median",
+        ));
+    }
     validate_non_neg_bound(budget.max_median_ms, "max_median_ms")?;
     validate_non_neg_bound(budget.max_p95_ms, "max_p95_ms")?;
     validate_non_neg_bound(budget.max_p99_ms, "max_p99_ms")?;
@@ -503,32 +558,60 @@ fn cliffs_delta(a: &[f64], b: &[f64]) -> f64 {
     canon_zero(num / denom)
 }
 
-fn bootstrap_median_ci_95(
-    values: &[f64],
+/// Joint paired bootstrap 95% CIs computed from identical block resamples.
+fn joint_bootstrap_ci_95(
+    diffs: &[f64],
+    pcts: Option<&[f64]>,
     iters: usize,
     rng: &mut SplitMix,
-) -> Result<[f64; 2], Error> {
-    let n = values.len();
-    let mut draws = Vec::with_capacity(iters);
-    let mut sample = vec![0.0_f64; n];
+) -> Result<([f64; 2], Option<[f64; 2]>), Error> {
+    let n = diffs.len();
+    let mut delta_draws = Vec::with_capacity(iters);
+    let mut pct_draws = pcts.map(|_| Vec::with_capacity(iters));
+    let mut delta_buf = vec![0.0_f64; n];
+    let mut pct_buf = vec![0.0_f64; n];
+
     for _ in 0..iters {
-        for slot in &mut sample {
-            *slot = values[sample_index(rng, n)];
+        for slot in 0..n {
+            let idx = sample_index(rng, n);
+            delta_buf[slot] = diffs[idx];
+            if let Some(p_slice) = pcts {
+                pct_buf[slot] = p_slice[idx];
+            }
         }
-        let m = median(&mut sample).ok_or_else(|| math_err("empty bootstrap sample"))?;
-        draws.push(canon_zero(m));
+        let md = median(&mut delta_buf).ok_or_else(|| math_err("empty delta bootstrap sample"))?;
+        delta_draws.push(canon_zero(md));
+        if let Some(draws) = &mut pct_draws {
+            let mp = median(&mut pct_buf).ok_or_else(|| math_err("empty pct bootstrap sample"))?;
+            draws.push(canon_zero(mp));
+        }
     }
-    draws.sort_by(f64::total_cmp);
-    let lo = canon_zero(percentile(&draws, 0.025).ok_or_else(|| math_err("bootstrap lo failed"))?);
-    let hi = canon_zero(percentile(&draws, 0.975).ok_or_else(|| math_err("bootstrap hi failed"))?);
-    Ok([lo, hi])
+
+    delta_draws.sort_by(f64::total_cmp);
+    let ci_delta = [
+        canon_zero(percentile(&delta_draws, 0.025).ok_or_else(|| math_err("boot delta lo"))?),
+        canon_zero(percentile(&delta_draws, 0.975).ok_or_else(|| math_err("boot delta hi"))?),
+    ];
+
+    let ci_pct = match pct_draws {
+        Some(mut draws) => {
+            draws.sort_by(f64::total_cmp);
+            Some([
+                canon_zero(percentile(&draws, 0.025).ok_or_else(|| math_err("boot pct lo"))?),
+                canon_zero(percentile(&draws, 0.975).ok_or_else(|| math_err("boot pct hi"))?),
+            ])
+        }
+        None => None,
+    };
+
+    Ok((ci_delta, ci_pct))
 }
 
 /// Compares paired interleaved timing blocks `a` (baseline) and `b` (candidate).
 ///
-/// Uses an exact two-sided Wilcoxon signed-rank test, deterministic paired
-/// bootstrap 95% confidence intervals, Cliff's delta, and Welch's `t`/`df`.
-/// Positive deltas mean `b` is slower than `a`.
+/// Uses an exact two-sided Wilcoxon signed-rank test, joint deterministic
+/// paired bootstrap 95% confidence intervals, Cliff's delta, and Welch's
+/// `t`/`df`. Positive deltas mean `b` is slower than `a`.
 pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, Error> {
     if a.len() != b.len() {
         return Err(math_err(format!(
@@ -617,7 +700,7 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
     };
 
     let mut diffs = Vec::with_capacity(n);
-    let mut pcts = Vec::new();
+    let mut pcts_all = Vec::with_capacity(n);
     let mut zero_baseline_pairs = 0usize;
     for (&va, &vb) in clean_a.iter().zip(clean_b.iter()) {
         let d = canon_zero(vb - va);
@@ -627,7 +710,9 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
         } else {
             let p = 100.0 * d / va;
             if p.is_finite() {
-                pcts.push(canon_zero(p));
+                pcts_all.push(canon_zero(p));
+            } else {
+                zero_baseline_pairs += 1;
             }
         }
     }
@@ -635,25 +720,33 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
     let mut diffs_copy = diffs.clone();
     let paired_median_delta_ms =
         canon_zero(median(&mut diffs_copy).ok_or_else(|| math_err("empty diffs"))?);
-    let paired_median_pct = if pcts.is_empty() {
-        None
-    } else {
-        let mut pcts_copy = pcts.clone();
-        Some(canon_zero(
-            median(&mut pcts_copy).ok_or_else(|| math_err("empty pcts"))?,
-        ))
+
+    // Only compute relative percentage summary & CI when EVERY pair has a finite
+    // baseline ratio, preventing partial-subset bias or opposite-sign verdicts.
+    let valid_pcts = (zero_baseline_pairs == 0).then_some(pcts_all.as_slice());
+    let paired_median_pct = match valid_pcts {
+        Some(slice) => {
+            let mut copy = slice.to_vec();
+            Some(canon_zero(
+                median(&mut copy).ok_or_else(|| math_err("empty pcts"))?,
+            ))
+        }
+        None => None,
     };
 
     let (n_eff, wilcoxon_w_plus2, wilcoxon_p, min_possible_p) = exact_wilcoxon_signed_rank(&diffs);
     let power_sufficient = n_eff > 0 && min_possible_p < opts.alpha;
 
+    // Sample-size power floor for Equivalent (`2 / 2^n < alpha`, e.g. n >= 6 at alpha = 0.05).
+    let mut sample_min_p = 2.0_f64;
+    for _ in 0..n {
+        sample_min_p *= 0.5;
+    }
+    let sample_power_for_equiv = sample_min_p < opts.alpha;
+
     let mut rng = SplitMix::new(opts.stat_seed);
-    let ci_delta_95 = bootstrap_median_ci_95(&diffs, opts.boot_iters, &mut rng)?;
-    let ci_pct_95 = if pcts.is_empty() {
-        None
-    } else {
-        Some(bootstrap_median_ci_95(&pcts, opts.boot_iters, &mut rng)?)
-    };
+    let (ci_delta_95, ci_pct_95) =
+        joint_bootstrap_ci_95(&diffs, valid_pcts, opts.boot_iters, &mut rng)?;
 
     let cliff_delta = cliffs_delta(&clean_a, &clean_b);
 
@@ -679,10 +772,22 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
 
     let ci_pos = ci_delta_95[0] > 0.0;
     let ci_neg = ci_delta_95[1] < 0.0;
-    let pct_exceeds = paired_median_pct.is_some_and(|p| p.abs() >= opts.min_effect_pct);
-    let abs_exceeds = opts
+
+    // Signed effect checks: percentage threshold applies when all pairs have finite %,
+    // or absolute threshold alone may govern when min_effect_pct == 0.0 and max_abs_delta_ms is Some.
+    let abs_only_mode =
+        zero_baseline_pairs > 0 && opts.min_effect_pct == 0.0 && opts.max_abs_delta_ms.is_some();
+
+    let slower_pct_ok =
+        abs_only_mode || paired_median_pct.is_some_and(|p| p >= opts.min_effect_pct);
+    let faster_pct_ok =
+        abs_only_mode || paired_median_pct.is_some_and(|p| p <= -opts.min_effect_pct);
+    let slower_abs_ok = opts
         .max_abs_delta_ms
-        .is_none_or(|thr| paired_median_delta_ms.abs() >= thr);
+        .is_none_or(|thr| paired_median_delta_ms >= thr);
+    let faster_abs_ok = opts
+        .max_abs_delta_ms
+        .is_none_or(|thr| paired_median_delta_ms <= -thr);
 
     let pct_within_equiv =
         ci_pct_95.is_some_and(|[lo, hi]| lo >= -opts.min_effect_pct && hi <= opts.min_effect_pct);
@@ -694,14 +799,14 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
         && wilcoxon_p < opts.alpha
         && ci_pos
         && paired_median_delta_ms > 0.0
-        && pct_exceeds
-        && abs_exceeds
+        && slower_pct_ok
+        && slower_abs_ok
     {
+        let pct_str = paired_median_pct.map_or_else(|| "n/a".to_string(), |p| format!("{p:+.2}%"));
         (
             AbVerdict::Slower,
             format!(
-                "candidate is statistically slower: paired median +{paired_median_delta_ms:.4} ms (+{:.2}%), p={wilcoxon_p:.5} < alpha={}",
-                paired_median_pct.unwrap_or(0.0),
+                "candidate is statistically slower: paired median {paired_median_delta_ms:+.4} ms ({pct_str}), p={wilcoxon_p:.5} < alpha={}",
                 opts.alpha
             ),
         )
@@ -709,18 +814,25 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
         && wilcoxon_p < opts.alpha
         && ci_neg
         && paired_median_delta_ms < 0.0
-        && pct_exceeds
-        && abs_exceeds
+        && faster_pct_ok
+        && faster_abs_ok
     {
+        let pct_str = paired_median_pct.map_or_else(|| "n/a".to_string(), |p| format!("{p:+.2}%"));
         (
             AbVerdict::Faster,
             format!(
-                "candidate is statistically faster: paired median {paired_median_delta_ms:.4} ms ({:.2}%), p={wilcoxon_p:.5} < alpha={}",
-                paired_median_pct.unwrap_or(0.0),
+                "candidate is statistically faster: paired median {paired_median_delta_ms:+.4} ms ({pct_str}), p={wilcoxon_p:.5} < alpha={}",
                 opts.alpha
             ),
         )
-    } else if pct_within_equiv && abs_within_equiv {
+    } else if zero_baseline_pairs > 0 {
+        (
+            AbVerdict::Inconclusive,
+            format!(
+                "relative percentage undefined on {zero_baseline_pairs}/{n} zero/overflow baseline pairs (paired_median_delta_ms={paired_median_delta_ms:+.4})"
+            ),
+        )
+    } else if sample_power_for_equiv && pct_within_equiv && abs_within_equiv {
         (
             AbVerdict::Equivalent,
             format!(
@@ -728,11 +840,13 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
                 opts.min_effect_pct
             ),
         )
-    } else if n_eff == 0 {
+    } else if !sample_power_for_equiv {
         (
             AbVerdict::Inconclusive,
-            "all paired differences are zero (no finite baseline ratio for equivalence)"
-                .to_string(),
+            format!(
+                "insufficient paired blocks (n={n}) for alpha={} (min possible p={sample_min_p:.5})",
+                opts.alpha
+            ),
         )
     } else if !power_sufficient {
         (
@@ -746,7 +860,7 @@ pub fn compare_ab(a: &[f64], b: &[f64], opts: &AbOpts) -> Result<AbComparison, E
         (
             AbVerdict::Inconclusive,
             format!(
-                "effect does not satisfy significance and minimum effect thresholds (p={wilcoxon_p:.5}, paired_median_delta_ms={paired_median_delta_ms:.4})"
+                "effect does not satisfy significance and minimum effect thresholds (p={wilcoxon_p:.5}, paired_median_delta_ms={paired_median_delta_ms:+.4})"
             ),
         )
     };
@@ -809,17 +923,12 @@ mod tests {
 
     #[test]
     fn wilcoxon_textbook_exact_p_values_and_ties() {
-        // n_eff = 6, all positive => p = 2 / 2^6 = 0.03125
         let (n_eff, w2, p, min_p) = exact_wilcoxon_signed_rank(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(n_eff, 6);
         assert_eq!(w2, 42);
         assert!((p - 0.03125).abs() < 1e-15);
         assert!((min_p - 0.03125).abs() < 1e-15);
 
-        // With zero diffs dropped and exact ties: diffs = [0, 1, 1, -2, 3]
-        // |d| sorted: [1(+), 1(+), 2(-), 3(+)]
-        // doubled midranks: 1+2=3, 1+2=3, 3+3=6, 4+4=8 => total_r2 = 20, w_plus2 = 14, w_tail = 6.
-        // Subsets of {3, 3, 6, 8} with sum <= 6: {}, {3}(a), {3}(b), {3,3}, {6} => 5/16 -> two-sided 10/16 = 0.625.
         let (n_eff, w2, p, min_p) = exact_wilcoxon_signed_rank(&[0.0, 1.0, 1.0, -2.0, 3.0]);
         assert_eq!(n_eff, 4);
         assert_eq!(w2, 14);
@@ -828,24 +937,70 @@ mod tests {
     }
 
     #[test]
-    fn compare_ab_power_insufficient_when_n_eff_below_six() {
+    fn compare_ab_power_and_underpowered_equivalent_guards() {
         let a = [10.0; 5];
         let b = [20.0; 5];
         let cmp = compare_ab(&a, &b, &AbOpts::default()).unwrap();
         assert!(!cmp.power_sufficient);
         assert_eq!(cmp.verdict, AbVerdict::Inconclusive);
         assert!((cmp.min_possible_p - 0.0625).abs() < 1e-15);
+
+        // P1-2: n = 2 identical positive blocks must NOT be declared Equivalent!
+        let small = compare_ab(&[10.0, 10.0], &[10.0, 10.0], &AbOpts::default()).unwrap();
+        assert_eq!(small.verdict, AbVerdict::Inconclusive);
     }
 
     #[test]
-    fn compare_ab_zero_clock_is_inconclusive_never_equivalent() {
-        let a = [0.0; 12];
-        let b = [0.0; 12];
-        let cmp = compare_ab(&a, &b, &AbOpts::default()).unwrap();
-        assert_eq!(cmp.verdict, AbVerdict::Inconclusive);
-        assert!(!cmp.power_sufficient);
-        assert_eq!(cmp.zero_baseline_pairs, 12);
-        assert!(cmp.reason.contains("zero resolution"));
+    fn compare_ab_zero_clock_and_partial_zero_overflow_baselines_never_false_equivalent() {
+        // All-zero clock
+        let z = compare_ab(&[0.0; 12], &[0.0; 12], &AbOpts::default()).unwrap();
+        assert_eq!(z.verdict, AbVerdict::Inconclusive);
+        assert_eq!(z.zero_baseline_pairs, 12);
+
+        // P0-1 #1: Partial zero baseline with massive +50ms regressions must NOT be Equivalent.
+        let a1 = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+        ];
+        let b1 = [
+            50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+        ];
+        let c1 = compare_ab(&a1, &b1, &AbOpts::default()).unwrap();
+        assert_eq!(c1.verdict, AbVerdict::Inconclusive);
+        assert_eq!(c1.zero_baseline_pairs, 6);
+        assert!(c1.paired_median_pct.is_none());
+        assert!(c1.ci_pct_95.is_none());
+
+        // P0-1 #2: Overflowing percentage ratio (1e-308 -> 10.0) counted & never Equivalent.
+        let mut a2 = [1e-308_f64; 12];
+        a2[11] = 10.0;
+        let b2 = [10.0_f64; 12];
+        let c2 = compare_ab(&a2, &b2, &AbOpts::default()).unwrap();
+        assert_eq!(c2.verdict, AbVerdict::Inconclusive);
+        assert_eq!(c2.zero_baseline_pairs, 11);
+
+        // P0-1 #3: Opposite-sign mix cannot fabricate `Slower` with negative pct.
+        let a3 = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 100.0,
+        ];
+        let b3 = [
+            10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 90.0, 90.0,
+        ];
+        let c3 = compare_ab(&a3, &b3, &AbOpts::default()).unwrap();
+        assert_eq!(c3.verdict, AbVerdict::Inconclusive);
+        assert_eq!(c3.zero_baseline_pairs, 10);
+
+        // P0-1 #4: All-zero baseline with explicit abs threshold & min_effect_pct == 0.0 detects Slower
+        // and fails strict gate even when max_regress_pct is set!
+        let opts_abs = AbOpts {
+            min_effect_pct: 0.0,
+            max_abs_delta_ms: Some(1.0),
+            max_regress_pct: Some(5.0),
+            lane: TimingLane::Strict,
+            ..AbOpts::default()
+        };
+        let c4 = compare_ab(&[0.0; 12], &[5.0; 12], &opts_abs).unwrap();
+        assert_eq!(c4.verdict, AbVerdict::Slower);
+        assert!(c4.is_strict_failure(&opts_abs));
     }
 
     #[test]
@@ -861,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_ab_detects_slowdown_and_speedup_deterministically() {
+    fn compare_ab_detects_slowdown_speedup_and_validates_inputs() {
         let a = [
             10.0, 10.2, 9.9, 10.1, 10.0, 9.8, 10.3, 10.0, 10.1, 9.9, 10.0, 10.2,
         ];
@@ -877,11 +1032,61 @@ mod tests {
         assert!(c1.power_sufficient);
         assert_eq!(c1.cliff_delta, 1.0);
         assert!(c1.is_strict_failure(&opts));
+        // Joint bootstrap: when b == 2*a, ci_pct_95 must be exact [100.0, 100.0]
+        assert_eq!(c1.ci_pct_95, Some([100.0, 100.0]));
 
         let fast = compare_ab(&b, &a, &opts).unwrap();
         assert_eq!(fast.verdict, AbVerdict::Faster);
         assert_eq!(fast.cliff_delta, -1.0);
         assert!(!fast.is_strict_failure(&opts));
+
+        // Negative validation matrix (P1-13)
+        assert_eq!(
+            compare_ab(&[1.0, 2.0], &[1.0], &opts).unwrap_err().code,
+            "E-MATH"
+        );
+        assert_eq!(
+            compare_ab(&[1.0], &[1.0], &opts).unwrap_err().code,
+            "E-MATH"
+        );
+        assert_eq!(
+            compare_ab(&[1.0; 129], &[1.0; 129], &opts)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
+        assert_eq!(
+            compare_ab(&[-1.0, 1.0], &[1.0, 1.0], &opts)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
+        assert_eq!(
+            compare_ab(&[1.0, 1.0], &[f64::NAN, 1.0], &opts)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
+        let bad_alpha = AbOpts {
+            alpha: 0.5,
+            ..AbOpts::default()
+        };
+        assert_eq!(
+            compare_ab(&[1.0, 1.0], &[1.0, 1.0], &bad_alpha)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
+        let bad_boot = AbOpts {
+            boot_iters: 50,
+            ..AbOpts::default()
+        };
+        assert_eq!(
+            compare_ab(&[1.0, 1.0], &[1.0, 1.0], &bad_boot)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
     }
 
     #[test]
@@ -895,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn check_budget_separates_advisory_and_strict_lanes() {
+    fn check_budget_separates_lanes_and_rejects_empty_or_nan_stats() {
         let step = compute_stats(&[12.0, 13.0, 14.0]).unwrap();
         let tps = compute_stats(&[80.0, 82.0, 84.0]).unwrap();
         let budget = PerfBudget {
@@ -907,7 +1112,6 @@ mod tests {
             max_snapshot_bytes: Some(4096),
         };
 
-        // Timing breaches only -> pass in Advisory, fail in Strict.
         let adv = check_budget(&step, &tps, 20, Some(1024), &budget, TimingLane::Advisory).unwrap();
         assert!(adv.pass);
         assert!(adv.judged);
@@ -921,10 +1125,60 @@ mod tests {
         assert_eq!(strict.breaches.len(), 2);
         assert!(strict.advisory_breaches.is_empty());
 
-        // Deterministic breach fails even in Advisory!
         let det_fail =
             check_budget(&step, &tps, 60, Some(8192), &budget, TimingLane::Advisory).unwrap();
         assert!(!det_fail.pass);
         assert_eq!(det_fail.breaches.len(), 2);
+
+        // P1-3: reject n == 0, NaN stats, missing snapshot_bytes, and negative bounds
+        let mut empty_step = step.clone();
+        empty_step.n = 0;
+        assert_eq!(
+            check_budget(
+                &empty_step,
+                &tps,
+                1,
+                None,
+                &PerfBudget::default(),
+                TimingLane::Strict
+            )
+            .unwrap_err()
+            .code,
+            "E-MATH"
+        );
+        let mut nan_step = step.clone();
+        nan_step.median = f64::NAN;
+        assert_eq!(
+            check_budget(
+                &nan_step,
+                &tps,
+                1,
+                None,
+                &PerfBudget {
+                    max_median_ms: Some(1.0),
+                    ..PerfBudget::default()
+                },
+                TimingLane::Strict
+            )
+            .unwrap_err()
+            .code,
+            "E-MATH"
+        );
+        assert_eq!(
+            check_budget(&step, &tps, 1, None, &budget, TimingLane::Advisory)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
+        let neg_budget = PerfBudget {
+            max_median_ms: Some(-1.0),
+            ..PerfBudget::default()
+        };
+        assert_eq!(
+            check_budget(&step, &tps, 1, None, &neg_budget, TimingLane::Advisory)
+                .unwrap_err()
+                .code,
+            "E-MATH"
+        );
     }
 }

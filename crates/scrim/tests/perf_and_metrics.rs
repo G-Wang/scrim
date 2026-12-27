@@ -928,3 +928,929 @@ fn perf_and_metrics_reject_unknown_flags() {
         "E-USAGE"
     );
 }
+
+#[test]
+fn adversarial_pass1_regressions_perf_and_metrics() {
+    let dir = TempDir::new("pass2_regressions");
+
+    let sc_a = dir.0.join("ab_a.toml");
+    let sc_b_ticks = dir.0.join("ab_b_ticks.toml");
+    let sc_b_hz = dir.0.join("ab_b_hz.toml");
+    fs::write(
+        &sc_a,
+        "name = \"a\"\n[sim]\nseed = 1\nticks = 10\ntick_hz = 60\nplugins = [\"bench\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &sc_b_ticks,
+        "name = \"b\"\n[sim]\nseed = 1\nticks = 20\ntick_hz = 60\nplugins = [\"bench\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &sc_b_hz,
+        "name = \"b_hz\"\n[sim]\nseed = 1\nticks = 10\ntick_hz = 30\nplugins = [\"bench\"]\n",
+    )
+    .unwrap();
+    let sc_a_s = sc_a.to_str().unwrap();
+    let sc_b_ticks_s = sc_b_ticks.to_str().unwrap();
+    let sc_b_hz_s = sc_b_hz.to_str().unwrap();
+
+    // P1-4: ticks == 0 rejected in perf run / ab / sweep; empty --scene rejected.
+    let e_run0 = exec(&BENCH_GAME, &s(&["perf", "run", sc_a_s, "--ticks", "0"])).unwrap_err();
+    assert_eq!(e_run0.code, "E-USAGE");
+    assert!(e_run0.message.contains("--ticks"), "{e_run0:?}");
+
+    let e_ab0 = exec(
+        &BENCH_GAME,
+        &s(&["perf", "ab", sc_a_s, sc_a_s, "--ticks", "0"]),
+    )
+    .unwrap_err();
+    assert_eq!(e_ab0.code, "E-USAGE");
+    assert!(e_ab0.message.contains("--ticks"), "{e_ab0:?}");
+
+    let e_sw0 = exec(
+        &BENCH_GAME,
+        &s(&[
+            "perf",
+            "sweep",
+            sc_a_s,
+            "--axis",
+            "ticks=1,2",
+            "--ticks",
+            "0",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(e_sw0.code, "E-USAGE");
+    assert!(e_sw0.message.contains("--ticks"), "{e_sw0:?}");
+
+    let e_empty_scene = exec(&BENCH_GAME, &s(&["perf", "run", sc_a_s, "--scene", ""])).unwrap_err();
+    assert_eq!(e_empty_scene.code, "E-USAGE");
+    assert!(
+        e_empty_scene.message.contains("--scene"),
+        "{e_empty_scene:?}"
+    );
+
+    // P1-4: perf ab rejects mismatched ticks or tick_hz between scenario A and B.
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "ab",
+                sc_a_s,
+                sc_b_ticks_s,
+                "--blocks",
+                "4",
+                "--warmup",
+                "0",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf", "ab", sc_a_s, sc_b_hz_s, "--blocks", "4", "--warmup", "0",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+
+    // P1-5: Canonical deduplication rejects equivalent numeric spellings; seed axis yields null scaling_exponent.
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                "ticks=10,+10",
+                "--iters",
+                "1"
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                "seed=1,01",
+                "--iters",
+                "1"
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                "entities=4,04",
+                "--iters",
+                "1"
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    let seed_sweep = exec(
+        &BENCH_GAME,
+        &s(&[
+            "perf",
+            "sweep",
+            sc_a_s,
+            "--axis",
+            "seed=1,2,3",
+            "--ticks",
+            "2",
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+        ]),
+    )
+    .unwrap();
+    assert!(
+        seed_sweep["scaling_exponent"].is_null(),
+        "seed axis must not compute a meaningless scaling_exponent: {seed_sweep}"
+    );
+
+    // P1-13: --axis scene=... works and sweep caps (>32 values, >64 points, >512 runs) reject with E-USAGE.
+    let scene_1 = dir.0.join("s1.scene.toml");
+    let scene_2 = dir.0.join("s2.scene.toml");
+    fs::write(
+        &scene_1,
+        "[[entity]]\nname = \"e1\"\n[entity.components.bench_body]\nx = 0.0\nv = 1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        &scene_2,
+        "[[entity]]\nname = \"e1\"\n[entity.components.bench_body]\nx = 1.0\nv = 2.0\n",
+    )
+    .unwrap();
+    let scene_sweep = exec(
+        &BENCH_GAME,
+        &s(&[
+            "perf",
+            "sweep",
+            sc_a_s,
+            "--axis",
+            &format!("scene={},{}", scene_1.display(), scene_2.display()),
+            "--ticks",
+            "2",
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(scene_sweep["ok"], true);
+    assert_eq!(scene_sweep["points"].as_array().unwrap().len(), 2);
+    assert!(scene_sweep["scaling_exponent"].is_null());
+
+    let too_many_vals: String = (1..=33)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                &format!("ticks={too_many_vals}"),
+                "--iters",
+                "1",
+                "--warmup",
+                "0",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                "ticks=1,2,3,4,5,6,7,8,9",
+                "--axis",
+                "seed=1,2,3,4,5,6,7,8",
+                "--iters",
+                "1",
+                "--warmup",
+                "0",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                "ticks=1,2,3,4",
+                "--axis",
+                "seed=1,2,3,4",
+                "--iters",
+                "20",
+                "--warmup",
+                "20",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+
+    // P1-6: render_sweep_svg handles f64::MAX, tiny 5e-13 spans, and 16 curves at 320x200 cleanly.
+    let extreme_svg = render_sweep_svg(
+        "Extreme\x07Title",
+        "ticks",
+        &s(&["1", "2"]),
+        &[(
+            "max".to_string(),
+            vec![(0, -f64::MAX * 0.5), (1, f64::MAX * 0.5)],
+        )],
+        320,
+        200,
+    )
+    .unwrap();
+    assert!(!extreme_svg.contains("NaN"));
+    assert!(!extreme_svg.contains("inf"));
+    assert!(!extreme_svg.contains('\x07'));
+
+    let tiny_svg = render_sweep_svg(
+        "Tiny",
+        "ticks",
+        &s(&["1", "2"]),
+        &[("tiny".to_string(), vec![(0, 1.0), (1, 1.0 + 5e-13)])],
+        320,
+        200,
+    )
+    .unwrap();
+    assert!(!tiny_svg.contains("NaN"));
+
+    let curves_16: Vec<(String, Vec<(usize, f64)>)> = (0..16)
+        .map(|i| {
+            (
+                format!("series_long_label_{i}"),
+                vec![(0, (i + 1) as f64), (1, (i + 2) as f64)],
+            )
+        })
+        .collect();
+    let compact_svg = render_sweep_svg(
+        "16 Curves Compact",
+        "ticks",
+        &s(&["10", "20"]),
+        &curves_16,
+        320,
+        200,
+    )
+    .unwrap();
+    assert!(compact_svg.starts_with("<svg "));
+    assert!(compact_svg.contains("stroke-dasharray="));
+    assert!(!compact_svg.contains("NaN"));
+
+    // P0-2: metrics compare --rule parses `::`-scoped keys from the right.
+    let scoped_base = dir.0.join("scoped_base.json");
+    let scoped_cand = dir.0.join("scoped_cand.json");
+    fs::write(
+        &scoped_base,
+        json!({
+            "ok": true,
+            "command": "perf run",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash": "aaaaaaaaaaaaaaaa",
+            "entities": 10,
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50, "has_clock": true},
+            "step_ms": {"n": 5, "dropped_non_finite": 0, "min": 1.0, "max": 1.0, "mean": 1.0, "median": 1.0, "mad": 0.0, "iqr": 0.0, "p50": 1.0, "p95": 1.0, "p99": 1.0, "stddev": 0.0, "cv": 0.0},
+            "ticks_per_s": {"n": 5, "dropped_non_finite": 0, "min": 1000.0, "max": 1000.0, "mean": 1000.0, "median": 1000.0, "mad": 0.0, "iqr": 0.0, "p50": 1000.0, "p95": 1000.0, "p99": 1000.0, "stddev": 1.0, "cv": 0.001},
+            "systems": [{"name": "bench::step", "median_mean_ms": 0.50, "median_total_ms": 25.0, "median_share_pct": 100.0}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &scoped_cand,
+        json!({
+            "ok": true,
+            "command": "perf run",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash": "aaaaaaaaaaaaaaaa",
+            "entities": 10,
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50, "has_clock": true},
+            "step_ms": {"n": 9, "dropped_non_finite": 1, "min": 1.0, "max": 1.0, "mean": 1.0, "median": 1.0, "mad": 0.0, "iqr": 0.0, "p50": 1.0, "p95": 1.0, "p99": 1.0, "stddev": 0.0, "cv": 0.0},
+            "ticks_per_s": {"n": 9, "dropped_non_finite": 1, "min": 1000.0, "max": 1000.0, "mean": 1000.0, "median": 1000.0, "mad": 0.0, "iqr": 0.0, "p50": 1000.0, "p95": 1000.0, "p99": 1000.0, "stddev": 2.0, "cv": 0.002},
+            "systems": [{"name": "bench::step", "median_mean_ms": 0.80, "median_total_ms": 40.0, "median_share_pct": 100.0}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let scoped_cmp = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            scoped_base.to_str().unwrap(),
+            scoped_cand.to_str().unwrap(),
+            "--lane",
+            "strict",
+            "--rule",
+            "systems.bench::step.median_mean_ms:lower_is_better:rel=0.05",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(scoped_cmp["ok"], false, "{scoped_cmp}");
+    assert_eq!(scoped_cmp["code"], "E-INVARIANT");
+    assert_eq!(scoped_cmp["judged"], true);
+
+    // P1-7: .n and .dropped_non_finite ignored by default; ticks_per_s.stddev is LowerIsBetter (regresses when 1.0 -> 2.0).
+    let default_cmp = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            scoped_base.to_str().unwrap(),
+            scoped_cand.to_str().unwrap(),
+            "--lane",
+            "strict",
+            "--max-rel-pct",
+            "5.0",
+        ]),
+    )
+    .unwrap();
+    let comps = default_cmp["comparisons"].as_array().unwrap();
+    assert!(
+        comps
+            .iter()
+            .all(|c| c["metric"] != "step_ms.n" && c["metric"] != "step_ms.dropped_non_finite"),
+        "sample counts must not be auto-compared as regressions: {comps:?}"
+    );
+    let tps_std = comps
+        .iter()
+        .find(|c| c["metric"] == "ticks_per_s.stddev")
+        .unwrap();
+    assert_eq!(tps_std["dir"], "lower_is_better");
+    assert_eq!(tps_std["status"], "regressed");
+
+    // P1-7: cliff_delta / wilcoxon_p / median_delta_ms are non-deterministic in advisory mode; judged == false if all rules ignored.
+    let ab1 = dir.0.join("ab1.json");
+    let ab2 = dir.0.join("ab2.json");
+    fs::write(
+        &ab1,
+        json!({
+            "ok": true,
+            "command": "perf ab",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash_a": "aaaaaaaaaaaaaaaa",
+            "hash_b": "aaaaaaaaaaaaaaaa",
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50},
+            "a": {"step_ms": {"n": 5, "median": 1.0}},
+            "b": {"step_ms": {"n": 5, "median": 1.0}},
+            "comparison": {"paired_median_pct": 0.0, "median_delta_ms": 0.0, "cliff_delta": 0.0, "wilcoxon_p": 1.0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &ab2,
+        json!({
+            "ok": true,
+            "command": "perf ab",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash_a": "aaaaaaaaaaaaaaaa",
+            "hash_b": "aaaaaaaaaaaaaaaa",
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50},
+            "a": {"step_ms": {"n": 5, "median": 1.0}},
+            "b": {"step_ms": {"n": 5, "median": 1.0}},
+            "comparison": {"paired_median_pct": 5.0, "median_delta_ms": 0.05, "cliff_delta": 0.4, "wilcoxon_p": 0.02}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ab_adv = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            ab1.to_str().unwrap(),
+            ab2.to_str().unwrap(),
+            "--lane",
+            "advisory",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        ab_adv["ok"], true,
+        "advisory timing stats must not hard-fail: {ab_adv}"
+    );
+    assert!(
+        !ab_adv["advisory_breaches"].as_array().unwrap().is_empty(),
+        "expected median_delta_ms in advisory_breaches: {ab_adv}"
+    );
+
+    let ab_timing_only = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            ab1.to_str().unwrap(),
+            ab2.to_str().unwrap(),
+            "--lane",
+            "advisory",
+            "--rule",
+            "cliff_delta:lower_is_better",
+            "--rule",
+            "wilcoxon_p:higher_is_better",
+            "--rule",
+            "median_delta_ms:lower_is_better",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(ab_timing_only["ok"], true, "{ab_timing_only}");
+    for metric_name in ["cliff_delta", "wilcoxon_p", "median_delta_ms"] {
+        let entry = ab_timing_only["comparisons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["metric"] == metric_name)
+            .unwrap();
+        assert_eq!(
+            entry["deterministic"], false,
+            "{metric_name} must be non-deterministic: {entry}"
+        );
+    }
+
+    // Purely non-deterministic advisory compare (no exact/hash keys) reports judged=false.
+    let timing_a = dir.0.join("timing_a.json");
+    let timing_b = dir.0.join("timing_b.json");
+    fs::write(
+        &timing_a,
+        json!({
+            "ok": true,
+            "command": "perf sweep",
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50},
+            "scaling_exponent": 1.0,
+            "points": [{"step_ms": {"median": 1.0}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &timing_b,
+        json!({
+            "ok": true,
+            "command": "perf sweep",
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50},
+            "scaling_exponent": 1.5,
+            "points": [{"step_ms": {"median": 2.0}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let timing_adv = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            timing_a.to_str().unwrap(),
+            timing_b.to_str().unwrap(),
+            "--lane",
+            "advisory",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(timing_adv["ok"], true, "{timing_adv}");
+    assert_eq!(
+        timing_adv["judged"], false,
+        "advisory timing-only compare must set judged=false: {timing_adv}"
+    );
+
+    // P1-8: One-sided env.profile fails E-SCENARIO; mismatched hash key names fail --require-same-hash.
+    let no_env = dir.0.join("no_env.json");
+    fs::write(
+        &no_env,
+        json!({
+            "ok": true,
+            "command": "perf run",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash": "aaaaaaaaaaaaaaaa",
+            "entities": 10,
+            "step_ms": {"n": 5, "median": 1.0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "metrics",
+                "compare",
+                scoped_base.to_str().unwrap(),
+                no_env.to_str().unwrap(),
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+    let key_mismatch_hash = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            scoped_base.to_str().unwrap(),
+            ab1.to_str().unwrap(),
+            "--allow-mismatch",
+            "--require-same-hash",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(key_mismatch_hash["ok"], false);
+    assert_eq!(key_mismatch_hash["code"], "E-DETERMINISM");
+
+    // P1-9: Explicit rule with :abs= does NOT inherit global --rel-tol.
+    let tol_cand = dir.0.join("tol_cand.json");
+    fs::write(
+        &tol_cand,
+        json!({
+            "ok": true,
+            "command": "perf run",
+            "ticks": 50,
+            "tick_hz": 60,
+            "hash": "aaaaaaaaaaaaaaaa",
+            "entities": 10,
+            "env": {"profile": "release", "arch": "x86_64", "os": "linux", "tick_hz": 60, "ticks": 50},
+            "step_ms": {"n": 5, "median": 1.5}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tol_iso = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            scoped_base.to_str().unwrap(),
+            tol_cand.to_str().unwrap(),
+            "--lane",
+            "strict",
+            "--max-rel-pct",
+            "99.0",
+            "--rule",
+            "step_ms.median:lower_is_better:abs=0.1",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        tol_iso["ok"], false,
+        "explicit :abs= rule must not inherit global --rel-tol: {tol_iso}"
+    );
+
+    // P1-10: Leading-whitespace + `|` formula neutralization in CSV/TSV export.
+    let formula_rec_path = dir.0.join("formula.rec");
+    let mut formula_rec = Recording::new(&[" =1+1".to_string(), "|cmd".to_string()], 0);
+    formula_rec.ticks.push(vec![vec![1.0_f32], vec![2.0_f32]]);
+    formula_rec.ticks.push(vec![vec![3.0_f32], vec![4.0_f32]]);
+    fs::write(&formula_rec_path, formula_rec.to_bytes()).unwrap();
+    let formula_csv = dir.0.join("formula.csv");
+    exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "extract",
+            formula_rec_path.to_str().unwrap(),
+            "--format",
+            "csv",
+            "--out",
+            formula_csv.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    let csv_body = fs::read_to_string(&formula_csv).unwrap();
+    assert!(
+        csv_body.contains("' =1+1") && csv_body.contains("'|cmd"),
+        "expected leading-whitespace and pipe formulas neutralized: {csv_body}"
+    );
+
+    // P1-11: Unknown --fields selector fails E-PATH; prefix selector succeeds; summary CSV fallback works.
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "metrics",
+                "extract",
+                scoped_base.to_str().unwrap(),
+                "--fields",
+                "does.not.exist",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-PATH"
+    );
+    let hp_trace = dir.0.join("hp_trace.jsonl");
+    fs::write(
+        &hp_trace,
+        "{\"tick\":1,\"elapsed_s\":0.1,\"values\":{\"hp\":10.0}}\n{\"tick\":2,\"elapsed_s\":0.2,\"values\":{\"hp\":20.0}}\n",
+    )
+    .unwrap();
+    let prefix_csv = dir.0.join("prefix_trace.csv");
+    exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "extract",
+            hp_trace.to_str().unwrap(),
+            "--fields",
+            "values.hp.mean",
+            "--format",
+            "csv",
+            "--out",
+            prefix_csv.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    let prefix_csv_body = fs::read_to_string(&prefix_csv).unwrap();
+    assert!(
+        prefix_csv_body.contains("metric,tick,elapsed_s,value,unit")
+            && prefix_csv_body.contains("values.hp.mean,,,15,"),
+        "summary-only --fields CSV should fall back to summary rows: {prefix_csv_body}"
+    );
+
+    // P1-12: .rec first/last exact finite values + zero_sample_metrics persisted in store and rejected in compare.
+    let rec_path = dir.0.join("vals.rec");
+    let mut rec = Recording::new(&["energy".to_string(), "empty".to_string()], 0);
+    rec.ticks.push(vec![vec![9.5_f32], vec![f32::NAN]]);
+    rec.ticks.push(vec![vec![4.25_f32], vec![f32::INFINITY]]);
+    rec.ticks
+        .push(vec![vec![7.75_f32], vec![f32::NEG_INFINITY]]);
+    fs::write(&rec_path, rec.to_bytes()).unwrap();
+    let rec_ext = exec(
+        &BENCH_GAME,
+        &s(&["metrics", "extract", rec_path.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(rec_ext["metrics"]["energy.first"], 9.5);
+    assert_eq!(rec_ext["metrics"]["energy.last"], 7.75);
+
+    let zero_store = dir.0.join("zero_store.jsonl");
+    exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "record",
+            zero_store.to_str().unwrap(),
+            rec_path.to_str().unwrap(),
+            "--label",
+            "zbase",
+        ]),
+    )
+    .unwrap();
+    let zero_cmp = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            zero_store.to_str().unwrap(),
+            rec_path.to_str().unwrap(),
+            "--baseline-label",
+            "zbase",
+            "--max",
+            "empty.mean=10.0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        zero_cmp["ok"], false,
+        "0-sample channel must fail --max check: {zero_cmp}"
+    );
+
+    // P1-1 / P2: corrupt .json -> E-SCENARIO; 1-line trace auto-detect; directory & dangling symlink -> E-IO.
+    let bad_json = dir.0.join("corrupt.json");
+    fs::write(&bad_json, "{ not valid json").unwrap();
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&["metrics", "extract", bad_json.to_str().unwrap()])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+
+    let one_line_trace = dir.0.join("single.jsonl");
+    fs::write(&one_line_trace, "{\"tick\":1,\"elapsed_s\":0.1}\n").unwrap();
+    let one_ext = exec(
+        &BENCH_GAME,
+        &s(&["metrics", "extract", one_line_trace.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(one_ext["kind"], "trace");
+
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&["metrics", "extract", dir.0.to_str().unwrap()])
+        )
+        .unwrap_err()
+        .code,
+        "E-IO"
+    );
+    #[cfg(unix)]
+    {
+        let dangling = dir.0.join("dangling.json");
+        std::os::unix::fs::symlink(dir.0.join("missing_target.json"), &dangling).unwrap();
+        assert_eq!(
+            exec(
+                &BENCH_GAME,
+                &s(&["metrics", "extract", dangling.to_str().unwrap()])
+            )
+            .unwrap_err()
+            .code,
+            "E-IO"
+        );
+    }
+
+    // Pass 2 P1-1: Leading `..` scene paths must not collide with local filenames; `./x` vs `x` must collide.
+    let nested_dir = dir.0.join("sub").join("deep");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let local_scene = nested_dir.join("s1.scene.toml");
+    let top_scene = dir.0.join("s1.scene.toml");
+    fs::write(
+        &local_scene,
+        "[[entity]]\nname = \"e1\"\n[entity.components.bench_body]\nx = 2.0\nv = 1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        &top_scene,
+        "[[entity]]\nname = \"e1\"\n[entity.components.bench_body]\nx = 0.0\nv = 1.0\n",
+    )
+    .unwrap();
+    let rel_parent_scene = nested_dir.join("..").join("..").join("s1.scene.toml");
+    assert_eq!(
+        exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf",
+                "sweep",
+                sc_a_s,
+                "--axis",
+                &format!(
+                    "scene={},{}",
+                    nested_dir.join(".").join("s1.scene.toml").display(),
+                    local_scene.display()
+                ),
+                "--ticks",
+                "2",
+                "--iters",
+                "1",
+                "--warmup",
+                "0",
+            ])
+        )
+        .unwrap_err()
+        .code,
+        "E-USAGE"
+    );
+    let distinct_parent_sweep = exec(
+        &BENCH_GAME,
+        &s(&[
+            "perf",
+            "sweep",
+            sc_a_s,
+            "--axis",
+            &format!(
+                "scene={},{}",
+                rel_parent_scene.display(),
+                local_scene.display()
+            ),
+            "--ticks",
+            "2",
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(distinct_parent_sweep["ok"], true);
+    assert_eq!(distinct_parent_sweep["points"].as_array().unwrap().len(), 2);
+
+    // Pass 2 P2 #2: Canonical JSON axis deduplication (1 vs 1.0, -0.0 vs 0.0, quoted vs bare string, reordered objects).
+    for axis_spec in [
+        "bench::bench_cfg.work_iters=1,1.0",
+        "bench::bench_cfg.work_iters=-0.0,0.0",
+        "bench::bench_cfg.tag=\"a\",a",
+        "bench::bench_cfg.tag={\"a\":1,\"b\":2},{\"b\":2,\"a\":1}",
+    ] {
+        let err = exec(
+            &BENCH_GAME,
+            &s(&[
+                "perf", "sweep", sc_a_s, "--axis", axis_spec, "--ticks", "2", "--iters", "1",
+                "--warmup", "0",
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code, "E-USAGE",
+            "expected duplicate rejection for {axis_spec}: {err:?}"
+        );
+        assert!(
+            err.message.contains("duplicate"),
+            "expected duplicate error message for {axis_spec}: {err:?}"
+        );
+    }
+
+    // Pass 2 P1-2: Mixed series + summary `--fields` selectors in CSV emit BOTH series rows and summary rows.
+    let mixed_trace = dir.0.join("mixed_trace.jsonl");
+    fs::write(
+        &mixed_trace,
+        "{\"tick\":1,\"elapsed_s\":0.1,\"entities\":4,\"values\":{\"hp\":10.0}}\n{\"tick\":2,\"elapsed_s\":0.2,\"entities\":6,\"values\":{\"hp\":20.0}}\n",
+    )
+    .unwrap();
+    let mixed_csv = dir.0.join("mixed.csv");
+    exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "extract",
+            mixed_trace.to_str().unwrap(),
+            "--fields",
+            "values.hp,entities.mean",
+            "--format",
+            "csv",
+            "--out",
+            mixed_csv.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    let mixed_csv_body = fs::read_to_string(&mixed_csv).unwrap();
+    assert!(
+        mixed_csv_body.contains("values.hp,1,0.1,10,")
+            && mixed_csv_body.contains("values.hp,2,0.2,20,")
+            && mixed_csv_body.contains("entities.mean,,,5,"),
+        "mixed series + summary CSV must emit both series and summary rows: {mixed_csv_body}"
+    );
+
+    // Pass 2 P2 #4: Explicit `--rule` targeting a 0-sample channel fails E-INVARIANT.
+    let zero_rule_cmp = exec(
+        &BENCH_GAME,
+        &s(&[
+            "metrics",
+            "compare",
+            zero_store.to_str().unwrap(),
+            rec_path.to_str().unwrap(),
+            "--baseline-label",
+            "zbase",
+            "--rule",
+            "empty.samples:lower_is_better",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        zero_rule_cmp["ok"], false,
+        "explicit --rule on 0-sample channel must fail: {zero_rule_cmp}"
+    );
+    assert_eq!(zero_rule_cmp["code"], "E-INVARIANT");
+}

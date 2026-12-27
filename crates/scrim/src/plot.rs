@@ -6,12 +6,13 @@
 //! and deterministic `png` encoding so repeated runs produce byte-identical
 //! PNG output across Linux, macOS, and Windows.
 
-use crate::errors::{io_err, replace_file, usage, validate_output_file_arg};
+use crate::errors::{
+    io_err, read_bounded_regular_file, replace_file, usage, validate_output_file_arg,
+};
 use scrim_core::{DecodeLimits, Error, Recording, Value};
 use scrim_math::dmath::{clamp_f64, max_f64, min_f64};
 use serde_json::{Map, json};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Default PNG plot width in pixels.
@@ -67,60 +68,10 @@ pub struct PlotPngSummary {
 }
 
 /// Reads and decodes a binary `.rec` file, rejecting symlinks, non-regular
-/// files, oversized payloads (`> 64 MiB`), and malformed recordings.
+/// files, concurrent symlink swaps, oversized payloads (`> 64 MiB`), and
+/// malformed recordings.
 pub fn load_recording_file(path: &Path) -> Result<Recording, Error> {
-    use std::io::Read;
-
-    let lmeta =
-        fs::symlink_metadata(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if lmeta.file_type().is_symlink() {
-        return Err(io_err(format!(
-            "{}: recording file must not be a symlink",
-            path.display()
-        )));
-    }
-    if !lmeta.file_type().is_file() {
-        return Err(io_err(format!(
-            "{}: recording path must be a regular file",
-            path.display()
-        )));
-    }
-    if lmeta.len() > MAX_RECORD_FILE_BYTES {
-        return Err(io_err(format!(
-            "{}: recording size {} bytes exceeds limit ({MAX_RECORD_FILE_BYTES} bytes)",
-            path.display(),
-            lmeta.len()
-        )));
-    }
-
-    let file = fs::File::open(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    let fmeta = file
-        .metadata()
-        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if !fmeta.file_type().is_file() {
-        return Err(io_err(format!(
-            "{}: recording path must be a regular file",
-            path.display()
-        )));
-    }
-    if fmeta.len() > MAX_RECORD_FILE_BYTES {
-        return Err(io_err(format!(
-            "{}: recording size {} bytes exceeds limit ({MAX_RECORD_FILE_BYTES} bytes)",
-            path.display(),
-            fmeta.len()
-        )));
-    }
-
-    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0).min(1024 * 1024));
-    file.take(MAX_RECORD_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if (bytes.len() as u64) > MAX_RECORD_FILE_BYTES {
-        return Err(io_err(format!(
-            "{}: recording size exceeds limit ({MAX_RECORD_FILE_BYTES} bytes)",
-            path.display(),
-        )));
-    }
+    let bytes = read_bounded_regular_file(path, MAX_RECORD_FILE_BYTES, "recording file")?;
     Recording::from_bytes_with_limits(&bytes, DecodeLimits::default())
 }
 

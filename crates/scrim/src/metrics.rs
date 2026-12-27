@@ -2,22 +2,21 @@
 //! baseline comparison (`scrim metrics extract | record | compare`).
 //!
 //! Pure artifact commands operating with zero global state, zero `HashMap`/
-//! `HashSet`, TOCTOU-resistant bounded file reads, atomic writes via
-//! [`crate::errors::replace_file`], and RFC-4180 CSV/TSV export with
-//! spreadsheet formula neutralization on text columns.
+//! `HashSet`, TOCTOU-resistant bounded regular-file reads (Unix `(dev, ino)`
+//! verified), atomic writes via [`crate::errors::replace_file`], and RFC-4180
+//! CSV/TSV export with spreadsheet formula neutralization on text columns.
 
 use crate::errors::{
-    canonicalize_json_zeros, io_err, replace_file, scenario_err, usage, validate_output_file_arg,
+    canonicalize_json_zeros, io_err, read_bounded_regular_file, replace_file, scenario_err, usage,
+    validate_output_file_arg,
 };
 use crate::game::CmdResult;
-use crate::plot::load_recording_file;
 use scrim_core::perf::{TimingLane, compute_stats};
-use scrim_core::{Error, Value};
+use scrim_core::{DecodeLimits, Error, Recording, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maximum single artifact input size (`64 MiB`).
@@ -153,6 +152,8 @@ struct StoreRecord {
     metrics: BTreeMap<String, f64>,
     #[serde(default)]
     exact: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    zero_sample_metrics: BTreeSet<String>,
 }
 
 /// Dispatches `scrim metrics <extract|record|compare> ...`.
@@ -173,7 +174,7 @@ pub fn cmd_metrics(args: &[String]) -> CmdResult {
 }
 
 // ---------------------------------------------------------------------------
-// Shared CLI & I/O helpers
+// Shared CLI & parsing helpers
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -250,22 +251,15 @@ fn parse_tag_kv(raw: &str) -> Result<(String, String), Error> {
     Ok((key.to_string(), v.to_string()))
 }
 
+/// Parses `key:dir[:abs=F][:rel=F]` from the right so `::`-scoped Scrim metric
+/// keys (e.g. `systems.bench::step.median_mean_ms`) are preserved verbatim.
 fn parse_rule_spec(raw: &str) -> Result<CompareRule, Error> {
-    let parts: Vec<&str> = raw.split(':').collect();
-    if parts.len() < 2 {
-        return Err(usage(format!(
-            "`--rule` expects `key:dir[:abs=F][:rel=F]`, got `{raw}`"
-        )));
-    }
-    let key = parts[0].trim();
-    if key.is_empty() {
-        return Err(usage(format!("`--rule` key must not be empty in `{raw}`")));
-    }
-    let dir = MetricDir::parse(parts[1].trim())?;
+    let mut rem = raw.trim();
     let mut abs_tol: Option<f64> = None;
     let mut rel_tol_pct: Option<f64> = None;
 
-    for seg in &parts[2..] {
+    while let Some((left, right)) = rem.rsplit_once(':') {
+        let seg = right.trim();
         if let Some(val) = seg.strip_prefix("abs=") {
             if abs_tol.is_some() {
                 return Err(usage(format!(
@@ -273,6 +267,7 @@ fn parse_rule_spec(raw: &str) -> Result<CompareRule, Error> {
                 )));
             }
             abs_tol = Some(parse_non_neg_f64(val, "--rule abs=")?);
+            rem = left;
         } else if let Some(val) = seg.strip_prefix("rel=") {
             if rel_tol_pct.is_some() {
                 return Err(usage(format!(
@@ -280,12 +275,22 @@ fn parse_rule_spec(raw: &str) -> Result<CompareRule, Error> {
                 )));
             }
             rel_tol_pct = Some(parse_non_neg_f64(val, "--rule rel=")?);
+            rem = left;
         } else {
-            return Err(usage(format!(
-                "unknown modifier `{seg}` in `--rule {raw}` (expected `abs=F` or `rel=F`)"
-            )));
+            break;
         }
     }
+
+    let Some((key_raw, dir_raw)) = rem.rsplit_once(':') else {
+        return Err(usage(format!(
+            "`--rule` expects `key:dir[:abs=F][:rel=F]`, got `{raw}`"
+        )));
+    };
+    let key = key_raw.trim();
+    if key.is_empty() {
+        return Err(usage(format!("`--rule` key must not be empty in `{raw}`")));
+    }
+    let dir = MetricDir::parse(dir_raw.trim())?;
     if dir == MetricDir::Exact && (abs_tol.is_some() || rel_tol_pct.is_some()) {
         return Err(usage(format!(
             "`--rule {raw}`: `exact` rules do not accept `abs=` or `rel=` tolerances"
@@ -299,78 +304,22 @@ fn parse_rule_spec(raw: &str) -> Result<CompareRule, Error> {
     })
 }
 
-/// TOCTOU-resistant bounded regular-file reader rejecting symlinks, non-regular
-/// files, and oversized inputs.
-fn read_bounded_bytes(path: &Path, max_bytes: u64, kind: &str) -> Result<Vec<u8>, Error> {
-    let lmeta =
-        fs::symlink_metadata(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if lmeta.file_type().is_symlink() {
-        return Err(io_err(format!(
-            "{}: {kind} must not be a symlink",
-            path.display()
-        )));
-    }
-    if !lmeta.file_type().is_file() {
-        return Err(io_err(format!(
-            "{}: {kind} path must be a regular file",
-            path.display()
-        )));
-    }
-    if lmeta.len() > max_bytes {
-        return Err(io_err(format!(
-            "{}: {kind} size {} bytes exceeds limit ({max_bytes} bytes)",
-            path.display(),
-            lmeta.len()
-        )));
-    }
-
-    let file = fs::File::open(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    let fmeta = file
-        .metadata()
-        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if !fmeta.file_type().is_file() {
-        return Err(io_err(format!(
-            "{}: {kind} path must be a regular file",
-            path.display()
-        )));
-    }
-    if fmeta.len() > max_bytes {
-        return Err(io_err(format!(
-            "{}: {kind} size {} bytes exceeds limit ({max_bytes} bytes)",
-            path.display(),
-            fmeta.len()
-        )));
-    }
-
-    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0).min(1024 * 1024));
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(io_err(format!(
-            "{}: {kind} size exceeds limit ({max_bytes} bytes)",
-            path.display()
-        )));
-    }
-    Ok(bytes)
-}
-
-fn read_bounded_utf8(path: &Path, max_bytes: u64, kind: &str) -> Result<String, Error> {
-    let bytes = read_bounded_bytes(path, max_bytes, kind)?;
-    String::from_utf8(bytes).map_err(|e| {
-        scenario_err(format!(
-            "{}: {kind} is not valid UTF-8: {e}",
-            path.display()
-        ))
-    })
+fn has_zero_sample(art: &ExtractedArtifact, key: &str) -> bool {
+    art.zero_sample_metrics.contains(key)
+        || art
+            .zero_sample_metrics
+            .iter()
+            .any(|z| key.starts_with(&format!("{z}.")))
 }
 
 // ---------------------------------------------------------------------------
-// Extraction across all 7 Scrim artifact kinds
+// Extraction across all 7 Scrim artifact kinds (single-read, TOCTOU-safe)
 // ---------------------------------------------------------------------------
 
 fn infer_unit(key: &str) -> &'static str {
-    if key.ends_with("_ms")
+    if key.ends_with(".n") || key.ends_with(".samples") || key.ends_with(".dropped_non_finite") {
+        ""
+    } else if key.ends_with("_ms")
         || key.contains(".step_ms.")
         || key.contains(".build_ms.")
         || key.starts_with("step_ms.")
@@ -816,8 +765,8 @@ fn extract_trace_jsonl(path: &Path, text: &str) -> Result<ExtractedArtifact, Err
     Ok(out)
 }
 
-fn extract_rec_file(path: &Path) -> Result<ExtractedArtifact, Error> {
-    let rec = load_recording_file(path)?;
+fn extract_rec_bytes(bytes: &[u8]) -> Result<ExtractedArtifact, Error> {
+    let rec = Recording::from_bytes_with_limits(bytes, DecodeLimits::default())?;
     let mut out = empty_extracted("rec");
     out.meta.insert("ticks".into(), json!(rec.ticks.len()));
 
@@ -853,14 +802,10 @@ fn extract_rec_file(path: &Path) -> Result<ExtractedArtifact, Error> {
             insert_metric(&mut out, format!("{ch_name}.p95"), st.p95);
             insert_metric(&mut out, format!("{ch_name}.p99"), st.p99);
             insert_metric(&mut out, format!("{ch_name}.samples"), st.n as f64);
-            if let Ok(rec_stat) = rec.stats(ch_name)
-                && let Some(first) = rec_stat.get("first").and_then(Value::as_f64)
-            {
+            if let Some(&first) = finite_vals.first() {
                 insert_metric(&mut out, format!("{ch_name}.first"), first);
             }
-            if let Ok(rec_stat) = rec.stats(ch_name)
-                && let Some(last) = rec_stat.get("last").and_then(Value::as_f64)
-            {
+            if let Some(&last) = finite_vals.last() {
                 insert_metric(&mut out, format!("{ch_name}.last"), last);
             }
         }
@@ -949,20 +894,34 @@ fn extract_img_diff_json(obj: &Map<String, Value>) -> ExtractedArtifact {
     out
 }
 
-fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact, Error> {
+fn extract_artifact_from_bytes(
+    path: &Path,
+    bytes: &[u8],
+    kind: ArtifactKind,
+) -> Result<ExtractedArtifact, Error> {
     match kind {
-        ArtifactKind::Rec => extract_rec_file(path),
+        ArtifactKind::Rec => extract_rec_bytes(bytes),
         ArtifactKind::Trace => {
-            let text = read_bounded_utf8(path, MAX_ARTIFACT_BYTES, "trace artifact")?;
-            extract_trace_jsonl(path, &text)
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                scenario_err(format!(
+                    "{}: trace artifact is not valid UTF-8: {e}",
+                    path.display()
+                ))
+            })?;
+            extract_trace_jsonl(path, text)
         }
         ArtifactKind::Run
         | ArtifactKind::Perf
         | ArtifactKind::Inspect
         | ArtifactKind::Clip
         | ArtifactKind::ImgDiff => {
-            let text = read_bounded_utf8(path, MAX_ARTIFACT_BYTES, "JSON artifact")?;
-            let val: Value = serde_json::from_str(&text).map_err(|e| {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                scenario_err(format!(
+                    "{}: JSON artifact is not valid UTF-8: {e}",
+                    path.display()
+                ))
+            })?;
+            let val: Value = serde_json::from_str(text).map_err(|e| {
                 scenario_err(format!("{}: malformed JSON artifact: {e}", path.display()))
             })?;
             let obj = val.as_object().ok_or_else(|| {
@@ -981,16 +940,12 @@ fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact
             })
         }
         ArtifactKind::Auto => {
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("rec"))
-            {
-                return extract_rec_file(path);
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("rec") {
+                return extract_rec_bytes(bytes);
             }
-            let bytes = read_bounded_bytes(path, MAX_ARTIFACT_BYTES, "artifact")?;
-            let Ok(text) = String::from_utf8(bytes) else {
-                return extract_rec_file(path);
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return extract_rec_bytes(bytes);
             };
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -1002,8 +957,11 @@ fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact
             if let Ok(val) = serde_json::from_str::<Value>(trimmed)
                 && let Some(obj) = val.as_object()
             {
-                if let Some(cmd) = obj.get("command").and_then(Value::as_str)
-                    && cmd.starts_with("perf ")
+                if obj
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("perf "))
+                    || obj.get("step_ms").is_some_and(Value::is_object)
                 {
                     return Ok(extract_perf_json(obj));
                 }
@@ -1029,25 +987,31 @@ fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact
                     return Ok(extract_inspect_json(obj));
                 }
                 if obj.contains_key("tick")
-                    && (obj.contains_key("entities") || obj.contains_key("values"))
+                    && (obj.contains_key("entities")
+                        || obj.contains_key("values")
+                        || obj.contains_key("elapsed_s"))
                 {
-                    return extract_trace_jsonl(path, &text);
+                    return extract_trace_jsonl(path, text);
                 }
                 return Err(scenario_err(format!(
                     "{}: could not auto-detect artifact kind; pass `--from run|perf|trace|rec|inspect|clip|img-diff`",
                     path.display()
                 )));
             }
-            // Fallback: try trace JSONL when multiple JSON lines exist.
-            if text.lines().filter(|l| !l.trim().is_empty()).count() >= 1 {
-                return extract_trace_jsonl(path, &text);
+            if ext.eq_ignore_ascii_case("json") {
+                return Err(scenario_err(format!(
+                    "{}: malformed JSON artifact (if this is JSONL trace, pass `--from trace`)",
+                    path.display()
+                )));
             }
-            Err(scenario_err(format!(
-                "{}: unable to parse artifact as JSON, JSONL trace, or .rec recording",
-                path.display()
-            )))
+            extract_trace_jsonl(path, text)
         }
     }
+}
+
+fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact, Error> {
+    let bytes = read_bounded_regular_file(path, MAX_ARTIFACT_BYTES, "artifact")?;
+    extract_artifact_from_bytes(path, &bytes, kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,10 +1020,10 @@ fn extract_artifact(path: &Path, kind: ArtifactKind) -> Result<ExtractedArtifact
 
 fn csv_escape_field(raw: &str, delim: char, neutralize_formula: bool) -> String {
     let mut s = raw.to_string();
+    let starts_formula = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n' | '|');
     if neutralize_formula
-        && s.chars()
-            .next()
-            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        && (s.chars().next().is_some_and(starts_formula)
+            || s.trim_start().chars().next().is_some_and(starts_formula))
     {
         s.insert(0, '\'');
     }
@@ -1072,27 +1036,30 @@ fn csv_escape_field(raw: &str, delim: char, neutralize_formula: bool) -> String 
     }
 }
 
+#[inline]
+fn selector_matches(key: &str, sel: &str) -> bool {
+    key == sel || key.starts_with(&format!("{sel}."))
+}
+
 fn format_delimited(art: &ExtractedArtifact, fields: &[String], delim: char) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "metric{delim}tick{delim}elapsed_s{delim}value{delim}unit\n"
     ));
 
-    let field_set: Option<BTreeSet<&str>> = if fields.is_empty() {
-        None
-    } else {
-        Some(fields.iter().map(String::as_str).collect())
-    };
-    let want = |k: &str| -> bool {
-        field_set.as_ref().is_none_or(|set| {
-            set.contains(k) || set.iter().any(|f| k.starts_with(&format!("{f}.")))
-        })
-    };
+    let want =
+        |k: &str| -> bool { fields.is_empty() || fields.iter().any(|f| selector_matches(k, f)) };
 
+    let mut matched_series_sel = vec![false; fields.len()];
     if !art.series.is_empty() {
         let mut rows: Vec<&SeriesRow> = art.series.iter().filter(|r| want(&r.metric)).collect();
         rows.sort_by(|a, b| a.metric.cmp(&b.metric).then_with(|| a.tick.cmp(&b.tick)));
         for r in rows {
+            for (idx, sel) in fields.iter().enumerate() {
+                if selector_matches(&r.metric, sel) {
+                    matched_series_sel[idx] = true;
+                }
+            }
             let m = csv_escape_field(&r.metric, delim, true);
             let t = r.tick.map_or_else(String::new, |v| v.to_string());
             let el = r
@@ -1104,7 +1071,11 @@ fn format_delimited(art: &ExtractedArtifact, fields: &[String], delim: char) -> 
                 "{m}{delim}{t}{delim}{el}{delim}{val}{delim}{unit}\n"
             ));
         }
-    } else {
+    }
+
+    // Emit summary metrics when there is no series data OR for every explicit `--fields`
+    // selector that matched no series rows (e.g. `--fields values.hp,entities.mean`).
+    if art.series.is_empty() {
         for (k, &v) in &art.metrics {
             if !want(k) {
                 continue;
@@ -1113,6 +1084,25 @@ fn format_delimited(art: &ExtractedArtifact, fields: &[String], delim: char) -> 
             let val = format!("{}", canon_zero(v));
             let unit = csv_escape_field(art.units.get(k).map_or("", String::as_str), delim, true);
             out.push_str(&format!("{m}{delim}{delim}{delim}{val}{delim}{unit}\n"));
+        }
+    } else if !fields.is_empty() {
+        let summary_only_sels: Vec<&String> = fields
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !matched_series_sel[*idx])
+            .map(|(_, sel)| sel)
+            .collect();
+        if !summary_only_sels.is_empty() {
+            for (k, &v) in &art.metrics {
+                if !summary_only_sels.iter().any(|sel| selector_matches(k, sel)) {
+                    continue;
+                }
+                let m = csv_escape_field(k, delim, true);
+                let val = format!("{}", canon_zero(v));
+                let unit =
+                    csv_escape_field(art.units.get(k).map_or("", String::as_str), delim, true);
+                out.push_str(&format!("{m}{delim}{delim}{delim}{val}{delim}{unit}\n"));
+            }
         }
     }
     out
@@ -1208,17 +1198,33 @@ fn cmd_metrics_extract(args: &[String]) -> CmdResult {
         validate_output_file_arg(p, "--out")?;
     }
 
+    // Reject duplicate selectors in `--fields`.
+    let mut seen_fields = BTreeSet::new();
+    for f in &fields {
+        if !seen_fields.insert(f.clone()) {
+            return Err(usage(format!("duplicate selector `{f}` in `--fields`")));
+        }
+    }
+
     let art = extract_artifact(&path, from)?;
 
-    // Check --max / --min bounds against extracted scalar metrics (Golden Rule #3: missing or 0-sample fails!).
+    // Validate every `--fields` selector matches at least one extracted metric or series (`E-PATH`).
+    for sel in &fields {
+        let matches_metric = art.metrics.keys().any(|k| selector_matches(k, sel));
+        let matches_series = art.series.iter().any(|r| selector_matches(&r.metric, sel));
+        if !matches_metric && !matches_series {
+            let avail: Vec<&str> = art.metrics.keys().take(12).map(String::as_str).collect();
+            return Err(Error::path(format!(
+                "unknown metric field `{sel}` in `{}`; available (first 12): {avail:?}",
+                path.display()
+            )));
+        }
+    }
+
+    // Check --max / --min bounds against extracted scalar metrics (Golden Rule #3).
     let mut breaches: Vec<String> = Vec::new();
     for (key, cap) in &max_bounds {
-        if art.zero_sample_metrics.contains(key)
-            || art
-                .zero_sample_metrics
-                .iter()
-                .any(|z| key.starts_with(&format!("{z}.")))
-        {
+        if has_zero_sample(&art, key) {
             breaches.push(format!("metric `{key}` has 0 finite samples (max {cap})"));
             continue;
         }
@@ -1234,12 +1240,7 @@ fn cmd_metrics_extract(args: &[String]) -> CmdResult {
         }
     }
     for (key, floor) in &min_bounds {
-        if art.zero_sample_metrics.contains(key)
-            || art
-                .zero_sample_metrics
-                .iter()
-                .any(|z| key.starts_with(&format!("{z}.")))
-        {
+        if has_zero_sample(&art, key) {
             breaches.push(format!("metric `{key}` has 0 finite samples (min {floor})"));
             continue;
         }
@@ -1255,23 +1256,15 @@ fn cmd_metrics_extract(args: &[String]) -> CmdResult {
         }
     }
 
+    // Unified exact + prefix matching between JSON and CSV/TSV.
     let filtered_metrics: BTreeMap<String, f64> = if fields.is_empty() {
         art.metrics.clone()
     } else {
-        let mut out_m = BTreeMap::new();
-        for f in &fields {
-            if let Some(&v) = art.metrics.get(f) {
-                out_m.insert(f.clone(), v);
-            } else {
-                let prefix = format!("{f}.");
-                for (k, &v) in &art.metrics {
-                    if k.starts_with(&prefix) {
-                        out_m.insert(k.clone(), v);
-                    }
-                }
-            }
-        }
-        out_m
+        art.metrics
+            .iter()
+            .filter(|(k, _)| fields.iter().any(|sel| selector_matches(k, sel)))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
     };
 
     let ok = breaches.is_empty();
@@ -1334,8 +1327,10 @@ fn cmd_metrics_extract(args: &[String]) -> CmdResult {
 // `scrim metrics record`
 // ---------------------------------------------------------------------------
 
-fn read_store_records(store_path: &Path) -> Result<Vec<(String, StoreRecord)>, Error> {
-    let text = read_bounded_utf8(store_path, MAX_METRICS_STORE_BYTES, "metrics store")?;
+fn parse_store_records_from_text(
+    store_path: &Path,
+    text: &str,
+) -> Result<Vec<(String, StoreRecord)>, Error> {
     let mut records = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -1355,6 +1350,20 @@ fn read_store_records(store_path: &Path) -> Result<Vec<(String, StoreRecord)>, E
         records.push((trimmed.to_string(), rec));
     }
     Ok(records)
+}
+
+fn read_store_records(store_path: &Path) -> Result<Vec<(String, StoreRecord)>, Error> {
+    let bytes = read_bounded_regular_file(store_path, MAX_METRICS_STORE_BYTES, "metrics store")?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        Error::new(
+            "E-SNAPSHOT",
+            format!(
+                "{}: metrics store is not valid UTF-8: {e}",
+                store_path.display()
+            ),
+        )
+    })?;
+    parse_store_records_from_text(store_path, &text)
 }
 
 fn cmd_metrics_record(args: &[String]) -> CmdResult {
@@ -1428,7 +1437,13 @@ fn cmd_metrics_record(args: &[String]) -> CmdResult {
 
     let mut existing_lines: Vec<String> = Vec::new();
     match fs::symlink_metadata(&store) {
-        Ok(_) => {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io_err(format!(
+                    "{}: metrics store must not be a symlink",
+                    store.display()
+                )));
+            }
             let parsed = read_store_records(&store)?;
             for (raw, _) in parsed {
                 existing_lines.push(raw);
@@ -1466,6 +1481,7 @@ fn cmd_metrics_record(args: &[String]) -> CmdResult {
         meta: art.meta.clone(),
         metrics: art.metrics.clone(),
         exact: art.exact.clone(),
+        zero_sample_metrics: art.zero_sample_metrics.clone(),
     };
     let line = serde_json::to_string(&record)
         .map_err(|e| io_err(format!("{}: encode metrics record: {e}", store.display())))?;
@@ -1517,6 +1533,19 @@ fn default_direction(key: &str) -> Option<MetricDir> {
     ) {
         return Some(MetricDir::Exact);
     }
+    // Sample counts and dropped counts are metadata, not performance scores.
+    if key.ends_with(".n") || key.ends_with(".dropped_non_finite") {
+        return None;
+    }
+    // Throughput dispersion/jitter metrics are lower-is-better, NOT higher-is-better!
+    if (key.starts_with("ticks_per_s.") || key.contains(".ticks_per_s."))
+        && (key.ends_with(".stddev")
+            || key.ends_with(".mad")
+            || key.ends_with(".iqr")
+            || key.ends_with(".cv"))
+    {
+        return Some(MetricDir::LowerIsBetter);
+    }
     if key.starts_with("ticks_per_s") || key.contains(".ticks_per_s.") || key == "psnr_db" {
         return Some(MetricDir::HigherIsBetter);
     }
@@ -1557,8 +1586,10 @@ fn is_deterministic_metric(key: &str, dir: MetricDir) -> bool {
         || key.contains(".ticks_per_s.")
         || key.ends_with(".range_check_ms_per_tick")
         || key.starts_with("paired_median_")
-        || key == "wall_ms"
-        || key == "scaling_exponent"
+        || matches!(
+            key,
+            "wall_ms" | "scaling_exponent" | "cliff_delta" | "wilcoxon_p" | "median_delta_ms"
+        )
     {
         return false;
     }
@@ -1581,31 +1612,26 @@ fn store_record_to_extracted(rec: StoreRecord) -> ExtractedArtifact {
         units,
         exact: rec.exact,
         series: Vec::new(),
-        zero_sample_metrics: BTreeSet::new(),
+        zero_sample_metrics: rec.zero_sample_metrics,
     }
 }
 
-fn is_likely_store_file(path: &Path) -> Result<bool, Error> {
+fn looks_like_store_text(path: &Path, text: &str, baseline_label: Option<&str>) -> bool {
     let ext_jsonl = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
-    let bytes = read_bounded_bytes(path, MAX_METRICS_STORE_BYTES, "baseline")?;
-    let Ok(text) = String::from_utf8(bytes) else {
-        return Ok(false);
-    };
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     if first.is_empty() {
-        return Ok(ext_jsonl);
+        return ext_jsonl || baseline_label.is_some();
     }
-    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(first)
-        && obj.contains_key("label")
-        && obj.get("metrics").is_some_and(Value::is_object)
-        && obj.contains_key("kind")
-    {
-        return Ok(true);
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(first) {
+        return obj.contains_key("label")
+            && obj.get("metrics").is_some_and(Value::is_object)
+            && obj.contains_key("kind");
     }
-    Ok(false)
+    // Malformed first line on a `.jsonl` when `--baseline-label` is set should be parsed as store.
+    ext_jsonl && baseline_label.is_some()
 }
 
 fn load_baseline_for_compare(
@@ -1613,8 +1639,12 @@ fn load_baseline_for_compare(
     from: ArtifactKind,
     baseline_label: Option<&str>,
 ) -> Result<(ExtractedArtifact, Option<String>), Error> {
-    if from == ArtifactKind::Auto && is_likely_store_file(path)? {
-        let records = read_store_records(path)?;
+    let bytes = read_bounded_regular_file(path, MAX_METRICS_STORE_BYTES, "baseline")?;
+    if from == ArtifactKind::Auto
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && looks_like_store_text(path, text, baseline_label)
+    {
+        let records = parse_store_records_from_text(path, text)?;
         if records.is_empty() {
             return Err(Error::new(
                 "E-SNAPSHOT",
@@ -1660,7 +1690,7 @@ fn load_baseline_for_compare(
             "`--baseline-label` is only valid when `<baseline>` is a metrics JSONL store",
         ));
     }
-    Ok((extract_artifact(path, from)?, None))
+    Ok((extract_artifact_from_bytes(path, &bytes, from)?, None))
 }
 
 fn primary_hash(art: &ExtractedArtifact) -> Option<(&'static str, &str)> {
@@ -1835,26 +1865,48 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
     )?;
     let cand = extract_artifact(&cand_path, from_candidate.unwrap_or(ArtifactKind::Auto))?;
 
-    // Check profile / ticks / tick_hz compatibility.
+    // Check profile / ticks / tick_hz compatibility (including one-sided presence).
     let mut mismatches: Vec<String> = Vec::new();
     let base_profile = base.env.get("profile").and_then(Value::as_str);
     let cand_profile = cand.env.get("profile").and_then(Value::as_str);
-    if let (Some(bp), Some(cp)) = (base_profile, cand_profile)
-        && bp != cp
-    {
-        mismatches.push(format!(
-            "env.profile mismatch: baseline `{bp}` vs candidate `{cp}`"
-        ));
+    match (base_profile, cand_profile) {
+        (Some(bp), Some(cp)) if bp != cp => {
+            mismatches.push(format!(
+                "env.profile mismatch: baseline `{bp}` vs candidate `{cp}`"
+            ));
+        }
+        (Some(bp), None) => {
+            mismatches.push(format!(
+                "env.profile mismatch: baseline `{bp}` vs candidate <missing>"
+            ));
+        }
+        (None, Some(cp)) => {
+            mismatches.push(format!(
+                "env.profile mismatch: baseline <missing> vs candidate `{cp}`"
+            ));
+        }
+        _ => {}
     }
     for meta_key in ["ticks", "tick_hz"] {
         let bv = base.meta.get(meta_key).or_else(|| base.env.get(meta_key));
         let cv = cand.meta.get(meta_key).or_else(|| cand.env.get(meta_key));
-        if let (Some(b), Some(c)) = (bv, cv)
-            && b != c
-        {
-            mismatches.push(format!(
-                "meta.{meta_key} mismatch: baseline {b} vs candidate {c}"
-            ));
+        match (bv, cv) {
+            (Some(b), Some(c)) if b != c => {
+                mismatches.push(format!(
+                    "meta.{meta_key} mismatch: baseline {b} vs candidate {c}"
+                ));
+            }
+            (Some(b), None) => {
+                mismatches.push(format!(
+                    "meta.{meta_key} mismatch: baseline {b} vs candidate <missing>"
+                ));
+            }
+            (None, Some(c)) => {
+                mismatches.push(format!(
+                    "meta.{meta_key} mismatch: baseline <missing> vs candidate {c}"
+                ));
+            }
+            _ => {}
         }
     }
     if !mismatches.is_empty() && !allow_mismatch {
@@ -1884,11 +1936,12 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
     let mut breaches: Vec<String> = Vec::new();
     let mut advisory_breaches: Vec<String> = Vec::new();
     let mut hash_mismatch = false;
+    let mut any_enforced_check = require_same_hash;
 
     if require_same_hash {
         match (primary_hash(&base), primary_hash(&cand)) {
             (Some((bk, bv)), Some((ck, cv))) => {
-                if bv != cv {
+                if bk != ck || bv != cv {
                     hash_mismatch = true;
                     breaches.push(format!("hash mismatch (`{bk}`={bv} vs `{ck}`={cv})"));
                 }
@@ -1910,8 +1963,16 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
             .or_else(|| default_direction(&key))
             .unwrap_or(MetricDir::LowerIsBetter);
         let det = is_deterministic_metric(&key, dir);
-        let abs_tol = explicit_rule.and_then(|r| r.abs_tol).or(global_abs);
-        let rel_tol = explicit_rule.and_then(|r| r.rel_tol_pct).or(global_rel);
+
+        // Only inherit global tolerances if the explicit rule sets neither abs nor rel.
+        let (abs_tol, rel_tol) = match explicit_rule {
+            Some(r) if r.abs_tol.is_some() || r.rel_tol_pct.is_some() => (r.abs_tol, r.rel_tol_pct),
+            _ => (global_abs, global_rel),
+        };
+
+        if det || lane == TimingLane::Strict {
+            any_enforced_check = true;
+        }
 
         if dir == MetricDir::Exact {
             let bv = base
@@ -1979,11 +2040,42 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
             continue;
         }
 
+        if explicit_rule.is_some() && (has_zero_sample(&base, &key) || has_zero_sample(&cand, &key))
+        {
+            any_enforced_check = true;
+            breaches.push(format!(
+                "metric `{key}` has 0 finite samples (baseline_zero={}, candidate_zero={})",
+                has_zero_sample(&base, &key),
+                has_zero_sample(&cand, &key)
+            ));
+            comparisons.push(json!({
+                "metric": key,
+                "dir": dir,
+                "baseline": base.metrics.get(&key).copied(),
+                "candidate": cand.metrics.get(&key).copied(),
+                "delta": Value::Null,
+                "pct_delta": Value::Null,
+                "abs_tol": abs_tol,
+                "rel_tol_pct": rel_tol,
+                "deterministic": det,
+                "status": "zero_samples",
+            }));
+            continue;
+        }
+
         let b_opt = base.metrics.get(&key).copied();
         let c_opt = cand.metrics.get(&key).copied();
         match (b_opt, c_opt) {
             (Some(bv), Some(cv)) if bv.is_finite() && cv.is_finite() => {
-                let delta = canon_zero(cv - bv);
+                let raw_delta = cv - bv;
+                let delta = if raw_delta.is_finite() {
+                    canon_zero(raw_delta)
+                } else {
+                    return Err(Error::new(
+                        "E-MATH",
+                        format!("metric `{key}` delta overflowed f64 ({cv} - {bv})"),
+                    ));
+                };
                 let pct_delta = if bv != 0.0 {
                     let p = 100.0 * delta / bv.abs();
                     p.is_finite().then_some(canon_zero(p))
@@ -2045,6 +2137,7 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
             }
             _ => {
                 // Missing explicitly ruled metric always breaches (Golden Rule #3).
+                any_enforced_check = true;
                 breaches.push(format!(
                     "missing metric `{key}` (baseline present={}, candidate present={})",
                     b_opt.is_some(),
@@ -2066,12 +2159,22 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
         }
     }
 
-    // Evaluate explicit candidate --max / --min bounds.
+    // Evaluate explicit candidate --max / --min bounds (failing on missing or 0-sample!).
     for (key, cap) in &max_bounds {
         let det = is_deterministic_metric(
             key,
             default_direction(key).unwrap_or(MetricDir::LowerIsBetter),
         );
+        if det || lane == TimingLane::Strict {
+            any_enforced_check = true;
+        }
+        if has_zero_sample(&cand, key) {
+            any_enforced_check = true;
+            breaches.push(format!(
+                "candidate metric `{key}` has 0 finite samples (--max {cap})"
+            ));
+            continue;
+        }
         match cand.metrics.get(key) {
             Some(&v) if v.is_finite() => {
                 if v > *cap {
@@ -2083,7 +2186,10 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
                     }
                 }
             }
-            _ => breaches.push(format!("missing candidate metric `{key}` for --max {cap}")),
+            _ => {
+                any_enforced_check = true;
+                breaches.push(format!("missing candidate metric `{key}` for --max {cap}"));
+            }
         }
     }
     for (key, floor) in &min_bounds {
@@ -2091,6 +2197,16 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
             key,
             default_direction(key).unwrap_or(MetricDir::HigherIsBetter),
         );
+        if det || lane == TimingLane::Strict {
+            any_enforced_check = true;
+        }
+        if has_zero_sample(&cand, key) {
+            any_enforced_check = true;
+            breaches.push(format!(
+                "candidate metric `{key}` has 0 finite samples (--min {floor})"
+            ));
+            continue;
+        }
         match cand.metrics.get(key) {
             Some(&v) if v.is_finite() => {
                 if v < *floor {
@@ -2102,21 +2218,16 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
                     }
                 }
             }
-            _ => breaches.push(format!(
-                "missing candidate metric `{key}` for --min {floor}"
-            )),
+            _ => {
+                any_enforced_check = true;
+                breaches.push(format!(
+                    "missing candidate metric `{key}` for --min {floor}"
+                ));
+            }
         }
     }
 
     let ok = breaches.is_empty();
-    let judged = lane == TimingLane::Strict
-        || require_same_hash
-        || !max_bounds.is_empty()
-        || !min_bounds.is_empty()
-        || !rules.is_empty()
-        || comparisons
-            .iter()
-            .any(|c| c.get("deterministic") == Some(&Value::Bool(true)));
 
     let mut out = Map::new();
     out.insert("ok".into(), json!(ok));
@@ -2130,7 +2241,7 @@ fn cmd_metrics_compare(args: &[String]) -> CmdResult {
     }
     out.insert("command".into(), json!("metrics compare"));
     out.insert("lane".into(), json!(lane.as_str()));
-    out.insert("judged".into(), json!(judged));
+    out.insert("judged".into(), json!(any_enforced_check));
     out.insert(
         "baseline".into(),
         json!({
