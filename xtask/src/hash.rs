@@ -507,6 +507,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m5::stream_chunk_residency_budgets_and_snapshot".to_string(),
         case_m5_stream_chunk_residency_budgets_and_snapshot(),
     );
+    cases.insert(
+        "m6::audio_dsp_voices_wav_and_snapshot".to_string(),
+        case_m6_audio_dsp_voices_wav_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2683,6 +2687,243 @@ fn case_m5_stream_chunk_residency_budgets_and_snapshot() -> u64 {
     h.finish()
 }
 
+/// Deterministic `scrim-audio` 48 kHz block mixer, spatial pan/attenuation/occlusion,
+/// voice stealing with 5 ms declick tails, PCM16 LE WAV export, ITU-R BS.1770-4 LUFS,
+/// 3-band spectral balance, hash-invisible `AudioCursor`, and mid-voice `SAUD` snapshot parity.
+fn case_m6_audio_dsp_voices_wav_and_snapshot() -> u64 {
+    use scrim_audio::{
+        AdsrEnv, AudioBus, AudioConfig, AudioCursor, AudioEmitter, AudioListener, AudioQaBudgets,
+        AudioStore, AudioTelemetry, ClipId, ClipMeta, Cue, SAMPLE_RATE_HZ, WavBufSink, Waveform,
+        analyze_pcm, bench_mixer,
+    };
+
+    let build = || {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.plugin(&scrim_audio::PLUGIN);
+        let sim = app
+            .build(&Config {
+                seed: 0x5343_5249_4d5f_4d36, // "SCRIM_M6"
+                ..Config::default()
+            })
+            .expect("build audio sim");
+        (app, sim)
+    };
+
+    let (_, mut sim_a) = build();
+    {
+        let mut cfg = sim_a.world.resource_mut::<AudioConfig>();
+        cfg.max_voices = 4;
+        cfg.sfx_max_voices = 4;
+        cfg.max_starts_per_block = 4;
+    }
+    {
+        let mut store = sim_a.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "sine_lead",
+                Waveform::Sine,
+                440.0,
+                2.0,
+                AdsrEnv {
+                    attack_s: 0.005,
+                    decay_s: 0.02,
+                    sustain: 0.85,
+                    release_s: 0.02,
+                },
+                ClipMeta {
+                    bus: AudioBus::Sfx,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .expect("register sine_lead");
+        store
+            .register_procedural(
+                ClipId(2),
+                "amb_noise",
+                Waveform::Noise,
+                440.0,
+                2.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    bus: AudioBus::Ambience,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .expect("register amb_noise");
+        let pcm: Vec<f32> = (0..1024)
+            .map(|n| {
+                let p = (n as f32) * 330.0 / (SAMPLE_RATE_HZ as f32);
+                0.35 * dmath::sin(p * std::f32::consts::TAU)
+            })
+            .collect();
+        store
+            .register_pcm(
+                ClipId(3),
+                "pcm_drone",
+                SAMPLE_RATE_HZ,
+                pcm,
+                0,
+                1024,
+                ClipMeta {
+                    bus: AudioBus::Music,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .expect("register pcm_drone");
+    }
+
+    let listener = sim_a.world.spawn();
+    sim_a.world.insert(listener, Transform::default());
+    sim_a.world.insert(listener, AudioListener::default());
+
+    let em1 = sim_a.world.spawn();
+    sim_a.world.insert(
+        em1,
+        Transform {
+            translation: Vec3::new(-3.0, 0.0, -4.0),
+            ..Transform::default()
+        },
+    );
+    sim_a.world.insert(
+        em1,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Sfx,
+            playing: true,
+            looping: true,
+            gain: 0.28,
+            occlusion: 0.25,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+
+    let em2 = sim_a.world.spawn();
+    sim_a.world.insert(
+        em2,
+        Transform {
+            translation: Vec3::new(2.5, 0.0, -3.0),
+            ..Transform::default()
+        },
+    );
+    sim_a.world.insert(
+        em2,
+        AudioEmitter {
+            clip_id: 3,
+            bus: AudioBus::Music,
+            playing: true,
+            looping: true,
+            gain: 0.22,
+            priority: 180,
+            ..AudioEmitter::default()
+        },
+    );
+
+    {
+        let mut store = sim_a.world.opaque_mut::<AudioStore>();
+        let mut c_noise = Cue::new(2);
+        c_noise.gain = 0.04;
+        c_noise.priority = 50;
+        c_noise.looping = Some(true);
+        store.play(&c_noise).expect("play noise").expect("started");
+    }
+
+    // Step 20 ticks (1/3 s), moving emitter 1 smoothly across the stereo field.
+    for t in 0..20u32 {
+        sim_a
+            .world
+            .column_mut::<Transform>()
+            .get_mut(em1)
+            .expect("em1 xf")
+            .translation
+            .x = -3.0 + (t as f32) * 0.25;
+        sim_a.step().expect("step pre-snapshot");
+    }
+
+    // Mid-voice SAUD snapshot + restore into a fresh Sim.
+    let snap = sim_a.try_snapshot().expect("snapshot audio sim");
+    let hash_mid = sim_a.hash().expect("hash mid");
+    let (_, mut sim_b) = build();
+    sim_b.restore(&snap).expect("restore audio sim");
+    assert_eq!(sim_b.hash().expect("restored mid hash"), hash_mid);
+
+    // Sync hash-invisible AudioCursors and trigger deterministic voice steals on both sims.
+    let mut cur_a = AudioCursor::new();
+    cur_a.sync_to_ring(sim_a.world.opaque::<AudioStore>().tap_ring());
+    let mut cur_b = AudioCursor::new();
+    cur_b.sync_to_ring(sim_b.world.opaque::<AudioStore>().tap_ring());
+    let mut wav_a = WavBufSink::new();
+    let mut wav_b = WavBufSink::new();
+
+    for t in 0..25u32 {
+        if t == 5 || t == 12 {
+            let mut steal_cue = Cue::spatial(1, Vec3::new(0.0, 0.0, -2.0));
+            steal_cue.gain = 0.18;
+            steal_cue.priority = 220;
+            steal_cue.pitch = 1.0 + 0.1 * (t as f32 / 12.0);
+            sim_a
+                .world
+                .opaque_mut::<AudioStore>()
+                .play(&steal_cue)
+                .expect("play steal a");
+            sim_b
+                .world
+                .opaque_mut::<AudioStore>()
+                .play(&steal_cue)
+                .expect("play steal b");
+        }
+        sim_a.step().expect("step a");
+        sim_b.step().expect("step b");
+        cur_a.drain_sim(&sim_a, &mut wav_a).expect("drain a");
+        cur_b.drain_sim(&sim_b, &mut wav_b).expect("drain b");
+        assert_eq!(
+            sim_a.hash().expect("hash a"),
+            sim_b.hash().expect("hash b"),
+            "audio mid-voice snapshot divergence at post-restore tick {t}"
+        );
+    }
+
+    let bytes_a = wav_a.into_wav_pcm16_le().expect("wav a");
+    let bytes_b = wav_b.into_wav_pcm16_le().expect("wav b");
+    assert_eq!(bytes_a, bytes_b, "post-restore WAV bytes must be identical");
+
+    let qa = analyze_pcm(wav_a.samples(), &AudioQaBudgets::default()).expect("analyze_pcm");
+    assert!(
+        qa.passed(),
+        "audio golden case QA failed: {:?}",
+        qa.warnings
+    );
+    assert_eq!(qa.click_count, 0);
+
+    let bench = bench_mixer(16, 16, 0x5343_5249_4d5f_4d36).expect("bench_mixer");
+    let tel = sim_a.world.resource::<AudioTelemetry>().clone();
+    assert!(
+        tel.has_lufs,
+        "expected gated ITU-R BS.1770-4 LUFS over 0.75 s"
+    );
+
+    let mut h = Fnv1a64::new();
+    h.write_str(&sim_a.hash().expect("final hash"));
+    h.write_bytes(&bytes_a);
+    h.write_u64(tel.blocks_mixed);
+    h.write_u64(tel.sample_clock);
+    h.write_u64(tel.played);
+    h.write_u64(tel.stolen);
+    h.write_f32(tel.rms_dbfs);
+    h.write_f32(tel.peak_dbfs);
+    h.write_f32(tel.integrated_lufs);
+    h.write_f32(tel.band_low);
+    h.write_f32(tel.band_mid);
+    h.write_f32(tel.band_high);
+    h.write_u64(bench.output_hash);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -2934,7 +3175,11 @@ mod tests {
                 .get("m5::stream_chunk_residency_budgets_and_snapshot"),
             Some(&0xc03b_0859_c64d_6885)
         );
-        assert_eq!(report.aggregate_hash, 0x5e50_df0f_8950_1e26);
+        assert_eq!(
+            report.cases.get("m6::audio_dsp_voices_wav_and_snapshot"),
+            Some(&0x76fe_cb58_3917_2093)
+        );
+        assert_eq!(report.aggregate_hash, 0xa6d7_7819_556f_9d77);
     }
 
     #[test]

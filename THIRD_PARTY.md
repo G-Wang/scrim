@@ -71,3 +71,10 @@ a PR is merged.
   Standard trigonometric law-of-cosines two-bone IK with explicit pole plane and Ken Perlin's
   quintic C2 interpolation curve `6t^5 - 15t^4 + 10t^3` ("Improving Noise", *SIGGRAPH*, 2002),
   implemented cleanly from published equations.
+
+- **ITU-R BS.1770-4 K-Weighting Filter Coefficients & Gated Loudness Measurement** (`crates/scrim-audio/src/mixer.rs`):
+  Standard 48 kHz K-weighting biquad filter coefficients (Stage 1 pre-filter shelf and Stage 2
+  RLB high-pass) and 400 ms sliding / 100 ms hop absolute (`-70 LUFS`) and relative (`-10 LU`)
+  gating procedure from Recommendation ITU-R BS.1770-4 ("Algorithms to measure audio programme
+  loudness and true-peak audio level", 2015), implemented cleanly from the published standard.
+

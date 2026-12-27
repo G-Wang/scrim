@@ -718,6 +718,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-audio"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "scrim-core",
+ "scrim-math",
+ "serde_json",
+]
+
+[[package]]
 name = "scrim-core"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1335,6 +1344,7 @@ name = "xtask"
 version = "0.1.0-alpha.1"
 dependencies = [
  "scrim-anim",
+ "scrim-audio",
  "scrim-core",
  "scrim-math",
  "scrim-nav",
