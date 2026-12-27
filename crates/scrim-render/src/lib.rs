@@ -89,8 +89,9 @@ pub use ir::{
     SceneExtractor, TextureData, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
-    Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, build_capsule, build_cube,
-    build_cylinder, build_plane, build_sphere, generate_primitive, primitive_local_aabb,
+    Aabb, LoftOptions, LoftSection, LoftVMode, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH,
+    MeshData, Vertex, build_capsule, build_cube, build_cylinder, build_loft, build_plane,
+    build_sphere, generate_primitive, primitive_local_aabb,
 };
 #[cfg(feature = "gpu")]
 pub use renderer::{

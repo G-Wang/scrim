@@ -491,6 +491,7 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m4::render_ir_projection_and_hash".to_string(),
         case_m4_render_ir_projection_and_hash(),
     );
+    cases.insert("render::loft".to_string(), case_render_loft());
     cases.insert(
         "m5::physics_deterministic_world_and_snapshot".to_string(),
         case_m5_physics_deterministic_world_and_snapshot(),
@@ -1664,6 +1665,44 @@ fn case_m2_monkey_fuzz_10k_and_replay() -> u64 {
     assert!(sim.diff(&replayed).unwrap().is_none());
 
     h.write_u64(final_hash);
+    h.finish()
+}
+
+fn case_render_loft() -> u64 {
+    use scrim_render::{LoftOptions, LoftSection, LoftVMode, build_loft};
+    let rings = [(0., 1.2), (0.25, 0.97), (1.25, 0.8), (1.33, 0.93)].map(|(y, r)| {
+        std::array::from_fn::<_, 11, _>(|i| {
+            let (s, c) = dmath::sin_cos(std::f32::consts::TAU * i as f32 / 11.);
+            Vec3::new(r * c + 0.25 * y, y, -s * r * 0.75)
+        })
+    });
+    let sections = std::array::from_fn::<_, 4, _>(|i| LoftSection {
+        positions: &rings[i],
+        hard_edge: i == 2,
+    });
+    let mut h = Fnv1a64::new();
+    for v_mode in [LoftVMode::Uniform, LoftVMode::ArcLength] {
+        let mesh = build_loft(
+            &sections,
+            LoftOptions {
+                cap_start: true,
+                cap_end: true,
+                v_mode,
+                flip_winding: v_mode == LoftVMode::Uniform,
+            },
+        )
+        .expect("loft");
+        h.write_u64(mesh.vertices.len() as u64);
+        for v in mesh.vertices {
+            for x in v.position.into_iter().chain(v.normal).chain(v.uv) {
+                h.write_f32(x);
+            }
+        }
+        h.write_u64(mesh.indices.len() as u64);
+        for i in mesh.indices {
+            h.write_u32(i);
+        }
+    }
     h.finish()
 }
 
@@ -3180,7 +3219,11 @@ mod tests {
             report.cases.get("m6::audio_dsp_voices_wav_and_snapshot"),
             Some(&0x76fe_cb58_3917_2093)
         );
-        assert_eq!(report.aggregate_hash, 0xa6d7_7819_556f_9d77);
+        assert_eq!(
+            report.cases.get("render::loft"),
+            Some(&0xf021_01df_c375_a6e5)
+        );
+        assert_eq!(report.aggregate_hash, 0x0254_0ede_4817_f015);
     }
 
     #[test]
