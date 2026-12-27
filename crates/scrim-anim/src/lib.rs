@@ -33,6 +33,7 @@ pub mod angle_qa;
 pub mod clip;
 pub mod ik;
 pub mod metrics;
+pub mod retarget;
 pub mod skeleton;
 pub mod system;
 pub mod types;
@@ -54,6 +55,10 @@ pub use ik::{
 pub use metrics::{
     AnimPoseStore, EntityPoseState, MAX_POSE_COORD, MAX_POSE_ENTITIES, MAX_POSE_SCALE,
     MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary,
+};
+pub use retarget::{
+    AmbiguousBoneMatch, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide, RetargetAdapter,
+    RetargetClipConfig, RetargetConfig, enforce_hemisphere_continuity, match_bone_names,
 };
 pub use skeleton::{
     Bone, LocalPose, MAX_SKELETON_BONES, ModelPose, Skeleton, SkinPalette, Trs, mat4_mul_scalar,

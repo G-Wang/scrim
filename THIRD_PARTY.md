@@ -65,9 +65,10 @@ a PR is merged.
   2007) and E. Penner, "Pre-Integrated Skin Shading" (*SIGGRAPH*, 2011); distance
   roughness folding follows M. Toksvig (2005) and M. Olano & D. Baker (2010).
 
-- **15-Tap Golden-Angle Depth-Buffer Contact AO** (`crates/scrim-render/src/post_fx.wgsl`):
-  Clean-room WGSL port adapted from `kevintngo/handcraft` (`preview/studio.js`,
-  <https://github.com/kevintngo/handcraft>), Copyright (c) 2026 Kevin Ngo, MIT License.
+- **15-Tap Golden-Angle Depth-Buffer Contact AO & Canonical Basis-Aligned Skeleton Retargeter** (`crates/scrim-render/src/post_fx.wgsl`, `crates/scrim-anim/src/retarget/mod.rs`, `crates/scrim-anim/src/retarget/adapter.rs`):
+  Clean-room WGSL and Rust ports adapted from `kevintngo/handcraft` (`preview/studio.js` and
+  `retarget/adapter.js`, <https://github.com/kevintngo/handcraft>), Copyright (c) 2026 Kevin Ngo,
+  MIT License.
 
 - **Analytic Specular IBL `envBRDFApprox` & Deterministic TPDF Quantization Dither** (`crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
   Clean-room WGSL ports adapted from `gokayfem/glsl-studies` (`fn-189` and `fn-282`,

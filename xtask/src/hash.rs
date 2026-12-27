@@ -525,6 +525,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m7::sss_lut_and_postfx_quality_hash".to_string(),
         case_m7_sss_lut_and_postfx_quality_hash(),
     );
+    cases.insert(
+        "m8::anim_retarget_adapter_hash".to_string(),
+        case_m8_anim_retarget_adapter_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -3631,6 +3635,223 @@ fn case_m6_ui_layout_focus_raster_and_snapshot() -> u64 {
     h.finish()
 }
 
+/// M8.2a deterministic skeleton retargeting gate exercising `match_bone_names`,
+/// `RetargetAdapter` (T-pose Mixamo with rotated local bind axes -> relaxed `humanoid_biped`),
+/// proportional root translation scaling, `retarget_clip` (union + fixed-Hz + `strip_root_xz`),
+/// and `enforce_hemisphere_continuity`.
+fn case_m8_anim_retarget_adapter_hash() -> u64 {
+    use scrim_anim::{
+        AnimClip, AnimMarker, Bone, BoneMatchConfig, BoneTrack, Keyframe, RetargetAdapter,
+        RetargetClipConfig, RetargetConfig, Skeleton, Trs, enforce_hemisphere_continuity,
+        match_bone_names,
+    };
+    use scrim_math::glam::Quat;
+
+    let rot_bind = quat_mul(quat_from_rotation_y(0.7), quat_from_rotation_z(-0.4));
+    let inv_rot_bind = Quat::from_xyzw(-rot_bind.x, -rot_bind.y, -rot_bind.z, rot_bind.w);
+    let mixamo = Skeleton::new(
+        "m8_mixamo_src",
+        vec![
+            Bone::new(
+                "mixamorig:Hips",
+                None,
+                Trs::from_translation(Vec3::new(0.0, 1.05, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Spine",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.0, 0.24, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Chest",
+                Some(1),
+                Trs::from_translation(Vec3::new(0.0, 0.27, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Neck",
+                Some(2),
+                Trs::from_translation(Vec3::new(0.0, 0.18, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Head",
+                Some(3),
+                Trs::from_translation(Vec3::new(0.0, 0.14, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftArm",
+                Some(2),
+                Trs::from_tr(Vec3::new(0.22, 0.10, 0.0), rot_bind),
+            ),
+            Bone::new(
+                "mixamorig:LeftForeArm",
+                Some(5),
+                Trs::from_translation(quat_rotate_vec3(inv_rot_bind, Vec3::new(0.32, 0.0, 0.0))),
+            ),
+            Bone::new(
+                "mixamorig:LeftHand",
+                Some(6),
+                Trs::from_translation(quat_rotate_vec3(inv_rot_bind, Vec3::new(0.28, 0.0, 0.0))),
+            ),
+            Bone::new(
+                "mixamorig:RightArm",
+                Some(2),
+                Trs::from_translation(Vec3::new(-0.22, 0.10, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightForeArm",
+                Some(8),
+                Trs::from_translation(Vec3::new(-0.32, 0.0, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightHand",
+                Some(9),
+                Trs::from_translation(Vec3::new(-0.28, 0.0, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftUpLeg",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.12, -0.06, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftLeg",
+                Some(11),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftFoot",
+                Some(12),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightUpLeg",
+                Some(0),
+                Trs::from_translation(Vec3::new(-0.12, -0.06, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightLeg",
+                Some(14),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightFoot",
+                Some(15),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+        ],
+    )
+    .unwrap();
+    let biped = Skeleton::humanoid_biped("m8_biped_tgt");
+
+    let rep = match_bone_names(&mixamo, &biped, &BoneMatchConfig::default()).unwrap();
+    assert_eq!(rep.map.len(), 17);
+
+    let adapter = RetargetAdapter::new(
+        &mixamo,
+        &biped,
+        &RetargetConfig {
+            root_translation_bone: Some("pelvis".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let clip = AnimClip::new(
+        "m8_retarget_demo",
+        1.0,
+        Some("mixamorig:Hips".into()),
+        vec![
+            BoneTrack::new("mixamorig:Hips")
+                .with_translations(vec![
+                    Keyframe::new(0.0, Vec3::new(0.0, 1.05, 0.0)),
+                    Keyframe::new(0.5, Vec3::new(0.35, 1.25, 0.50)),
+                    Keyframe::new(1.0, Vec3::new(0.70, 1.05, 1.00)),
+                ])
+                .with_rotations(vec![
+                    Keyframe::new(0.0, quat_from_rotation_y(0.0)),
+                    Keyframe::new(0.5, quat_from_rotation_y(1.8)),
+                    Keyframe::new(1.0, quat_from_rotation_y(3.6)),
+                ]),
+            BoneTrack::new("mixamorig:LeftArm").with_rotations(vec![
+                Keyframe::new(0.0, rot_bind),
+                Keyframe::new(0.5, quat_mul(quat_from_axis_angle(Vec3::X, 0.85), rot_bind)),
+                Keyframe::new(1.0, quat_mul(quat_from_rotation_z(0.65), rot_bind)),
+            ]),
+            BoneTrack::new("mixamorig:LeftForeArm").with_rotations(vec![
+                Keyframe::new(0.0, Quat::IDENTITY),
+                Keyframe::new(0.5, quat_from_rotation_y(-0.9)),
+                Keyframe::new(1.0, Quat::IDENTITY),
+            ]),
+            BoneTrack::new("mixamorig:RightUpLeg").with_rotations(vec![
+                Keyframe::new(0.0, Quat::IDENTITY),
+                Keyframe::new(0.5, quat_from_rotation_x(-0.55)),
+                Keyframe::new(1.0, Quat::IDENTITY),
+            ]),
+        ],
+        vec![AnimMarker::new(0.5, "apex")],
+    )
+    .unwrap();
+
+    let out_clip = adapter
+        .retarget_clip(
+            &clip,
+            &RetargetClipConfig {
+                sample_hz: Some(24.0),
+                strip_root_xz: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut h = Fnv1a64::new();
+    for (&s, &t) in &rep.map {
+        h.write_u32(u32::from(s));
+        h.write_u32(u32::from(t));
+    }
+    h.write_f32(adapter.root_translation_scale());
+
+    let mut sample_local = biped.bind_local_pose();
+    let mut sample_model = scrim_anim::ModelPose::default();
+    let mut pelvis_rots = Vec::new();
+    for step in 0..=12u32 {
+        let time = (step as f32) / 12.0;
+        out_clip.sample_into(&biped, time, false, &mut sample_local);
+        biped.eval_model_pose(&sample_local, &mut sample_model);
+        for (l, m) in sample_local.bones.iter().zip(sample_model.bones.iter()) {
+            for v in [
+                l.translation.x,
+                l.translation.y,
+                l.translation.z,
+                l.rotation.x,
+                l.rotation.y,
+                l.rotation.z,
+                l.rotation.w,
+                m.translation.x,
+                m.translation.y,
+                m.translation.z,
+                m.rotation.x,
+                m.rotation.y,
+                m.rotation.z,
+                m.rotation.w,
+            ] {
+                h.write_f32(v);
+            }
+        }
+        let mut q = sample_local.bones[1].rotation;
+        if step % 2 == 1 {
+            q = Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        }
+        pelvis_rots.push(q);
+    }
+    enforce_hemisphere_continuity(&mut pelvis_rots).unwrap();
+    for q in pelvis_rots {
+        h.write_f32(q.x);
+        h.write_f32(q.y);
+        h.write_f32(q.z);
+        h.write_f32(q.w);
+    }
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -3906,7 +4127,11 @@ mod tests {
             report.cases.get("m7::sss_lut_and_postfx_quality_hash"),
             Some(&0xd8f0_79d2_17a5_929e)
         );
-        assert_eq!(report.aggregate_hash, 0x73de_e136_947e_7770);
+        assert_eq!(
+            report.cases.get("m8::anim_retarget_adapter_hash"),
+            Some(&0x2fa6_5867_b97b_2c74)
+        );
+        assert_eq!(report.aggregate_hash, 0xe3cf_de77_9412_4147);
     }
 
     #[test]
