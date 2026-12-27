@@ -2518,6 +2518,62 @@ impl Frame {
             }
         };
         let visible_count = projected.iter().filter(|p| p.on_screen).count();
+        let instances_json: Vec<Value> = projected
+            .iter()
+            .zip(&self.instances)
+            .map(|(p, inst)| {
+                let mut m = serde_json::Map::new();
+                m.insert("id".into(), json!(p.id));
+                m.insert(
+                    "base_color_texture".into(),
+                    json!(inst.material.base_color_texture),
+                );
+                m.insert("normal_texture".into(), json!(inst.material.normal_texture));
+                m.insert("normal_scale".into(), json!(inst.material.normal_scale));
+                m.insert(
+                    "metallic_roughness_texture".into(),
+                    json!(inst.material.metallic_roughness_texture),
+                );
+                m.insert(
+                    "emissive_texture".into(),
+                    json!(inst.material.emissive_texture),
+                );
+                m.insert(
+                    "micro_detail_texture".into(),
+                    json!(inst.material.micro_detail_texture),
+                );
+                m.insert(
+                    "micro_detail_scale".into(),
+                    json!(inst.material.micro_detail_scale),
+                );
+                m.insert(
+                    "micro_detail_strength".into(),
+                    json!(inst.material.micro_detail_strength),
+                );
+                m.insert("sss_strength".into(), json!(inst.material.sss_strength));
+                m.insert("sss_curvature".into(), json!(inst.material.sss_curvature));
+                m.insert("fuzz_color".into(), json!(inst.material.fuzz_color));
+                m.insert("fuzz_strength".into(), json!(inst.material.fuzz_strength));
+                m.insert("alpha_cutoff".into(), json!(inst.material.alpha_cutoff));
+                m.insert("uv_scale".into(), json!(inst.material.uv_scale));
+                m.insert("uv_offset".into(), json!(inst.material.uv_offset));
+                m.insert("label".into(), json!(p.label));
+                m.insert("on_screen".into(), json!(p.on_screen));
+                m.insert("clipped".into(), json!(p.clipped));
+                m.insert("depth_min".into(), json!(p.depth_min));
+                m.insert("depth_max".into(), json!(p.depth_max));
+                m.insert("screen_bbox".into(), json!(p.screen_bbox));
+                m.insert("coverage_pct".into(), json!(p.coverage_pct));
+                m.insert(
+                    "world_aabb".into(),
+                    json!({
+                        "min": p.world_aabb.min.to_array(),
+                        "max": p.world_aabb.max.to_array(),
+                    }),
+                );
+                Value::Object(m)
+            })
+            .collect();
         Ok(json!({
             "tick": self.tick,
             "elapsed_s": self.elapsed_s,
@@ -2540,12 +2596,15 @@ impl Frame {
             "post_fx": self.post_fx,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
-            "texture_count":self.textures.len(),
-            "textures":self.textures.iter().map(|(key,tex)|json!({
-                "key":key,"width":tex.width,"height":tex.height,"byte_size":tex.byte_size(),
-                "color_space":tex.color_space,
-                "has_alpha":tex.has_alpha,
-                "content_hash":format!("{:016x}{:016x}",tex.content_hash[0],tex.content_hash[1]),
+            "texture_count": self.textures.len(),
+            "textures": self.textures.iter().map(|(key, tex)| json!({
+                "key": key,
+                "width": tex.width,
+                "height": tex.height,
+                "byte_size": tex.byte_size(),
+                "color_space": tex.color_space,
+                "has_alpha": tex.has_alpha,
+                "content_hash": format!("{:016x}{:016x}", tex.content_hash[0], tex.content_hash[1]),
             })).collect::<Vec<_>>(),
             "instance_count": self.instances.len(),
             "visible_instance_count": visible_count,
@@ -2553,34 +2612,7 @@ impl Frame {
                 "min": scene_aabb.min.to_array(),
                 "max": scene_aabb.max.to_array(),
             },
-            "instances": projected.iter().zip(&self.instances).map(|(p,inst)| json!({
-                "id": p.id,
-                "base_color_texture": inst.material.base_color_texture,
-                "normal_texture": inst.material.normal_texture,
-                "normal_scale": inst.material.normal_scale,
-                "metallic_roughness_texture": inst.material.metallic_roughness_texture,
-                "emissive_texture": inst.material.emissive_texture,
-                "micro_detail_texture": inst.material.micro_detail_texture,
-                "micro_detail_scale": inst.material.micro_detail_scale,
-                "micro_detail_strength": inst.material.micro_detail_strength,
-                "sss_strength": inst.material.sss_strength,
-                "sss_curvature": inst.material.sss_curvature,
-                "fuzz_strength": inst.material.fuzz_strength,
-                "alpha_cutoff": inst.material.alpha_cutoff,
-                "uv_scale": inst.material.uv_scale,
-                "uv_offset": inst.material.uv_offset,
-                "label": p.label,
-                "on_screen": p.on_screen,
-                "clipped": p.clipped,
-                "depth_min": p.depth_min,
-                "depth_max": p.depth_max,
-                "screen_bbox": p.screen_bbox,
-                "coverage_pct": p.coverage_pct,
-                "world_aabb": {
-                    "min": p.world_aabb.min.to_array(),
-                    "max": p.world_aabb.max.to_array(),
-                },
-            })).collect::<Vec<_>>(),
+            "instances": instances_json,
         }))
     }
 }

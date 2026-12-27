@@ -712,7 +712,8 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
         "spatial AA must leave flat interior center untouched"
     );
 
-    // 6. Deterministic opt-in TPDF dither: repeatable across runs, bounded ±2 LSB, Unorm == Srgb parity.
+    // 6. Deterministic opt-in TPDF dither: repeatable across runs and bounded ±2 LSB
+    // (Unorm vs hardware Srgb single-encoding parity is verified in the full-stack test below).
     let mut dither_frame = tint_frame.clone();
     dither_frame.post_fx.tint_key = [1.0, 1.0, 1.0];
     dither_frame.post_fx.exposure = 0.08; // dark smooth gradient where quantization banding appears
@@ -729,6 +730,235 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
     assert!(
         (1..=2).contains(&dither_delta),
         "TPDF dither must perturb by 1..=2 LSB, got {dither_delta}"
+    );
+}
+
+#[test]
+fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
+    let (w, h) = (96, 72);
+    let mut r = test_renderer(w, h);
+
+    // 1. Border estimate_normal regression (P1-1a): crease extending to x=0 must darken cleanly at x=0,
+    // not collapse n_est to -cam_fwd on viewport edges.
+    let mut border_frame = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 2.2, 3.6),
+            target: Vec3::new(0.0, 0.2, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 50.0,
+        },
+        environment: Environment {
+            sky_top: [0.6, 0.6, 0.6],
+            sky_horizon: [0.6, 0.6, 0.6],
+            ground_color: [0.5, 0.5, 0.5],
+            ambient_intensity: 0.45,
+            fog_color: [0.0; 3],
+            fog_density: 0.0,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(0.0, -1.0, -0.15),
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            casts_shadow: false,
+        },
+        instances: vec![
+            Instance::new(
+                1,
+                "wide_floor",
+                Primitive::plane(12.0, 12.0),
+                Vec3::ZERO,
+                Material::matte(0.55, 0.55, 0.55, 0.85),
+            ),
+            Instance::new(
+                2,
+                "wide_wall",
+                Primitive::cube(12.0, 0.6, 0.55),
+                Vec3::new(0.0, 0.6, 0.0),
+                Material::matte(0.55, 0.55, 0.55, 0.85),
+            ),
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    let border_no_ao = r.render(&border_frame).unwrap();
+    border_frame.post_fx.contact_ao = ContactAoConfig {
+        enabled: true,
+        radius_px: 14.0,
+        world_radius: 1.0,
+        bias: 0.02,
+        strength: 1.5,
+    };
+    let border_ao = r.render(&border_frame).unwrap();
+    // Column x=0..1 and x=w-1..w along the crease y=46..51 must darken similarly to interior x=8..12.
+    let left_no = luma_rgb(mean_rgb_rect(&border_no_ao, 0, 46, 1, 51));
+    let left_ao = luma_rgb(mean_rgb_rect(&border_ao, 0, 46, 1, 51));
+    let right_no = luma_rgb(mean_rgb_rect(&border_no_ao, w - 1, 46, w, 51));
+    let right_ao = luma_rgb(mean_rgb_rect(&border_ao, w - 1, 46, w, 51));
+    let inner_ao = luma_rgb(mean_rgb_rect(&border_ao, 8, 46, 12, 51));
+    assert!(
+        left_ao < left_no - 6.0 && right_ao < right_no - 6.0,
+        "viewport-edge crease AO must darken cleanly: left {left_no:.2}->{left_ao:.2}, right {right_no:.2}->{right_ao:.2}"
+    );
+    assert!(
+        (left_ao - inner_ao).abs() < 12.0 && (right_ao - inner_ao).abs() < 12.0,
+        "viewport-edge AO must stay consistent with interior crease: left={left_ao:.2} right={right_ao:.2} inner={inner_ao:.2}"
+    );
+
+    // 2. Large-scale camera regression (P1-1b): near=1e16, far=1e22 with geometry at view_z~4e21
+    // (where unscaled cross(dy, dx) ~ (4e19)^2 overflows f32::MAX) must stay finite with AO+SSGI+DoF+AA+dither.
+    let huge_frame = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 2.0e18, 3.5e18),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 50.0,
+            near: 1.0e16,
+            far: 1.0e22,
+        },
+        environment: Environment {
+            sky_top: [0.5, 0.55, 0.65],
+            sky_horizon: [0.6, 0.62, 0.66],
+            ground_color: [0.4, 0.4, 0.4],
+            ambient_intensity: 0.6,
+            fog_color: [0.0; 3],
+            fog_density: 0.0,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(-0.3, -1.0, -0.4),
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.5,
+            casts_shadow: false,
+        },
+        instances: vec![
+            // Small shadow-bounds anchor keeps light-space projection finite while huge_wall sits at view_z~4e21.
+            Instance::new(
+                1,
+                "shadow_anchor",
+                Primitive::cube(1.0, 1.0, 1.0),
+                Vec3::ZERO,
+                Material::matte(0.5, 0.5, 0.5, 0.8),
+            ),
+            {
+                let mut inst = Instance::new(
+                    2,
+                    "huge_wall",
+                    Primitive::cube(5.0e21, 5.0e21, 1.0e20),
+                    Vec3::new(0.0, 0.0, -4.0e21),
+                    Material::matte(0.65, 0.62, 0.58, 0.8),
+                );
+                inst.cast_shadow = false;
+                inst
+            },
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            contact_ao: ContactAoConfig {
+                enabled: true,
+                ..ContactAoConfig::default()
+            },
+            ssgi: SsgiConfig {
+                enabled: true,
+                intensity: 0.4,
+                ..SsgiConfig::default()
+            },
+            dof: DofConfig {
+                enabled: true,
+                focus_dist: 1.0e3,
+                focus_range: 1.0e2,
+                max_blur_px: 4.0,
+            },
+            spatial_aa: SpatialAaConfig {
+                enabled: true,
+                ..SpatialAaConfig::default()
+            },
+            dither: true,
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    let huge_img = r.render(&huge_frame).unwrap();
+    assert!(
+        huge_img
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 255),
+        "large-scale camera render must produce opaque finite pixels"
+    );
+    let huge_luma = luma_rgb(mean_rgb_rect(&huge_img, 16, 16, 80, 56));
+    assert!(
+        huge_luma > 30.0,
+        "large-scale camera must not collapse to black/NaN under AO+SSGI: luma={huge_luma:.2}"
+    );
+
+    // 3. DoF blur_r vs spatial_aa gate regression (P1-2):
+    // Plane at view_z=10.0 with focus_dist=8.0, focus_range=4.0, max_blur_px=24.0 => center_coc=0.5, blur_r=12.0 px.
+    // spatial_aa must skip completely (max_channel_diff == 0) instead of injecting sharp raw contrast.
+    let mut checker = Material::matte(0.9, 0.9, 0.9, 0.8);
+    checker.checker_scale = 2.0;
+    let mut dof_aa_frame = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 50.0,
+            near: 0.1,
+            far: 40.0,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(-0.2, -0.5, -0.8),
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.0,
+            casts_shadow: false,
+        },
+        instances: vec![
+            Instance::new(
+                1,
+                "checker_wall",
+                Primitive::cube(12.0, 12.0, 0.1),
+                Vec3::new(0.0, 0.0, -0.1),
+                checker,
+            )
+            .with_rotation(scrim_math::spatial::quat_from_rotation_x(0.35)),
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            dof: DofConfig {
+                enabled: true,
+                focus_dist: 8.0,
+                focus_range: 4.0,
+                max_blur_px: 24.0,
+            },
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    let dof_only = r.render(&dof_aa_frame).unwrap();
+    dof_aa_frame.post_fx.spatial_aa = SpatialAaConfig {
+        enabled: true,
+        strength: 1.0,
+        edge_threshold: 0.05,
+    };
+    let dof_with_aa = r.render(&dof_aa_frame).unwrap();
+    let mut max_center_diff = 0u8;
+    for y in 16..56u32 {
+        for x in 16..80u32 {
+            let i = ((y * w + x) * 4) as usize;
+            for c in 0..3 {
+                max_center_diff =
+                    max_center_diff.max(dof_only.rgba()[i + c].abs_diff(dof_with_aa.rgba()[i + c]));
+            }
+        }
+    }
+    assert_eq!(
+        max_center_diff, 0,
+        "spatial_aa must not run on heavily DoF-blurred pixels (blur_r=12px, center_coc=0.5)"
     );
 }
 
@@ -775,6 +1005,19 @@ fn pr4a_full_stack_matches_across_render_render_to_view_and_multiview() {
             tonemap: TonemapMode::AgX,
             exposure: 1.05,
             depth_fog: true,
+            bloom: crate::ir::BloomConfig {
+                enabled: true,
+                threshold: 0.8,
+                soft_knee: 0.4,
+                intensity: 0.25,
+                mip_levels: 3,
+            },
+            outline: crate::ir::OutlineConfig {
+                enabled: true,
+                color: [0.05, 0.05, 0.08],
+                strength: 0.75,
+                depth_threshold: 0.12,
+            },
             contact_ao: ContactAoConfig {
                 enabled: true,
                 ..ContactAoConfig::default()
@@ -795,7 +1038,6 @@ fn pr4a_full_stack_matches_across_render_render_to_view_and_multiview() {
             },
             tint_key: [1.08, 1.0, 0.92],
             dither: true,
-            ..PostFxConfig::default()
         },
         ..Frame::default()
     };

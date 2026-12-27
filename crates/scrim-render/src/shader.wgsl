@@ -271,11 +271,15 @@ fn motion_fold_slope(p: vec2<f32>, half_len: f32, width: f32, depth: f32, footpr
     let u = clamp(p.x * inv_hl, -1.0, 1.0);
     let end_taper = max(1.0 - u * u, 0.0);
     let end_taper_dx = -2.0 * u * inv_hl * select(0.0, 1.0, abs(p.x) < half_len);
-    let aa_w = sqrt(width * width + footprint * footprint);
-    let inv_w2 = 1.0 / max(aa_w * aa_w, 1e-8);
-    let gauss = exp(-0.5 * p.y * p.y * inv_w2);
+    let aa_w = max(sqrt(width * width + footprint * footprint), 1e-4);
+    let y_norm = p.y / aa_w;
+    let exponent = -0.5 * y_norm * y_norm;
+    if exponent <= -80.0 {
+        return vec2<f32>(0.0);
+    }
+    let gauss = exp(exponent);
     let sx = depth * end_taper_dx * gauss;
-    let sy = -depth * end_taper * p.y * inv_w2 * gauss;
+    let sy = -depth * end_taper * (y_norm / aa_w) * gauss;
     return vec2<f32>(sx, sy);
 }
 
@@ -489,10 +493,13 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let sx = tx.xy * 2.0 - vec2<f32>(1.0);
             let sy = ty.xy * 2.0 - vec2<f32>(1.0);
             let sz = tz.xy * 2.0 - vec2<f32>(1.0);
+            let sign_x = select(-1.0, 1.0, geo_n.x >= 0.0);
+            let sign_y = select(-1.0, 1.0, geo_n.y >= 0.0);
+            let sign_z = select(-1.0, 1.0, geo_n.z >= 0.0);
             let world_perturb =
-                vec3<f32>(0.0, sx.y, sx.x) * tri_w.x
-                + vec3<f32>(sy.x, 0.0, sy.y) * tri_w.y
-                + vec3<f32>(sz.x, sz.y, 0.0) * tri_w.z;
+                vec3<f32>(0.0, sx.y, -sx.x * sign_x) * tri_w.x
+                + vec3<f32>(sy.x * sign_y, 0.0, sy.y) * tri_w.y
+                + vec3<f32>(sz.x * sign_z, sz.y, 0.0) * tri_w.z;
             let tangent_perturb = world_perturb - n * dot(world_perturb, n);
             let n_micro = n + tangent_perturb * (fade * micro_strength);
             let nm_len = length(n_micro);

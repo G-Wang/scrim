@@ -122,6 +122,16 @@ fn view_pos_at(c: vec2<i32>, dims_f: vec2<f32>, near: f32, far: f32) -> vec4<f32
     return vec4<f32>(ray * z, z);
 }
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let peak = max(abs(v.x), max(abs(v.y), abs(v.z)));
+    if !(peak > 0.0) {
+        return fallback;
+    }
+    let s = v / peak;
+    let len = length(s);
+    return select(fallback, s / max(len, 1e-6), len > 1e-6);
+}
+
 fn estimate_normal(
     coord: vec2<i32>,
     max_coord: vec2<i32>,
@@ -140,16 +150,18 @@ fn estimate_normal(
     let pu = view_pos_at(cu, dims_f, near, far);
     let pd = view_pos_at(cd, dims_f, near, far);
 
-    let dx = select(center_pos.xyz - pl.xyz, pr.xyz - center_pos.xyz, abs(pr.w - center_pos.w) < abs(pl.w - center_pos.w));
-    let dy = select(center_pos.xyz - pu.xyz, pd.xyz - center_pos.xyz, abs(pd.w - center_pos.w) < abs(pu.w - center_pos.w));
-    var n = cross(dy, dx);
-    let len = length(n);
-    if len <= 1e-8 {
-        return -post.cam_fwd.xyz;
-    }
-    n = n / len;
-    // Guarantee outward normal faces toward the camera (origin of view-relative coordinates).
-    if dot(n, -center_pos.xyz) < 0.0 {
+    // Avoid choosing clamped self-taps at viewport borders so all 4 frame edges keep true normals.
+    let use_r = (cl.x == coord.x)
+        || (cr.x != coord.x && abs(pr.w - center_pos.w) < abs(pl.w - center_pos.w));
+    let use_d = (cu.y == coord.y)
+        || (cd.y != coord.y && abs(pd.w - center_pos.w) < abs(pu.w - center_pos.w));
+    let inv_z = 1.0 / max(center_pos.w, 1e-30);
+    let dx = select(center_pos.xyz - pl.xyz, pr.xyz - center_pos.xyz, use_r) * inv_z;
+    let dy = select(center_pos.xyz - pu.xyz, pd.xyz - center_pos.xyz, use_d) * inv_z;
+    var n = safe_normalize(cross(dy, dx), -post.cam_fwd.xyz);
+    // Guarantee outward normal faces toward the camera without overflowing on large-scale cameras.
+    let to_cam = safe_normalize(-center_pos.xyz, -post.cam_fwd.xyz);
+    if dot(n, to_cam) < 0.0 {
         n = -n;
     }
     return n;
@@ -349,12 +361,13 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     // Optional Depth-of-Field bokeh blur in linear HDR (12-tap Vogel disk with near-field
     // bleed guard; adapted from azakhary/humanoit, MIT).
     var center_coc = 0.0;
+    var blur_r = 0.0;
     if post.dof_params.w > 0.5 && post.dof_params.z > 0.0 {
         let focus_dist = post.dof_params.x;
         let focus_range = max(post.dof_params.y, 1e-4);
         let max_blur_px = post.dof_params.z;
         center_coc = clamp((view_z - focus_dist) / focus_range, -1.0, 1.0);
-        let blur_r = abs(center_coc) * max_blur_px;
+        blur_r = abs(center_coc) * max_blur_px;
         if blur_r > 0.25 {
             var acc = hdr;
             var w_sum = 1.0;
@@ -363,6 +376,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
                 let r = sqrt((fi + 0.5) / 12.0) * blur_r;
                 let ang = fi * GOLDEN_ANGLE;
                 let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+                if off.x == 0 && off.y == 0 {
+                    continue;
+                }
                 let sc = coord + off;
                 if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
                     continue;
@@ -396,6 +412,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             let r = sqrt((fi + 0.5) / 15.0) * radius_px;
             let ang = fi * GOLDEN_ANGLE;
             let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+            if off.x == 0 && off.y == 0 {
+                continue;
+            }
             let sc = coord + off;
             if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
                 continue;
@@ -407,13 +426,17 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             valid_taps = valid_taps + 1.0;
             let sp = view_pos_at(sc, dims_f, near, far);
             let diff = sp.xyz - center_pos.xyz;
-            let dist = length(diff);
-            if dist > 1e-4 && dist < world_r {
-                let horiz = dot(diff, n_est);
-                if horiz > bias {
-                    let range_w = clamp(1.0 - dist / world_r, 0.0, 1.0);
-                    let sin_h = clamp((horiz - bias) / dist, 0.0, 1.0);
-                    occ = occ + range_w * sin_h;
+            // Reject out-of-range taps by L_inf norm first so `length(diff)` never overflows on huge cameras.
+            let peak = max(abs(diff.x), max(abs(diff.y), abs(diff.z)));
+            if peak <= world_r {
+                let dist = length(diff);
+                if dist > 1e-4 && dist < world_r {
+                    let horiz = dot(diff, n_est);
+                    if horiz > bias {
+                        let range_w = clamp(1.0 - dist / world_r, 0.0, 1.0);
+                        let sin_h = clamp((horiz - bias) / dist, 0.0, 1.0);
+                        occ = occ + range_w * sin_h;
+                    }
                 }
             }
         }
@@ -435,6 +458,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             let r = sqrt((fi + 0.5) / 10.0) * radius_px;
             let ang = fi * GOLDEN_ANGLE;
             let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+            if off.x == 0 && off.y == 0 {
+                continue;
+            }
             let sc = coord + off;
             if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
                 continue;
@@ -447,8 +473,8 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             let dz = abs(sp.w - center_pos.w);
             let depth_w = exp(max(-dz / falloff, -40.0));
             let diff = sp.xyz - center_pos.xyz;
-            let dlen = length(diff);
-            let facing = select(0.5, clamp(dot(diff / max(dlen, 1e-4), n_est) * 0.5 + 0.5, 0.1, 1.0), dlen > 1e-4);
+            let diff_dir = safe_normalize(diff, n_est);
+            let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
             let w = depth_w * facing;
             bounce = bounce + sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb) * w;
             w_sum = w_sum + w;
@@ -516,9 +542,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let mode = u32(post.params0.w + 0.5);
     var ldr = apply_tint_and_tonemap(hdr, mode);
 
-    // Optional single-pass edge-aware spatial AA (skipped when pixel is strongly DoF-blurred
-    // or covered by a silhouette outline; adapted from azakhary/humanoit, MIT).
-    if post.aa_params.z > 0.5 && post.aa_params.x > 0.0 && abs(center_coc) <= 0.5 && outline_blend < 0.99 {
+    // Optional single-pass edge-aware spatial AA (skipped when pixel is DoF-blurred
+    // or touched by a silhouette outline; adapted from azakhary/humanoit, MIT).
+    if post.aa_params.z > 0.5 && post.aa_params.x > 0.0 && blur_r <= 0.5 && outline_blend < 0.01 {
         let cl = clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0), max_coord);
         let cr = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
         let cu = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), max_coord);
@@ -541,10 +567,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             let horiz_edge = abs(lu + ld - 2.0 * lc);
             let vert_edge = abs(ll + lr - 2.0 * lc);
             let neighbor_avg = select((rgb_u + rgb_d) * 0.5, (rgb_l + rgb_r) * 0.5, vert_edge > horiz_edge);
-            let blend = smoothstep(thresh, thresh * 2.0, contrast)
-                * post.aa_params.x
-                * 0.5
-                * (1.0 - outline_blend);
+            let blend = smoothstep(thresh, thresh * 2.0, contrast) * post.aa_params.x * 0.5;
             ldr = mix(ldr, neighbor_avg, blend);
         }
     }
