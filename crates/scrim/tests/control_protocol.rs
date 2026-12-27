@@ -681,6 +681,8 @@ fn snapshot_and_restore_path_confinement_symlinks_and_atomicity() {
         "sub/../../escape.snap",
         "/tmp/absolute.snap",
         "dir/",
+        "dir/.",
+        ".",
         "existing_dir",
         "",
         " leading.snap",
@@ -984,6 +986,17 @@ exit
 
 #[test]
 fn tcp_server_drops_stalled_client_on_timeout_and_serves_next_client() {
+    // Reject zero timeout immediately instead of spinning in accept loop.
+    {
+        let zero_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut st = make_control_state(5);
+        let mut ready = Vec::new();
+        let err =
+            serve_tcp_on_listener_with_timeout(&mut st, zero_listener, &mut ready, Duration::ZERO)
+                .unwrap_err();
+        assert_eq!(err.code, "E-CONTROL");
+    }
+
     // P0-1 regression: a client that sends a partial line without `\n` and hangs MUST NOT
     // permanently block the single-owner TCP accept loop.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

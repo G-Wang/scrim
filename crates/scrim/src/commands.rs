@@ -109,7 +109,7 @@ pub const API: &[(&str, &str)] = &[
         "Builds a scenario's Sim at tick 0 with scene + startup systems executed (for custom verbs & tests)",
     ),
     (
-        "scrim::control::{ControlState, ControlMeta, CONTROL_METHODS, validate_loopback_addr, read_bounded_line, handle_request, serve_tcp, serve_tcp_on_listener, serve_mcp, serve_mcp_io, ctl_call, attach_repl, attach_repl_io}",
+        "scrim::control::{ControlState, ControlMeta, CONTROL_METHODS, DEFAULT_SERVER_IO_TIMEOUT_MS, validate_loopback_addr, read_bounded_line, handle_request, serve_tcp, serve_tcp_on_listener, serve_tcp_on_listener_with_timeout, serve_mcp, serve_mcp_io, ctl_call, attach_repl, attach_repl_io}",
         "Loopback-only NDJSON JSON-RPC 2.0 server, MCP stdio server, one-shot ctl client, and attach REPL",
     ),
     (

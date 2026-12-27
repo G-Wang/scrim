@@ -829,9 +829,12 @@ fn resolve_confined_snapshot_path(
         )));
     };
     if raw.is_empty()
+        || raw == "."
         || raw.contains('\0')
         || raw.ends_with('/')
         || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
         || raw.trim() != raw
     {
         return Err(control_err(format!(
@@ -896,12 +899,16 @@ fn resolve_confined_snapshot_path(
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if create_parents {
-                    fs::create_dir(&cur).map_err(|ce| {
-                        io_err(format!(
-                            "failed to create snapshot directory `{}`: {ce}",
-                            cur.display()
-                        ))
-                    })?;
+                    match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                        Err(ce) => {
+                            return Err(io_err(format!(
+                                "failed to create snapshot directory `{}`: {ce}",
+                                cur.display()
+                            )));
+                        }
+                    }
                     let meta = fs::symlink_metadata(&cur).map_err(|me| {
                         io_err(format!(
                             "failed to stat created snapshot directory `{}`: {me}",
@@ -1221,6 +1228,9 @@ pub fn serve_tcp_on_listener_with_timeout<W: Write>(
     ready_out: &mut W,
     io_timeout: Duration,
 ) -> Result<(), Error> {
+    if io_timeout.is_zero() {
+        return Err(control_err("server `io_timeout` must be greater than zero"));
+    }
     let local_addr = listener
         .local_addr()
         .map_err(|e| control_err(format!("failed to query local_addr: {e}")))?;
