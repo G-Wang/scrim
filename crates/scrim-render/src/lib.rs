@@ -161,7 +161,8 @@ pub use multiview::{
 pub use multiview::{MultiviewCapture, MultiviewOutput, ViewMetadata};
 #[cfg(feature = "gpu")]
 pub use renderer::{
-    AdapterSummary, BackendPref, FramePacer, FrameRenderStats, FrameRenderingTelemetry,
+    AdapterSummary, BackendPref, CpuTimingBreakdown, FramePacer, FrameRenderStats,
+    FrameRenderingTelemetry, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
     MAX_CACHED_CUSTOM_MESHES, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
     MAX_CUSTOM_MESH_CACHE_BYTES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
     MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, RenderConfig, Renderer, ViewRenderStats,

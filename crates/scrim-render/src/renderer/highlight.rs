@@ -139,6 +139,7 @@ impl Renderer {
 }
 
 impl Highlight {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn composite(
         &self,
         renderer: &Renderer,
@@ -147,6 +148,7 @@ impl Highlight {
         target: &wgpu::TextureView,
         camera: &Camera,
         cue: &OccludedHighlightConfig,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let [r, g, b] = cue.color;
         let params = [
@@ -193,6 +195,7 @@ impl Highlight {
                     store: wgpu::StoreOp::Store,
                 },
             })],
+            timestamp_writes,
             ..Default::default()
         });
         pass.set_pipeline(&self.composite);

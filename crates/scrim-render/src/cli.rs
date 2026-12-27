@@ -592,6 +592,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
     let mut cols: u32 = 2;
     let mut pad: u32 = 6;
     let mut backend = BackendPref::Auto;
+    let mut timings = false;
     let mut checks: Vec<VisualCheck> = Vec::new();
     let mut check_specs: Vec<String> = Vec::new();
 
@@ -722,6 +723,11 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
                     i += 1;
                     continue;
                 }
+                "--timings" => {
+                    timings = true;
+                    i += 1;
+                    continue;
+                }
                 "--check" => {
                     let raw = next_val(args, &mut i, "--check")?;
                     checks.push(parse_visual_check(raw)?);
@@ -731,7 +737,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
                 }
                 a if a.starts_with('-') => {
                     return Err(usage(format!(
-                        "unknown flag `{a}` for `clip` (expected `--out`, `--frames-dir`, `--inspect-out`, `--seed`, `--ticks`, `--set`, `--frames`, `--at`, `--width`, `--height`, `--shadow-size`, `--cols`, `--pad`, `--backend`, `--check`)"
+                        "unknown flag `{a}` for `clip` (expected `--out`, `--frames-dir`, `--inspect-out`, `--seed`, `--ticks`, `--set`, `--frames`, `--at`, `--width`, `--height`, `--shadow-size`, `--cols`, `--pad`, `--backend`, `--timings`, `--check`)"
                     )));
                 }
                 _ => {}
@@ -748,7 +754,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
 
     let Some(path) = scenario_path else {
         return Err(usage(
-            "usage: <game> clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N | --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto|hardware|software] [--check SPEC]...",
+            "usage: <game> clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N | --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto|hardware|software] [--timings] [--check SPEC]...",
         ));
     };
     if frame_count.is_some() && explicit_at.is_some() {
@@ -814,7 +820,13 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
 
     let (app, sim_cfg) = build_app_and_config(host, &sc, seed, sc.parallel, &extra_sets, None)?;
     let mut sim = app.build_with_scene(&sim_cfg, sc.scene.as_ref())?;
-    let mut renderer = Renderer::new(cfg_render)?;
+    let mut renderer = if timings {
+        let mut r = Renderer::new_with_gpu_timestamps(cfg_render)?;
+        r.set_timing_enabled(true);
+        r
+    } else {
+        Renderer::new(cfg_render)?
+    };
 
     let mut measurements = Vec::with_capacity(capture_ticks.len());
     let mut labels = Vec::with_capacity(capture_ticks.len());
@@ -875,6 +887,12 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
             "rendering": rendering,
             "render_stats": render_stats,
         });
+        if timings
+            && let Some(timing) = renderer.last_frame_timing()
+            && let Some(obj) = summary.as_object_mut()
+        {
+            obj.insert("timing".into(), json!(timing));
+        }
 
         if let Some(dir) = &frames_dir {
             let file_path = dir.join(format!("frame_{frame_idx:03}_t{:06}.png", frame.tick));
@@ -1086,7 +1104,7 @@ macro_rules! render_verbs {
         &[
             $crate::__scrim::Verb {
                 name: "clip",
-                usage: "<game> clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N | --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto|hardware|software] [--check SPEC]...",
+                usage: "<game> clip <scenario.toml> [--out sheet.png] [--frames-dir dir] [--inspect-out inspect.json] [--seed N] [--ticks N] [--set path=val]... [--frames N | --at t0,t1,...] [--width W] [--height H] [--shadow-size S] [--cols C] [--pad P] [--backend auto|hardware|software] [--timings] [--check SPEC]...",
                 doc: "Render a headless multi-frame clip and labeled contact sheet, and verify visual invariants (--backend: auto uses Metal/DX12/Vulkan or software fallback; software requires Lavapipe/WARP CPU adapter — use auto on macOS; --check: not_blank[:std,luma] | motion[:frac,mae] | visible:<label>[:min_pct[:unclipped|clipped_ok]] | grounded:<label>:<y>[:gap[:pen]] | no_overlap:<a>:<b>[:margin]; <label> matches exact or trailing `*` prefix)",
                 run: |host, args| $crate::cli::run_clip(host, args, $extract),
             },
@@ -2113,5 +2131,72 @@ mod tests {
         assert_eq!(s1["translucent_draws"], 0);
         assert_eq!(s1["shadow_draws"], 2);
         assert_eq!(frames[0]["pixel_hash"], frames[1]["pixel_hash"]);
+        assert!(
+            frames[0].get("timing").is_none(),
+            "default clip output must omit wall-clock timing"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn clip_timings_flag_is_opt_in_and_preserves_pixel_and_ir_hashes() {
+        let dir = TempDir::new("clip-timings");
+        let sc_path = dir.path().join("s.toml");
+        std::fs::write(&sc_path, "[sim]\nseed = 3\nticks = 2\n").unwrap();
+
+        let mut host = Host::new(&TEST_GAME);
+        let backend_flag = if cfg!(target_os = "macos") {
+            "auto"
+        } else {
+            "software"
+        };
+        let rep_default = run_clip(
+            &mut host,
+            &s(&[
+                sc_path.to_str().unwrap(),
+                "--at",
+                "0,1",
+                "--width",
+                "64",
+                "--height",
+                "64",
+                "--backend",
+                backend_flag,
+            ]),
+            dummy_extract,
+        )
+        .unwrap();
+        let rep_timed = run_clip(
+            &mut host,
+            &s(&[
+                sc_path.to_str().unwrap(),
+                "--at",
+                "0,1",
+                "--width",
+                "64",
+                "--height",
+                "64",
+                "--backend",
+                backend_flag,
+                "--timings",
+            ]),
+            dummy_extract,
+        )
+        .unwrap();
+        let f_def = rep_default["frames"].as_array().unwrap();
+        let f_tim = rep_timed["frames"].as_array().unwrap();
+        assert_eq!(f_def.len(), 2);
+        assert_eq!(f_tim.len(), 2);
+        for i in 0..2 {
+            assert!(f_def[i].get("timing").is_none());
+            assert_eq!(f_tim[i]["ir_hash"], f_def[i]["ir_hash"]);
+            assert_eq!(f_tim[i]["pixel_hash"], f_def[i]["pixel_hash"]);
+            let timing = &f_tim[i]["timing"];
+            assert!(timing.is_object(), "expected timing object: {timing}");
+            assert_eq!(timing["frame_seq"], (i + 1) as u64);
+            assert_eq!(timing["target_size"], serde_json::json!([64, 64]));
+            assert!(timing["cpu"]["total_wall_ms"].as_f64().unwrap() >= 0.0);
+            assert!(timing["gpu"]["status"].is_string());
+        }
     }
 }

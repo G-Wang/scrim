@@ -654,6 +654,8 @@ impl HdrState {
         frame_uniforms: &FrameUniformsGpu,
         target_format: wgpu::TextureFormat,
         dst_view: &wgpu::TextureView,
+        mut gpu_timing: Option<&mut super::timing::ActiveSubmitTiming>,
+        view_index: usize,
     ) {
         let p = &frame.post_fx;
         let bloom_active =
@@ -776,6 +778,9 @@ impl HdrState {
             // Pass 2a: Extract bright HDR into mip[0].
             let extract_bg = self.make_bloom_bg(device, &self.scene_hdr_view);
             {
+                let timestamp_writes = gpu_timing
+                    .as_deref_mut()
+                    .and_then(|t| t.next_pass_writes("bloom_extract", view_index));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: label_passes.then_some("scrim-bloom-extract-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -788,7 +793,7 @@ impl HdrState {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -800,6 +805,9 @@ impl HdrState {
             // Pass 2b: Progressive downsample mip[i-1] -> mip[i].
             for i in 1..self.bloom_mips.len() {
                 let bg = self.make_bloom_bg(device, &self.bloom_mips[i - 1]);
+                let timestamp_writes = gpu_timing
+                    .as_deref_mut()
+                    .and_then(|t| t.next_pass_writes(format!("bloom_down_{i}"), view_index));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: label_passes.then_some("scrim-bloom-downsample-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -812,7 +820,7 @@ impl HdrState {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -824,6 +832,9 @@ impl HdrState {
             // Pass 2c: Additive tent upsample mip[i] -> mip[i-1].
             for i in (1..self.bloom_mips.len()).rev() {
                 let bg = self.make_bloom_bg(device, &self.bloom_mips[i]);
+                let timestamp_writes = gpu_timing
+                    .as_deref_mut()
+                    .and_then(|t| t.next_pass_writes(format!("bloom_up_{i}"), view_index));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: label_passes.then_some("scrim-bloom-upsample-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -836,7 +847,7 @@ impl HdrState {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -879,6 +890,7 @@ impl HdrState {
             ],
         });
 
+        let timestamp_writes = gpu_timing.and_then(|t| t.next_pass_writes("composite", view_index));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: label_passes.then_some("scrim-post-composite-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -891,7 +903,7 @@ impl HdrState {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
