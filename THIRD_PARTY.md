@@ -38,10 +38,43 @@ a PR is merged.
   *Computer Graphics Forum*, 1994; B. Karis, *Real Shading in Unreal Engine 4*, 2013),
   implemented cleanly from published equations.
 
-- **ACES Filmic Tone Mapping Rational Fit** (`crates/scrim-render/src/shader.wgsl`):
+- **ACES Filmic Tone Mapping Rational Fit** (`crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
   Rational approximation curve published by Krzysztof Narkowicz (2016,
   <https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/>,
   public domain / CC0), implemented directly in WGSL.
+
+- **Screen-Space Derivative Cotangent Frame Normal Mapping** (`crates/scrim-render/src/shader.wgsl`):
+  Tangent-space normal perturbation without precomputed vertex tangents following
+  Christian Schüler ("Followup: Normal Mapping Without Precomputed Tangents",
+  <https://www.thetenthplanet.de/archives/1180>, 2013) and glTF 2.0 §3.9.3 tangent-space
+  conventions, implemented cleanly from published equations in WGSL.
+
+- **Reinhard & AgX Tone Mapping Curves** (`crates/scrim-render/src/post_fx.wgsl`):
+  Global Reinhard tone mapping (E. Reinhard et al., *SIGGRAPH*, 2002) and the minimal
+  analytical AgX sigmoid approximation based on Troy Sobotka's AgX color-management
+  transform using the Rec.709 inset/outset matrices and 6th-order polynomial fit published
+  by Benjamin Wrensch ("Minimal AgX Implementation",
+  <https://iolite-engine.com/blog_posts/minimal_agx_implementation>,
+  Copyright (c) 2023 Benjamin Wrensch / IOLITE, MIT License).
+
+- **Pre-Integrated Skin SSS LUT, Grazing Fuzz, Screen-Space Indirect Bounce, Bokeh DoF, Edge-Aware Spatial AA, Luminance-Preserving Key Tint, and Footprint-Fading Triplanar Micro-Detail** (`crates/scrim-render/src/sss_lut.rs`, `crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room Rust/WGSL ports adapted from `azakhary/humanoit`
+  (<https://github.com/azakhary/humanoit>), Copyright (c) 2026 Avetis Zakharyan and
+  Humanoit contributors, MIT License. Skin diffusion profile follows E. d'Eon et al.,
+  "Advanced Techniques for Realistic Real-Time Skin Rendering" (*GPU Gems 3*, Ch. 14,
+  2007) and E. Penner, "Pre-Integrated Skin Shading" (*SIGGRAPH*, 2011); distance
+  roughness folding follows M. Toksvig (2005) and M. Olano & D. Baker (2010).
+
+- **15-Tap Golden-Angle Depth-Buffer Contact AO & Canonical Basis-Aligned Skeleton Retargeter** (`crates/scrim-render/src/post_fx.wgsl`, `crates/scrim-anim/src/retarget/mod.rs`, `crates/scrim-anim/src/retarget/adapter.rs`):
+  Clean-room WGSL and Rust ports adapted from `kevintngo/handcraft` (`preview/studio.js` and
+  `retarget/adapter.js`, <https://github.com/kevintngo/handcraft>), Copyright (c) 2026 Kevin Ngo,
+  MIT License.
+
+- **Analytic Specular IBL `envBRDFApprox` & Deterministic TPDF Quantization Dither** (`crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room WGSL ports adapted from `gokayfem/glsl-studies` (`fn-189` and `fn-282`,
+  <https://github.com/gokayfem/glsl-studies>), Copyright (c) 2026 Gökay Aydoğan, MIT
+  License. `envBRDFApprox` follows B. Karis, "Physically Based Shading on Mobile"
+  (*SIGGRAPH Courses*, 2014).
 
 - **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*

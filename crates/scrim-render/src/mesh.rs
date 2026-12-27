@@ -13,7 +13,15 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 mod loft;
-pub use loft::{LoftOptions, LoftSection, LoftVMode, build_loft};
+pub use loft::{
+    LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole, LoftVertexSource,
+    build_loft, build_loft_with_provenance,
+};
+pub mod skin;
+pub use skin::{
+    MAX_SKIN_BONES, SkinInfluence, skin_vertices_into, validate_skin_influences,
+    validate_skin_palette,
+};
 
 /// Maximum vertices accepted in a single custom or generated mesh.
 pub const MAX_VERTICES_PER_MESH: usize = 1_000_000;

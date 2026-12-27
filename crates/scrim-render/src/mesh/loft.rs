@@ -60,6 +60,72 @@ pub struct LoftSection<'a> {
 /// # Ok::<(), scrim_core::Error>(())
 /// ```
 pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<MeshData, Error> {
+    build_loft_impl(sections, opts, None)
+}
+
+/// Which face owns this copy of a perimeter sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoftVertexRole {
+    SideSmooth,
+    /// The band ending at a hard edge.
+    SideCreaseIn,
+    /// The band starting at a hard edge.
+    SideCreaseOut,
+    CapStartCenter,
+    CapStartRim,
+    CapEndCenter,
+    CapEndRim,
+}
+
+/// Indices into the input sections, independent of winding and UV spacing.
+/// All copies of a given `(section, spoke)` should receive identical weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoftVertexSource {
+    pub section: u32,
+    /// `None` only for generated cap centers.
+    pub spoke: Option<u32>,
+    /// The duplicate of spoke zero at the far end of a side UV row.
+    pub seam_copy: bool,
+    pub role: LoftVertexRole,
+}
+
+/// One entry per output vertex, in exactly the order of [`MeshData::vertices`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoftProvenance {
+    pub vertices: Vec<LoftVertexSource>,
+}
+
+/// Build the same geometry as [`build_loft`] and retain the source of
+/// each emitted vertex. Use this to assign joint weights before animation
+/// without guessing the order of UV seams, crease splits or flat caps.
+///
+/// ```
+/// use scrim_core::glam::Vec3;
+/// use scrim_render::{LoftSection, SkinInfluence, build_loft_with_provenance};
+/// let ring = [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z];
+/// let top = ring.map(|p| p + Vec3::Y);
+/// let rows = [&ring, &top].map(|positions| LoftSection { positions, hard_edge: false });
+/// let (mesh, src) = build_loft_with_provenance(&rows, Default::default())?;
+/// let weights: Vec<_> = src.vertices.iter()
+///     .map(|v| SkinInfluence::rigid(v.section as u16)).collect();
+/// assert_eq!(weights.len(), mesh.vertices.len());
+/// # Ok::<(), scrim_core::Error>(())
+/// ```
+pub fn build_loft_with_provenance(
+    sections: &[LoftSection<'_>],
+    opts: LoftOptions,
+) -> Result<(MeshData, LoftProvenance), Error> {
+    let mut provenance = LoftProvenance::default();
+    let mesh = build_loft_impl(sections, opts, Some(&mut provenance))?;
+    debug_assert_eq!(mesh.vertices.len(), provenance.vertices.len());
+    Ok((mesh, provenance))
+}
+
+fn build_loft_impl(
+    sections: &[LoftSection<'_>],
+    opts: LoftOptions,
+    mut sources: Option<&mut LoftProvenance>,
+) -> Result<MeshData, Error> {
     let rows = sections.len();
     if rows < 2 {
         return Err(render_err("loft needs at least two sections"));
@@ -158,11 +224,29 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
         vertices: Vec::with_capacity(nv),
         indices: Vec::with_capacity(ni),
     };
+    if let Some(src) = &mut sources {
+        src.vertices.reserve_exact(nv);
+    }
     let stride = n + 1;
     let mut normals = sums.chunks_exact(n);
     for (r, s) in sections.iter().enumerate() {
         let t = (v[r] / v[rows - 1]) as f32;
-        for _ in 0..=usize::from(s.hard_edge) {
+        for copy in 0..=usize::from(s.hard_edge) {
+            if let Some(src) = &mut sources {
+                let role = if !s.hard_edge {
+                    LoftVertexRole::SideSmooth
+                } else if copy == 0 {
+                    LoftVertexRole::SideCreaseIn
+                } else {
+                    LoftVertexRole::SideCreaseOut
+                };
+                src.vertices.extend((0..=n).map(|i| LoftVertexSource {
+                    section: r as u32,
+                    spoke: Some((i % n) as u32),
+                    seam_copy: i == n,
+                    role,
+                }));
+            }
             let row = normals.next().expect("checked side row count");
             for i in 0..=n {
                 let index = i % n;
@@ -187,10 +271,15 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
         }
     }
     if let Some(c) = start {
-        c.append(&mut mesh, sections[0].positions, true);
+        c.append(&mut mesh, sections[0].positions, 0, sources.as_deref_mut());
     }
     if let Some(c) = end {
-        c.append(&mut mesh, sections[rows - 1].positions, false);
+        c.append(
+            &mut mesh,
+            sections[rows - 1].positions,
+            (rows - 1) as u32,
+            sources,
+        );
     }
     if opts.flip_winding {
         for tri in mesh.indices.as_chunks_mut::<3>().0 {
@@ -375,7 +464,34 @@ fn cap(ring: &[Vec3], r: usize) -> Result<Cap, Error> {
 }
 
 impl Cap {
-    fn append(&self, mesh: &mut MeshData, ring: &[Vec3], start: bool) {
+    fn append(
+        &self,
+        mesh: &mut MeshData,
+        ring: &[Vec3],
+        section: u32,
+        sources: Option<&mut LoftProvenance>,
+    ) {
+        let start = section == 0;
+        if let Some(src) = sources {
+            let (center, rim) = if start {
+                (LoftVertexRole::CapStartCenter, LoftVertexRole::CapStartRim)
+            } else {
+                (LoftVertexRole::CapEndCenter, LoftVertexRole::CapEndRim)
+            };
+            src.vertices.push(LoftVertexSource {
+                section,
+                spoke: None,
+                seam_copy: false,
+                role: center,
+            });
+            src.vertices
+                .extend((0..ring.len()).map(|i| LoftVertexSource {
+                    section,
+                    spoke: Some(i as u32),
+                    seam_copy: false,
+                    role: rim,
+                }));
+        }
         let normal = self
             .normal
             .map(|x| if start { -x as f32 } else { x as f32 });

@@ -1,0 +1,907 @@
+//! Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` + unified post-FX
+//! pipeline (`bloom` pyramid, reconstructed `depth_fog`, `outline`, `exposure`, and
+//! `Aces` / `Reinhard` / `AgX` tone mapping) shared by `render()`, `render_to_view()`,
+//! and `MultiviewCapture`.
+use super::*;
+use crate::ir::{PostFxConfig, TonemapMode};
+
+/// Capability probe for the opt-in linear HDR + sampleable depth path.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HdrCaps {
+    pub(super) supported: bool,
+    pub(super) filterable_hdr: bool,
+    pub(super) reason: &'static str,
+}
+
+impl HdrCaps {
+    /// Probes capabilities from both adapter format features and guaranteed WebGPU
+    /// features (used by [`Renderer::new`]).
+    pub(super) fn from_adapter_and_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+        let base = Self::from_device(device);
+        if !base.supported {
+            return base;
+        }
+        let hdr_f = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        let depth_f = adapter.get_texture_format_features(wgpu::TextureFormat::Depth32Float);
+        let adapter_caps = Self::evaluate(hdr_f, depth_f);
+        if !adapter_caps.supported {
+            return adapter_caps;
+        }
+        Self {
+            supported: true,
+            filterable_hdr: base.filterable_hdr && adapter_caps.filterable_hdr,
+            reason: "",
+        }
+    }
+
+    /// Probes capabilities from device limits and guaranteed format features
+    /// (used by [`Renderer::from_device`], where the adapter is owned by the host).
+    pub(super) fn from_device(device: &wgpu::Device) -> Self {
+        let limits = device.limits();
+        if limits.max_color_attachments < 1 || limits.max_color_attachment_bytes_per_sample < 8 {
+            return Self {
+                supported: false,
+                filterable_hdr: false,
+                reason: "device color attachment limits cannot host an Rgba16Float (8 B/sample) target",
+            };
+        }
+        if limits.max_bind_groups < 3
+            || limits.max_sampled_textures_per_shader_stage < 3
+            || limits.max_samplers_per_shader_stage < 1
+        {
+            return Self {
+                supported: false,
+                filterable_hdr: false,
+                reason: "device bind-group or texture limits are insufficient for HDR composite",
+            };
+        }
+        let features = device.features();
+        let hdr_f = wgpu::TextureFormat::Rgba16Float.guaranteed_format_features(features);
+        let depth_f = wgpu::TextureFormat::Depth32Float.guaranteed_format_features(features);
+        Self::evaluate(hdr_f, depth_f)
+    }
+
+    fn evaluate(hdr_f: wgpu::TextureFormatFeatures, depth_f: wgpu::TextureFormatFeatures) -> Self {
+        let hdr_need = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST;
+        let depth_need =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if !hdr_f.allowed_usages.contains(hdr_need)
+            || !hdr_f
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+        {
+            return Self {
+                supported: false,
+                filterable_hdr: false,
+                reason: "Rgba16Float lacks RENDER_ATTACHMENT, TEXTURE_BINDING, COPY_DST, or BLENDABLE support",
+            };
+        }
+        if !depth_f.allowed_usages.contains(depth_need) {
+            return Self {
+                supported: false,
+                filterable_hdr: false,
+                reason: "Depth32Float lacks RENDER_ATTACHMENT or TEXTURE_BINDING support",
+            };
+        }
+        let filterable_hdr = hdr_f
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        Self {
+            supported: true,
+            filterable_hdr,
+            reason: "",
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct PostFxUniformsGpu {
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_fwd: [f32; 4],
+    fog_color_density: [f32; 4],
+    outline_color_strength: [f32; 4],
+    params0: [f32; 4],
+    params1: [f32; 4],
+    flags: [f32; 4],
+    ao_params: [f32; 4],
+    ssgi_params: [f32; 4],
+    dof_params: [f32; 4],
+    aa_params: [f32; 4],
+    tint_key: [f32; 4],
+}
+
+/// Lazily initialized HDR render targets, bloom pyramid, and post-FX pipelines.
+pub(super) struct HdrState {
+    pub(super) hdr_sky_pipeline: wgpu::RenderPipeline,
+    pub(super) hdr_opaque_pipeline: wgpu::RenderPipeline,
+    pub(super) hdr_translucent_pipeline: wgpu::RenderPipeline,
+    bloom_bgl: wgpu::BindGroupLayout,
+    composite_bgl: wgpu::BindGroupLayout,
+    bloom_extract_pipeline: wgpu::RenderPipeline,
+    bloom_downsample_pipeline: wgpu::RenderPipeline,
+    bloom_upsample_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    black_fallback: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    pub(super) scene_hdr_view: wgpu::TextureView,
+    pub(super) scene_depth_view: wgpu::TextureView,
+    bloom_mips: Vec<wgpu::TextureView>,
+    bloom_requested_levels: u8,
+}
+
+impl HdrState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+        filterable_hdr: bool,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+            ],
+        };
+        let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-hdr-sky-layout"),
+            bind_group_layouts: &[Some(frame_bgl)],
+            immediate_size: 0,
+        });
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-hdr-main-layout"),
+            bind_group_layouts: &[Some(frame_bgl), Some(shadow_bgl), Some(material_bgl)],
+            immediate_size: 0,
+        });
+
+        let hdr_sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-hdr-sky-pipeline"),
+            layout: Some(&sky_pl),
+            vertex: wgpu::VertexState {
+                module: scene_shader,
+                entry_point: Some("vs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: scene_shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let hdr_opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-hdr-opaque-pipeline"),
+            layout: Some(&main_pl),
+            vertex: wgpu::VertexState {
+                module: scene_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: scene_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let hdr_translucent_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scrim-hdr-translucent-pipeline"),
+                layout: Some(&main_pl),
+                vertex: wgpu::VertexState {
+                    module: scene_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(vertex_layout)],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: scene_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: hdr_format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scrim-post-fx-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../post_fx.wgsl").into()),
+        });
+
+        let sample_type = wgpu::TextureSampleType::Float {
+            filterable: filterable_hdr,
+        };
+        let sampler_binding = if filterable_hdr {
+            wgpu::SamplerBindingType::Filtering
+        } else {
+            wgpu::SamplerBindingType::NonFiltering
+        };
+        let filter_mode = if filterable_hdr {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        };
+
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let sampler_entry = wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(sampler_binding),
+            count: None,
+        };
+
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scrim-bloom-bgl"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                sampler_entry,
+            ],
+        });
+
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scrim-composite-bgl"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                sampler_entry,
+            ],
+        });
+
+        let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-bloom-layout"),
+            bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
+        let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-composite-layout"),
+            bind_group_layouts: &[Some(&composite_bgl)],
+            immediate_size: 0,
+        });
+
+        let make_fullscreen_pipeline =
+            |label: &str,
+             layout: &wgpu::PipelineLayout,
+             entry_point: &str,
+             format: wgpu::TextureFormat,
+             blend: wgpu::BlendState| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &post_shader,
+                        entry_point: Some("vs_fullscreen"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        ..wgpu::PrimitiveState::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &post_shader,
+                        entry_point: Some(entry_point),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+
+        let bloom_extract_pipeline = make_fullscreen_pipeline(
+            "scrim-bloom-extract",
+            &bloom_pl,
+            "fs_bloom_extract",
+            hdr_format,
+            wgpu::BlendState::REPLACE,
+        );
+        let bloom_downsample_pipeline = make_fullscreen_pipeline(
+            "scrim-bloom-downsample",
+            &bloom_pl,
+            "fs_bloom_downsample",
+            hdr_format,
+            wgpu::BlendState::REPLACE,
+        );
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let bloom_upsample_pipeline = make_fullscreen_pipeline(
+            "scrim-bloom-upsample",
+            &bloom_pl,
+            "fs_bloom_upsample",
+            hdr_format,
+            additive_blend,
+        );
+        let composite_pipeline = make_fullscreen_pipeline(
+            "scrim-post-composite",
+            &composite_pl,
+            "fs_composite",
+            target_format,
+            wgpu::BlendState::REPLACE,
+        );
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scrim-post-fx-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter_mode,
+            min_filter: filter_mode,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-post-fx-uniforms"),
+            size: size_of::<PostFxUniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let black_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrim-post-fx-black-fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            black_tex.as_image_copy(),
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let black_fallback = black_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scene_hdr_view = make_hdr_target(device, width, height, "scrim-scene-hdr");
+        let scene_depth_view = make_sampleable_depth(device, width, height);
+
+        Self {
+            hdr_sky_pipeline,
+            hdr_opaque_pipeline,
+            hdr_translucent_pipeline,
+            bloom_bgl,
+            composite_bgl,
+            bloom_extract_pipeline,
+            bloom_downsample_pipeline,
+            bloom_upsample_pipeline,
+            composite_pipeline,
+            sampler,
+            uniform_buf,
+            black_fallback,
+            width,
+            height,
+            scene_hdr_view,
+            scene_depth_view,
+            bloom_mips: Vec::new(),
+            bloom_requested_levels: 0,
+        }
+    }
+
+    pub(super) fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        post_fx: &PostFxConfig,
+    ) {
+        let size_changed = self.width != width || self.height != height;
+        if size_changed {
+            self.width = width;
+            self.height = height;
+            self.scene_hdr_view = make_hdr_target(device, width, height, "scrim-scene-hdr");
+            self.scene_depth_view = make_sampleable_depth(device, width, height);
+            self.bloom_mips.clear();
+            self.bloom_requested_levels = 0;
+        }
+        let need_bloom = post_fx.bloom.enabled && post_fx.bloom.intensity > 0.0;
+        if need_bloom {
+            if self.bloom_mips.is_empty() || self.bloom_requested_levels != post_fx.bloom.mip_levels
+            {
+                self.bloom_mips = build_bloom_mips(device, width, height, post_fx.bloom.mip_levels);
+                self.bloom_requested_levels = post_fx.bloom.mip_levels;
+            }
+        } else if !self.bloom_mips.is_empty() {
+            self.bloom_mips.clear();
+            self.bloom_requested_levels = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_post_passes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        label_passes: bool,
+        frame: &Frame,
+        camera: &Camera,
+        frame_uniforms: &FrameUniformsGpu,
+        target_format: wgpu::TextureFormat,
+        dst_view: &wgpu::TextureView,
+    ) {
+        let p = &frame.post_fx;
+        let bloom_active =
+            p.bloom.enabled && p.bloom.intensity > 0.0 && !self.bloom_mips.is_empty();
+        let tonemap_id = match p.tonemap {
+            TonemapMode::Aces => 0.0,
+            TonemapMode::Reinhard => 1.0,
+            TonemapMode::AgX => 2.0,
+        };
+        let uniforms = PostFxUniformsGpu {
+            cam_right: frame_uniforms.cam_right,
+            cam_up: frame_uniforms.cam_up,
+            cam_fwd: frame_uniforms.cam_fwd,
+            fog_color_density: [
+                frame.environment.fog_color[0],
+                frame.environment.fog_color[1],
+                frame.environment.fog_color[2],
+                frame.environment.fog_density,
+            ],
+            outline_color_strength: [
+                p.outline.color[0],
+                p.outline.color[1],
+                p.outline.color[2],
+                p.outline.strength,
+            ],
+            params0: [p.exposure, camera.near, camera.far, tonemap_id],
+            params1: [
+                p.bloom.threshold,
+                p.bloom.soft_knee,
+                p.bloom.intensity,
+                p.outline.depth_threshold,
+            ],
+            flags: [
+                f32::from(p.depth_fog),
+                f32::from(bloom_active),
+                f32::from(p.outline.enabled),
+                f32::from(target_format.has_srgb_suffix()),
+            ],
+            ao_params: [
+                p.contact_ao.radius_px,
+                p.contact_ao.world_radius,
+                p.contact_ao.bias,
+                p.contact_ao.strength,
+            ],
+            ssgi_params: [
+                p.ssgi.radius_px,
+                p.ssgi.intensity,
+                p.ssgi.depth_falloff,
+                f32::from(p.ssgi.enabled),
+            ],
+            dof_params: [
+                p.dof.focus_dist,
+                p.dof.focus_range,
+                p.dof.max_blur_px,
+                f32::from(p.dof.enabled),
+            ],
+            aa_params: [
+                p.spatial_aa.strength,
+                p.spatial_aa.edge_threshold,
+                f32::from(p.spatial_aa.enabled),
+                f32::from(p.dither),
+            ],
+            tint_key: [
+                p.tint_key[0],
+                p.tint_key[1],
+                p.tint_key[2],
+                f32::from(p.contact_ao.enabled),
+            ],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // Optional Pass 2: Bloom extract -> downsample pyramid -> additive upsample pyramid.
+        if bloom_active {
+            // Pass 2a: Extract bright HDR into mip[0].
+            let extract_bg = self.make_bloom_bg(device, &self.scene_hdr_view);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: label_passes.then_some("scrim-bloom-extract-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.bloom_mips[0],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.bloom_extract_pipeline);
+                pass.set_bind_group(0, &extract_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Pass 2b: Progressive downsample mip[i-1] -> mip[i].
+            for i in 1..self.bloom_mips.len() {
+                let bg = self.make_bloom_bg(device, &self.bloom_mips[i - 1]);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: label_passes.then_some("scrim-bloom-downsample-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.bloom_mips[i],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.bloom_downsample_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Pass 2c: Additive tent upsample mip[i] -> mip[i-1].
+            for i in (1..self.bloom_mips.len()).rev() {
+                let bg = self.make_bloom_bg(device, &self.bloom_mips[i]);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: label_passes.then_some("scrim-bloom-upsample-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.bloom_mips[i - 1],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.bloom_upsample_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        // Pass 3: Final composite into destination color target (capture or host surface).
+        let bloom_view = if bloom_active {
+            &self.bloom_mips[0]
+        } else {
+            &self.black_fallback
+        };
+        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-composite-bg"),
+            layout: &self.composite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(bloom_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: label_passes.then_some("scrim-post-composite-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &composite_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn make_bloom_bg(
+        &self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-bloom-bg"),
+            layout: &self.bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn target_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bloom_mip_sizes(&self) -> Vec<(u32, u32)> {
+        self.bloom_mips
+            .iter()
+            .map(|view| {
+                let tex = view.texture();
+                (tex.width(), tex.height())
+            })
+            .collect()
+    }
+}
+
+fn make_hdr_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_sampleable_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scrim-hdr-depth-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn build_bloom_mips(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    mip_levels: u8,
+) -> Vec<wgpu::TextureView> {
+    let mut mips = Vec::with_capacity(usize::from(mip_levels));
+    let mut w = (width / 2).max(1);
+    let mut h = (height / 2).max(1);
+    for level in 0..mip_levels {
+        mips.push(make_hdr_target(
+            device,
+            w,
+            h,
+            &format!("scrim-bloom-mip-{level}"),
+        ));
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    mips
+}

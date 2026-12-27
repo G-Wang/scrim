@@ -10,7 +10,7 @@ use crate::ctx::Ctx;
 use crate::events::{EventCursor, MAX_EVENT_TIME_S, Sent, Tail};
 use crate::reflect::{Field, Reflect};
 use crate::schedule::{Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve};
-use crate::time::Timing;
+use crate::time::{StopWatch, Timing};
 use crate::world::{Entity, Kind, LoadFn, SaveFn, World, validate_scoped_name};
 use crate::{Error, Value};
 use scrim_math::hash::Fnv1a64;
@@ -19,19 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Instant;
-
-// Bare WebAssembly has no host clock and Instant::now() panics. Only skip
-// profiling, never the work it measures. WASI and native targets keep timing.
-const HAS_CLOCK: bool = !cfg!(all(target_family = "wasm", target_os = "unknown"));
-
-fn profile_start() -> Option<Instant> {
-    HAS_CLOCK.then(Instant::now)
-}
-
-fn profile_ms(start: Option<Instant>) -> f64 {
-    start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
-}
 
 /// Threshold (in encoded bytes) at which a reflected resource written every
 /// tick emits a `W-BIG-REFLECTED-WRITE` diagnostic in [`Sim::write_costs`].
@@ -876,7 +863,7 @@ impl Sim {
         }
         let sys = &self.systems[self.resolved.tick[k]];
         let st = &mut self.states[k];
-        let t0 = profile_start();
+        let t0 = StopWatch::start();
         let mut ctx = Ctx {
             world: &self.world,
             name: &sys.name,
@@ -906,16 +893,16 @@ impl Sim {
         for cmd in deferred {
             cmd(&mut self.world).map_err(|e| in_system(e, &sys.name, self.tick))?;
         }
-        let ms = profile_ms(t0);
+        let ms = t0.elapsed_ms();
 
         let mut check_deltas = Vec::new();
         if self.range_checks {
             let writes = &self.resolved.access[k].writes;
             check_deltas.reserve(writes.len());
             for &w in writes {
-                let c0 = profile_start();
+                let c0 = StopWatch::start();
                 let bad = self.world.store_out_of_range(w, run)?;
-                check_deltas.push(profile_ms(c0));
+                check_deltas.push(c0.elapsed_ms());
                 if let Some(bad) = bad {
                     return Err(in_system(
                         Error::range(format!("wrote {bad} (violates declared range in reflect!)")),

@@ -15,6 +15,9 @@ use crate::skeleton::{
 };
 use crate::types::{AnimSpringBone, MAX_ANIM_COORD};
 
+mod socket;
+pub use socket::{SocketIkResult, SocketIkTarget, WristTwistLimit, solve_two_bone_socket_ik};
+
 /// Exact post-solve metrics returned by [`solve_two_bone_ik`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IkSolveResult {
@@ -24,11 +27,36 @@ pub struct IkSolveResult {
     pub stretch_error: f32,
 }
 
+// Standalone callers supply both buffers. Checking just the bone index
+// against the rig does not make it safe to index either pose.
+fn check_poses(
+    solver: &str,
+    skeleton: &Skeleton,
+    local: &LocalPose,
+    model: &ModelPose,
+) -> Result<(), Error> {
+    let n = skeleton.bone_count();
+    if local.bones.len() != n || model.bones.len() != n {
+        return Err(anim_err(format!(
+            "{solver}: expected {n} bones in each pose for skeleton `{}`, got local={}, model={}. \
+             Start with Skeleton::bind_local_pose and call Skeleton::eval_model_pose before solving.",
+            skeleton.name(),
+            local.bones.len(),
+            model.bones.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Solves clean-room analytical 2-bone IK on `root -> mid -> end_bone_idx` using the exact
 /// law of cosines in the bend plane spanned by `target_model - p_root` and `pole_model`.
 ///
 /// When `max_stretch == 1.0`, only local bone rotations are modified so bone lengths are
 /// strictly conserved (`stretch_error ~ 0.0`). Re-evaluates `model` after updating `local`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_two_bone_ik(
     skeleton: &Skeleton,
@@ -40,6 +68,35 @@ pub fn solve_two_bone_ik(
     weight: f32,
     max_stretch: f32,
 ) -> Result<IkSolveResult, Error> {
+    solve_point(
+        skeleton,
+        local,
+        model,
+        end_bone_idx,
+        target_model,
+        pole_model,
+        weight,
+        max_stretch,
+        1e-4,
+    )
+    .map(|(report, _)| report)
+}
+
+// Also return the unweighted, reach-clamped point. Socket refinement must
+// distinguish a reach shortfall from a deliberately partial pose blend.
+#[allow(clippy::too_many_arguments)]
+fn solve_point(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target_model: Vec3,
+    pole_model: Vec3,
+    weight: f32,
+    max_stretch: f32,
+    inset: f32,
+) -> Result<(IkSolveResult, Vec3), Error> {
+    check_poses("solve_two_bone_ik", skeleton, local, model)?;
     let bones = skeleton.bones();
     if end_bone_idx >= bones.len() {
         return Err(anim_err(format!(
@@ -77,10 +134,13 @@ pub fn solve_two_bone_ik(
 
     let w = dmath::clamp(weight, 0.0, 1.0);
     if w <= 0.0 {
-        return Ok(IkSolveResult {
-            target_error: vec3_len(p_end - target_model),
-            stretch_error: 0.0,
-        });
+        return Ok((
+            IkSolveResult {
+                target_error: vec3_len(p_end - target_model),
+                stretch_error: 0.0,
+            },
+            p_end,
+        ));
     }
 
     let to_target = target_model - p_root;
@@ -89,15 +149,19 @@ pub fn solve_two_bone_ik(
         .or_else(|| try_normalize_vec3(p_end - p_root))
         .unwrap_or(Vec3::NEG_Y);
 
-    let min_reach = (len_a - len_b).abs() + 1e-4;
-    let max_rigid = dmath::max(min_reach, (len_a + len_b) - 1e-4);
+    let min_reach = (len_a - len_b).abs() + inset;
+    let max_rigid = dmath::max(min_reach, (len_a + len_b) - inset);
 
     let (len_a_eff, len_b_eff, reach_d, stretch_factor) =
         if max_stretch > 1.0 + 1e-6 && raw_dist > max_rigid {
             let sf = dmath::clamp(raw_dist / (len_a + len_b), 1.0, max_stretch);
             let la = len_a * sf;
             let lb = len_b * sf;
-            let d = dmath::clamp(raw_dist, min_reach, dmath::max(min_reach, (la + lb) - 1e-4));
+            let d = dmath::clamp(
+                raw_dist,
+                min_reach,
+                dmath::max(min_reach, (la + lb) - inset),
+            );
             (la, lb, d, sf)
         } else {
             let d = dmath::clamp(raw_dist, min_reach, max_rigid);
@@ -115,12 +179,37 @@ pub fn solve_two_bone_ik(
 
     // Orthonormal pole direction perpendicular to `dir`, with deterministic fallbacks.
     let raw_pole = pole_model - p_root;
-    let proj_pole = raw_pole - dir * vec3_dot(raw_pole, dir);
-    let pole_perp = try_normalize_vec3(proj_pole)
-        .or_else(|| {
-            let cur_bend = p_mid - p_root;
-            try_normalize_vec3(cur_bend - dir * vec3_dot(cur_bend, dir))
-        })
+    // A distant collinear pole can leave an above-threshold f32
+    // cancellation residual pointing *along* the reach. Only normalize
+    // a usable bend direction. Preserve well-conditioned pose bits.
+    let perpendicular = |v: Vec3| {
+        // Standalone callers can supply finite poles whose squares
+        // overflow f32. Scale only that tail of the range, before the
+        // cross and dot products too. At 1024 the relative test below
+        // still dominates try_normalize_vec3's absolute cutoff.
+        if !v.is_finite() {
+            return None;
+        }
+        let peak = dmath::max(v.x.abs(), dmath::max(v.y.abs(), v.z.abs()));
+        let v = if peak > 1e18 { v / (peak / 1024.) } else { v };
+        // Roundoff at the scale of the pole cannot define a bend plane.
+        // Decide this before the fast path, even for an orthogonal residual.
+        let cross = vec3_cross(dir, v);
+        if vec3_len(cross) <= 4.0 * f32::EPSILON * vec3_len(v) {
+            return None;
+        }
+        let projection = v - dir * vec3_dot(v, dir);
+        if let Some(unit) = try_normalize_vec3(projection)
+            && vec3_dot(unit, dir).abs() <= 1e-5
+        {
+            return Some(unit);
+        }
+        // Resolving a nearly parallel vector with a second projection
+        // can amplify the same residual. Use the plane normal instead.
+        try_normalize_vec3(vec3_cross(cross, dir))
+    };
+    let pole_perp = perpendicular(raw_pole)
+        .or_else(|| perpendicular(p_mid - p_root))
         .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::Y)))
         .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::X)))
         .unwrap_or(Vec3::Z);
@@ -174,15 +263,22 @@ pub fn solve_two_bone_ik(
     let stretch_error =
         (vec3_len(f_mid - f_root) - len_a).abs() + (vec3_len(f_end - f_mid) - len_b).abs();
 
-    Ok(IkSolveResult {
-        target_error,
-        stretch_error,
-    })
+    Ok((
+        IkSolveResult {
+            target_error,
+            stretch_error,
+        },
+        solved_end,
+    ))
 }
 
 /// Applies a clean-room clamped yaw/pitch look-at constraint to `bone_idx`, rotating the bone
 /// relative to its animated orientation within `[-max_yaw_deg, max_yaw_deg]` and
 /// `[-max_pitch_deg, max_pitch_deg]`, then refreshes `model`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_look_at(
     skeleton: &Skeleton,
@@ -196,6 +292,7 @@ pub fn solve_look_at(
     max_pitch_deg: f32,
     weight: f32,
 ) -> Result<(), Error> {
+    check_poses("solve_look_at", skeleton, local, model)?;
     let bones = skeleton.bones();
     if bone_idx >= bones.len() {
         return Err(anim_err(format!(
@@ -250,6 +347,10 @@ pub fn solve_look_at(
 
 /// Steps a deterministic fixed-substep secondary-motion spring bone and applies its
 /// cone-clamped swing rotation to `bone_idx`, refreshing `model`.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local`
+/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
+/// bone counts return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn step_spring_bone(
     skeleton: &Skeleton,
@@ -262,6 +363,7 @@ pub fn step_spring_bone(
     dt: f32,
     substeps: u32,
 ) -> Result<(), Error> {
+    check_poses("step_spring_bone", skeleton, local, model)?;
     let bones = skeleton.bones();
     if bone_idx >= bones.len() {
         return Err(anim_err(format!(

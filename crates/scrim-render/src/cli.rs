@@ -540,6 +540,10 @@ fn clip_geometry(mut frame: Frame) -> Frame {
         frame.textures.clear();
         for inst in &mut frame.instances {
             inst.material.base_color_texture = None;
+            inst.material.normal_texture = None;
+            inst.material.metallic_roughness_texture = None;
+            inst.material.emissive_texture = None;
+            inst.material.micro_detail_texture = None;
         }
     }
     frame
@@ -1153,22 +1157,35 @@ mod tests {
         use crate::{Instance, Material, Primitive, TextureData};
         use std::sync::Arc;
         let pixels: Arc<[u8]> = Arc::from([15, 43, 88, 255]);
+        let normal_px: Arc<[u8]> = Arc::from([128, 128, 255, 255]);
         let alive = Arc::downgrade(&pixels);
+        let alive_normal = Arc::downgrade(&normal_px);
         let mut frame = Frame::default();
         frame
             .textures
             .insert(5, TextureData::from_rgba_srgb(1, 1, pixels).unwrap());
+        frame
+            .textures
+            .insert(6, TextureData::from_rgba_linear(1, 1, normal_px).unwrap());
         frame.instances.push(Instance::new(
             1,
             "tile",
             Primitive::cube(1., 1., 1.),
             scrim_core::glam::Vec3::ZERO,
-            Material::default().with_base_color_texture(5, [1.; 2], [0.; 2]),
+            Material::default()
+                .with_base_color_texture(5, [1.; 2], [0.; 2])
+                .with_normal_texture(6, 1.0)
+                .with_metallic_roughness_texture(6)
+                .with_emissive_texture(5, [1.0, 1.0, 1.0]),
         ));
         let geometry = frame.project_instances(64, 64).unwrap();
         assert!(alive.upgrade().is_some());
+        assert!(alive_normal.upgrade().is_some());
         let held = clip_geometry(frame);
+        assert!(held.textures.is_empty());
+        assert!(!held.instances[0].material.has_any_texture());
         assert!(alive.upgrade().is_none());
+        assert!(alive_normal.upgrade().is_none());
         assert_eq!(held.project_instances(64, 64).unwrap(), geometry);
     }
 

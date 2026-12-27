@@ -516,6 +516,19 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m6::ui_layout_focus_raster_and_snapshot".to_string(),
         case_m6_ui_layout_focus_raster_and_snapshot(),
     );
+    cases.insert(
+        "m7::pbr_material_ir_hash".to_string(),
+        case_m7_pbr_material_ir_hash(),
+    );
+    cases.insert("m7::post_fx_ir_hash".to_string(), case_m7_post_fx_ir_hash());
+    cases.insert(
+        "m7::sss_lut_and_postfx_quality_hash".to_string(),
+        case_m7_sss_lut_and_postfx_quality_hash(),
+    );
+    cases.insert(
+        "m8::anim_retarget_adapter_hash".to_string(),
+        case_m8_anim_retarget_adapter_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1818,6 +1831,7 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
                     Material::emissive(0.25, 0.85, 1.0, 1.5),
                 ),
             ],
+            post_fx: Default::default(),
         };
 
         let ir_hex = frame.ir_hash().expect("ir_hash");
@@ -1915,6 +1929,292 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
     h.write_u32(sheet.height());
     h.write_bytes(sheet.rgba());
 
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 extended PBR material channels (`TextureColorSpace::Srgb`
+/// & `Linear`, normal/metallic-roughness/emissive maps, `alpha_cutoff`), JSON serde
+/// round-trip parity, `ir_hash()` stability, and `to_inspect_json` projection.
+fn case_m7_pbr_material_ir_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{Frame, Instance, Material, Primitive, TextureData};
+
+    let mut h = Fnv1a64::new();
+    let mut frame = Frame {
+        tick: 12,
+        elapsed_s: 0.2,
+        ..Default::default()
+    };
+    frame.textures.insert(
+        10,
+        TextureData::from_rgba_srgb(
+            2,
+            2,
+            [
+                220, 180, 140, 255, 200, 160, 120, 255, 180, 140, 100, 0, 240, 200, 160, 255,
+            ],
+        )
+        .expect("srgb base texture"),
+    );
+    frame.textures.insert(
+        20,
+        TextureData::from_rgba_linear(2, 1, [200, 140, 230, 255, 60, 128, 220, 255])
+            .expect("linear normal texture"),
+    );
+    frame.textures.insert(
+        30,
+        TextureData::from_rgba_linear(1, 2, [0, 180, 40, 255, 0, 64, 240, 255])
+            .expect("linear metallic-roughness texture"),
+    );
+    frame.textures.insert(
+        40,
+        TextureData::from_rgba_srgb(1, 1, [255, 190, 64, 255]).expect("srgb emissive texture"),
+    );
+
+    let full_mat = Material::matte(1.0, 1.0, 1.0, 0.85)
+        .with_base_color_texture(10, [2.0, -1.0], [0.25, 1.0])
+        .with_normal_texture(20, 0.75)
+        .with_metallic_roughness_texture(30)
+        .with_emissive_texture(40, [1.5, 1.0, 0.5])
+        .with_alpha_cutoff(0.5);
+    frame.instances.push(Instance::new(
+        1,
+        "pbr_panel",
+        Primitive::plane(2.0, 2.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        full_mat,
+    ));
+    frame.instances.push(Instance::new(
+        2,
+        "pbr_pillar",
+        Primitive::cube(0.5, 1.2, 0.5),
+        Vec3::new(1.5, 1.2, -1.0),
+        Material::metal(0.8, 0.85, 0.9, 0.35)
+            .with_normal_texture(20, 1.25)
+            .with_uv_transform([3.0, 3.0], [0.0, 0.5]),
+    ));
+
+    let ir_hex = frame.ir_hash().expect("pbr ir_hash");
+    let json_bytes = serde_json::to_vec(&frame).expect("pbr frame serde");
+    let round: Frame = serde_json::from_slice(&json_bytes).expect("pbr frame round-trip");
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().expect("round ir_hash"), ir_hex);
+
+    let inspect = frame.to_inspect_json(160, 90).expect("pbr to_inspect_json");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+    assert_eq!(inspect["texture_count"], 4);
+
+    h.write_str(&ir_hex);
+    h.write_u64(json_bytes.len() as u64);
+    for inst in &frame.instances {
+        h.write_u64(inst.id);
+        h.write_f32(inst.material.normal_scale);
+        if let Some(c) = inst.material.alpha_cutoff {
+            h.write_f32(c);
+        }
+    }
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 opt-in HDR + post-FX Render IR (`PostFxConfig`,
+/// `BloomConfig`, `OutlineConfig`, `TonemapMode::{Aces, Reinhard, AgX}`), legacy
+/// default-JSON backward compatibility, `ir_hash()` stability, and `to_inspect_json`.
+fn case_m7_post_fx_ir_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        BloomConfig, Frame, Instance, Material, OutlineConfig, PostFxConfig, Primitive, TonemapMode,
+    };
+
+    let mut h = Fnv1a64::new();
+    let base = Frame {
+        tick: 24,
+        elapsed_s: 0.4,
+        instances: vec![
+            Instance::new(
+                1,
+                "floor",
+                Primitive::plane(8.0, 8.0),
+                Vec3::ZERO,
+                Material::matte(0.3, 0.35, 0.4, 0.8),
+            ),
+            Instance::new(
+                2,
+                "beacon",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::new(0.0, 0.5, 0.0),
+                Material::emissive(0.95, 0.45, 0.15, 6.0),
+            ),
+        ],
+        ..Default::default()
+    };
+
+    // Default PostFxConfig must omit `post_fx` on the wire and round-trip identically.
+    let default_hash = base.ir_hash().expect("default post_fx ir_hash");
+    let legacy_val = serde_json::to_value(&base).expect("base json");
+    assert!(
+        !legacy_val
+            .as_object()
+            .expect("json obj")
+            .contains_key("post_fx")
+    );
+    let legacy_decoded: Frame = serde_json::from_value(legacy_val).expect("legacy decode");
+    assert_eq!(legacy_decoded.ir_hash().expect("legacy hash"), default_hash);
+    h.write_str(&default_hash);
+
+    for (idx, mode) in [TonemapMode::Aces, TonemapMode::Reinhard, TonemapMode::AgX]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = base.clone();
+        frame.post_fx = PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: mode,
+            exposure: 0.75 + (idx as f32) * 0.5,
+            depth_fog: idx % 2 == 0,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 1.0 + (idx as f32) * 0.25,
+                soft_knee: 0.5,
+                intensity: 0.35,
+                mip_levels: (3 + idx) as u8,
+            },
+            outline: OutlineConfig {
+                enabled: idx != 1,
+                color: [0.05, 0.08, 0.12],
+                strength: 0.8,
+                depth_threshold: 0.08,
+            },
+            ..PostFxConfig::default()
+        };
+        let ir_hex = frame.ir_hash().expect("post_fx ir_hash");
+        let bytes = serde_json::to_vec(&frame).expect("post_fx serde");
+        let round: Frame = serde_json::from_slice(&bytes).expect("post_fx round-trip");
+        assert_eq!(round, frame);
+        assert_eq!(round.ir_hash().expect("round ir_hash"), ir_hex);
+
+        let inspect = frame.to_inspect_json(160, 90).expect("post_fx inspect");
+        assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+        assert_eq!(inspect["post_fx"]["hdr_pipeline"], true);
+
+        h.write_str(&ir_hex);
+        h.write_u64(bytes.len() as u64);
+    }
+
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 PR 4a bit-exact Penner/d'Eon skin SSS LUT baking
+/// (`build_sss_lut_rgba16f`, `eval_sss_delta`, `sss_lut_hash`), surface extensions
+/// (`sss_strength`, `sss_curvature`, `fuzz_color`, `fuzz_strength`, `micro_detail_*`),
+/// and quality Post-FX extensions (`contact_ao`, `ssgi`, `dof`, `spatial_aa`,
+/// `tint_key`, `dither`) across serde round-trip, `ir_hash()`, and `to_inspect_json`.
+fn case_m7_sss_lut_and_postfx_quality_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        ContactAoConfig, DofConfig, Frame, Instance, Material, PostFxConfig, Primitive,
+        SpatialAaConfig, SsgiConfig, TextureData, TonemapMode, build_sss_lut_rgba16f,
+        eval_sss_delta, sss_lut_hash,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Cross-architecture bit-exact Penner/d'Eon 6-Gaussian skin SSS LUT bake.
+    let lut_bytes = build_sss_lut_rgba16f();
+    let lut_digest = sss_lut_hash();
+    h.write_u64(lut_bytes.len() as u64);
+    h.write_str(&lut_digest);
+    for curv in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        for nl in [-0.5_f32, -0.1, 0.0, 0.1, 0.5, 1.0] {
+            let delta = eval_sss_delta(nl, curv);
+            for ch in delta {
+                h.write_f32(ch);
+            }
+        }
+    }
+
+    // 2. Full PR 4a surface + post-FX quality Frame IR round-trip & inspection.
+    let mut micro_rgba = Vec::with_capacity(4 * 4 * 4);
+    for i in 0..16u8 {
+        micro_rgba.extend_from_slice(&[112 + i * 2, 144 - i * 2, 224, 255]);
+    }
+    let mut frame = Frame {
+        tick: 42,
+        elapsed_s: 0.7,
+        instances: vec![
+            Instance::new(
+                1,
+                "skin_head",
+                Primitive::Sphere {
+                    radius: 0.5,
+                    segments: 24,
+                    rings: 12,
+                },
+                Vec3::new(0.0, 1.6, 0.0),
+                Material::matte(0.84, 0.66, 0.56, 0.45)
+                    .with_sss(0.9, 0.7)
+                    .with_fuzz([0.96, 0.88, 0.82], 0.35)
+                    .with_micro_detail_texture(11, 24.0, 0.65),
+            ),
+            Instance::new(
+                2,
+                "floor",
+                Primitive::plane(8.0, 8.0),
+                Vec3::ZERO,
+                Material::matte(0.45, 0.45, 0.48, 0.8),
+            ),
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            exposure: 1.1,
+            depth_fog: true,
+            contact_ao: ContactAoConfig {
+                enabled: true,
+                radius_px: 14.0,
+                world_radius: 0.9,
+                bias: 0.02,
+                strength: 1.15,
+            },
+            ssgi: SsgiConfig {
+                enabled: true,
+                radius_px: 18.0,
+                intensity: 0.35,
+                depth_falloff: 1.25,
+            },
+            dof: DofConfig {
+                enabled: true,
+                focus_dist: 3.5,
+                focus_range: 4.5,
+                max_blur_px: 5.0,
+            },
+            spatial_aa: SpatialAaConfig {
+                enabled: true,
+                strength: 0.8,
+                edge_threshold: 0.1,
+            },
+            tint_key: [1.06, 1.0, 0.94],
+            dither: true,
+            ..PostFxConfig::default()
+        },
+        ..Default::default()
+    };
+    frame
+        .textures
+        .insert(11, TextureData::from_rgba_linear(4, 4, micro_rgba).unwrap());
+
+    let ir_hex = frame.ir_hash().expect("pr4a ir_hash");
+    let wire = serde_json::to_vec(&frame).expect("pr4a serde");
+    let round: Frame = serde_json::from_slice(&wire).expect("pr4a round-trip");
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().expect("pr4a round ir_hash"), ir_hex);
+
+    let inspect = frame.to_inspect_json(160, 90).expect("pr4a inspect");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+    assert_eq!(inspect["post_fx"]["dither"], true);
+    assert_eq!(inspect["post_fx"]["contact_ao"]["enabled"], true);
+
+    h.write_str(&ir_hex);
+    h.write_u64(wire.len() as u64);
     h.finish()
 }
 
@@ -3335,6 +3635,223 @@ fn case_m6_ui_layout_focus_raster_and_snapshot() -> u64 {
     h.finish()
 }
 
+/// M8.2a deterministic skeleton retargeting gate exercising `match_bone_names`,
+/// `RetargetAdapter` (T-pose Mixamo with rotated local bind axes -> relaxed `humanoid_biped`),
+/// proportional root translation scaling, `retarget_clip` (union + fixed-Hz + `strip_root_xz`),
+/// and `enforce_hemisphere_continuity`.
+fn case_m8_anim_retarget_adapter_hash() -> u64 {
+    use scrim_anim::{
+        AnimClip, AnimMarker, Bone, BoneMatchConfig, BoneTrack, Keyframe, RetargetAdapter,
+        RetargetClipConfig, RetargetConfig, Skeleton, Trs, enforce_hemisphere_continuity,
+        match_bone_names,
+    };
+    use scrim_math::glam::Quat;
+
+    let rot_bind = quat_mul(quat_from_rotation_y(0.7), quat_from_rotation_z(-0.4));
+    let inv_rot_bind = Quat::from_xyzw(-rot_bind.x, -rot_bind.y, -rot_bind.z, rot_bind.w);
+    let mixamo = Skeleton::new(
+        "m8_mixamo_src",
+        vec![
+            Bone::new(
+                "mixamorig:Hips",
+                None,
+                Trs::from_translation(Vec3::new(0.0, 1.05, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Spine",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.0, 0.24, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Chest",
+                Some(1),
+                Trs::from_translation(Vec3::new(0.0, 0.27, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Neck",
+                Some(2),
+                Trs::from_translation(Vec3::new(0.0, 0.18, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:Head",
+                Some(3),
+                Trs::from_translation(Vec3::new(0.0, 0.14, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftArm",
+                Some(2),
+                Trs::from_tr(Vec3::new(0.22, 0.10, 0.0), rot_bind),
+            ),
+            Bone::new(
+                "mixamorig:LeftForeArm",
+                Some(5),
+                Trs::from_translation(quat_rotate_vec3(inv_rot_bind, Vec3::new(0.32, 0.0, 0.0))),
+            ),
+            Bone::new(
+                "mixamorig:LeftHand",
+                Some(6),
+                Trs::from_translation(quat_rotate_vec3(inv_rot_bind, Vec3::new(0.28, 0.0, 0.0))),
+            ),
+            Bone::new(
+                "mixamorig:RightArm",
+                Some(2),
+                Trs::from_translation(Vec3::new(-0.22, 0.10, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightForeArm",
+                Some(8),
+                Trs::from_translation(Vec3::new(-0.32, 0.0, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightHand",
+                Some(9),
+                Trs::from_translation(Vec3::new(-0.28, 0.0, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftUpLeg",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.12, -0.06, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftLeg",
+                Some(11),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:LeftFoot",
+                Some(12),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightUpLeg",
+                Some(0),
+                Trs::from_translation(Vec3::new(-0.12, -0.06, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightLeg",
+                Some(14),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+            Bone::new(
+                "mixamorig:RightFoot",
+                Some(15),
+                Trs::from_translation(Vec3::new(0.0, -0.48, 0.0)),
+            ),
+        ],
+    )
+    .unwrap();
+    let biped = Skeleton::humanoid_biped("m8_biped_tgt");
+
+    let rep = match_bone_names(&mixamo, &biped, &BoneMatchConfig::default()).unwrap();
+    assert_eq!(rep.map.len(), 17);
+
+    let adapter = RetargetAdapter::new(
+        &mixamo,
+        &biped,
+        &RetargetConfig {
+            root_translation_bone: Some("pelvis".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let clip = AnimClip::new(
+        "m8_retarget_demo",
+        1.0,
+        Some("mixamorig:Hips".into()),
+        vec![
+            BoneTrack::new("mixamorig:Hips")
+                .with_translations(vec![
+                    Keyframe::new(0.0, Vec3::new(0.0, 1.05, 0.0)),
+                    Keyframe::new(0.5, Vec3::new(0.35, 1.25, 0.50)),
+                    Keyframe::new(1.0, Vec3::new(0.70, 1.05, 1.00)),
+                ])
+                .with_rotations(vec![
+                    Keyframe::new(0.0, quat_from_rotation_y(0.0)),
+                    Keyframe::new(0.5, quat_from_rotation_y(1.8)),
+                    Keyframe::new(1.0, quat_from_rotation_y(3.6)),
+                ]),
+            BoneTrack::new("mixamorig:LeftArm").with_rotations(vec![
+                Keyframe::new(0.0, rot_bind),
+                Keyframe::new(0.5, quat_mul(quat_from_axis_angle(Vec3::X, 0.85), rot_bind)),
+                Keyframe::new(1.0, quat_mul(quat_from_rotation_z(0.65), rot_bind)),
+            ]),
+            BoneTrack::new("mixamorig:LeftForeArm").with_rotations(vec![
+                Keyframe::new(0.0, Quat::IDENTITY),
+                Keyframe::new(0.5, quat_from_rotation_y(-0.9)),
+                Keyframe::new(1.0, Quat::IDENTITY),
+            ]),
+            BoneTrack::new("mixamorig:RightUpLeg").with_rotations(vec![
+                Keyframe::new(0.0, Quat::IDENTITY),
+                Keyframe::new(0.5, quat_from_rotation_x(-0.55)),
+                Keyframe::new(1.0, Quat::IDENTITY),
+            ]),
+        ],
+        vec![AnimMarker::new(0.5, "apex")],
+    )
+    .unwrap();
+
+    let out_clip = adapter
+        .retarget_clip(
+            &clip,
+            &RetargetClipConfig {
+                sample_hz: Some(24.0),
+                strip_root_xz: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut h = Fnv1a64::new();
+    for (&s, &t) in &rep.map {
+        h.write_u32(u32::from(s));
+        h.write_u32(u32::from(t));
+    }
+    h.write_f32(adapter.root_translation_scale());
+
+    let mut sample_local = biped.bind_local_pose();
+    let mut sample_model = scrim_anim::ModelPose::default();
+    let mut pelvis_rots = Vec::new();
+    for step in 0..=12u32 {
+        let time = (step as f32) / 12.0;
+        out_clip.sample_into(&biped, time, false, &mut sample_local);
+        biped.eval_model_pose(&sample_local, &mut sample_model);
+        for (l, m) in sample_local.bones.iter().zip(sample_model.bones.iter()) {
+            for v in [
+                l.translation.x,
+                l.translation.y,
+                l.translation.z,
+                l.rotation.x,
+                l.rotation.y,
+                l.rotation.z,
+                l.rotation.w,
+                m.translation.x,
+                m.translation.y,
+                m.translation.z,
+                m.rotation.x,
+                m.rotation.y,
+                m.rotation.z,
+                m.rotation.w,
+            ] {
+                h.write_f32(v);
+            }
+        }
+        let mut q = sample_local.bones[1].rotation;
+        if step % 2 == 1 {
+            q = Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        }
+        pelvis_rots.push(q);
+    }
+    enforce_hemisphere_continuity(&mut pelvis_rots).unwrap();
+    for q in pelvis_rots {
+        h.write_f32(q.x);
+        h.write_f32(q.y);
+        h.write_f32(q.z);
+        h.write_f32(q.w);
+    }
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -3598,7 +4115,23 @@ mod tests {
             report.cases.get("m6::ui_layout_focus_raster_and_snapshot"),
             Some(&0x708e_e719_d58b_5a06)
         );
-        assert_eq!(report.aggregate_hash, 0xe74a_671b_c123_ba61);
+        assert_eq!(
+            report.cases.get("m7::pbr_material_ir_hash"),
+            Some(&0x497e_65f4_614b_5237)
+        );
+        assert_eq!(
+            report.cases.get("m7::post_fx_ir_hash"),
+            Some(&0xc706_cfda_0341_8e2a)
+        );
+        assert_eq!(
+            report.cases.get("m7::sss_lut_and_postfx_quality_hash"),
+            Some(&0xd8f0_79d2_17a5_929e)
+        );
+        assert_eq!(
+            report.cases.get("m8::anim_retarget_adapter_hash"),
+            Some(&0x2fa6_5867_b97b_2c74)
+        );
+        assert_eq!(report.aggregate_hash, 0xe3cf_de77_9412_4147);
     }
 
     #[test]

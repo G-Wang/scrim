@@ -10,6 +10,43 @@
 use crate::reflect;
 use scrim_math::dmath;
 use scrim_math::hash::fnv64;
+use std::time::Instant;
+
+/// Whether the current target provides a monotonic host wall clock.
+///
+/// Bare `wasm32-unknown-unknown` has no host clock (`Instant::now()` panics),
+/// so [`StopWatch`] returns `0.0` ms there while native and WASI targets keep
+/// wall-clock profiling. Simulation hashes never observe wall-clock values.
+pub const HAS_CLOCK: bool = !cfg!(all(target_family = "wasm", target_os = "unknown"));
+
+/// WASM-safe monotonic wall-clock stopwatch for diagnostic telemetry.
+///
+/// Strictly unhashed: never mix [`StopWatch::elapsed_ms`] into simulation state
+/// or canonical hashes.
+#[derive(Clone, Copy, Debug)]
+pub struct StopWatch {
+    start: Option<Instant>,
+}
+
+impl StopWatch {
+    /// Starts a stopwatch using the monotonic host clock when available.
+    #[inline]
+    pub fn start() -> Self {
+        Self {
+            start: HAS_CLOCK.then(Instant::now),
+        }
+    }
+
+    /// Returns elapsed wall-clock time in canonical non-negative milliseconds
+    /// (`0.0` on targets without a host clock).
+    #[inline]
+    pub fn elapsed_ms(&self) -> f64 {
+        self.start.map_or(0.0, |t| {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if ms.is_finite() && ms > 0.0 { ms } else { 0.0 }
+        })
+    }
+}
 
 reflect! {
     /// Deterministic one-shot or repeating-on-demand timer stored in game seconds.

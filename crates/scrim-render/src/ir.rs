@@ -302,7 +302,7 @@ impl PointLight {
     }
 }
 
-/// Per-image limits for tightly packed RGBA8 sRGB data.
+/// Per-image limits for tightly packed RGBA8 data (`Srgb` or `Linear`).
 pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 /// 64 MiB, including the linear alpha channel.
 pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -313,28 +313,60 @@ pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute limit on a texture scale, offset or sampled source UV. This leaves
 /// headroom for interpolation, affine transforms and the sampler's derivatives.
 pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
-/// Maximum distinct base-color keys used by one frame.
+/// Maximum distinct texture keys referenced across all material slots in one frame.
 pub const MAX_FRAME_TEXTURES: usize = 128;
 /// Maximum total bytes of distinct images used by one frame.
 pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Color-space interpretation for RGBA8 pixels stored in [`TextureData`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureColorSpace {
+    /// sRGB RGB with straight linear alpha (`base_color_texture`, `emissive_texture`).
+    #[default]
+    Srgb,
+    /// Linear RGBA data without gamma decoding (`normal_texture`, `metallic_roughness_texture`).
+    Linear,
+}
+
 /// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
-/// The game is responsible for decoding. RGB is sRGB and alpha is straight, linear.
+/// The game is responsible for decoding. Color maps use [`TextureColorSpace::Srgb`]
+/// (sRGB RGB + straight linear alpha) and data maps use [`TextureColorSpace::Linear`].
 /// Cloning shares storage. Neither validation nor hashing a frame scans the pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureData {
     width: u32,
     height: u32,
+    color_space: TextureColorSpace,
     rgba: std::sync::Arc<[u8]>,
     content_hash: [u64; 2],
     has_alpha: bool,
 }
 
 impl TextureData {
+    /// Creates an sRGB color texture (base color, emissive) from tightly packed RGBA8 pixels.
     pub fn from_rgba_srgb(
         width: u32,
         height: u32,
         rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Srgb)
+    }
+
+    /// Creates a linear data texture (normal map, metallic-roughness map) from tightly packed RGBA8 pixels.
+    pub fn from_rgba_linear(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Linear)
+    }
+
+    fn from_rgba_with_space(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+        color_space: TextureColorSpace,
     ) -> Result<Self, Error> {
         // Reject invalid borrowed lengths before allocating an owned copy.
         // A custom Into implementation can differ, so check the stored bytes too.
@@ -349,6 +381,7 @@ impl TextureData {
         Ok(Self {
             width,
             height,
+            color_space,
             rgba,
             has_alpha,
             content_hash: [a.finish(), b.finish()],
@@ -379,6 +412,9 @@ impl TextureData {
     pub fn height(&self) -> u32 {
         self.height
     }
+    pub fn color_space(&self) -> TextureColorSpace {
+        self.color_space
+    }
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
     }
@@ -388,7 +424,7 @@ impl TextureData {
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
     }
-    /// Two FNV-1a lanes over the pixel bytes. Dimensions are separate cache inputs.
+    /// Two FNV-1a lanes over the pixel bytes. Dimensions and color space are separate cache inputs.
     pub fn content_hash(&self) -> [u64; 2] {
         self.content_hash
     }
@@ -397,10 +433,18 @@ impl TextureData {
 impl Serialize for TextureData {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = s.serialize_struct("TextureData", 3)?;
+        let field_count = if self.color_space == TextureColorSpace::Srgb {
+            3
+        } else {
+            4
+        };
+        let mut fields = s.serialize_struct("TextureData", field_count)?;
         fields.serialize_field("width", &self.width)?;
         fields.serialize_field("height", &self.height)?;
         fields.serialize_field("rgba", self.rgba())?;
+        if self.color_space != TextureColorSpace::Srgb {
+            fields.serialize_field("color_space", &self.color_space)?;
+        }
         fields.end()
     }
 }
@@ -414,9 +458,12 @@ impl<'de> Deserialize<'de> for TextureData {
             height: u32,
             #[serde(deserialize_with = "bounded_rgba")]
             rgba: Vec<u8>,
+            #[serde(default)]
+            color_space: TextureColorSpace,
         }
         let p = Pixels::deserialize(d)?;
-        Self::from_rgba_srgb(p.width, p.height, p.rgba).map_err(serde::de::Error::custom)
+        Self::from_rgba_with_space(p.width, p.height, p.rgba, p.color_space)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -489,6 +536,34 @@ const fn default_uv_scale() -> [f32; 2] {
     [1.; 2]
 }
 
+const fn default_normal_scale() -> f32 {
+    1.0
+}
+
+const fn default_sss_curvature() -> f32 {
+    0.5
+}
+
+const fn default_micro_detail_scale() -> f32 {
+    4.0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_default_sss_curvature(v: &f32) -> bool {
+    *v == default_sss_curvature()
+}
+
+fn is_zero_rgb(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
+fn is_default_micro_detail_scale(v: &f32) -> bool {
+    *v == default_micro_detail_scale()
+}
+
 /// Metallic-roughness PBR surface material (linear RGB colors).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -499,14 +574,58 @@ pub struct Material {
     /// When `> 0.0`, modulates albedo with a world-space XZ checker of this cell
     /// frequency (tiles per meter) for crisp spatial grounding without external textures.
     pub checker_scale: f32,
-    /// Key into [`Frame::textures`]. Samples multiply the linear base color and alpha.
+    /// Key into [`Frame::textures`] (`Srgb`). Samples multiply linear base color and alpha.
     #[serde(default)]
     pub base_color_texture: Option<u64>,
-    /// Repeating, bilinearly sampled UVs are scaled before translation.
+    /// Repeating, bilinearly sampled UVs are scaled before translation (shared across all maps).
     #[serde(default = "default_uv_scale")]
     pub uv_scale: [f32; 2],
     #[serde(default)]
     pub uv_offset: [f32; 2],
+    /// Key into [`Frame::textures`] (`Linear`). glTF 2.0 tangent-space normal map (`+X` right, `+Y` up).
+    #[serde(default)]
+    pub normal_texture: Option<u64>,
+    /// Multiplier on tangent-space X/Y normal map components (finite, `>= 0.0`, default `1.0`).
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    /// Key into [`Frame::textures`] (`Linear`). glTF 2.0 packing: `G` multiplies `roughness`, `B` multiplies `metallic`.
+    #[serde(default)]
+    pub metallic_roughness_texture: Option<u64>,
+    /// Key into [`Frame::textures`] (`Srgb`). Samples multiply linear `emissive`.
+    #[serde(default)]
+    pub emissive_texture: Option<u64>,
+    /// Optional alpha-test cutoff in `[0.0, 1.0]`. When `Some(c)`, fragments with `alpha < c`
+    /// are discarded in both the main opaque pass and the directional shadow pass, and
+    /// surviving fragments render opaque (overriding alpha blending).
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
+    /// Pre-integrated subsurface scattering strength in `[0.0, 1.0]` (default `0.0`, disabled).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub sss_strength: f32,
+    /// Normalized surface curvature in `[0.0, 1.0]` indexing the pre-integrated SSS LUT (default `0.5`).
+    #[serde(
+        default = "default_sss_curvature",
+        skip_serializing_if = "is_default_sss_curvature"
+    )]
+    pub sss_curvature: f32,
+    /// Linear RGB grazing-angle fuzz / velvet sheen color (finite `>= 0.0`, default `[0.0; 3]`).
+    #[serde(default, skip_serializing_if = "is_zero_rgb")]
+    pub fuzz_color: [f32; 3],
+    /// Grazing-angle fuzz strength in `[0.0, 1.0]` (default `0.0`, disabled).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fuzz_strength: f32,
+    /// Key into [`Frame::textures`] (`Linear`). Triplanar micro-detail map (`R = dx`, `G = dy`, `B = cavity AO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_detail_texture: Option<u64>,
+    /// World-space triplanar tiling scale in `(0.0, 1024.0]` tiles/meter (default `4.0`).
+    #[serde(
+        default = "default_micro_detail_scale",
+        skip_serializing_if = "is_default_micro_detail_scale"
+    )]
+    pub micro_detail_scale: f32,
+    /// Micro-detail perturbation and distance-roughness folding strength in `[0.0, 2.0]` (default `0.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub micro_detail_strength: f32,
 }
 
 impl Default for Material {
@@ -520,6 +639,18 @@ impl Default for Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 }
@@ -544,7 +675,7 @@ pub fn srgb_to_linear_channel(c: f32) -> f32 {
 }
 
 impl Material {
-    /// Sample `mesh_uv * uv_scale + uv_offset` using the keyed image.
+    /// Sample `mesh_uv * uv_scale + uv_offset` using the keyed sRGB base-color image.
     #[must_use]
     pub const fn with_base_color_texture(
         mut self,
@@ -558,6 +689,96 @@ impl Material {
         self
     }
 
+    /// Sets the shared UV scale and offset applied across all material texture maps.
+    #[must_use]
+    pub const fn with_uv_transform(mut self, uv_scale: [f32; 2], uv_offset: [f32; 2]) -> Self {
+        self.uv_scale = uv_scale;
+        self.uv_offset = uv_offset;
+        self
+    }
+
+    /// Binds a linear tangent-space normal map and sets `normal_scale`.
+    #[must_use]
+    pub const fn with_normal_texture(mut self, key: u64, normal_scale: f32) -> Self {
+        self.normal_texture = Some(key);
+        self.normal_scale = normal_scale;
+        self
+    }
+
+    /// Binds a linear glTF metallic-roughness map (`G = roughness`, `B = metallic`).
+    #[must_use]
+    pub const fn with_metallic_roughness_texture(mut self, key: u64) -> Self {
+        self.metallic_roughness_texture = Some(key);
+        self
+    }
+
+    /// Binds an sRGB emissive map and sets the linear `emissive` multiplier.
+    #[must_use]
+    pub const fn with_emissive_texture(mut self, key: u64, emissive: [f32; 3]) -> Self {
+        self.emissive_texture = Some(key);
+        self.emissive = emissive;
+        self
+    }
+
+    /// Enables alpha-cutout masking (`alpha < cutoff` discarded) in both main and shadow passes.
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = Some(cutoff);
+        self
+    }
+
+    /// Enables pre-integrated skin subsurface scattering with `strength` in `[0, 1]` and `curvature` in `[0, 1]`.
+    #[must_use]
+    pub const fn with_sss(mut self, strength: f32, curvature: f32) -> Self {
+        self.sss_strength = strength;
+        self.sss_curvature = curvature;
+        self
+    }
+
+    /// Enables grazing-angle fuzz / sheen with linear `color` and `strength` in `[0, 1]`.
+    #[must_use]
+    pub const fn with_fuzz(mut self, color: [f32; 3], strength: f32) -> Self {
+        self.fuzz_color = color;
+        self.fuzz_strength = strength;
+        self
+    }
+
+    /// Binds a linear triplanar micro-detail texture (`R = dx`, `G = dy`, `B = cavity AO`).
+    #[must_use]
+    pub const fn with_micro_detail_texture(mut self, key: u64, scale: f32, strength: f32) -> Self {
+        self.micro_detail_texture = Some(key);
+        self.micro_detail_scale = scale;
+        self.micro_detail_strength = strength;
+        self
+    }
+
+    /// Returns `true` if any UV-sampled texture channel is bound on this material.
+    #[must_use]
+    pub const fn has_uv_texture(&self) -> bool {
+        self.base_color_texture.is_some()
+            || self.normal_texture.is_some()
+            || self.metallic_roughness_texture.is_some()
+            || self.emissive_texture.is_some()
+    }
+
+    /// Returns `true` if any texture channel (UV or triplanar micro-detail) is bound on this material.
+    #[must_use]
+    pub const fn has_any_texture(&self) -> bool {
+        self.has_uv_texture() || self.micro_detail_texture.is_some()
+    }
+
+    /// Returns `true` if any PR 4a surface fidelity extension differs from its default.
+    #[must_use]
+    pub fn has_surface_ext(&self) -> bool {
+        self.sss_strength != 0.0
+            || self.sss_curvature != default_sss_curvature()
+            || self.fuzz_color != [0.0; 3]
+            || self.fuzz_strength != 0.0
+            || self.micro_detail_texture.is_some()
+            || self.micro_detail_scale != default_micro_detail_scale()
+            || self.micro_detail_strength != 0.0
+    }
+
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
@@ -569,6 +790,18 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -594,6 +827,18 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -619,6 +864,18 @@ impl Material {
             base_color_texture: None,
             uv_scale: default_uv_scale(),
             uv_offset: [0.; 2],
+            normal_texture: None,
+            normal_scale: default_normal_scale(),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -657,6 +914,55 @@ impl Material {
             return Err(render_err(format!(
                 "{ctx}.checker_scale = {} must be finite and >= 0.0",
                 self.checker_scale
+            )));
+        }
+        if !self.normal_scale.is_finite() || self.normal_scale < 0.0 {
+            return Err(render_err(format!(
+                "{ctx}.normal_scale = {} must be finite and >= 0.0",
+                self.normal_scale
+            )));
+        }
+        if let Some(cutoff) = self.alpha_cutoff
+            && (!cutoff.is_finite() || !(0.0..=1.0).contains(&cutoff))
+        {
+            return Err(render_err(format!(
+                "{ctx}.alpha_cutoff = {cutoff} must be finite in [0.0, 1.0]"
+            )));
+        }
+        if !self.sss_strength.is_finite() || !(0.0..=1.0).contains(&self.sss_strength) {
+            return Err(render_err(format!(
+                "{ctx}.sss_strength = {} must be finite in [0.0, 1.0]",
+                self.sss_strength
+            )));
+        }
+        if !self.sss_curvature.is_finite() || !(0.0..=1.0).contains(&self.sss_curvature) {
+            return Err(render_err(format!(
+                "{ctx}.sss_curvature = {} must be finite in [0.0, 1.0]",
+                self.sss_curvature
+            )));
+        }
+        validate_rgb(&format!("{ctx}.fuzz_color"), self.fuzz_color)?;
+        if !self.fuzz_strength.is_finite() || !(0.0..=1.0).contains(&self.fuzz_strength) {
+            return Err(render_err(format!(
+                "{ctx}.fuzz_strength = {} must be finite in [0.0, 1.0]",
+                self.fuzz_strength
+            )));
+        }
+        if !self.micro_detail_scale.is_finite()
+            || self.micro_detail_scale <= 0.0
+            || self.micro_detail_scale > 1024.0
+        {
+            return Err(render_err(format!(
+                "{ctx}.micro_detail_scale = {} must be finite in (0.0, 1024.0]",
+                self.micro_detail_scale
+            )));
+        }
+        if !self.micro_detail_strength.is_finite()
+            || !(0.0..=2.0).contains(&self.micro_detail_strength)
+        {
+            return Err(render_err(format!(
+                "{ctx}.micro_detail_strength = {} must be finite in [0.0, 2.0]",
+                self.micro_detail_strength
             )));
         }
         Ok(())
@@ -1044,6 +1350,429 @@ impl Instance {
     }
 }
 
+/// Tone-mapping curve applied at the end of the opt-in linear HDR post-FX pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonemapMode {
+    /// Narkowicz ACES filmic rational fit (matches Scrim's default single-pass renderer).
+    #[default]
+    Aces,
+    /// Global per-channel Reinhard curve `c / (1 + c)`.
+    Reinhard,
+    /// Analytical AgX curve (inset -> log2 -> 6th-order sigmoid -> outset; see `THIRD_PARTY.md`).
+    #[serde(rename = "agx")]
+    AgX,
+}
+
+/// Multi-level bilinear bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BloomConfig {
+    pub enabled: bool,
+    /// Linear HDR luma threshold where bloom extraction begins in `[0.0, 65504.0]` (default `1.0`).
+    pub threshold: f32,
+    /// Soft transition knee width around `threshold` in `[0.0, 1.0]` (default `0.5`).
+    pub soft_knee: f32,
+    /// Additive bloom strength in `[0.0, 4.0]` (default `0.25`).
+    pub intensity: f32,
+    /// Pyramid depth in `1..=5` (default `4`).
+    pub mip_levels: u8,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: 1.0,
+            soft_knee: 0.5,
+            intensity: 0.25,
+            mip_levels: 4,
+        }
+    }
+}
+
+/// Depth-discontinuity silhouette outline configuration (reads opaque/sky scene depth).
+///
+/// Uses a 4-neighbor relative view-space depth jump (`|d_n - z| / min(z, d_n)`). At very shallow
+/// grazing angles against large flat planes (such as distant horizon floors at low resolution),
+/// raise `depth_threshold` if perspective depth gradients exceed the threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutlineConfig {
+    pub enabled: bool,
+    /// Linear RGB outline tint (finite, `>= 0.0`, default black `[0.0, 0.0, 0.0]`).
+    pub color: [f32; 3],
+    /// Blend opacity in `[0.0, 1.0]` (default `0.85`).
+    pub strength: f32,
+    /// Relative view-space depth jump threshold in `[1e-4, 10.0]` (default `0.08`).
+    pub depth_threshold: f32,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.0, 0.0, 0.0],
+            strength: 0.85,
+            depth_threshold: 0.08,
+        }
+    }
+}
+
+const fn default_tint_key() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn is_default_contact_ao(v: &ContactAoConfig) -> bool {
+    *v == ContactAoConfig::default()
+}
+
+fn is_default_ssgi(v: &SsgiConfig) -> bool {
+    *v == SsgiConfig::default()
+}
+
+fn is_default_dof(v: &DofConfig) -> bool {
+    *v == DofConfig::default()
+}
+
+fn is_default_spatial_aa(v: &SpatialAaConfig) -> bool {
+    *v == SpatialAaConfig::default()
+}
+
+fn is_default_tint_key(v: &[f32; 3]) -> bool {
+    *v == default_tint_key()
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// 15-tap golden-angle depth-buffer contact ambient occlusion settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContactAoConfig {
+    pub enabled: bool,
+    /// Screen-space sampling radius in `[1.0, 64.0]` pixels (default `10.0`).
+    pub radius_px: f32,
+    /// World-space occlusion falloff radius in `[0.05, 10.0]` meters (default `0.6`).
+    pub world_radius: f32,
+    /// View-space depth bias in `[0.0, 0.5]` meters to avoid self-occlusion (default `0.05`).
+    pub bias: f32,
+    /// Occlusion darkening intensity in `[0.0, 2.0]` (default `0.6`).
+    pub strength: f32,
+}
+
+impl Default for ContactAoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius_px: 10.0,
+            world_radius: 0.6,
+            bias: 0.05,
+            strength: 0.6,
+        }
+    }
+}
+
+/// Depth-buffer screen-space indirect bounce (`bounced` SSGI) settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SsgiConfig {
+    pub enabled: bool,
+    /// Screen-space bounce gather radius in `[1.0, 64.0]` pixels (default `12.0`).
+    pub radius_px: f32,
+    /// Indirect bounce multiplier in `[0.0, 4.0]` (default `0.35`).
+    pub intensity: f32,
+    /// Depth similarity falloff in `[0.05, 50.0]` meters (default `1.5`).
+    pub depth_falloff: f32,
+}
+
+impl Default for SsgiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius_px: 12.0,
+            intensity: 0.35,
+            depth_falloff: 1.5,
+        }
+    }
+}
+
+/// Depth-of-field bokeh blur (`focus_blur`) settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DofConfig {
+    pub enabled: bool,
+    /// In-focus view distance in `(0.0, 10000.0]` meters (default `8.0`).
+    pub focus_dist: f32,
+    /// Depth transition range to full circle-of-confusion in `[0.05, 10000.0]` meters (default `4.0`).
+    pub focus_range: f32,
+    /// Maximum blur radius in `[0.0, 24.0]` pixels (default `6.0`).
+    pub max_blur_px: f32,
+}
+
+impl Default for DofConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_dist: 8.0,
+            focus_range: 4.0,
+            max_blur_px: 6.0,
+        }
+    }
+}
+
+/// Single-pass edge-aware spatial anti-aliasing settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpatialAaConfig {
+    pub enabled: bool,
+    /// Blend strength in `[0.0, 1.0]` (default `0.75`).
+    pub strength: f32,
+    /// Tonemapped luma contrast threshold in `[0.01, 1.0]` (default `0.125`).
+    pub edge_threshold: f32,
+}
+
+impl Default for SpatialAaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.75,
+            edge_threshold: 0.125,
+        }
+    }
+}
+
+/// Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` + unified post-FX
+/// settings shared identically across `render()`, `render_to_view()`, and `MultiviewCapture`.
+///
+/// Note: translucent instances blend in linear HDR without writing depth, so depth-based
+/// post effects (`depth_fog`, `outline`, `contact_ao`, `ssgi`, `dof`) sample the opaque/sky
+/// depth buffer; leave `depth_fog = false` to preserve inline world-distance fog on glass.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostFxConfig {
+    pub hdr_pipeline: bool,
+    pub tonemap: TonemapMode,
+    /// Linear exposure multiplier in `(0.0, 64.0]` (default `1.0`).
+    pub exposure: f32,
+    pub bloom: BloomConfig,
+    pub outline: OutlineConfig,
+    /// When `true` (and `hdr_pipeline` is `true`), applies `environment.fog_*` in the composite
+    /// pass from reconstructed Euclidean ray depth instead of inline in `fs_main`.
+    pub depth_fog: bool,
+    /// 15-tap golden-angle depth-buffer contact AO (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_contact_ao")]
+    pub contact_ao: ContactAoConfig,
+    /// Depth-buffer screen-space indirect bounce (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_ssgi")]
+    pub ssgi: SsgiConfig,
+    /// Depth-of-field bokeh blur with near-field bleed guard (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_dof")]
+    pub dof: DofConfig,
+    /// Single-pass edge-aware spatial AA (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_spatial_aa")]
+    pub spatial_aa: SpatialAaConfig,
+    /// Luminance-preserving linear RGB key tint multipliers in `[0.0, 4.0]` (default `[1.0; 3]`).
+    #[serde(
+        default = "default_tint_key",
+        skip_serializing_if = "is_default_tint_key"
+    )]
+    pub tint_key: [f32; 3],
+    /// Opt-in deterministic per-pixel TPDF ±1-LSB quantization dither (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dither: bool,
+}
+
+impl Default for PostFxConfig {
+    fn default() -> Self {
+        Self {
+            hdr_pipeline: false,
+            tonemap: TonemapMode::Aces,
+            exposure: 1.0,
+            bloom: BloomConfig::default(),
+            outline: OutlineConfig::default(),
+            depth_fog: false,
+            contact_ao: ContactAoConfig::default(),
+            ssgi: SsgiConfig::default(),
+            dof: DofConfig::default(),
+            spatial_aa: SpatialAaConfig::default(),
+            tint_key: default_tint_key(),
+            dither: false,
+        }
+    }
+}
+
+impl PostFxConfig {
+    /// Returns `true` when the PR #47 base HDR/post-FX fields equal their defaults.
+    #[must_use]
+    pub fn is_v2_default(&self) -> bool {
+        !self.hdr_pipeline
+            && self.tonemap == TonemapMode::Aces
+            && self.exposure == 1.0
+            && self.bloom == BloomConfig::default()
+            && self.outline == OutlineConfig::default()
+            && !self.depth_fog
+    }
+
+    /// Returns `true` when the PR 4a quality post-FX fields equal their defaults.
+    #[must_use]
+    pub fn is_quality_default(&self) -> bool {
+        self.contact_ao == ContactAoConfig::default()
+            && self.ssgi == SsgiConfig::default()
+            && self.dof == DofConfig::default()
+            && self.spatial_aa == SpatialAaConfig::default()
+            && self.tint_key == default_tint_key()
+            && !self.dither
+    }
+
+    /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.is_v2_default() && self.is_quality_default()
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.exposure.is_finite() || self.exposure <= 0.0 || self.exposure > 64.0 {
+            return Err(render_err(format!(
+                "post_fx.exposure = {} must be finite in (0.0, 64.0]",
+                self.exposure
+            )));
+        }
+        if !self.bloom.threshold.is_finite() || !(0.0..=65504.0).contains(&self.bloom.threshold) {
+            return Err(render_err(format!(
+                "post_fx.bloom.threshold = {} must be finite in [0.0, 65504.0]",
+                self.bloom.threshold
+            )));
+        }
+        if !self.bloom.soft_knee.is_finite() || !(0.0..=1.0).contains(&self.bloom.soft_knee) {
+            return Err(render_err(format!(
+                "post_fx.bloom.soft_knee = {} must be finite in [0.0, 1.0]",
+                self.bloom.soft_knee
+            )));
+        }
+        if !self.bloom.intensity.is_finite() || !(0.0..=4.0).contains(&self.bloom.intensity) {
+            return Err(render_err(format!(
+                "post_fx.bloom.intensity = {} must be finite in [0.0, 4.0]",
+                self.bloom.intensity
+            )));
+        }
+        if !(1..=5).contains(&self.bloom.mip_levels) {
+            return Err(render_err(format!(
+                "post_fx.bloom.mip_levels = {} must be in 1..=5",
+                self.bloom.mip_levels
+            )));
+        }
+        validate_rgb("post_fx.outline.color", self.outline.color)?;
+        if !self.outline.strength.is_finite() || !(0.0..=1.0).contains(&self.outline.strength) {
+            return Err(render_err(format!(
+                "post_fx.outline.strength = {} must be finite in [0.0, 1.0]",
+                self.outline.strength
+            )));
+        }
+        if !self.outline.depth_threshold.is_finite()
+            || !(1e-4..=10.0).contains(&self.outline.depth_threshold)
+        {
+            return Err(render_err(format!(
+                "post_fx.outline.depth_threshold = {} must be finite in [1e-4, 10.0]",
+                self.outline.depth_threshold
+            )));
+        }
+        if !self.contact_ao.radius_px.is_finite()
+            || !(1.0..=64.0).contains(&self.contact_ao.radius_px)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.radius_px = {} must be finite in [1.0, 64.0]",
+                self.contact_ao.radius_px
+            )));
+        }
+        if !self.contact_ao.world_radius.is_finite()
+            || !(0.05..=10.0).contains(&self.contact_ao.world_radius)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.world_radius = {} must be finite in [0.05, 10.0]",
+                self.contact_ao.world_radius
+            )));
+        }
+        if !self.contact_ao.bias.is_finite() || !(0.0..=0.5).contains(&self.contact_ao.bias) {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.bias = {} must be finite in [0.0, 0.5]",
+                self.contact_ao.bias
+            )));
+        }
+        if !self.contact_ao.strength.is_finite() || !(0.0..=2.0).contains(&self.contact_ao.strength)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.strength = {} must be finite in [0.0, 2.0]",
+                self.contact_ao.strength
+            )));
+        }
+        if !self.ssgi.radius_px.is_finite() || !(1.0..=64.0).contains(&self.ssgi.radius_px) {
+            return Err(render_err(format!(
+                "post_fx.ssgi.radius_px = {} must be finite in [1.0, 64.0]",
+                self.ssgi.radius_px
+            )));
+        }
+        if !self.ssgi.intensity.is_finite() || !(0.0..=4.0).contains(&self.ssgi.intensity) {
+            return Err(render_err(format!(
+                "post_fx.ssgi.intensity = {} must be finite in [0.0, 4.0]",
+                self.ssgi.intensity
+            )));
+        }
+        if !self.ssgi.depth_falloff.is_finite() || !(0.05..=50.0).contains(&self.ssgi.depth_falloff)
+        {
+            return Err(render_err(format!(
+                "post_fx.ssgi.depth_falloff = {} must be finite in [0.05, 50.0]",
+                self.ssgi.depth_falloff
+            )));
+        }
+        if !self.dof.focus_dist.is_finite()
+            || self.dof.focus_dist <= 0.0
+            || self.dof.focus_dist > 10_000.0
+        {
+            return Err(render_err(format!(
+                "post_fx.dof.focus_dist = {} must be finite in (0.0, 10000.0]",
+                self.dof.focus_dist
+            )));
+        }
+        if !self.dof.focus_range.is_finite() || !(0.05..=10_000.0).contains(&self.dof.focus_range) {
+            return Err(render_err(format!(
+                "post_fx.dof.focus_range = {} must be finite in [0.05, 10000.0]",
+                self.dof.focus_range
+            )));
+        }
+        if !self.dof.max_blur_px.is_finite() || !(0.0..=24.0).contains(&self.dof.max_blur_px) {
+            return Err(render_err(format!(
+                "post_fx.dof.max_blur_px = {} must be finite in [0.0, 24.0]",
+                self.dof.max_blur_px
+            )));
+        }
+        if !self.spatial_aa.strength.is_finite() || !(0.0..=1.0).contains(&self.spatial_aa.strength)
+        {
+            return Err(render_err(format!(
+                "post_fx.spatial_aa.strength = {} must be finite in [0.0, 1.0]",
+                self.spatial_aa.strength
+            )));
+        }
+        if !self.spatial_aa.edge_threshold.is_finite()
+            || !(0.01..=1.0).contains(&self.spatial_aa.edge_threshold)
+        {
+            return Err(render_err(format!(
+                "post_fx.spatial_aa.edge_threshold = {} must be finite in [0.01, 1.0]",
+                self.spatial_aa.edge_threshold
+            )));
+        }
+        for (c, &v) in self.tint_key.iter().enumerate() {
+            if !v.is_finite() || !(0.0..=4.0).contains(&v) {
+                return Err(render_err(format!(
+                    "post_fx.tint_key[{c}] = {v} must be finite in [0.0, 4.0]"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -1058,6 +1787,9 @@ pub struct Frame {
     #[serde(default, deserialize_with = "bounded_textures")]
     pub textures: BTreeMap<u64, TextureData>,
     pub instances: Vec<Instance>,
+    /// Opt-in linear HDR + depth post-processing pipeline settings.
+    #[serde(default, skip_serializing_if = "PostFxConfig::is_default")]
+    pub post_fx: PostFxConfig,
 }
 
 impl Default for Frame {
@@ -1072,6 +1804,7 @@ impl Default for Frame {
             custom_meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
             instances: Vec::new(),
+            post_fx: PostFxConfig::default(),
         }
     }
 }
@@ -1117,6 +1850,7 @@ impl Frame {
         self.camera.validate()?;
         self.environment.validate()?;
         self.sun.validate()?;
+        self.post_fx.validate()?;
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
                 "frame has {} point lights (maximum is {MAX_POINT_LIGHTS})",
@@ -1164,11 +1898,12 @@ impl Frame {
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate(i, &self.custom_meshes)?;
-            let Some(key) = inst.material.base_color_texture else {
+            if !inst.material.has_any_texture() {
                 continue;
-            };
-            // Check textured meshes only, once per mesh regardless of key reuse.
-            if let Primitive::Custom(name) = &inst.mesh
+            }
+            // Check UV-textured custom meshes only, once per mesh regardless of key reuse.
+            if inst.material.has_uv_texture()
+                && let Primitive::Custom(name) = &inst.mesh
                 && sampled_meshes.insert(name)
                 && self.custom_meshes[name]
                     .vertices
@@ -1179,16 +1914,56 @@ impl Frame {
                     "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
                 )));
             }
-            if used.insert(key) {
+            let slots = [
+                (
+                    "base_color_texture",
+                    inst.material.base_color_texture,
+                    TextureColorSpace::Srgb,
+                ),
+                (
+                    "normal_texture",
+                    inst.material.normal_texture,
+                    TextureColorSpace::Linear,
+                ),
+                (
+                    "metallic_roughness_texture",
+                    inst.material.metallic_roughness_texture,
+                    TextureColorSpace::Linear,
+                ),
+                (
+                    "emissive_texture",
+                    inst.material.emissive_texture,
+                    TextureColorSpace::Srgb,
+                ),
+                (
+                    "micro_detail_texture",
+                    inst.material.micro_detail_texture,
+                    TextureColorSpace::Linear,
+                ),
+            ];
+            for (slot_name, opt_key, expected_space) in slots {
+                let Some(key) = opt_key else {
+                    continue;
+                };
                 let tex = self.textures.get(&key).ok_or_else(|| {
-                    render_err(format!("instances[{i}].material.base_color_texture references missing texture key {key}"))
+                    render_err(format!(
+                        "instances[{i}].material.{slot_name} references missing texture key {key}"
+                    ))
                 })?;
-                bytes += tex.byte_size();
-                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                if tex.color_space != expected_space {
                     return Err(render_err(format!(
-                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
-                        used.len()
+                        "instances[{i}].material.{slot_name} expects {expected_space:?} texture, but textures[{key}] is {:?}",
+                        tex.color_space
                     )));
+                }
+                if used.insert(key) {
+                    bytes += tex.byte_size();
+                    if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                        return Err(render_err(format!(
+                            "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                            used.len()
+                        )));
+                    }
                 }
             }
         }
@@ -1609,6 +2384,117 @@ impl Frame {
                 hash_f32_slice(&mut h, &m.uv_offset);
             }
         }
+
+        // Leave both v1 and tex-ext-v1 byte streams intact when no v2 PBR channel
+        // or Linear texture is present.
+        if self
+            .textures
+            .values()
+            .any(|t| t.color_space != TextureColorSpace::Srgb)
+            || instances.iter().any(|i| {
+                let m = &i.material;
+                m.normal_texture.is_some()
+                    || m.normal_scale != default_normal_scale()
+                    || m.metallic_roughness_texture.is_some()
+                    || m.emissive_texture.is_some()
+                    || m.alpha_cutoff.is_some()
+            })
+        {
+            h.write_str("scrim-render-ir-pbr-ext-v2");
+            h.write_u64(self.textures.len() as u64);
+            for (&key, t) in &self.textures {
+                h.write_u64(key);
+                h.write_u8(match t.color_space {
+                    TextureColorSpace::Srgb => 0,
+                    TextureColorSpace::Linear => 1,
+                });
+            }
+            for inst in instances {
+                let m = &inst.material;
+                h.write_bool(m.normal_texture.is_some());
+                if let Some(key) = m.normal_texture {
+                    h.write_u64(key);
+                }
+                h.write_f32(m.normal_scale);
+                h.write_bool(m.metallic_roughness_texture.is_some());
+                if let Some(key) = m.metallic_roughness_texture {
+                    h.write_u64(key);
+                }
+                h.write_bool(m.emissive_texture.is_some());
+                if let Some(key) = m.emissive_texture {
+                    h.write_u64(key);
+                }
+                h.write_bool(m.alpha_cutoff.is_some());
+                if let Some(cutoff) = m.alpha_cutoff {
+                    h.write_f32(cutoff);
+                }
+            }
+        }
+
+        // Leave all v1 / tex-ext-v1 / pbr-ext-v2 byte streams intact when PR #47 post_fx is default.
+        if !self.post_fx.is_v2_default() {
+            let p = &self.post_fx;
+            h.write_str("scrim-render-ir-postfx-v2");
+            h.write_bool(p.hdr_pipeline);
+            h.write_u8(match p.tonemap {
+                TonemapMode::Aces => 0,
+                TonemapMode::Reinhard => 1,
+                TonemapMode::AgX => 2,
+            });
+            h.write_f32(p.exposure);
+            h.write_bool(p.depth_fog);
+            h.write_bool(p.bloom.enabled);
+            h.write_f32(p.bloom.threshold);
+            h.write_f32(p.bloom.soft_knee);
+            h.write_f32(p.bloom.intensity);
+            h.write_u8(p.bloom.mip_levels);
+            h.write_bool(p.outline.enabled);
+            hash_f32_slice(&mut h, &p.outline.color);
+            h.write_f32(p.outline.strength);
+            h.write_f32(p.outline.depth_threshold);
+        }
+
+        // Gated PR 4a surface extension block (preserves all v1/tex/pbr/postfx-v2 digests).
+        if instances.iter().any(|i| i.material.has_surface_ext()) {
+            h.write_str("scrim-render-ir-surface-ext-v1");
+            for inst in instances {
+                let m = &inst.material;
+                h.write_f32(m.sss_strength);
+                h.write_f32(m.sss_curvature);
+                hash_f32_slice(&mut h, &m.fuzz_color);
+                h.write_f32(m.fuzz_strength);
+                h.write_bool(m.micro_detail_texture.is_some());
+                if let Some(key) = m.micro_detail_texture {
+                    h.write_u64(key);
+                }
+                h.write_f32(m.micro_detail_scale);
+                h.write_f32(m.micro_detail_strength);
+            }
+        }
+
+        // Gated PR 4a post-FX quality extension block (preserves all PR #47 digests).
+        if !self.post_fx.is_quality_default() {
+            let p = &self.post_fx;
+            h.write_str("scrim-render-ir-postfx-quality-v1");
+            h.write_bool(p.contact_ao.enabled);
+            h.write_f32(p.contact_ao.radius_px);
+            h.write_f32(p.contact_ao.world_radius);
+            h.write_f32(p.contact_ao.bias);
+            h.write_f32(p.contact_ao.strength);
+            h.write_bool(p.ssgi.enabled);
+            h.write_f32(p.ssgi.radius_px);
+            h.write_f32(p.ssgi.intensity);
+            h.write_f32(p.ssgi.depth_falloff);
+            h.write_bool(p.dof.enabled);
+            h.write_f32(p.dof.focus_dist);
+            h.write_f32(p.dof.focus_range);
+            h.write_f32(p.dof.max_blur_px);
+            h.write_bool(p.spatial_aa.enabled);
+            h.write_f32(p.spatial_aa.strength);
+            h.write_f32(p.spatial_aa.edge_threshold);
+            hash_f32_slice(&mut h, &p.tint_key);
+            h.write_bool(p.dither);
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -1632,6 +2518,62 @@ impl Frame {
             }
         };
         let visible_count = projected.iter().filter(|p| p.on_screen).count();
+        let instances_json: Vec<Value> = projected
+            .iter()
+            .zip(&self.instances)
+            .map(|(p, inst)| {
+                let mut m = serde_json::Map::new();
+                m.insert("id".into(), json!(p.id));
+                m.insert(
+                    "base_color_texture".into(),
+                    json!(inst.material.base_color_texture),
+                );
+                m.insert("normal_texture".into(), json!(inst.material.normal_texture));
+                m.insert("normal_scale".into(), json!(inst.material.normal_scale));
+                m.insert(
+                    "metallic_roughness_texture".into(),
+                    json!(inst.material.metallic_roughness_texture),
+                );
+                m.insert(
+                    "emissive_texture".into(),
+                    json!(inst.material.emissive_texture),
+                );
+                m.insert(
+                    "micro_detail_texture".into(),
+                    json!(inst.material.micro_detail_texture),
+                );
+                m.insert(
+                    "micro_detail_scale".into(),
+                    json!(inst.material.micro_detail_scale),
+                );
+                m.insert(
+                    "micro_detail_strength".into(),
+                    json!(inst.material.micro_detail_strength),
+                );
+                m.insert("sss_strength".into(), json!(inst.material.sss_strength));
+                m.insert("sss_curvature".into(), json!(inst.material.sss_curvature));
+                m.insert("fuzz_color".into(), json!(inst.material.fuzz_color));
+                m.insert("fuzz_strength".into(), json!(inst.material.fuzz_strength));
+                m.insert("alpha_cutoff".into(), json!(inst.material.alpha_cutoff));
+                m.insert("uv_scale".into(), json!(inst.material.uv_scale));
+                m.insert("uv_offset".into(), json!(inst.material.uv_offset));
+                m.insert("label".into(), json!(p.label));
+                m.insert("on_screen".into(), json!(p.on_screen));
+                m.insert("clipped".into(), json!(p.clipped));
+                m.insert("depth_min".into(), json!(p.depth_min));
+                m.insert("depth_max".into(), json!(p.depth_max));
+                m.insert("screen_bbox".into(), json!(p.screen_bbox));
+                m.insert("coverage_pct".into(), json!(p.coverage_pct));
+                m.insert(
+                    "world_aabb".into(),
+                    json!({
+                        "min": p.world_aabb.min.to_array(),
+                        "max": p.world_aabb.max.to_array(),
+                    }),
+                );
+                Value::Object(m)
+            })
+            .collect();
         Ok(json!({
             "tick": self.tick,
             "elapsed_s": self.elapsed_s,
@@ -1651,13 +2593,18 @@ impl Frame {
                 "intensity": self.sun.intensity,
                 "casts_shadow": self.sun.casts_shadow,
             },
+            "post_fx": self.post_fx,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
-            "texture_count":self.textures.len(),
-            "textures":self.textures.iter().map(|(key,tex)|json!({
-                "key":key,"width":tex.width,"height":tex.height,"byte_size":tex.byte_size(),
-                "has_alpha":tex.has_alpha,
-                "content_hash":format!("{:016x}{:016x}",tex.content_hash[0],tex.content_hash[1]),
+            "texture_count": self.textures.len(),
+            "textures": self.textures.iter().map(|(key, tex)| json!({
+                "key": key,
+                "width": tex.width,
+                "height": tex.height,
+                "byte_size": tex.byte_size(),
+                "color_space": tex.color_space,
+                "has_alpha": tex.has_alpha,
+                "content_hash": format!("{:016x}{:016x}", tex.content_hash[0], tex.content_hash[1]),
             })).collect::<Vec<_>>(),
             "instance_count": self.instances.len(),
             "visible_instance_count": visible_count,
@@ -1665,23 +2612,7 @@ impl Frame {
                 "min": scene_aabb.min.to_array(),
                 "max": scene_aabb.max.to_array(),
             },
-            "instances": projected.iter().zip(&self.instances).map(|(p,inst)| json!({
-                "id": p.id,
-                "base_color_texture": inst.material.base_color_texture,
-                "uv_scale": inst.material.uv_scale,
-                "uv_offset": inst.material.uv_offset,
-                "label": p.label,
-                "on_screen": p.on_screen,
-                "clipped": p.clipped,
-                "depth_min": p.depth_min,
-                "depth_max": p.depth_max,
-                "screen_bbox": p.screen_bbox,
-                "coverage_pct": p.coverage_pct,
-                "world_aabb": {
-                    "min": p.world_aabb.min.to_array(),
-                    "max": p.world_aabb.max.to_array(),
-                },
-            })).collect::<Vec<_>>(),
+            "instances": instances_json,
         }))
     }
 }
