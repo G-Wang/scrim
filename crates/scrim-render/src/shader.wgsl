@@ -27,10 +27,12 @@ struct InstanceGpu {
     model: mat4x4<f32>,
     normal_mat: mat4x4<f32>,
     albedo: vec4<f32>,   // linear rgba
-    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = reserved (0)
+    pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = has_micro_detail_tex
     emissive: vec4<f32>, // xyz = linear emissive rgb, w = 0
     uv_transform: vec4<f32>, // xy = scale, zw = offset
-    pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_any_tex
+    pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex
+    surface_sss: vec4<f32>,  // x = sss_strength, y = sss_curvature, z = micro_detail_scale, w = micro_detail_strength
+    surface_fuzz: vec4<f32>, // xyz = fuzz_color (linear), w = fuzz_strength
 }
 
 @group(0) @binding(0)
@@ -44,6 +46,9 @@ var shadow_map: texture_depth_2d;
 
 @group(1) @binding(1)
 var shadow_sampler: sampler_comparison;
+
+@group(1) @binding(2)
+var sss_lut_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -59,6 +64,9 @@ var metallic_roughness_tex: texture_2d<f32>;
 
 @group(2) @binding(4)
 var emissive_tex: texture_2d<f32>;
+
+@group(2) @binding(5)
+var micro_detail_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -225,6 +233,52 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * f5;
 }
 
+// Karis (2014) analytic split-sum specular IBL BRDF approximation (adapted from
+// gokayfem/glsl-studies fn-189, MIT; see THIRD_PARTY.md).
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Exact ClampToEdge 4-tap bilinear lookup into the 129x65 Rgba16Float pre-integrated
+// skin SSS delta LUT using textureLoad (zero extra sampler, valid in non-uniform flow,
+// works identically regardless of Rgba16Float hardware filterability).
+fn sample_sss_delta(n_dot_l: f32, curvature: f32) -> vec3<f32> {
+    let dims = vec2<i32>(textureDimensions(sss_lut_tex, 0));
+    let max_i = max(dims - vec2<i32>(1), vec2<i32>(0));
+    let u = clamp(n_dot_l * 0.5 + 0.5, 0.0, 1.0) * f32(max_i.x);
+    let v = clamp(curvature, 0.0, 1.0) * f32(max_i.y);
+    let x0 = clamp(i32(floor(u)), 0, max_i.x);
+    let y0 = clamp(i32(floor(v)), 0, max_i.y);
+    let x1 = min(x0 + 1, max_i.x);
+    let y1 = min(y0 + 1, max_i.y);
+    let fx = clamp(u - f32(x0), 0.0, 1.0);
+    let fy = clamp(v - f32(y0), 0.0, 1.0);
+    let c00 = textureLoad(sss_lut_tex, vec2<i32>(x0, y0), 0).rgb;
+    let c10 = textureLoad(sss_lut_tex, vec2<i32>(x1, y0), 0).rgb;
+    let c01 = textureLoad(sss_lut_tex, vec2<i32>(x0, y1), 0).rgb;
+    let c11 = textureLoad(sss_lut_tex, vec2<i32>(x1, y1), 0).rgb;
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+// Tapered quadratic-Gaussian crease/tendon relief slope with pixel-footprint
+// anti-aliasing widening (adapted from azakhary/humanoit, MIT; see THIRD_PARTY.md).
+fn motion_fold_slope(p: vec2<f32>, half_len: f32, width: f32, depth: f32, footprint: f32) -> vec2<f32> {
+    let inv_hl = 1.0 / max(half_len, 1e-4);
+    let u = clamp(p.x * inv_hl, -1.0, 1.0);
+    let end_taper = max(1.0 - u * u, 0.0);
+    let end_taper_dx = -2.0 * u * inv_hl * select(0.0, 1.0, abs(p.x) < half_len);
+    let aa_w = sqrt(width * width + footprint * footprint);
+    let inv_w2 = 1.0 / max(aa_w * aa_w, 1e-8);
+    let gauss = exp(-0.5 * p.y * p.y * inv_w2);
+    let sx = depth * end_taper_dx * gauss;
+    let sy = -depth * end_taper * p.y * inv_w2 * gauss;
+    return vec2<f32>(sx, sy);
+}
+
 fn eval_brdf(
     n: vec3<f32>,
     v: vec3<f32>,
@@ -254,6 +308,27 @@ fn eval_brdf(
     let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
     let diff = kd * albedo / PI;
     return (diff + spec) * radiance * n_dot_l;
+}
+
+fn eval_light_with_sss(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+    radiance: vec3<f32>,
+    sss_strength: f32,
+    sss_curvature: f32,
+) -> vec3<f32> {
+    var contrib = eval_brdf(n, v, l, albedo, metallic, roughness, f0, radiance);
+    if sss_strength > 0.0 {
+        let delta = sample_sss_delta(dot(n, l), sss_curvature);
+        let sss_term = albedo * (1.0 - metallic) * (delta / PI) * sss_strength * radiance;
+        contrib = max(contrib + sss_term, vec3<f32>(0.0));
+    }
+    return contrib;
 }
 
 fn perturb_normal(
@@ -348,7 +423,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(cam_len, 1e-6), cam_len > 1e-6);
 
     // Evaluate all implicit-derivative operations (textureSample, textureSampleCompare,
-    // dpdx/dpdy) unconditionally BEFORE any alpha-cutoff discard for strict WGSL uniformity.
+    // dpdx/dpdy/fwidth) unconditionally BEFORE any alpha-cutoff discard for strict WGSL uniformity.
     let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
     let base_texel = textureSample(base_color_tex, material_sampler, tex_uv);
     let normal_texel = textureSample(normal_tex, material_sampler, tex_uv);
@@ -358,6 +433,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(tex_uv);
     let duv2 = dpdy(tex_uv);
+    let footprint = length(fwidth(in.world_pos));
     // Use geometric normal for shadow receiver bias to avoid acne on steep normal-map ridges.
     let shadow = sample_shadow_pcf(in.world_pos, geo_n);
 
@@ -375,7 +451,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         normal_texel.rgb,
         inst.pbr_ext.x,
     );
-    let n = select(geo_n, perturbed_n, inst.pbr_ext.z > 0.5 && inst.pbr_ext.x > 0.0);
+    var n = select(geo_n, perturbed_n, inst.pbr_ext.z > 0.5 && inst.pbr_ext.x > 0.0);
 
     var albedo = inst.albedo.xyz * base_texel.rgb;
     let checker_scale = inst.pbr.z;
@@ -389,12 +465,66 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
 
     // glTF 2.0 metallic-roughness packing: G = roughness, B = metallic.
     let metallic = clamp(inst.pbr.x * mr_texel.b, 0.0, 1.0);
-    let roughness = clamp(inst.pbr.y * mr_texel.g, 0.04, 1.0);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    var roughness = clamp(inst.pbr.y * mr_texel.g, 0.04, 1.0);
 
-    // Directional sun + 3x3 PCF shadow
+    // Optional footprint-fading triplanar micro-detail + variance-to-roughness folding
+    // (Toksvig / Olano & Baker; adapted from azakhary/humanoit, MIT; see THIRD_PARTY.md).
+    var micro_cavity = 1.0;
+    let micro_strength = inst.surface_sss.w;
+    if inst.pbr.w > 0.5 && micro_strength > 0.0 {
+        let micro_scale = max(inst.surface_sss.z, 1e-4);
+        let m_dims = vec2<f32>(textureDimensions(micro_detail_tex, 0));
+        let texel_world = 1.0 / max(micro_scale * max(m_dims.x, m_dims.y), 1e-4);
+        let fade = clamp(1.0 - smoothstep(texel_world * 0.5, texel_world * 4.0, footprint), 0.0, 1.0);
+        if fade > 0.001 {
+            let aw = abs(geo_n);
+            let w2 = aw * aw;
+            let w4 = w2 * w2;
+            let tri_w = w4 / max(w4.x + w4.y + w4.z, 1e-6);
+            let p_sc = in.world_pos * micro_scale;
+            // Explicit LOD 0.0 is valid inside non-uniform control flow so zoomed-out pixels skip fetches.
+            let tx = textureSampleLevel(micro_detail_tex, material_sampler, p_sc.zy, 0.0).rgb;
+            let ty = textureSampleLevel(micro_detail_tex, material_sampler, p_sc.xz, 0.0).rgb;
+            let tz = textureSampleLevel(micro_detail_tex, material_sampler, p_sc.xy, 0.0).rgb;
+            let sx = tx.xy * 2.0 - vec2<f32>(1.0);
+            let sy = ty.xy * 2.0 - vec2<f32>(1.0);
+            let sz = tz.xy * 2.0 - vec2<f32>(1.0);
+            let world_perturb =
+                vec3<f32>(0.0, sx.y, sx.x) * tri_w.x
+                + vec3<f32>(sy.x, 0.0, sy.y) * tri_w.y
+                + vec3<f32>(sz.x, sz.y, 0.0) * tri_w.z;
+            let tangent_perturb = world_perturb - n * dot(world_perturb, n);
+            let n_micro = n + tangent_perturb * (fade * micro_strength);
+            let nm_len = length(n_micro);
+            n = select(n, n_micro / max(nm_len, 1e-6), nm_len > 1e-6);
+            let cav = tx.z * tri_w.x + ty.z * tri_w.y + tz.z * tri_w.z;
+            micro_cavity = mix(1.0, clamp(cav, 0.0, 1.0), fade * clamp(micro_strength, 0.0, 1.0) * 0.5);
+        }
+        // Fold unresolved micro-slope variance into GGX roughness so distant specular lobes widen smoothly.
+        let r2 = roughness * roughness;
+        let var_slope = (1.0 - fade) * micro_strength * micro_strength * 0.25;
+        roughness = clamp(sqrt(sqrt(r2 * r2 + 2.0 * var_slope)), 0.04, 1.0);
+    }
+    albedo = albedo * micro_cavity;
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let sss_strength = inst.surface_sss.x;
+    let sss_curvature = inst.surface_sss.y;
+
+    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS)
     let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;
-    var lo = eval_brdf(n, v, frame.sun_dir.xyz, albedo, metallic, roughness, f0, sun_radiance) * shadow;
+    var lo = eval_light_with_sss(
+        n,
+        v,
+        frame.sun_dir.xyz,
+        albedo,
+        metallic,
+        roughness,
+        f0,
+        sun_radiance,
+        sss_strength,
+        sss_curvature,
+    ) * shadow;
 
     // Local point lights
     let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 8.0));
@@ -411,17 +541,29 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let window = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
             let atten = (window * window) / max(dist_sq + 0.25, 0.25);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
-            lo = lo + eval_brdf(n, v, l, albedo, metallic, roughness, f0, rad);
+            lo = lo + eval_light_with_sss(
+                n,
+                v,
+                l,
+                albedo,
+                metallic,
+                roughness,
+                f0,
+                rad,
+                sss_strength,
+                sss_curvature,
+            );
         }
     }
 
-    // Hemisphere ambient lighting + analytic sky specular reflection (zero external cubemaps)
+    // Hemisphere ambient lighting + Karis envBRDFApprox analytic sky specular IBL (zero external cubemaps)
     let n_dot_v = max(dot(n, v), 0.0);
-    let fresnel_env = fresnel_schlick(n_dot_v, f0);
+    let brdf_env = env_brdf_approx(roughness, n_dot_v);
+    let spec_env_fresnel = f0 * brdf_env.x + vec3<f32>(brdf_env.y);
     let hemi_t = n.y * 0.5 + 0.5;
     let sky_avg = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, 0.45);
     let ambient_color = mix(frame.ground_color.xyz, sky_avg, hemi_t);
-    let kd_env = (vec3<f32>(1.0) - fresnel_env) * (1.0 - metallic);
+    let kd_env = clamp(vec3<f32>(1.0) - spec_env_fresnel, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
     let diffuse_ibl = ambient_color * albedo * kd_env * frame.sky_top.w;
 
     let refl_dir = reflect(-v, n);
@@ -447,12 +589,23 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         * shadow
         * sun_facing
         * frame.sky_top.w;
-    let specular_ibl = env_sky * fresnel_env * frame.sky_top.w * (0.25 + 0.75 * smoothness2)
-        + sun_ibl * fresnel_env * smoothness2;
+    let specular_ibl = env_sky * spec_env_fresnel * frame.sky_top.w
+        + sun_ibl * spec_env_fresnel * smoothness2;
     let ambient = diffuse_ibl + specular_ibl;
 
+    // Optional grazing-angle fuzz / velvet sheen (adapted from azakhary/humanoit, MIT).
+    var fuzz = vec3<f32>(0.0);
+    if inst.surface_fuzz.w > 0.0 {
+        let rim1 = clamp(1.0 - n_dot_v, 0.0, 1.0);
+        let rim2 = rim1 * rim1;
+        let rim4 = rim2 * rim2;
+        let fuzz_light = ambient_color * frame.sky_top.w
+            + sun_radiance * shadow * max(dot(n, frame.sun_dir.xyz), 0.15);
+        fuzz = inst.surface_fuzz.xyz * inst.surface_fuzz.w * rim4 * (1.0 - metallic) * fuzz_light;
+    }
+
     let emissive = inst.emissive.xyz * emissive_texel.rgb;
-    var hdr = sanitize_hdr(ambient + lo + emissive);
+    var hdr = sanitize_hdr(ambient + lo + fuzz + emissive);
 
     // Exponential distance fog (skipped when HDR post-pass depth_fog owns fog).
     let fog_density = frame.camera_pos.w;

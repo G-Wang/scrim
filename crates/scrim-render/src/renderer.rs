@@ -24,6 +24,8 @@ mod pbr_material_tests;
 mod post_fx;
 #[cfg(test)]
 mod post_fx_tests;
+#[cfg(test)]
+mod pr4a_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
@@ -140,6 +142,8 @@ struct InstanceGpu {
     emissive: [f32; 4],
     uv_transform: [f32; 4],
     pbr_ext: [f32; 4],
+    surface_sss: [f32; 4],
+    surface_fuzz: [f32; 4],
 }
 
 struct GpuMesh {
@@ -195,9 +199,9 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and material sampler use five sampled textures
-    // total (shadow + base_color, normal, metallic_roughness, emissive) in
-    // groups 1 and 2. Neither requires a storage texture.
+    // The comparison sampler and material sampler use seven sampled textures
+    // total (shadow + sss_lut in group 1; base_color, normal, metallic_roughness,
+    // emissive, micro_detail in group 2). Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -389,6 +393,16 @@ impl Renderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -681,6 +695,35 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..wgpu::SamplerDescriptor::default()
         });
+        let sss_lut_bytes = crate::sss_lut::build_sss_lut_rgba16f();
+        let sss_lut_size = wgpu::Extent3d {
+            width: crate::sss_lut::SSS_LUT_WIDTH,
+            height: crate::sss_lut::SSS_LUT_HEIGHT,
+            depth_or_array_layers: 1,
+        };
+        let sss_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrim-sss-lut"),
+            size: sss_lut_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            sss_lut_tex.as_image_copy(),
+            &sss_lut_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(crate::sss_lut::SSS_LUT_WIDTH * 8),
+                rows_per_image: Some(crate::sss_lut::SSS_LUT_HEIGHT),
+            },
+            sss_lut_size,
+        );
+        let sss_lut_view = sss_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scrim-shadow-bg"),
             layout: &shadow_bgl,
@@ -692,6 +735,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&sss_lut_view),
                 },
             ],
         });
@@ -951,7 +998,11 @@ impl Renderer {
                     inst.material.metallic,
                     inst.material.roughness,
                     inst.material.checker_scale,
-                    0.0,
+                    if inst.material.micro_detail_texture.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ],
                 emissive: [
                     inst.material.emissive[0],
@@ -967,11 +1018,23 @@ impl Renderer {
                     } else {
                         0.0
                     },
-                    if inst.material.has_any_texture() {
+                    if inst.material.has_uv_texture() {
                         1.0
                     } else {
                         0.0
                     },
+                ],
+                surface_sss: [
+                    inst.material.sss_strength,
+                    inst.material.sss_curvature,
+                    inst.material.micro_detail_scale,
+                    inst.material.micro_detail_strength,
+                ],
+                surface_fuzz: [
+                    inst.material.fuzz_color[0],
+                    inst.material.fuzz_color[1],
+                    inst.material.fuzz_color[2],
+                    inst.material.fuzz_strength,
                 ],
             });
             draw_items.push(DrawItem {
@@ -1699,7 +1762,7 @@ mod tests {
             );
             assert!(required.max_bind_groups >= 3);
             assert!(required.max_uniform_buffers_per_shader_stage >= 1);
-            assert!(required.max_sampled_textures_per_shader_stage >= 5);
+            assert!(required.max_sampled_textures_per_shader_stage >= 7);
             assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);

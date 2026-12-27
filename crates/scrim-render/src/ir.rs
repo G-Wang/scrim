@@ -540,6 +540,30 @@ const fn default_normal_scale() -> f32 {
     1.0
 }
 
+const fn default_sss_curvature() -> f32 {
+    0.5
+}
+
+const fn default_micro_detail_scale() -> f32 {
+    4.0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_default_sss_curvature(v: &f32) -> bool {
+    *v == default_sss_curvature()
+}
+
+fn is_zero_rgb(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
+fn is_default_micro_detail_scale(v: &f32) -> bool {
+    *v == default_micro_detail_scale()
+}
+
 /// Metallic-roughness PBR surface material (linear RGB colors).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -575,6 +599,33 @@ pub struct Material {
     /// surviving fragments render opaque (overriding alpha blending).
     #[serde(default)]
     pub alpha_cutoff: Option<f32>,
+    /// Pre-integrated subsurface scattering strength in `[0.0, 1.0]` (default `0.0`, disabled).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub sss_strength: f32,
+    /// Normalized surface curvature in `[0.0, 1.0]` indexing the pre-integrated SSS LUT (default `0.5`).
+    #[serde(
+        default = "default_sss_curvature",
+        skip_serializing_if = "is_default_sss_curvature"
+    )]
+    pub sss_curvature: f32,
+    /// Linear RGB grazing-angle fuzz / velvet sheen color (finite `>= 0.0`, default `[0.0; 3]`).
+    #[serde(default, skip_serializing_if = "is_zero_rgb")]
+    pub fuzz_color: [f32; 3],
+    /// Grazing-angle fuzz strength in `[0.0, 1.0]` (default `0.0`, disabled).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fuzz_strength: f32,
+    /// Key into [`Frame::textures`] (`Linear`). Triplanar micro-detail map (`R = dx`, `G = dy`, `B = cavity AO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_detail_texture: Option<u64>,
+    /// World-space triplanar tiling scale in `(0.0, 1024.0]` tiles/meter (default `4.0`).
+    #[serde(
+        default = "default_micro_detail_scale",
+        skip_serializing_if = "is_default_micro_detail_scale"
+    )]
+    pub micro_detail_scale: f32,
+    /// Micro-detail perturbation and distance-roughness folding strength in `[0.0, 2.0]` (default `0.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub micro_detail_strength: f32,
 }
 
 impl Default for Material {
@@ -593,6 +644,13 @@ impl Default for Material {
             metallic_roughness_texture: None,
             emissive_texture: None,
             alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 }
@@ -669,13 +727,56 @@ impl Material {
         self
     }
 
-    /// Returns `true` if any texture channel is bound on this material.
+    /// Enables pre-integrated skin subsurface scattering with `strength` in `[0, 1]` and `curvature` in `[0, 1]`.
     #[must_use]
-    pub const fn has_any_texture(&self) -> bool {
+    pub const fn with_sss(mut self, strength: f32, curvature: f32) -> Self {
+        self.sss_strength = strength;
+        self.sss_curvature = curvature;
+        self
+    }
+
+    /// Enables grazing-angle fuzz / sheen with linear `color` and `strength` in `[0, 1]`.
+    #[must_use]
+    pub const fn with_fuzz(mut self, color: [f32; 3], strength: f32) -> Self {
+        self.fuzz_color = color;
+        self.fuzz_strength = strength;
+        self
+    }
+
+    /// Binds a linear triplanar micro-detail texture (`R = dx`, `G = dy`, `B = cavity AO`).
+    #[must_use]
+    pub const fn with_micro_detail_texture(mut self, key: u64, scale: f32, strength: f32) -> Self {
+        self.micro_detail_texture = Some(key);
+        self.micro_detail_scale = scale;
+        self.micro_detail_strength = strength;
+        self
+    }
+
+    /// Returns `true` if any UV-sampled texture channel is bound on this material.
+    #[must_use]
+    pub const fn has_uv_texture(&self) -> bool {
         self.base_color_texture.is_some()
             || self.normal_texture.is_some()
             || self.metallic_roughness_texture.is_some()
             || self.emissive_texture.is_some()
+    }
+
+    /// Returns `true` if any texture channel (UV or triplanar micro-detail) is bound on this material.
+    #[must_use]
+    pub const fn has_any_texture(&self) -> bool {
+        self.has_uv_texture() || self.micro_detail_texture.is_some()
+    }
+
+    /// Returns `true` if any PR 4a surface fidelity extension differs from its default.
+    #[must_use]
+    pub fn has_surface_ext(&self) -> bool {
+        self.sss_strength != 0.0
+            || self.sss_curvature != default_sss_curvature()
+            || self.fuzz_color != [0.0; 3]
+            || self.fuzz_strength != 0.0
+            || self.micro_detail_texture.is_some()
+            || self.micro_detail_scale != default_micro_detail_scale()
+            || self.micro_detail_strength != 0.0
     }
 
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
@@ -694,6 +795,13 @@ impl Material {
             metallic_roughness_texture: None,
             emissive_texture: None,
             alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -724,6 +832,13 @@ impl Material {
             metallic_roughness_texture: None,
             emissive_texture: None,
             alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -754,6 +869,13 @@ impl Material {
             metallic_roughness_texture: None,
             emissive_texture: None,
             alpha_cutoff: None,
+            sss_strength: 0.0,
+            sss_curvature: default_sss_curvature(),
+            fuzz_color: [0.0; 3],
+            fuzz_strength: 0.0,
+            micro_detail_texture: None,
+            micro_detail_scale: default_micro_detail_scale(),
+            micro_detail_strength: 0.0,
         }
     }
 
@@ -805,6 +927,42 @@ impl Material {
         {
             return Err(render_err(format!(
                 "{ctx}.alpha_cutoff = {cutoff} must be finite in [0.0, 1.0]"
+            )));
+        }
+        if !self.sss_strength.is_finite() || !(0.0..=1.0).contains(&self.sss_strength) {
+            return Err(render_err(format!(
+                "{ctx}.sss_strength = {} must be finite in [0.0, 1.0]",
+                self.sss_strength
+            )));
+        }
+        if !self.sss_curvature.is_finite() || !(0.0..=1.0).contains(&self.sss_curvature) {
+            return Err(render_err(format!(
+                "{ctx}.sss_curvature = {} must be finite in [0.0, 1.0]",
+                self.sss_curvature
+            )));
+        }
+        validate_rgb(&format!("{ctx}.fuzz_color"), self.fuzz_color)?;
+        if !self.fuzz_strength.is_finite() || !(0.0..=1.0).contains(&self.fuzz_strength) {
+            return Err(render_err(format!(
+                "{ctx}.fuzz_strength = {} must be finite in [0.0, 1.0]",
+                self.fuzz_strength
+            )));
+        }
+        if !self.micro_detail_scale.is_finite()
+            || self.micro_detail_scale <= 0.0
+            || self.micro_detail_scale > 1024.0
+        {
+            return Err(render_err(format!(
+                "{ctx}.micro_detail_scale = {} must be finite in (0.0, 1024.0]",
+                self.micro_detail_scale
+            )));
+        }
+        if !self.micro_detail_strength.is_finite()
+            || !(0.0..=2.0).contains(&self.micro_detail_strength)
+        {
+            return Err(render_err(format!(
+                "{ctx}.micro_detail_strength = {} must be finite in [0.0, 2.0]",
+                self.micro_detail_strength
             )));
         }
         Ok(())
@@ -1261,17 +1419,136 @@ impl Default for OutlineConfig {
     }
 }
 
-/// Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` post-processing configuration.
+const fn default_tint_key() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn is_default_contact_ao(v: &ContactAoConfig) -> bool {
+    *v == ContactAoConfig::default()
+}
+
+fn is_default_ssgi(v: &SsgiConfig) -> bool {
+    *v == SsgiConfig::default()
+}
+
+fn is_default_dof(v: &DofConfig) -> bool {
+    *v == DofConfig::default()
+}
+
+fn is_default_spatial_aa(v: &SpatialAaConfig) -> bool {
+    *v == SpatialAaConfig::default()
+}
+
+fn is_default_tint_key(v: &[f32; 3]) -> bool {
+    *v == default_tint_key()
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// 15-tap golden-angle depth-buffer contact ambient occlusion settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContactAoConfig {
+    pub enabled: bool,
+    /// Screen-space sampling radius in `[1.0, 64.0]` pixels (default `10.0`).
+    pub radius_px: f32,
+    /// World-space occlusion falloff radius in `[0.05, 10.0]` meters (default `0.6`).
+    pub world_radius: f32,
+    /// View-space depth bias in `[0.0, 0.5]` meters to avoid self-occlusion (default `0.05`).
+    pub bias: f32,
+    /// Occlusion darkening intensity in `[0.0, 2.0]` (default `0.6`).
+    pub strength: f32,
+}
+
+impl Default for ContactAoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius_px: 10.0,
+            world_radius: 0.6,
+            bias: 0.05,
+            strength: 0.6,
+        }
+    }
+}
+
+/// Depth-buffer screen-space indirect bounce (`bounced` SSGI) settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SsgiConfig {
+    pub enabled: bool,
+    /// Screen-space bounce gather radius in `[1.0, 64.0]` pixels (default `12.0`).
+    pub radius_px: f32,
+    /// Indirect bounce multiplier in `[0.0, 4.0]` (default `0.35`).
+    pub intensity: f32,
+    /// Depth similarity falloff in `[0.05, 50.0]` meters (default `1.5`).
+    pub depth_falloff: f32,
+}
+
+impl Default for SsgiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius_px: 12.0,
+            intensity: 0.35,
+            depth_falloff: 1.5,
+        }
+    }
+}
+
+/// Depth-of-field bokeh blur (`focus_blur`) settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DofConfig {
+    pub enabled: bool,
+    /// In-focus view distance in `(0.0, 10000.0]` meters (default `8.0`).
+    pub focus_dist: f32,
+    /// Depth transition range to full circle-of-confusion in `[0.05, 10000.0]` meters (default `4.0`).
+    pub focus_range: f32,
+    /// Maximum blur radius in `[0.0, 24.0]` pixels (default `6.0`).
+    pub max_blur_px: f32,
+}
+
+impl Default for DofConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_dist: 8.0,
+            focus_range: 4.0,
+            max_blur_px: 6.0,
+        }
+    }
+}
+
+/// Single-pass edge-aware spatial anti-aliasing settings (`post_fx.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpatialAaConfig {
+    pub enabled: bool,
+    /// Blend strength in `[0.0, 1.0]` (default `0.75`).
+    pub strength: f32,
+    /// Tonemapped luma contrast threshold in `[0.01, 1.0]` (default `0.125`).
+    pub edge_threshold: f32,
+}
+
+impl Default for SpatialAaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.75,
+            edge_threshold: 0.125,
+        }
+    }
+}
+
+/// Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` + unified post-FX
+/// settings shared identically across `render()`, `render_to_view()`, and `MultiviewCapture`.
 ///
-/// When `hdr_pipeline` is `false` (the default), the renderer runs its zero-overhead single-pass
-/// path with no extra VRAM or passes. When `hdr_pipeline` is `true`, sky and scene geometry render
-/// into a shared linear `Rgba16Float` buffer alongside a sampleable `Depth32Float` buffer so
-/// bloom, depth fog, depth outlines, exposure, and selectable tone mapping run identically across
-/// `render()`, `render_to_view()`, and `MultiviewCapture`.
-///
-/// Note: translucent instances blend in linear HDR without writing depth, so `depth_fog` and
-/// `outline` sample the opaque/sky depth buffer; leave `depth_fog = false` to preserve inline
-/// world-distance fog on translucent glass.
+/// Note: translucent instances blend in linear HDR without writing depth, so depth-based
+/// post effects (`depth_fog`, `outline`, `contact_ao`, `ssgi`, `dof`) sample the opaque/sky
+/// depth buffer; leave `depth_fog = false` to preserve inline world-distance fog on glass.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostFxConfig {
@@ -1284,6 +1561,27 @@ pub struct PostFxConfig {
     /// When `true` (and `hdr_pipeline` is `true`), applies `environment.fog_*` in the composite
     /// pass from reconstructed Euclidean ray depth instead of inline in `fs_main`.
     pub depth_fog: bool,
+    /// 15-tap golden-angle depth-buffer contact AO (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_contact_ao")]
+    pub contact_ao: ContactAoConfig,
+    /// Depth-buffer screen-space indirect bounce (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_ssgi")]
+    pub ssgi: SsgiConfig,
+    /// Depth-of-field bokeh blur with near-field bleed guard (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_dof")]
+    pub dof: DofConfig,
+    /// Single-pass edge-aware spatial AA (requires `hdr_pipeline = true`).
+    #[serde(default, skip_serializing_if = "is_default_spatial_aa")]
+    pub spatial_aa: SpatialAaConfig,
+    /// Luminance-preserving linear RGB key tint multipliers in `[0.0, 4.0]` (default `[1.0; 3]`).
+    #[serde(
+        default = "default_tint_key",
+        skip_serializing_if = "is_default_tint_key"
+    )]
+    pub tint_key: [f32; 3],
+    /// Opt-in deterministic per-pixel TPDF ±1-LSB quantization dither (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dither: bool,
 }
 
 impl Default for PostFxConfig {
@@ -1295,15 +1593,43 @@ impl Default for PostFxConfig {
             bloom: BloomConfig::default(),
             outline: OutlineConfig::default(),
             depth_fog: false,
+            contact_ao: ContactAoConfig::default(),
+            ssgi: SsgiConfig::default(),
+            dof: DofConfig::default(),
+            spatial_aa: SpatialAaConfig::default(),
+            tint_key: default_tint_key(),
+            dither: false,
         }
     }
 }
 
 impl PostFxConfig {
+    /// Returns `true` when the PR #47 base HDR/post-FX fields equal their defaults.
+    #[must_use]
+    pub fn is_v2_default(&self) -> bool {
+        !self.hdr_pipeline
+            && self.tonemap == TonemapMode::Aces
+            && self.exposure == 1.0
+            && self.bloom == BloomConfig::default()
+            && self.outline == OutlineConfig::default()
+            && !self.depth_fog
+    }
+
+    /// Returns `true` when the PR 4a quality post-FX fields equal their defaults.
+    #[must_use]
+    pub fn is_quality_default(&self) -> bool {
+        self.contact_ao == ContactAoConfig::default()
+            && self.ssgi == SsgiConfig::default()
+            && self.dof == DofConfig::default()
+            && self.spatial_aa == SpatialAaConfig::default()
+            && self.tint_key == default_tint_key()
+            && !self.dither
+    }
+
     /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
     #[must_use]
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        self.is_v2_default() && self.is_quality_default()
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -1351,6 +1677,97 @@ impl PostFxConfig {
                 "post_fx.outline.depth_threshold = {} must be finite in [1e-4, 10.0]",
                 self.outline.depth_threshold
             )));
+        }
+        if !self.contact_ao.radius_px.is_finite()
+            || !(1.0..=64.0).contains(&self.contact_ao.radius_px)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.radius_px = {} must be finite in [1.0, 64.0]",
+                self.contact_ao.radius_px
+            )));
+        }
+        if !self.contact_ao.world_radius.is_finite()
+            || !(0.05..=10.0).contains(&self.contact_ao.world_radius)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.world_radius = {} must be finite in [0.05, 10.0]",
+                self.contact_ao.world_radius
+            )));
+        }
+        if !self.contact_ao.bias.is_finite() || !(0.0..=0.5).contains(&self.contact_ao.bias) {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.bias = {} must be finite in [0.0, 0.5]",
+                self.contact_ao.bias
+            )));
+        }
+        if !self.contact_ao.strength.is_finite() || !(0.0..=2.0).contains(&self.contact_ao.strength)
+        {
+            return Err(render_err(format!(
+                "post_fx.contact_ao.strength = {} must be finite in [0.0, 2.0]",
+                self.contact_ao.strength
+            )));
+        }
+        if !self.ssgi.radius_px.is_finite() || !(1.0..=64.0).contains(&self.ssgi.radius_px) {
+            return Err(render_err(format!(
+                "post_fx.ssgi.radius_px = {} must be finite in [1.0, 64.0]",
+                self.ssgi.radius_px
+            )));
+        }
+        if !self.ssgi.intensity.is_finite() || !(0.0..=4.0).contains(&self.ssgi.intensity) {
+            return Err(render_err(format!(
+                "post_fx.ssgi.intensity = {} must be finite in [0.0, 4.0]",
+                self.ssgi.intensity
+            )));
+        }
+        if !self.ssgi.depth_falloff.is_finite() || !(0.05..=50.0).contains(&self.ssgi.depth_falloff)
+        {
+            return Err(render_err(format!(
+                "post_fx.ssgi.depth_falloff = {} must be finite in [0.05, 50.0]",
+                self.ssgi.depth_falloff
+            )));
+        }
+        if !self.dof.focus_dist.is_finite()
+            || self.dof.focus_dist <= 0.0
+            || self.dof.focus_dist > 10_000.0
+        {
+            return Err(render_err(format!(
+                "post_fx.dof.focus_dist = {} must be finite in (0.0, 10000.0]",
+                self.dof.focus_dist
+            )));
+        }
+        if !self.dof.focus_range.is_finite() || !(0.05..=10_000.0).contains(&self.dof.focus_range) {
+            return Err(render_err(format!(
+                "post_fx.dof.focus_range = {} must be finite in [0.05, 10000.0]",
+                self.dof.focus_range
+            )));
+        }
+        if !self.dof.max_blur_px.is_finite() || !(0.0..=24.0).contains(&self.dof.max_blur_px) {
+            return Err(render_err(format!(
+                "post_fx.dof.max_blur_px = {} must be finite in [0.0, 24.0]",
+                self.dof.max_blur_px
+            )));
+        }
+        if !self.spatial_aa.strength.is_finite() || !(0.0..=1.0).contains(&self.spatial_aa.strength)
+        {
+            return Err(render_err(format!(
+                "post_fx.spatial_aa.strength = {} must be finite in [0.0, 1.0]",
+                self.spatial_aa.strength
+            )));
+        }
+        if !self.spatial_aa.edge_threshold.is_finite()
+            || !(0.01..=1.0).contains(&self.spatial_aa.edge_threshold)
+        {
+            return Err(render_err(format!(
+                "post_fx.spatial_aa.edge_threshold = {} must be finite in [0.01, 1.0]",
+                self.spatial_aa.edge_threshold
+            )));
+        }
+        for (c, &v) in self.tint_key.iter().enumerate() {
+            if !v.is_finite() || !(0.0..=4.0).contains(&v) {
+                return Err(render_err(format!(
+                    "post_fx.tint_key[{c}] = {v} must be finite in [0.0, 4.0]"
+                )));
+            }
         }
         Ok(())
     }
@@ -1484,8 +1901,9 @@ impl Frame {
             if !inst.material.has_any_texture() {
                 continue;
             }
-            // Check textured meshes only, once per mesh regardless of key reuse.
-            if let Primitive::Custom(name) = &inst.mesh
+            // Check UV-textured custom meshes only, once per mesh regardless of key reuse.
+            if inst.material.has_uv_texture()
+                && let Primitive::Custom(name) = &inst.mesh
                 && sampled_meshes.insert(name)
                 && self.custom_meshes[name]
                     .vertices
@@ -1516,6 +1934,11 @@ impl Frame {
                     "emissive_texture",
                     inst.material.emissive_texture,
                     TextureColorSpace::Srgb,
+                ),
+                (
+                    "micro_detail_texture",
+                    inst.material.micro_detail_texture,
+                    TextureColorSpace::Linear,
                 ),
             ];
             for (slot_name, opt_key, expected_space) in slots {
@@ -2008,8 +2431,8 @@ impl Frame {
             }
         }
 
-        // Leave all v1 / tex-ext-v1 / pbr-ext-v2 byte streams intact when post_fx is default.
-        if !self.post_fx.is_default() {
+        // Leave all v1 / tex-ext-v1 / pbr-ext-v2 byte streams intact when PR #47 post_fx is default.
+        if !self.post_fx.is_v2_default() {
             let p = &self.post_fx;
             h.write_str("scrim-render-ir-postfx-v2");
             h.write_bool(p.hdr_pipeline);
@@ -2029,6 +2452,48 @@ impl Frame {
             hash_f32_slice(&mut h, &p.outline.color);
             h.write_f32(p.outline.strength);
             h.write_f32(p.outline.depth_threshold);
+        }
+
+        // Gated PR 4a surface extension block (preserves all v1/tex/pbr/postfx-v2 digests).
+        if instances.iter().any(|i| i.material.has_surface_ext()) {
+            h.write_str("scrim-render-ir-surface-ext-v1");
+            for inst in instances {
+                let m = &inst.material;
+                h.write_f32(m.sss_strength);
+                h.write_f32(m.sss_curvature);
+                hash_f32_slice(&mut h, &m.fuzz_color);
+                h.write_f32(m.fuzz_strength);
+                h.write_bool(m.micro_detail_texture.is_some());
+                if let Some(key) = m.micro_detail_texture {
+                    h.write_u64(key);
+                }
+                h.write_f32(m.micro_detail_scale);
+                h.write_f32(m.micro_detail_strength);
+            }
+        }
+
+        // Gated PR 4a post-FX quality extension block (preserves all PR #47 digests).
+        if !self.post_fx.is_quality_default() {
+            let p = &self.post_fx;
+            h.write_str("scrim-render-ir-postfx-quality-v1");
+            h.write_bool(p.contact_ao.enabled);
+            h.write_f32(p.contact_ao.radius_px);
+            h.write_f32(p.contact_ao.world_radius);
+            h.write_f32(p.contact_ao.bias);
+            h.write_f32(p.contact_ao.strength);
+            h.write_bool(p.ssgi.enabled);
+            h.write_f32(p.ssgi.radius_px);
+            h.write_f32(p.ssgi.intensity);
+            h.write_f32(p.ssgi.depth_falloff);
+            h.write_bool(p.dof.enabled);
+            h.write_f32(p.dof.focus_dist);
+            h.write_f32(p.dof.focus_range);
+            h.write_f32(p.dof.max_blur_px);
+            h.write_bool(p.spatial_aa.enabled);
+            h.write_f32(p.spatial_aa.strength);
+            h.write_f32(p.spatial_aa.edge_threshold);
+            hash_f32_slice(&mut h, &p.tint_key);
+            h.write_bool(p.dither);
         }
         format!("{:016x}", h.finish())
     }
@@ -2095,6 +2560,12 @@ impl Frame {
                 "normal_scale": inst.material.normal_scale,
                 "metallic_roughness_texture": inst.material.metallic_roughness_texture,
                 "emissive_texture": inst.material.emissive_texture,
+                "micro_detail_texture": inst.material.micro_detail_texture,
+                "micro_detail_scale": inst.material.micro_detail_scale,
+                "micro_detail_strength": inst.material.micro_detail_strength,
+                "sss_strength": inst.material.sss_strength,
+                "sss_curvature": inst.material.sss_curvature,
+                "fuzz_strength": inst.material.fuzz_strength,
                 "alpha_cutoff": inst.material.alpha_cutoff,
                 "uv_scale": inst.material.uv_scale,
                 "uv_offset": inst.material.uv_offset,
