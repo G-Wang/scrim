@@ -248,6 +248,9 @@ fn main() -> std::process::ExitCode {
 - **Drop resource guards before borrowing other stores** if the same system later borrows the same resource again (`drop(econ);`).
 - **Verify `game.toml` in a unit test:** `scrim::Host::new(&GAME).check_game_file(Path::new("game.toml"), Some("my-sim")).unwrap();`.
 
+**Pause for equipment.** Run `cargo run -p scrim-core --example paused_equipment` for local previews, frozen combat and replayable typed commits. A pause requested this tick applies to the next one.
+See `crates/scrim-platform/tests/paused_equipment.rs` for held controls and clock reset. Paused ticks consume taps and age the two-tick event window. Include them in replay length.
+
 ## 4. Writing Declarative TOML Scenarios (`scenarios/*.toml`)
 
 ```toml
