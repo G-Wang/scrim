@@ -163,6 +163,13 @@ a PR is merged.
   (H. W. Kuhn, 1960); and Voronoi point-to-triangle projection (C. Ericson, *Real-Time Collision
   Detection*, 2004, §5.1.5). Zero third-party code was copied.
 
+- **glTF 2.0 / GLB Container, Accessor Decoding, Appendix C Cubic Splines & RFC 4648 Base64** (`crates/scrim-gltf/src/`):
+  Clean-room `#![forbid(unsafe_code)]`, `wasm32`-clean Rust implementation built directly from the
+  published Khronos glTF 2.0 Specification (v2.0.1, §3.6.2, §3.11, §4.4, and Appendix C cubic
+  Hermite spline equations, <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html>),
+  RFC 4648 Section 4 strict Base64 decoding, and Shepperd's 1978 matrix-to-quaternion extraction.
+  Zero third-party glTF parser code was copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

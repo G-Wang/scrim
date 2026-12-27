@@ -510,6 +510,75 @@ impl Skeleton {
         })
     }
 
+    /// Builds a topologically ordered [`Skeleton`] using caller-provided explicit
+    /// column-major 4×4 inverse bind matrices (e.g., imported from glTF 2.0
+    /// `skin.inverseBindMatrices`) instead of deriving them from `bind_local`.
+    ///
+    /// Every matrix is validated to be finite, affine (bottom row `[0, 0, 0, 1]`
+    /// within `1e-4`), and orientation-preserving (`det(upper 3x3) > 1e-12`), with
+    /// `-0.0` canonicalized to `+0.0`. Note that `AnimLibrary` v1 binary snapshots
+    /// reconstruct inverse bind matrices from `bind_local` on restore.
+    pub fn new_with_inverse_bind_mats(
+        name: impl Into<String>,
+        bones: Vec<Bone>,
+        inv_bind_mats: Vec<[f32; 16]>,
+    ) -> Result<Self, Error> {
+        let mut skel = Self::new(name, bones)?;
+        if inv_bind_mats.len() != skel.bones.len() {
+            return Err(anim_err(format!(
+                "Skeleton `{}` inv_bind_mats count {} does not match bone count {}",
+                skel.name,
+                inv_bind_mats.len(),
+                skel.bones.len()
+            )));
+        }
+        let mut clean_ibms = Vec::with_capacity(inv_bind_mats.len());
+        for (i, m) in inv_bind_mats.into_iter().enumerate() {
+            if m.iter().any(|x| !x.is_finite()) {
+                return Err(anim_err(format!(
+                    "Skeleton `{}` inv_bind_mats[{i}] contains non-finite entries",
+                    skel.name
+                )));
+            }
+            if m[3].abs() > 1e-4
+                || m[7].abs() > 1e-4
+                || m[11].abs() > 1e-4
+                || (m[15] - 1.0).abs() > 1e-4
+            {
+                return Err(anim_err(format!(
+                    "Skeleton `{}` inv_bind_mats[{i}] must be affine with bottom row [0, 0, 0, 1]",
+                    skel.name
+                )));
+            }
+            let c0 = [m[0] as f64, m[1] as f64, m[2] as f64];
+            let c1 = [m[4] as f64, m[5] as f64, m[6] as f64];
+            let c2 = [m[8] as f64, m[9] as f64, m[10] as f64];
+            let cx = [
+                c1[1] * c2[2] - c1[2] * c2[1],
+                c1[2] * c2[0] - c1[0] * c2[2],
+                c1[0] * c2[1] - c1[1] * c2[0],
+            ];
+            let det = (c0[0] * cx[0] + c0[1] * cx[1]) + c0[2] * cx[2];
+            if !det.is_finite() || det <= 1e-12 {
+                return Err(anim_err(format!(
+                    "Skeleton `{}` inv_bind_mats[{i}] has non-positive or degenerate upper-3x3 determinant {det}",
+                    skel.name
+                )));
+            }
+            let mut clean = [0.0_f32; 16];
+            for (dst, src) in clean.iter_mut().zip(m.iter()) {
+                *dst = canon_f32(*src);
+            }
+            clean[3] = 0.0;
+            clean[7] = 0.0;
+            clean[11] = 0.0;
+            clean[15] = 1.0;
+            clean_ibms.push(clean);
+        }
+        skel.inv_bind_mats = clean_ibms;
+        Ok(skel)
+    }
+
     /// Clean-room 18-bone procedural humanoid biped skeleton (`+Y` up, `+Z` forward, feet at `y = 0.0`).
     pub fn humanoid_biped(name: impl Into<String>) -> Self {
         let bones = vec![
@@ -727,4 +796,118 @@ pub struct ModelPose {
 pub struct SkinPalette {
     /// Column-major 4×4 matrix per bone index.
     pub matrices: Vec<[f32; 16]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_bone_chain() -> Vec<Bone> {
+        vec![
+            Bone::new("root", None, Trs::IDENTITY),
+            Bone::new(
+                "child",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            ),
+        ]
+    }
+
+    fn translation_mat4(tx: f32, ty: f32, tz: f32) -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, // col 0
+            0.0, 1.0, 0.0, 0.0, // col 1
+            0.0, 0.0, 1.0, 0.0, // col 2
+            tx, ty, tz, 1.0, // col 3
+        ]
+    }
+
+    #[test]
+    fn new_with_inverse_bind_mats_preserves_explicit_ibms_and_canonicalizes_neg_zero() {
+        let mut ibm0 = translation_mat4(-0.0, 0.5, 0.0);
+        ibm0[3] = -0.0;
+        let ibm1 = translation_mat4(0.0, -2.0, 0.0);
+        let skel =
+            Skeleton::new_with_inverse_bind_mats("explicit", two_bone_chain(), vec![ibm0, ibm1])
+                .expect("valid explicit IBMs");
+        assert_eq!(skel.inv_bind_mats()[0][12].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(skel.inv_bind_mats()[0][13], 0.5);
+        assert_eq!(skel.inv_bind_mats()[1][13], -2.0);
+
+        let local = skel.bind_local_pose();
+        let mut model = ModelPose::default();
+        let mut palette = SkinPalette::default();
+        skel.eval_model_pose(&local, &mut model);
+        skel.eval_skin_palette(&model, &mut palette);
+        // child model_pose is ty=+1.0, explicit IBM is ty=-2.0 -> skin matrix has ty=-1.0
+        assert!((palette.matrices[1][13] - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn new_with_inverse_bind_mats_rejects_invalid_inputs() {
+        // Length mismatch
+        let err = Skeleton::new_with_inverse_bind_mats(
+            "bad_len",
+            two_bone_chain(),
+            vec![translation_mat4(0.0, 0.0, 0.0)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-ANIM");
+
+        // Non-finite entry
+        let mut nan_m = translation_mat4(0.0, 0.0, 0.0);
+        nan_m[12] = f32::NAN;
+        assert_eq!(
+            Skeleton::new_with_inverse_bind_mats(
+                "bad_nan",
+                two_bone_chain(),
+                vec![nan_m, translation_mat4(0.0, 0.0, 0.0)]
+            )
+            .unwrap_err()
+            .code,
+            "E-ANIM"
+        );
+
+        // Non-affine bottom row
+        let mut persp = translation_mat4(0.0, 0.0, 0.0);
+        persp[3] = 0.01;
+        assert_eq!(
+            Skeleton::new_with_inverse_bind_mats(
+                "bad_affine",
+                two_bone_chain(),
+                vec![persp, translation_mat4(0.0, 0.0, 0.0)]
+            )
+            .unwrap_err()
+            .code,
+            "E-ANIM"
+        );
+
+        // Reflection / negative determinant
+        let mut refl = translation_mat4(0.0, 0.0, 0.0);
+        refl[0] = -1.0;
+        assert_eq!(
+            Skeleton::new_with_inverse_bind_mats(
+                "bad_refl",
+                two_bone_chain(),
+                vec![refl, translation_mat4(0.0, 0.0, 0.0)]
+            )
+            .unwrap_err()
+            .code,
+            "E-ANIM"
+        );
+
+        // Singular / zero determinant
+        let mut sing = translation_mat4(0.0, 0.0, 0.0);
+        sing[10] = 0.0;
+        assert_eq!(
+            Skeleton::new_with_inverse_bind_mats(
+                "bad_sing",
+                two_bone_chain(),
+                vec![sing, translation_mat4(0.0, 0.0, 0.0)]
+            )
+            .unwrap_err()
+            .code,
+            "E-ANIM"
+        );
+    }
 }

@@ -737,6 +737,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-gltf"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "png",
+ "scrim-anim",
+ "scrim-core",
+ "scrim-math",
+ "scrim-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "scrim-math"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1358,6 +1371,7 @@ dependencies = [
  "scrim-anim",
  "scrim-audio",
  "scrim-core",
+ "scrim-gltf",
  "scrim-math",
  "scrim-nav",
  "scrim-physics",

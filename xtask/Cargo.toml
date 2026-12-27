@@ -11,6 +11,7 @@ publish = false
 scrim-anim = { path = "../crates/scrim-anim" }
 scrim-audio = { path = "../crates/scrim-audio" }
 scrim-core = { path = "../crates/scrim-core" }
+scrim-gltf = { path = "../crates/scrim-gltf" }
 scrim-math = { path = "../crates/scrim-math" }
 scrim-nav = { path = "../crates/scrim-nav" }
 scrim-physics = { path = "../crates/scrim-physics" }
