@@ -418,6 +418,44 @@ pub struct SupportPlane {
     pub support_normal_local: Vec3,
 }
 
+mod sdf;
+pub use sdf::{AttachmentSampleSphere, SdfClearanceReport, WorstSdfClearanceEvent};
+
+// Plane and SDF measurements accept exactly the same pose domain, even
+// when the current frame has no surface or the list of samples is empty.
+fn attachment_bone_count(frames: &[MotionFrame], label: &str) -> Result<usize, Error> {
+    let count = frames
+        .first()
+        .map_or(MAX_SKELETON_BONES, |frame| frame.model_bones.len());
+    if count > MAX_SKELETON_BONES {
+        return Err(anim_err(format!(
+            "{label}: {count} bones exceed {MAX_SKELETON_BONES}"
+        )));
+    }
+    Ok(count)
+}
+
+fn attachment_transforms(
+    frame: &MotionFrame,
+    count: usize,
+    bones: &mut Vec<Trs>,
+    error: &dyn Fn(&str) -> Error,
+) -> Result<Trs, Error> {
+    let body = checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body")
+        .map_err(|e| error(&e.message))?;
+    if frame.model_bones.len() != count {
+        return Err(error(&format!(
+            "expected {count} model bones, found {}",
+            frame.model_bones.len()
+        )));
+    }
+    bones.clear();
+    for (i, b) in frame.model_bones.iter().enumerate() {
+        bones.push(checked(*b, "model").map_err(|e| error(&format!("bone {i}: {}", e.message)))?);
+    }
+    Ok(body)
+}
+
 /// A rigid attachment sample, such as the end of a boot or a sword tip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttachmentSamplePoint {
@@ -475,14 +513,7 @@ impl MotionAnalyzer {
                 supports.len()
             )));
         }
-        let count = frames
-            .first()
-            .map_or(MAX_SKELETON_BONES, |frame| frame.model_bones.len());
-        if count > MAX_SKELETON_BONES {
-            return Err(anim_err(format!(
-                "attachment_clearance: {count} bones exceed {MAX_SKELETON_BONES}"
-            )));
-        }
+        let count = attachment_bone_count(frames, "attachment_clearance")?;
         for (i, p) in points.iter().enumerate() {
             if p.bone_index >= count {
                 return Err(anim_err(format!(
@@ -504,20 +535,7 @@ impl MotionAnalyzer {
         for (frame_index, (frame, &surfaces)) in frames.iter().zip(supports).enumerate() {
             let error =
                 |why: &str| anim_err(format!("attachment_clearance frame {frame_index}: {why}"));
-            let body = checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body")
-                .map_err(|e| error(&e.message))?;
-            if frame.model_bones.len() != count {
-                return Err(error(&format!(
-                    "expected {count} model bones, found {}",
-                    frame.model_bones.len()
-                )));
-            }
-            bones.clear();
-            for (i, b) in frame.model_bones.iter().enumerate() {
-                bones.push(
-                    checked(*b, "model").map_err(|e| error(&format!("bone {i}: {}", e.message)))?,
-                );
-            }
+            let body = attachment_transforms(frame, count, &mut bones, &error)?;
             planes.clear();
             for (i, plane) in surfaces.iter().enumerate() {
                 let invalid =

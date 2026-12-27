@@ -3,10 +3,11 @@
 use std::f32::consts::PI;
 
 use scrim_anim::{
-    AnimClip, Bone, BoneCapsuleSpec, BoneTrack, ContactPadSpec, ContactSolverConfig, CouplingMode,
-    DEFAULT_STITCH_DOT_TOL, JointAxisKind, JointFrame, JointLimitSpec, Keyframe,
-    LeverArmSeatConfig, LinearJointCoupling, MAX_CONTACT_PADS, MAX_FRICTION_ITERS, MAX_LM_ITERS,
-    PadContactDiagnostic, Skeleton, Trs, check_clip_stitch_continuity, evaluate_contact_objective,
+    AnimClip, AttachmentSampleSphere, Bone, BoneCapsuleSpec, BoneTrack, ContactPadSpec,
+    ContactSolverConfig, CouplingMode, DEFAULT_STITCH_DOT_TOL, JointAxisKind, JointFrame,
+    JointLimitSpec, Keyframe, LeverArmSeatConfig, LinearJointCoupling, LocalPose, MAX_CONTACT_PADS,
+    MAX_FRICTION_ITERS, MAX_LM_ITERS, ModelPose, MotionAnalyzer, MotionFrame, PadContactDiagnostic,
+    Skeleton, Trs, check_clip_stitch_continuity, evaluate_contact_objective,
     evaluate_ferrari_canny_epsilon, require_chain_bones, sample_quarter_frame_contacts,
     solve_friction_cone_forces, solve_multi_contact_lm,
 };
@@ -979,6 +980,18 @@ fn oracle3_ferrari_canny_force_closure_and_coulomb_friction_cone_oracles() {
     }
 }
 
+fn solved_frame(skeleton: &Skeleton, pose: &LocalPose) -> MotionFrame {
+    let mut model = ModelPose::default();
+    skeleton.eval_model_pose(pose, &mut model);
+    MotionFrame {
+        dt: 1. / 60.,
+        body_pos: Vec3::ZERO,
+        body_rot: Quat::IDENTITY,
+        model_bones: model.bones,
+        local_bones: None,
+    }
+}
+
 #[test]
 fn canonical_10_case_prop_agnostic_grasp_and_contact_benchmarks() {
     let cyl_x_rot = {
@@ -1040,6 +1053,24 @@ fn canonical_10_case_prop_agnostic_grasp_and_contact_benchmarks() {
             fc.is_force_closure,
             "case 1 should reach force closure: {fc:?}"
         );
+
+        // Force closure does not mean every contact is reachable. The
+        // palm is locked at the root while the articulated digits close.
+        let palm = rig.pads[0];
+        let probe = AttachmentSampleSphere {
+            bone_index: usize::from(palm.bone_idx),
+            local_point: palm.local_point,
+            radius: 0.,
+        };
+        let report = MotionAnalyzer::attachment_sdf_clearance(
+            &[solved_frame(&rig.skeleton, &lp)],
+            &[probe],
+            &[Some(&cyl)],
+        )
+        .unwrap();
+        let gap = report.min_signed_clearance_m.unwrap();
+        assert!((gap - 0.014861498).abs() < 1e-7, "palm gap {gap}");
+        assert!((gap - f64::from(rep.pads[0].signed_distance)).abs() < 1e-7);
     }
 
     // === Case 2: sphere_cradle (5-finger hand + oblique thumb CMC vs r=4.5cm sphere) ===
@@ -1604,6 +1635,36 @@ fn canonical_10_case_prop_agnostic_grasp_and_contact_benchmarks() {
         )
         .expect("claw fc");
         assert!(fc.is_force_closure && fc.epsilon >= 0.20, "claw fc={fc:?}");
+
+        // The centreline pads clear the sphere, but the actual capsule
+        // tips extend about 7.54 mm into it at this very same pose.
+        let frames = [solved_frame(&skel, &lp)];
+        let mut probes: Vec<_> = capsules
+            .iter()
+            .map(|c| AttachmentSampleSphere {
+                bone_index: usize::from(c.bone_idx),
+                local_point: c.local_b,
+                radius: 0.,
+            })
+            .collect();
+        let centers =
+            MotionAnalyzer::attachment_sdf_clearance(&frames, &probes, &[Some(&sphere)]).unwrap();
+        assert_eq!(centers.penetration_count, 0);
+        for (probe, c) in probes.iter_mut().zip(&capsules) {
+            probe.radius = c.radius;
+        }
+        let tips =
+            MotionAnalyzer::attachment_sdf_clearance(&frames, &probes, &[Some(&sphere)]).unwrap();
+        assert_eq!(tips.penetration_count, 3);
+        let clearance = tips.min_signed_clearance_m.unwrap();
+        assert!(
+            (clearance + 0.007544).abs() < 0.000002,
+            "tip clearance {clearance}"
+        );
+        assert_eq!(
+            clearance,
+            centers.min_signed_clearance_m.unwrap() - f64::from(capsules[0].radius)
+        );
     }
 
     // === Case 10: tentacle_spiral_wrap (non-humanoid 10-link 20-DOF chain wrapping tapered union) ===
@@ -1839,6 +1900,22 @@ fn issue_41_bimanual_cylindrical_grip_sweep_quarter_frame_and_stitch_qa() {
         assert!(
             !idx_diag.enabled && idx_diag.engagement_alpha == 0.0 && idx_diag.normal_force == 0.0
         );
+        // A disabled pad exerts no force, but the geometry is still there.
+        let index = pads_disengaged.iter().find(|p| !p.contact_enabled).unwrap();
+        let probe = AttachmentSampleSphere {
+            bone_index: usize::from(index.bone_idx),
+            local_point: index.local_point,
+            radius: 0.006,
+        };
+        let report = MotionAnalyzer::attachment_sdf_clearance(
+            &[solved_frame(&rig.skeleton, &lp)],
+            &[probe],
+            &[Some(&cyl_175)],
+        )
+        .unwrap();
+        assert_eq!(report.evaluated_samples, 1);
+        let expected = f64::from(idx_diag.signed_distance) - f64::from(probe.radius);
+        assert!((report.min_signed_clearance_m.unwrap() - expected).abs() < 1e-6);
     }
 
     // 2. Quarter-frame contact QA catches a mid-frame spike hidden at integer frames.
