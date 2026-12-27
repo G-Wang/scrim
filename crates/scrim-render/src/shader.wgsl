@@ -1,6 +1,6 @@
 // Clean-room Scrim PBR/Lit + 3x3 PCF Shadow + Sky Backdrop + Fog shader (WGSL).
 // Renders linear HDR lighting, applies ACES-like filmic tonemapping, and encodes
-// exact sRGB into an Rgba8Unorm offscreen render target.
+// sRGB once, in WGSL for Unorm targets or by the attachment for sRGB targets.
 
 struct PointLightGpu {
     pos_range: vec4<f32>,       // xyz = world pos, w = range (> 0)
@@ -18,7 +18,7 @@ struct FrameUniforms {
     sun_color: vec4<f32>,    // xyz = linear rgb, w = intensity
     sky_top: vec4<f32>,      // xyz = linear rgb, w = ambient_intensity
     sky_horizon: vec4<f32>,  // xyz = linear rgb, w = shadow_texel_size
-    ground_color: vec4<f32>, // xyz = linear rgb, w = 0
+    ground_color: vec4<f32>, // xyz = linear rgb, w = hardware sRGB conversion
     fog_color: vec4<f32>,    // xyz = linear rgb, w = point_light_count
     point_lights: array<PointLightGpu, 8>,
 }
@@ -97,7 +97,10 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     return 1.055 * pow(cl, 1.0 / 2.4) - 0.055;
 }
 
-fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+fn encode_target(rgb: vec3<f32>) -> vec3<f32> {
+    if frame.ground_color.w > 0.5 {
+        return rgb;
+    }
     return vec3<f32>(
         linear_to_srgb_channel(rgb.x),
         linear_to_srgb_channel(rgb.y),
@@ -134,7 +137,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let s256 = s128 * s128;
     let halo = s32 * 0.25 + s256 * 0.9;
     let hdr = sky + frame.sun_color.xyz * halo * min(frame.sun_color.w, 3.0) * 0.35;
-    return vec4<f32>(linear_to_srgb(tonemap_aces(hdr)), 1.0);
+    return vec4<f32>(encode_target(tonemap_aces(hdr)), 1.0);
 }
 
 // ---------- Pass 1b: Main Lit PBR + 3x3 PCF Shadows ----------
@@ -352,6 +355,6 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         hdr = mix(hdr, fog_rgb, clamp(fog_factor, 0.0, 1.0));
     }
 
-    let ldr = linear_to_srgb(tonemap_aces(hdr));
+    let ldr = encode_target(tonemap_aces(hdr));
     return vec4<f32>(ldr, inst.albedo.w);
 }
