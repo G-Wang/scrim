@@ -233,8 +233,7 @@ pub fn evaluate_clip_checks(
     }
 
     // Precompute validated metrics and projected screen bounding boxes once per sample.
-    let mut precomputed: Vec<(u64, ImageMetrics, Vec<ProjectedInstance>)> =
-        Vec::with_capacity(samples.len());
+    let mut precomputed = Vec::with_capacity(samples.len());
     let mut prev_tick: Option<u64> = None;
     for s in samples {
         if let Some(prev) = prev_tick
@@ -250,16 +249,38 @@ pub fn evaluate_clip_checks(
         let projected = s
             .frame
             .project_instances(s.image.width(), s.image.height())?;
-        precomputed.push((s.frame.tick, metrics, projected));
+        precomputed.push(ProjectedSample {
+            tick: s.frame.tick,
+            image: s.image,
+            metrics,
+            projected,
+        });
     }
+    evaluate_projected_checks(&precomputed, checks)
+}
 
+// The clip command can release source meshes, palettes and textures at the
+// end of each tick. Only the rendered image and these measurements survive.
+pub(crate) struct ProjectedSample<'a> {
+    pub tick: u64,
+    pub image: &'a RenderedImage,
+    pub metrics: ImageMetrics,
+    pub projected: Vec<ProjectedInstance>,
+}
+
+// Both callers supply ordered samples and validated checks.
+pub(crate) fn evaluate_projected_checks(
+    samples: &[ProjectedSample<'_>],
+    checks: &[VisualCheck],
+) -> Result<Vec<VisualCheckResult>, Error> {
+    debug_assert!(!samples.is_empty() && samples.windows(2).all(|p| p[0].tick <= p[1].tick));
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
         let res = match check {
             VisualCheck::NotBlank {
                 min_luma_std,
                 min_mean_luma,
-            } => eval_not_blank(&precomputed, *min_luma_std, *min_mean_luma),
+            } => eval_not_blank(samples, *min_luma_std, *min_mean_luma),
             VisualCheck::MotionDetected {
                 min_diff_fraction,
                 min_mean_abs_error,
@@ -268,18 +289,18 @@ pub fn evaluate_clip_checks(
                 label,
                 min_coverage_pct,
                 require_unclipped,
-            } => eval_subject_visible(&precomputed, label, *min_coverage_pct, *require_unclipped),
+            } => eval_subject_visible(samples, label, *min_coverage_pct, *require_unclipped),
             VisualCheck::Grounded {
                 label,
                 ground_y,
                 max_gap,
                 max_penetration,
-            } => eval_grounded(&precomputed, label, *ground_y, *max_gap, *max_penetration),
+            } => eval_grounded(samples, label, *ground_y, *max_gap, *max_penetration),
             VisualCheck::NoAabbOverlap {
                 label_a,
                 label_b,
                 margin,
-            } => eval_no_aabb_overlap(&precomputed, label_a, label_b, *margin),
+            } => eval_no_aabb_overlap(samples, label_a, label_b, *margin),
         };
         results.push(VisualCheckResult {
             check: check.summary_name(),
@@ -295,13 +316,16 @@ pub fn all_passed(results: &[VisualCheckResult]) -> bool {
 }
 
 fn eval_not_blank(
-    samples: &[(u64, ImageMetrics, Vec<ProjectedInstance>)],
+    samples: &[ProjectedSample<'_>],
     min_luma_std: f64,
     min_mean_luma: f64,
 ) -> VisualCheckResult {
     let mut worst_std = f64::INFINITY;
     let mut worst_mean = f64::INFINITY;
-    for (tick, m, _) in samples {
+    for ProjectedSample {
+        tick, metrics: m, ..
+    } in samples
+    {
         if m.luma_std < worst_std {
             worst_std = m.luma_std;
         }
@@ -350,7 +374,7 @@ fn eval_not_blank(
 }
 
 fn eval_motion_detected(
-    samples: &[FrameSample<'_>],
+    samples: &[ProjectedSample<'_>],
     min_diff_fraction: f64,
     min_mean_abs_error: f64,
 ) -> Result<VisualCheckResult, Error> {
@@ -358,7 +382,7 @@ fn eval_motion_detected(
         return Ok(VisualCheckResult {
             check: String::new(),
             passed: false,
-            first_failed_tick: Some(samples[0].frame.tick),
+            first_failed_tick: Some(samples[0].tick),
             detail: format!(
                 "motion_detected requires >= 2 frames to compare, got {}",
                 samples.len()
@@ -396,7 +420,7 @@ fn eval_motion_detected(
         Ok(VisualCheckResult {
             check: String::new(),
             passed: false,
-            first_failed_tick: Some(samples[samples.len() - 1].frame.tick),
+            first_failed_tick: Some(samples[samples.len() - 1].tick),
             detail: format!(
                 "no visible motion across {} frame pairs (peak diff_fraction={peak_frac:.4} vs threshold {min_diff_fraction:.4}, peak mae={peak_mae:.4} vs threshold {min_mean_abs_error:.4})",
                 samples.len() - 1
@@ -407,14 +431,17 @@ fn eval_motion_detected(
 }
 
 fn eval_subject_visible(
-    samples: &[(u64, ImageMetrics, Vec<ProjectedInstance>)],
+    samples: &[ProjectedSample<'_>],
     pattern: &str,
     min_coverage_pct: f32,
     require_unclipped: bool,
 ) -> VisualCheckResult {
     let mut min_cov_seen = f32::INFINITY;
     let mut matched_total = 0usize;
-    for (tick, _, projected) in samples {
+    for ProjectedSample {
+        tick, projected, ..
+    } in samples
+    {
         let mut matched_frame = 0usize;
         for inst in projected {
             if !label_matches(pattern, &inst.label) {
@@ -494,7 +521,7 @@ fn eval_subject_visible(
 }
 
 fn eval_grounded(
-    samples: &[(u64, ImageMetrics, Vec<ProjectedInstance>)],
+    samples: &[ProjectedSample<'_>],
     pattern: &str,
     ground_y: f32,
     max_gap: f32,
@@ -502,7 +529,10 @@ fn eval_grounded(
 ) -> VisualCheckResult {
     let mut worst_abs_delta = 0.0_f32;
     let mut checked_instances = 0usize;
-    for (tick, _, projected) in samples {
+    for ProjectedSample {
+        tick, projected, ..
+    } in samples
+    {
         let mut matched_frame = 0usize;
         for inst in projected {
             if !label_matches(pattern, &inst.label) {
@@ -565,13 +595,16 @@ fn eval_grounded(
 }
 
 fn eval_no_aabb_overlap(
-    samples: &[(u64, ImageMetrics, Vec<ProjectedInstance>)],
+    samples: &[ProjectedSample<'_>],
     pattern_a: &str,
     pattern_b: &str,
     margin: f32,
 ) -> VisualCheckResult {
     let mut pairs_checked = 0usize;
-    for (tick, _, projected) in samples {
+    for ProjectedSample {
+        tick, projected, ..
+    } in samples
+    {
         let group_a: Vec<(usize, &ProjectedInstance)> = projected
             .iter()
             .enumerate()

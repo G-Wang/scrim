@@ -64,15 +64,19 @@ impl MultiviewCapture {
                 self.cfg.width, self.cfg.height, r.width, r.height
             )));
         }
-        self.capture(frame, |instances, cameras| {
-            renderer.render_views_validated(frame, instances, cameras)
+        self.capture(frame, |prepared, instances, cameras| {
+            renderer.render_views_prepared(prepared, instances, cameras)
         })
     }
 
     fn capture(
         &mut self,
         frame: &Frame,
-        draw: impl FnOnce(&[Instance], &[Camera]) -> Result<Vec<RenderedImage>, Error>,
+        draw: impl FnOnce(
+            &PreparedFrame<'_>,
+            &[Instance],
+            &[Camera],
+        ) -> Result<Vec<RenderedImage>, Error>,
     ) -> Result<(), Error> {
         if self.images.len() / self.cfg.views.len() >= self.cfg.max_ticks {
             return Err(render_err(format!(
@@ -96,8 +100,9 @@ impl MultiviewCapture {
                 frame.elapsed_s, last.elapsed_s
             )));
         }
-        let source = frame.ir_hash()?;
-        let selection = self.cfg.resolve_validated(frame)?;
+        let prepared = PreparedFrame::prepare(frame)?;
+        let source = prepared.ir_hash();
+        let selection = self.cfg.resolve_prepared(&prepared)?;
         let filtered = self.cfg.isolate.then(|| {
             frame
                 .instances
@@ -107,7 +112,7 @@ impl MultiviewCapture {
                 .collect::<Vec<_>>()
         });
         let instances = filtered.as_deref().unwrap_or(&frame.instances);
-        let images = draw(instances, &selection.cameras)
+        let images = draw(&prepared, instances, &selection.cameras)
             .map_err(|e| render_err(format!("multiview tick {}: {}", frame.tick, e.message)))?;
         if images.len() != selection.cameras.len() {
             return Err(render_err(format!(
