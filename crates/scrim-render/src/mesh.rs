@@ -19,8 +19,8 @@ pub use loft::{
 };
 pub mod skin;
 pub use skin::{
-    MAX_SKIN_BONES, SkinInfluence, skin_vertices_into, validate_skin_influences,
-    validate_skin_palette,
+    MAX_SKIN_BONES, SkinInfluence, compress_best_four, skin_vertices_into,
+    validate_skin_influences, validate_skin_palette,
 };
 
 /// Maximum vertices accepted in a single custom or generated mesh.

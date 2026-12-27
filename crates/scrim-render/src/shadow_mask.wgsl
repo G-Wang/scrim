@@ -47,10 +47,18 @@ var base_color_tex: texture_2d<f32>;
 @group(1) @binding(1)
 var material_sampler: sampler;
 
+@group(2) @binding(0)
+var<uniform> skin_mats: array<mat4x4<f32>, 256>;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+}
+
+struct SkinIn {
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
 }
 
 struct ShadowMaskOut {
@@ -66,6 +74,24 @@ fn vs_shadow_mask(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> Shadow
     var out: ShadowMaskOut;
     out.clip_pos = frame.light_view_proj * world_pos;
     // Untextured custom meshes may carry arbitrary finite UVs; zero them before interpolation.
+    out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
+    out.inst_idx = inst_idx;
+    return out;
+}
+
+@vertex
+fn vs_shadow_mask_skin(
+    v: VertexIn,
+    skin: SkinIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> ShadowMaskOut {
+    let inst = instances[inst_idx];
+    let m = (skin_mats[skin.joints.x] * skin.weights.x + skin_mats[skin.joints.y] * skin.weights.y)
+        + (skin_mats[skin.joints.z] * skin.weights.z + skin_mats[skin.joints.w] * skin.weights.w);
+    let pos_skin = (m * vec4<f32>(v.position, 1.0)).xyz;
+    let world_pos = inst.model * vec4<f32>(pos_skin, 1.0);
+    var out: ShadowMaskOut;
+    out.clip_pos = frame.light_view_proj * world_pos;
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
     return out;

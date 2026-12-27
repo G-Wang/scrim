@@ -9,7 +9,11 @@
 //! FNV-1a digest of the validated Render IR, proving the `sim -> view`
 //! extraction boundary is deterministic before any GPU draw call runs.
 
-use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
+use crate::mesh::skin::{
+    MAX_SKIN_BONES, SkinInfluence, validate_and_bounds_skinned, validate_skin_influences,
+    validate_skin_palette,
+};
+use crate::mesh::{Aabb, MAX_VERTICES_PER_MESH, MeshData, primitive_local_aabb};
 use scrim_core::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use scrim_core::{Error, Sim, Value};
 use scrim_math::dmath;
@@ -28,6 +32,12 @@ pub const MAX_INSTANCES: usize = 65_536;
 pub const MAX_CUSTOM_MESHES: usize = 1_024;
 /// Maximum tessellation segments/rings/subdivisions for procedural primitives.
 pub const MAX_PRIMITIVE_DETAIL: u16 = 256;
+/// Maximum distinct skin palettes registered in a single frame.
+pub const MAX_SKIN_PALETTES: usize = 256;
+/// Maximum total joint matrices across all skin palettes in a single frame (1 MiB raw).
+pub const MAX_FRAME_SKIN_MATRICES: usize = 16_384;
+/// Maximum total skin influence stream bytes registered across all custom meshes in a frame (64 MiB).
+pub const MAX_FRAME_SKIN_INFLUENCE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Constructs a prescriptive `E-RENDER` error.
 #[inline]
@@ -530,6 +540,324 @@ fn bounded_rgba<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Er
         }
     }
     d.deserialize_seq(Bytes)
+}
+
+/// Immutable, validated column-major skinning matrix palette (`1..=MAX_SKIN_BONES`).
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the matrices once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinPaletteData {
+    matrices: std::sync::Arc<[[f32; 16]]>,
+    content_hash: [u64; 2],
+}
+
+impl SkinPaletteData {
+    /// Validates and stores a column-major joint matrix palette (`model * inv_bind`).
+    pub fn new(
+        matrices: impl AsRef<[[f32; 16]]> + Into<std::sync::Arc<[[f32; 16]]>>,
+    ) -> Result<Self, Error> {
+        validate_skin_palette(matrices.as_ref())?;
+        let matrices = matrices.into();
+        validate_skin_palette(&matrices)?;
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x9e37_79b9_7f4a_7c15);
+        a.write_u64(matrices.len() as u64);
+        b.write_u64(matrices.len() as u64);
+        for mat in matrices.iter() {
+            for &v in mat {
+                a.write_f32(v);
+                b.write_f32(v);
+            }
+        }
+        Ok(Self {
+            matrices,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    /// Column-major 4×4 skinning matrices (`model * inv_bind`).
+    #[inline]
+    pub fn matrices(&self) -> &[[f32; 16]] {
+        &self.matrices
+    }
+
+    /// Number of bones (`1..=MAX_SKIN_BONES`).
+    #[inline]
+    pub fn bone_count(&self) -> usize {
+        self.matrices.len()
+    }
+
+    /// Tightly packed byte size (`bone_count * 64`).
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.matrices.len() * 64
+    }
+
+    /// Two FNV-1a lanes over canonicalized matrix float values.
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for SkinPaletteData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("SkinPaletteData", 1)?;
+        fields.serialize_field("matrices", self.matrices())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SkinPaletteData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "SkinPaletteData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_skin_matrices")]
+            matrices: Vec<[f32; 16]>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.matrices).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_skin_matrices<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<[f32; 16]>, D::Error> {
+    struct Mats;
+    impl<'de> serde::de::Visitor<'de> for Mats {
+        type Value = Vec<[f32; 16]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of column-major 4x4 skin matrices")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(m) = seq.next_element::<[f32; 16]>()? {
+                if out.len() == MAX_SKIN_BONES {
+                    return Err(serde::de::Error::custom(
+                        "skin palette exceeds MAX_SKIN_BONES",
+                    ));
+                }
+                out.push(m);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Mats)
+}
+
+fn bounded_skin_palettes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, SkinPaletteData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<u64, SkinPaletteData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique skin palette keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut palettes = BTreeMap::new();
+            let mut remaining = MAX_FRAME_SKIN_MATRICES;
+            while let Some(key) = map.next_key::<u64>()? {
+                if palettes.len() == MAX_SKIN_PALETTES {
+                    return Err(serde::de::Error::custom(
+                        "skin_palettes exceed MAX_SKIN_PALETTES",
+                    ));
+                }
+                if palettes.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate skin palette key {key}"
+                    )));
+                }
+                let palette = map.next_value::<SkinPaletteData>()?;
+                remaining = remaining.checked_sub(palette.bone_count()).ok_or_else(|| {
+                    serde::de::Error::custom("skin_palettes exceed MAX_FRAME_SKIN_MATRICES")
+                })?;
+                palettes.insert(key, palette);
+            }
+            Ok(palettes)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
+/// Immutable, validated per-vertex [`SkinInfluence`] stream paired with a custom mesh key.
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the influences once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinInfluenceData {
+    influences: std::sync::Arc<[SkinInfluence]>,
+    content_hash: [u64; 2],
+}
+
+impl SkinInfluenceData {
+    /// Validates and stores a per-vertex [`SkinInfluence`] stream (joints `< MAX_SKIN_BONES`,
+    /// weights finite, nonnegative, summing to `1.0 ± 1e-3`).
+    pub fn new(
+        influences: impl AsRef<[SkinInfluence]> + Into<std::sync::Arc<[SkinInfluence]>>,
+    ) -> Result<Self, Error> {
+        validate_skin_influences(influences.as_ref(), MAX_SKIN_BONES)?;
+        let influences = influences.into();
+        validate_skin_influences(&influences, MAX_SKIN_BONES)?;
+        let byte_size = influences
+            .len()
+            .checked_mul(std::mem::size_of::<SkinInfluence>())
+            .ok_or_else(|| render_err("skin influence stream byte size overflow"))?;
+        if byte_size > MAX_FRAME_SKIN_INFLUENCE_BYTES {
+            return Err(render_err(format!(
+                "skin influence stream ({byte_size} bytes) exceeds {MAX_FRAME_SKIN_INFLUENCE_BYTES}"
+            )));
+        }
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x517c_c1b7_2722_0a95);
+        a.write_u64(influences.len() as u64);
+        b.write_u64(influences.len() as u64);
+        for inf in influences.iter() {
+            for &j in &inf.joints {
+                a.write_u32(u32::from(j));
+                b.write_u32(u32::from(j));
+            }
+            for &w in &inf.weights {
+                a.write_f32(w);
+                b.write_f32(w);
+            }
+        }
+        Ok(Self {
+            influences,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    /// Validated per-vertex skin influences.
+    #[inline]
+    pub fn influences(&self) -> &[SkinInfluence] {
+        &self.influences
+    }
+
+    /// Number of vertices in this influence stream.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.influences.len()
+    }
+
+    /// Returns `true` if empty (always `false` for validated streams).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.influences.is_empty()
+    }
+
+    /// Tightly packed byte size (`len * 24`).
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.influences.len() * std::mem::size_of::<SkinInfluence>()
+    }
+
+    /// Two FNV-1a lanes over canonicalized joint indices and weights.
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for SkinInfluenceData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("SkinInfluenceData", 1)?;
+        fields.serialize_field("influences", self.influences())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SkinInfluenceData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "SkinInfluenceData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_skin_influence_vec")]
+            influences: Vec<SkinInfluence>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.influences).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_skin_influence_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SkinInfluence>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<SkinInfluence>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of SkinInfluence entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let max_len = MAX_VERTICES_PER_MESH
+                .min(MAX_FRAME_SKIN_INFLUENCE_BYTES / std::mem::size_of::<SkinInfluence>());
+            let mut out = Vec::new();
+            while let Some(inf) = seq.next_element::<SkinInfluence>()? {
+                if out.len() == max_len {
+                    return Err(serde::de::Error::custom(
+                        "skin influence stream exceeds MAX_VERTICES_PER_MESH or byte cap",
+                    ));
+                }
+                out.push(inf);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+fn bounded_skin_influences<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, SkinInfluenceData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<String, SkinInfluenceData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique custom mesh skin influence streams")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut streams = BTreeMap::new();
+            let mut remaining = MAX_FRAME_SKIN_INFLUENCE_BYTES;
+            while let Some(key) = map.next_key::<String>()? {
+                if streams.len() == MAX_CUSTOM_MESHES {
+                    return Err(serde::de::Error::custom(
+                        "skin_influences exceed MAX_CUSTOM_MESHES",
+                    ));
+                }
+                if streams.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate skin_influences key {key:?}"
+                    )));
+                }
+                let data = map.next_value::<SkinInfluenceData>()?;
+                remaining = remaining.checked_sub(data.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom(
+                        "skin_influences exceed MAX_FRAME_SKIN_INFLUENCE_BYTES",
+                    )
+                })?;
+                streams.insert(key, data);
+            }
+            Ok(streams)
+        }
+    }
+    d.deserialize_map(Registry)
 }
 
 const fn default_uv_scale() -> [f32; 2] {
@@ -1233,6 +1561,9 @@ pub struct Instance {
     pub scale: Vec3,
     pub material: Material,
     pub cast_shadow: bool,
+    /// Optional key into [`Frame::skin_palettes`] for GPU linear blend skinning of a custom mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_palette: Option<u64>,
 }
 
 impl Instance {
@@ -1253,6 +1584,7 @@ impl Instance {
             scale: Vec3::ONE,
             material,
             cast_shadow: true,
+            skin_palette: None,
         }
     }
 
@@ -1271,6 +1603,13 @@ impl Instance {
     /// Builder helper to toggle shadow casting.
     pub fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
         self.cast_shadow = cast_shadow;
+        self
+    }
+
+    /// Builder helper to bind a [`Frame::skin_palettes`] key for GPU linear blend skinning.
+    #[must_use]
+    pub const fn with_skin_palette(mut self, key: u64) -> Self {
+        self.skin_palette = Some(key);
         self
     }
 
@@ -1783,6 +2122,20 @@ pub struct Frame {
     pub sun: DirectionalLight,
     pub point_lights: Vec<PointLight>,
     pub custom_meshes: BTreeMap<String, MeshData>,
+    /// Optional per-vertex [`SkinInfluence`] streams keyed by custom mesh name.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_skin_influences"
+    )]
+    pub skin_influences: BTreeMap<String, SkinInfluenceData>,
+    /// Optional validated column-major joint matrix palettes keyed by stable numeric ID.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_skin_palettes"
+    )]
+    pub skin_palettes: BTreeMap<u64, SkinPaletteData>,
     /// Decoded, shareable images, ordered by the caller's stable key.
     #[serde(default, deserialize_with = "bounded_textures")]
     pub textures: BTreeMap<u64, TextureData>,
@@ -1802,6 +2155,8 @@ impl Default for Frame {
             sun: DirectionalLight::default(),
             point_lights: Vec::new(),
             custom_meshes: BTreeMap::new(),
+            skin_influences: BTreeMap::new(),
+            skin_palettes: BTreeMap::new(),
             textures: BTreeMap::new(),
             instances: Vec::new(),
             post_fx: PostFxConfig::default(),
@@ -1839,7 +2194,7 @@ impl Frame {
         })
     }
 
-    /// Validates every camera, light, environment, custom mesh, and instance field.
+    /// Validates every camera, light, environment, custom mesh, skin registry, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
             return Err(render_err(format!(
@@ -1872,6 +2227,55 @@ impl Frame {
             }
             mesh.validate(&format!("custom_meshes[{name:?}]"))?;
         }
+        if self.skin_palettes.len() > MAX_SKIN_PALETTES {
+            return Err(render_err(format!(
+                "frame has {} skin palettes (maximum is {MAX_SKIN_PALETTES})",
+                self.skin_palettes.len()
+            )));
+        }
+        let mut total_skin_mats = 0usize;
+        for (&key, pal) in &self.skin_palettes {
+            validate_skin_palette(pal.matrices())
+                .map_err(|e| render_err(format!("skin_palettes[{key}]: {}", e.message)))?;
+            total_skin_mats = total_skin_mats
+                .checked_add(pal.bone_count())
+                .ok_or_else(|| render_err("skin_palettes matrix count overflow"))?;
+            if total_skin_mats > MAX_FRAME_SKIN_MATRICES {
+                return Err(render_err(format!(
+                    "frame skin_palettes contain {total_skin_mats} matrices (maximum is {MAX_FRAME_SKIN_MATRICES})"
+                )));
+            }
+        }
+        if self.skin_influences.len() > MAX_CUSTOM_MESHES {
+            return Err(render_err(format!(
+                "frame has {} skin influence streams (maximum is {MAX_CUSTOM_MESHES})",
+                self.skin_influences.len()
+            )));
+        }
+        let mut remaining_skin_bytes = MAX_FRAME_SKIN_INFLUENCE_BYTES;
+        for (name, inf) in &self.skin_influences {
+            let mesh = self.custom_meshes.get(name).ok_or_else(|| {
+                render_err(format!(
+                    "skin_influences[{name:?}] has no matching custom_meshes entry"
+                ))
+            })?;
+            validate_skin_influences(inf.influences(), MAX_SKIN_BONES)
+                .map_err(|e| render_err(format!("skin_influences[{name:?}]: {}", e.message)))?;
+            if inf.len() != mesh.vertices.len() {
+                return Err(render_err(format!(
+                    "skin_influences[{name:?}] length {} does not match custom_meshes[{name:?}] vertex count {}",
+                    inf.len(),
+                    mesh.vertices.len()
+                )));
+            }
+            remaining_skin_bytes = remaining_skin_bytes
+                .checked_sub(inf.byte_size())
+                .ok_or_else(|| {
+                    render_err(format!(
+                        "registered skin_influences exceed {MAX_FRAME_SKIN_INFLUENCE_BYTES} bytes"
+                    ))
+                })?;
+        }
         if self.instances.len() > MAX_INSTANCES {
             return Err(render_err(format!(
                 "frame has {} instances (maximum is {MAX_INSTANCES})",
@@ -1894,10 +2298,41 @@ impl Frame {
             })?;
         }
         let mut sampled_meshes = std::collections::BTreeSet::new();
+        let mut validated_skins = std::collections::BTreeSet::<(&str, u64)>::new();
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate(i, &self.custom_meshes)?;
+            if let Some(pkey) = inst.skin_palette {
+                let Primitive::Custom(name) = &inst.mesh else {
+                    return Err(render_err(format!(
+                        "instances[{i}] ({}) sets skin_palette={pkey} on non-custom primitive",
+                        inst.label
+                    )));
+                };
+                let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
+                    render_err(format!(
+                        "instances[{i}] ({}) references missing skin_palette key {pkey}",
+                        inst.label
+                    ))
+                })?;
+                let inf = self.skin_influences.get(name).ok_or_else(|| {
+                    render_err(format!(
+                        "instances[{i}] ({}) uses skin_palette={pkey} on custom mesh {name:?} without matching skin_influences",
+                        inst.label
+                    ))
+                })?;
+                if validated_skins.insert((name.as_str(), pkey)) {
+                    let mesh = &self.custom_meshes[name];
+                    validate_and_bounds_skinned(&mesh.vertices, inf.influences(), pal.matrices())
+                        .map_err(|e| {
+                        render_err(format!(
+                            "instances[{i}] ({}) skinning validation failed: {}",
+                            inst.label, e.message
+                        ))
+                    })?;
+                }
+            }
             if !inst.material.has_any_texture() {
                 continue;
             }
@@ -1970,19 +2405,46 @@ impl Frame {
         Ok(())
     }
 
-    /// Computes the world-space AABB for `inst`, looking up custom meshes if needed.
+    fn custom_local_aabb(
+        &self,
+        name: &str,
+        skin_palette: Option<u64>,
+        label: &str,
+    ) -> Result<Aabb, Error> {
+        let mesh = self.custom_meshes.get(name).ok_or_else(|| {
+            render_err(format!("instance {label:?}: unknown custom mesh {name:?}"))
+        })?;
+        if let Some(pkey) = skin_palette {
+            let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
+                render_err(format!(
+                    "instance {label:?}: missing skin_palette key {pkey}"
+                ))
+            })?;
+            let inf = self.skin_influences.get(name).ok_or_else(|| {
+                render_err(format!(
+                    "instance {label:?}: custom mesh {name:?} has no matching skin_influences"
+                ))
+            })?;
+            validate_and_bounds_skinned(&mesh.vertices, inf.influences(), pal.matrices())
+        } else {
+            mesh.local_aabb()
+        }
+    }
+
+    /// Computes the world-space AABB for `inst`, looking up custom meshes and applying
+    /// bound skinning palettes if present.
     pub fn instance_world_aabb(&self, inst: &Instance) -> Result<Aabb, Error> {
         let local = match &inst.mesh {
             Primitive::Custom(name) => {
-                let mesh = self.custom_meshes.get(name).ok_or_else(|| {
-                    render_err(format!(
-                        "instance {:?}: unknown custom mesh {name:?}",
-                        inst.label
-                    ))
-                })?;
-                mesh.local_aabb()?
+                self.custom_local_aabb(name, inst.skin_palette, &inst.label)?
             }
             other => {
+                if let Some(pkey) = inst.skin_palette {
+                    return Err(render_err(format!(
+                        "instance {:?} (id={}): skin_palette={pkey} is only supported on custom meshes",
+                        inst.label, inst.id
+                    )));
+                }
                 primitive_local_aabb(other).expect("non-custom primitive always has local AABB")
             }
         };
@@ -2008,27 +2470,22 @@ impl Frame {
         }))
     }
 
-    /// Repeated draws of a custom mesh share one scan of its local vertices.
-    /// Keep the cache local to this immutable set of draws: mesh keys can be
-    /// rebound by the caller between frames.
+    /// Repeated draws of a custom mesh (and optional skin palette) share one scan of its
+    /// local vertices. Keep the cache local to this immutable set of draws: mesh and palette
+    /// keys can be rebound by the caller between frames.
     pub(crate) fn bounds_for(
         &self,
         instances: &[Instance],
         include: impl Fn(&Instance) -> bool,
     ) -> Result<Option<Aabb>, Error> {
-        let mut cache = BTreeMap::new();
+        let mut cache = BTreeMap::<(&str, Option<u64>), Aabb>::new();
         let mut bounds = None::<Aabb>;
         for (index, inst) in instances.iter().enumerate().filter(|(_, i)| include(i)) {
             let b = if let Primitive::Custom(key) = &inst.mesh {
-                let local = match cache.entry(key.as_str()) {
+                let local = match cache.entry((key.as_str(), inst.skin_palette)) {
                     std::collections::btree_map::Entry::Occupied(e) => *e.get(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        let mesh = self.custom_meshes.get(key).ok_or_else(|| {
-                            render_err(format!(
-                                "instance {index} references missing custom mesh {key:?}"
-                            ))
-                        })?;
-                        *e.insert(mesh.local_aabb()?)
+                        *e.insert(self.custom_local_aabb(key, inst.skin_palette, &inst.label)?)
                     }
                 };
                 let b = inst.world_aabb(local);
@@ -2094,9 +2551,27 @@ impl Frame {
             (3, 7),
         ];
 
+        let mut local_cache = BTreeMap::<(&str, Option<u64>), Aabb>::new();
         let mut out = Vec::with_capacity(self.instances.len());
         for inst in &self.instances {
-            let world_aabb = self.instance_world_aabb(inst)?;
+            let world_aabb = if let Primitive::Custom(key) = &inst.mesh {
+                let local = match local_cache.entry((key.as_str(), inst.skin_palette)) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(self.custom_local_aabb(key, inst.skin_palette, &inst.label)?)
+                    }
+                };
+                let wb = inst.world_aabb(local);
+                if !aabb_finite(wb) {
+                    return Err(render_err(format!(
+                        "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
+                        inst.label, inst.id
+                    )));
+                }
+                wb
+            } else {
+                self.instance_world_aabb(inst)?
+            };
             let corners = world_aabb.corners();
             let mut clip_corners = [Vec4::ZERO; 8];
             let mut all_in_frustum = true;
@@ -2495,6 +2970,36 @@ impl Frame {
             hash_f32_slice(&mut h, &p.tint_key);
             h.write_bool(p.dither);
         }
+
+        // Gated PR 3 skinning extension block (preserves all 22 prior golden digests).
+        if !self.skin_palettes.is_empty()
+            || !self.skin_influences.is_empty()
+            || instances.iter().any(|i| i.skin_palette.is_some())
+        {
+            h.write_str("scrim-render-ir-skin-ext-v1");
+            h.write_u64(self.skin_palettes.len() as u64);
+            for (&key, pal) in &self.skin_palettes {
+                h.write_u64(key);
+                h.write_u64(pal.bone_count() as u64);
+                for word in pal.content_hash() {
+                    h.write_u64(word);
+                }
+            }
+            h.write_u64(self.skin_influences.len() as u64);
+            for (name, inf) in &self.skin_influences {
+                h.write_str(name);
+                h.write_u64(inf.len() as u64);
+                for word in inf.content_hash() {
+                    h.write_u64(word);
+                }
+            }
+            for inst in instances {
+                h.write_bool(inst.skin_palette.is_some());
+                if let Some(key) = inst.skin_palette {
+                    h.write_u64(key);
+                }
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -2524,6 +3029,7 @@ impl Frame {
             .map(|(p, inst)| {
                 let mut m = serde_json::Map::new();
                 m.insert("id".into(), json!(p.id));
+                m.insert("skin_palette".into(), json!(inst.skin_palette));
                 m.insert(
                     "base_color_texture".into(),
                     json!(inst.material.base_color_texture),
@@ -2574,6 +3080,17 @@ impl Frame {
                 Value::Object(m)
             })
             .collect();
+        let skin_palettes_json: Vec<Value> = self
+            .skin_palettes
+            .iter()
+            .map(|(key, pal)| {
+                json!({
+                    "key": key,
+                    "bone_count": pal.bone_count(),
+                    "content_hash": format!("{:016x}{:016x}", pal.content_hash()[0], pal.content_hash()[1]),
+                })
+            })
+            .collect();
         Ok(json!({
             "tick": self.tick,
             "elapsed_s": self.elapsed_s,
@@ -2596,6 +3113,9 @@ impl Frame {
             "post_fx": self.post_fx,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
+            "skin_palette_count": self.skin_palettes.len(),
+            "skin_palettes": skin_palettes_json,
+            "skin_influence_count": self.skin_influences.len(),
             "texture_count": self.textures.len(),
             "textures": self.textures.iter().map(|(key, tex)| json!({
                 "key": key,
