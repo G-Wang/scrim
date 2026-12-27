@@ -4,6 +4,27 @@ Scrim runs all simulation tests, fuzzing, CPU-only `inspect`, and small headless
 
 When you need real hardware GPU speed (high-resolution 1080p/4K renders, long multi-frame clips, complex shaders, or real NVIDIA Vulkan driver parity checks), [`scripts/vast_gpu.py`](../scripts/vast_gpu.py) automates renting, bootstrapping, syncing, rendering, and cleanly tearing down a single warm Vast.ai GPU box.
 
+## Local Linux Vulkan
+
+The [Linux CI jobs](../.github/workflows/ci.yml) use Ubuntu 24.04 and its Mesa packages. The supported reference for Lavapipe is Mesa 25.2 or newer. CI installs the distribution package without pinning a patch release.
+
+On Ubuntu 20.04 with Mesa 21.2.6 Lavapipe, the positive X normal in `pbr_materials_on_headless_adapter` can appear darker than a flat surface ([#87](https://github.com/G-Wang/scrim/issues/87)). Check which driver is active before changing the shader or the assertion. With `vulkan-tools` installed, list visible drivers in the test environment with `vulkaninfo | grep -E 'deviceType|deviceName|driverName|driverInfo'`. If several software adapters appear, point both loader variables below at the same ICD manifest to isolate one driver.
+
+- For the full gate, run `cargo xtask verify` in an Ubuntu 24.04 environment with current Lavapipe. A container with that userspace works on an older host.
+- With an installed SwiftShader Vulkan driver, point the loader at its ICD manifest. Replace the example path with the actual path. Set both variables for older and newer loaders, scoped to this invocation.
+
+  ```sh
+  icd=/path/to/vk_swiftshader_icd.json
+  VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" cargo xtask verify
+  ```
+
+- To check the material on a physical Vulkan GPU, expose its driver and run the hardware test below. This checks the same scene separately. The headless Linux test still requests a software adapter.
+
+  ```sh
+  (unset VK_DRIVER_FILES VK_ICD_FILENAMES
+   cargo test --locked -p scrim-render --lib pbr_materials_on_hardware -- --ignored --nocapture)
+  ```
+
 ## Safety & Security Guardrails
 
 - **Strict single-instance isolation:** `up` acquires an exclusive lockfile before renting and writes ONLY its own rented `instance_id` to a gitignored `0600` receipt at `.scrim-out/vast-receipt.json` (never committed, never containing API keys or tokens). `down` destroys **only** that recorded `instance_id` and polls Vast.ai (with strict JSON response validation) until the instance disappears — it will never touch any other Vast.ai instance on your account.
