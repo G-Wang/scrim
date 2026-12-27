@@ -573,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn standalone_examples_use_the_workspace_math_bans() {
+        let root = workspace_root().expect("workspace root");
+        let policy = fs::read(root.join("clippy.toml")).unwrap();
+        for path in [
+            "examples/outside/clippy.toml",
+            "examples/web-three/wasm/clippy.toml",
+        ] {
+            assert!(
+                fs::read(root.join(path)).unwrap() == policy,
+                "copy the workspace clippy.toml to {path} before updating the PR"
+            );
+        }
+    }
+
+    #[test]
     fn clippy_disallowed_methods_blocks_banned_math_calls() {
         let root = workspace_root().expect("workspace root");
         let nanos = SystemTime::now()
@@ -607,7 +622,7 @@ mod tests {
         fs::write(
             dir.join("src/lib.rs"),
             r#"
-use scrim_math::glam::{Mat3A, Mat4, Quat, Vec3, Vec3A, Vec4};
+use scrim_math::glam::{DQuat, DVec3, Mat3A, Mat4, Quat, Vec3, Vec3A, Vec4};
 
 pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A, m4: Mat4) -> f32 {
     let s1 = a.sin();
@@ -620,6 +635,10 @@ pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A
     let s8 = m3a.inverse().x_axis.x;
     let s9 = m4.inverse().x_axis.x;
     let s10 = v3.rotate_y(0.5).x;
+    let wide = DVec3::X;
+    let _ = DQuat::from_rotation_y(b).slerp(DQuat::IDENTITY, b);
+    let _ = wide.mul_add(wide, wide).max(wide).angle_between(wide);
+    let _ = wide.extend(b).mul_add(wide.extend(b), wide.extend(b));
     s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10
 }
 "#,
@@ -657,6 +676,12 @@ pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A
             "use of a disallowed method `glam::Mat3A::inverse`",
             "use of a disallowed method `glam::Mat4::inverse`",
             "use of a disallowed method `glam::Vec3::rotate_y`",
+            "use of a disallowed method `glam::DQuat::from_rotation_y`",
+            "use of a disallowed method `glam::DQuat::slerp`",
+            "use of a disallowed method `glam::DVec3::mul_add`",
+            "use of a disallowed method `glam::DVec3::max`",
+            "use of a disallowed method `glam::DVec3::angle_between`",
+            "use of a disallowed method `glam::DVec4::mul_add`",
         ] {
             assert!(
                 stderr.contains(expected),

@@ -2,6 +2,12 @@
 //! [`MotionAnalyzer`] for foot slide, swing, lift, cadence, bone jerk, bind-pose
 //! flashes, and zig-zag jitter detection.
 
+mod contact;
+pub use contact::{
+    AnnotatedMotionSummary, ContactPhase, ContactSlipReport, FootContactAnnotation, FootSide,
+    FrameFootContacts, SlipSource, SupportKind, WorstContactEvent,
+};
+
 use std::collections::BTreeMap;
 
 use scrim_core::{Entity, Error};
