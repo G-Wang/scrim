@@ -116,9 +116,11 @@ pub use ir::{
     TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
-    Aabb, LoftOptions, LoftSection, LoftVMode, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH,
-    MeshData, Vertex, build_capsule, build_cube, build_cylinder, build_loft, build_plane,
-    build_sphere, generate_primitive, primitive_local_aabb,
+    Aabb, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole, LoftVertexSource,
+    MAX_INDICES_PER_MESH, MAX_SKIN_BONES, MAX_VERTICES_PER_MESH, MeshData, SkinInfluence, Vertex,
+    build_capsule, build_cube, build_cylinder, build_loft, build_loft_with_provenance, build_plane,
+    build_sphere, generate_primitive, primitive_local_aabb, skin_vertices_into,
+    validate_skin_influences, validate_skin_palette,
 };
 pub use multiview::{
     InstanceSelection, MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, MultiviewConfig, ResolvedViews,
