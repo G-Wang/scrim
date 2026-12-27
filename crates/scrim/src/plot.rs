@@ -240,15 +240,15 @@ pub fn run_plot(rec_path: &Path, opts: &PlotOpts) -> Result<Value, Error> {
 // Deterministic RGBA8 line-chart renderer
 // ---------------------------------------------------------------------------
 
-const BG_COLOR: [u8; 4] = [0x14, 0x18, 0x1f, 0xff];
-const PANE_COLOR: [u8; 4] = [0x1a, 0x20, 0x29, 0xff];
-const GRID_COLOR: [u8; 4] = [0x26, 0x2e, 0x3a, 0xff];
-const AXIS_COLOR: [u8; 4] = [0x8b, 0x94, 0x9e, 0xff];
-const TEXT_COLOR: [u8; 4] = [0xe6, 0xed, 0xf3, 0xff];
-const MUTED_TEXT_COLOR: [u8; 4] = [0x9b, 0xa5, 0xb1, 0xff];
+pub(crate) const BG_COLOR: [u8; 4] = [0x14, 0x18, 0x1f, 0xff];
+pub(crate) const PANE_COLOR: [u8; 4] = [0x1a, 0x20, 0x29, 0xff];
+pub(crate) const GRID_COLOR: [u8; 4] = [0x26, 0x2e, 0x3a, 0xff];
+pub(crate) const AXIS_COLOR: [u8; 4] = [0x8b, 0x94, 0x9e, 0xff];
+pub(crate) const TEXT_COLOR: [u8; 4] = [0xe6, 0xed, 0xf3, 0xff];
+pub(crate) const MUTED_TEXT_COLOR: [u8; 4] = [0x9b, 0xa5, 0xb1, 0xff];
 
 /// Colorblind-safe Okabe-Ito-inspired palette (series 8..16 reuse with dashes).
-const PALETTE: [[u8; 4]; 8] = [
+pub(crate) const PALETTE: [[u8; 4]; 8] = [
     [0x56, 0xb4, 0xe9, 0xff], // sky blue
     [0xe6, 0x9f, 0x00, 0xff], // orange
     [0x00, 0x9e, 0x73, 0xff], // bluish green
@@ -259,14 +259,14 @@ const PALETTE: [[u8; 4]; 8] = [
     [0xd0, 0xd7, 0xde, 0xff], // light neutral
 ];
 
-struct Canvas {
+pub(crate) struct Canvas {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(width: u32, height: u32, bg: [u8; 4]) -> Result<Self, Error> {
+    pub(crate) fn new(width: u32, height: u32, bg: [u8; 4]) -> Result<Self, Error> {
         let len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -287,7 +287,7 @@ impl Canvas {
     }
 
     #[inline]
-    fn set_px(&mut self, x: i32, y: i32, color: [u8; 4]) {
+    pub(crate) fn set_px(&mut self, x: i32, y: i32, color: [u8; 4]) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -310,7 +310,7 @@ impl Canvas {
         self.rgba[off + 3] = 0xff;
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
+    pub(crate) fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -325,7 +325,7 @@ impl Canvas {
         }
     }
 
-    fn draw_hline(&mut self, x0: i32, x1: i32, y: i32, color: [u8; 4]) {
+    pub(crate) fn draw_hline(&mut self, x0: i32, x1: i32, y: i32, color: [u8; 4]) {
         let lo = x0.min(x1);
         let hi = x0.max(x1);
         for x in lo..=hi {
@@ -333,7 +333,7 @@ impl Canvas {
         }
     }
 
-    fn draw_vline(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 4]) {
+    pub(crate) fn draw_vline(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 4]) {
         let lo = y0.min(y1);
         let hi = y0.max(y1);
         for y in lo..=hi {
@@ -350,7 +350,15 @@ impl Canvas {
     }
 
     /// Integer Bresenham line segment (optionally dashed for series >= 8).
-    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4], dashed: bool) {
+    pub(crate) fn draw_line(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: [u8; 4],
+        dashed: bool,
+    ) {
         let dx = (x1 - x0).abs();
         let dy = -(y1 - y0).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
@@ -379,11 +387,11 @@ impl Canvas {
         }
     }
 
-    fn draw_marker(&mut self, cx: i32, cy: i32, color: [u8; 4]) {
+    pub(crate) fn draw_marker(&mut self, cx: i32, cy: i32, color: [u8; 4]) {
         self.fill_rect(cx - 2, cy - 2, 5, 5, color);
     }
 
-    fn draw_text(&mut self, x: i32, y: i32, text: &str, color: [u8; 4], scale: i32) {
+    pub(crate) fn draw_text(&mut self, x: i32, y: i32, text: &str, color: [u8; 4], scale: i32) {
         let mut cx = x;
         for ch in text.chars() {
             let glyph = glyph_5x7(ch.to_ascii_uppercase());
@@ -404,7 +412,7 @@ impl Canvas {
         }
     }
 
-    fn encode_png(&self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn encode_png(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
@@ -462,7 +470,7 @@ fn summarize_tick(samples: &[f32], non_finite: &mut u64) -> Option<TickSummary> 
 
 /// Computes a deterministic "nice" axis tick interval in `{1, 2, 5} * 10^k`
 /// using pure IEEE-754 multiply/divide (zero platform `log10`/`powi`).
-fn nice_step(span: f64, target_ticks: u32) -> f64 {
+pub(crate) fn nice_step(span: f64, target_ticks: u32) -> f64 {
     if !span.is_finite() || span <= 0.0 {
         return 1.0;
     }
@@ -495,7 +503,7 @@ fn nice_step(span: f64, target_ticks: u32) -> f64 {
     }
 }
 
-fn format_axis_num(v: f64, step: f64) -> String {
+pub(crate) fn format_axis_num(v: f64, step: f64) -> String {
     let tol = max_f64(step.abs() * 1e-6, 1e-15);
     let clean = if v == 0.0 || v.abs() < tol { 0.0 } else { v };
     let abs = clean.abs();
@@ -520,7 +528,7 @@ fn format_axis_num(v: f64, step: f64) -> String {
     }
 }
 
-fn truncate_label(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }

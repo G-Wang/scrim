@@ -17,6 +17,8 @@ use crate::errors::{
 use crate::game::{
     CmdResult, Host, dir_of, find_runner_for_scenario, load_game, load_game_if_present,
 };
+use crate::metrics::cmd_metrics;
+use crate::perf::cmd_perf;
 use crate::plot::{PlotOpts, run_plot};
 use crate::scenario::{
     LoadedScenario, RunOpts, build_app_and_config, execute_scenario, load_scenario, print_paths,
@@ -84,6 +86,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "scrim plot <record.rec> [--fields a,b] [--stats] [--png out.png] [--width W] [--height H]",
         "Inspect a binary .rec flight recording: emit per-channel stats JSON and/or render a deterministic PNG line chart",
     ),
+    (
+        "perf",
+        "scrim perf <run|ab|sweep> <scenario.toml> [b.toml] [--scene <scene.toml>] [--warmup N] [--iters N|--blocks N] [--axis k=v1,v2] [--lane advisory|strict] [--budget-ms F] [--plot out.svg] [--png out.png] [--out report.json]",
+        "Benchmark scenario step/build latency, run paired interleaved A/B Wilcoxon/bootstrap comparisons, or sweep 1D/2D parameters with deterministic SVG/PNG plots",
+    ),
+    (
+        "metrics",
+        "scrim metrics <extract|record|compare> <path> [path2] [--from auto|run|perf|trace|rec|inspect|clip|img-diff] [--format json|csv|tsv] [--label NAME] [--baseline-label NAME] [--rule key:dir[:abs=F][:rel=F]] [--lane advisory|strict] [--out path]",
+        "Extract flat metrics/CSV/TSV from Scrim artifacts, record into an atomic JSONL history store, and compare baselines with directional tolerances",
+    ),
 ];
 
 /// Stable public API catalog emitted by `scrim describe api` for coding agents.
@@ -115,6 +127,18 @@ pub const API: &[(&str, &str)] = &[
     (
         "scrim::plot::{PlotOpts, run_plot, render_plot_png, load_recording_file}",
         "Pure-Rust deterministic flight-recording stats inspector and RGBA8 PNG line-chart renderer",
+    ),
+    (
+        "scrim::perf::{cmd_perf, split_axis_values, render_sweep_svg}",
+        "Benchmarking CLI (`perf run | ab | sweep`) with deterministic SVG/PNG sweep plotting",
+    ),
+    (
+        "scrim::metrics::{cmd_metrics, ArtifactKind, MetricDir}",
+        "Artifact metric extraction (`json|csv|tsv`), atomic JSONL store recording, and directional baseline regression checks",
+    ),
+    (
+        "scrim_core::perf::{StopWatch, TimingLane, SampleStats, PerfBudget, BudgetReport, AbOpts, AbVerdict, AbComparison, compute_stats, check_budget, compare_ab}",
+        "WASM-safe wall-clock stopwatch, Welford/quantile sample statistics, budget gating, and exact Wilcoxon + SplitMix bootstrap A/B testing",
     ),
     (
         "scrim_core::{reflect!, reflect_enum!, App, Plugin, Method, Assertion, Sim, Ctx, Entity, Error, Value}",
@@ -196,6 +220,8 @@ pub(crate) fn dispatch_io(host: &mut Host<'_>, args: &[String]) -> Result<Dispat
         "diff" => cmd_diff(host, rest).map(DispatchOutcome::Json),
         "fuzz" => cmd_fuzz(host, rest).map(DispatchOutcome::Json),
         "plot" => cmd_plot(rest).map(DispatchOutcome::Json),
+        "perf" => cmd_perf(host, rest).map(DispatchOutcome::Json),
+        "metrics" => cmd_metrics(rest).map(DispatchOutcome::Json),
         other => {
             if let Some(verb) = host.game().verb(other) {
                 return (verb.run)(host, rest).map(DispatchOutcome::Json);
@@ -274,6 +300,39 @@ fn is_known_value_flag(flag: &str) -> bool {
             | "--param"
             | "--param-str"
             | "--timeout-ms"
+            | "--scene"
+            | "--scene-a"
+            | "--scene-b"
+            | "--warmup"
+            | "--iters"
+            | "--blocks"
+            | "--alpha"
+            | "--min-effect-pct"
+            | "--max-abs-delta-ms"
+            | "--max-regress-pct"
+            | "--boot-iters"
+            | "--stat-seed"
+            | "--lane"
+            | "--budget-ms"
+            | "--max-p95-ms"
+            | "--max-p99-ms"
+            | "--min-ticks-per-s"
+            | "--max-entities"
+            | "--max-snapshot-bytes"
+            | "--axis"
+            | "--plot"
+            | "--format"
+            | "--from"
+            | "--from-baseline"
+            | "--from-candidate"
+            | "--rule"
+            | "--max-abs"
+            | "--max-rel-pct"
+            | "--max"
+            | "--min"
+            | "--tag"
+            | "--label"
+            | "--baseline-label"
     )
 }
 

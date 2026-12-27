@@ -14,7 +14,7 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (
         "E-IO",
-        "Filesystem read/write failure when loading or writing a scenario, game.toml, snapshot, recording, trace, or PNG",
+        "Filesystem read/write failure when loading or writing a scenario, game.toml, snapshot, recording, trace, metrics store, CSV/TSV, SVG, or PNG",
     ),
     (
         "E-SCENARIO",

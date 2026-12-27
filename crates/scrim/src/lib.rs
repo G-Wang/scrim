@@ -13,6 +13,8 @@ pub mod commands;
 pub mod control;
 pub mod errors;
 pub mod game;
+pub mod metrics;
+pub mod perf;
 pub mod plot;
 pub mod scenario;
 
@@ -31,6 +33,14 @@ pub use errors::{
 pub use game::{
     CmdResult, DELEGATE_DEPTH_ENV, Game, GameFile, Host, Verb, dir_of, find_runner_for_scenario,
     load_game, load_game_if_present,
+};
+pub use metrics::{
+    ArtifactKind, MAX_ARTIFACT_BYTES, MAX_METRICS_LINES, MAX_METRICS_STORE_BYTES, MetricDir,
+    cmd_metrics,
+};
+pub use perf::{
+    MAX_PERF_ITERS, MAX_PERF_TOTAL_RUNS, MAX_PERF_WARMUP, MAX_SVG_BYTES, MAX_SWEEP_AXIS_LEN,
+    MAX_SWEEP_ITERS, MAX_SWEEP_POINTS, cmd_perf, render_sweep_svg, split_axis_values,
 };
 pub use plot::{
     DEFAULT_PLOT_HEIGHT, DEFAULT_PLOT_WIDTH, MAX_PLOT_DIM, MAX_PLOT_SERIES, MAX_RECORD_FILE_BYTES,
