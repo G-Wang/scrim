@@ -25,6 +25,14 @@ On Ubuntu 20.04 with Mesa 21.2.6 Lavapipe, the positive X normal in `pbr_materia
    cargo test --locked -p scrim-render --lib pbr_materials_on_hardware -- --ignored --nocapture)
   ```
 
+### Hardware adapter vanishes after several captures
+
+If the first few renders work and a later `Renderer::new` in the **same process** reports `No suitable graphics adapter found`, repeat the failing command with `VK_LOADER_DEBUG=error`. Keep the same driver selection and test flags. For Cargo tests, add `--nocapture` after `--` to see diagnostics from passing tests too.
+
+Look for `cannot allocate memory in static TLS block` while loading a driver. On some older glibc and NVIDIA combinations, repeated Vulkan instance creation and teardown can exhaust static thread-local storage even in a single-threaded test. [#98](https://github.com/G-Wang/scrim/issues/98) reproduces this with bare wgpu on Ubuntu 20.04 and NVIDIA 535.183.01. The number of successful opens is specific to the process and driver. An adapter error alone does not establish this cause.
+
+Create one `Renderer` outside the capture loop and call `render` for each frame. A host that already owns a compatible device and queue can use [`Renderer::from_device`](../crates/scrim-render/src/renderer.rs) with that pair. Keep the renderer in the host or test fixture for its useful lifetime.
+
 ## Safety & Security Guardrails
 
 - **Strict single-instance isolation:** `up` acquires an exclusive lockfile before renting and writes ONLY its own rented `instance_id` to a gitignored `0600` receipt at `.scrim-out/vast-receipt.json` (never committed, never containing API keys or tokens). `down` destroys **only** that recorded `instance_id` and polls Vast.ai (with strict JSON response validation) until the instance disappears — it will never touch any other Vast.ai instance on your account.
