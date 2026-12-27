@@ -428,7 +428,8 @@ fn collect_files(
         let leaf = name.to_string_lossy();
         if ft.is_dir() {
             if (at_root && (name == "target" || name == ".scrim-out" || name == "ci-hashes"))
-                || (rel == "examples/outside/target" && is_valid_cargo_cachedir(&path, rules))
+                || ((rel == "examples/outside/target" || rel == "examples/web-three/wasm/target")
+                    && is_valid_cargo_cachedir(&path, rules))
             {
                 continue;
             }
@@ -886,16 +887,27 @@ mod tests {
             );
         }
 
-        // (e) Authentic Cargo CACHEDIR.TAG -> safely skips Cargo artifacts in examples/outside/target.
-        let d_valid = TempDir::new("outside-valid-tag");
-        fs::write(d_valid.0.join("ok.rs"), "pub const OK: u32 = 1;\n").unwrap();
-        fs::create_dir_all(d_valid.0.join("examples/outside/target")).unwrap();
+        // (e) Authentic Cargo CACHEDIR.TAG -> safely skips Cargo artifacts in examples/outside/target
+        //     and examples/web-three/wasm/target (while untagged examples/web-three/wasm/target is scanned).
+        let d_wasm_missing = TempDir::new("web-three-wasm-no-tag");
+        fs::create_dir_all(d_wasm_missing.0.join("examples/web-three/wasm/target")).unwrap();
         fs::write(
-            d_valid.0.join("examples/outside/target/CACHEDIR.TAG"),
-            valid_tag,
+            d_wasm_missing
+                .0
+                .join("examples/web-three/wasm/target/leak.rs"),
+            &forbidden,
         )
         .unwrap();
-        fs::write(d_valid.0.join("examples/outside/target/dep.rs"), &forbidden).unwrap();
+        let r_wasm_missing = scan_workspace(&d_wasm_missing.0, None).unwrap();
+        assert_eq!(r_wasm_missing.violations.len(), 1);
+
+        let d_valid = TempDir::new("outside-valid-tag");
+        fs::write(d_valid.0.join("ok.rs"), "pub const OK: u32 = 1;\n").unwrap();
+        for rel in ["examples/outside/target", "examples/web-three/wasm/target"] {
+            fs::create_dir_all(d_valid.0.join(rel)).unwrap();
+            fs::write(d_valid.0.join(rel).join("CACHEDIR.TAG"), valid_tag).unwrap();
+            fs::write(d_valid.0.join(rel).join("dep.rs"), &forbidden).unwrap();
+        }
         let r_valid = scan_workspace(&d_valid.0, None).unwrap();
         assert_eq!(r_valid.files_scanned, 1);
         assert!(r_valid.violations.is_empty());
