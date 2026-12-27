@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Bounded Host-Target Frame Pacing (`scrim-render`, closes #73):**
+  - Added `FramePacer`, `MAX_IN_FLIGHT_FRAMES` (`64`), and `Renderer::render_to_view_paced` (returning `Result<Option<wgpu::SubmissionIndex>, Error>`), enabling bounded in-flight host-target presentation via `wgpu::PollType::Wait { submission_index: Some(oldest), .. }` without full-queue stalls (`render_to_view` preserves its existing signature and delegates to `render_to_view_paced`).
 - **Live & Headless Render Batch Diagnostics (`scrim-render`, `scrim`, closes #70):**
   - Added public `#[non_exhaustive]` `FrameRenderStats`, `ViewRenderStats`, and `Renderer::last_render_stats()` exposing per-view and aggregate geometry draw counts (`instance_count`, `main_draws = opaque_draws + translucent_draws` excluding fullscreen sky, `shadow_draws`, `shadow_passes`, `mesh_uploads`, `instance_uploads`, `skin_uploads`) across `Renderer::render`, `Renderer::render_prepared`, `Renderer::render_to_view`, `Renderer::render_to_view_prepared`, and `MultiviewCapture::capture_frame`, resetting cleanly per frame and preserving prior stats on rejected draws.
   - Added `ViewMetadata::render_stats` in `MultiviewCapture`, per-frame `"render_stats"` in `scrim clip` JSON, and `LowerIsBetter` `frames.<idx>.render_stats.*_draws` extraction in `scrim metrics extract` / `compare`.

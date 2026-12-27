@@ -388,3 +388,215 @@ fn caller_device_limits_and_rejected_resize_preserve_resources() {
     );
     assert_eq!(r.render(&frame).unwrap().rgba(), baseline.rgba());
 }
+
+#[test]
+fn pacer_queue_enforces_cap_odd_counts_drain_unavailable_and_error_atomicity() {
+    for bad in [0usize, MAX_IN_FLIGHT_FRAMES + 1, usize::MAX] {
+        assert_eq!(PacerQueue::<u64>::new(bad).unwrap_err().code, "E-RENDER");
+        assert_eq!(FramePacer::new(bad).unwrap_err().code, "E-RENDER");
+    }
+    assert!(FramePacer::new(MAX_IN_FLIGHT_FRAMES).is_ok());
+
+    // Cap = 2 across odd (1, 3, 5) and even (2, 4) frame counts:
+    // peak in-flight during submit is strictly <= 2, waits target only the older
+    // frame (never draining both together), and drain waits only on the newest remaining.
+    for total_frames in [1u64, 2, 3, 4, 5] {
+        let mut pacer = PacerQueue::new(2).unwrap();
+        let mut waited = Vec::new();
+        for f in 0..total_frames {
+            pacer
+                .pace_with(Some(f), |idx| {
+                    waited.push(idx);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                pacer.in_flight() < pacer.max_in_flight(),
+                "total={total_frames} f={f}: in_flight={}",
+                pacer.in_flight()
+            );
+        }
+        // Before drain, exactly 1 frame remains in flight (the last submitted frame).
+        assert_eq!(pacer.in_flight(), 1);
+        let expected_before_drain: Vec<u64> = (0..total_frames - 1).collect();
+        assert_eq!(waited, expected_before_drain);
+        pacer
+            .drain_with(|idx| {
+                waited.push(idx);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pacer.in_flight(), 0);
+        let expected_all: Vec<u64> = (0..total_frames).collect();
+        assert_eq!(waited, expected_all);
+        // Second drain is a clean no-op.
+        pacer
+            .drain_with(|_| panic!("second drain must not wait"))
+            .unwrap();
+    }
+
+    // Cap = 1 waits synchronously on every frame; drain is a no-op.
+    let mut cap1 = PacerQueue::new(1).unwrap();
+    let mut w1 = Vec::new();
+    for f in 0..3u64 {
+        cap1.pace_with(Some(f), |idx| {
+            w1.push(idx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cap1.in_flight(), 0);
+    }
+    assert_eq!(w1, vec![0, 1, 2]);
+    cap1.drain_with(|_| panic!("cap=1 already drained"))
+        .unwrap();
+
+    // Cap = 3 over 4 frames: waits on F0 at F2, F1 at F3, then drain waits only on F3 (latest).
+    let mut cap3 = PacerQueue::new(3).unwrap();
+    let mut w3 = Vec::new();
+    for f in 0..4u64 {
+        cap3.pace_with(Some(f), |idx| {
+            w3.push(idx);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(w3, vec![0, 1]);
+    assert_eq!(cap3.in_flight(), 2);
+    cap3.drain_with(|idx| {
+        w3.push(idx);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(w3, vec![0, 1, 3]);
+    assert_eq!(cap3.in_flight(), 0);
+
+    // Unavailable submission index (None, e.g. WebGPU): zero waits, zero leaked state, clean drain.
+    let mut webgpu = PacerQueue::<u64>::new(2).unwrap();
+    for _ in 0..5 {
+        webgpu
+            .pace_with(None, |_| panic!("None submission must not block"))
+            .unwrap();
+        assert_eq!(webgpu.in_flight(), 0);
+    }
+    webgpu
+        .drain_with(|_| panic!("None submissions leave nothing to drain"))
+        .unwrap();
+
+    // Poll error during pace preserves uncompleted tokens: retrying pace waits on oldest first,
+    // and drain clears remaining tokens cleanly.
+    let mut err_pacer = PacerQueue::new(2).unwrap();
+    err_pacer.pace_with(Some(10u64), |_| Ok(())).unwrap();
+    let err = err_pacer
+        .pace_with(Some(11u64), |_| Err(render_err("transient poll error")))
+        .unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert_eq!(err_pacer.in_flight(), 2);
+    let mut retried = Vec::new();
+    err_pacer
+        .pace_with(Some(12u64), |idx| {
+            retried.push(idx);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(retried, vec![10, 11]);
+    assert_eq!(err_pacer.in_flight(), 1);
+    err_pacer
+        .drain_with(|idx| {
+            retried.push(idx);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(retried, vec![10, 11, 12]);
+    assert_eq!(err_pacer.in_flight(), 0);
+}
+
+#[test]
+fn render_to_view_paced_bounds_in_flight_and_never_leaks_on_error() {
+    let cfg = RenderConfig {
+        width: 80,
+        height: 56,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    };
+    let mut renderer = Renderer::new(cfg).unwrap();
+    let device = renderer.device.clone();
+    let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("paced-target"),
+        size: wgpu::Extent3d {
+            width: cfg.width,
+            height: cfg.height,
+            depth_or_array_layers: 1,
+        },
+        dimension: wgpu::TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        format: renderer.target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let target_view = target_tex.create_view(&Default::default());
+
+    let mut frame = Frame::default();
+    frame.instances.push(Instance::new(
+        1,
+        "cube",
+        Primitive::Cube {
+            half_extents: Vec3::splat(0.75),
+        },
+        Vec3::Y,
+        Material::matte_srgb(0.2, 0.7, 0.9, 0.4),
+    ));
+
+    // Odd frame count (5) with 2-frame pacing cap.
+    let mut pacer = FramePacer::new(2).unwrap();
+    let mut last_frame = frame.clone();
+    for step in 0..5u64 {
+        let mut f = frame.clone();
+        f.tick = step;
+        f.instances[0].position.x = (step as f32) * 0.25;
+        let sub = renderer
+            .render_to_view_paced(&f, &target_view, cfg.width, cfg.height)
+            .unwrap();
+        assert!(
+            sub.is_some(),
+            "native backend should expose a submission index"
+        );
+        pacer.pace(&device, sub).unwrap();
+        assert_eq!(pacer.in_flight(), 1);
+        last_frame = f;
+    }
+
+    // Failure before submit (invalid IR and invalid target dimensions) must return Err
+    // without touching the queue or leaking a previous submission index.
+    let mut bad_frame = last_frame.clone();
+    bad_frame.camera.fov_y_deg = 0.0;
+    assert_eq!(
+        renderer
+            .render_to_view_paced(&bad_frame, &target_view, cfg.width, cfg.height)
+            .unwrap_err()
+            .code,
+        "E-RENDER"
+    );
+    assert_eq!(
+        renderer
+            .render_to_view_paced(&last_frame, &target_view, cfg.width + 1, cfg.height)
+            .unwrap_err()
+            .code,
+        "E-RENDER"
+    );
+    assert_eq!(pacer.in_flight(), 1);
+
+    // Final drain waits on the last valid frame cleanly and target pixels match render().
+    pacer.drain(&device).unwrap();
+    assert_eq!(pacer.in_flight(), 0);
+
+    let enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let paced_img = renderer.readback(enc, &target_tex).unwrap();
+    let ref_img = renderer.render(&last_frame).unwrap();
+    assert_eq!(paced_img.rgba(), ref_img.rgba());
+}

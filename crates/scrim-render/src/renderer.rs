@@ -13,7 +13,7 @@ use scrim_core::Error;
 use scrim_core::glam::{Mat4, Vec3, Vec4};
 use scrim_math::dmath;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f32::consts::PI;
 use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
@@ -204,6 +204,143 @@ pub struct FrameRenderStats {
     pub skin_uploads: usize,
     /// Per-view draw breakdown in camera order (`per_view.len() == views`).
     pub per_view: Vec<ViewRenderStats>,
+}
+
+/// Maximum bounded in-flight frame window supported by [`FramePacer::new`].
+pub const MAX_IN_FLIGHT_FRAMES: usize = 64;
+
+#[derive(Clone, Debug)]
+struct PacerQueue<T> {
+    max_in_flight: usize,
+    in_flight: VecDeque<T>,
+}
+
+impl<T: Clone> PacerQueue<T> {
+    fn new(max_in_flight: usize) -> Result<Self, Error> {
+        if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_FRAMES {
+            return Err(render_err(format!(
+                "FramePacer max_in_flight={max_in_flight} must be in 1..={MAX_IN_FLIGHT_FRAMES}"
+            )));
+        }
+        Ok(Self {
+            max_in_flight,
+            in_flight: VecDeque::with_capacity(max_in_flight),
+        })
+    }
+
+    #[inline]
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    #[inline]
+    fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    fn pace_with(
+        &mut self,
+        submission: Option<T>,
+        mut wait: impl FnMut(T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let Some(idx) = submission {
+            self.in_flight.push_back(idx);
+        }
+        while self.in_flight.len() >= self.max_in_flight {
+            let Some(oldest) = self.in_flight.front().cloned() else {
+                break;
+            };
+            wait(oldest)?;
+            self.in_flight.pop_front();
+        }
+        Ok(())
+    }
+
+    fn drain_with(&mut self, mut wait: impl FnMut(T) -> Result<(), Error>) -> Result<(), Error> {
+        let Some(latest) = self.in_flight.back().cloned() else {
+            return Ok(());
+        };
+        wait(latest)?;
+        self.in_flight.clear();
+        Ok(())
+    }
+}
+
+/// Bounded in-flight GPU submission pacer for host-owned targets paired with
+/// [`Renderer::render_to_view_paced`].
+///
+/// With `max_in_flight == 2`, submitting frame `N` allows frames `N - 1` and `N`
+/// to overlap on the GPU while waiting only on the older submission before frame
+/// `N + 1` is prepared, instead of flushing the entire queue every two frames.
+/// When a backend does not expose submission indices (e.g. WebGPU, where
+/// [`Renderer::render_to_view_paced`] returns `Ok(None)`), [`FramePacer::pace`]
+/// and [`FramePacer::drain`] cleanly no-op without blocking or leaking stale tokens.
+///
+/// Each `FramePacer` instance must be paired exclusively with a single [`wgpu::Device`]
+/// and submission indices created by that device's queue; `wgpu::SubmissionIndex` does
+/// not carry an owning-device tag. Timing and pacing never enter simulation state or IR hashes.
+#[derive(Clone, Debug)]
+pub struct FramePacer {
+    inner: PacerQueue<wgpu::SubmissionIndex>,
+}
+
+impl FramePacer {
+    /// Creates a pacer permitting at most `max_in_flight` (`1..=MAX_IN_FLIGHT_FRAMES`)
+    /// concurrent GPU submissions.
+    pub fn new(max_in_flight: usize) -> Result<Self, Error> {
+        Ok(Self {
+            inner: PacerQueue::new(max_in_flight)?,
+        })
+    }
+
+    /// Maximum number of submissions allowed in flight simultaneously.
+    #[inline]
+    pub fn max_in_flight(&self) -> usize {
+        self.inner.max_in_flight()
+    }
+
+    /// Number of tracked submissions currently outstanding.
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.inner.in_flight()
+    }
+
+    /// Records the optional submission index returned by [`Renderer::render_to_view_paced`]
+    /// and waits only on the oldest submission whenever the in-flight window reaches
+    /// [`Self::max_in_flight`].
+    pub fn pace(
+        &mut self,
+        device: &wgpu::Device,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) -> Result<(), Error> {
+        self.inner.pace_with(submission, |idx| {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: None,
+                })
+                .map(|_| ())
+                .map_err(|e| render_err(format!("wgpu device poll failed while pacing frame: {e}")))
+        })
+    }
+
+    /// Waits for all remaining tracked submissions to complete (e.g. at end of a benchmark
+    /// run or before tearing down host-owned render targets).
+    pub fn drain(&mut self, device: &wgpu::Device) -> Result<(), Error> {
+        self.inner.drain_with(|idx| {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: None,
+                })
+                .map(|_| ())
+                .map_err(|e| {
+                    render_err(format!(
+                        "wgpu device poll failed while draining frames: {e}"
+                    ))
+                })
+        })
+    }
 }
 
 #[repr(C)]
@@ -1088,8 +1225,8 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(), Error> {
-        let cfg = self.target_config(target, width, height)?;
-        self.draw_host(&PreparedFrame::prepare(frame)?, target, cfg)
+        self.render_to_view_paced(frame, target, width, height)?;
+        Ok(())
     }
 
     /// Like [`Self::render_to_view`], reusing the prepared frame's validation
@@ -1101,6 +1238,60 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(), Error> {
+        self.render_to_view_prepared_paced(prepared, target, width, height)?;
+        Ok(())
+    }
+
+    /// Submit shadow, sky and scene passes to a host-owned target and return the
+    /// queue's optional [`wgpu::SubmissionIndex`] for bounded frame pacing without
+    /// flushing the whole queue or reading pixels back.
+    ///
+    /// Returns `Ok(Some(index))` on native backends and `Ok(None)` when the active
+    /// backend (such as WebGPU) does not expose submission indices. On any validation
+    /// or preparation error before submission, returns `Err` without submitting or
+    /// leaking a submission index from a previous frame.
+    ///
+    /// Pair with [`FramePacer`] to bound concurrent work on the GPU:
+    ///
+    /// ```no_run
+    /// # use scrim_render::{Frame, FramePacer, Renderer};
+    /// # fn pace_loop(
+    /// #     renderer: &mut Renderer,
+    /// #     device: &wgpu::Device,
+    /// #     target: &wgpu::TextureView,
+    /// #     frames: &[Frame],
+    /// #     width: u32,
+    /// #     height: u32,
+    /// # ) -> Result<(), scrim_core::Error> {
+    /// let mut pacer = FramePacer::new(2)?;
+    /// for frame in frames {
+    ///     let sub = renderer.render_to_view_paced(frame, target, width, height)?;
+    ///     pacer.pace(device, sub)?;
+    /// }
+    /// pacer.drain(device)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn render_to_view_paced(
+        &mut self,
+        frame: &Frame,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
+        let cfg = self.target_config(target, width, height)?;
+        self.draw_host(&PreparedFrame::prepare(frame)?, target, cfg)
+    }
+
+    /// Like [`Self::render_to_view_paced`], reusing a [`PreparedFrame`]'s
+    /// validation and pose bounds while returning the optional submission token.
+    pub fn render_to_view_prepared_paced(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
         let cfg = self.target_config(target, width, height)?;
         self.draw_host(prepared, target, cfg)
     }
@@ -1163,16 +1354,16 @@ impl Renderer {
         prepared: &PreparedFrame<'_>,
         target: &wgpu::TextureView,
         cfg: RenderConfig,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
         let frame = prepared.frame();
-        self.draw_views(
+        let (_, submission) = self.draw_views(
             prepared,
             &frame.instances,
             std::slice::from_ref(&frame.camera),
             Some(target),
             cfg,
         )?;
-        Ok(())
+        Ok(submission)
     }
 
     /// The frame and cameras have been checked by the caller. Instances
@@ -1183,7 +1374,8 @@ impl Renderer {
         instances: &[Instance],
         cameras: &[Camera],
     ) -> Result<Vec<RenderedImage>, Error> {
-        self.draw_views(prepared, instances, cameras, None, self.cfg)
+        let (images, _) = self.draw_views(prepared, instances, cameras, None, self.cfg)?;
+        Ok(images)
     }
 
     fn draw_views(
@@ -1193,7 +1385,7 @@ impl Renderer {
         cameras: &[Camera],
         target: Option<&wgpu::TextureView>,
         cfg: RenderConfig,
-    ) -> Result<Vec<RenderedImage>, Error> {
+    ) -> Result<(Vec<RenderedImage>, Option<wgpu::SubmissionIndex>), Error> {
         let frame = prepared.frame();
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
         let use_hdr = frame.post_fx.hdr_pipeline;
@@ -1563,6 +1755,7 @@ impl Renderer {
             ..FrameRenderStats::default()
         };
         let mut images = Vec::new();
+        let mut submission: Option<wgpu::SubmissionIndex> = None;
         for (view, camera) in cameras.iter().enumerate() {
             #[cfg(test)]
             {
@@ -1929,7 +2122,7 @@ impl Renderer {
                 );
             }
             if target.is_some() {
-                self.queue.submit([encoder.finish()]);
+                submission = self.queue.submit([encoder.finish()]);
             } else {
                 images.push(self.readback(encoder, &self.color_tex).map_err(|e| {
                     render_err(format!("camera index {view} (zero-based): {}", e.message))
@@ -1949,7 +2142,7 @@ impl Renderer {
             });
         }
         self.last_stats = Some(frame_stats);
-        Ok(images)
+        Ok((images, submission))
     }
 
     /// Render at the configured capture size and read back tightly-packed 8-bit
