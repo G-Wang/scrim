@@ -548,6 +548,7 @@ pub fn extract_demo_frame(sim: &Sim) -> Result<Frame, Error> {
                 color: orb_rgb,
                 intensity: 3.5 + arena.pulse_energy * 1.2,
                 range: 14.0,
+                casts_shadow: false,
             });
         }
     }

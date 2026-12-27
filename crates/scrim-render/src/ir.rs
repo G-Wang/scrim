@@ -26,6 +26,8 @@ use std::f32::consts::PI;
 
 /// Maximum point lights supported per frame.
 pub const MAX_POINT_LIGHTS: usize = 8;
+/// Maximum shadow-casting point lights supported per frame (`6 × 4` cube atlas).
+pub const MAX_SHADOWED_POINT_LIGHTS: usize = 4;
 /// Maximum draw instances accepted per frame.
 pub const MAX_INSTANCES: usize = 65_536;
 /// Maximum custom meshes registered per frame.
@@ -342,9 +344,20 @@ pub struct PointLight {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    /// When `true`, renders a 6-face rectilinear depth cube atlas for this light
+    /// (at most [`MAX_SHADOWED_POINT_LIGHTS`] per frame). Defaults to `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub casts_shadow: bool,
 }
 
 impl PointLight {
+    /// Builder helper to enable or disable cube-atlas shadow casting on this point light.
+    #[must_use]
+    pub fn with_casts_shadow(mut self, casts_shadow: bool) -> Self {
+        self.casts_shadow = casts_shadow;
+        self
+    }
+
     pub fn validate(&self, idx: usize) -> Result<(), Error> {
         if !vec3_finite(self.position) {
             return Err(render_err(format!(
@@ -2659,8 +2672,17 @@ impl Frame {
                 self.point_lights.len()
             )));
         }
+        let mut shadowed_points = 0usize;
         for (i, pl) in self.point_lights.iter().enumerate() {
             pl.validate(i)?;
+            if pl.casts_shadow {
+                shadowed_points += 1;
+            }
+        }
+        if shadowed_points > MAX_SHADOWED_POINT_LIGHTS {
+            return Err(render_err(format!(
+                "frame has {shadowed_points} shadowed point lights (maximum is {MAX_SHADOWED_POINT_LIGHTS})"
+            )));
         }
         if self.custom_meshes.len() > MAX_CUSTOM_MESHES {
             return Err(render_err(format!(
@@ -3179,6 +3201,12 @@ impl Frame {
             hash_f32_slice(&mut h, &pl.color);
             h.write_f32(pl.intensity);
             h.write_f32(pl.range);
+        }
+        if self.point_lights.iter().any(|pl| pl.casts_shadow) {
+            h.write_str("scrim-render-ir-point-shadow-v1");
+            for pl in &self.point_lights {
+                h.write_u8(u8::from(pl.casts_shadow));
+            }
         }
 
         // Custom meshes (BTreeMap iteration order is deterministic)

@@ -334,6 +334,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
         color: [0.18, 0.88, 1.0],
         intensity: dmath::max(pulse, 0.2),
         range: 18.0,
+        casts_shadow: false,
     });
 
     // Register custom 4-sided beacon spire tip mesh.

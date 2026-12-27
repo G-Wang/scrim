@@ -96,6 +96,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
             color: [0.3, 0.85, 1.0],
             intensity: 6.0,
             range: 12.0,
+            casts_shadow: false,
         }],
         custom_meshes,
         textures: Default::default(),
@@ -370,6 +371,7 @@ fn render_ir_validation_rejects_degenerate_and_overflowing_inputs() {
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
             range: 5.0,
+            casts_shadow: false,
         };
         9
     ];
@@ -1050,6 +1052,7 @@ fn lavapipe_renders_pbr_shadows_point_lights_hdr_emissive_and_translucency() {
         color: [1.0, 0.9, 0.6],
         intensity: 8.0,
         range: 10.0,
+        casts_shadow: false,
     });
     let lit_img = renderer.render(&night_off).unwrap();
     assert!(
