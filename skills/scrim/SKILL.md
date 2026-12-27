@@ -8,8 +8,8 @@ description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, navi
 Scrim is a bit-exact, cross-architecture (`x86_64 == arm64`, `dev == release`) deterministic simulation engine in Rust designed for coding agents.
 
 **Output & Exit Code Contract:**
-- **stdout (pretty JSON):** Command execution reports — both `"ok": true` (exit `0`) and check/determinism/diff/fuzz failures with `"ok": false` and `"code": "E-INVARIANT" | "E-DETERMINISM" | ...` (exit `1`).
-- **stderr (JSON):** CLI usage, I/O, schema, runner, and setup errors as `{"ok": false, "code": "E-*", "error": "..."}` (exit `1`).
+- **stdout (pretty JSON, or NDJSON on live streaming commands):** Standard commands emit pretty JSON — both `"ok": true` (exit `0`) and check/determinism/diff/fuzz failures with `"ok": false` and `"code": "E-INVARIANT" | "E-DETERMINISM" | ...` (exit `1`). Live streaming commands (`run --serve`, `run --mcp`, `attach`) emit strict single-line NDJSON frames with zero trailing pretty JSON on exit.
+- **stderr (JSON):** CLI usage, I/O, schema, control, runner, and setup errors as `{"ok": false, "code": "E-*", "error": "..."}` (exit `1`).
 
 ## 1. Golden Rules (Non-Negotiable)
 
@@ -344,6 +344,10 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 | `my-sim run scenarios/smoke.toml --seeds 5 --events` | Run multi-seed sweeps (`--seeds N`, cannot combine `N > 1` with single-file output flags) and collect per-tick events (`--events`, capped at `10_000` with `events_total` and `events_truncated`) |
 | `my-sim run scenarios/smoke.toml --events --every 10 --print economy.gold --trace trace.jsonl` | Sample `--print` paths every `N` ticks (`--every N`) and write atomic JSONL traces (`--trace`, capped at `64 MiB` `E-IO`, written even on invariant failure; `--events` flushes each sampled window `(prev_tick, tick]` into its trace row) |
 | `my-sim run scenarios/smoke.toml --record-inputs out.json --record flight.rec --snapshot snap.bin` | Capture input record, flight recording, and binary snapshot |
+| `my-sim run scenarios/smoke.toml --serve [127.0.0.1:PORT]` | Start a loopback-only NDJSON JSON-RPC 2.0 live control server (`127.0.0.0/8` or `[::1]`, prints a single NDJSON `listening` line on stdout; zero threads, per-connection 30 s I/O timeout, file snapshots confined under scenario dir) |
+| `my-sim run scenarios/smoke.toml --mcp` | Start an MCP NDJSON stdio server (`2025-06-18` / `2025-03-26` / `2024-11-05`, zero `Content-Length` headers, zero stray stdout) exposing all 13 `scrim_*` live control tools |
+| `scrim ctl 127.0.0.1:PORT <method> [--params <json>] [--param k=v]... [--param-str k=v]...` | Send a one-shot JSON-RPC 2.0 control request (`describe`, `status`, `pause`, `resume`, `step`, `get`, `set`, `input`, `command`, `snapshot`, `restore`, `hash`, `quit`) to a running `--serve` session (`--param-str` preserves raw strings such as hex snapshots starting with digits, numeric slot names, and relative paths) |
+| `scrim attach 127.0.0.1:PORT [--timeout-ms N]` | Attach an interactive NDJSON REPL to a running `--serve` session |
 | `scrim plot flight.rec [--fields a,b] [--stats] [--png chart.png] [--width 1024] [--height 512]` | Inspect a binary `.rec` recording: emit per-channel stats JSON and/or render a pure-Rust deterministic RGBA8 PNG chart (works directly on bare `scrim`) |
 | `my-sim test scenarios/` | Discover and run every scenario (with `[sim.determinism]` enabled by default; `--no-det` to skip; skips `scenes/`, `prefabs/`, `target/`, and dot-dirs during recursive directory discovery) |
 | `my-sim replay out.json --scenario scenarios/smoke.toml --expect-hash <HEX>` | Replay recorded inputs using the scenario's `game.toml`, `[sim] scene`, `[sim.schedule]`, `[sim.set]`, `tick_hz`, and default `ticks` (or pass `--game game.toml --ticks N --set ...`) |
@@ -567,6 +571,7 @@ To enable deterministic audio in a CLI/scenario game, add `&scrim_audio::PLUGIN`
 | `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, trace, PNG, or recording — verify path and permissions |
 | `E-SCENARIO` | Bad TOML key (`deny_unknown_fields`), missing plugin, invalid `tick_hz`, 0 fuzz targets/ticks, or vacuous `[sim.determinism]` |
 | `E-SCENE` | Invalid declarative TOML scene/prefab schema, `extends` cycle/depth/symlink violation, duplicate/dangling `{ ref = "..." }`, ref in non-`Entity` field, or `Parent` cycle/missing `Transform` — run `describe scene [scene.toml]` to inspect valid stores & resolved entities |
+| `E-CONTROL` | Live control protocol error (`--serve`, `--mcp`, `ctl`, `attach`) — use a numeric loopback `IP:PORT` (`127.0.0.1:<port>` or `[::1]:<port>`, no DNS or port `0`), keep NDJSON lines `<= 4 MiB`, pass valid method/params (`--param-str` for raw hex/slot/path strings), stay within snapshot slot/byte caps (`16` slots / `64 MiB` / `1 MiB` hex), and keep `snapshot.path` / `restore.path` relative and symlink-free inside the session snapshot root |
 | `E-RUNNER` | Delegated `runner` missing, failed to build, symlink-escaped game dir, or looped (`SCRIM_DELEGATE_DEPTH`) |
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
 | `E-RANGE` | Value outside field's `[lo..=hi]` range — clamp via `scrim_math::dmath::clamp` or widen the declared range |

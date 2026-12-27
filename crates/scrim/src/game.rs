@@ -277,14 +277,7 @@ impl<'a> Host<'a> {
         Ok(bin)
     }
 
-    /// Re-executes `args` in the delegated `runner` binary declared in `game_toml`
-    /// and parses its JSON output (guarded against infinite delegation loops).
-    pub fn delegate(
-        &mut self,
-        game_toml: &Path,
-        runner: &str,
-        args: &[String],
-    ) -> Result<Value, Error> {
+    fn check_delegate_depth(&self, game_toml: &Path, runner: &str) -> Result<u32, Error> {
         let depth: u32 = match std::env::var(DELEGATE_DEPTH_ENV) {
             Ok(raw) => raw.parse().map_err(|_| {
                 runner_err(format!(
@@ -304,6 +297,18 @@ impl<'a> Host<'a> {
                 game_toml.display()
             )));
         }
+        Ok(depth)
+    }
+
+    /// Re-executes `args` in the delegated `runner` binary declared in `game_toml`
+    /// and parses its JSON output (guarded against infinite delegation loops).
+    pub fn delegate(
+        &mut self,
+        game_toml: &Path,
+        runner: &str,
+        args: &[String],
+    ) -> Result<Value, Error> {
+        let depth = self.check_delegate_depth(game_toml, runner)?;
         let bin = self.resolve_runner(game_toml, runner)?;
         let out = Command::new(&bin)
             .args(args)
@@ -345,13 +350,39 @@ impl<'a> Host<'a> {
             )))
         }
     }
+
+    /// Re-executes a long-lived / interactive streaming command (such as `run --serve`
+    /// or `run --mcp`) in the delegated `runner` binary with inherited stdin/stdout/stderr
+    /// so NDJSON framing and MCP stdio never buffer or deadlock.
+    pub fn delegate_stdio(
+        &mut self,
+        game_toml: &Path,
+        runner: &str,
+        args: &[String],
+    ) -> Result<bool, Error> {
+        let depth = self.check_delegate_depth(game_toml, runner)?;
+        let bin = self.resolve_runner(game_toml, runner)?;
+        let status = Command::new(&bin)
+            .args(args)
+            .env(DELEGATE_DEPTH_ENV, (depth + 1).to_string())
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+            .map_err(|e| runner_err(format!("failed to run `{}`: {e}", bin.display())))?;
+        Ok(status.success())
+    }
 }
 
-fn known_code(code: &str) -> &'static str {
+pub(crate) fn known_code_opt(code: &str) -> Option<&'static str> {
     crate::errors::ERROR_CODES
         .iter()
         .find(|(c, _)| *c == code)
-        .map_or("E-RUNNER", |(c, _)| *c)
+        .map(|(c, _)| *c)
+}
+
+fn known_code(code: &str) -> &'static str {
+    known_code_opt(code).unwrap_or("E-RUNNER")
 }
 
 /// Parsed `game.toml` manifest naming a game's plugins, runner binary, default
