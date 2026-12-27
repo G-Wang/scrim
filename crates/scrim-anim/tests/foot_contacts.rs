@@ -397,6 +397,14 @@ fn validate_the_same_inputs_with_or_without_annotations() {
         for i in [[0, 0], [0, 999], [999, 999], [usize::MAX, 0]] {
             reject(frame(), Some(i), 0.);
         }
+        reject(
+            MotionFrame {
+                dt: -0.0,
+                ..frame()
+            },
+            feet,
+            0.,
+        );
         for bad in [-1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             reject(frame(), feet, bad);
             reject(MotionFrame { dt: bad, ..frame() }, feet, 0.);
@@ -551,4 +559,116 @@ fn moving_support_scale_transports_the_anchor_before_measuring_slip() {
         near(r.peak_tangential_slip_m, gap);
         near(r.peak_anchor_slip_m, gap);
     }
+}
+
+#[test]
+fn changing_the_sole_label_never_erases_net_slide() {
+    // Changing the selected point cannot clear a half metre of movement.
+    // Retracing the path must not double the peak, either.
+    for phase in [ContactPhase::Stance, ContactPhase::Pivot] {
+        let mut frames = Vec::new();
+        let mut contacts = Vec::new();
+        for tick in 0_i32..=200 {
+            let x = (100 - (100 - tick).abs()) as f32 * 0.005;
+            frames.push(MotionFrame {
+                body_pos: Vec3::X * x,
+                ..frame()
+            });
+            contacts.push(left(FootContactAnnotation {
+                phase,
+                local_point: Vec3::X * if tick % 2 == 0 { 0. } else { 2e-5 },
+                ..mark(8)
+            }));
+        }
+        let r = analyze(&frames, &contacts);
+        near(r.peak_tangential_slip_m, 0.005);
+        near(r.peak_anchor_slip_m, 0.50);
+        assert_eq!(r.worst_anchor_slip.unwrap().frame_index, 100);
+    }
+}
+
+#[test]
+fn a_pivot_counts_the_slide_on_the_transition_tick() {
+    let toe = FootContactAnnotation {
+        phase: ContactPhase::Pivot,
+        local_point: Vec3::Z * 0.26,
+        ..mark(4)
+    };
+    let b = MotionFrame {
+        body_pos: Vec3::X * 0.05,
+        ..frame()
+    };
+    let r = analyze(&[frame(), b], &[left(mark(4)), left(toe)]);
+    near(r.peak_tangential_slip_m, 0.05);
+    near(r.peak_anchor_slip_m, 0.05);
+    near(r.peak_normal_separation_m, 0.);
+}
+
+#[test]
+fn all_metrics_track_the_same_scaled_point_during_a_turn() {
+    let toe = FootContactAnnotation {
+        local_point: Vec3::X * 9e-6,
+        ..mark(11)
+    };
+    let mut a = frame();
+    a.model_bones[0].scale.x = 1000.;
+    let contact = a.model_bones[0].transform_point(toe.local_point);
+    for rot in [
+        quat_from_rotation_y(core::f32::consts::FRAC_PI_2),
+        scrim_math::spatial::quat_from_rotation_z(core::f32::consts::FRAC_PI_2),
+    ] {
+        let mut b = a.clone();
+        b.model_bones[0].rotation = rot;
+        b.model_bones[0].translation = contact - b.model_bones[0].transform_point(toe.local_point);
+        let r = analyze(&[a.clone(), b], &[left(mark(11)), left(toe)]);
+        near(r.peak_tangential_slip_m, 0.);
+        near(r.peak_anchor_slip_m, 0.);
+        near(r.peak_normal_separation_m, 0.);
+    }
+}
+
+#[test]
+fn small_offsets_survive_a_rotated_anisotropic_support_at_world_scale() {
+    let mut c = mark(2);
+    c.support_kind = SupportKind::Slope;
+    c.support_normal_local = Vec3::new(0., 1., 1.).normalize();
+    c.support_transform.scale = Vec3::new(0.5, 2., 1.);
+    c.support_transform.rotation = quat_from_rotation_y(0.82);
+    // X is tangent. Inverse transpose gives the normal in the tilted YZ section.
+    let normal = Vec3::new(0., 0.5, 1.).normalize();
+    let a = MotionFrame {
+        body_pos: Vec3::splat(1e8),
+        ..frame()
+    };
+    let mut b = a.clone();
+    b.model_bones[0].translation = c.support_transform.rotation * (normal * 0.07 + Vec3::X * 0.03);
+    let r = analyze(&[a, b], &[left(c); 2]);
+    near(r.peak_tangential_slip_m, 0.03);
+    near(r.peak_anchor_slip_m, 0.03);
+    near(r.peak_normal_separation_m, 0.07);
+}
+
+#[test]
+fn repeated_short_steps_never_accumulate_far_origin_roundoff() {
+    let mut a = frame();
+    a.body_pos.x = MAX_POSE_COORD;
+    let mut b = a.clone();
+    b.model_bones[0].translation.x = 0.005;
+    let labels = [
+        left(mark(1)),
+        left(FootContactAnnotation {
+            local_point: Vec3::X * 9e-6,
+            ..mark(1)
+        }),
+    ];
+    let frames = [a, b].into_iter().cycle().take(20_001).collect::<Vec<_>>();
+    let contacts = labels
+        .into_iter()
+        .cycle()
+        .take(frames.len())
+        .collect::<Vec<_>>();
+    let r = analyze(&frames, &contacts);
+    near(r.peak_tangential_slip_m, 0.005);
+    near(r.peak_anchor_slip_m, 0.005);
+    assert_eq!(r.worst_anchor_slip.unwrap().frame_index, 1);
 }

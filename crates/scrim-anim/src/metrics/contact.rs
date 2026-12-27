@@ -108,8 +108,9 @@ pub struct ContactSlipReport {
     /// Maximum one-step displacement of the same sole point projected
     /// against the current sample's support normal.
     pub peak_tangential_slip_m: Option<f32>,
-    /// Maximum drift from the material point's anchor in its onset plane.
-    /// A change over 1e-5 in bone-local metres starts a new anchor.
+    /// Maximum net drift over an uninterrupted plant, measured in its onset plane.
+    /// Each step tracks the current sole point through both poses. A heel-to-toe
+    /// switch contributes only the new point's motion and preserves prior drift.
     pub peak_anchor_slip_m: Option<f32>,
     /// Unsigned lift or penetration relative to the support's onset
     /// plane. Changing from heel to toe does not reset this plane.
@@ -127,29 +128,46 @@ pub struct AnnotatedMotionSummary {
     pub contacts: ContactSlipReport,
 }
 
+// Keep large translations separate until they cancel. Rounding the sum of a
+// large origin and the sole before differencing adds a small systematic error
+// on every direction reversal when the contact label changes.
+#[derive(Clone, Copy, Default)]
+struct SupportPoint {
+    root: DVec3,
+    joint: DVec3,
+    sole: DVec3,
+}
+
+impl SupportPoint {
+    fn delta(self, previous: Self) -> DVec3 {
+        (self.root - previous.root) + (self.joint - previous.joint) + (self.sole - previous.sole)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Plant {
     body: Trs,
     bone: Trs,
     support: Trs,
     id: u64,
-    sole: Vec3,
-    anchor: DVec3,
-    plane_origin: DVec3,
+    net_delta: DVec3,
+    plane_origin: SupportPoint,
     onset_normal: DVec3,
 }
 
 impl Plant {
-    fn point(&self, p: Vec3) -> DVec3 {
-        // Keep both positions wide until after subtraction. A fixed support
-        // can be at the origin while the foot is kilometres away.
+    fn point(&self, p: Vec3) -> SupportPoint {
+        let basis = self.support.rotation.as_dquat().normalize().conjugate();
+        let scale = self.support.scale.as_dvec3();
+        let body = self.body.rotation.as_dquat().normalize();
         let bone = self.bone;
-        let local = bone.translation.as_dvec3()
-            + bone.rotation.as_dquat().normalize() * (bone.scale.as_dvec3() * p.as_dvec3());
-        let delta = self.body.translation.as_dvec3() - self.support.translation.as_dvec3()
-            + self.body.rotation.as_dquat().normalize() * local;
-        (self.support.rotation.as_dquat().normalize().conjugate() * delta)
-            / self.support.scale.as_dvec3()
+        let local = bone.rotation.as_dquat().normalize() * (bone.scale.as_dvec3() * p.as_dvec3());
+        let offset = self.body.translation.as_dvec3() - self.support.translation.as_dvec3();
+        SupportPoint {
+            root: (basis * offset) / scale,
+            joint: (basis * (body * bone.translation.as_dvec3())) / scale,
+            sole: (basis * (body * local)) / scale,
+        }
     }
 
     // Transport the previous support point to the current surface.
@@ -221,17 +239,15 @@ impl ContactSlipReport {
             bone,
             support,
             id: c.support_id,
-            sole: c.local_point,
-            anchor: DVec3::ZERO,
-            plane_origin: DVec3::ZERO,
+            net_delta: DVec3::ZERO,
+            plane_origin: SupportPoint::default(),
             onset_normal: n,
         };
         let point = here.point(c.local_point);
-        if !point.is_finite() {
+        if !point.root.is_finite() || !point.joint.is_finite() || !point.sole.is_finite() {
             return Err(anim_err("contact in support space is not finite"));
         }
         let Some(prev) = last.filter(|p| p.id == c.support_id) else {
-            here.anchor = point;
             here.plane_origin = point;
             return Ok(Some(here));
         };
@@ -239,22 +255,16 @@ impl ContactSlipReport {
         // the new contact is already above or below it.
         here.plane_origin = prev.plane_origin;
         here.onset_normal = prev.onset_normal;
-        // Keep the same material point while only the label jitters.
-        // Compare to the anchor sole so small changes cannot accumulate.
-        if prev.sole.as_dvec3().distance(c.local_point.as_dvec3()) > 1e-5 {
-            here.anchor = point;
-        } else {
-            here.sole = prev.sole;
-            here.anchor = prev.anchor;
-        }
-        let (slip, _) = here.measure(point - prev.point(c.local_point), n);
-        let contact = if here.sole == c.local_point {
-            point
-        } else {
-            here.point(here.sole)
-        };
-        let (drift, _) = here.measure(contact - here.anchor, here.onset_normal);
-        let (_, lift) = here.measure(contact - here.plane_origin, here.onset_normal);
+        // Transport the anchor with the selected material on both stance
+        // and pivot ticks. Differencing the same point across poses cancels
+        // label motion exactly, even on a scaled foot. Summing signed
+        // support-local steps retains earlier slip and lets a return trip
+        // cancel it. For a fixed point this telescopes to point - onset.
+        let step = point.delta(prev.point(c.local_point));
+        here.net_delta = prev.net_delta + step;
+        let (slip, _) = here.measure(step, n);
+        let (drift, _) = here.measure(here.net_delta, here.onset_normal);
+        let (_, lift) = here.measure(point.delta(here.plane_origin), here.onset_normal);
         if !slip.is_finite() || !drift.is_finite() || !lift.is_finite() {
             return Err(anim_err("non-finite displacement in support frame"));
         }
@@ -291,7 +301,7 @@ impl MotionAnalyzer {
     ///
     /// An all-`None` stream still validates the frames and returns the
     /// original heuristic. Use two distinct foot indices when supplied.
-    /// Frame 0 may have zero duration. Every later duration must be positive.
+    /// Frame 0 permits +0.0 duration. Every later duration must be positive.
     /// Invalid transforms, counts, annotations or tolerances return `E-ANIM`.
     pub fn analyze_with_contacts(
         frames: &[MotionFrame],
@@ -333,7 +343,7 @@ impl MotionAnalyzer {
         let mut kinds = BTreeMap::new();
         for (i, (frame, record)) in frames.iter().zip(contacts).enumerate() {
             let error = |why: &str| anim_err(format!("analyze_with_contacts frame {i}: {why}"));
-            if !frame.dt.is_finite() || frame.dt < 0. || (i > 0 && frame.dt == 0.) {
+            if !frame.dt.is_finite() || frame.dt.is_sign_negative() || (i > 0 && frame.dt == 0.) {
                 return Err(error(&format!("invalid dt={}", frame.dt)));
             }
             let body = checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body")
