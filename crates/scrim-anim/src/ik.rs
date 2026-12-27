@@ -141,12 +141,37 @@ pub fn solve_two_bone_ik(
 
     // Orthonormal pole direction perpendicular to `dir`, with deterministic fallbacks.
     let raw_pole = pole_model - p_root;
-    let proj_pole = raw_pole - dir * vec3_dot(raw_pole, dir);
-    let pole_perp = try_normalize_vec3(proj_pole)
-        .or_else(|| {
-            let cur_bend = p_mid - p_root;
-            try_normalize_vec3(cur_bend - dir * vec3_dot(cur_bend, dir))
-        })
+    // A distant collinear pole can leave an above-threshold f32
+    // cancellation residual pointing *along* the reach. Only normalize
+    // a usable bend direction. Preserve well-conditioned pose bits.
+    let perpendicular = |v: Vec3| {
+        // Standalone callers can supply finite poles whose squares
+        // overflow f32. Scale only that tail of the range, before the
+        // cross and dot products too. At 1024 the relative test below
+        // still dominates try_normalize_vec3's absolute cutoff.
+        if !v.is_finite() {
+            return None;
+        }
+        let peak = dmath::max(v.x.abs(), dmath::max(v.y.abs(), v.z.abs()));
+        let v = if peak > 1e18 { v / (peak / 1024.) } else { v };
+        // Roundoff at the scale of the pole cannot define a bend plane.
+        // Decide this before the fast path, even for an orthogonal residual.
+        let cross = vec3_cross(dir, v);
+        if vec3_len(cross) <= 4.0 * f32::EPSILON * vec3_len(v) {
+            return None;
+        }
+        let projection = v - dir * vec3_dot(v, dir);
+        if let Some(unit) = try_normalize_vec3(projection)
+            && vec3_dot(unit, dir).abs() <= 1e-5
+        {
+            return Some(unit);
+        }
+        // Resolving a nearly parallel vector with a second projection
+        // can amplify the same residual. Use the plane normal instead.
+        try_normalize_vec3(vec3_cross(cross, dir))
+    };
+    let pole_perp = perpendicular(raw_pole)
+        .or_else(|| perpendicular(p_mid - p_root))
         .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::Y)))
         .or_else(|| try_normalize_vec3(vec3_cross(dir, Vec3::X)))
         .unwrap_or(Vec3::Z);
