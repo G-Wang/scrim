@@ -117,6 +117,18 @@ a PR is merged.
   gating procedure from Recommendation ITU-R BS.1770-4 ("Algorithms to measure audio programme
   loudness and true-peak audio level", 2015), implemented cleanly from the published standard.
 
+- **Multi-Contact Grasp Optimization & Ferrari–Canny Force-Closure Evaluation** (`crates/scrim-anim/src/retarget/contact.rs`, `crates/scrim-math/src/sdf.rs`):
+  Clean-room deterministic Rust implementations of published formulations:
+  asymmetric soft-pad seating depth & missing-contact asymmetry from P. Grady et al.,
+  "ContactOpt: Optimizing Contact to Improve Grasps" (*CVPR*, 2021);
+  coarse-to-fine SDF radius smoothing and leaky approach gradients from D. Turpin et al.,
+  "Grasp'D: Differentiable Contact-Rich Grasp Synthesis for Multi-Fingered Hands" (*ECCV*, 2022);
+  `L_2` wrench-space `ε` force-closure quality metric from C. Ferrari and J. Canny,
+  "Planning Optimal Grasps" (*IEEE ICRA*, 1992); and linearly convergent Away-Step Frank–Wolfe
+  minimum-norm-point feasibility from S. Lacoste-Julien and M. Jaggi, "On the Global Linear
+  Convergence of Frank–Wolfe Optimization Variants" (*NeurIPS*, 2015). Zero third-party code or
+  neural network weights were copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

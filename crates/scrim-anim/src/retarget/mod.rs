@@ -8,6 +8,8 @@
 
 pub mod adapter;
 pub mod constraints;
+pub mod contact;
+pub mod contact_qa;
 pub mod fit;
 
 pub use adapter::{
@@ -18,6 +20,17 @@ pub use constraints::{
     CouplingMode, JointAxisKind, JointLimitSpec, LinearJointCoupling, LocalRotationJacobian,
     MAX_ACTIVE_DOFS, MAX_COUPLING_ROWS, apply_couplings_q, coupling_residual_and_weight,
     validate_coupling_system,
+};
+pub use contact::{
+    ContactObjectiveSample, ContactPadSpec, ContactSolveReport, ContactSolverConfig,
+    ForceClosureReport, MAX_CONTACT_PADS, MAX_FORCE_CLOSURE_DIRECTIONS, MAX_FRICTION_ITERS,
+    MAX_LM_ITERS, MAX_LM_RETRIES, PadContactDiagnostic, evaluate_contact_objective,
+    evaluate_ferrari_canny_epsilon, solve_friction_cone_forces, solve_multi_contact_lm,
+};
+pub use contact_qa::{
+    BoneStitchMismatch, ClipStitchReport, DEFAULT_STITCH_DOT_TOL, MAX_QA_FRAMES,
+    QUARTER_FRAME_OFFSETS, QuarterFrameContactReport, QuarterFrameSample,
+    check_clip_stitch_continuity, require_chain_bones, sample_quarter_frame_contacts,
 };
 pub use fit::{
     BoneCapsuleSpec, FittedCapsule, LeverArmSeatConfig, LeverArmSeatReport, MAX_CAPSULE_SPECS,

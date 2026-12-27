@@ -544,51 +544,102 @@ impl SdfPrimitive {
         self.query_validated(p)
     }
 
+    /// Evaluates both [`SdfQuery`] and the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))`
+    /// in a single pass.
+    pub fn query_with_hessian(&self, p: [f64; 3]) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
+        self.validate()?;
+        self.query_with_hessian_validated(p)
+    }
+
+    /// Evaluates the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))` at `p`.
+    pub fn hessian(&self, p: [f64; 3]) -> Result<[[f64; 3]; 3], SdfError> {
+        Ok(self.query_with_hessian(p)?.1)
+    }
+
     fn query_validated(&self, p: [f64; 3]) -> Result<SdfQuery, SdfError> {
+        Ok(self.eval_validated(p, false)?.0)
+    }
+
+    fn query_with_hessian_validated(
+        &self,
+        p: [f64; 3],
+    ) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
+        self.eval_validated(p, true)
+    }
+
+    fn eval_validated(
+        &self,
+        p: [f64; 3],
+        want_hessian: bool,
+    ) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
         if !is_finite3(p) {
             return Err(SdfError::new("SdfPrimitive::query: point must be finite"));
         }
-        let q = match *self {
+        let (q, h_mat) = match *self {
             Self::Sphere { radius } => {
                 let d = len3(p);
-                let normal = if d > 1e-12 * radius {
-                    [p[0] / d, p[1] / d, p[2] / d]
+                let (normal, h_mat) = if d > 1e-12 * radius {
+                    let n = [p[0] / d, p[1] / d, p[2] / d];
+                    let h = if want_hessian {
+                        proj_tangent_hessian(n, None, d)
+                    } else {
+                        [[0.0; 3]; 3]
+                    };
+                    (n, h)
                 } else {
-                    [0.0, 1.0, 0.0]
+                    ([0.0, 1.0, 0.0], [[0.0; 3]; 3])
                 };
                 let sd = d - radius;
                 let cp = scale3(normal, radius);
-                SdfQuery {
-                    signed_distance: sd,
-                    normal,
-                    closest_point: cp,
-                    min_curvature_radius: radius,
-                }
+                (
+                    SdfQuery {
+                        signed_distance: sd,
+                        normal,
+                        closest_point: cp,
+                        min_curvature_radius: radius,
+                    },
+                    h_mat,
+                )
             }
             Self::Capsule { a, b, radius } => {
-                let (c_axis, _) = closest_point_on_segment_f64(a, b, p)?;
+                let (c_axis, s_param) = closest_point_on_segment_f64(a, b, p)?;
                 let v = sub3(p, c_axis);
                 let d = len3(v);
-                let normal = if d > 1e-12 * radius {
-                    [v[0] / d, v[1] / d, v[2] / d]
+                let axis_vec = sub3(b, a);
+                let (normal, h_mat) = if d > 1e-12 * radius {
+                    let n = [v[0] / d, v[1] / d, v[2] / d];
+                    let h = if want_hessian {
+                        let barrel_axis = if s_param > 0.0 && s_param < 1.0 {
+                            normalize3_checked(axis_vec)
+                        } else {
+                            None
+                        };
+                        proj_tangent_hessian(n, barrel_axis, d)
+                    } else {
+                        [[0.0; 3]; 3]
+                    };
+                    (n, h)
                 } else {
-                    perp_axis_fallback(sub3(b, a))
+                    (perp_axis_fallback(axis_vec), [[0.0; 3]; 3])
                 };
                 let sd = d - radius;
                 let cp = add3(c_axis, scale3(normal, radius));
-                SdfQuery {
-                    signed_distance: sd,
-                    normal,
-                    closest_point: cp,
-                    min_curvature_radius: radius,
-                }
+                (
+                    SdfQuery {
+                        signed_distance: sd,
+                        normal,
+                        closest_point: cp,
+                        min_curvature_radius: radius,
+                    },
+                    h_mat,
+                )
             }
-            Self::Box { half_extents: h } => query_box(p, h),
+            Self::Box { half_extents: h } => query_box_with_hessian(p, h, want_hessian),
             Self::RoundedBox {
                 half_extents: h,
                 radius: r,
             } => {
-                let inner = query_box(p, h);
+                let (inner, h_mat) = query_box_with_hessian(p, h, want_hessian);
                 let sd = inner.signed_distance - r;
                 let cp = add3(inner.closest_point, scale3(inner.normal, r));
                 let cur = if inner.min_curvature_radius.is_infinite() {
@@ -596,12 +647,15 @@ impl SdfPrimitive {
                 } else {
                     r
                 };
-                SdfQuery {
-                    signed_distance: sd,
-                    normal: inner.normal,
-                    closest_point: cp,
-                    min_curvature_radius: cur,
-                }
+                (
+                    SdfQuery {
+                        signed_distance: sd,
+                        normal: inner.normal,
+                        closest_point: cp,
+                        min_curvature_radius: cur,
+                    },
+                    h_mat,
+                )
             }
             Self::Cylinder {
                 half_height: hh,
@@ -610,50 +664,86 @@ impl SdfPrimitive {
                 let rho = len3([p[0], 0.0, p[2]]);
                 let dx = rho - r;
                 let dy = p[1].abs() - hh;
-                let rad_dir = if rho > 1e-12 * r {
+                let has_rad = rho > 1e-12 * r;
+                let rad_dir = if has_rad {
                     [p[0] / rho, 0.0, p[2] / rho]
                 } else {
                     [1.0, 0.0, 0.0]
                 };
+                let e_theta = [-rad_dir[2], 0.0, rad_dir[0]];
                 let sy = sign_nonneg(p[1]);
                 if dx > 0.0 && dy > 0.0 {
                     let sd = len3([dx, dy, 0.0]);
                     let nx = dx / sd;
                     let ny = dy / sd;
-                    SdfQuery {
-                        signed_distance: sd,
-                        normal: [nx * rad_dir[0], sy * ny, nx * rad_dir[2]],
-                        closest_point: [r * rad_dir[0], sy * hh, r * rad_dir[2]],
-                        min_curvature_radius: 0.0,
+                    let mut h_mat = [[0.0; 3]; 3];
+                    if want_hessian {
+                        let scale_ref = max_f64(r, hh);
+                        if sd > 1e-12 * scale_ref {
+                            let e_m = [-ny * rad_dir[0], sy * nx, -ny * rad_dir[2]];
+                            add_rank1_hessian(&mut h_mat, e_m, 1.0 / sd);
+                        }
+                        if has_rad {
+                            add_rank1_hessian(&mut h_mat, e_theta, nx / rho);
+                        }
                     }
+                    (
+                        SdfQuery {
+                            signed_distance: sd,
+                            normal: [nx * rad_dir[0], sy * ny, nx * rad_dir[2]],
+                            closest_point: [r * rad_dir[0], sy * hh, r * rad_dir[2]],
+                            min_curvature_radius: 0.0,
+                        },
+                        h_mat,
+                    )
                 } else if dx > 0.0 {
-                    SdfQuery {
-                        signed_distance: dx,
-                        normal: rad_dir,
-                        closest_point: [r * rad_dir[0], p[1], r * rad_dir[2]],
-                        min_curvature_radius: r,
+                    let mut h_mat = [[0.0; 3]; 3];
+                    if want_hessian && has_rad {
+                        add_rank1_hessian(&mut h_mat, e_theta, 1.0 / rho);
                     }
+                    (
+                        SdfQuery {
+                            signed_distance: dx,
+                            normal: rad_dir,
+                            closest_point: [r * rad_dir[0], p[1], r * rad_dir[2]],
+                            min_curvature_radius: r,
+                        },
+                        h_mat,
+                    )
                 } else if dy > 0.0 {
-                    SdfQuery {
-                        signed_distance: dy,
-                        normal: [0.0, sy, 0.0],
-                        closest_point: [p[0], sy * hh, p[2]],
-                        min_curvature_radius: f64::INFINITY,
-                    }
+                    (
+                        SdfQuery {
+                            signed_distance: dy,
+                            normal: [0.0, sy, 0.0],
+                            closest_point: [p[0], sy * hh, p[2]],
+                            min_curvature_radius: f64::INFINITY,
+                        },
+                        [[0.0; 3]; 3],
+                    )
                 } else if dx >= dy {
-                    SdfQuery {
-                        signed_distance: dx,
-                        normal: rad_dir,
-                        closest_point: [r * rad_dir[0], p[1], r * rad_dir[2]],
-                        min_curvature_radius: r,
+                    let mut h_mat = [[0.0; 3]; 3];
+                    if want_hessian && has_rad {
+                        add_rank1_hessian(&mut h_mat, e_theta, 1.0 / rho);
                     }
+                    (
+                        SdfQuery {
+                            signed_distance: dx,
+                            normal: rad_dir,
+                            closest_point: [r * rad_dir[0], p[1], r * rad_dir[2]],
+                            min_curvature_radius: r,
+                        },
+                        h_mat,
+                    )
                 } else {
-                    SdfQuery {
-                        signed_distance: dy,
-                        normal: [0.0, sy, 0.0],
-                        closest_point: [p[0], sy * hh, p[2]],
-                        min_curvature_radius: f64::INFINITY,
-                    }
+                    (
+                        SdfQuery {
+                            signed_distance: dy,
+                            normal: [0.0, sy, 0.0],
+                            closest_point: [p[0], sy * hh, p[2]],
+                            min_curvature_radius: f64::INFINITY,
+                        },
+                        [[0.0; 3]; 3],
+                    )
                 }
             }
             Self::Plane { normal, offset } => {
@@ -661,15 +751,24 @@ impl SdfPrimitive {
                     .ok_or_else(|| SdfError::new("Plane normal is degenerate"))?;
                 let sd = dot3(n, p) - offset;
                 let cp = sub3(p, scale3(n, sd));
-                SdfQuery {
-                    signed_distance: sd,
-                    normal: n,
-                    closest_point: cp,
-                    min_curvature_radius: f64::INFINITY,
-                }
+                (
+                    SdfQuery {
+                        signed_distance: sd,
+                        normal: n,
+                        closest_point: cp,
+                        min_curvature_radius: f64::INFINITY,
+                    },
+                    [[0.0; 3]; 3],
+                )
             }
         };
-        finalize_query(q)
+        let q_out = finalize_query(q)?;
+        let h_out = if want_hessian {
+            finalize_hessian(h_mat)?
+        } else {
+            [[0.0; 3]; 3]
+        };
+        Ok((q_out, h_out))
     }
 
     /// Convenience signed-distance query.
@@ -678,7 +777,85 @@ impl SdfPrimitive {
     }
 }
 
-fn query_box(p: [f64; 3], h: [f64; 3]) -> SdfQuery {
+#[inline]
+fn add_rank1_hessian(h: &mut [[f64; 3]; 3], v: [f64; 3], scale: f64) {
+    for r in 0..3 {
+        let sr = scale * v[r];
+        for c in 0..3 {
+            h[r][c] += sr * v[c];
+        }
+    }
+}
+
+#[inline]
+fn proj_tangent_hessian(n: [f64; 3], axis: Option<[f64; 3]>, dist: f64) -> [[f64; 3]; 3] {
+    let mut h = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            let delta = if r == c { 1.0 } else { 0.0 };
+            let mut val = delta - n[r] * n[c];
+            if let Some(u) = axis {
+                val -= u[r] * u[c];
+            }
+            h[r][c] = val / dist;
+        }
+    }
+    h
+}
+
+fn rotate_hessian_f64(q: [f64; 4], h_local: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    // Columns of rotation matrix R are R*e_0, R*e_1, R*e_2; rows are R_row[i][k] = (R*e_k)[i].
+    let c0 = quat_rotate_f64(q, [1.0, 0.0, 0.0]);
+    let c1 = quat_rotate_f64(q, [0.0, 1.0, 0.0]);
+    let c2 = quat_rotate_f64(q, [0.0, 0.0, 1.0]);
+    let r_mat = [
+        [c0[0], c1[0], c2[0]],
+        [c0[1], c1[1], c2[1]],
+        [c0[2], c1[2], c2[2]],
+    ];
+    let mut tmp = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            tmp[i][j] = (r_mat[i][0] * h_local[0][j] + r_mat[i][1] * h_local[1][j])
+                + r_mat[i][2] * h_local[2][j];
+        }
+    }
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] =
+                (tmp[i][0] * r_mat[j][0] + tmp[i][1] * r_mat[j][1]) + tmp[i][2] * r_mat[j][2];
+        }
+    }
+    // Symmetrize exactly to eliminate any 1-ULP off-diagonal asymmetry.
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let avg = 0.5 * (out[i][j] + out[j][i]);
+            out[i][j] = avg;
+            out[j][i] = avg;
+        }
+    }
+    out
+}
+
+fn finalize_hessian(h: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], SdfError> {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            if !h[r][c].is_finite() {
+                return Err(SdfError::new("SDF Hessian overflowed to non-finite result"));
+            }
+            out[r][c] = canonical_f64(h[r][c]);
+        }
+    }
+    Ok(out)
+}
+
+fn query_box_with_hessian(
+    p: [f64; 3],
+    h: [f64; 3],
+    want_hessian: bool,
+) -> (SdfQuery, [[f64; 3]; 3]) {
     let q = [p[0].abs() - h[0], p[1].abs() - h[1], p[2].abs() - h[2]];
     let out = [max_f64(q[0], 0.0), max_f64(q[1], 0.0), max_f64(q[2], 0.0)];
     let out_len = len3(out);
@@ -693,15 +870,37 @@ fn query_box(p: [f64; 3], h: [f64; 3]) -> SdfQuery {
             clamp_f64(p[1], -h[1], h[1]),
             clamp_f64(p[2], -h[2], h[2]),
         ];
+        let active_mask = [out[0] > 0.0, out[1] > 0.0, out[2] > 0.0];
         let active =
-            usize::from(out[0] > 0.0) + usize::from(out[1] > 0.0) + usize::from(out[2] > 0.0);
+            usize::from(active_mask[0]) + usize::from(active_mask[1]) + usize::from(active_mask[2]);
         let cur = if active == 1 { f64::INFINITY } else { 0.0 };
-        SdfQuery {
-            signed_distance: out_len,
-            normal,
-            closest_point: cp,
-            min_curvature_radius: cur,
+        let mut h_mat = [[0.0; 3]; 3];
+        if want_hessian {
+            let max_ext = max_f64(h[0], max_f64(h[1], h[2]));
+            if active >= 2 && out_len > 1e-12 * max_ext {
+                for r in 0..3 {
+                    if !active_mask[r] {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        if !active_mask[c] {
+                            continue;
+                        }
+                        let delta = if r == c { 1.0 } else { 0.0 };
+                        h_mat[r][c] = (delta - normal[r] * normal[c]) / out_len;
+                    }
+                }
+            }
         }
+        (
+            SdfQuery {
+                signed_distance: out_len,
+                normal,
+                closest_point: cp,
+                min_curvature_radius: cur,
+            },
+            h_mat,
+        )
     } else {
         // Interior / boundary: pick closest face (tie-break X -> Y -> Z).
         let mut axis = 0usize;
@@ -716,12 +915,15 @@ fn query_box(p: [f64; 3], h: [f64; 3]) -> SdfQuery {
         normal[axis] = s;
         let mut cp = p;
         cp[axis] = s * h[axis];
-        SdfQuery {
-            signed_distance: q[axis],
-            normal,
-            closest_point: cp,
-            min_curvature_radius: f64::INFINITY,
-        }
+        (
+            SdfQuery {
+                signed_distance: q[axis],
+                normal,
+                closest_point: cp,
+                min_curvature_radius: f64::INFINITY,
+            },
+            [[0.0; 3]; 3],
+        )
     }
 }
 
@@ -766,6 +968,24 @@ impl<'a> ValidatedSdf<'a> {
             return Err(SdfError::new("ValidatedSdf::query: point must be finite"));
         }
         self.node.query_validated(p, 0)
+    }
+
+    /// Evaluates both [`SdfQuery`] and the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))`
+    /// in a single traversal without re-validating tree structure.
+    #[inline]
+    pub fn query_with_hessian(&self, p: [f64; 3]) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
+        if !is_finite3(p) {
+            return Err(SdfError::new(
+                "ValidatedSdf::query_with_hessian: point must be finite",
+            ));
+        }
+        self.node.query_with_hessian_validated(p, 0)
+    }
+
+    /// Evaluates the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))` on a pre-validated tree.
+    #[inline]
+    pub fn hessian(&self, p: [f64; 3]) -> Result<[[f64; 3]; 3], SdfError> {
+        Ok(self.query_with_hessian(p)?.1)
     }
 
     /// Convenience signed-distance query on a pre-validated tree.
@@ -844,6 +1064,17 @@ impl SdfNode {
         self.prepare()?.query(p)
     }
 
+    /// Evaluates both [`SdfQuery`] and the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))`
+    /// in a single traversal.
+    pub fn query_with_hessian(&self, p: [f64; 3]) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
+        self.prepare()?.query_with_hessian(p)
+    }
+
+    /// Evaluates the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))` at `p`.
+    pub fn hessian(&self, p: [f64; 3]) -> Result<[[f64; 3]; 3], SdfError> {
+        Ok(self.query_with_hessian(p)?.1)
+    }
+
     /// Convenience signed-distance query.
     pub fn signed_distance(&self, p: [f64; 3]) -> Result<f64, SdfError> {
         Ok(self.query(p)?.signed_distance)
@@ -885,6 +1116,58 @@ impl SdfNode {
                 for child in &children[1..] {
                     let cand = child.query_validated(p, depth + 1)?;
                     if cand.signed_distance < best.signed_distance {
+                        best = cand;
+                    }
+                }
+                Ok(best)
+            }
+        }
+    }
+
+    fn query_with_hessian_validated(
+        &self,
+        p: [f64; 3],
+        depth: usize,
+    ) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
+        if depth > MAX_SDF_DEPTH {
+            return Err(SdfError::new(format!(
+                "SdfNode nesting depth exceeds MAX_SDF_DEPTH={MAX_SDF_DEPTH}"
+            )));
+        }
+        match self {
+            Self::Primitive(prim) => prim.query_with_hessian_validated(p),
+            Self::Transform {
+                child,
+                rotation_xyzw,
+                translation,
+            } => {
+                let q = normalize_quat_f64(*rotation_xyzw)?;
+                let shifted = sub3(p, *translation);
+                if !is_finite3(shifted) {
+                    return Err(SdfError::new(
+                        "SdfNode::Transform query point subtraction overflowed f64",
+                    ));
+                }
+                let p_local = quat_rotate_inv_f64(q, shifted);
+                let (local, h_local) = child.query_with_hessian_validated(p_local, depth + 1)?;
+                let normal_world = quat_rotate_f64(q, local.normal);
+                let cp_world = add3(quat_rotate_f64(q, local.closest_point), *translation);
+                let h_world = rotate_hessian_f64(q, h_local);
+                Ok((
+                    finalize_query(SdfQuery {
+                        signed_distance: local.signed_distance,
+                        normal: normal_world,
+                        closest_point: cp_world,
+                        min_curvature_radius: local.min_curvature_radius,
+                    })?,
+                    finalize_hessian(h_world)?,
+                ))
+            }
+            Self::Union(children) => {
+                let mut best = children[0].query_with_hessian_validated(p, depth + 1)?;
+                for child in &children[1..] {
+                    let cand = child.query_with_hessian_validated(p, depth + 1)?;
+                    if cand.0.signed_distance < best.0.signed_distance {
                         best = cand;
                     }
                 }

@@ -513,3 +513,171 @@ fn adversarial_scale_subnormal_micro_sdf_and_validated_handle_regressions() {
         tree.signed_distance(p_q).unwrap().to_bits()
     );
 }
+
+#[test]
+fn analytical_sdf_hessians_match_central_fd_across_all_primitives_and_transforms() {
+    let check_fd_hessian = |node: &SdfNode, p: [f64; 3], label: &str| {
+        let prepared = node.prepare().expect(label);
+        let (q0, h_an) = prepared.query_with_hessian(p).expect(label);
+        assert_eq!(q0, node.query(p).unwrap());
+        assert_eq!(h_an, node.hessian(p).unwrap());
+        // Verify exact symmetry.
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (h_an[r][c] - h_an[c][r]).abs() <= 1e-12,
+                    "{label}: Hessian not symmetric at ({r},{c})"
+                );
+            }
+        }
+        let step = 1e-6_f64;
+        for col in 0..3 {
+            let mut pp = p;
+            let mut pm = p;
+            pp[col] += step;
+            pm[col] -= step;
+            let np = prepared.query(pp).expect(label).normal;
+            let nm = prepared.query(pm).expect(label).normal;
+            for row in 0..3 {
+                let fd = (np[row] - nm[row]) / (2.0 * step);
+                assert!(
+                    (h_an[row][col] - fd).abs() <= 1e-5,
+                    "{label}: H[{row}][{col}] mismatch at p={p:?}: an={} fd={fd}",
+                    h_an[row][col]
+                );
+            }
+        }
+    };
+
+    // Sphere (outside + inside)
+    let sph = SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.4 });
+    check_fd_hessian(&sph, [0.5, -0.3, 0.25], "sphere out");
+    check_fd_hessian(&sph, [0.15, 0.1, -0.12], "sphere in");
+
+    // Capsule (barrel + cap)
+    let cap = SdfNode::Primitive(SdfPrimitive::Capsule {
+        a: [0.0, -0.3, 0.0],
+        b: [0.0, 0.3, 0.0],
+        radius: 0.15,
+    });
+    check_fd_hessian(&cap, [0.25, 0.1, -0.18], "capsule barrel");
+    check_fd_hessian(&cap, [0.2, 0.55, -0.15], "capsule cap");
+
+    // Box / RoundedBox (flat face, edge, corner)
+    let rbox = SdfNode::Primitive(SdfPrimitive::RoundedBox {
+        half_extents: [0.3, 0.2, 0.25],
+        radius: 0.05,
+    });
+    check_fd_hessian(&rbox, [0.5, 0.05, -0.05], "rbox flat face");
+    check_fd_hessian(&rbox, [0.55, 0.42, 0.05], "rbox edge");
+    check_fd_hessian(&rbox, [0.55, 0.42, -0.48], "rbox corner");
+
+    // Cylinder (barrel, flat cap, rim)
+    let cyl = SdfNode::Primitive(SdfPrimitive::Cylinder {
+        half_height: 0.3,
+        radius: 0.2,
+    });
+    check_fd_hessian(&cyl, [0.35, 0.1, -0.22], "cyl barrel");
+    check_fd_hessian(&cyl, [0.05, 0.5, -0.04], "cyl cap");
+    check_fd_hessian(&cyl, [0.38, 0.48, -0.21], "cyl rim");
+
+    // Plane (zero Hessian)
+    let plane = SdfNode::Primitive(SdfPrimitive::Plane {
+        normal: [0.0, 1.0, 0.0],
+        offset: -0.2,
+    });
+    check_fd_hessian(&plane, [0.3, 0.4, -0.5], "plane");
+
+    // Rotated & translated Transform + Union
+    let q_rot = [0.25881904510252074, 0.0, 0.0, 0.9659258262890683]; // 30° about +X
+    let tree = SdfNode::Union(vec![
+        SdfNode::Transform {
+            child: Box::new(cyl.clone()),
+            rotation_xyzw: q_rot,
+            translation: [0.5, -0.2, 0.3],
+        },
+        SdfNode::Transform {
+            child: Box::new(cap),
+            rotation_xyzw: [0.0, 0.3826834323650898, 0.0, 0.9238795325112867],
+            translation: [-0.6, 0.1, -0.2],
+        },
+    ]);
+    check_fd_hessian(&tree, [0.85, 0.25, 0.05], "union transform cyl rim");
+    check_fd_hessian(&tree, [-0.4, 0.2, -0.05], "union transform cap barrel");
+
+    // Unrounded Box: flat face, edge, and corner analytical Hessians match FD.
+    let ubox = SdfNode::Primitive(SdfPrimitive::Box {
+        half_extents: [0.3, 0.2, 0.25],
+    });
+    check_fd_hessian(&ubox, [0.55, 0.05, -0.05], "unrounded box face");
+    check_fd_hessian(&ubox, [0.55, 0.42, 0.05], "unrounded box edge");
+    check_fd_hessian(&ubox, [0.55, 0.42, -0.48], "unrounded box corner");
+
+    // Union tie-break Hessian matches winning child 0.
+    let tie_union = SdfNode::Union(vec![
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.4 })),
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            translation: [-1.0, 0.0, 0.0],
+        },
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.4 })),
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            translation: [1.0, 0.0, 0.0],
+        },
+    ]);
+    let (tq, th) = tie_union.query_with_hessian([0.0, 0.0, 0.0]).unwrap();
+    let (c0q, c0h) = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.4 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [-1.0, 0.0, 0.0],
+    }
+    .query_with_hessian([0.0, 0.0, 0.0])
+    .unwrap();
+    assert_eq!(tq, c0q);
+    assert_eq!(th, c0h);
+
+    // Cylinder axis-degenerate (rho == 0) and interior barrel/cap Hessians remain finite & symmetric.
+    let (_, h_cyl_axis) = cyl.query_with_hessian([0.0, 0.1, 0.0]).unwrap();
+    assert_eq!(h_cyl_axis, [[0.0; 3]; 3]);
+    check_fd_hessian(&cyl, [0.16, 0.05, -0.04], "cyl interior barrel");
+    check_fd_hessian(&cyl, [0.02, 0.28, -0.01], "cyl interior cap");
+}
+
+#[test]
+fn subnormal_primitives_preserve_plain_query_and_fail_cleanly_on_hessian_overflow() {
+    // Plain query() / signed_distance() must succeed even when 1/d overflows f64 for Hessian.
+    let sub_sphere = SdfPrimitive::Sphere { radius: 1e-309 };
+    let q_s = sub_sphere
+        .query([1e-309, 0.0, 0.0])
+        .expect("subnormal sphere query");
+    assert_eq!(q_s.signed_distance, 0.0);
+    assert_vec3_close(
+        q_s.normal,
+        [1.0, 0.0, 0.0],
+        1e-12,
+        "subnormal sphere normal",
+    );
+    assert!(sub_sphere.hessian([1e-309, 0.0, 0.0]).is_err());
+
+    let sub_cap = SdfPrimitive::Capsule {
+        a: [0.0, -1e-309, 0.0],
+        b: [0.0, 1e-309, 0.0],
+        radius: 1e-309,
+    };
+    assert!(sub_cap.query([1e-309, 0.0, 0.0]).is_ok());
+    assert!(sub_cap.hessian([1e-309, 0.0, 0.0]).is_err());
+
+    let sub_cyl = SdfPrimitive::Cylinder {
+        half_height: 1e-309,
+        radius: 1e-309,
+    };
+    assert!(sub_cyl.query([1e-309, 0.0, 0.0]).is_ok());
+    assert!(sub_cyl.hessian([1e-309, 0.0, 0.0]).is_err());
+
+    let sub_box = SdfPrimitive::Box {
+        half_extents: [1e-309, 1e-309, 1e-309],
+    };
+    assert!(sub_box.query([2e-309, 2e-309, 0.0]).is_ok());
+    assert!(sub_box.hessian([2e-309, 2e-309, 0.0]).is_err());
+}
