@@ -6,7 +6,7 @@
 //! Metal, and DX12, with zero process-wide mutable globals.
 
 use crate::image::RenderedImage;
-use crate::ir::{Frame, MAX_POINT_LIGHTS, Primitive, render_err};
+use crate::ir::{Camera, Frame, Instance, MAX_POINT_LIGHTS, Primitive, render_err};
 use crate::mesh::{Aabb, MeshData, Vertex, generate_primitive};
 use bytemuck::{Pod, Zeroable};
 use scrim_core::Error;
@@ -165,7 +165,18 @@ pub struct Renderer {
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,
+    #[cfg(test)]
+    pub(crate) passes: PassCounts,
     textures: texture::TextureCache,
+}
+
+#[cfg(test)]
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct PassCounts {
+    pub(crate) mesh_uploads: usize,
+    pub(crate) instance_uploads: usize,
+    pub(crate) shadows: usize,
+    pub(crate) views: usize,
 }
 
 // Device limits, not adapter limits, are enforced after device creation.
@@ -641,6 +652,8 @@ impl Renderer {
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
+            #[cfg(test)]
+            passes: PassCounts::default(),
             textures,
         })
     }
@@ -724,26 +737,43 @@ impl Renderer {
                 tex.usage()
             )));
         }
-        let encoder = self.encode_frame(frame, Some(target), cfg)?;
-        self.queue.submit([encoder.finish()]);
+        frame.validate()?;
+        self.draw_views(
+            frame,
+            &frame.instances,
+            std::slice::from_ref(&frame.camera),
+            Some(target),
+            cfg,
+        )?;
         Ok(())
     }
 
-    fn encode_frame(
+    /// The frame and cameras have been checked by the caller. Instances
+    /// are the original slice or an order-preserving subset, never a new IR.
+    pub(crate) fn render_views_validated(
         &mut self,
         frame: &Frame,
+        instances: &[Instance],
+        cameras: &[Camera],
+    ) -> Result<Vec<RenderedImage>, Error> {
+        self.draw_views(frame, instances, cameras, None, self.cfg)
+    }
+
+    fn draw_views(
+        &mut self,
+        frame: &Frame,
+        instances: &[Instance],
+        cameras: &[Camera],
         target: Option<&wgpu::TextureView>,
         cfg: RenderConfig,
-    ) -> Result<wgpu::CommandEncoder, Error> {
-        frame.validate()?;
+    ) -> Result<Vec<RenderedImage>, Error> {
+        debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
         // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
-        let shadow_aabb = shadow_caster_aabb(frame)?;
+        let shadow_aabb = shadow_caster_aabb(frame, instances)?;
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
-        let mut uniforms = build_frame_uniforms(frame, cfg, light_vp);
-        uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
-        let storage_bytes = frame.instances.len().max(1) * size_of::<InstanceGpu>();
+        let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let max_storage = self.device.limits().max_storage_buffer_binding_size;
         if storage_bytes as u64 > max_storage {
             return Err(render_err(format!(
@@ -753,8 +783,7 @@ impl Renderer {
 
         // Upload ONLY custom meshes actually referenced by at least one instance,
         // enforcing both per-buffer device limits and a total per-frame byte budget.
-        let referenced_custom: BTreeSet<&str> = frame
-            .instances
+        let referenced_custom: BTreeSet<&str> = instances
             .iter()
             .filter_map(|inst| match &inst.mesh {
                 Primitive::Custom(name) => Some(name.as_str()),
@@ -782,24 +811,27 @@ impl Renderer {
         let mut custom_gpu = BTreeMap::new();
         for name in referenced_custom {
             let mesh = &frame.custom_meshes[name];
+            #[cfg(test)]
+            {
+                self.passes.mesh_uploads += 1;
+            }
             custom_gpu.insert(name.to_string(), upload_mesh(&self.device, name, mesh)?);
         }
 
         // Stage misses locally. A rejected draw must not evict the previous
         // frame's resources, resize its depth attachment or submit uniform writes.
         let mut pending = BTreeMap::new();
-        let mut instance_gpu: Vec<InstanceGpu> = Vec::with_capacity(frame.instances.len().max(1));
+        let mut instance_gpu: Vec<InstanceGpu> = Vec::with_capacity(instances.len().max(1));
         struct DrawItem {
             idx: u32,
             key: String,
             is_custom: bool,
             cast_shadow: bool,
             translucent: bool,
-            dist_sq: f32,
         }
-        let mut draw_items: Vec<DrawItem> = Vec::with_capacity(frame.instances.len());
+        let mut draw_items: Vec<DrawItem> = Vec::with_capacity(instances.len());
 
-        for (idx, inst) in frame.instances.iter().enumerate() {
+        for (idx, inst) in instances.iter().enumerate() {
             let key = inst.mesh.cache_key();
             let is_custom = matches!(inst.mesh, Primitive::Custom(_));
             if !is_custom && !self.primitive_cache.contains_key(&key) && !pending.contains_key(&key)
@@ -809,8 +841,6 @@ impl Renderer {
                 pending.insert(key.clone(), gpu);
             }
             let translucent = texture::translucent(frame, &inst.material);
-            let to_inst = inst.position - frame.camera.eye;
-            let dist_sq = to_inst.length_squared();
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
@@ -847,7 +877,6 @@ impl Renderer {
                 is_custom,
                 cast_shadow: inst.cast_shadow && !translucent,
                 translucent,
-                dist_sq,
             });
         }
         if instance_gpu.is_empty() {
@@ -878,10 +907,13 @@ impl Renderer {
         if depth.width() != cfg.width || depth.height() != cfg.height {
             self.depth_view = make_depth(&self.device, cfg);
         }
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        self.textures
-            .prepare(&self.device, &self.queue, frame, MAX_TEXTURE_CACHE_BYTES);
+        self.textures.prepare(
+            &self.device,
+            &self.queue,
+            frame,
+            instances,
+            MAX_TEXTURE_CACHE_BYTES,
+        );
         let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-instances-buf"),
             size: inst_bytes.len() as u64,
@@ -889,6 +921,10 @@ impl Renderer {
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&inst_buf, 0, inst_bytes);
+        #[cfg(test)]
+        {
+            self.passes.instance_uploads += 1;
+        }
 
         let frame_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scrim-frame-bg"),
@@ -915,115 +951,114 @@ impl Renderer {
             }
         };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("scrim-render-encoder"),
-            });
-
-        // Pass 0: Shadow depth map (opaque shadow casters only)
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: self.label_passes.then_some("scrim-shadow-pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if frame.sun.casts_shadow {
-                pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                for item in &draw_items {
-                    if !item.cast_shadow {
-                        continue;
-                    }
-                    if let Some(m) = lookup_mesh(item) {
-                        pass.set_vertex_buffer(0, m.vb.slice(..));
-                        pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
-                    }
-                }
+        // Each camera gets its own submit before the next uniform write. Meshes,
+        // instances, materials and the light-space shadow texture are shared.
+        let mut images = Vec::new();
+        for (view, camera) in cameras.iter().enumerate() {
+            #[cfg(test)]
+            {
+                self.passes.views += 1;
             }
-        }
-
-        // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: self.label_passes.then_some("scrim-main-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target.unwrap_or(&self.color_view),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            // Sky gradient backdrop (writes alpha = 1.0 across entire target)
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(0, &frame_bg, &[]);
-            pass.draw(0..3, 0..1);
-
-            // Both PBR pipelines share the same layout. Bind once per run of
-            // equal images without reordering opaque draws or alpha blending.
-            let mut bound = None;
-            let mut bind_material = |pass: &mut wgpu::RenderPass<'_>, idx: u32| {
-                let key = frame.instances[idx as usize].material.base_color_texture;
-                if bound != Some(key) {
-                    pass.set_bind_group(2, self.textures.group(key), &[]);
-                    bound = Some(key);
-                }
-            };
-            // Opaque 3D geometry (depth write enabled)
-            pass.set_pipeline(&self.opaque_pipeline);
-            pass.set_bind_group(0, &frame_bg, &[]);
-            pass.set_bind_group(1, &self.shadow_bind_group, &[]);
-            let mut translucent_order: Vec<&DrawItem> = Vec::new();
-            for item in &draw_items {
-                if item.translucent {
-                    translucent_order.push(item);
-                    continue;
-                }
-                if let Some(m) = lookup_mesh(item) {
-                    bind_material(&mut pass, item.idx);
-                    pass.set_vertex_buffer(0, m.vb.slice(..));
-                    pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
-                }
-            }
-
-            // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
-            if !translucent_order.is_empty() {
-                translucent_order.sort_by(|a, b| {
-                    b.dist_sq
-                        .total_cmp(&a.dist_sq)
-                        .then_with(|| a.idx.cmp(&b.idx))
+            let mut uniforms = build_frame_uniforms(frame, camera, cfg, light_vp);
+            uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
+            self.queue
+                .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("scrim-render-encoder"),
                 });
-                pass.set_pipeline(&self.translucent_pipeline);
+
+            // Pass 0: Shadow depth map (opaque shadow casters only)
+            if view == 0 {
+                #[cfg(test)]
+                {
+                    self.passes.shadows += 1;
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-shadow-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if frame.sun.casts_shadow {
+                    pass.set_pipeline(&self.shadow_pipeline);
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    for item in &draw_items {
+                        if !item.cast_shadow {
+                            continue;
+                        }
+                        if let Some(m) = lookup_mesh(item) {
+                            pass.set_vertex_buffer(0, m.vb.slice(..));
+                            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                        }
+                    }
+                }
+            }
+
+            // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-main-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target.unwrap_or(&self.color_view),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                // Sky gradient backdrop (writes alpha = 1.0 across entire target)
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &frame_bg, &[]);
+                pass.draw(0..3, 0..1);
+
+                // Both PBR pipelines share the same layout. Bind once per run of
+                // equal images without reordering opaque draws or alpha blending.
+                let mut bound = None;
+                let mut bind_material = |pass: &mut wgpu::RenderPass<'_>, idx: u32| {
+                    let key = instances[idx as usize].material.base_color_texture;
+                    if bound != Some(key) {
+                        pass.set_bind_group(2, self.textures.group(key), &[]);
+                        bound = Some(key);
+                    }
+                };
+                // Opaque 3D geometry (depth write enabled)
+                pass.set_pipeline(&self.opaque_pipeline);
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.set_bind_group(1, &self.shadow_bind_group, &[]);
-                for item in translucent_order {
+                let mut translucent_order = Vec::new();
+                for item in &draw_items {
+                    if item.translucent {
+                        let d2 =
+                            (instances[item.idx as usize].position - camera.eye).length_squared();
+                        translucent_order.push((d2, item));
+                        continue;
+                    }
                     if let Some(m) = lookup_mesh(item) {
                         bind_material(&mut pass, item.idx);
                         pass.set_vertex_buffer(0, m.vb.slice(..));
@@ -1031,17 +1066,44 @@ impl Renderer {
                         pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
                     }
                 }
+
+                // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
+                if !translucent_order.is_empty() {
+                    translucent_order.sort_by(|(da, a), (db, b)| {
+                        db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx))
+                    });
+                    pass.set_pipeline(&self.translucent_pipeline);
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.set_bind_group(1, &self.shadow_bind_group, &[]);
+                    for (_, item) in translucent_order {
+                        if let Some(m) = lookup_mesh(item) {
+                            bind_material(&mut pass, item.idx);
+                            pass.set_vertex_buffer(0, m.vb.slice(..));
+                            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                        }
+                    }
+                }
+            }
+
+            if target.is_some() {
+                self.queue.submit([encoder.finish()]);
+            } else {
+                images.push(self.readback(encoder, &self.color_tex).map_err(|e| {
+                    render_err(format!("camera index {view} (zero-based): {}", e.message))
+                })?);
             }
         }
-
-        Ok(encoder)
+        Ok(images)
     }
 
     /// Render at the configured capture size and read back tightly-packed 8-bit
     /// sRGB RGBA pixels, even when presenting to a BGRA surface at another size.
     pub fn render(&mut self, frame: &Frame) -> Result<RenderedImage, Error> {
-        let encoder = self.encode_frame(frame, None, self.cfg)?;
-        self.readback(encoder, &self.color_tex)
+        frame.validate()?;
+        self.render_views_validated(frame, &frame.instances, std::slice::from_ref(&frame.camera))?
+            .pop()
+            .ok_or_else(|| render_err("expected one rendered image"))
     }
 
     fn readback(
@@ -1245,21 +1307,13 @@ fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<Gp
     })
 }
 
-fn shadow_caster_aabb(frame: &Frame) -> Result<Aabb, Error> {
-    let mut bounds: Option<Aabb> = None;
-    for inst in &frame.instances {
-        if !inst.cast_shadow || texture::translucent(frame, &inst.material) {
-            continue;
-        }
-        let wb = frame.instance_world_aabb(inst)?;
-        bounds = Some(match bounds {
-            Some(acc) => acc.union(wb),
-            None => wb,
-        });
-    }
+fn shadow_caster_aabb(frame: &Frame, instances: &[Instance]) -> Result<Aabb, Error> {
+    let bounds = frame.bounds_for(instances, |i| {
+        i.cast_shadow && !texture::translucent(frame, &i.material)
+    })?;
     match bounds {
         Some(b) => Ok(b),
-        None => frame.scene_aabb(),
+        None => frame.instances_aabb(instances),
     }
 }
 
@@ -1316,13 +1370,18 @@ fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Erro
     Ok(m)
 }
 
-fn build_frame_uniforms(frame: &Frame, cfg: RenderConfig, light_vp: Mat4) -> FrameUniformsGpu {
-    let view_proj = frame.camera.view_projection(cfg.width, cfg.height);
-    let f = (frame.camera.target - frame.camera.eye).normalize();
-    let s = f.cross(frame.camera.up.normalize()).normalize();
+fn build_frame_uniforms(
+    frame: &Frame,
+    camera: &Camera,
+    cfg: RenderConfig,
+    light_vp: Mat4,
+) -> FrameUniformsGpu {
+    let view_proj = camera.view_projection(cfg.width, cfg.height);
+    let f = (camera.target - camera.eye).normalize();
+    let s = f.cross(camera.up.normalize()).normalize();
     let u = s.cross(f);
     let aspect = (cfg.width as f32) / (cfg.height as f32);
-    let half_rad = (frame.camera.fov_y_deg * 0.5) * (PI / 180.0);
+    let half_rad = (camera.fov_y_deg * 0.5) * (PI / 180.0);
     let (sin_h, cos_h) = dmath::sin_cos(half_rad);
     let tan_half = sin_h / cos_h;
 
@@ -1340,9 +1399,9 @@ fn build_frame_uniforms(frame: &Frame, cfg: RenderConfig, light_vp: Mat4) -> Fra
         view_proj: view_proj.to_cols_array_2d(),
         light_view_proj: light_vp.to_cols_array_2d(),
         camera_pos: [
-            frame.camera.eye.x,
-            frame.camera.eye.y,
-            frame.camera.eye.z,
+            camera.eye.x,
+            camera.eye.y,
+            camera.eye.z,
             frame.environment.fog_density,
         ],
         cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
