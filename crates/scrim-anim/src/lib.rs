@@ -18,6 +18,8 @@
 //! - **Clean-room procedural pose modifiers ([`ik`]):** Exact law-of-cosines 2-bone IK
 //!   ([`AnimTwoBoneIk`]), yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
+//! - **Offline joint limits ([`angle_qa`]):** [`MotionAnalyzer::analyze_joint_angles`]
+//!   checks signed twist and swing on pose samples or final attachment rotations.
 //! - **Motion-quality telemetry & assertions ([`metrics`], [`PLUGIN`]):** Snapshot-persisted
 //!   opaque `"anim::poses"` store ([`AnimPoseStore`]), standalone [`MotionAnalyzer`], rich
 //!   [`AnimTelemetry`] (`bind_pose_frames`, `peak_bone_jerk`, `peak_foot_slide`,
@@ -26,6 +28,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod angle_qa;
 pub mod clip;
 pub mod ik;
 pub mod metrics;
@@ -33,6 +36,10 @@ pub mod skeleton;
 pub mod system;
 pub mod types;
 
+pub use angle_qa::{
+    AmbiguousAngle, AmbiguousReason, AngleAxis, AngleViolation, EffectorOverride, JointAngleLimit,
+    JointAngleReport, JointFrame, JointReference,
+};
 pub use clip::{
     AnimClip, AnimLibrary, AnimMarker, BoneTrack, CursorStep, Keyframe, MAX_ANIM_MARKERS_PER_STEP,
     MAX_CLIP_MARKERS, MAX_CLIP_TRACKS, MAX_LIBRARY_CLIPS, MAX_LIBRARY_SKELETONS, MAX_NAME_LEN,
