@@ -145,6 +145,15 @@ pub fn solve_two_bone_ik(
     // cancellation residual pointing *along* the reach. Only normalize
     // a usable bend direction. Preserve well-conditioned pose bits.
     let perpendicular = |v: Vec3| {
+        // Standalone callers can supply finite poles whose squares
+        // overflow f32. Scale only that tail of the range, before the
+        // cross and dot products too. At 1024 the relative test below
+        // still dominates try_normalize_vec3's absolute cutoff.
+        if !v.is_finite() {
+            return None;
+        }
+        let peak = dmath::max(v.x.abs(), dmath::max(v.y.abs(), v.z.abs()));
+        let v = if peak > 1e18 { v / (peak / 1024.) } else { v };
         // Roundoff at the scale of the pole cannot define a bend plane.
         // Decide this before the fast path, even for an orthogonal residual.
         let cross = vec3_cross(dir, v);
@@ -152,8 +161,9 @@ pub fn solve_two_bone_ik(
             return None;
         }
         let projection = v - dir * vec3_dot(v, dir);
-        let unit = try_normalize_vec3(projection)?;
-        if vec3_dot(unit, dir).abs() <= 1e-5 {
+        if let Some(unit) = try_normalize_vec3(projection)
+            && vec3_dot(unit, dir).abs() <= 1e-5
+        {
             return Some(unit);
         }
         // Resolving a nearly parallel vector with a second projection

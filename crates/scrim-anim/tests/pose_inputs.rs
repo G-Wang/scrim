@@ -94,17 +94,23 @@ fn a_distant_collinear_pole_cannot_point_the_elbow_along_the_reach_axis() {
         Vec3::new(0.25, 0., 0.25),
         Vec3::new(-0.25, 0., 0.25),
         Vec3::new(0.19375, 0., 0.193751),
+        Vec3::new(0.19, 0.17, 0.23),
     ] {
-        let mut l = rig.bind_local_pose();
-        let mut m = ModelPose::default();
-        rig.eval_model_pose(&l, &mut m);
-        let root = m.bones[hand - 2].translation;
-        let goal = root + v;
-        let pole = root + v * 64.;
-        let out = solve_two_bone_ik(&rig, &mut l, &mut m, hand, goal, pole, 1., 1.).unwrap();
-        assert!(out.target_error < 1e-5, "{out:?}");
-        assert!(out.stretch_error < 1e-5);
-        assert!(m.bones[hand - 1].translation.y < root.y - 0.1);
+        for k in [-64., 64.] {
+            let mut l = rig.bind_local_pose();
+            let mut m = ModelPose::default();
+            rig.eval_model_pose(&l, &mut m);
+            let root = m.bones[hand - 2].translation;
+            let goal = root + v;
+            let pole = root + v * k;
+            let out = solve_two_bone_ik(&rig, &mut l, &mut m, hand, goal, pole, 1., 1.).unwrap();
+            assert!(out.target_error < 1e-5, "{out:?}");
+            assert!(out.stretch_error < 1e-5);
+            let dir = v.normalize();
+            let fallback = (Vec3::NEG_Y + dir * dir.y).normalize();
+            let elbow = m.bones[hand - 1].translation - root;
+            assert!(elbow.dot(fallback) > 0.1, "{v:?}, {k}, {elbow:?}");
+        }
     }
 }
 
@@ -122,8 +128,44 @@ fn near_axis_noise_uses_one_fallback_and_a_resolvable_pole_selects_the_bend() {
             let pole = root + Vec3::new(k, offset, k);
             let out = solve_two_bone_ik(&rig, &mut l, &mut m, hand, goal, pole, 1., 1.).unwrap();
             assert!(out.target_error < 1e-5, "{out:?}");
+            assert!(out.stretch_error < 1e-5);
             let rise = m.bones[hand - 1].translation.y - root.y;
             assert!(rise * sign > 0.1, "k={k}, offset={offset}, rise={rise}");
         }
+    }
+}
+
+#[test]
+fn recover_the_positive_bend_for_a_distant_asymmetric_or_large_finite_guide() {
+    let rig = Skeleton::humanoid_biped("courier");
+    let hand = rig.bone_index("hand_r").unwrap();
+    let v = Vec3::new(0.2, 0., 0.3);
+    let d = Vec3::new(0.19, 0., 0.23);
+    for (goal, guide) in [
+        (v, v * 1024. + Vec3::Y * 0.001),
+        (d, d * 1024. + Vec3::Y * 0.001),
+        (Vec3::X * 0.25, Vec3::new(2e19, 1e16, 0.)),
+        (Vec3::X * 0.25, Vec3::new(1e32, 1e32, 0.)),
+    ] {
+        let mut l = rig.bind_local_pose();
+        let mut m = ModelPose::default();
+        rig.eval_model_pose(&l, &mut m);
+        let root = m.bones[hand - 2].translation;
+        let r = solve_two_bone_ik(
+            &rig,
+            &mut l,
+            &mut m,
+            hand,
+            root + goal,
+            root + guide,
+            1.,
+            1.,
+        )
+        .unwrap();
+        assert!(
+            r.target_error < 1e-5 && r.stretch_error < 1e-5,
+            "{guide:?}: {r:?}"
+        );
+        assert!(m.bones[hand - 1].translation.y > root.y + 0.1, "{guide:?}");
     }
 }
