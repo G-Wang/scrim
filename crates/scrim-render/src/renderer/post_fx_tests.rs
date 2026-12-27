@@ -704,6 +704,7 @@ fn hdr_render_to_view_and_multiview_match_across_unorm_and_srgb_targets() {
                 strength: 0.75,
                 depth_threshold: 0.08,
             },
+            ..PostFxConfig::default()
         },
         ..Frame::default()
     };
@@ -814,6 +815,7 @@ fn hdr_odd_resizes_tiny_targets_and_extreme_emissive_stay_finite() {
             strength: 0.5,
             depth_threshold: 0.08,
         },
+        ..PostFxConfig::default()
     };
 
     // Dynamic NPOT + tiny target resize cycle: 81x57 -> 3x5 -> 1x1 -> 81x57.

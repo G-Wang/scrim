@@ -107,6 +107,11 @@ pub(super) struct PostFxUniformsGpu {
     params0: [f32; 4],
     params1: [f32; 4],
     flags: [f32; 4],
+    ao_params: [f32; 4],
+    ssgi_params: [f32; 4],
+    dof_params: [f32; 4],
+    aa_params: [f32; 4],
+    tint_key: [f32; 4],
 }
 
 /// Lazily initialized HDR render targets, bloom pyramid, and post-FX pipelines.
@@ -628,6 +633,36 @@ impl HdrState {
                 f32::from(bloom_active),
                 f32::from(p.outline.enabled),
                 f32::from(target_format.has_srgb_suffix()),
+            ],
+            ao_params: [
+                p.contact_ao.radius_px,
+                p.contact_ao.world_radius,
+                p.contact_ao.bias,
+                p.contact_ao.strength,
+            ],
+            ssgi_params: [
+                p.ssgi.radius_px,
+                p.ssgi.intensity,
+                p.ssgi.depth_falloff,
+                f32::from(p.ssgi.enabled),
+            ],
+            dof_params: [
+                p.dof.focus_dist,
+                p.dof.focus_range,
+                p.dof.max_blur_px,
+                f32::from(p.dof.enabled),
+            ],
+            aa_params: [
+                p.spatial_aa.strength,
+                p.spatial_aa.edge_threshold,
+                f32::from(p.spatial_aa.enabled),
+                f32::from(p.dither),
+            ],
+            tint_key: [
+                p.tint_key[0],
+                p.tint_key[1],
+                p.tint_key[2],
+                f32::from(p.contact_ao.enabled),
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

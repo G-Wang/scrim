@@ -543,6 +543,7 @@ fn clip_geometry(mut frame: Frame) -> Frame {
             inst.material.normal_texture = None;
             inst.material.metallic_roughness_texture = None;
             inst.material.emissive_texture = None;
+            inst.material.micro_detail_texture = None;
         }
     }
     frame
