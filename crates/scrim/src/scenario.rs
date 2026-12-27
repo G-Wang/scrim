@@ -8,13 +8,12 @@ use crate::errors::{
 use crate::game::{GameFile, Host, dir_of, load_game};
 use scrim_core::{
     App, Checking, Config, Detector, Error, Expect, Expecting, Invariant, Overrides, Recording,
-    ResolvedScene, Script, Sim, Value, Watching, drive_at, load_scene,
+    ResolvedScene, Script, Sim, StopWatch, Value, Watching, drive_at, load_scene,
 };
 use serde::Deserialize;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 /// Maximum number of individual events retained in JSON output by `--events`.
 pub const MAX_COLLECTED_EVENTS: usize = 10_000;
@@ -660,7 +659,7 @@ pub fn execute_scenario(
         Ok(())
     };
 
-    let step_start = Instant::now();
+    let step_start = StopWatch::start();
     if ticks == 0 {
         if let Some(rec) = &mut recording {
             rec.capture(&sim)?;
@@ -797,12 +796,7 @@ pub fn execute_scenario(
             }
         }
     }
-    let raw_wall_ms = step_start.elapsed().as_secs_f64() * 1000.0;
-    let wall_ms = if raw_wall_ms.is_finite() && raw_wall_ms >= 0.0 {
-        raw_wall_ms
-    } else {
-        0.0
-    };
+    let wall_ms = step_start.elapsed_ms();
     let ticks_per_s = if ticks > 0 && wall_ms > 0.0 {
         let rate = (ticks as f64) / (wall_ms / 1000.0);
         if rate.is_finite() { rate } else { 0.0 }

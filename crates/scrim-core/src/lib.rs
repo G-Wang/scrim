@@ -38,6 +38,7 @@ pub mod fields;
 pub mod input_script;
 pub mod invariants;
 pub mod monkey;
+pub mod perf;
 pub mod record;
 pub mod reflect;
 pub mod scene;
@@ -63,6 +64,10 @@ pub use events::{
 };
 pub use input_script::{InputEntry, InputRecord, Script};
 pub use invariants::{Checking, Invariant, KINDS as INVARIANT_KINDS};
+pub use perf::{
+    AbComparison, AbOpts, AbVerdict, BudgetReport, MAX_AB_BLOCKS, MAX_BOOT_ITERS, MIN_AB_BLOCKS,
+    MIN_BOOT_ITERS, PerfBudget, SampleStats, TimingLane, check_budget, compare_ab, compute_stats,
+};
 pub use record::{Channel, Detector, Expect, Expecting, Recording, Watching};
 pub use reflect::{
     DecodeCtx, DecodeLimits, Field, FieldInfo, MAX_JSON_DEPTH, MAX_SNAPSHOT_ALLOC_BYTES,
@@ -86,7 +91,7 @@ pub use sim::{
     App, Assertion, BIG_RESOURCE_BYTES, Config, InputEvent, Method, Plugin, Sim, WRITE_CHECK_MS,
     drive_at,
 };
-pub use time::Cooldown;
+pub use time::{Cooldown, HAS_CLOCK, StopWatch};
 pub use tween::{Blend, Tween, Tweens};
 pub use world::{
     Entities, Entity, Kind, LoadFn, NonFiniteHit, OutOfRangeHit, SaveFn, Sel, StoreInfo, World,
