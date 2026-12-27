@@ -449,6 +449,13 @@ pub(crate) trait Store: Send {
     fn insert_json(&mut self, _e: Entity, _v: &Value) -> Result<(), Error> {
         Err(Error::path("insert_json only applies to component stores"))
     }
+
+    /// Validates a JSON object against this component or resource store without mutating it.
+    fn validate_json(&self, _v: &Value) -> Result<(), Error> {
+        Err(Error::path(
+            "validate_json only applies to component and resource stores",
+        ))
+    }
 }
 
 pub(crate) fn field_of<T: Reflect>(t: &T, field: Option<&str>) -> Result<Value, Error> {
@@ -680,6 +687,11 @@ impl<T: Reflect> Store for Column<T> {
         self.insert(e, val);
         Ok(())
     }
+
+    fn validate_json(&self, v: &Value) -> Result<(), Error> {
+        let mut val = T::default();
+        set_object(&mut val, v)
+    }
 }
 
 /// Resource store holding a single reflected value of type `T`.
@@ -733,6 +745,11 @@ impl<T: Reflect> Store for Res<T> {
 
     fn ranged(&self) -> bool {
         T::has_ranges()
+    }
+
+    fn validate_json(&self, v: &Value) -> Result<(), Error> {
+        let mut next = self.0.clone();
+        set_object(&mut next, v)
     }
 }
 
@@ -1395,6 +1412,42 @@ impl World {
             .get_mut(store)
             .ok_or_else(|| Error::path(format!("store index {store} out of bounds")))?;
         s.get_mut().insert_json(e, v)
+    }
+
+    /// Validates JSON object `v` against component store `store` without mutating the [`World`].
+    pub fn validate_component_json(&self, store: usize, v: &Value) -> Result<(), Error> {
+        let info = self
+            .info
+            .get(store)
+            .ok_or_else(|| Error::path(format!("store index {store} out of bounds")))?;
+        if info.kind != Kind::Component {
+            return Err(Error::path(format!(
+                "store `{}` is a {:?}, not a Component",
+                info.name, info.kind
+            )));
+        }
+        let s = self.stores[store]
+            .try_borrow()
+            .map_err(|_| Error::access(format!("component `{}` is mutably borrowed", info.name)))?;
+        s.validate_json(v)
+    }
+
+    /// Validates JSON object `v` against resource store `store` without mutating the [`World`].
+    pub fn validate_resource_json(&self, store: usize, v: &Value) -> Result<(), Error> {
+        let info = self
+            .info
+            .get(store)
+            .ok_or_else(|| Error::path(format!("store index {store} out of bounds")))?;
+        if info.kind != Kind::Resource {
+            return Err(Error::path(format!(
+                "store `{}` is a {:?}, not a Resource",
+                info.name, info.kind
+            )));
+        }
+        let s = self.stores[store]
+            .try_borrow()
+            .map_err(|_| Error::access(format!("resource `{}` is mutably borrowed", info.name)))?;
+        s.validate_json(v)
     }
 
     /// Despawns `e` and removes all of its components in registration order.

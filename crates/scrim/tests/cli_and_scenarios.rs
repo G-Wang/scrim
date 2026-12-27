@@ -2076,3 +2076,377 @@ input = [
         );
     }
 }
+
+#[test]
+fn declarative_scene_describe_run_det_replay_diff_and_fuzz_repro() {
+    let dir = TempDir::new("scene_cli");
+    let scenes_dir = dir.0.join("scenes");
+    let scenarios_dir = dir.0.join("scenarios");
+    fs::create_dir_all(&scenes_dir).unwrap();
+    fs::create_dir_all(&scenarios_dir).unwrap();
+
+    let base_scene = scenes_dir.join("base.toml");
+    fs::write(
+        &base_scene,
+        r#"
+name = "base_field"
+
+[resources.mission]
+samples = 10
+
+[prefab.scout]
+[prefab.scout.components.rover]
+battery = 75.0
+gear = "High"
+"#,
+    )
+    .unwrap();
+
+    let scene_a = scenes_dir.join("alpha.toml");
+    fs::write(
+        &scene_a,
+        r#"
+name = "alpha_field"
+extends = "base.toml"
+
+[[entity]]
+name = "extra_scout"
+prefab = "scout"
+[entity.components.rover]
+pos = [5.0, 2.0]
+"#,
+    )
+    .unwrap();
+
+    let scene_b = scenes_dir.join("beta.toml");
+    fs::write(
+        &scene_b,
+        r#"
+name = "beta_field"
+extends = "base.toml"
+
+[[entity]]
+name = "extra_scout"
+prefab = "scout"
+[entity.components.rover]
+pos = [9.0, 2.0]
+"#,
+    )
+    .unwrap();
+
+    let bad_scene = scenes_dir.join("bad.toml");
+    fs::write(
+        &bad_scene,
+        "[[entity]]\nname = \"x\"\n[entity.components.nonexistent]\na = 1\n",
+    )
+    .unwrap();
+
+    // 1. `describe scene` without file -> schema JSON + components/resources
+    let d0 = exec(&ROVER_GAME, &s(&["describe", "scene"])).unwrap();
+    assert_eq!(d0["ok"], true);
+    assert_eq!(d0["topic"], "scene");
+    assert_eq!(d0["schema"]["format"], "scrim-scene-v1");
+    assert!(d0.get("scene").is_none());
+
+    // 2. `describe scene <scene.toml>` -> validates and emits resolved scene + hash
+    let d1 = exec(
+        &ROVER_GAME,
+        &s(&["describe", "scene", scene_a.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(d1["ok"], true);
+    assert_eq!(d1["scene"]["name"], "alpha_field");
+    assert_eq!(d1["scene"]["entity_count"], 1);
+    assert_eq!(d1["scene"]["resources"]["mission"]["samples"], 10);
+
+    // 3. `describe scene <bad.toml>` -> E-SCENE
+    assert_eq!(
+        exec(
+            &ROVER_GAME,
+            &s(&["describe", "scene", bad_scene.to_str().unwrap()]),
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENE"
+    );
+
+    // 4. `run --det` + `--record-inputs` with `[sim] scene = "../scenes/alpha.toml"`
+    let sc_a = scenarios_dir.join("a.toml");
+    fs::write(
+        &sc_a,
+        r#"
+name = "scene_a_run"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/alpha.toml"
+seed = 5
+ticks = 20
+
+[sim.determinism]
+at = [0, 10, 20]
+rates = [30, 60]
+parallel = [false, true]
+replay = true
+snapshot = true
+"#,
+    )
+    .unwrap();
+
+    let sc_b = scenarios_dir.join("b.toml");
+    fs::write(
+        &sc_b,
+        r#"
+name = "scene_b_run"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/beta.toml"
+seed = 5
+ticks = 20
+"#,
+    )
+    .unwrap();
+
+    let inputs_path = dir.0.join("inputs.json");
+    let run_a = exec(
+        &ROVER_GAME,
+        &s(&[
+            "run",
+            sc_a.to_str().unwrap(),
+            "--det",
+            "--print",
+            "mission.samples,rover[*].pos",
+            "--record-inputs",
+            inputs_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(run_a["ok"], true, "{run_a}");
+    // 1 scene entity (pos starts at [5.0, 2.0]) + 2 startup rovers = 3 rovers total!
+    let rover_positions = run_a["printed"]["rover[*].pos"].as_array().unwrap();
+    assert_eq!(
+        rover_positions.len(),
+        3,
+        "expected 1 scene rover + 2 startup rovers: {run_a}"
+    );
+    assert_eq!(run_a["printed"]["mission.samples"], 10); // preserved from base scene [resources.mission]
+
+    // 5. `replay --scenario` reproduces exact run_a hash
+    let hash_a = run_a["hash"].as_str().unwrap();
+    let rep = exec(
+        &ROVER_GAME,
+        &s(&[
+            "replay",
+            inputs_path.to_str().unwrap(),
+            "--scenario",
+            sc_a.to_str().unwrap(),
+            "--expect-hash",
+            hash_a,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(rep["ok"], true, "{rep}");
+    assert_eq!(rep["hash"], hash_a);
+
+    // 6. `diff` across two scenarios pointing at different scenes detects the exact scene delta
+    let diff_res = exec(
+        &ROVER_GAME,
+        &s(&["diff", sc_a.to_str().unwrap(), sc_b.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(diff_res["ok"], false);
+    assert_eq!(diff_res["identical"], false);
+    assert_ne!(diff_res["hash_a"], diff_res["hash_b"]);
+
+    // 7. `fuzz --out-repro` preserves portable `scene = "..."` and reproduces the failure cleanly
+    //    (scene scout starts at battery=75.0 while startup rovers start at 100.0; min=80.0 fails ONLY because of the scene!)
+    let sc_fuzz = scenarios_dir.join("fuzz_scene.toml");
+    fs::write(
+        &sc_fuzz,
+        r#"
+name = "fuzz_scene_bug"
+[sim]
+plugins = ["rover"]
+scene = "../scenes/alpha.toml"
+seed = 0
+ticks = 30
+[[sim.invariant]]
+kind = "in_bounds"
+path = "rover[*].battery"
+min = 80.0
+max = 100.0
+"#,
+    )
+    .unwrap();
+    let repro_path = dir.0.join("repro_out.toml");
+    let fuzz_res = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            sc_fuzz.to_str().unwrap(),
+            "--seeds",
+            "2",
+            "--out-repro",
+            repro_path.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        fuzz_res["ok"], false,
+        "expected bounds failure from scene scout battery=75.0: {fuzz_res}"
+    );
+    let repro_text = fs::read_to_string(&repro_path).unwrap();
+    assert!(
+        repro_text.contains("scene = \"scenes/alpha.toml\""),
+        "repro TOML must preserve portable scene path:\n{repro_text}"
+    );
+    let repro_run = exec(&ROVER_GAME, &s(&["run", repro_path.to_str().unwrap()])).unwrap();
+    assert_eq!(
+        repro_run["ok"], false,
+        "repro scenario must reproduce scene failure"
+    );
+
+    // 8. P1 #5: `scrim test <game_dir>/` skips `scenes/` and `prefabs/` during recursive discovery
+    //    (put a clean test dir with scenes/, prefabs/, and scenarios/ referencing ../scenes/alpha.toml)
+    let test_root = TempDir::new("scene_test_discovery");
+    fs::create_dir_all(test_root.0.join("scenes")).unwrap();
+    fs::create_dir_all(test_root.0.join("prefabs")).unwrap();
+    fs::create_dir_all(test_root.0.join("scenarios")).unwrap();
+    fs::write(
+        test_root.0.join("scenes/base.toml"),
+        "name = \"base\"\n[resources.mission]\nsamples = 10\n",
+    )
+    .unwrap();
+    fs::write(
+        test_root.0.join("prefabs/rover.toml"),
+        "[prefab.scout]\n[prefab.scout.components.rover]\nbattery = 90.0\n",
+    )
+    .unwrap();
+    fs::write(
+        test_root.0.join("scenarios/smoke.toml"),
+        "name = \"smoke\"\n[sim]\nplugins = [\"rover\"]\nscene = \"../scenes/base.toml\"\nticks = 5\n",
+    )
+    .unwrap();
+    let test_res = exec(&ROVER_GAME, &s(&["test", test_root.0.to_str().unwrap()])).unwrap();
+    assert_eq!(test_res["ok"], true, "{test_res}");
+    assert_eq!(
+        test_res["total"], 1,
+        "must skip scenes/ & prefabs/: {test_res}"
+    );
+
+    // 9. P2 #1: `describe scene -- -leading.toml` handles `--` end-of-flags + bare engine hint
+    let dash_scene = scenes_dir.join("-dash_scene.toml");
+    fs::write(
+        &dash_scene,
+        "name = \"dash\"\n[resources.mission]\nsamples = 3\n",
+    )
+    .unwrap();
+    let d_dash = exec(
+        &ROVER_GAME,
+        &s(&["describe", "scene", "--", dash_scene.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert_eq!(d_dash["ok"], true);
+    assert_eq!(d_dash["scene"]["name"], "dash");
+
+    let bare_err = exec(
+        &Game::ENGINE,
+        &s(&["describe", "scene", scene_a.to_str().unwrap()]),
+    )
+    .unwrap_err();
+    assert_eq!(bare_err.code, "E-SCENE");
+    assert!(
+        bare_err.message.contains("--game"),
+        "bare engine describe scene error should hint `--game`: {bare_err:?}"
+    );
+
+    // 10. P1 #1: `[sim] scene` rejects backslashes, drive prefixes, absolute paths, and symlink files/dirs
+    for bad_scene_ref in [
+        "..\\scenes\\alpha.toml",
+        "C:alpha.toml",
+        "/abs/alpha.toml",
+        "   ",
+    ] {
+        let bad_sc = scenarios_dir.join("bad_scene_ref.toml");
+        fs::write(
+            &bad_sc,
+            format!("[sim]\nplugins = [\"rover\"]\nscene = {bad_scene_ref:?}\nticks = 5\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            exec(&ROVER_GAME, &s(&["run", bad_sc.to_str().unwrap()]))
+                .unwrap_err()
+                .code,
+            "E-SCENE",
+            "expected E-SCENE for [sim] scene = {bad_scene_ref:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Symlinked scene file in `[sim] scene` -> E-SCENE
+        let sym_file = scenes_dir.join("sym_alpha.toml");
+        std::os::unix::fs::symlink(&scene_a, &sym_file).unwrap();
+        let sc_sym_file = scenarios_dir.join("sym_file.toml");
+        fs::write(
+            &sc_sym_file,
+            "[sim]\nplugins = [\"rover\"]\nscene = \"../scenes/sym_alpha.toml\"\nticks = 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            exec(&ROVER_GAME, &s(&["run", sc_sym_file.to_str().unwrap()]))
+                .unwrap_err()
+                .code,
+            "E-SCENE"
+        );
+
+        // Intermediate symlink directory in `[sim] scene` -> E-SCENE
+        let sym_dir = dir.0.join("sym_scenes");
+        std::os::unix::fs::symlink(&scenes_dir, &sym_dir).unwrap();
+        let sc_sym_dir = scenarios_dir.join("sym_dir.toml");
+        fs::write(
+            &sc_sym_dir,
+            "[sim]\nplugins = [\"rover\"]\nscene = \"../sym_scenes/alpha.toml\"\nticks = 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            exec(&ROVER_GAME, &s(&["run", sc_sym_dir.to_str().unwrap()]))
+                .unwrap_err()
+                .code,
+            "E-SCENE"
+        );
+
+        // P1 #6: `describe scene <scene.toml> --game <game.toml>` delegates cleanly via bare `Game::ENGINE`
+        let del_dir = TempDir::new("describe_scene_delegate");
+        let runner_sh = del_dir.0.join("runner.sh");
+        fs::write(
+            &runner_sh,
+            "#!/bin/sh\nprintf '{\"ok\":true,\"topic\":\"scene\",\"delegated\":true,\"cmd\":\"%s %s\"}\\n' \"$1\" \"$2\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&runner_sh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&runner_sh, perms).unwrap();
+        let gtoml = del_dir.0.join("game.toml");
+        fs::write(
+            &gtoml,
+            "name = \"delgame\"\nplugins = [\"rover\"]\nrunner = \"./runner.sh\"\n",
+        )
+        .unwrap();
+        let delegated = exec(
+            &Game::ENGINE,
+            &s(&[
+                "describe",
+                "scene",
+                scene_a.to_str().unwrap(),
+                "--game",
+                gtoml.to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(delegated["ok"], true);
+        assert_eq!(delegated["delegated"], true);
+        assert_eq!(delegated["cmd"], "describe scene", "{delegated}");
+    }
+}

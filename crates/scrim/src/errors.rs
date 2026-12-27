@@ -21,6 +21,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Invalid scenario or game.toml schema, unknown key, missing plugin, or invalid determinism config",
     ),
     (
+        "E-SCENE",
+        "Invalid declarative TOML scene/prefab schema, extends cycle/depth/symlink violation, duplicate/dangling symbolic entity ref, or Parent cycle",
+    ),
+    (
         "E-RUNNER",
         "Failed to resolve, build, or execute a game's delegated runner binary",
     ),

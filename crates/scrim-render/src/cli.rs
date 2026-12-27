@@ -291,7 +291,7 @@ pub fn run_inspect(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> 
     let sc = load_scenario(&path)?;
     let seed = seed_override.unwrap_or(sc.seed);
     let (app, cfg) = build_app_and_config(host, &sc, seed, sc.parallel, &extra_sets, None)?;
-    let mut sim = app.build(&cfg)?;
+    let mut sim = app.build_with_scene(&cfg, sc.scene.as_ref())?;
     if at_tick > 0 {
         sim.steps(at_tick)?;
     }
@@ -789,7 +789,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
     }
 
     let (app, sim_cfg) = build_app_and_config(host, &sc, seed, sc.parallel, &extra_sets, None)?;
-    let mut sim = app.build(&sim_cfg)?;
+    let mut sim = app.build_with_scene(&sim_cfg, sc.scene.as_ref())?;
     let mut renderer = Renderer::new(cfg_render)?;
 
     let mut captured_frames: Vec<Frame> = Vec::with_capacity(capture_ticks.len());

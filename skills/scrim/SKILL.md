@@ -336,6 +336,7 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 | --- | --- |
 | `my-sim help [--game game.toml]` | List built-in commands and game-defined `verbs` (`scrim help --game game.toml` delegates to the game's runner) |
 | `my-sim describe --game game.toml` | Full JSON schema + `game_file` metadata (`tick_hz`, `[set]`, `runner`), top-level `verbs`, `components`, `resources`, `events`, `opaque`, `actions`, `commands`, `systems`, `schedule`, `invariants`, `errors` |
+| `my-sim describe scene [scene.toml] [--game game.toml]` | Declarative TOML scene schema (`extends`, `[resources.*]`, `[prefab.*]`, `[[entity]]`, nested `children`, `{ ref = "<name>" }` links) + valid component/resource stores; when `scene.toml` is given, runs 2-pass validation and emits resolved entities + `scene_hash` |
 | `my-sim describe api` | Stable public Rust API reference |
 | `my-sim describe invariants` | Built-in invariant catalog + parameter lists |
 | `my-sim describe errors` | Machine-readable catalog of all `E-*` error codes |
@@ -344,13 +345,13 @@ Run commands via your game binary (`cargo run -- ...`) OR via the bare `scrim` b
 | `my-sim run scenarios/smoke.toml --events --every 10 --print economy.gold --trace trace.jsonl` | Sample `--print` paths every `N` ticks (`--every N`) and write atomic JSONL traces (`--trace`, capped at `64 MiB` `E-IO`, written even on invariant failure; `--events` flushes each sampled window `(prev_tick, tick]` into its trace row) |
 | `my-sim run scenarios/smoke.toml --record-inputs out.json --record flight.rec --snapshot snap.bin` | Capture input record, flight recording, and binary snapshot |
 | `scrim plot flight.rec [--fields a,b] [--stats] [--png chart.png] [--width 1024] [--height 512]` | Inspect a binary `.rec` recording: emit per-channel stats JSON and/or render a pure-Rust deterministic RGBA8 PNG chart (works directly on bare `scrim`) |
-| `my-sim test scenarios/` | Discover and run every scenario (with `[sim.determinism]` enabled by default; `--no-det` to skip) |
-| `my-sim replay out.json --scenario scenarios/smoke.toml --expect-hash <HEX>` | Replay recorded inputs using the scenario's `game.toml`, `[sim.schedule]`, `[sim.set]`, `tick_hz`, and default `ticks` (or pass `--game game.toml --ticks N --set ...`) |
+| `my-sim test scenarios/` | Discover and run every scenario (with `[sim.determinism]` enabled by default; `--no-det` to skip; skips `scenes/`, `prefabs/`, `target/`, and dot-dirs during recursive directory discovery) |
+| `my-sim replay out.json --scenario scenarios/smoke.toml --expect-hash <HEX>` | Replay recorded inputs using the scenario's `game.toml`, `[sim] scene`, `[sim.schedule]`, `[sim.set]`, `tick_hz`, and default `ticks` (or pass `--game game.toml --ticks N --set ...`) |
 | `my-sim diff a.toml b.toml --seed-a 1 --seed-b 2 --set-a k=v --set-b k=v` | Compare two runs; returns exit `0` (`ok: true`) when identical or exit `1` (`ok: false, code: "E-DETERMINISM"`) with `first`, `first_world_diff` (when `first` is metadata like `seed`), and differing `sections` |
 | `my-sim diff snap_a.bin snap_b.bin --game game.toml` | Structurally diff two binary snapshots |
 | `my-sim fuzz scenarios/smoke.toml --seeds 20 --start-seed 0 --ticks 300 --rate 8.0 --burst 0.15 --set k=v --invariant SPEC --shrink-budget 300 --out-repro repro.toml` | Seeded monkey fuzzing across all actions & typed commands; checks runtime errors, `[[sim.detector]]`, and `[[sim.invariant]]` (defaulting to `no_nan`, not `expect`/`assert`); fails on 0 samples, auto-shrinks via `ddmin` + hold shortening, reports shrunk `failure` (+ `original_failure` if changed), and writes a portable runnable `repro.toml` |
 
-You can also invoke every command in-process in Rust tests via `scrim::exec(&GAME, &args)` with zero global state.
+You can also invoke every command in-process in Rust tests via `scrim::exec(&GAME, &args)` with zero global state. To populate initial entities/resources declaratively instead of hardcoding startup spawns, point `[sim] scene = "scenes/arena.toml"` at a relative TOML scene file (`extends`, `[resources.*]`, `[prefab.*]` with `extends` & `children`, `[[entity]]` with `parent = "<name>"` or nested `children`, and `{ ref = "<name>" }` symbolic `Entity` links — prefab children qualify recursively as `<instance>/<child>` and `scrim test <game>/` automatically skips `scenes/` and `prefabs/` subdirectories); validation runs atomically before spawning any entity, and `run`, `test`, `replay --scenario`, `diff`, `fuzz`, `inspect`, and `clip` all honor `[sim] scene` identically.
 
 ## 6. Visual Verification & 3D Rendering (`scrim-render`)
 
@@ -565,6 +566,7 @@ To enable deterministic audio in a CLI/scenario game, add `&scrim_audio::PLUGIN`
 | `E-USAGE` | Unknown flag or malformed CLI arg — check `my-sim help` (unknown flags are always rejected, never ignored) |
 | `E-IO` | Filesystem read/write failure when loading or saving a scenario, `game.toml`, snapshot, trace, PNG, or recording — verify path and permissions |
 | `E-SCENARIO` | Bad TOML key (`deny_unknown_fields`), missing plugin, invalid `tick_hz`, 0 fuzz targets/ticks, or vacuous `[sim.determinism]` |
+| `E-SCENE` | Invalid declarative TOML scene/prefab schema, `extends` cycle/depth/symlink violation, duplicate/dangling `{ ref = "..." }`, ref in non-`Entity` field, or `Parent` cycle/missing `Transform` — run `describe scene [scene.toml]` to inspect valid stores & resolved entities |
 | `E-RUNNER` | Delegated `runner` missing, failed to build, symlink-escaped game dir, or looped (`SCRIM_DELEGATE_DEPTH`) |
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
 | `E-RANGE` | Value outside field's `[lo..=hi]` range — clamp via `scrim_math::dmath::clamp` or widen the declared range |
