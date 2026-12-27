@@ -797,6 +797,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-ui"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "png",
+ "scrim-core",
+ "scrim-math",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1351,6 +1363,7 @@ dependencies = [
  "scrim-physics",
  "scrim-render",
  "scrim-stream",
+ "scrim-ui",
  "serde_json",
 ]
 

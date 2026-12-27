@@ -563,6 +563,23 @@ To enable deterministic audio in a CLI/scenario game, add `&scrim_audio::PLUGIN`
   - `name = "audio::no_drops"`, `params = { max_dropped = 0 }` — fails if governed dropped cues exceed `max_dropped`.
   - `name = "audio::lufs_range"`, `params = { min_lufs = -30.0, max_lufs = -6.0 }` — fails if `< 400 ms` ITU-R BS.1770-4 gated loudness or outside `[min_lufs, max_lufs]`.
 
+### Deterministic UI (`scrim-ui`)
+
+To enable deterministic UI in a CLI/scenario game, add `&scrim_ui::PLUGIN` to `Game::plugins` **and** include `"ui"` in `game.toml`'s `plugins = ["ui", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_ui::PLUGIN)`):
+
+- **Opaque `"ui::state"` store (`UiStore`):** Wraps [`UiEngine`] with 12 widgets (`Box`, `Label`, `Button`, `Choice`, `Chip`, `Check`, `Slider`, `Progress`, `Radial`, `Canvas`, `Image`, `Scroll`), 4 layouts (`Column`, `Row`, `Stack`, `Grid { columns }`), neutral TOML design tokens (`UiTheme`), dirty-flag zero-allocation steady-state layout/paint (`DIRTY_TREE | DIRTY_LAYOUT | DIRTY_PAINT`) + `TextWrapCache`, GPU-ready `UiDisplayList`, zero-alloc software RGBA8 rasterizer (`rasterize_rgba8` + `UiImage` PNG I/O), 6-direction focus navigation (`FocusDir`), and strict canonical `SUID` v1 binary checkpoints (`encode_suid` / `decode_suid`).
+- **Resources, Events & Control Methods:**
+  - `UiConfig` (`viewport_w`, `viewport_h`, `min_hit_target_px`, `min_contrast_normal`, `min_contrast_large`, `check_unbound`), `UiTelemetry` (`steps`, `node_count`, `interactive_count`, `focusable_count`, `text_checked_count`, `batch_count`, `quad_count`, `has_focus`, `focused_node`, `qa_config_hash`, QA counts, `min_contrast_observed`; transient pipeline/wrap-cache counters are unhashed on `UiEngine::stats()` and `ui::describe`), `UiEvent` (`FocusChanged | Activated | ValueChanged | Scrolled | Resized | QaWarning`).
+  - Control-protocol methods: `ui::describe` (`{}`, read-only), `ui::probe` (`{ x, y }`, read-only), and `ui::script` (`{ ops: [UiScriptOp] }`, atomic).
+- **Built-in scenario assertions (`[[sim.assert]]`):**
+  - `name = "ui::no_overlap"`, `params = {}` — fails on 0 steps/visible nodes or overlapping non-`Stack` siblings / interactives (`W-UI-OVERLAP`).
+  - `name = "ui::no_clip"`, `params = {}` — fails if any node overflows a non-`Scroll` parent container (`W-UI-CLIP`).
+  - `name = "ui::in_bounds"`, `params = {}` — fails if any non-`Scroll` node exits `[0, viewport_w] × [0, viewport_h]` (`W-UI-BOUNDS`).
+  - `name = "ui::min_hit_target"`, `params = { min_px = 24.0 }` — fails on 0 interactive nodes or any hit target `< min_px` (`W-UI-HIT-TARGET`).
+  - `name = "ui::min_contrast"`, `params = { min_normal = 4.5, min_large = 3.0 }` — fails on 0 text nodes or any text below exact WCAG 2.1 contrast (`W-UI-CONTRAST`).
+  - `name = "ui::no_unreachable_focus"`, `params = {}` — fails on 0 focusable nodes or any unreachable/zero-rect focusable node (`W-UI-FOCUS`).
+  - `name = "ui::readable"`, `params = { min_px = 24.0, min_normal = 4.5, min_large = 3.0, require_bound = true }` — composite fuzz/CI gate checking all 6 above plus action bindings (`W-UI-UNBOUND`).
+
 ## 12. Error Code Recovery Table
 
 | Code | Meaning & Immediate Fix |
@@ -585,6 +602,7 @@ To enable deterministic audio in a CLI/scenario game, add `&scrim_audio::PLUGIN`
 | `E-ANIM` | Invalid animation state (invalid `Skeleton`/`AnimClip`/`AnimLibrary`, missing skeleton/clip/bone/IK-chain ancestry, orphan `AnimTwoBoneIk`/`AnimLookAt`/`AnimSpringBone` without `AnimPlayer`, `apply_root_motion` / world-space IK or look-at / `AnimSpringBone` without `Transform`, non-unit `Transform::scale`, or out-of-range fields/config) |
 | `E-STREAM` | Invalid streaming state (invalid `StreamConfig`/hysteresis rings/ring size cap, `StreamAnchor` without `Transform`, non-unit `Transform::scale`, changing `cell_size_m` while cells, queued loads, or thrash history exist, or invalid `complete_load` payload/declared bytes) |
 | `E-AUDIO` | Invalid audio state (invalid `AudioBank`/`Clip`/`Cue`/`Listener`/`AudioConfig`/`AudioEmitter`/`AudioListener`, missing `Transform`, non-unit `Transform::scale`, non-48 kHz PCM rate, or invalid WAV/spectrogram/QA budgets) |
+| `E-UI` | Invalid UI state (invalid `UiTheme`/`UiTree`/`UiNode`/`WidgetKind`/`UiConfig`/viewport, asset dimension or cumulative byte budget overflow, cyclic/deep tree, invalid focus/scroll/script op, or PNG raster codec error) |
 | `E-RENDER` | Invalid Render IR (degenerate camera, out-of-range material/primitive, missing custom mesh, `frame.tick` mismatch), oversized PNG/contact sheet, or no Vulkan/Lavapipe adapter (on Linux install `libvulkan1 mesa-vulkan-drivers` and point `VK_DRIVER_FILES` at `lvp_icd*.json`) |
 | `E-SYSTEM` | Domain error returned by a user simulation system or plugin method |
 | `E-MATH` | Deterministic math domain error or invalid numeric invariant violation |
