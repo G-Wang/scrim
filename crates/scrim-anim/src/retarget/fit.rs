@@ -456,9 +456,9 @@ pub fn seat_chain_lever_arm_sdf(
     let mut work_local_bones = Vec::with_capacity(bone_count);
     for (idx, trs) in local_pose.bones.iter().enumerate() {
         let clean = trs.validated(&format!("seat_chain_lever_arm_sdf local_pose.bones[{idx}]"))?;
-        if (clean.scale.x - clean.scale.y).abs() > 1e-4
-            || (clean.scale.x - clean.scale.z).abs() > 1e-4
-        {
+        let min_s = dmath::min(clean.scale.x, dmath::min(clean.scale.y, clean.scale.z));
+        let max_s = dmath::max(clean.scale.x, dmath::max(clean.scale.y, clean.scale.z));
+        if max_s <= 0.0 || (max_s - min_s) / max_s > 1e-4 {
             return Err(anim_err(format!(
                 "seat_chain_lever_arm_sdf: local_pose.bones[{idx}].scale={:?} must be uniform",
                 clean.scale

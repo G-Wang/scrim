@@ -537,6 +537,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::sdf_constraints_and_fit_hash".to_string(),
         case_m8_sdf_constraints_and_fit_hash(),
     );
+    cases.insert(
+        "m8::anim_contact_solver_hash".to_string(),
+        case_m8_anim_contact_solver_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -4412,6 +4416,644 @@ fn case_m8_sdf_constraints_and_fit_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic M8.2c hash exercising analytical SDF Hessians (`query_with_hessian`),
+/// coupled multi-contact LM grasp/contact optimization (`cyl_power`, `slab_pinch` with
+/// disabled pad & dorsal guard, and non-humanoid `claw_3jaw_gripper` with lever-arm warm start),
+/// Coulomb friction-cone force equilibrium, Ferrari–Canny force closure (`ε`),
+/// quarter-frame contact QA, and hemisphere-invariant clip-stitch continuity QA.
+fn case_m8_anim_contact_solver_hash() -> u64 {
+    use scrim_anim::{
+        AnimClip, Bone, BoneCapsuleSpec, BoneTrack, ContactPadSpec, ContactSolverConfig,
+        CouplingMode, DEFAULT_STITCH_DOT_TOL, JointAxisKind, JointFrame, JointLimitSpec, Keyframe,
+        LeverArmSeatConfig, LinearJointCoupling, Skeleton, Trs, check_clip_stitch_continuity,
+        evaluate_contact_objective, evaluate_ferrari_canny_epsilon, require_chain_bones,
+        sample_quarter_frame_contacts, solve_multi_contact_lm,
+    };
+    use scrim_math::glam::Quat;
+    use scrim_math::sdf::{SdfNode, SdfPrimitive};
+    use scrim_math::spatial::{
+        normalize4, quat_from_axis_angle, quat_from_rotation_x, quat_from_rotation_y, quat_mul,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Analytical SDF Hessians across transformed primitives and Union.
+    let q_tilt = quat_from_axis_angle(Vec3::new(0.3, 0.8, -0.5).normalize(), 0.72);
+    let sdf_tree = SdfNode::Union(vec![
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::Capsule {
+                a: [0.0, -0.05, 0.0],
+                b: [0.0, 0.05, 0.0],
+                radius: 0.02,
+            })),
+            rotation_xyzw: [
+                f64::from(q_tilt.x),
+                f64::from(q_tilt.y),
+                f64::from(q_tilt.z),
+                f64::from(q_tilt.w),
+            ],
+            translation: [0.15, 0.04, -0.06],
+        },
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::RoundedBox {
+                half_extents: [0.05, 0.04, 0.03],
+                radius: 0.01,
+            })),
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            translation: [-0.12, 0.05, 0.04],
+        },
+        SdfNode::Primitive(SdfPrimitive::Cylinder {
+            half_height: 0.08,
+            radius: 0.032,
+        }),
+    ]);
+    let prepared = sdf_tree.prepare().unwrap();
+    for probe in [
+        [0.045, 0.01, 0.02],
+        [0.18, 0.06, -0.03],
+        [-0.18, 0.09, 0.08],
+        [0.02, 0.11, -0.01],
+    ] {
+        let (q, hess) = prepared.query_with_hessian(probe).unwrap();
+        h.write_f64(q.signed_distance);
+        for v in q.normal {
+            h.write_f64(v);
+        }
+        for row in hess {
+            for v in row {
+                h.write_f64(v);
+            }
+        }
+    }
+
+    // 2. Coupled multi-contact LM on opposing articulated hand-like rig vs cylinder (with
+    //    UnilateralContactOverride coupling & pairwise self-collision) + Ferrari-Canny ε.
+    let frame = JointFrame {
+        long_axis: Vec3::Y,
+        flex_axis: Vec3::X,
+        lateral_axis: Vec3::NEG_Z,
+    };
+    let thumb_rest = normalize4(quat_mul(
+        quat_from_axis_angle(Vec3::Y, 0.95),
+        quat_from_axis_angle(Vec3::X, 0.55),
+    ));
+    let hand = Skeleton::new(
+        "m8_contact_hand",
+        vec![
+            Bone::new("palm", None, Trs::IDENTITY),
+            Bone::new(
+                "f0_p",
+                Some(0),
+                Trs::from_translation(Vec3::new(-0.024, 0.045, 0.0)),
+            ),
+            Bone::new(
+                "f0_m",
+                Some(1),
+                Trs::from_translation(Vec3::new(0.0, 0.036, 0.0)),
+            ),
+            Bone::new(
+                "f0_d",
+                Some(2),
+                Trs::from_translation(Vec3::new(0.0, 0.024, 0.0)),
+            ),
+            Bone::new(
+                "f1_p",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.012, 0.045, 0.0)),
+            ),
+            Bone::new(
+                "f1_m",
+                Some(4),
+                Trs::from_translation(Vec3::new(0.0, 0.038, 0.0)),
+            ),
+            Bone::new(
+                "f1_d",
+                Some(5),
+                Trs::from_translation(Vec3::new(0.0, 0.025, 0.0)),
+            ),
+            Bone::new(
+                "th_cmc",
+                Some(0),
+                Trs::from_tr(Vec3::new(-0.038, 0.012, 0.028), thumb_rest),
+            ),
+            Bone::new(
+                "th_mcp",
+                Some(7),
+                Trs::from_translation(Vec3::new(0.0, 0.032, 0.0)),
+            ),
+            Bone::new(
+                "th_ip",
+                Some(8),
+                Trs::from_translation(Vec3::new(0.0, 0.025, 0.0)),
+            ),
+        ],
+    )
+    .unwrap();
+    let req_ids = require_chain_bones(&hand, &["palm", "f0_d", "th_ip"]).unwrap();
+    for id in req_ids {
+        h.write_u32(u32::from(id));
+    }
+
+    let (s55, c55) = dmath::sin_cos(55.0_f32.to_radians());
+    let hand_specs = vec![
+        JointLimitSpec {
+            bone_idx: 1,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Condyloid2 {
+                abd_narrow_k: 0.65,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-0.35, 1.65],
+            secondary_rad: [-0.3, 0.3],
+            preferred_rad: [0.3, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 2,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [0.0, 1.85],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.3, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 3,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [-0.15, 1.5],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.2, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 4,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Condyloid2 {
+                abd_narrow_k: 0.65,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-0.35, 1.65],
+            secondary_rad: [-0.3, 0.3],
+            preferred_rad: [0.3, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 5,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [0.0, 1.85],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.3, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 6,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [-0.15, 1.5],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.2, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 7,
+            frame,
+            neutral_offset: thumb_rest,
+            kind: JointAxisKind::ObliqueSaddle2 {
+                axis_1: Vec3::X,
+                axis_2: Vec3::new(c55, 0.0, -s55),
+                diag_slab: None,
+            },
+            primary_rad: [-1.1, 1.3],
+            secondary_rad: [-1.1, 1.1],
+            preferred_rad: [0.2, 0.1, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 8,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [-0.2, 1.4],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.25, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 9,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [-0.2, 1.4],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.2, 0.0, 0.0],
+        },
+    ];
+    let hand_pads = vec![
+        ContactPadSpec {
+            bone_idx: 0,
+            local_point: Vec3::new(0.0, 0.025, 0.01),
+            local_normal: Vec3::Z,
+            target_depth: -0.002,
+            seat_weight: 100.0,
+            pen_weight: 2_000.0,
+            align_weight: 0.01,
+            friction_mu: 0.7,
+            opposition_strength: 0.35,
+            contact_enabled: true,
+        },
+        ContactPadSpec {
+            bone_idx: 3,
+            local_point: Vec3::new(0.0, 0.018, 0.006),
+            local_normal: Vec3::Z,
+            target_depth: -0.0015,
+            seat_weight: 500.0,
+            pen_weight: 5_000.0,
+            align_weight: 0.015,
+            friction_mu: 0.7,
+            opposition_strength: 0.6,
+            contact_enabled: true,
+        },
+        ContactPadSpec {
+            bone_idx: 6,
+            local_point: Vec3::new(0.0, 0.019, 0.006),
+            local_normal: Vec3::Z,
+            target_depth: -0.0015,
+            seat_weight: 500.0,
+            pen_weight: 5_000.0,
+            align_weight: 0.015,
+            friction_mu: 0.7,
+            opposition_strength: 0.6,
+            contact_enabled: true,
+        },
+        ContactPadSpec {
+            bone_idx: 9,
+            local_point: Vec3::new(0.0, 0.022, -0.006),
+            local_normal: Vec3::NEG_Z,
+            target_depth: -0.0015,
+            seat_weight: 600.0,
+            pen_weight: 5_500.0,
+            align_weight: 0.015,
+            friction_mu: 0.7,
+            opposition_strength: 1.0,
+            contact_enabled: true,
+        },
+        // One-sided dorsal guard on f0_d (`seat_weight == 0.0`).
+        ContactPadSpec {
+            bone_idx: 3,
+            local_point: Vec3::new(0.0, 0.010, -0.006),
+            local_normal: Vec3::NEG_Z,
+            target_depth: 0.001,
+            seat_weight: 0.0,
+            pen_weight: 5_000.0,
+            align_weight: 0.0,
+            friction_mu: 0.0,
+            opposition_strength: 0.0,
+            contact_enabled: true,
+        },
+    ];
+    let hand_couplings = vec![
+        LinearJointCoupling {
+            dst: (3, 0),
+            bias_rad: 0.0,
+            terms: vec![((2, 0), 0.667)],
+            weight: 0.01,
+            mode: CouplingMode::UnilateralContactOverride {
+                override_pad: 1,
+                blocked_weight_fraction: 0.05,
+            },
+        },
+        LinearJointCoupling {
+            dst: (6, 0),
+            bias_rad: 0.0,
+            terms: vec![((5, 0), 0.667)],
+            weight: 0.01,
+            mode: CouplingMode::UnilateralContactOverride {
+                override_pad: 2,
+                blocked_weight_fraction: 0.05,
+            },
+        },
+    ];
+    let hand_caps = vec![
+        BoneCapsuleSpec {
+            bone_idx: 3,
+            local_a: Vec3::new(0.0, 0.002, 0.0),
+            local_b: Vec3::new(0.0, 0.018, 0.0),
+            radius: 0.0055,
+        },
+        BoneCapsuleSpec {
+            bone_idx: 6,
+            local_a: Vec3::new(0.0, 0.002, 0.0),
+            local_b: Vec3::new(0.0, 0.019, 0.0),
+            radius: 0.0055,
+        },
+        BoneCapsuleSpec {
+            bone_idx: 9,
+            local_a: Vec3::new(0.0, 0.002, 0.0),
+            local_b: Vec3::new(0.0, 0.022, 0.0),
+            radius: 0.0065,
+        },
+    ];
+    let hand_pairs = vec![(3, 6), (3, 9), (6, 9)];
+    let q_cyl = quat_from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2);
+    let cyl_sdf = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Cylinder {
+            half_height: 0.08,
+            radius: 0.032,
+        })),
+        rotation_xyzw: [
+            f64::from(q_cyl.x),
+            f64::from(q_cyl.y),
+            f64::from(q_cyl.z),
+            f64::from(q_cyl.w),
+        ],
+        translation: [0.0, 0.055, 0.046],
+    };
+    let q_ref = [
+        0.45_f32, 0.0, 0.45, 0.30, 0.45, 0.0, 0.45, 0.30, 0.35, 0.15, 0.40, 0.30,
+    ];
+    let mut q_cyl_sol = [
+        0.65_f32, 0.0, 0.65, 0.45, 0.65, 0.0, 0.65, 0.45, 0.45, 0.20, 0.55, 0.40,
+    ];
+    let mut lp_hand = hand.bind_local_pose();
+    let cfg_cyl = ContactSolverConfig {
+        max_iters: 10,
+        com_world: Vec3::new(0.0, 0.055, 0.046),
+        characteristic_radius: 0.032,
+        ..ContactSolverConfig::default()
+    };
+    let obj_sample = evaluate_contact_objective(
+        &hand,
+        &hand_specs,
+        &hand_couplings,
+        &hand_pads,
+        &hand_caps,
+        &hand_pairs,
+        &cyl_sdf,
+        &cfg_cyl,
+        &q_ref,
+        &lp_hand,
+        &q_cyl_sol,
+        0.0,
+    )
+    .unwrap();
+    h.write_f64(obj_sample.energy);
+    for g in &obj_sample.gradient {
+        h.write_f64(*g);
+    }
+
+    let rep_cyl = solve_multi_contact_lm(
+        &hand,
+        &hand_specs,
+        &hand_couplings,
+        &hand_pads,
+        &hand_caps,
+        &hand_pairs,
+        &cyl_sdf,
+        &cfg_cyl,
+        &q_ref,
+        &mut lp_hand,
+        &mut q_cyl_sol,
+    )
+    .unwrap();
+    for v in q_cyl_sol {
+        h.write_f32(v);
+    }
+    h.write_u32(rep_cyl.iterations);
+    h.write_u32(rep_cyl.accepted_steps);
+    h.write_f64(rep_cyl.final_energy);
+    for v in [
+        rep_cyl.max_seat_error,
+        rep_cyl.max_guard_penetration,
+        rep_cyl.max_self_penetration,
+        rep_cyl.max_bone_stretch,
+        rep_cyl.wrench_force_residual,
+        rep_cyl.wrench_torque_residual,
+    ] {
+        h.write_f32(v);
+    }
+    for p in &rep_cyl.pads {
+        for v in [
+            p.signed_distance,
+            p.normal_alignment_deg,
+            p.engagement_alpha,
+            p.normal_force,
+            p.force_world.x,
+            p.force_world.y,
+            p.force_world.z,
+        ] {
+            h.write_f32(v);
+        }
+    }
+    let mus: Vec<f32> = hand_pads.iter().map(|p| p.friction_mu).collect();
+    let fc = evaluate_ferrari_canny_epsilon(&rep_cyl.pads, &mus, cfg_cyl.com_world, 0.032, 0.01)
+        .unwrap();
+    h.write_u8(u8::from(fc.is_force_closure));
+    h.write_f64(fc.origin_simplex_distance);
+    h.write_f64(fc.epsilon);
+    for v in fc.worst_direction {
+        h.write_f64(v);
+    }
+
+    // 3. Disabled-pad slab pinch (`contact_enabled = false` on f1_d).
+    let mut pinch_pads = hand_pads.clone();
+    pinch_pads[2].contact_enabled = false;
+    let slab_sdf = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Box {
+            half_extents: [0.04, 0.03, 0.008],
+        })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [-0.015, 0.070, 0.048],
+    };
+    let mut q_pinch = q_ref;
+    let mut lp_pinch = hand.bind_local_pose();
+    let rep_pinch = solve_multi_contact_lm(
+        &hand,
+        &hand_specs,
+        &hand_couplings,
+        &pinch_pads,
+        &hand_caps,
+        &hand_pairs,
+        &slab_sdf,
+        &ContactSolverConfig {
+            max_iters: 8,
+            com_world: Vec3::new(-0.015, 0.070, 0.048),
+            characteristic_radius: 0.025,
+            ..ContactSolverConfig::default()
+        },
+        &q_ref,
+        &mut lp_pinch,
+        &mut q_pinch,
+    )
+    .unwrap();
+    for v in q_pinch {
+        h.write_f32(v);
+    }
+    h.write_f64(rep_pinch.final_energy);
+
+    // 4. Non-humanoid 3-jaw radial claw with lever-arm warm start + LM refinement.
+    let claw_frame = JointFrame {
+        long_axis: Vec3::X,
+        flex_axis: Vec3::Z,
+        lateral_axis: Vec3::NEG_Y,
+    };
+    let mut claw_bones = vec![Bone::new("hub", None, Trs::IDENTITY)];
+    let mut claw_specs = Vec::new();
+    let mut claw_pads = Vec::new();
+    let mut claw_caps = Vec::new();
+    for k in 0..3 {
+        let ang = (k as f32) * (2.0 * std::f32::consts::PI / 3.0);
+        let (s, c) = dmath::sin_cos(ang);
+        let rot = quat_from_axis_angle(Vec3::Y, ang);
+        let b_idx = claw_bones.len() as u16;
+        claw_bones.push(Bone::new(
+            format!("jaw_{k}"),
+            Some(0),
+            Trs::from_tr(Vec3::new(0.03 * c, 0.0, -0.03 * s), rot),
+        ));
+        claw_specs.push(JointLimitSpec {
+            bone_idx: b_idx,
+            frame: claw_frame,
+            neutral_offset: rot,
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [0.0, 2.2],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [1.0, 0.0, 0.0],
+        });
+        claw_pads.push(ContactPadSpec {
+            bone_idx: b_idx,
+            local_point: Vec3::new(0.055, 0.008, 0.0),
+            local_normal: Vec3::Y,
+            target_depth: 0.0,
+            seat_weight: 500.0,
+            pen_weight: 5_000.0,
+            align_weight: 0.02,
+            friction_mu: 0.8,
+            opposition_strength: 1.0,
+            contact_enabled: true,
+        });
+        claw_caps.push(BoneCapsuleSpec {
+            bone_idx: b_idx,
+            local_a: Vec3::ZERO,
+            local_b: Vec3::new(0.055, 0.0, 0.0),
+            radius: 0.008,
+        });
+    }
+    let claw = Skeleton::new("m8_claw3", claw_bones).unwrap();
+    let sphere_sdf = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.030 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.0, 0.045, 0.0],
+    };
+    let mut q_claw = [1.5_f32, 1.5, 1.5];
+    let mut lp_claw = claw.bind_local_pose();
+    let rep_claw = solve_multi_contact_lm(
+        &claw,
+        &claw_specs,
+        &[],
+        &claw_pads,
+        &claw_caps,
+        &[(1, 2), (1, 3), (2, 3)],
+        &sphere_sdf,
+        &ContactSolverConfig {
+            max_iters: 10,
+            coarse_start_radius: 0.0,
+            com_world: Vec3::new(0.0, 0.045, 0.0),
+            characteristic_radius: 0.030,
+            warm_start_lever_arm: Some(LeverArmSeatConfig::default()),
+            ..ContactSolverConfig::default()
+        },
+        &[1.0_f32; 3],
+        &mut lp_claw,
+        &mut q_claw,
+    )
+    .unwrap();
+    for v in q_claw {
+        h.write_f32(v);
+    }
+    h.write_f64(rep_claw.final_energy);
+
+    // 5. Quarter-frame sub-frame contact QA & clip-stitching continuity QA.
+    let qa_skel = Skeleton::new(
+        "m8_qa",
+        vec![
+            Bone::new("root", None, Trs::IDENTITY),
+            Bone::new(
+                "tip",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.0, 0.05, 0.0)),
+            ),
+        ],
+    )
+    .unwrap();
+    let clip_a = AnimClip::new(
+        "m8_qa_a",
+        0.2,
+        None,
+        vec![BoneTrack::new("root").with_rotations(vec![
+            Keyframe::new(0.0, Quat::IDENTITY),
+            Keyframe::new(0.1, quat_from_rotation_x(0.45)),
+            Keyframe::new(0.2, quat_from_rotation_y(0.3)),
+        ])],
+        vec![],
+    )
+    .unwrap();
+    let clip_b = AnimClip::new(
+        "m8_qa_b",
+        0.2,
+        None,
+        vec![BoneTrack::new("root").with_rotations(vec![
+            Keyframe::new(0.0, -quat_from_rotation_y(0.3)),
+            Keyframe::new(0.2, quat_from_rotation_y(0.6)),
+        ])],
+        vec![],
+    )
+    .unwrap();
+    let plane_sdf = SdfNode::Primitive(SdfPrimitive::Plane {
+        normal: [0.0, 0.0, -1.0],
+        offset: -0.005,
+    });
+    let qf_rep = sample_quarter_frame_contacts(
+        &qa_skel,
+        &clip_a,
+        10.0,
+        &[ContactPadSpec {
+            bone_idx: 1,
+            local_point: Vec3::ZERO,
+            local_normal: Vec3::Z,
+            target_depth: 0.0,
+            seat_weight: 1.0,
+            pen_weight: 10.0,
+            align_weight: 0.0,
+            friction_mu: 0.7,
+            opposition_strength: 0.5,
+            contact_enabled: true,
+        }],
+        &[],
+        &[],
+        &plane_sdf,
+        0.01,
+    )
+    .unwrap();
+    h.write_u32(qf_rep.samples.len() as u32);
+    h.write_f32(qf_rep.worst_penetration);
+    h.write_f32(qf_rep.worst_seat_error);
+    h.write_u32(qf_rep.worst_seat_sample_index as u32);
+    let stitch = check_clip_stitch_continuity(
+        &qa_skel,
+        &clip_a,
+        &clip_b,
+        &[0, 1],
+        DEFAULT_STITCH_DOT_TOL,
+        1e-4,
+    )
+    .unwrap();
+    h.write_u8(u8::from(stitch.passed));
+    h.write_f32(stitch.min_observed_abs_dot4);
+    h.write_f32(stitch.max_angle_deg);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -4699,7 +5341,11 @@ mod tests {
             report.cases.get("m8::sdf_constraints_and_fit_hash"),
             Some(&0xd3c4_17fb_2131_43d3)
         );
-        assert_eq!(report.aggregate_hash, 0xc54d_63d4_8d84_040d);
+        assert_eq!(
+            report.cases.get("m8::anim_contact_solver_hash"),
+            Some(&0xddd8_b91c_1dba_3a5c)
+        );
+        assert_eq!(report.aggregate_hash, 0x4b3c_5242_2559_1fc9);
     }
 
     #[test]
