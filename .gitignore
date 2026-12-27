@@ -1,4 +1,5 @@
 /target
+/crates/scrim-platform/target
 /examples/outside/target
 /examples/web-three/vendor/
 /examples/web-three/wasm/target

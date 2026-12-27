@@ -428,7 +428,9 @@ fn collect_files(
         let leaf = name.to_string_lossy();
         if ft.is_dir() {
             if (at_root && (name == "target" || name == ".scrim-out" || name == "ci-hashes"))
-                || ((rel == "examples/outside/target" || rel == "examples/web-three/wasm/target")
+                || ((rel == "crates/scrim-platform/target"
+                    || rel == "examples/outside/target"
+                    || rel == "examples/web-three/wasm/target")
                     && is_valid_cargo_cachedir(&path, rules))
             {
                 continue;
@@ -903,7 +905,11 @@ mod tests {
 
         let d_valid = TempDir::new("outside-valid-tag");
         fs::write(d_valid.0.join("ok.rs"), "pub const OK: u32 = 1;\n").unwrap();
-        for rel in ["examples/outside/target", "examples/web-three/wasm/target"] {
+        for rel in [
+            "crates/scrim-platform/target",
+            "examples/outside/target",
+            "examples/web-three/wasm/target",
+        ] {
             fs::create_dir_all(d_valid.0.join(rel)).unwrap();
             fs::write(d_valid.0.join(rel).join("CACHEDIR.TAG"), valid_tag).unwrap();
             fs::write(d_valid.0.join(rel).join("dep.rs"), &forbidden).unwrap();

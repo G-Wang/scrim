@@ -577,6 +577,7 @@ mod tests {
         let root = workspace_root().expect("workspace root");
         let policy = fs::read(root.join("clippy.toml")).unwrap();
         for path in [
+            "crates/scrim-platform/clippy.toml",
             "examples/outside/clippy.toml",
             "examples/web-three/wasm/clippy.toml",
         ] {
