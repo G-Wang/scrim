@@ -10,7 +10,8 @@
 //!   inspection ([`Frame::to_inspect_json`]).
 //! - [`mesh`]: Deterministic procedural 3D meshes (`Cube`, `Sphere`, `Cylinder`,
 //!   `Capsule`, `Plane`) computed via `scrim-math::dmath` so vertices and AABBs
-//!   match bit-for-bit across `x86_64` and `arm64`.
+//!   match bit-for-bit across `x86_64` and `arm64`. Use [`build_loft`] to skin
+//!   matching profile rings with optional creases and flat caps.
 //! - `renderer` (enabled by default feature `gpu`): Offscreen and host-target
 //!   `wgpu` PBR + 3x3 PCF shadow + sky/fog renderer with zero window/display
 //!   server requirements and zero process-wide mutable globals. A host with

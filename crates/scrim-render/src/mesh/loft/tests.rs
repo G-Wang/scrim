@@ -111,7 +111,7 @@ fn smooth_rows_split_lip_seam_and_flat_caps() {
 
 #[test]
 fn explicit_orientation_and_wide_dynamic_range() {
-    for scale in [1.0e-22, 1., 1.0e16] {
+    for scale in [1.0e-40, 1.0e-22, 1., 1.0e16] {
         let bottom = oval::<7>(-scale, 0., scale);
         let top = oval::<7>(scale, 0., scale);
         // Reverse the row order. The builder must not silently auto-flip.
@@ -241,4 +241,125 @@ fn crossing_correspondences_fold_the_side_even_if_both_triangles_have_area() {
     let base = [Vec3::ZERO, Vec3::X, Vec3::Z];
     let top = [Vec3::X + Vec3::Y, Vec3::Y, Vec3::Z + Vec3::Y];
     assert!(invalid(&[smooth(&base), smooth(&top)], LoftOptions::default()).contains("folded"));
+}
+
+#[test]
+fn reject_reversed_winding_even_when_the_diagonal_fold_check_passes() {
+    for radius in [0.7, 1.] {
+        let lo = [Vec3::X, -Vec3::Z * radius, -Vec3::X, Vec3::Z * radius];
+        let hi = [lo[0], lo[3], lo[2], lo[1]].map(|p| p + Vec3::Y);
+        for opts in [LoftOptions::default(), capped()] {
+            assert!(invalid(&[smooth(&lo), smooth(&hi)], opts).contains("winding"));
+        }
+    }
+}
+
+#[test]
+fn right_angle_diagonal_is_valid_between_consistently_wound_sections() {
+    let lo = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Z, Vec3::Z];
+    let mut hi = [Vec3::ZERO, -Vec3::Z, Vec3::X + Vec3::Z, Vec3::Z].map(|p| p + Vec3::Y);
+    let a = face(lo[0], lo[1], hi[0]).unwrap();
+    let b = face(lo[1], hi[1], hi[0]).unwrap();
+    assert_eq!(dot(a, b), 0.);
+    build_loft(&[smooth(&lo), smooth(&hi)], LoftOptions::default()).unwrap();
+    hi[1] -= Vec3::X;
+    assert!(invalid(&[smooth(&lo), smooth(&hi)], LoftOptions::default()).contains("band 0 edge 0"));
+}
+
+#[test]
+fn reject_roundoff_normals_after_offset_and_report_original_sections() {
+    let flat = [Vec3::X, Vec3::ZERO, -Vec3::X, Vec3::Z];
+    let above = flat.map(|p| p + Vec3::new(0.1, 1., 0.3));
+    let open = LoftOptions::default();
+    let error = invalid(&[smooth(&flat), smooth(&above), smooth(&flat)], open);
+    assert!(
+        error.contains("section 1 point 1") && error.contains("zero normal"),
+        "{error}"
+    );
+    let below = flat.map(|p| p - Vec3::Y);
+    let sharp = LoftSection {
+        positions: &flat,
+        hard_edge: true,
+    };
+    let error = invalid(
+        &[smooth(&below), sharp, smooth(&above), smooth(&flat)],
+        open,
+    );
+    assert!(error.contains("section 2 point 1"), "{error}");
+}
+
+#[test]
+fn minimal_triangle_with_one_cap_canonicalizes_signed_zero() {
+    let bottom = [Vec3::new(-0., -0., -0.), Vec3::X, -Vec3::Z];
+    let top = bottom.map(|p| p + Vec3::Y);
+    for cap_start in [false, true] {
+        let mesh = build_loft(
+            &[smooth(&bottom), smooth(&top)],
+            LoftOptions {
+                cap_start,
+                cap_end: !cap_start,
+                v_mode: LoftVMode::ArcLength,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((mesh.vertices.len(), mesh.indices.len()), (12, 27));
+        assert_eq!(mesh.vertices[0].position.map(f32::to_bits), [0; 3]);
+        assert_eq!(mesh.vertices[0].uv, [0., 0.]);
+        assert_eq!(mesh.vertices[7].uv, [1., 1.]);
+        let y = if cap_start { -1. } else { 1. };
+        assert!(mesh.vertices[8..].iter().all(|v| v.normal == [0., y, 0.]));
+    }
+    let closed = [bottom[0], bottom[1], bottom[2], bottom[0]];
+    let next = closed.map(|p| p + Vec3::Y);
+    invalid(&[smooth(&closed), smooth(&next)], LoftOptions::default());
+}
+
+#[test]
+fn consecutive_creases_and_coplanar_lip_keep_their_winding() {
+    let a = [Vec3::X, -Vec3::Z, -Vec3::X, Vec3::Z];
+    let b = a.map(|p| p * 2.);
+    let c = b.map(|p| p + Vec3::Y);
+    let d = a.map(|p| p + Vec3::Y * 2.);
+    let mut rows = [&a, &b, &c, &d].map(|v| smooth(v));
+    rows[1].hard_edge = true;
+    rows[2].hard_edge = true;
+    let mesh = build_loft(&rows, LoftOptions::default()).unwrap();
+    assert_eq!(mesh.vertices.len(), 30);
+    for i in [5, 15] {
+        assert_eq!(mesh.vertices[i].position, mesh.vertices[i + 5].position);
+        assert_ne!(mesh.vertices[i].normal, mesh.vertices[i + 5].normal);
+    }
+}
+
+#[test]
+fn a_turn_needs_intermediate_sections() {
+    // Sweep a small profile around a semicircle in the xy plane.
+    let rings = [(1., 0.), (0.6, 0.8), (0., 1.), (-0.6, 0.8), (-1., 0.)].map(|(x, y)| {
+        let side = Vec3::new(x, y, 0.);
+        [side, -Vec3::Z, -side, Vec3::Z].map(|p| side * 4. + p)
+    });
+    let rows = rings.each_ref().map(|r| smooth(r));
+    build_loft(&rows, capped()).unwrap();
+    assert!(invalid(&[rows[0], rows[2]], capped()).contains("winding"));
+}
+
+#[test]
+fn nonzero_residuals_do_not_produce_unit_normals_at_any_scale() {
+    let flat = [Vec3::X, Vec3::ZERO, -Vec3::X, Vec3::Z];
+    let above = flat.map(|p| p + Vec3::new(0.01, 1., 0.1));
+    let open = LoftOptions::default();
+    let msg = invalid(&[smooth(&flat), smooth(&above), smooth(&flat)], open);
+    assert!(msg.contains("zero normal"), "{msg}");
+    // Each band contributes three incident faces at the middle sample.
+    // Leave the return sweep just short to retain a small nonzero z sum.
+    for scale in [1.0e-22, 1., 1.0e16] {
+        let low = flat.map(|p| p * scale);
+        let high = low.map(|p| p + Vec3::Y * scale);
+        let near = low.map(|p| p + Vec3::Y * (scale * 1.0e-7));
+        let msg = invalid(&[smooth(&low), smooth(&high), smooth(&near)], open);
+        assert!(msg.contains("zero normal"), "{msg}");
+        let short = low.map(|p| p + Vec3::Y * (scale * 1.0e-4));
+        build_loft(&[smooth(&low), smooth(&high), smooth(&short)], open).unwrap();
+    }
 }

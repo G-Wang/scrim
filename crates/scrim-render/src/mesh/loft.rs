@@ -7,7 +7,7 @@ pub enum LoftVMode {
     /// Equal intervals, including for unevenly spaced rings.
     #[default]
     Uniform,
-    /// Normalize the accumulated mean length of corresponding perimeter edges.
+    /// Normalize the accumulated mean distance between corresponding samples on adjacent rings.
     ArcLength,
 }
 
@@ -22,7 +22,7 @@ pub struct LoftOptions {
 }
 
 /// One ring of a loft. Supply each perimeter point once, in winding order.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoftSection<'a> {
     pub positions: &'a [Vec3],
     /// Split the normals where the two adjoining bands meet. Interior rows only.
@@ -39,7 +39,11 @@ pub struct LoftSection<'a> {
 /// A crease emits the incoming row followed by the outgoing row. Caps are
 /// separate flat-shaded centroid fans in start, end order. Use convex planar
 /// ends for caps. We check their projection along the area normal. Uncapped
-/// profiles may be concave. Intersections between distant bands are unchecked.
+/// profiles may be concave. Keep winding consistent. Area normals on successive
+/// rings must turn **less than 90°**. Add intermediate sections on tight bends.
+/// A right angle between the two triangles of a side quad is allowed. Greater
+/// folds across that diagonal are rejected. Other intersections, including
+/// twists and intersections between distant bands, are unchecked.
 ///
 /// Returns `E-RENDER` on invalid counts, creases, coordinates, degenerate
 /// geometry, invalid cap fans or an over-budget mesh.
@@ -105,12 +109,20 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
         .then(|| cap(sections[rows - 1].positions, rows - 1))
         .transpose()?;
     // Accumulate the two triangles of each quad in perimeter order. One
-    // accumulator per distinct point. The two UVs read the very same normal.
-    let mut sums = vec![[0.; 3]; n * (rows + creases)];
+    // accumulator per distinct point, shared by both UVs at the seam.
+    let mut sums = vec![NormalSum::default(); n * (rows + creases)];
+    let mut previous_area = ring_area(sections[0].positions);
     let mut v = vec![0.0f64; rows];
     let mut base = 0;
     for (r, pair) in sections.windows(2).enumerate() {
         let [lo, hi] = [pair[0].positions, pair[1].positions];
+        let area = ring_area(hi);
+        if dot(previous_area, area) <= 0. {
+            return Err(render_err(format!(
+                "loft band {r}: folded or reversed winding, zero area or section turn of at least 90 degrees"
+            )));
+        }
+        previous_area = area;
         let mut length = 0.;
         for i in 0..n {
             let j = (i + 1) % n;
@@ -124,12 +136,12 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
             if dot(a, b) < 0. {
                 return Err(invalid());
             }
-            for k in 0..3 {
-                sums[base + i][k] += a[k];
-                sums[base + j][k] += a[k] + b[k];
-                sums[base + n + i][k] += a[k] + b[k];
-                sums[base + n + j][k] += b[k];
-            }
+            let both = std::array::from_fn(|k| a[k] + b[k]);
+            let (wa, wb) = (max_abs(a), max_abs(b));
+            sums[base + i].add(a, wa);
+            sums[base + j].add(both, wa + wb);
+            sums[base + n + i].add(both, wa + wb);
+            sums[base + n + j].add(b, wb);
             if opts.v_mode == LoftVMode::ArcLength {
                 let edge = delta(hi[i], lo[i]);
                 length += dot(edge, edge).sqrt();
@@ -142,15 +154,6 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
             };
         base += n * (1 + usize::from(pair[1].hard_edge));
     }
-    for (i, sum) in sums.iter_mut().enumerate() {
-        *sum = unit(*sum).ok_or_else(|| {
-            render_err(format!(
-                "loft side row {} point {} has a zero normal",
-                i / n,
-                i % n
-            ))
-        })?;
-    }
     let mut mesh = MeshData {
         vertices: Vec::with_capacity(nv),
         indices: Vec::with_capacity(ni),
@@ -162,10 +165,14 @@ pub fn build_loft(sections: &[LoftSection<'_>], opts: LoftOptions) -> Result<Mes
         for _ in 0..=usize::from(s.hard_edge) {
             let row = normals.next().expect("checked side row count");
             for i in 0..=n {
-                let p = s.positions[i % n];
+                let index = i % n;
+                let p = s.positions[index];
+                let normal=row[index].normal().ok_or_else(||render_err(format!(
+                    "loft section {r} point {index} has a zero normal or nearly cancelling faces"
+                )))?;
                 mesh.vertices.push(Vertex::new(
                     p.to_array(),
-                    row[i % n].map(|x| x as f32),
+                    normal.map(|x| x as f32),
                     [i as f32 / n as f32, t],
                 ));
             }
@@ -239,13 +246,57 @@ fn dot(a: Wide, b: Wide) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn unit(p: Wide) -> Option<Wide> {
+// Newell area vector. Translate by the first vertex before taking crosses.
+// Compare area vectors directly so concentric planar lips with zero travel
+// have the same winding test as bands following a curved path.
+fn ring_area(ring: &[Vec3]) -> Wide {
+    let origin = ring[0];
+    let mut area = [0.; 3];
+    for pair in ring[1..].windows(2) {
+        let f = cross(delta(pair[0], origin), delta(pair[1], origin));
+        for k in 0..3 {
+            area[k] += f[k];
+        }
+    }
+    area
+}
+
+#[derive(Clone, Copy, Default)]
+struct NormalSum {
+    area: Wide,
+    weight: f64,
+}
+
+impl NormalSum {
+    fn add(&mut self, area: Wide, weight: f64) {
+        for (sum, v) in self.area.iter_mut().zip(area) {
+            *sum += v;
+        }
+        self.weight += weight;
+    }
+
+    fn normal(&self) -> Option<Wide> {
+        // The inputs are f32. Do not amplify a roundoff-sized residual
+        // from opposing faces. Both sides scale with squared length.
+        if max_abs(self.area) <= 1.0e-6 * self.weight {
+            return None;
+        }
+        unit(self.area)
+    }
+}
+
+fn max_abs(p: Wide) -> f64 {
     let mut scale = 0.;
     for x in p {
         if x.abs() > scale {
             scale = x.abs();
         }
     }
+    scale
+}
+
+fn unit(p: Wide) -> Option<Wide> {
+    let scale = max_abs(p);
     if scale == 0. || !scale.is_finite() {
         return None;
     }
