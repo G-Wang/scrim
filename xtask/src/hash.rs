@@ -553,6 +553,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::soft_tissue_fem_hash".to_string(),
         case_m8_soft_tissue_fem_hash(),
     );
+    cases.insert(
+        "m8::gltf_importer_hash".to_string(),
+        case_m8_gltf_importer_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -5681,6 +5685,501 @@ fn case_m8_soft_tissue_fem_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises M8.1 (`scrim-gltf`): GLB 2.0 container parsing (with unknown non-first
+/// chunk skipping), interleaved vertex strides, smooth normal generation, PBR + PNG
+/// texture decoding (`OPAQUE` alpha-strip vs. `BLEND` preservation & `Linear` maps),
+/// non-topological skin DAG + matrix->TRS decomposition + explicit IBMs, 8-influence
+/// weight compression (`compress_best_four`), `STEP`/`LINEAR`/`CUBICSPLINE` clips,
+/// `data:` base64 URI decoding, and downstream `AnimClip` -> `SkinPalette` -> LBS/DQS
+/// + `Frame::ir_hash()` parity.
+fn case_m8_gltf_importer_hash() -> u64 {
+    use scrim_anim::{LocalPose, ModelPose, SkinPalette};
+    use scrim_gltf::{GltfImportConfig, load_glb_bytes, load_gltf_bytes};
+    use scrim_render::{
+        Frame, Instance, Primitive, SkinPaletteData, TierADeformParams, Vertex,
+        skin_vertices_dqs_into, skin_vertices_into,
+    };
+
+    fn push_view(bin: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let offset = bin.len();
+        bin.extend_from_slice(bytes);
+        (offset, bytes.len())
+    }
+
+    fn f32s_le(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn u16s_le(vals: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if i + 1 < input.len() {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if i + 2 < input.len() {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
+        }
+        out
+    }
+
+    fn pack_glb(json_val: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(json_val).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(0x20);
+        }
+        let mut bin_padded = bin.to_vec();
+        while !bin_padded.len().is_multiple_of(4) {
+            bin_padded.push(0x00);
+        }
+        // Append an unknown non-first chunk ("TEST") to verify glTF 2.0 §4.4.2 skipping.
+        let extra = [0xdeu8, 0xad, 0xbe, 0xef];
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded.len() + 8 + extra.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        glb.extend_from_slice(&bin_padded);
+        glb.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x5453_4554u32.to_le_bytes()); // "TEST"
+        glb.extend_from_slice(&extra);
+        glb
+    }
+
+    let mut bin = Vec::new();
+
+    // View 0: 2x2 RGBA8 PNG (partial alpha to test OPAQUE strip vs BLEND preserve).
+    let png_bytes = scrim_ui::encode_png(
+        2,
+        2,
+        &[
+            200, 120, 60, 128, 80, 180, 240, 200, 40, 220, 100, 64, 250, 50, 150, 255,
+        ],
+    )
+    .unwrap();
+    let (v0_off, v0_len) = push_view(&mut bin, &png_bytes);
+
+    // View 1: Interleaved static quad (stride 20 = vec3 pos + vec2 uv), missing NORMAL.
+    let static_interleaved = f32s_le(&[
+        -0.5, 0.0, 0.0, 0.0, 0.0, // v0
+        0.5, 0.0, 0.0, 1.0, 0.0, // v1
+        0.5, 1.0, 0.2, 1.0, 1.0, // v2
+        -0.5, 1.0, -0.1, 0.0, 1.0, // v3
+    ]);
+    let (v1_off, v1_len) = push_view(&mut bin, &static_interleaved);
+    // View 2: Static indices (2 triangles, split across OPAQUE & BLEND primitives).
+    let (v2_off, v2_len) = push_view(&mut bin, &u16s_le(&[0, 1, 2, 0, 2, 3]));
+
+    // View 3..8: Skinned triangle with 8 influences (u8+u16 joints, norm-u8+f32 weights).
+    let (v3_off, v3_len) = push_view(
+        &mut bin,
+        &f32s_le(&[-0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.6, 0.0]),
+    );
+    let (v4_off, v4_len) = push_view(
+        &mut bin,
+        &f32s_le(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+    );
+    let (v5_off, v5_len) = push_view(&mut bin, &u16s_le(&[0, 1, 2]));
+    let (v6_off, v6_len) = push_view(&mut bin, &[0u8, 1, 2, 3, 2, 1, 0, 4, 0, 1, 2, 5]);
+    let (v7_off, v7_len) = push_view(
+        &mut bin,
+        &[102u8, 77, 51, 13, 128, 64, 38, 13, 115, 64, 38, 25],
+    );
+    let (v8_off, v8_len) = push_view(&mut bin, &u16s_le(&[4, 5, 0, 1, 3, 5, 0, 1, 3, 4, 0, 1]));
+    let (v9_off, v9_len) = push_view(
+        &mut bin,
+        &f32s_le(&[
+            0.03, 0.02, 0.0, 0.0, // v0 extra
+            0.03, 0.02, 0.0, 0.0, // v1 extra
+            0.03, 0.02, 0.0, 0.0, // v2 extra
+        ]),
+    );
+
+    // View 10: Explicit inverseBindMatrices for 6 joints in raw skin.joints order [0..6].
+    let mut ibms = Vec::with_capacity(6 * 16);
+    for j in 0..6u32 {
+        let ty = -0.2 * (j as f32) + 0.05;
+        let tx = 0.01 * (j as f32);
+        ibms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, // c0
+            0.0, 1.0, 0.0, 0.0, // c1
+            0.0, 0.0, 1.0, 0.0, // c2
+            tx, ty, 0.0, 1.0, // c3
+        ]);
+    }
+    let (v10_off, v10_len) = push_view(&mut bin, &f32s_le(&ibms));
+
+    // View 11..14: Animation times & STEP / LINEAR (hemisphere seam) / CUBICSPLINE values.
+    let (v11_off, v11_len) = push_view(&mut bin, &f32s_le(&[0.0, 0.5, 1.0]));
+    let (v12_off, v12_len) = push_view(
+        &mut bin,
+        &f32s_le(&[0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.8, 0.0]),
+    );
+    let q_neg170 = quat_from_rotation_y(-170.0_f32.to_radians());
+    let q_pos170 = quat_from_rotation_y(170.0_f32.to_radians());
+    let q_end = quat_from_rotation_y(150.0_f32.to_radians());
+    let (v13_off, v13_len) = push_view(
+        &mut bin,
+        &f32s_le(&[
+            q_neg170.x, q_neg170.y, q_neg170.z, q_neg170.w, // t=0.0
+            q_pos170.x, q_pos170.y, q_pos170.z, q_pos170.w, // t=0.5 (seam!)
+            q_end.x, q_end.y, q_end.z, q_end.w, // t=1.0
+        ]),
+    );
+    // CUBICSPLINE triples: (in_tangent, value, out_tangent) * 3 keyframes.
+    let (v14_off, v14_len) = push_view(
+        &mut bin,
+        &f32s_le(&[
+            0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.4, 0.0, 0.0, // k0
+            0.2, 0.1, 0.0, 0.5, 0.35, 0.1, 0.2, -0.1, 0.0, // k1
+            0.0, 0.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.0, 0.0, // k2
+        ]),
+    );
+
+    // Matrix-encoded node 1 ("mid"): 45 deg Y rotation + translation (0, 0.2, 0).
+    let (s45, c45) = dmath::sin_cos(45.0_f32.to_radians());
+    let mid_mat = [
+        c45, 0.0, -s45, 0.0, // c0
+        0.0, 1.0, 0.0, 0.0, // c1
+        s45, 0.0, c45, 0.0, // c2
+        0.0, 0.2, 0.0, 1.0, // c3
+    ];
+
+    let doc = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [2, 6, 7] }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": v0_off, "byteLength": v0_len },
+            { "buffer": 0, "byteOffset": v1_off, "byteLength": v1_len, "byteStride": 20 },
+            { "buffer": 0, "byteOffset": v2_off, "byteLength": v2_len },
+            { "buffer": 0, "byteOffset": v3_off, "byteLength": v3_len },
+            { "buffer": 0, "byteOffset": v4_off, "byteLength": v4_len },
+            { "buffer": 0, "byteOffset": v5_off, "byteLength": v5_len },
+            { "buffer": 0, "byteOffset": v6_off, "byteLength": v6_len },
+            { "buffer": 0, "byteOffset": v7_off, "byteLength": v7_len },
+            { "buffer": 0, "byteOffset": v8_off, "byteLength": v8_len },
+            { "buffer": 0, "byteOffset": v9_off, "byteLength": v9_len },
+            { "buffer": 0, "byteOffset": v10_off, "byteLength": v10_len },
+            { "buffer": 0, "byteOffset": v11_off, "byteLength": v11_len },
+            { "buffer": 0, "byteOffset": v12_off, "byteLength": v12_len },
+            { "buffer": 0, "byteOffset": v13_off, "byteLength": v13_len },
+            { "buffer": 0, "byteOffset": v14_off, "byteLength": v14_len }
+        ],
+        "accessors": [
+            { "bufferView": 1, "byteOffset": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+            { "bufferView": 1, "byteOffset": 12, "componentType": 5126, "count": 4, "type": "VEC2" },
+            { "bufferView": 2, "byteOffset": 0, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 2, "byteOffset": 6, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 6, "componentType": 5121, "count": 3, "type": "VEC4" },
+            { "bufferView": 7, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC4" },
+            { "bufferView": 8, "componentType": 5123, "count": 3, "type": "VEC4" },
+            { "bufferView": 9, "componentType": 5126, "count": 3, "type": "VEC4" },
+            { "bufferView": 10, "componentType": 5126, "count": 6, "type": "MAT4" },
+            { "bufferView": 11, "componentType": 5126, "count": 3, "type": "SCALAR" },
+            { "bufferView": 12, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 13, "componentType": 5126, "count": 3, "type": "VEC4" },
+            { "bufferView": 14, "componentType": 5126, "count": 9, "type": "VEC3" }
+        ],
+        "images": [{ "bufferView": 0, "mimeType": "image/png" }],
+        "textures": [{ "source": 0 }],
+        "materials": [
+            {
+                "name": "opaque_pbr",
+                "alphaMode": "OPAQUE",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 },
+                    "metallicFactor": 0.35,
+                    "roughnessFactor": 0.65,
+                    "metallicRoughnessTexture": { "index": 0 }
+                },
+                "normalTexture": { "index": 0, "scale": 1.25 }
+            },
+            {
+                "name": "blend_pbr",
+                "alphaMode": "BLEND",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.9, 0.8, 0.7, 0.6],
+                    "baseColorTexture": { "index": 0 }
+                }
+            }
+        ],
+        "meshes": [
+            {
+                "name": "static_quad",
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "indices": 2, "material": 0 },
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "indices": 3, "material": 1 }
+                ]
+            },
+            {
+                "name": "skinned_tri",
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": 4,
+                            "NORMAL": 5,
+                            "JOINTS_0": 7,
+                            "WEIGHTS_0": 8,
+                            "JOINTS_1": 9,
+                            "WEIGHTS_1": 10
+                        },
+                        "indices": 6,
+                        "material": 0
+                    }
+                ]
+            }
+        ],
+        "nodes": [
+            { "name": "leaf", "translation": [0.0, 0.2, 0.0] },
+            { "name": "mid", "matrix": mid_mat, "children": [0] },
+            { "name": "root", "children": [1, 3, 4, 5] },
+            { "name": "branch", "translation": [0.15, 0.1, 0.0] },
+            { "name": "branch", "translation": [-0.15, 0.1, 0.0] },
+            { "name": "", "translation": [0.0, 0.1, 0.15] },
+            { "name": "static_holder", "mesh": 0 },
+            { "name": "skinned_holder", "mesh": 1, "skin": 0 }
+        ],
+        "skins": [
+            {
+                "name": "rig",
+                "skeleton": 2,
+                "joints": [0, 1, 2, 3, 4, 5],
+                "inverseBindMatrices": 11
+            }
+        ],
+        "animations": [
+            {
+                "name": "demo_clip",
+                "samplers": [
+                    { "input": 12, "output": 13, "interpolation": "STEP" },
+                    { "input": 12, "output": 14, "interpolation": "LINEAR" },
+                    { "input": 12, "output": 15, "interpolation": "CUBICSPLINE" }
+                ],
+                "channels": [
+                    { "sampler": 0, "target": { "node": 2, "path": "translation" } },
+                    { "sampler": 1, "target": { "node": 1, "path": "rotation" } },
+                    { "sampler": 2, "target": { "node": 0, "path": "translation" } }
+                ]
+            }
+        ]
+    });
+
+    let glb = pack_glb(&doc, &bin);
+    let asset = load_glb_bytes(&glb, &GltfImportConfig::default()).unwrap();
+
+    let mut h = Fnv1a64::new();
+
+    // Hash nodes.
+    h.write_u64(asset.nodes.len() as u64);
+    for n in &asset.nodes {
+        h.write_str(&n.name);
+        h.write_u64(n.parent.map_or(u64::MAX, |p| p as u64));
+        for v in n.translation {
+            h.write_f32(v);
+        }
+        for v in n.rotation_xyzw {
+            h.write_f32(v);
+        }
+        for v in n.scale {
+            h.write_f32(v);
+        }
+    }
+
+    // Hash skin topology, IBMs, and skeleton bones.
+    assert_eq!(asset.skins.len(), 1);
+    let skin = &asset.skins[0];
+    for &jn in &skin.joint_nodes {
+        h.write_u64(jn as u64);
+    }
+    for &b in &skin.gltf_joint_to_bone {
+        h.write_u64(u64::from(b));
+    }
+    for m in &skin.inverse_bind_mats {
+        for &v in m {
+            h.write_f32(v);
+        }
+    }
+    for bone in skin.skeleton.bones() {
+        h.write_str(&bone.name);
+        h.write_u64(bone.parent.map_or(u64::MAX, u64::from));
+    }
+
+    // Hash decoded textures (including OPAQUE alpha-strip vs BLEND preservation).
+    h.write_u64(asset.textures.len() as u64);
+    for (&key, tex) in &asset.textures {
+        h.write_u64(key);
+        h.write_u32(tex.width());
+        h.write_u32(tex.height());
+        h.write_bytes(tex.rgba());
+    }
+
+    // Hash primitives, skin influences, and Frame::ir_hash() round-trip.
+    let mut frame = Frame {
+        textures: asset.textures.clone(),
+        ..Frame::default()
+    };
+    for (idx, prim) in asset.primitives.iter().enumerate() {
+        h.write_str(&prim.name);
+        for v in &prim.mesh.vertices {
+            for x in v.position {
+                h.write_f32(x);
+            }
+            for x in v.normal {
+                h.write_f32(x);
+            }
+            for x in v.uv {
+                h.write_f32(x);
+            }
+        }
+        for &ix in &prim.mesh.indices {
+            h.write_u32(ix);
+        }
+        if let Some(infs) = &prim.skin_influences {
+            for inf in infs.influences() {
+                for j in inf.joints {
+                    h.write_u64(u64::from(j));
+                }
+                for w in inf.weights {
+                    h.write_f32(w);
+                }
+            }
+            frame
+                .skin_influences
+                .insert(prim.name.clone(), infs.clone());
+        }
+        frame
+            .custom_meshes
+            .insert(prim.name.clone(), prim.mesh.clone());
+        let mut inst = Instance::new(
+            (idx + 1) as u64,
+            prim.name.clone(),
+            Primitive::Custom(prim.name.clone()),
+            Vec3::new(idx as f32, 0.0, 0.0),
+            prim.material,
+        );
+        if prim.skin_influences.is_some() {
+            inst = inst.with_skin_palette(1);
+        }
+        frame.instances.push(inst);
+    }
+
+    // Sample clip across 5 times, run FK -> SkinPalette -> LBS & DQS skinning!
+    assert_eq!(asset.clips.len(), 1);
+    let clip = &asset.clips[0];
+    let skinned_prim = asset
+        .primitives
+        .iter()
+        .find(|p| p.skin_influences.is_some())
+        .unwrap();
+    let skinned_infs = skinned_prim.skin_influences.as_ref().unwrap().influences();
+    let mut local = LocalPose::default();
+    let mut model = ModelPose::default();
+    let mut palette = SkinPalette::default();
+    let mut out_lbs = vec![Vertex::new([0.0; 3], [0.0, 1.0, 0.0], [0.0; 2]); 3];
+    let mut out_dqs = out_lbs.clone();
+    let mut final_palette_mats = Vec::new();
+    for &t in &[0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        clip.sample_into(&skin.skeleton, t, false, &mut local);
+        skin.skeleton.eval_model_pose(&local, &mut model);
+        skin.skeleton.eval_skin_palette(&model, &mut palette);
+        skin_vertices_into(
+            &skinned_prim.mesh.vertices,
+            skinned_infs,
+            &palette.matrices,
+            &mut out_lbs,
+        )
+        .unwrap();
+        skin_vertices_dqs_into(
+            &skinned_prim.mesh.vertices,
+            skinned_infs,
+            &palette.matrices,
+            &TierADeformParams::default(),
+            &mut out_dqs,
+        )
+        .unwrap();
+        for v in out_lbs.iter().chain(out_dqs.iter()) {
+            for x in v.position {
+                h.write_f32(x);
+            }
+            for x in v.normal {
+                h.write_f32(x);
+            }
+        }
+        final_palette_mats = palette.matrices.clone();
+    }
+    frame
+        .skin_palettes
+        .insert(1, SkinPaletteData::new(final_palette_mats).unwrap());
+    frame.validate().unwrap();
+    h.write_str(&frame.ir_hash().unwrap());
+
+    // Also cover `data:` base64 URI decoding via `load_gltf_bytes`.
+    let tri_bin = f32s_le(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let data_uri = format!(
+        "data:application/octet-stream;base64,{}",
+        encode_b64(&tri_bin)
+    );
+    let gltf_json = serde_json::to_vec(&json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "uri": data_uri, "byteLength": tri_bin.len() }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": tri_bin.len() }],
+        "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+    }))
+    .unwrap();
+    let b64_asset =
+        load_gltf_bytes(&gltf_json, &BTreeMap::new(), &GltfImportConfig::default()).unwrap();
+    for v in &b64_asset.primitives[0].mesh.vertices {
+        for x in v.position {
+            h.write_f32(x);
+        }
+        for x in v.normal {
+            h.write_f32(x);
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -5986,7 +6485,11 @@ mod tests {
             report.cases.get("m8::soft_tissue_fem_hash"),
             Some(&0xce3a_7c9f_99b2_c165)
         );
-        assert_eq!(report.aggregate_hash, 0xdfcc_c70d_e312_0471);
+        assert_eq!(
+            report.cases.get("m8::gltf_importer_hash"),
+            Some(&0xb2d6_9a31_c41c_34f7)
+        );
+        assert_eq!(report.aggregate_hash, 0xe1d0_7976_476d_f54a);
     }
 
     #[test]

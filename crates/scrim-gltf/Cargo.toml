@@ -1,0 +1,31 @@
+[package]
+name = "scrim-gltf"
+description = "Clean-room, deterministic glTF 2.0 / GLB static, skinned mesh, PBR material, skeleton, and animation importer for Scrim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["anim", "render"]
+anim = ["dep:scrim-anim"]
+render = ["dep:scrim-render", "dep:png"]
+
+# Pure deterministic asset importer: zero GPU, windowing, or network dependencies; wasm32-clean.
+[dependencies]
+png = { version = "0.18", optional = true }
+scrim-anim = { version = "0.1.0-alpha.1", path = "../scrim-anim", optional = true }
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+scrim-render = { version = "0.1.0-alpha.1", path = "../scrim-render", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "gltf_import"
+required-features = ["anim", "render"]

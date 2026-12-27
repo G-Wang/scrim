@@ -97,6 +97,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),
     (
+        "E-ASSET",
+        "Deterministic asset import validation error: invalid glTF/GLB container, schema, buffer bounds, URI/path traversal, codec, skin, or animation data",
+    ),
+    (
         "E-IP-CHECK",
         "Clean-room / IP scanner detected forbidden reference tokens, markers, or symlinks",
     ),
