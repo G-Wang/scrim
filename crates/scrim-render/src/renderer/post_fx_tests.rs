@@ -50,7 +50,7 @@ fn host_device(
     (device, queue, renderer)
 }
 
-fn make_target(
+pub(super) fn make_target(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     width: u32,
@@ -177,6 +177,7 @@ fn dark_studio_frame(instances: Vec<Instance>) -> Frame {
             color: [1.0, 1.0, 1.0],
             intensity: 0.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances,
         ..Frame::default()

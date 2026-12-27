@@ -213,6 +213,7 @@ fn sss_terminator_warms_skin_and_grazing_fuzz_brightens_rim() {
             color: [1.0, 1.0, 1.0],
             intensity: 3.5,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![Instance::new(
             1,
@@ -308,6 +309,7 @@ fn micro_detail_perturbs_closeup_and_widens_distant_roughness() {
             color: [1.0, 1.0, 1.0],
             intensity: 3.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![Instance::new(
             1,
@@ -353,6 +355,7 @@ fn micro_detail_perturbs_closeup_and_widens_distant_roughness() {
             color: [1.0, 1.0, 1.0],
             intensity: 8.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![Instance::new(
             1,
@@ -406,6 +409,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(
@@ -489,6 +493,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             color: [1.0, 1.0, 1.0],
             intensity: 0.2,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(
@@ -544,6 +549,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             color: [1.0, 1.0, 1.0],
             intensity: 2.5,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             // Sharp focused foreground green block at z = +2.0 (view_z = 2.0 m).
@@ -665,6 +671,7 @@ fn hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa() {
             color: [1.0, 1.0, 1.0],
             intensity: 0.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(
@@ -762,6 +769,7 @@ fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(
@@ -833,6 +841,7 @@ fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
             color: [1.0, 1.0, 1.0],
             intensity: 1.5,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             // Small shadow-bounds anchor keeps light-space projection finite while huge_wall sits at view_z~4e21.
@@ -916,6 +925,7 @@ fn pass1_regressions_border_normal_large_scale_camera_and_dof_blur_r_aa_gate() {
             color: [1.0, 1.0, 1.0],
             intensity: 2.0,
             casts_shadow: false,
+            shadow_bounds: None,
         },
         instances: vec![
             Instance::new(

@@ -237,6 +237,7 @@ fn build_sleeve_scene(
             color: [1.0, 0.96, 0.9],
             intensity: 3.0,
             casts_shadow: true,
+            shadow_bounds: None,
         },
         environment: Environment::default(),
         post_fx,
@@ -389,6 +390,7 @@ fn gpu_skinned_alpha_cutout_shadow_matches_cpu() {
                 color: [1.0, 1.0, 1.0],
                 intensity: 3.2,
                 casts_shadow: true,
+                shadow_bounds: None,
             },
             ..Default::default()
         };

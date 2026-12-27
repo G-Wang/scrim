@@ -1092,8 +1092,16 @@ impl Renderer {
         }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
-        // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
-        let shadow_aabb = shadow_caster_aabb(frame, instances)?;
+        let shadow_aabb = match frame.sun.shadow_bounds {
+            Some(bounds) => {
+                // Automatic fitting also checks world-space transforms. Keep that
+                // guard for custom geometry and extreme transforms, independently
+                // of the projection. Ordinary primitives need no corner scan.
+                frame.bounds_for(instances, needs_world_overflow_check)?;
+                bounds
+            }
+            None => shadow_caster_aabb(frame, instances)?,
+        };
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let max_storage = self.device.limits().max_storage_buffer_binding_size;
@@ -1978,6 +1986,20 @@ fn upload_mesh(
     })
 }
 
+fn needs_world_overflow_check(inst: &Instance) -> bool {
+    // All built-in bounds are symmetric. When the extents, scales and
+    // translation are <= 1e18, a TRS coordinate sums at most three rotated
+    // products on the order of 1e36, safely below f32::MAX. Otherwise check
+    // actual corners. Custom meshes may also have a posed vertex range.
+    let Some(local) = crate::mesh::primitive_local_aabb(&inst.mesh) else {
+        return true;
+    };
+    let limit = Vec3::splat(1.0e18);
+    !(inst.scale.cmple(limit).all()
+        && inst.position.abs().cmple(limit).all()
+        && local.max.cmple(limit).all())
+}
+
 fn shadow_caster_aabb(frame: &Frame, instances: &[Instance]) -> Result<Aabb, Error> {
     let bounds = frame.bounds_for(instances, |i| {
         i.cast_shadow && !texture::translucent(frame, &i.material)
@@ -1989,17 +2011,9 @@ fn shadow_caster_aabb(frame: &Frame, instances: &[Instance]) -> Result<Aabb, Err
 }
 
 fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Error> {
-    let center = (bounds.min + bounds.max) * 0.5;
-    let half_diag = ((bounds.max - bounds.min) * 0.5).length();
-    if !center.x.is_finite()
-        || !center.y.is_finite()
-        || !center.z.is_finite()
-        || !half_diag.is_finite()
-    {
-        return Err(render_err(
-            "shadow caster scene bounds overflowed to non-finite coordinates",
-        ));
-    }
+    let (center, half_diag) = bounds.center_and_half_diagonal().ok_or_else(|| {
+        render_err("shadow caster scene bounds overflowed to non-finite coordinates")
+    })?;
     let radius = dmath::clamp(half_diag * 1.15, 4.0, 120.0);
 
     let to_sun = -sun_direction.normalize();
@@ -2150,6 +2164,8 @@ fn compute_frame_rendering_telemetry(
 
 #[cfg(test)]
 mod presentation_tests;
+#[cfg(test)]
+mod shadow_bounds_tests;
 
 #[cfg(test)]
 mod tests {
