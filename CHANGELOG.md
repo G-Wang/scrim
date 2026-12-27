@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Nested Reflected Struct Telemetry Channels (`scrim-core`, closes #76):**
+  - Added static `Field::subfields()` and `FieldInfo::subfields` (forwarded through `[T; N]`, `Vec<T>`, and `Option<T>`, safe on self-referential reflected structs with zero schema/hash drift) and bounded nested path resolution (`MAX_CHANNEL_DEPTH = 32`) in `Channel::resolve`, supporting nested scalar/bool/enum/vector-element leaves (`field_state.avatar.hp`, `field_state.party[0].hp`, `unit[*].avatar.pos`, `hit_event.detail.damage`) across `Recording`, `Watching`, `Expecting`, and `Checking` (`no_stall`), preserving exact `i128` 64-bit integer precision and keeping shrunk-list / `Option::None` samples as `NaN`/`null` distinct from `0`.
 - `scrim-render` supports fixed directional shadow coverage with `DirectionalLight::with_shadow_bounds`. Old JSON and hashes keep automatic fitting. Add `shadow_bounds: None` to exhaustive Rust light literals.
 - **Visual QA Telemetry & Connected-Component Diff Region (`scrim-render`, `scrim`, closes #51):**
   - Added `FrameRenderingTelemetry`, `Renderer::hdr_fallback_reason`, and `Renderer::frame_rendering_telemetry` (emitting per-frame `"rendering"` active-path & fallback telemetry in `scrim clip` JSON: `backend`, `hdr_active`, `hdr_fallback_reason`, `bloom`, `contact_ao`, `ssgi`, `dof`, `spatial_aa`, `dither`, `sss_lut`, `shadows` matching live GPU pass/shader guards 1:1).

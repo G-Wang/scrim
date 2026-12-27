@@ -126,13 +126,23 @@ impl std::fmt::Display for ExactNum {
     }
 }
 
+/// Maximum number of nested field/index steps inside a [`Channel`] path after
+/// the top-level reflected field (e.g. `field_state.party[0].pos[1]` has 3 steps).
+pub const MAX_CHANNEL_DEPTH: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathStep {
+    Field(String),
+    Index(usize),
+}
+
 /// A numeric, boolean, enum, or vector-element channel resolved against a
 /// [`World`]'s reflected schema (or a `derived.<name>` telemetry stream).
 #[derive(Clone, Debug)]
 pub struct Channel {
     pub path: String,
     base: String,
-    elem: Option<usize>,
+    steps: Vec<PathStep>,
     /// True when sampling `[*]` across a component or event store (or `derived.*`).
     all: bool,
     /// True when reading a whole vector/array/list field without an element index.
@@ -156,7 +166,20 @@ enum Shape {
     Other,
 }
 
+fn unwrap_option(mut ty: &str) -> &str {
+    let mut hops = 0usize;
+    while hops < MAX_CHANNEL_DEPTH {
+        let Some(inner) = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>')) else {
+            break;
+        };
+        ty = inner;
+        hops += 1;
+    }
+    ty
+}
+
 fn shape(ty: &str) -> Shape {
+    let ty = unwrap_option(ty);
     let inner = |p: &str| ty.strip_prefix(p).and_then(|t| t.strip_suffix('>'));
     match ty {
         "f32" | "f64" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
@@ -174,9 +197,6 @@ fn shape(ty: &str) -> Shape {
         "UVec3" => Shape::List(Some(3), "u32".into()),
         t if t.starts_with("enum ") => Shape::Enum,
         _ => {
-            if let Some(t) = inner("Option<") {
-                return shape(t);
-            }
             if let Some(t) = inner("Vec<") {
                 return Shape::List(None, t.into());
             }
@@ -204,6 +224,90 @@ fn parse_canonical_index(s: &str) -> Option<usize> {
     s.parse().ok()
 }
 
+fn parse_field_tail<'a>(path: &str, tail: &'a str) -> Result<(&'a str, Vec<PathStep>), Error> {
+    if tail.is_empty() {
+        return Err(Error::path(format!(
+            "{path}: trailing `.` with empty field name"
+        )));
+    }
+    let mut first_field: Option<&'a str> = None;
+    let mut steps = Vec::new();
+    for seg in tail.split('.') {
+        if seg.is_empty() {
+            return Err(Error::path(format!(
+                "{path}: empty field segment in channel path"
+            )));
+        }
+        let (name, bracket_rest) = match seg.split_once('[') {
+            Some((n, r)) => (n, Some(r)),
+            None => {
+                if seg.contains(']') {
+                    return Err(Error::path(format!(
+                        "{path}: unexpected `]` in segment `{seg}`"
+                    )));
+                }
+                (seg, None)
+            }
+        };
+        if name.is_empty() {
+            return Err(Error::path(format!(
+                "{path}: missing field name before `[` in segment `{seg}`"
+            )));
+        }
+        if name.contains(']') {
+            return Err(Error::path(format!(
+                "{path}: unexpected `]` in segment `{seg}`"
+            )));
+        }
+        if first_field.is_none() {
+            first_field = Some(name);
+        } else {
+            if steps.len() >= MAX_CHANNEL_DEPTH {
+                return Err(Error::path(format!(
+                    "{path}: channel path exceeds maximum nesting depth {MAX_CHANNEL_DEPTH} at `{seg}` (use `derived.<name>` via `ctx.derive(...)`)"
+                )));
+            }
+            steps.push(PathStep::Field(name.to_string()));
+        }
+        if let Some(mut rest) = bracket_rest {
+            loop {
+                let Some((idx_str, after)) = rest.split_once(']') else {
+                    return Err(Error::path(format!(
+                        "{path}: invalid element index in `{seg}` (unclosed `[`)"
+                    )));
+                };
+                if idx_str == "*" {
+                    return Err(Error::path(format!(
+                        "{path}: wildcard `[*]` in nested segment `{seg}` is unsupported; pick a concrete index such as `{name}[0]` or use `derived.<name>` via `ctx.derive(...)`"
+                    )));
+                }
+                let k = parse_canonical_index(idx_str).ok_or_else(|| {
+                    Error::path(format!(
+                        "{path}: invalid element index `{idx_str}` in `{seg}`"
+                    ))
+                })?;
+                if steps.len() >= MAX_CHANNEL_DEPTH {
+                    return Err(Error::path(format!(
+                        "{path}: channel path exceeds maximum nesting depth {MAX_CHANNEL_DEPTH} at `{seg}` (use `derived.<name>` via `ctx.derive(...)`)"
+                    )));
+                }
+                steps.push(PathStep::Index(k));
+                if after.is_empty() {
+                    break;
+                }
+                let Some(next) = after.strip_prefix('[') else {
+                    return Err(Error::path(format!(
+                        "{path}: unexpected `{after}` after `]` in segment `{seg}`"
+                    )));
+                };
+                rest = next;
+            }
+        }
+    }
+    let first = first_field.ok_or_else(|| Error::path(format!("{path}: missing field name")))?;
+    Ok((first, steps))
+}
+
 impl Channel {
     /// Resolves scalar channel `path` against `world`'s registered schema.
     pub fn resolve(world: &World, path: &str) -> Result<Self, Error> {
@@ -222,7 +326,7 @@ impl Channel {
             return Ok(Self {
                 path: path.into(),
                 base: path.into(),
-                elem: None,
+                steps: Vec::new(),
                 all: true,
                 whole: false,
                 is_bool: false,
@@ -232,19 +336,15 @@ impl Channel {
             });
         }
 
-        // A trailing `[k]` after a field name selects one element of a vector/array/list.
-        let (base, elem) = match path.rsplit_once('[') {
-            Some((b, k)) if b.contains('.') && !b.ends_with(']') => {
-                let k: usize = k
-                    .strip_suffix(']')
-                    .and_then(parse_canonical_index)
-                    .ok_or_else(|| Error::path(format!("{path}: invalid element index")))?;
-                (b, Some(k))
+        let (base, steps) = match path.split_once('.') {
+            Some((head, tail)) => {
+                let (first_field, steps) = parse_field_tail(path, tail)?;
+                (format!("{head}.{first_field}"), steps)
             }
-            _ => (path, None),
+            None => (path.to_string(), Vec::new()),
         };
 
-        let (i, sel, field) = world.parse(base)?;
+        let (i, sel, field) = world.parse(&base)?;
         let info = &world.info()[i];
         let names: Vec<&str> = info.fields.iter().map(|f| f.name).collect();
         let Some(field) = field else {
@@ -254,7 +354,7 @@ impl Channel {
                 info.kind.name()
             )));
         };
-        let f = info
+        let top_field = info
             .fields
             .iter()
             .find(|f| f.name == field)
@@ -264,34 +364,107 @@ impl Channel {
                     info.name
                 ))
             })?;
-        let ty = (f.ty)();
+
+        // Walk nested field and index steps through reflected subfield metadata.
+        let mut cur_field = top_field;
+        let mut cur_ty = (top_field.ty)();
+        let mut cur_label = field.to_string();
+
+        // Helper: unwinds nested list layers (`Vec<Vec<T>>` -> `[0][0]`, `Vec3` -> `[0]`)
+        // so error hints always suggest a valid resolvable path.
+        let list_index_hint = |ty: &str| -> (String, Shape) {
+            let mut brackets = String::new();
+            let mut inner_ty = ty.to_string();
+            for _ in 0..MAX_CHANNEL_DEPTH {
+                match shape(&inner_ty) {
+                    Shape::List(_, elem) => {
+                        brackets.push_str("[0]");
+                        inner_ty = elem;
+                    }
+                    other => return (brackets, other),
+                }
+            }
+            (brackets, Shape::Other)
+        };
+
+        for step in &steps {
+            match step {
+                PathStep::Index(k) => match shape(&cur_ty) {
+                    Shape::List(Some(n), _) if *k >= n => {
+                        return Err(Error::path(format!(
+                            "{path}: element index {k} out of range for `{cur_label}` (`{cur_ty}`, length {n})"
+                        )));
+                    }
+                    Shape::List(_, elem_ty) => {
+                        cur_ty = elem_ty;
+                        cur_label.push_str(&format!("[{k}]"));
+                    }
+                    _ => {
+                        return Err(Error::path(format!(
+                            "{path}: `{cur_label}` is `{cur_ty}`, not a vector or list: drop the element index (or use `derived.<name>` via `ctx.derive(...)`)"
+                        )));
+                    }
+                },
+                PathStep::Field(sub) => {
+                    if matches!(shape(&cur_ty), Shape::List(_, _)) {
+                        let (brackets, _) = list_index_hint(&cur_ty);
+                        let subs = (cur_field.subfields)();
+                        if let Some(first_sub) = subs.first() {
+                            let hint_field = if subs.iter().any(|sf| sf.name == sub) {
+                                sub.as_str()
+                            } else {
+                                first_sub.name
+                            };
+                            return Err(Error::path(format!(
+                                "{path}: `{cur_label}` is `{cur_ty}`: index an element first such as `{cur_label}{brackets}.{hint_field}` (or use `derived.<name>` via `ctx.derive(...)`)"
+                            )));
+                        }
+                        return Err(Error::path(format!(
+                            "{path}: `{cur_label}` is `{cur_ty}` (no subfield `{sub}`): index an element such as `{cur_label}{brackets}` (or use `derived.<name>` via `ctx.derive(...)`)"
+                        )));
+                    }
+                    let subs = (cur_field.subfields)();
+                    if subs.is_empty() {
+                        return Err(Error::path(format!(
+                            "{path}: `{cur_label}` is `{cur_ty}`, which has no reflected subfield `{sub}` (use `derived.<name>` via `ctx.derive(...)`)"
+                        )));
+                    }
+                    let sf = subs.iter().find(|sf| sf.name == sub).ok_or_else(|| {
+                        let sub_names: Vec<&str> = subs.iter().map(|sf| sf.name).collect();
+                        Error::path(format!(
+                            "{path}: `{cur_label}` (`{cur_ty}`) has no field `{sub}`; fields: {sub_names:?}"
+                        ))
+                    })?;
+                    cur_field = sf;
+                    cur_ty = (sf.ty)();
+                    cur_label.push('.');
+                    cur_label.push_str(sub);
+                }
+            }
+        }
+
         let mut is_whole = false;
         let is_bool;
         let is_enum;
-        let not_number = |what: &str| {
+        let not_number = |label: &str, what: &str| {
             Error::path(format!(
-                "{path}: `{field}` is `{what}`, not numeric (a channel reads numbers, bools, enums, or a vector element `{field}[k]`)"
+                "{path}: `{label}` is `{what}`, not numeric (a channel reads numbers, bools, enums, or a vector element `{label}[k]`; for custom values use `derived.<name>` via `ctx.derive(...)`)"
             ))
         };
-        match (shape(&ty), elem) {
-            (Shape::Number, None) => {
+        match shape(&cur_ty) {
+            Shape::Number => {
                 is_bool = false;
                 is_enum = false;
             }
-            (Shape::Bool, None) => {
+            Shape::Bool => {
                 is_bool = true;
                 is_enum = false;
             }
-            (Shape::Enum, None) => {
+            Shape::Enum => {
                 is_bool = false;
                 is_enum = true;
             }
-            (Shape::Number | Shape::Bool | Shape::Enum, Some(_)) => {
-                return Err(Error::path(format!(
-                    "{path}: `{field}` is `{ty}`, not a vector: drop the element index"
-                )));
-            }
-            (Shape::List(n, of), k) => {
+            Shape::List(_, of) => {
                 match shape(&of) {
                     Shape::Number => {
                         is_bool = false;
@@ -305,51 +478,78 @@ impl Channel {
                         is_bool = false;
                         is_enum = true;
                     }
-                    _ => return Err(not_number(&ty)),
+                    _ => {
+                        let (brackets, leaf_shape) = list_index_hint(&cur_ty);
+                        let subs = (cur_field.subfields)();
+                        if matches!(leaf_shape, Shape::Number | Shape::Bool | Shape::Enum) {
+                            return Err(Error::path(format!(
+                                "{path}: `{cur_label}` is `{cur_ty}`: pick an element such as `{path}{brackets}` (or use `derived.<name>` via `ctx.derive(...)`)"
+                            )));
+                        }
+                        if let Some(first_sub) = subs.first() {
+                            return Err(Error::path(format!(
+                                "{path}: `{cur_label}` is `{cur_ty}`, not numeric: pick an element and field such as `{path}{brackets}.{}` (or use `derived.<name>` via `ctx.derive(...)`)",
+                                first_sub.name
+                            )));
+                        }
+                        return Err(not_number(&cur_label, &cur_ty));
+                    }
                 }
-                match (k, n) {
-                    (None, _) if whole => is_whole = true,
-                    (None, _) => {
-                        return Err(Error::path(format!(
-                            "{path}: `{field}` is `{ty}`: pick an element such as `{path}[0]`"
-                        )));
-                    }
-                    (Some(k), Some(n)) if k >= n => {
-                        return Err(Error::path(format!(
-                            "{path}: element index {k} out of range for `{ty}` (length {n})"
-                        )));
-                    }
-                    _ => {}
+                if whole {
+                    is_whole = true;
+                } else {
+                    return Err(Error::path(format!(
+                        "{path}: `{cur_label}` is `{cur_ty}`: pick an element such as `{path}[0]`"
+                    )));
                 }
             }
-            (Shape::Other, _) => return Err(not_number(&ty)),
+            Shape::Other => {
+                let subs = (cur_field.subfields)();
+                if !subs.is_empty() {
+                    let sub_names: Vec<&str> = subs.iter().map(|sf| sf.name).collect();
+                    return Err(Error::path(format!(
+                        "{path}: `{cur_label}` is `{cur_ty}`, not numeric: name one of its fields {sub_names:?} (or use `derived.<name>` via `ctx.derive(...)`)"
+                    )));
+                }
+                return Err(not_number(&cur_label, &cur_ty));
+            }
         }
 
         let all = matches!(sel, Sel::All) && matches!(info.kind, Kind::Component | Kind::Event);
         let event_store = (info.kind == Kind::Event).then(|| (i, field.to_string()));
         Ok(Self {
             path: path.into(),
-            base: base.into(),
-            elem,
+            base,
+            steps,
             all,
             whole: is_whole,
             is_bool,
             is_enum,
             event_store,
-            variants: (f.variants)(),
+            variants: if is_enum { (cur_field.variants)() } else { &[] },
         })
     }
 
-    /// Underlying world path without any trailing element selector (`[k]`).
+    /// Underlying top-level world path (`<store>[<sel>].<top_field>`) before nested steps.
     #[inline]
     pub(crate) fn base(&self) -> &str {
         &self.base
     }
 
-    /// Optional trailing vector/array element index (`[k]`).
-    #[inline]
-    pub(crate) fn elem(&self) -> Option<usize> {
-        self.elem
+    /// Walks this channel's nested field/index steps from a top-level field JSON value,
+    /// returning `&Value::Null` when an `Option` is `None` or a dynamic list index is
+    /// out of bounds (kept distinct from `0`).
+    pub(crate) fn navigate<'a>(&self, mut x: &'a Value) -> &'a Value {
+        for step in &self.steps {
+            x = match (step, x) {
+                (PathStep::Field(name), Value::Object(map)) => {
+                    map.get(name).unwrap_or(&Value::Null)
+                }
+                (PathStep::Index(k), Value::Array(arr)) => arr.get(*k).unwrap_or(&Value::Null),
+                _ => &Value::Null,
+            };
+        }
+        x
     }
 
     /// True when this channel reads an event store.
@@ -370,11 +570,7 @@ impl Channel {
         self.path.strip_prefix("derived.")
     }
 
-    fn extract_exact(&self, x: &Value) -> ExactNum {
-        let x = match self.elem {
-            Some(k) => x.get(k).unwrap_or(&Value::Null),
-            None => x,
-        };
+    fn leaf_to_exact(&self, x: &Value) -> ExactNum {
         match x {
             Value::Number(n) => {
                 if let Some(u) = n.as_u64() {
@@ -395,6 +591,10 @@ impl Channel {
         }
     }
 
+    fn extract_exact(&self, x: &Value) -> ExactNum {
+        self.leaf_to_exact(self.navigate(x))
+    }
+
     /// Samples current channel values with full `f64` / `i64` / `u64` precision.
     pub(crate) fn sample_exact(
         &self,
@@ -412,12 +612,20 @@ impl Channel {
                 .unwrap_or_default());
         }
         let v = world.get(&self.base)?;
-        Ok(match &v {
-            Value::Array(a) if self.all || self.whole => {
-                a.iter().map(|x| self.extract_exact(x)).collect()
-            }
-            x => vec![self.extract_exact(x)],
-        })
+        if self.all {
+            return Ok(match &v {
+                Value::Array(a) => a.iter().map(|x| self.extract_exact(x)).collect(),
+                x => vec![self.extract_exact(x)],
+            });
+        }
+        let leaf = self.navigate(&v);
+        if self.whole {
+            return Ok(match leaf {
+                Value::Array(a) => a.iter().map(|el| self.leaf_to_exact(el)).collect(),
+                other => vec![self.leaf_to_exact(other)],
+            });
+        }
+        Ok(vec![self.leaf_to_exact(leaf)])
     }
 
     /// Samples this channel against a [`Sim`] with full numeric precision,
