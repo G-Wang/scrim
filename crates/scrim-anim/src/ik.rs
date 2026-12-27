@@ -68,6 +68,34 @@ pub fn solve_two_bone_ik(
     weight: f32,
     max_stretch: f32,
 ) -> Result<IkSolveResult, Error> {
+    solve_point(
+        skeleton,
+        local,
+        model,
+        end_bone_idx,
+        target_model,
+        pole_model,
+        weight,
+        max_stretch,
+        1e-4,
+    )
+    .map(|(report, _)| report)
+}
+
+// Also return the unweighted, reach-clamped point. Socket refinement must
+// distinguish a reach shortfall from a deliberately partial pose blend.
+#[allow(clippy::too_many_arguments)]
+fn solve_point(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target_model: Vec3,
+    pole_model: Vec3,
+    weight: f32,
+    max_stretch: f32,
+    inset: f32,
+) -> Result<(IkSolveResult, Vec3), Error> {
     check_poses("solve_two_bone_ik", skeleton, local, model)?;
     let bones = skeleton.bones();
     if end_bone_idx >= bones.len() {
@@ -106,10 +134,13 @@ pub fn solve_two_bone_ik(
 
     let w = dmath::clamp(weight, 0.0, 1.0);
     if w <= 0.0 {
-        return Ok(IkSolveResult {
-            target_error: vec3_len(p_end - target_model),
-            stretch_error: 0.0,
-        });
+        return Ok((
+            IkSolveResult {
+                target_error: vec3_len(p_end - target_model),
+                stretch_error: 0.0,
+            },
+            p_end,
+        ));
     }
 
     let to_target = target_model - p_root;
@@ -118,15 +149,19 @@ pub fn solve_two_bone_ik(
         .or_else(|| try_normalize_vec3(p_end - p_root))
         .unwrap_or(Vec3::NEG_Y);
 
-    let min_reach = (len_a - len_b).abs() + 1e-4;
-    let max_rigid = dmath::max(min_reach, (len_a + len_b) - 1e-4);
+    let min_reach = (len_a - len_b).abs() + inset;
+    let max_rigid = dmath::max(min_reach, (len_a + len_b) - inset);
 
     let (len_a_eff, len_b_eff, reach_d, stretch_factor) =
         if max_stretch > 1.0 + 1e-6 && raw_dist > max_rigid {
             let sf = dmath::clamp(raw_dist / (len_a + len_b), 1.0, max_stretch);
             let la = len_a * sf;
             let lb = len_b * sf;
-            let d = dmath::clamp(raw_dist, min_reach, dmath::max(min_reach, (la + lb) - 1e-4));
+            let d = dmath::clamp(
+                raw_dist,
+                min_reach,
+                dmath::max(min_reach, (la + lb) - inset),
+            );
             (la, lb, d, sf)
         } else {
             let d = dmath::clamp(raw_dist, min_reach, max_rigid);
@@ -228,10 +263,13 @@ pub fn solve_two_bone_ik(
     let stretch_error =
         (vec3_len(f_mid - f_root) - len_a).abs() + (vec3_len(f_end - f_mid) - len_b).abs();
 
-    Ok(IkSolveResult {
-        target_error,
-        stretch_error,
-    })
+    Ok((
+        IkSolveResult {
+            target_error,
+            stretch_error,
+        },
+        solved_end,
+    ))
 }
 
 /// Applies a clean-room clamped yaw/pitch look-at constraint to `bone_idx`, rotating the bone

@@ -52,8 +52,11 @@ pub struct SocketIkResult {
     pub position_error: f32,
     pub angle_error_rad: f32,
     pub stretch_error: f32,
-    /// The full compensated wrist lies outside the arm's range or the
-    /// twist-constrained link cannot span the requested contact.
+    /// The target wrist at the achieved orientation lies outside the arm's
+    /// range, or the locked link cannot span the requested contact.
+    /// At partial weight this checks outer reach against the full stretch
+    /// budget and inner reach against the current, weighted lengths.
+    /// A residual from deliberately blending only partway is not a limit.
     pub reach_limited: bool,
     /// The attempted end rotation exceeded the authored twist interval.
     pub twist_limited: bool,
@@ -88,17 +91,22 @@ impl SocketIkTarget {
             ("rot_weight", self.rot_weight),
         ] {
             if !(0.0..=1.).contains(&w) {
-                return Err(anim_err(format!("{name} must be finite and in [0, 1]")));
+                return Err(anim_err(format!("{name}={w} must be finite and in [0, 1]")));
             }
         }
         if !(1.0..=1.5).contains(&self.max_stretch) {
-            return Err(anim_err("max_stretch must be in [1, 1.5]"));
+            return Err(anim_err(format!(
+                "max_stretch={} must be in [1, 1.5]",
+                self.max_stretch
+            )));
         }
         if let Some(l) = &mut self.twist_limit {
             let v = l.axis_local;
             let peak = dmath::max(v.x.abs(), dmath::max(v.y.abs(), v.z.abs()));
             if !v.is_finite() || peak == 0. {
-                return Err(anim_err("axis_local must be a finite nonzero direction"));
+                return Err(anim_err(format!(
+                    "axis_local={v:?} must be a finite nonzero direction"
+                )));
             }
             // Componentwise division also supports subnormal direction
             // vectors whose reciprocal would overflow before multiplication.
@@ -107,9 +115,10 @@ impl SocketIkTarget {
             if !(0.0..=PI).contains(&l.max_angle_rad)
                 || !(-PI..=PI).contains(&l.preferred_angle_rad)
             {
-                return Err(anim_err(
-                    "twist limit needs max_angle_rad in [0, pi] and preferred_angle_rad in [-pi, pi]",
-                ));
+                return Err(anim_err(format!(
+                    "twist limit needs max_angle_rad={} in [0, pi] and preferred_angle_rad={} in [-pi, pi]",
+                    l.max_angle_rad, l.preferred_angle_rad
+                )));
             }
         }
         Ok(self)
@@ -174,17 +183,17 @@ fn angle_error(actual: Quat, goal: Quat) -> f32 {
 // extent is an interval (the sum of a linear and a convex function).
 // If 1 is inside and max is outside, a bisection brackets the crossing
 // even when the palm offset points back up the arm.
-fn link_stretch(a: f32, lower: Vec3, palm: Vec3, distance: f32, max: f32) -> (f32, bool) {
+fn link_stretch(a: f32, lower: Vec3, palm: Vec3, distance: f32, max: f32) -> f32 {
     let extent = |s| a * s + vec3_len(lower * s + palm);
     if extent(1.) >= distance {
-        return (1., false);
+        return 1.;
     }
     if extent(max) < distance {
-        return (if extent(max) > extent(1.) { max } else { 1. }, true);
+        return if extent(max) > extent(1.) { max } else { 1. };
     }
     let (mut lo, mut hi) = (1., max);
-    // 16 halvings bound scale error by 0.5 / 65536.
-    for _ in 0..16 {
+    // 24 halvings resolve the f32 stretch interval [1, 1.5].
+    for _ in 0..24 {
         let mid = (lo + hi) * 0.5;
         if extent(mid) < distance {
             lo = mid;
@@ -192,7 +201,7 @@ fn link_stretch(a: f32, lower: Vec3, palm: Vec3, distance: f32, max: f32) -> (f3
             hi = mid;
         }
     }
-    (hi, false)
+    hi
 }
 
 /// Fit a rigid socket by rotating the original root → mid → end chain.
@@ -207,7 +216,10 @@ fn link_stretch(a: f32, lower: Vec3, palm: Vec3, distance: f32, max: f32) -> (f3
 /// The unconstrained solution subtracts the rotated socket offset before
 /// solving. When twist binds, one further point solve treats the offset
 /// and lower bone as a single rigid link. This keeps the local wrist
-/// angle fixed. Incompatible reach, pole and angle requests can leave
+/// angle fixed. If the first wrist target was clipped, recover up to
+/// the displacement caused by the clamp. A vanishing correction must
+/// not suddenly apply the entire reach deficit to the blended arm.
+/// Incompatible reach, pole and angle requests can leave
 /// contact error. The solver prioritizes contact over matching the prop
 /// orientation. Use the reported socket to place the prop. A socket
 /// almost coincident with the elbow (under 0.1 mm) has no usable second
@@ -228,15 +240,28 @@ pub fn solve_two_bone_socket_ik(
             .get(i)
             .and_then(|b| b.parent)
             .map(usize::from)
-            .ok_or_else(|| anim_err(format!("bone {i} needs a parent in a three-bone chain")))
+            .ok_or_else(|| {
+                anim_err(format!(
+                    "solve_two_bone_socket_ik: bone {i} needs a parent in a three-bone chain"
+                ))
+            })
     };
     let mid = parent(end)?;
     let root = parent(mid)?;
-    let t = target.validated()?;
+    let t = target.validated().map_err(|e| {
+        anim_err(format!(
+            "solve_two_bone_socket_ik: end bone {end}: {}",
+            e.message
+        ))
+    })?;
     for (kind, pose) in [("local", &local.bones), ("model", &model.bones)] {
         for (i, &bone) in pose.iter().enumerate() {
-            check_transform(bone)
-                .map_err(|e| anim_err(format!("{kind} bone {i}: {}", e.message)))?;
+            check_transform(bone).map_err(|e| {
+                anim_err(format!(
+                    "solve_two_bone_socket_ik: {kind} bone {i}: {}",
+                    e.message
+                ))
+            })?;
         }
     }
     let p = model.bones[root].translation;
@@ -244,7 +269,9 @@ pub fn solve_two_bone_socket_ik(
     let a = vec3_len(model.bones[mid].translation - p);
     let b = vec3_len(wrist.translation - model.bones[mid].translation);
     if a < 1e-4 || b < 1e-4 {
-        return Err(anim_err("degenerate socket IK chain lengths"));
+        return Err(anim_err(format!(
+            "solve_two_bone_socket_ik: degenerate chain lengths {a}, {b} at end bone {end}"
+        )));
     }
     let goal = t.target_model;
     let offset = wrist.scale * t.socket_local.translation;
@@ -279,7 +306,7 @@ pub fn solve_two_bone_socket_ik(
     let mut trial = local.clone();
     let mut fk = model.clone();
     let origin = goal.translation - quat_rotate_vec3(rot, offset);
-    solve_two_bone_ik(
+    let (_, projected) = solve_point(
         skeleton,
         &mut trial,
         &mut fk,
@@ -288,6 +315,7 @@ pub fn solve_two_bone_socket_ik(
         t.pole_model,
         t.pos_weight,
         t.max_stretch,
+        1e-4,
     )?;
     let relative = canon_quat(normalize4(quat_mul(
         quat_conjugate(fk.bones[mid].rotation),
@@ -306,39 +334,55 @@ pub fn solve_two_bone_socket_ik(
         let scale = fk.bones[mid].scale;
         let palm = quat_rotate_vec3(rotation, offset);
         let lower = scale * local.bones[end].translation;
-        let distance = vec3_len(goal.translation - p);
-        let (needed, short) = link_stretch(a, lower, palm, distance, t.max_stretch);
-        link_limited = short;
-        // Keep the larger of the two requirements. Apply position
-        // weight once from the input lengths, including on release.
+        // Retain the original bend and roll about the forearm. A fresh
+        // solve from bind would move a partially blended elbow even as
+        // the clamp tends to zero. The wrist is already weighted.
+        let pole = fk.bones[mid].translation;
+        let bounded = quat_rotate_vec3(fk.bones[mid].rotation, palm);
+        let tip = fk.bones[end].translation + bounded;
+        let shift = quat_rotate_vec3(rot, offset) - bounded;
+        // The point solver may have clipped the wrist. Recover lost
+        // reach as the clamp displaces the palm, without jumping by the
+        // entire reach deficit on the first constrained frame.
+        let mut lost = origin - projected;
+        let gap = vec3_len(lost);
+        let budget = vec3_len(shift);
+        if gap > budget {
+            lost *= budget / gap;
+        }
+        let corrected = tip + (shift + lost) * t.pos_weight;
+        // The corrected contact already contains the weight. Only
+        // widen the first-pass lengths enough to reach this contact.
+        let max = 1. + (t.max_stretch - 1.) * t.pos_weight;
+        let needed = link_stretch(a, lower, palm, vec3_len(corrected - p), max);
         let mut physical = trial.bones[end].translation;
-        if needed > 1. {
-            let weighted = 1. + (needed - 1.) * t.pos_weight;
-            if b * weighted > vec3_len(scale * physical) {
-                trial.bones[mid].translation = local.bones[mid].translation * weighted;
-                physical = local.bones[end].translation * weighted;
-            }
+        if needed > 1. && b * needed > vec3_len(scale * physical) {
+            trial.bones[mid].translation = local.bones[mid].translation * needed;
+            physical = local.bones[end].translation * needed;
         }
         let link = scale * physical + palm;
         let link_len = vec3_len(link);
-        if t.pos_weight == 1. {
-            let upper = vec3_len(fk.bones[root].scale * trial.bones[mid].translation);
-            link_limited |= distance < (upper - link_len).abs() + 1e-4;
-        }
-        if link_len >= 1e-4 {
-            // Carry forward the actual elbow as the bend preference.
-            // Reapplying the original pole to a different reach line
-            // would pop the elbow at the first frame of clamping.
-            let pole = fk.bones[mid].translation;
-            let tip = fk.bones[end].translation + quat_rotate_vec3(fk.bones[mid].rotation, palm);
-            let desired = fk.bones[end].translation + quat_rotate_vec3(rot, offset);
+        let upper = vec3_len(fk.bones[root].scale * trial.bones[mid].translation);
+        let distance = vec3_len(goal.translation - p);
+        let longest = dmath::max(
+            a + vec3_len(lower + palm),
+            a * t.max_stretch + vec3_len(lower * t.max_stretch + palm),
+        );
+        link_limited = distance < (upper - link_len).abs() + 1e-4 || distance > longest;
+        if link_len >= 1e-4 && corrected != tip {
             trial.bones[end].translation = link / scale;
             skeleton.eval_model_pose(&trial, &mut fk);
-
-            // Only compensate the part of the offset moved by the
-            // clamp. Do not apply the full positional target twice.
-            let corrected = tip + (desired - tip) * t.pos_weight;
-            solve_two_bone_ik(skeleton, &mut trial, &mut fk, end, corrected, pole, 1., 1.)?;
+            // An offset almost cancelling the lower bone can round
+            // below the IK minimum when evaluated in model space.
+            if vec3_len(fk.bones[end].translation - fk.bones[mid].translation) >= 1e-4 {
+                // A fixed radial inset bends an almost straight arm
+                // by several millimetres even for a sub-micron nudge.
+                // Keep it positive at a folded target (cosine denominator).
+                let inset = dmath::clamp(vec3_len(corrected - tip), 1e-8, 1e-4);
+                solve_point(
+                    skeleton, &mut trial, &mut fk, end, corrected, pole, 1., 1., inset,
+                )?;
+            }
             trial.bones[end].translation = physical;
         }
     }

@@ -430,6 +430,11 @@ fn a_scaled_wrist_keeps_the_second_hilt_contact_rigid() {
     s.eval_model_pose(&l, &mut m);
     let mut t = grip();
     let r = solve_two_bone_socket_ik(&s, &mut l, &mut m, i, &t).unwrap();
+    let mut fk = ModelPose::default();
+    s.eval_model_pose(&l, &mut fk);
+    equal_bytes(&fk.bones, &m.bones);
+    let at = Trs::compose(m.bones[i], t.socket_local);
+    assert!((at.translation.distance(t.target_model.translation) - r.position_error).abs() < 1e-6);
     assert_eq!(r.reachable_socket.scale, Vec3::ONE);
     assert!(r.position_error < 1e-5);
     assert!(
@@ -444,6 +449,7 @@ fn a_scaled_wrist_keeps_the_second_hilt_contact_rigid() {
     t.pole_model.x = 0.56;
     let j = s.bone_index("hand_l").unwrap();
     let g = solve_two_bone_socket_ik(&s, &mut l, &mut m, j, &t).unwrap();
+    check(&s, &l, &m, j, &t, &g);
     assert!(
         (g.reachable_socket
             .translation
@@ -742,4 +748,195 @@ fn a_sweep_of_two_weighted_grips_remains_finite_and_reproducible() {
             equal_bytes(&b.bones, &d.bones);
         }
     }
+}
+
+#[test]
+fn twist_can_make_a_previously_out_of_range_contact_reachable() {
+    let (s, l, m) = rig();
+    let i = s.bone_index("hand_r").unwrap();
+    let root = m.bones[i - 2].translation;
+    let mut t = grip();
+    t.socket_local.rotation = Quat::IDENTITY;
+    for (reach, stretch) in [(0.52, 1.), (0.58, 1.15)] {
+        t.target_model = Trs::from_tr(root + Vec3::Z * reach, ry(3.));
+        t.max_stretch = stretch;
+        t.twist_limit = None;
+        t.pos_weight = 1.;
+        let initial = solve_two_bone_socket_ik(&s, &mut l.clone(), &mut m.clone(), i, &t).unwrap();
+        assert!(
+            initial.reach_limited && initial.position_error > 0.01,
+            "{initial:?}"
+        );
+
+        t.twist_limit = Some(twist());
+        let mut prior = None;
+        for weight in [0.999999, 1.] {
+            t.pos_weight = weight;
+            let (mut a, mut b) = (l.clone(), m.clone());
+            let r = solve_two_bone_socket_ik(&s, &mut a, &mut b, i, &t).unwrap();
+            check(&s, &a, &b, i, &t, &r);
+            assert!(r.twist_limited && !r.reach_limited, "{r:?}");
+            assert!(r.position_error < 1e-5, "{r:?}");
+            let elbow = b.bones[i - 1].translation;
+            if let Some(last) = prior {
+                assert!(
+                    elbow.distance(last) < 1e-4,
+                    "elbow moved {}",
+                    elbow.distance(last)
+                );
+            }
+            prior = Some(elbow);
+        }
+    }
+}
+
+#[test]
+fn half_weight_twist_fit_blends_the_supporting_chain_just_once() {
+    let (s, l, m) = rig();
+    let i = s.bone_index("hand_r").unwrap();
+    let mut t = grip();
+    t.pos_weight = 0.5;
+    t.socket_local.rotation = Quat::IDENTITY;
+    t.target_model.rotation = ry(2.1);
+    let (mut start, mut model) = (l.clone(), m.clone());
+    solve_two_bone_socket_ik(&s, &mut start, &mut model, i, &t).unwrap();
+    let unbounded = Trs::compose(model.bones[i], t.socket_local).translation;
+    let (mut a, mut b) = (l.clone(), m.clone());
+    t.twist_limit = Some(twist());
+    let r = solve_two_bone_socket_ik(&s, &mut a, &mut b, i, &t).unwrap();
+    assert!(r.twist_limited);
+    check(&s, &a, &b, i, &t, &r);
+    // A reachable point is already halfway blended. The clamp moves
+    // the palm on this same pose. Only that shift needs compensation.
+    start.bones[i].rotation = a.bones[i].rotation;
+    s.eval_model_pose(&start, &mut model);
+    let limited = Trs::compose(model.bones[i], t.socket_local).translation;
+    let expected = limited + (unbounded - limited) * t.pos_weight;
+    assert!(limited.distance(unbounded) > 0.02);
+    assert!(
+        r.reachable_socket.translation.distance(expected) < 1e-5,
+        "{r:?}, expected {expected:?}"
+    );
+}
+
+#[test]
+fn partial_weight_is_continuous_as_the_twist_limit_engages() {
+    for weight in [0.2, 0.5, 0.85, 1.] {
+        let (s, l, m) = rig();
+        let i = s.bone_index("hand_r").unwrap();
+        let mut t = grip();
+        t.pos_weight = weight;
+        t.socket_local.rotation = Quat::IDENTITY;
+        t.target_model.rotation = ry(1.2);
+        let (mut free, mut full) = (l.clone(), m.clone());
+        solve_two_bone_socket_ik(&s, &mut free, &mut full, i, &t).unwrap();
+        let q = free.bones[i].rotation;
+        let angle = (2. * dmath::atan2(-q.y, q.w)).abs();
+        let mut bound = twist();
+        bound.preferred_angle_rad = 0.;
+        bound.max_angle_rad = angle - 0.0001;
+        t.twist_limit = Some(bound);
+        let (mut fixed, mut clamped) = (l, m);
+        let r = solve_two_bone_socket_ik(&s, &mut fixed, &mut clamped, i, &t).unwrap();
+        assert!(r.twist_limited);
+        let elbow = clamped.bones[i - 1]
+            .translation
+            .distance(full.bones[i - 1].translation);
+        let change = clamped.bones[i]
+            .translation
+            .distance(full.bones[i].translation);
+        assert!(
+            elbow < 0.001 && change < 0.001 && r.angle_error_rad < 0.001,
+            "weight {weight} moved elbow {elbow} and wrist {change}, {r:?}"
+        );
+    }
+}
+
+#[test]
+fn clipped_reach_does_not_snap_in_at_the_twist_boundary() {
+    for weight in [0.2, 0.5, 0.85, 1.] {
+        let (s, l, m) = rig();
+        let i = s.bone_index("hand_r").unwrap();
+        let root = m.bones[i - 2].translation;
+        let mut t = grip();
+        t.pos_weight = weight;
+        t.socket_local.rotation = Quat::IDENTITY;
+        t.target_model = Trs::from_tr(
+            root + Vec3::Z * 1.5 + quat_rotate_vec3(ry(1.2), t.socket_local.translation),
+            ry(1.2),
+        );
+        t.pole_model = root - Vec3::Y;
+        let (mut free, mut full) = (l.clone(), m.clone());
+        let before = solve_two_bone_socket_ik(&s, &mut free, &mut full, i, &t).unwrap();
+        t.twist_limit = Some(WristTwistLimit {
+            preferred_angle_rad: 0.,
+            max_angle_rad: 1.1999,
+            ..twist()
+        });
+        let (mut fixed, mut clamped) = (l, m);
+        let r = solve_two_bone_socket_ik(&s, &mut fixed, &mut clamped, i, &t).unwrap();
+        assert!(r.twist_limited && r.reach_limited);
+        let elbow = clamped.bones[i - 1]
+            .translation
+            .distance(full.bones[i - 1].translation);
+        let change = r
+            .reachable_socket
+            .translation
+            .distance(before.reachable_socket.translation);
+        assert!(
+            elbow < 0.001 && change < 0.001 && r.angle_error_rad < 0.001,
+            "weight {weight} moved elbow {elbow} and grip {change}, {r:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_twist_onset_keeps_weighted_lengths() {
+    let (s, l, m) = rig();
+    let i = s.bone_index("hand_r").unwrap();
+    let root = m.bones[i - 2].translation;
+    let mut t = grip();
+    t.pos_weight = 0.2;
+    t.max_stretch = 1.15;
+    t.socket_local = Trs::from_translation(Vec3::Y * 0.082);
+    t.target_model = Trs::from_tr(root + Vec3::Z * 0.54 + t.socket_local.translation, ry(1.2));
+    t.pole_model = root - Vec3::Y;
+    let (mut free, mut full) = (l.clone(), m.clone());
+    let before = solve_two_bone_socket_ik(&s, &mut free, &mut full, i, &t).unwrap();
+    t.twist_limit = Some(WristTwistLimit {
+        preferred_angle_rad: 0.,
+        max_angle_rad: 1.1999,
+        ..twist()
+    });
+    let (mut fixed, mut clamped) = (l, m);
+    let r = solve_two_bone_socket_ik(&s, &mut fixed, &mut clamped, i, &t).unwrap();
+    assert!(r.twist_limited);
+    assert!(
+        (r.stretch_error - before.stretch_error).abs() < 0.0001,
+        "{r:?}"
+    );
+    assert!(
+        clamped.bones[i - 1]
+            .translation
+            .distance(full.bones[i - 1].translation)
+            < 0.001
+    );
+}
+
+#[test]
+fn infinitesimal_weight_does_not_bend_a_straight_virtual_link() {
+    let (s, mut l, mut m) = rig();
+    let i = s.bone_index("hand_r").unwrap();
+    let root = m.bones[i - 2].translation;
+    let mut t = grip();
+    t.pos_weight = 1e-6;
+    t.socket_local = Trs::from_translation(Vec3::NEG_Y * 0.08);
+    t.target_model = Trs::from_tr(root + Vec3::Z * 0.4 + t.socket_local.translation, ry(1.2));
+    t.twist_limit = Some(twist());
+    t.pole_model = root - Vec3::Y;
+    let before = m.bones[i - 1].translation;
+    let r = solve_two_bone_socket_ik(&s, &mut l, &mut m, i, &t).unwrap();
+    assert!(r.twist_limited);
+    let delta = m.bones[i - 1].translation.distance(before);
+    assert!(delta < 1e-5, "elbow moved {delta}");
 }
