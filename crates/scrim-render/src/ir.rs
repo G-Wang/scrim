@@ -722,12 +722,27 @@ fn bounded_skin_palettes<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(Registry)
 }
 
+// Test-only, scoped to one influence stream (and its clones). Counting
+// across a whole operation catches accidental revalidation by consumers.
+#[cfg(all(test, feature = "gpu"))]
+#[derive(Debug, Default, Clone)]
+struct BoundsWalks(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(all(test, feature = "gpu"))]
+impl PartialEq for BoundsWalks {
+    fn eq(&self, _: &Self) -> bool {
+        true // Observations are never part of value equality.
+    }
+}
+
 /// Immutable, validated per-vertex [`SkinInfluence`] stream paired with a custom mesh key.
 ///
 /// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
 /// re-scan the influences once constructed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinInfluenceData {
+    #[cfg(all(test, feature = "gpu"))]
+    walks: BoundsWalks,
     influences: std::sync::Arc<[SkinInfluence]>,
     content_hash: [u64; 2],
 }
@@ -765,9 +780,28 @@ impl SkinInfluenceData {
             }
         }
         Ok(Self {
+            #[cfg(all(test, feature = "gpu"))]
+            walks: BoundsWalks::default(),
             influences,
             content_hash: [a.finish(), b.finish()],
         })
+    }
+
+    fn posed_bounds(&self, mesh: &MeshData, palette: &SkinPaletteData) -> Result<Aabb, Error> {
+        #[cfg(all(test, feature = "gpu"))]
+        self.walks
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        validate_and_bounds_skinned(&mesh.vertices, self.influences(), palette.matrices())
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn count_walks<T>(&self, count: &mut usize, f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = self.walks.0.load(Relaxed);
+        let result = f();
+        *count += self.walks.0.load(Relaxed) - before;
+        result
     }
 
     /// Validated per-vertex skin influences.
@@ -2341,6 +2375,137 @@ pub struct ProjectedInstance {
     pub coverage_pct: f32,
 }
 
+type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
+
+/// One validated, immutable frame and the local bounds of every referenced
+/// custom mesh in each pose. Share it across inspection, projection, hashing
+/// and rendering. Drop it before changing any part of the source frame.
+/// There is no cross-frame cache and no lookup by instance ID.
+///
+/// ```
+/// use scrim_render::{Frame, PreparedFrame};
+/// let frame = Frame::default();
+/// let prepared = PreparedFrame::prepare(&frame)?;
+/// let inspect = prepared.to_inspect_json(640, 360)?;
+/// assert_eq!(inspect["ir_hash"], prepared.ir_hash());
+/// # Ok::<(), scrim_core::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct PreparedFrame<'a> {
+    frame: &'a Frame,
+    custom_bounds: CustomBounds<'a>,
+}
+
+impl<'a> PreparedFrame<'a> {
+    /// Validate and collect local bounds once per distinct mesh/palette pair.
+    pub fn prepare(frame: &'a Frame) -> Result<Self, Error> {
+        Ok(Self {
+            frame,
+            custom_bounds: frame.validate_and_collect(true)?,
+        })
+    }
+
+    /// The exact frame used for preparation.
+    pub fn frame(&self) -> &'a Frame {
+        self.frame
+    }
+
+    /// Canonical Render IR digest. Reuses validation, including skin checks.
+    pub fn ir_hash(&self) -> String {
+        self.frame.ir_hash_validated()
+    }
+
+    /// World bounds of the entire scene, or the standard empty-scene box.
+    pub fn scene_aabb(&self) -> Result<Aabb, Error> {
+        self.instances_aabb(&self.frame.instances)
+    }
+
+    pub(crate) fn instances_aabb(&self, instances: &[Instance]) -> Result<Aabb, Error> {
+        Ok(self
+            .bounds_for(instances, |_| true)?
+            .unwrap_or_else(empty_scene_bounds))
+    }
+
+    pub(crate) fn bounds_for(
+        &self,
+        instances: &[Instance],
+        include: impl Fn(&Instance) -> bool,
+    ) -> Result<Option<Aabb>, Error> {
+        union_bounds(instances, include, |index, inst| {
+            self.instance_world_aabb(index, inst)
+        })
+    }
+
+    /// Accept an instance from the source frame or its ordered multiview subset.
+    pub(crate) fn instance_world_aabb(&self, index: usize, inst: &Instance) -> Result<Aabb, Error> {
+        let Primitive::Custom(name) = &inst.mesh else {
+            return self.frame.instance_world_aabb(inst);
+        };
+        custom_world_bounds(index, inst, self.local(index, name, inst.skin_palette)?)
+    }
+
+    fn local(&self, index: usize, name: &str, palette: Option<u64>) -> Result<Aabb, Error> {
+        self.custom_bounds
+            .get(&(name, palette))
+            .copied()
+            .ok_or_else(|| {
+                render_err(format!(
+                    "instance {index} has no prepared bounds for {name:?}"
+                ))
+            })
+    }
+
+    /// Inspect projected geometry without revalidating or reskinning the frame.
+    pub fn to_inspect_json(&self, width: u32, height: u32) -> Result<Value, Error> {
+        let projected = self.project_instances(width, height)?;
+        Ok(self
+            .frame
+            .inspect_projected(width, height, &self.ir_hash(), &projected))
+    }
+}
+
+fn empty_scene_bounds() -> Aabb {
+    Aabb {
+        min: Vec3::splat(-5.0),
+        max: Vec3::splat(5.0),
+    }
+}
+
+fn projected_world_bounds(inst: &Instance, local: Aabb) -> Result<Aabb, Error> {
+    let wb = inst.world_aabb(local);
+    if !aabb_finite(wb) {
+        return Err(render_err(format!(
+            "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
+            inst.label, inst.id
+        )));
+    }
+    Ok(wb)
+}
+
+fn custom_world_bounds(index: usize, inst: &Instance, local: Aabb) -> Result<Aabb, Error> {
+    let b = inst.world_aabb(local);
+    if !aabb_finite(b) {
+        return Err(render_err(format!(
+            "instance {index} (id {}, label {:?}) has non-finite bounds",
+            inst.id, inst.label
+        )));
+    }
+    Ok(b)
+}
+
+fn union_bounds<'a>(
+    instances: &'a [Instance],
+    include: impl Fn(&Instance) -> bool,
+    mut world: impl FnMut(usize, &'a Instance) -> Result<Aabb, Error>,
+) -> Result<Option<Aabb>, Error> {
+    let mut bounds = None::<Aabb>;
+    for (index, inst) in instances.iter().enumerate().filter(|(_, i)| include(i)) {
+        let b = world(index, inst)?;
+        bounds = Some(bounds.map_or(b, |a| a.union(b)));
+    }
+    Ok(bounds)
+}
+
 impl Frame {
     /// Creates a new [`Frame`] populated with `sim`'s current tick and elapsed
     /// game seconds (`sim.tick()`, `sim.try_elapsed()?`) and default camera,
@@ -2355,6 +2520,11 @@ impl Frame {
 
     /// Validates every camera, light, environment, custom mesh, skin registry, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
+        self.validate_and_collect(false).map(drop)
+    }
+
+    // Validation alone need not walk unskinned vertices a second time.
+    fn validate_and_collect(&self, collect_static: bool) -> Result<CustomBounds<'_>, Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
             return Err(render_err(format!(
                 "frame.elapsed_s = {} must be finite and >= 0.0",
@@ -2457,7 +2627,7 @@ impl Frame {
             })?;
         }
         let mut sampled_meshes = std::collections::BTreeSet::new();
-        let mut validated_skins = std::collections::BTreeSet::<(&str, u64)>::new();
+        let mut bounds = CustomBounds::new();
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
@@ -2481,16 +2651,24 @@ impl Frame {
                         inst.label
                     ))
                 })?;
-                if validated_skins.insert((name.as_str(), pkey)) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    bounds.entry((name.as_str(), Some(pkey)))
+                {
                     let mesh = &self.custom_meshes[name];
-                    validate_and_bounds_skinned(&mesh.vertices, inf.influences(), pal.matrices())
-                        .map_err(|e| {
+                    let local = inf.posed_bounds(mesh, pal).map_err(|e| {
                         render_err(format!(
                             "instances[{i}] ({}) skinning validation failed: {}",
                             inst.label, e.message
                         ))
                     })?;
+                    entry.insert(local);
                 }
+            } else if collect_static
+                && let Primitive::Custom(name) = &inst.mesh
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    bounds.entry((name.as_str(), None))
+            {
+                entry.insert(self.custom_meshes[name].local_aabb()?);
             }
             if !inst.material.has_any_texture() {
                 continue;
@@ -2561,7 +2739,7 @@ impl Frame {
                 }
             }
         }
-        Ok(())
+        Ok(bounds)
     }
 
     fn custom_local_aabb(
@@ -2584,7 +2762,7 @@ impl Frame {
                     "instance {label:?}: custom mesh {name:?} has no matching skin_influences"
                 ))
             })?;
-            validate_and_bounds_skinned(&mesh.vertices, inf.influences(), pal.matrices())
+            inf.posed_bounds(mesh, pal)
         } else {
             mesh.local_aabb()
         }
@@ -2607,60 +2785,31 @@ impl Frame {
                 primitive_local_aabb(other).expect("non-custom primitive always has local AABB")
             }
         };
-        let wb = inst.world_aabb(local);
-        if !aabb_finite(wb) {
-            return Err(render_err(format!(
-                "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
-                inst.label, inst.id
-            )));
-        }
-        Ok(wb)
+        projected_world_bounds(inst, local)
     }
 
     /// Computes the union world-space AABB across all instances (or a default unit box if empty).
     pub fn scene_aabb(&self) -> Result<Aabb, Error> {
-        self.instances_aabb(&self.instances)
-    }
-
-    pub(crate) fn instances_aabb(&self, instances: &[Instance]) -> Result<Aabb, Error> {
-        Ok(self.bounds_for(instances, |_| true)?.unwrap_or(Aabb {
-            min: Vec3::splat(-5.0),
-            max: Vec3::splat(5.0),
-        }))
-    }
-
-    /// Repeated draws of a custom mesh (and optional skin palette) share one scan of its
-    /// local vertices. Keep the cache local to this immutable set of draws: mesh and palette
-    /// keys can be rebound by the caller between frames.
-    pub(crate) fn bounds_for(
-        &self,
-        instances: &[Instance],
-        include: impl Fn(&Instance) -> bool,
-    ) -> Result<Option<Aabb>, Error> {
-        let mut cache = BTreeMap::<(&str, Option<u64>), Aabb>::new();
-        let mut bounds = None::<Aabb>;
-        for (index, inst) in instances.iter().enumerate().filter(|(_, i)| include(i)) {
-            let b = if let Primitive::Custom(key) = &inst.mesh {
+        // Retain the standalone geometry query: no unrelated camera,
+        // material or environment validation is required to get bounds.
+        let mut cache = CustomBounds::new();
+        let bounds = union_bounds(
+            &self.instances,
+            |_| true,
+            |index, inst| {
+                let Primitive::Custom(key) = &inst.mesh else {
+                    return self.instance_world_aabb(inst);
+                };
                 let local = match cache.entry((key.as_str(), inst.skin_palette)) {
                     std::collections::btree_map::Entry::Occupied(e) => *e.get(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         *e.insert(self.custom_local_aabb(key, inst.skin_palette, &inst.label)?)
                     }
                 };
-                let b = inst.world_aabb(local);
-                if !aabb_finite(b) {
-                    return Err(render_err(format!(
-                        "instance {index} (id {}, label {:?}) has non-finite bounds",
-                        inst.id, inst.label
-                    )));
-                }
-                b
-            } else {
-                self.instance_world_aabb(inst)?
-            };
-            bounds = Some(bounds.map_or(b, |a| a.union(b)));
-        }
-        Ok(bounds)
+                custom_world_bounds(index, inst, local)
+            },
+        )?;
+        Ok(bounds.unwrap_or_else(empty_scene_bounds))
     }
 
     /// Projects every instance in this frame into screen-space pixel coordinates
@@ -2670,11 +2819,13 @@ impl Frame {
         width: u32,
         height: u32,
     ) -> Result<Vec<ProjectedInstance>, Error> {
-        self.validate()?;
-        self.project_instances_validated(width, height)
+        PreparedFrame::prepare(self)?.project_instances(width, height)
     }
+}
 
-    fn project_instances_validated(
+impl PreparedFrame<'_> {
+    /// Project each instance using the validated camera and stored pose bounds.
+    pub fn project_instances(
         &self,
         width: u32,
         height: u32,
@@ -2684,7 +2835,7 @@ impl Frame {
                 "viewport dimensions must be > 0, got {width}x{height}"
             )));
         }
-        let vp = self.camera.view_projection(width, height);
+        let vp = self.frame.camera.view_projection(width, height);
         if !mat4_finite(vp) {
             return Err(render_err(
                 "camera view-projection matrix overflowed to non-finite values",
@@ -2693,7 +2844,7 @@ impl Frame {
         let wf = width as f32;
         let hf = height as f32;
         let area = wf * hf;
-        let w_eps = self.camera.near * 0.5;
+        let w_eps = self.frame.camera.near * 0.5;
 
         const EDGES: [(usize, usize); 12] = [
             (0, 1),
@@ -2710,26 +2861,13 @@ impl Frame {
             (3, 7),
         ];
 
-        let mut local_cache = BTreeMap::<(&str, Option<u64>), Aabb>::new();
-        let mut out = Vec::with_capacity(self.instances.len());
-        for inst in &self.instances {
-            let world_aabb = if let Primitive::Custom(key) = &inst.mesh {
-                let local = match local_cache.entry((key.as_str(), inst.skin_palette)) {
-                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        *e.insert(self.custom_local_aabb(key, inst.skin_palette, &inst.label)?)
-                    }
-                };
-                let wb = inst.world_aabb(local);
-                if !aabb_finite(wb) {
-                    return Err(render_err(format!(
-                        "instance {:?} (id={}): world_aabb overflowed to non-finite coordinates",
-                        inst.label, inst.id
-                    )));
+        let mut out = Vec::with_capacity(self.frame.instances.len());
+        for (index, inst) in self.frame.instances.iter().enumerate() {
+            let world_aabb = match &inst.mesh {
+                Primitive::Custom(name) => {
+                    projected_world_bounds(inst, self.local(index, name, inst.skin_palette)?)?
                 }
-                wb
-            } else {
-                self.instance_world_aabb(inst)?
+                _ => self.frame.instance_world_aabb(inst)?,
             };
             let corners = world_aabb.corners();
             let mut clip_corners = [Vec4::ZERO; 8];
@@ -2745,7 +2883,7 @@ impl Frame {
                 }
                 *dst = clip;
                 // Positive NaN-safe frustum membership test.
-                if !(clip.w >= self.camera.near
+                if !(clip.w >= self.frame.camera.near
                     && clip.z >= 0.0
                     && clip.z <= clip.w
                     && clip.x.abs() <= clip.w
@@ -2804,7 +2942,7 @@ impl Frame {
                             a.x + (b.x - a.x) * t,
                             a.y + (b.y - a.y) * t,
                             0.0,
-                            self.camera.near,
+                            self.frame.camera.near,
                         );
                         accumulate(p);
                     }
@@ -2852,7 +2990,9 @@ impl Frame {
         }
         Ok(out)
     }
+}
 
+impl Frame {
     /// Computes a canonical 64-bit FNV-1a hex digest of this validated Render IR
     /// (bit-identical across `x86_64` and `arm64`, `dev` and `release`).
     pub fn ir_hash(&self) -> Result<String, Error> {
@@ -3187,9 +3327,16 @@ impl Frame {
     /// scene bounds, and per-instance projected screen-space bounding boxes) for
     /// coding agents to verify visual framing and spatial placement numerically.
     pub fn to_inspect_json(&self, width: u32, height: u32) -> Result<Value, Error> {
-        self.validate()?;
-        let ir_hash = self.ir_hash_validated();
-        let projected = self.project_instances_validated(width, height)?;
+        PreparedFrame::prepare(self)?.to_inspect_json(width, height)
+    }
+
+    pub(crate) fn inspect_projected(
+        &self,
+        width: u32,
+        height: u32,
+        ir_hash: &str,
+        projected: &[ProjectedInstance],
+    ) -> Value {
         let scene_aabb = if let Some(first) = projected.first() {
             let mut b = first.world_aabb;
             for p in &projected[1..] {
@@ -3275,7 +3422,7 @@ impl Frame {
                 })
             })
             .collect();
-        Ok(json!({
+        json!({
             "tick": self.tick,
             "elapsed_s": self.elapsed_s,
             "viewport": [width, height],
@@ -3318,7 +3465,7 @@ impl Frame {
                 "max": scene_aabb.max.to_array(),
             },
             "instances": instances_json,
-        }))
+        })
     }
 }
 
@@ -3402,6 +3549,11 @@ mod tests {
         f.sun = f.sun.with_shadow_bounds(bounds);
         let fixed = f.ir_hash().unwrap();
         assert_ne!(fixed, automatic);
+        let mut signed = f.clone();
+        signed.sun.shadow_bounds.as_mut().unwrap().min.y = -0.;
+        let neg = PreparedFrame::prepare(&signed).unwrap().ir_hash();
+        signed.sun.shadow_bounds.as_mut().unwrap().min.y = 0.;
+        assert_eq!(neg, signed.ir_hash().unwrap());
         let json = f.to_inspect_json(320, 200).unwrap();
         assert_eq!(
             json["sun"]["shadow_bounds"],
@@ -3455,6 +3607,52 @@ mod tests {
                 assert!(f.ir_hash().is_err());
             }
         }
+    }
+
+    #[test]
+    fn prepared_bounds_handle_unused_meshes_and_world_overflow() {
+        let mut frame = Frame::default();
+        frame
+            .custom_meshes
+            .insert("box".into(), crate::mesh::build_cube(Vec3::splat(2.)));
+        let empty = PreparedFrame::prepare(&frame).unwrap();
+        assert!(empty.custom_bounds.is_empty());
+        assert_eq!(empty.scene_aabb().unwrap(), frame.scene_aabb().unwrap());
+        assert_eq!(
+            empty.to_inspect_json(100, 100).unwrap()["ir_hash"],
+            empty.ir_hash()
+        );
+        let mut inst = Instance::new(
+            1,
+            "wide",
+            Primitive::Custom("box".into()),
+            Vec3::ZERO,
+            Material::default(),
+        );
+        inst.scale.x = f32::MAX;
+        frame.instances.push(inst);
+        let wide = PreparedFrame::prepare(&frame).unwrap();
+        assert_eq!(wide.custom_bounds.len(), 1);
+        assert!(wide.scene_aabb().is_err());
+        let overflow = frame
+            .instance_world_aabb(&frame.instances[0])
+            .unwrap_err()
+            .message;
+        assert!(overflow.contains("world_aabb overflowed"));
+        assert_eq!(
+            wide.project_instances(100, 100).unwrap_err().message,
+            overflow
+        );
+        assert_eq!(
+            wide.to_inspect_json(100, 100).unwrap_err().message,
+            overflow
+        );
+        assert!(frame.scene_aabb().is_err());
+        // The geometry-only query keeps its original validation surface.
+        frame.instances[0].scale = Vec3::ONE;
+        frame.camera.eye = frame.camera.target;
+        assert!(PreparedFrame::prepare(&frame).is_err());
+        assert!(frame.scene_aabb().is_ok());
     }
 
     #[test]

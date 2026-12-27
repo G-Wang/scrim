@@ -30,7 +30,9 @@
 //! out.sheet.write_png(std::path::Path::new("views.png"))?;
 //! # Ok(()) }
 //! ```
-use crate::{Aabb, Camera, Frame, MAX_INSTANCES, contact_sheet_dimensions, render_err};
+use crate::{
+    Aabb, Camera, Frame, MAX_INSTANCES, PreparedFrame, contact_sheet_dimensions, render_err,
+};
 use scrim_core::{Error, glam::Vec3};
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
@@ -189,11 +191,11 @@ impl MultiviewConfig {
     /// the source. Errors include up to 32 sorted, distinct missing IDs.
     pub fn resolve(&self, frame: &Frame) -> Result<ResolvedViews, Error> {
         self.validate()?;
-        frame.validate()?;
-        self.resolve_validated(frame)
+        self.resolve_prepared(&PreparedFrame::prepare(frame)?)
     }
 
-    fn resolve_validated(&self, frame: &Frame) -> Result<ResolvedViews, Error> {
+    fn resolve_prepared(&self, prepared: &PreparedFrame<'_>) -> Result<ResolvedViews, Error> {
+        let frame = prepared.frame();
         let mut ids = BTreeSet::new();
         match &self.selection {
             InstanceSelection::Ids(wanted) => {
@@ -227,7 +229,7 @@ impl MultiviewConfig {
                 }
             }
         }
-        let selection_world_aabb = frame
+        let selection_world_aabb = prepared
             .bounds_for(&frame.instances, |i| ids.contains(&i.id))?
             .ok_or_else(|| render_err("no matching instances"))?;
         let pivot = selection_world_aabb.min * 0.5 + selection_world_aabb.max * 0.5;

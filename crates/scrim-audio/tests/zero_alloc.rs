@@ -10,36 +10,59 @@ use scrim_audio::{
 use scrim_core::glam::Vec3;
 use scrim_math::dmath;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn record_alloc_if_counting() {
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = ALLOC_COUNT.try_with(|n| n.set(n.get().saturating_add(1)));
+        }
+    });
+}
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_counting();
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc_if_counting();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
 }
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+struct CountGuard;
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        COUNTING.with(|c| c.set(false));
+    }
+}
+
 fn measure_allocs(f: impl FnOnce()) -> usize {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|n| n.set(0));
+    COUNTING.with(|c| c.set(true));
+    let guard = CountGuard;
     f();
-    COUNTING.store(false, Ordering::SeqCst);
-    ALLOC_COUNT.load(Ordering::SeqCst)
+    drop(guard);
+    ALLOC_COUNT.with(Cell::get)
 }
 
 #[test]
@@ -205,4 +228,50 @@ fn steady_state_mix_block_performs_zero_heap_allocations() {
     let rev = restored.drain_events();
     assert!(rev.iter().any(|e| e.kind == AudioEventKind::Stopped));
     assert!(rev.iter().any(|e| e.kind == AudioEventKind::Clipped));
+}
+
+#[test]
+fn counting_allocator_isolates_measured_thread_from_background_allocations() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Real allocations on the measured thread are still observed (alloc + realloc).
+    let observed = measure_allocs(|| {
+        let mut v = Vec::with_capacity(4);
+        v.extend_from_slice(&[1u64, 2, 3, 4, 5, 6, 7, 8]);
+        std::hint::black_box(&v);
+    });
+    assert!(
+        observed >= 2,
+        "expected CountingAlloc to record alloc + realloc on measured thread, observed {observed}"
+    );
+
+    // Concurrent allocations on another thread must never pollute the measured thread.
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg_allocs = Arc::new(AtomicUsize::new(0));
+    let stop2 = Arc::clone(&stop);
+    let bg_allocs2 = Arc::clone(&bg_allocs);
+    let bg = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Acquire) {
+            let v: Vec<u8> = vec![7u8; 256];
+            std::hint::black_box(&v);
+            bg_allocs2.fetch_add(1, Ordering::Release);
+        }
+    });
+    while bg_allocs.load(Ordering::Acquire) == 0 {
+        std::thread::yield_now();
+    }
+    let before = bg_allocs.load(Ordering::Acquire);
+    let cross_thread = measure_allocs(|| {
+        // Wait inside the counted window until >= 10 off-thread allocations occur.
+        while bg_allocs.load(Ordering::Acquire).saturating_sub(before) < 10 {
+            std::hint::spin_loop();
+        }
+    });
+    stop.store(true, Ordering::Release);
+    bg.join().unwrap();
+    assert_eq!(
+        cross_thread, 0,
+        "background thread allocations must not affect measured thread, observed {cross_thread}"
+    );
 }
