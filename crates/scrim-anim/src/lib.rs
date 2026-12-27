@@ -16,7 +16,8 @@
 //!   exact loop-aware root-motion extraction, and timed event markers — all stored in Scrim's
 //!   snapshot-persisted opaque `"anim::library"` store ([`AnimLibrary`]).
 //! - **Clean-room procedural pose modifiers ([`ik`]):** Exact law-of-cosines 2-bone IK
-//!   ([`AnimTwoBoneIk`]), yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
+//!   ([`AnimTwoBoneIk`]), offset socket fitting ([`solve_two_bone_socket_ik`]),
+//!   yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
 //! - **Offline joint limits ([`angle_qa`]):** [`MotionAnalyzer::analyze_joint_angles`]
 //!   checks signed twist and swing on pose samples or final attachment rotations.
@@ -47,7 +48,10 @@ pub use clip::{
     MAX_TRACK_KEYS, MIN_CLIP_DURATION, advance_cursor, collect_crossed_markers, eval_blend_curve,
     fold_sample_time,
 };
-pub use ik::{IkSolveResult, solve_look_at, solve_two_bone_ik, step_spring_bone};
+pub use ik::{
+    IkSolveResult, SocketIkResult, SocketIkTarget, WristTwistLimit, solve_look_at,
+    solve_two_bone_ik, solve_two_bone_socket_ik, step_spring_bone,
+};
 pub use metrics::{
     AnimPoseStore, EntityPoseState, MAX_POSE_COORD, MAX_POSE_ENTITIES, MAX_POSE_SCALE,
     MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary,
