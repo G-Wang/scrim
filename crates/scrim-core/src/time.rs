@@ -183,6 +183,10 @@ impl Timing {
         for (b, &count) in self.hist.iter().enumerate() {
             seen = seen.saturating_add(u64::from(count));
             if seen >= want {
+                // The first bucket contains only zero whole nanoseconds.
+                if b == 0 {
+                    return 0.0;
+                }
                 return 0.5 * (Self::floor_ms(b) + Self::floor_ms(b + 1));
             }
         }
@@ -263,6 +267,16 @@ mod tests {
             .max()
             .unwrap();
         assert!(worst <= 6, "worst tick clustered {worst} of 100 entities");
+    }
+
+    #[test]
+    fn zero_duration_is_exact_in_the_histogram() {
+        let mut t = Timing::default();
+        t.add(0.0);
+        assert_eq!(t.quantile_ms(0.95), 0.0);
+        t.add(0.1);
+        assert_eq!(t.quantile_ms(0.5), 0.0);
+        assert!(t.quantile_ms(0.95) > 0.0);
     }
 
     #[test]

@@ -87,7 +87,7 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 | [`crates/scrim-nav`](crates/scrim-nav) | Clean-room multi-level 3D voxel heightfield navmesh builder, admissible A* + funnel string-pulling, nav raycast/surface clamping, dynamic obstacles, reciprocal local avoidance | Headless-only, opaque snapshot-persisted `NavMesh`, bit-exact `x86_64 == arm64` |
 | [`crates/scrim-anim`](crates/scrim-anim) | Clean-room flat topological skeletons, keyframe clip blending/root motion/markers, analytical 2-bone IK, clamped look-at, spring bones, skin palettes, and motion-quality telemetry | Headless-only, opaque snapshot-persisted `AnimLibrary` & `AnimPoseStore`, bit-exact `x86_64 == arm64` |
 | [`crates/scrim-stream`](crates/scrim-stream) | Clean-room predictive spatial chunk streaming, hysteresis rings, budgeted per-tick commits, LRU memory eviction, binary checkpoints, and streaming QA detectors | Headless-only, zero OS threads/IO, opaque snapshot-persisted `StreamStore`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim`](crates/scrim) | Agent-first JSON CLI (`help`, `describe`, `run`, `test`, `replay`, `diff`, `fuzz`), `Game` host, bare `scrim` runner delegation via `game.toml` | Zero globals, symlink/path-traversal safe |
+| [`crates/scrim`](crates/scrim) | Agent-first JSON CLI (`help`, `describe`, `run`, `test`, `replay`, `diff`, `fuzz`, `plot`), `Game` host, bare `scrim` runner delegation via `game.toml` | Zero globals, symlink/path-traversal safe |
 | [`crates/scrim-render`](crates/scrim-render) | Typed Rust Render IR, deterministic procedural meshes, headless `wgpu` PBR + 3×3 PCF shadows + analytic sky IBL, PNG/contact sheets, `VisualCheck`, `render_verbs!` | Optional `gpu` and `cli` features (CPU-only IR/inspect build supported) |
 | [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
 | [`examples/outside`](examples/outside) | Standalone out-of-tree Cargo workspace (`outpost-scrim`) excluded from root workspace | Proves external games build, lint, and delegate cleanly |
@@ -110,6 +110,11 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 ```bash
 # 1. Full workspace verification (ip-check, fmt, clippy, rustdoc -D warnings, tests, determinism self-check)
 cargo xtask verify
+
+# Optional bare WebAssembly smoke test for scrim-core (Node.js, no JS bindings)
+# System and range-check durations report zero here. Tick counts and checks still work.
+rustup target add wasm32-unknown-unknown
+cargo xtask wasm-check
 
 # 2. Run the 3D courtyard sandbox determinism suite (30Hz/60Hz, serial/parallel, replay, snapshot)
 cargo run --locked -p scrim-sandbox -- test examples/sandbox/scenarios/courtyard.toml

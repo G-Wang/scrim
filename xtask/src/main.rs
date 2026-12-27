@@ -32,6 +32,7 @@ fn main() -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
+    WasmCheck,
     Verify {
         denylist: Option<PathBuf>,
     },
@@ -51,7 +52,7 @@ enum Action {
 fn parse_action(args: &[String]) -> Result<Action, String> {
     let Some((cmd, rest)) = args.split_first() else {
         return Err(
-            "missing subcommand (expected `verify`, `ip-check`, `hash`, `hash-diff`, or `help`)"
+            "missing subcommand (expected `verify`, `wasm-check`, `ip-check`, `hash`, `hash-diff`, or `help`)"
                 .to_string(),
         );
     };
@@ -66,6 +67,9 @@ fn parse_action(args: &[String]) -> Result<Action, String> {
     let help_requested = rest.iter().any(|a| a == "--help" || a == "-h");
 
     match cmd.as_str() {
+        "wasm-check" if help_requested => Ok(Action::Help),
+        "wasm-check" if rest.is_empty() => Ok(Action::WasmCheck),
+        "wasm-check" => Err("usage: cargo xtask wasm-check".to_string()),
         "verify" => {
             if help_requested {
                 Ok(Action::Help)
@@ -210,6 +214,7 @@ fn run(args: &[String]) -> Result<(), String> {
             print_usage();
             Ok(())
         }
+        Action::WasmCheck => cmd_wasm_check(),
         Action::Verify { denylist } => cmd_verify(denylist.as_deref()),
         Action::IpCheck { root, denylist } => cmd_ip_check(root.as_deref(), denylist.as_deref()),
         Action::Hash { out } => cmd_hash(out.as_deref()),
@@ -222,6 +227,7 @@ fn print_usage() {
         "Usage: cargo xtask <command> [args]\n\n\
          Commands:\n  \
            verify [--denylist <path>]                     Run ip-check, fmt, clippy, doc, test, and determinism self-check\n  \
+           wasm-check                                    Lint and run a scrim-core tick and replay under Node.js\n  \
            ip-check [--root <dir>] [--denylist <path>]    Scan repository for clean-room / denylist violations\n  \
            hash [--out <path>]                            Emit canonical cross-arch determinism hashes as JSON\n  \
            hash-diff <a> <b>                              Verify two canonical hash JSON files match bit-for-bit\n  \
@@ -326,6 +332,31 @@ fn cmd_hash_diff(left: &Path, right: &Path) -> Result<(), String> {
         matched.aggregate_hash
     );
     Ok(())
+}
+
+fn cmd_wasm_check() -> Result<(), String> {
+    let root = workspace_root()?;
+    let target = [
+        "--locked",
+        "-p",
+        "scrim-core",
+        "--example",
+        "clockless_tick",
+        "--target",
+        "wasm32-unknown-unknown",
+    ];
+    let lint = [&["clippy"][..], &target, &["--", "-D", "warnings"]].concat();
+    run_cargo(&root, &lint)?;
+    // Cargo supplies the executable path, including for custom target directories.
+    let args = [&["run"][..], &target].concat();
+    run_cargo_with_env(
+        &root,
+        &args,
+        &[(
+            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER",
+            "node scripts/check-clockless.cjs",
+        )],
+    )
 }
 
 fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
@@ -451,6 +482,15 @@ mod tests {
 
     #[test]
     fn parses_all_subcommands_and_flags() {
+        assert_eq!(
+            parse_action(&s(&["wasm-check"])).unwrap(),
+            Action::WasmCheck
+        );
+        assert_eq!(
+            parse_action(&s(&["wasm-check", "-h"])).unwrap(),
+            Action::Help
+        );
+        assert!(parse_action(&s(&["wasm-check", "--bad"])).is_err());
         assert_eq!(parse_action(&s(&["help"])).unwrap(), Action::Help);
         assert_eq!(parse_action(&s(&["--help"])).unwrap(), Action::Help);
         assert_eq!(parse_action(&s(&["-h"])).unwrap(), Action::Help);

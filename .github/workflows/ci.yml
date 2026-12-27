@@ -29,6 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install Mesa Lavapipe software Vulkan ICD
         run: |
@@ -40,6 +41,8 @@ jobs:
           echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Run full workspace verification gate
         run: cargo run --locked --package xtask -- verify
+      - name: Check bare WebAssembly tick and replay
+        run: cargo run --locked --package xtask -- wasm-check
       - name: Verify scrim-render optional feature combinations
         run: |
           cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings

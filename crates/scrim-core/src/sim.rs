@@ -19,6 +19,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
+
+// Bare WebAssembly has no host clock and Instant::now() panics. Only skip
+// profiling, never the work it measures. WASI and native targets keep timing.
+const HAS_CLOCK: bool = !cfg!(all(target_family = "wasm", target_os = "unknown"));
+
+fn profile_start() -> Option<Instant> {
+    HAS_CLOCK.then(Instant::now)
+}
+
+fn profile_ms(start: Option<Instant>) -> f64 {
+    start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+}
 
 /// Threshold (in encoded bytes) at which a reflected resource written every
 /// tick emits a `W-BIG-REFLECTED-WRITE` diagnostic in [`Sim::write_costs`].
@@ -839,7 +852,7 @@ impl Sim {
         }
         let sys = &self.systems[self.resolved.tick[k]];
         let st = &mut self.states[k];
-        let t0 = std::time::Instant::now();
+        let t0 = profile_start();
         let mut ctx = Ctx {
             world: &self.world,
             name: &sys.name,
@@ -869,16 +882,16 @@ impl Sim {
         for cmd in deferred {
             cmd(&mut self.world).map_err(|e| in_system(e, &sys.name, self.tick))?;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = profile_ms(t0);
 
         let mut check_deltas = Vec::new();
         if self.range_checks {
             let writes = &self.resolved.access[k].writes;
             check_deltas.reserve(writes.len());
             for &w in writes {
-                let c0 = std::time::Instant::now();
+                let c0 = profile_start();
                 let bad = self.world.store_out_of_range(w, run)?;
-                check_deltas.push(c0.elapsed().as_secs_f64() * 1000.0);
+                check_deltas.push(profile_ms(c0));
                 if let Some(bad) = bad {
                     return Err(in_system(
                         Error::range(format!("wrote {bad} (violates declared range in reflect!)")),
@@ -1289,6 +1302,7 @@ impl Sim {
     }
 
     /// Wall-clock timing telemetry per tick system in resolved schedule order.
+    /// On bare WebAssembly durations are zero (clock unavailable).
     pub fn systems(&self) -> Value {
         let rows: Vec<Value> = self
             .resolved
@@ -1310,6 +1324,7 @@ impl Sim {
 
     /// Diagnostic report flagging large reflected resources written frequently
     /// (`W-BIG-REFLECTED-WRITE`), suggesting opaque stores where appropriate.
+    /// On `wasm32-unknown-unknown` range checks still run, but report zero ms.
     pub fn write_costs(&self, include_all: bool) -> Result<Value, Error> {
         let ticks = self.tick.max(1) as f64;
         let mut by_store: BTreeMap<usize, (u64, f64, Vec<&str>)> = BTreeMap::new();
