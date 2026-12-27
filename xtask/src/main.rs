@@ -573,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn standalone_examples_use_the_workspace_math_bans() {
+        let root = workspace_root().expect("workspace root");
+        let policy = fs::read(root.join("clippy.toml")).unwrap();
+        for path in [
+            "examples/outside/clippy.toml",
+            "examples/web-three/wasm/clippy.toml",
+        ] {
+            assert!(
+                fs::read(root.join(path)).unwrap() == policy,
+                "copy the workspace clippy.toml to {path} before updating the PR"
+            );
+        }
+    }
+
+    #[test]
     fn clippy_disallowed_methods_blocks_banned_math_calls() {
         let root = workspace_root().expect("workspace root");
         let nanos = SystemTime::now()
