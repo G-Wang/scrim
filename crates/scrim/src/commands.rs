@@ -129,6 +129,10 @@ pub const API: &[(&str, &str)] = &[
         "Clean-room deterministic spatial chunk streaming, hysteresis rings, budgeted commits, full binary checkpoints, and streaming QA telemetry",
     ),
     (
+        "scrim_audio::{PLUGIN, AudioBank, ClipId, ClipMeta, ClipSource, Waveform, AdsrEnv, AudioState, AudioStore, AudioCursor, AudioSink, VecSink, WavBufSink, Cue, Listener, AudioListener, AudioEmitter, AudioConfig, AudioTelemetry, AudioEvent, AudioQaRecorder, AudioQaBudgets, analyze_pcm, encode_wav_pcm16_le, spectrogram_json, bench_mixer}",
+        "Clean-room deterministic 48 kHz block audio mixer, voice governance, click-free declick tails, PCM16 WAV export, full SAUD checkpoints, and signal QA telemetry",
+    ),
+    (
         "scrim_render::{Frame, Camera, Material, Primitive, Instance, Renderer, VisualCheck, render_verbs!}",
         "Typed Rust Render IR, headless Lavapipe/GPU PBR renderer, contact sheets, visual invariants, and clip/inspect/img-diff verbs",
     ),
