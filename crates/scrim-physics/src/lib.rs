@@ -28,11 +28,17 @@
 //!   step-up, ceiling/overhang handling, and swept sensor detection.
 //! - **Spatial queries ([`query`]):** [`raycast_world`], [`overlap_aabb`], and
 //!   [`overlap_sphere`] with deterministic `(toi, Entity)` tie-breaking.
+//! - **Tier B volumetric soft-tissue FEM ([`soft_tissue`]):** Stateless
+//!   quasi-static Stable Neo-Hookean tetrahedral cages (`LbfgsArmijo` and
+//!   `ProjectedNewtonPcg` with Chen et al. 2024 abs-eigenvalue filtering),
+//!   unilateral `C^2` `scrim-math::sdf` contact + lagged Coulomb friction, and
+//!   atomic barycentric delta transfer onto arbitrary surface meshes.
 
 #![forbid(unsafe_code)]
 
 pub mod geometry;
 pub mod query;
+pub mod soft_tissue;
 pub mod solver;
 pub mod types;
 
@@ -43,6 +49,13 @@ pub use geometry::{
     ray_capsule, ray_sphere, raycast_shape,
 };
 pub use query::{RaycastHit, overlap_aabb, overlap_sphere, raycast_world};
+pub use soft_tissue::{
+    BarycentricBind, MAX_BINDS, MAX_LBFGS_MEMORY, MAX_LINE_SEARCH_STEPS, MAX_PCG_ITERS,
+    MAX_POISSON_RATIO, MAX_SOLVE_ITERS, MAX_TET_VERTS, MAX_TETS, SnhEigensystem,
+    SoftTissueMaterial, SoftTissueSolveConfig, SoftTissueSolveReport, SoftTissueSolverKind,
+    TetMesh, TetPinConstraint, TetPinKind, apply_barycentric_delta, bind_vertices_to_tet_mesh,
+    signed_svd_3x3, snh_energy_and_pk1, snh_hessian_eigensystem, solve_soft_tissue_quasistatic,
+};
 pub use types::{
     BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry,
     RigidBody, ShapeKind, validate_transform,

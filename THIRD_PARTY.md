@@ -148,6 +148,21 @@ a PR is merged.
   capsule crease clamping & rim bulge inspired by R. Vaillant et al., "Implicit Skinning: Real-Time
   Skin Deformation with Contact Modeling" (*ACM SIGGRAPH*, 2013). Zero third-party code was copied.
 
+- **Stable Neo-Hookean Soft-Tissue FEM, Absolute Eigenvalue Filtering, L-BFGS & Lagged Smooth Coulomb Friction** (`crates/scrim-physics/src/soft_tissue.rs`):
+  Clean-room deterministic pure-`f64` Rust implementations of published continuum mechanics and
+  optimization formulations: rest-state Hooke-matched Stable Neo-Hookean elasticity and analytic
+  9×9 Hessian eigensystems from B. Smith, F. De Goes, and T. Kim, "Stable Neo-Hookean Flesh
+  Simulation" (*ACM TOG / SIGGRAPH*, 2018) and "Analytic Eigensystems for Isotropic Distortion
+  Energies" (*ACM TOG*, 2019); parameter-free absolute-eigenvalue Projected Newton filtering from
+  H. Chen, H.-T. D. Liu, D. I. W. Levin, C. Zheng, and A. Jacobson, "Stabler Neo-Hookean
+  Simulation: Absolute Eigenvalue Filtering for Projected Newton" (*ACM SIGGRAPH*, 2024,
+  <https://arxiv.org/abs/2406.05928>, CC BY 4.0); two-loop Limited-Memory BFGS from J. Nocedal,
+  "Updating Quasi-Newton Matrices with Limited Storage" (*Mathematics of Computation*, 1980);
+  stateless lagged regularized Coulomb friction inspired by M. Li et al., "Incremental Potential
+  Contact" (*ACM TOG / SIGGRAPH*, 2020); Kuhn/Freudenthal 6-tetrahedron grid decomposition
+  (H. W. Kuhn, 1960); and Voronoi point-to-triangle projection (C. Ericson, *Real-Time Collision
+  Detection*, 2004, §5.1.5). Zero third-party code was copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):
