@@ -6,11 +6,15 @@ use super::{
 };
 use crate::{
     anim_err,
-    skeleton::{try_normalize_vec3, vec3_dot, vec3_len},
-    types::canon_f32,
+    skeleton::MAX_SKELETON_BONES,
+    types::{canon_f32, vec3_in_range},
 };
 use scrim_core::Error;
-use scrim_math::{glam::Vec3, spatial::is_normalized4};
+use scrim_math::{
+    glam::{DVec3, Vec3},
+    spatial::is_normalized4,
+};
+use std::collections::BTreeMap;
 
 /// Feet are evaluated left to right at each sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,14 +56,14 @@ pub struct FootContactAnnotation {
     pub phase: ContactPhase,
     /// Point on the sole, relative to the foot bone, e.g. a heel or toe.
     pub local_point: Vec3,
-    /// Stable identity of the surface for the length of a support run.
+    /// Stable identity of the surface. An ID has one kind across the full trace.
     pub support_id: u64,
     /// Label reported with the worst pair.
     pub support_kind: SupportKind,
     /// Support-local to world. Use identity for fixed world geometry.
-    /// Distances are reported in support units, so provide a metric frame.
+    /// Displacements use the current sample's scale to recover metres.
     pub support_transform: Trs,
-    /// Surface normal in support space. Normalized during analysis.
+    /// Unit normal in support space. Length tolerance is 0.001.
     pub support_normal_local: Vec3,
 }
 
@@ -101,14 +105,17 @@ pub struct ContactSlipReport {
     /// Counted per side, including both feet in double support.
     pub evaluated_pairs: usize,
     pub declared_planted_samples: usize,
-    /// Maximum tangential displacement of the current sole point in one step.
+    /// Maximum one-step displacement of the same sole point projected
+    /// against the current sample's support normal.
     pub peak_tangential_slip_m: Option<f32>,
-    /// Maximum tangential distance from the run's first contact. A heel
-    /// to toe transfer can advance this footprint even with zero slip.
+    /// Maximum drift from the material point's anchor in its onset plane.
+    /// A change over 1e-5 in bone-local metres starts a new anchor.
     pub peak_anchor_slip_m: Option<f32>,
-    /// Absolute displacement along the support normal from the onset plane.
+    /// Unsigned lift or penetration relative to the support's onset
+    /// plane. Changing from heel to toe does not reset this plane.
     pub peak_normal_separation_m: Option<f32>,
     pub worst_slip: Option<WorstContactEvent>,
+    pub worst_anchor_slip: Option<WorstContactEvent>,
     pub worst_separation: Option<WorstContactEvent>,
 }
 
@@ -126,23 +133,37 @@ struct Plant {
     bone: Trs,
     support: Trs,
     id: u64,
-    anchor: Vec3,
-    onset_normal: Vec3,
+    sole: Vec3,
+    anchor: DVec3,
+    plane_origin: DVec3,
+    onset_normal: DVec3,
 }
 
 impl Plant {
-    fn point(&self, p: Vec3) -> Vec3 {
-        // Cancel the shared world origin before adding small bone offsets.
-        // Adding a centimetre to a large f32 world position can erase it.
-        let body = Trs {
-            translation: self.body.translation - self.support.translation,
-            ..self.body
-        };
-        let support = Trs {
-            translation: Vec3::ZERO,
-            ..self.support
-        };
-        support.inverse_transform_point(body.transform_point(self.bone.transform_point(p)))
+    fn point(&self, p: Vec3) -> DVec3 {
+        // Keep both positions wide until after subtraction. A fixed support
+        // can be at the origin while the foot is kilometres away.
+        let bone = self.bone;
+        let local = bone.translation.as_dvec3()
+            + bone.rotation.as_dquat().normalize() * (bone.scale.as_dvec3() * p.as_dvec3());
+        let delta = self.body.translation.as_dvec3() - self.support.translation.as_dvec3()
+            + self.body.rotation.as_dquat().normalize() * local;
+        (self.support.rotation.as_dquat().normalize().conjugate() * delta)
+            / self.support.scale.as_dvec3()
+    }
+
+    // Transport the previous support point to the current surface.
+    // In the support's rotated axes vectors scale by S and normals by
+    // inverse transpose. A further rotation would preserve dot products.
+    fn measure(&self, d: DVec3, n: DVec3) -> (f32, f32) {
+        let scale = self.support.scale.as_dvec3();
+        let delta = scale * d;
+        let unit = (n / scale).normalize();
+        let normal = delta.dot(unit);
+        (
+            canon_f32((delta - unit * normal).length() as f32),
+            canon_f32(normal.abs() as f32),
+        )
     }
 }
 
@@ -165,6 +186,7 @@ impl ContactSlipReport {
             peak_anchor_slip_m: None,
             peak_normal_separation_m: None,
             worst_slip: None,
+            worst_anchor_slip: None,
             worst_separation: None,
         }
     }
@@ -178,21 +200,17 @@ impl ContactSlipReport {
         bone: Trs,
         last: Option<Plant>,
     ) -> Result<Option<Plant>, Error> {
-        if !c.local_point.is_finite() {
-            return Err(anim_err("local_point must be finite"));
+        if !vec3_in_range(c.local_point, -MAX_POSE_COORD, MAX_POSE_COORD) {
+            return Err(anim_err(format!(
+                "local_point must be finite within ±{MAX_POSE_COORD}"
+            )));
         }
-        // Rescale before squaring so a very large or small finite normal
-        // still describes a valid direction.
-        let raw = c.support_normal_local;
-        let largest = scrim_math::dmath::max(
-            raw.x.abs(),
-            scrim_math::dmath::max(raw.y.abs(), raw.z.abs()),
-        );
-        if !raw.is_finite() || largest == 0. {
-            return Err(anim_err("support_normal_local must be finite and nonzero"));
+        let n = c.support_normal_local.as_dvec3();
+        if !n.is_finite() || (n.length() - 1.).abs() > 1e-3 {
+            return Err(anim_err(
+                "support_normal_local must be a finite unit vector",
+            ));
         }
-        let n = try_normalize_vec3(Vec3::new(raw.x / largest, raw.y / largest, raw.z / largest))
-            .ok_or_else(|| anim_err("support_normal_local must be finite and nonzero"))?;
         let support = checked(c.support_transform, "support_transform")?;
         if !c.phase.is_planted() {
             return Ok(None);
@@ -203,7 +221,9 @@ impl ContactSlipReport {
             bone,
             support,
             id: c.support_id,
-            anchor: Vec3::ZERO,
+            sole: c.local_point,
+            anchor: DVec3::ZERO,
+            plane_origin: DVec3::ZERO,
             onset_normal: n,
         };
         let point = here.point(c.local_point);
@@ -212,18 +232,29 @@ impl ContactSlipReport {
         }
         let Some(prev) = last.filter(|p| p.id == c.support_id) else {
             here.anchor = point;
+            here.plane_origin = point;
             return Ok(Some(here));
         };
-        here.anchor = prev.anchor;
+        // The support plane survives a heel-to-toe pivot, even when
+        // the new contact is already above or below it.
+        here.plane_origin = prev.plane_origin;
         here.onset_normal = prev.onset_normal;
-        // Compare the *same physical point* on both frames. An ankle
-        // rising about its toe is allowed to move without slipping.
-        let tangent = |d: Vec3, n: Vec3| canon_f32(vec3_len(d - n * vec3_dot(d, n)));
-        let slip = tangent(point - prev.point(c.local_point), n);
-        // A changing surface normal can rotate the instantaneous tangent,
-        // but the onset plane stays fixed for the entire run.
-        let drift = tangent(point - prev.anchor, prev.onset_normal);
-        let lift = canon_f32(vec3_dot(point - prev.anchor, prev.onset_normal).abs());
+        // Keep the same material point while only the label jitters.
+        // Compare to the anchor sole so small changes cannot accumulate.
+        if prev.sole.as_dvec3().distance(c.local_point.as_dvec3()) > 1e-5 {
+            here.anchor = point;
+        } else {
+            here.sole = prev.sole;
+            here.anchor = prev.anchor;
+        }
+        let (slip, _) = here.measure(point - prev.point(c.local_point), n);
+        let contact = if here.sole == c.local_point {
+            point
+        } else {
+            here.point(here.sole)
+        };
+        let (drift, _) = here.measure(contact - here.anchor, here.onset_normal);
+        let (_, lift) = here.measure(contact - here.plane_origin, here.onset_normal);
         if !slip.is_finite() || !drift.is_finite() || !lift.is_finite() {
             return Err(anim_err("non-finite displacement in support frame"));
         }
@@ -246,6 +277,7 @@ impl ContactSlipReport {
         }
         if self.peak_anchor_slip_m.is_none_or(|v| drift > v) {
             self.peak_anchor_slip_m = Some(drift);
+            self.worst_anchor_slip = Some(event(drift));
         }
         Ok(Some(here))
     }
@@ -257,8 +289,10 @@ impl MotionAnalyzer {
     /// frame, including missing samples. A gap, swing or change of support
     /// ends the previous run. The first planted sample sets the anchor.
     ///
-    /// An all-`None` stream calls the original analyzer unmodified. With
-    /// annotations, bad indices, points, normals or transforms return `E-ANIM`.
+    /// An all-`None` stream still validates the frames and returns the
+    /// original heuristic. Use two distinct foot indices when supplied.
+    /// Frame 0 may have zero duration. Every later duration must be positive.
+    /// Invalid transforms, counts, annotations or tolerances return `E-ANIM`.
     pub fn analyze_with_contacts(
         frames: &[MotionFrame],
         contacts: &[Option<FrameFootContacts>],
@@ -273,40 +307,80 @@ impl MotionAnalyzer {
                 contacts.len()
             )));
         }
+        if !bind_eps.is_finite() || bind_eps < 0. {
+            return Err(anim_err(format!(
+                "analyze_with_contacts: invalid bind_eps={bind_eps}"
+            )));
+        }
+        let count = skeleton
+            .map(Skeleton::bone_count)
+            .or_else(|| frames.first().map(|f| f.model_bones.len()))
+            .unwrap_or(MAX_SKELETON_BONES);
+        if count > MAX_SKELETON_BONES {
+            return Err(anim_err(format!(
+                "analyze_with_contacts: {count} bones exceed {MAX_SKELETON_BONES}"
+            )));
+        }
+        if let Some([l, r]) = feet
+            && (l == r || l >= count || r >= count)
+        {
+            return Err(anim_err(format!(
+                "analyze_with_contacts: distinct foot indices required in 0..{count}, got [{l}, {r}]"
+            )));
+        }
         let mut report = ContactSlipReport::new(SlipSource::HeuristicFallback);
-        if contacts.iter().any(Option::is_some) {
-            let indices = feet.ok_or_else(|| {
-                anim_err("analyze_with_contacts: annotations require left and right foot indices")
-            })?;
-            report.source = SlipSource::NoSamples;
-            let mut prev = [None; 2];
-            for (i, (frame, record)) in frames.iter().zip(contacts).enumerate() {
-                let body =
-                    checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body").map_err(|e| {
-                        anim_err(format!("analyze_with_contacts frame {i}: {}", e.message))
-                    })?;
-                let c = record.unwrap_or_default();
-                for (slot, side, a) in [(0, FootSide::Left, c.left), (1, FootSide::Right, c.right)]
-                {
-                    let index = indices[slot];
-                    let error = |why: &str| {
-                        anim_err(format!(
-                            "analyze_with_contacts frame {i} {side:?} bone {index}: {why}"
-                        ))
-                    };
-                    let bone = frame
-                        .model_bones
-                        .get(index)
-                        .filter(|_| skeleton.is_none_or(|s| index < s.bone_count()))
-                        .ok_or_else(|| error("foot index out of bounds"))?;
-                    let bone = checked(*bone, "foot").map_err(|e| error(&e.message))?;
-                    prev[slot] = match a {
-                        None => None,
-                        Some(a) => report
-                            .observe(i, side, a, body, bone, prev[slot])
-                            .map_err(|e| error(&e.message))?,
-                    };
+        let mut prev = [None; 2];
+        let mut kinds = BTreeMap::new();
+        for (i, (frame, record)) in frames.iter().zip(contacts).enumerate() {
+            let error = |why: &str| anim_err(format!("analyze_with_contacts frame {i}: {why}"));
+            if !frame.dt.is_finite() || frame.dt < 0. || (i > 0 && frame.dt == 0.) {
+                return Err(error(&format!("invalid dt={}", frame.dt)));
+            }
+            let body = checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body")
+                .map_err(|e| error(&e.message))?;
+            // The heuristic reads non-foot bones as well. Reject malformed
+            // streams before handing them to either measurement path.
+            for (kind, bones) in [
+                ("model", Some(&frame.model_bones)),
+                ("local", frame.local_bones.as_ref()),
+            ] {
+                let Some(bones) = bones else {
+                    continue;
+                };
+                if bones.len() != count {
+                    return Err(error(&format!(
+                        "expected {count} {kind} bones, found {}",
+                        bones.len()
+                    )));
                 }
+                for (j, bone) in bones.iter().enumerate() {
+                    checked(*bone, kind).map_err(|e| error(&format!("bone {j}: {}", e.message)))?;
+                }
+            }
+            let Some(c) = record else {
+                prev = [None; 2];
+                continue;
+            };
+            let indices =
+                feet.ok_or_else(|| error("annotations require left and right foot indices"))?;
+            if report.source == SlipSource::HeuristicFallback {
+                report.source = SlipSource::NoSamples;
+            }
+            for (slot, side, a) in [(0, FootSide::Left, c.left), (1, FootSide::Right, c.right)] {
+                let Some(a) = a else {
+                    prev[slot] = None;
+                    continue;
+                };
+                if *kinds.entry(a.support_id).or_insert(a.support_kind) != a.support_kind {
+                    return Err(error(&format!(
+                        "{side:?} support {} changed kind to {:?}",
+                        a.support_id, a.support_kind
+                    )));
+                }
+                let index = indices[slot];
+                prev[slot] = report
+                    .observe(i, side, a, body, frame.model_bones[index], prev[slot])
+                    .map_err(|e| error(&format!("{side:?} bone {index}: {}", e.message)))?;
             }
         }
         Ok(AnnotatedMotionSummary {

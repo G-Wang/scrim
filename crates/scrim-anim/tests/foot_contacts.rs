@@ -72,7 +72,7 @@ fn sole_roll_and_stationary_toe_are_not_ankle_slip() {
     assert_eq!(r.source, SlipSource::Annotated);
     assert_eq!(r.evaluated_pairs, 3);
     near(r.peak_tangential_slip_m, 0.);
-    near(r.peak_anchor_slip_m, 0.26);
+    near(r.peak_anchor_slip_m, 0.);
     near(r.peak_normal_separation_m, 0.);
 }
 
@@ -106,6 +106,10 @@ fn split_level_double_support_and_ties() {
     assert_eq!(r.worst_slip, Some(event));
     near(r.peak_tangential_slip_m, 0.03);
     near(r.peak_anchor_slip_m, 0.045);
+    let drift = r.worst_anchor_slip.unwrap();
+    assert_eq!(drift.frame_index, 2);
+    assert_eq!(drift.side, FootSide::Right);
+    assert_eq!(Some(drift.value_m), r.peak_anchor_slip_m);
     near(r.peak_normal_separation_m, 0.04);
     assert_eq!(
         r.worst_separation,
@@ -116,6 +120,7 @@ fn split_level_double_support_and_ties() {
     );
     let tie = analyze(&[a.clone(), a.clone(), a], &[marked; 3]);
     assert_eq!(tie.worst_slip.unwrap().side, FootSide::Left);
+    assert_eq!(tie.worst_anchor_slip, tie.worst_slip);
     assert_eq!(tie.worst_slip.unwrap().frame_index, 1);
     assert_eq!(tie.worst_separation.unwrap().side, FootSide::Left);
     assert_eq!(tie.peak_normal_separation_m.unwrap().to_bits(), 0);
@@ -149,12 +154,12 @@ fn platform_yaw_is_removed_before_measuring_a_slide() {
 
 #[test]
 fn slope_uses_the_declared_normal_and_the_contact_plane() {
-    for scale in [1e-18, 1., 1e24] {
+    for scale in [0.9995, 1., 1.0005] {
         let mut a = frame();
         a.body_pos = Vec3::Y * 3.;
         let mut c = mark(55);
         c.support_kind = SupportKind::Slope;
-        c.support_normal_local = Vec3::new(0., 3., 4.) * scale;
+        c.support_normal_local = Vec3::new(0., 0.6, 0.8) * scale;
         let mut b = a.clone();
         b.body_pos += Vec3::new(0., 0.03, 0.04);
         let r = analyze(&[a, b], &[left(c); 2]);
@@ -185,6 +190,7 @@ fn no_contact_pair_is_distinct_from_zero_slip_and_fallback() {
         assert_eq!(r.peak_anchor_slip_m, None);
         assert_eq!(r.peak_normal_separation_m, None);
         assert_eq!(r.worst_separation, None);
+        assert_eq!(r.worst_anchor_slip, None);
         assert_eq!(r.worst_slip, None);
     }
     let r = analyze(&frames, &[left(swing); 4]);
@@ -283,6 +289,266 @@ fn shared_world_origin_does_not_swallow_a_small_slide() {
     c.support_transform.translation = a.body_pos;
     c.support_transform.scale.x = 2.;
     let r = analyze(&[a, b], &[left(c), left(c)]);
-    near(r.peak_tangential_slip_m, 0.015);
-    near(r.peak_anchor_slip_m, 0.015);
+    near(r.peak_tangential_slip_m, 0.03);
+    near(r.peak_anchor_slip_m, 0.03);
+}
+
+#[test]
+fn small_sole_motion_survives_an_identity_support_at_world_scale() {
+    for x in [1_048_576., 1e8, -1e8, MAX_POSE_COORD] {
+        let mut a = frame();
+        a.body_pos = Vec3::splat(x);
+        let mut b = a.clone();
+        b.model_bones[0].translation = Vec3::new(0.03, -0.02, 0.);
+        let r = analyze(&[a, b], &[left(mark(1)); 2]);
+        near(r.peak_tangential_slip_m, 0.03);
+        near(r.peak_anchor_slip_m, 0.03);
+        near(r.peak_normal_separation_m, 0.02);
+    }
+}
+
+#[test]
+fn scaled_supports_use_metres_and_inverse_transpose_normals() {
+    for scale in [Vec3::splat(2.), Vec3::new(1., 2., 1.)] {
+        let mut c = mark(4);
+        c.support_transform.scale = scale;
+        c.support_normal_local = Vec3::new(0., 1., 1.).normalize();
+        let up = (c.support_normal_local / scale).normalize();
+        let mut b = frame();
+        b.body_pos = up;
+        let r = analyze(&[frame(), b.clone()], &[left(c); 2]);
+        near(r.peak_tangential_slip_m, 0.);
+        near(r.peak_normal_separation_m, 1.);
+        b.body_pos += Vec3::X * 0.03;
+        let r = analyze(&[frame(), b], &[left(c); 2]);
+        near(r.peak_tangential_slip_m, 0.03);
+        near(r.peak_anchor_slip_m, 0.03);
+    }
+}
+
+#[test]
+fn support_transfer_resets_the_plane_and_tracks_slow_drift_on_the_new_support() {
+    let a = FootContactAnnotation {
+        support_kind: SupportKind::Prop,
+        ..mark(3)
+    };
+    let b = FootContactAnnotation {
+        support_kind: SupportKind::Custom(3),
+        support_normal_local: Vec3::X,
+        ..mark(4)
+    };
+    let mut new = frame();
+    new.body_pos = Vec3::Y * 3.;
+    let mut slip = new.clone();
+    slip.body_pos += Vec3::new(0.01, 0.02, 0.);
+    let mut more = slip.clone();
+    more.body_pos.y += 0.01;
+    let r = analyze(
+        &[frame(), new, slip, more],
+        &[left(a), left(b), left(b), left(b)],
+    );
+    assert_eq!(r.evaluated_pairs, 2);
+    near(r.peak_tangential_slip_m, 0.02);
+    near(r.peak_anchor_slip_m, 0.03);
+    near(r.peak_normal_separation_m, 0.01);
+    assert_eq!(r.worst_slip.unwrap().support_kind, b.support_kind);
+}
+
+#[test]
+fn an_offset_rider_follows_pitch_roll_and_translation_but_a_fixed_foot_slips() {
+    let mut a = frame();
+    a.body_pos = Vec3::X;
+    let mut c = mark(2);
+    c.support_kind = SupportKind::MovingPlatform;
+    let mut d = c;
+    d.support_transform = Trs::from_tr(
+        Vec3::new(0.1, 0.2, 0.3),
+        scrim_math::spatial::quat_mul(
+            quat_from_rotation_x(0.5),
+            scrim_math::spatial::quat_from_rotation_z(0.3),
+        ),
+    );
+    let mut b = frame();
+    b.body_pos = d.support_transform.transform_point(a.body_pos);
+    b.body_rot = d.support_transform.rotation;
+    let r = analyze(&[a.clone(), b], &[left(c), left(d)]);
+    near(r.peak_tangential_slip_m, 0.);
+    near(r.peak_normal_separation_m, 0.);
+    let expected = d.support_transform.inverse_transform_point(a.body_pos) - a.body_pos;
+    let r = analyze(&[a.clone(), a], &[left(c), left(d)]);
+    near(
+        r.peak_tangential_slip_m,
+        Vec3::new(expected.x, 0., expected.z).length(),
+    );
+    near(r.peak_normal_separation_m, expected.y.abs());
+    assert!(r.peak_tangential_slip_m.unwrap() > 0.1);
+}
+
+#[test]
+fn validate_the_same_inputs_with_or_without_annotations() {
+    let feet = Some([0, 1]);
+    let sk = Skeleton::humanoid_biped("rig");
+    for annotation in [None, left(mark(9))] {
+        let reject = |f: MotionFrame, indices, eps| {
+            let e = MotionAnalyzer::analyze_with_contacts(&[f], &[annotation], indices, None, eps)
+                .unwrap_err();
+            assert_eq!(e.code, "E-ANIM");
+        };
+        for i in [[0, 0], [0, 999], [999, 999], [usize::MAX, 0]] {
+            reject(frame(), Some(i), 0.);
+        }
+        for bad in [-1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            reject(frame(), feet, bad);
+            reject(MotionFrame { dt: bad, ..frame() }, feet, 0.);
+        }
+        let first = MotionFrame { dt: 0., ..frame() };
+        MotionAnalyzer::analyze_with_contacts(
+            &[first.clone(), frame()],
+            &[annotation; 2],
+            feet,
+            None,
+            0.,
+        )
+        .unwrap();
+        let err = MotionAnalyzer::analyze_with_contacts(
+            &[frame(), first],
+            &[annotation; 2],
+            feet,
+            None,
+            0.,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-ANIM");
+        reject(
+            MotionFrame {
+                body_pos: Vec3::NAN,
+                ..frame()
+            },
+            feet,
+            0.,
+        );
+        reject(
+            MotionFrame {
+                body_rot: Quat::NAN,
+                ..frame()
+            },
+            feet,
+            0.,
+        );
+        let mut other = frame();
+        other.model_bones.push(Trs::from_translation(Vec3::NAN));
+        reject(other, feet, 0.);
+        let pose = sk.bind_local_pose();
+        let mut model = ModelPose::default();
+        sk.eval_model_pose(&pose, &mut model);
+        let mut valid = MotionFrame {
+            model_bones: model.bones,
+            local_bones: Some(pose.bones),
+            ..frame()
+        };
+        let check = |f: MotionFrame| {
+            MotionAnalyzer::analyze_with_contacts(&[f], &[annotation], feet, Some(&sk), 0.)
+        };
+        assert_eq!(check(valid.clone()).unwrap().motion.bind_pose_frames, 1);
+        let mut wrong = valid.clone();
+        wrong.local_bones.as_mut().unwrap()[0].scale = Vec3::NAN;
+        assert_eq!(check(wrong).unwrap_err().code, "E-ANIM");
+        let mut wrong = valid.clone();
+        wrong.local_bones.as_mut().unwrap().pop();
+        assert_eq!(check(wrong).unwrap_err().code, "E-ANIM");
+        valid.model_bones.pop();
+        valid.local_bones = None;
+        assert_eq!(check(valid).unwrap_err().code, "E-ANIM");
+    }
+}
+
+#[test]
+fn reject_conflicting_labels_non_unit_normals_and_out_of_bounds_points() {
+    let feet = Some([0, 1]);
+    let reject = |c: &[Option<FrameFootContacts>]| {
+        let e = MotionAnalyzer::analyze_with_contacts(&vec![frame(); c.len()], c, feet, None, 0.)
+            .unwrap_err();
+        assert_eq!(e.code, "E-ANIM");
+    };
+    let prop = FootContactAnnotation {
+        support_kind: SupportKind::Prop,
+        ..mark(1)
+    };
+    reject(&[left(mark(1)), left(prop)]);
+    reject(&[left(mark(1)), None, left(prop)]);
+    reject(&[Some(FrameFootContacts {
+        left: Some(mark(1)),
+        right: Some(prop),
+    })]);
+    for phase in [
+        ContactPhase::Stance,
+        ContactPhase::Swing,
+        ContactPhase::Pivot,
+    ] {
+        for k in [0.001, 0.998, 1.002, 5e24] {
+            reject(&[left(FootContactAnnotation {
+                phase,
+                support_normal_local: Vec3::Y * k,
+                ..mark(2)
+            })]);
+        }
+        reject(&[left(FootContactAnnotation {
+            phase,
+            local_point: Vec3::X * MAX_POSE_COORD * 2.,
+            ..mark(2)
+        })]);
+    }
+}
+
+#[test]
+fn pivoting_to_the_toe_keeps_the_support_plane_for_lift_and_penetration() {
+    for step in [0.05, -0.05] {
+        let mut lifted = frame();
+        lifted.body_pos.y = step;
+        let toe = FootContactAnnotation {
+            phase: ContactPhase::Pivot,
+            local_point: Vec3::Z * 0.2,
+            ..mark(11)
+        };
+        let r = analyze(
+            &[frame(), lifted.clone(), lifted],
+            &[left(mark(11)), left(toe), left(toe)],
+        );
+        near(r.peak_tangential_slip_m, 0.);
+        near(r.peak_anchor_slip_m, 0.);
+        near(r.peak_normal_separation_m, 0.05);
+        assert_eq!(r.worst_separation.unwrap().frame_index, 1);
+    }
+}
+
+#[test]
+fn subthreshold_sole_noise_is_not_scaled_into_drift() {
+    let mut f = frame();
+    f.model_bones[0].scale.x = 1000.;
+    let toe = FootContactAnnotation {
+        local_point: Vec3::X * 9e-6,
+        ..mark(11)
+    };
+    let r = analyze(&[f.clone(), f], &[left(mark(11)), left(toe)]);
+    near(r.peak_tangential_slip_m, 0.);
+    near(r.peak_anchor_slip_m, 0.);
+}
+
+#[test]
+fn moving_support_scale_transports_the_anchor_before_measuring_slip() {
+    let first = MotionFrame {
+        body_pos: Vec3::X,
+        ..frame()
+    };
+    let mut c = mark(8);
+    c.support_transform.scale.x = 2.;
+    for gap in [0., 0.03] {
+        let second = MotionFrame {
+            body_pos: Vec3::X * (2. + gap),
+            ..frame()
+        };
+        let r = analyze(&[first.clone(), second], &[left(mark(8)), left(c)]);
+        near(r.peak_tangential_slip_m, gap);
+        near(r.peak_anchor_slip_m, gap);
+    }
 }

@@ -15,8 +15,9 @@ publish = false
 # workspace. Note: `scalar-math` gives `Vec3A`/`Vec4`/`Quat` 4-byte alignment
 # instead of 16-byte SIMD alignment; GPU buffers always use explicit `#[repr(C)]`
 # POD structs rather than raw `glam` SIMD types.
+# Offline motion metrics use DVec3/DQuat for metre-scale differences at large origins.
 [dependencies]
-glam = { version = "0.34.4", default-features = false, features = ["std", "scalar-math", "i32", "u32"] }
+glam = { version = "0.34.4", default-features = false, features = ["std", "scalar-math", "i32", "u32", "f64"] }
 
 [lints]
 workspace = true
