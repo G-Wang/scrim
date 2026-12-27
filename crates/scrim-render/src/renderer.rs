@@ -19,6 +19,8 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+#[cfg(test)]
+mod atmosphere_tests;
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
@@ -175,6 +177,12 @@ pub struct FrameRenderingTelemetry {
     /// Human-readable reason planar reflections fell back to inactive, or `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planar_reflection_fallback_reason: Option<String>,
+    /// Number of active depth-clipped local fog volumes evaluated in the HDR composite pass (`0` when HDR is inactive).
+    #[serde(default)]
+    pub local_fog_volumes: usize,
+    /// Number of shadowed sun-shaft raymarch steps executed in the HDR composite pass (`0` when inactive).
+    #[serde(default)]
+    pub sun_shaft_steps: u32,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -1783,6 +1791,8 @@ impl Renderer {
                     &self.frame_bgl,
                     &self.shadow_bgl,
                     &self.textures.layout,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
                     self.target_format,
                     self.hdr_caps.filterable_hdr,
                     cfg.width,
@@ -3465,6 +3475,27 @@ fn compute_frame_rendering_telemetry(
             }
         }
     };
+    let local_fog_volumes = if hdr_active {
+        frame
+            .local_fog_volumes
+            .iter()
+            .filter(|vol| vol.density > 0.0)
+            .count()
+            .min(crate::ir::MAX_LOCAL_FOG_VOLUMES)
+    } else {
+        0
+    };
+    let sun_shaft_steps = if hdr_active
+        && p.sun_shafts.enabled
+        && p.sun_shafts.intensity > 0.0
+        && p.sun_shafts.density > 0.0
+        && frame.sun.casts_shadow
+        && frame.sun.intensity > 0.0
+    {
+        p.sun_shafts.steps.min(crate::ir::MAX_SUN_SHAFT_STEPS)
+    } else {
+        0
+    };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -3487,6 +3518,8 @@ fn compute_frame_rendering_telemetry(
         planar_reflection_width,
         planar_reflection_height,
         planar_reflection_fallback_reason,
+        local_fog_volumes,
+        sun_shaft_steps,
     }
 }
 
@@ -3601,6 +3634,14 @@ mod tests {
         frame.post_fx.spatial_aa.enabled = true;
         frame.post_fx.spatial_aa.strength = 0.7;
         frame.post_fx.dither = true;
+        frame.post_fx.sun_shafts.enabled = true;
+        frame.post_fx.sun_shafts.steps = 16;
+        frame.local_fog_volumes.push(crate::ir::LocalFogVolume::new(
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::splat(3.0),
+            [0.6, 0.7, 0.8],
+            0.25,
+        ));
         frame.sun.casts_shadow = true;
         frame.planar_reflection = Some(crate::ir::PlanarReflectionConfig::new(0.0));
         let mut inst = Instance::new(
@@ -3647,6 +3688,8 @@ mod tests {
             fallback.planar_reflection_fallback_reason.as_deref(),
             Some("Rgba16Float render attachment is unsupported on this adapter")
         );
+        assert_eq!(fallback.local_fog_volumes, 0);
+        assert_eq!(fallback.sun_shaft_steps, 0);
 
         let supported = post_fx::HdrCaps {
             supported: true,
@@ -3669,6 +3712,16 @@ mod tests {
         assert_eq!(active.planar_reflection_width, 160);
         assert_eq!(active.planar_reflection_height, 90);
         assert_eq!(active.planar_reflection_fallback_reason, None);
+        assert_eq!(active.local_fog_volumes, 1);
+        assert_eq!(active.sun_shaft_steps, 16);
+
+        // Disabling sun shadows disables sun shafts telemetry while keeping local fog active.
+        let mut no_shadow = frame.clone();
+        no_shadow.sun.casts_shadow = false;
+        let active_no_shadow =
+            compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &no_shadow);
+        assert_eq!(active_no_shadow.local_fog_volumes, 1);
+        assert_eq!(active_no_shadow.sun_shaft_steps, 0);
     }
 
     #[test]

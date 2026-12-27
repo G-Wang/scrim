@@ -5,6 +5,12 @@
 // - Pass 3:  Composite (linear HDR + bloom + reconstructed depth fog + depth outline
 //            + exposure + ACES / Reinhard / AgX tonemapping + single sRGB encode)
 
+struct LocalFogVolumeGpu {
+    center_density: vec4<f32>, // xyz = world center, w = extinction density (1/m)
+    radii_falloff: vec4<f32>,  // xyz = positive half-axes (m), w = falloff blend [0..1]
+    color_pad: vec4<f32>,      // xyz = linear RGB in-scatter color, w = 0
+}
+
 struct PostFxUniforms {
     cam_right: vec4<f32>,             // xyz = right * aspect * tan(fov/2), w = unused
     cam_up: vec4<f32>,                // xyz = up * tan(fov/2), w = unused
@@ -19,13 +25,21 @@ struct PostFxUniforms {
     dof_params: vec4<f32>,            // x = focus_dist, y = focus_range, z = max_blur_px, w = dof_enabled
     aa_params: vec4<f32>,             // x = strength, y = edge_threshold, z = spatial_aa_enabled, w = dither_enabled
     tint_key: vec4<f32>,              // xyz = linear tint_key multipliers, w = contact_ao_enabled
+    camera_pos_fog_max: vec4<f32>,    // xyz = world camera eye, w = fog max distance clamp
+    light_view_proj: mat4x4<f32>,     // directional sun shadow view-projection matrix
+    sun_dir_shafts: vec4<f32>,        // xyz = unit vector TOWARD sun, w = sun_shafts_active (0/1)
+    sun_color_intensity: vec4<f32>,   // xyz = linear sun rgb, w = sun intensity
+    shaft_params: vec4<f32>,          // x = intensity, y = density, z = anisotropy g, w = max_distance
+    vol_meta: vec4<f32>,              // x = local_fog_count (0..=8), y = shaft_steps (0..=32), zw = 0
+    fog_volumes: array<LocalFogVolumeGpu, 8>,
 }
 
 @group(0) @binding(0)
 var<uniform> post: PostFxUniforms;
 
 // Bloom passes bind (src_tex, linear_sampler) at bindings 1 and 4 on `bloom_bgl`.
-// Composite pass binds (scene_hdr, scene_depth, bloom_tex, linear_sampler) at bindings 1..4 on `composite_bgl`.
+// Composite pass binds (scene_hdr, scene_depth, bloom_tex, linear_sampler) at bindings 1..4 on `composite_bgl`,
+// plus directional sun shadow map + comparison sampler at @group(1) bindings 0..1 on `sun_shadow_read_bgl`.
 // Sharing binding 1 (float 2D texture) and binding 4 (sampler) across both layouts lets all
 // entry points live in one WGSL module with zero conflicting resource declarations.
 
@@ -40,6 +54,12 @@ var bloom_tex: texture_2d<f32>;
 
 @group(0) @binding(4)
 var linear_sampler: sampler;
+
+@group(1) @binding(0)
+var sun_shadow_map: texture_depth_2d;
+
+@group(1) @binding(1)
+var sun_shadow_sampler: sampler_comparison;
 
 struct FullscreenOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -297,6 +317,177 @@ fn tpdf_dither_srgb(pixel: vec2<u32>) -> f32 {
 
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+// Shared single-extinction atmosphere helper combining global HDR `depth_fog` with
+// analytical world-space ellipsoid `local_fog_volumes` (cancellation-free closest-approach
+// + midpoint integral, exact at large world offsets). Used identically by `fs_composite`
+// and `eval_aa_neighbor_ldr`.
+fn apply_atmosphere_fog(
+    hdr_in: vec3<f32>,
+    nd: f32,
+    nz: f32,
+    ray_raw: vec3<f32>,
+) -> vec3<f32> {
+    let fog_density = post.fog_color_density.w;
+    let want_global = post.flags.x > 0.5 && fog_density > 0.0 && nd < 1.0;
+    let vol_count = u32(clamp(post.vol_meta.x + 0.5, 0.0, 8.0));
+    if !want_global && vol_count == 0u {
+        return hdr_in;
+    }
+
+    let ray_len = max(length(ray_raw), 1e-6);
+    let ray_dir = ray_raw / ray_len;
+    let explicit_cap = post.camera_pos_fog_max.w;
+    let has_cap = explicit_cap > 0.0;
+    let raw_dist = nz * ray_len;
+    // Preserve pre-#67 unclamped Euclidean distance for global `depth_fog` when
+    // `fog_max_distance == None` (wide-FOV screen corners can exceed `camera.far`),
+    // while bounding sky-ray (`nd == 1.0`) local fog integration at `camera.far`.
+    let global_dist = select(raw_dist, min(raw_dist, explicit_cap), has_cap);
+    let local_sky_cap = select(post.params0.z, explicit_cap, has_cap);
+    let local_dist = select(local_sky_cap, global_dist, nd < 1.0);
+
+    var tau_total = 0.0;
+    var weighted_color = vec3<f32>(0.0);
+    if want_global {
+        let tau_global = min(global_dist * fog_density, 80.0);
+        tau_total = tau_total + tau_global;
+        weighted_color = weighted_color + sanitize_hdr(post.fog_color_density.xyz) * tau_global;
+    }
+
+    let eye = post.camera_pos_fog_max.xyz;
+    for (var i: u32 = 0u; i < vol_count; i = i + 1u) {
+        let vol = post.fog_volumes[i];
+        let v_density = vol.center_density.w;
+        if !(v_density > 0.0) || !is_finite_f32(v_density) {
+            continue;
+        }
+        let inv_radii = vec3<f32>(1.0) / max(vol.radii_falloff.xyz, vec3<f32>(1e-6));
+        let delta_s = (vol.center_density.xyz - eye) * inv_radii;
+        if !is_finite_f32(delta_s.x) || !is_finite_f32(delta_s.y) || !is_finite_f32(delta_s.z) {
+            continue;
+        }
+        let rd_s = ray_dir * inv_radii;
+        let a = dot(rd_s, rd_s);
+        if !(a > 1e-30) || !is_finite_f32(a) {
+            continue;
+        }
+        let t_c = dot(delta_s, rd_s) / a;
+        if !is_finite_f32(t_c) {
+            continue;
+        }
+        let perp = delta_s - rd_s * t_c;
+        let perp_sq = dot(perp, perp);
+        if !is_finite_f32(perp_sq) {
+            continue;
+        }
+        let h2 = 1.0 - perp_sq;
+        if !(h2 > 0.0) || !is_finite_f32(h2) {
+            continue;
+        }
+        let half_len = sqrt(h2 / a);
+        if !is_finite_f32(half_len) {
+            continue;
+        }
+        let t0 = max(t_c - half_len, 0.0);
+        let t1 = min(t_c + half_len, local_dist);
+        let dt = t1 - t0;
+        if !(dt > 0.0) || !is_finite_f32(dt) {
+            continue;
+        }
+        let s = 0.5 * (t0 + t1) - t_c;
+        let i_quad = 1.5 * a * dt * max(0.0, (half_len * half_len - s * s) - (dt * dt) / 12.0);
+        let eff_len = mix(dt, i_quad, clamp(vol.radii_falloff.w, 0.0, 1.0));
+        if !(eff_len > 0.0) || !is_finite_f32(eff_len) {
+            continue;
+        }
+        let tau_k = min(v_density * eff_len, 80.0);
+        if !(tau_k > 0.0) || !is_finite_f32(tau_k) {
+            continue;
+        }
+        tau_total = tau_total + tau_k;
+        weighted_color = weighted_color + sanitize_hdr(vol.color_pad.xyz) * tau_k;
+    }
+
+    if !(tau_total > 0.0) || !is_finite_f32(tau_total) {
+        return hdr_in;
+    }
+    let inscatter = sanitize_hdr(weighted_color / max(tau_total, 1e-6));
+    let transmittance = exp(max(-tau_total, -80.0));
+    return sanitize_hdr(hdr_in * transmittance + inscatter * (1.0 - transmittance));
+}
+
+// Opt-in shadowed directional sun shafts: bounded shadow-map raymarch clamped at opaque depth
+// with stateless spatial PCG pixel-hash jitter (bit-exact across direct timeline seeks).
+fn eval_sun_shafts(
+    coord: vec2<i32>,
+    nd: f32,
+    nz: f32,
+    ray_raw: vec3<f32>,
+) -> vec3<f32> {
+    let steps = u32(clamp(post.vol_meta.y + 0.5, 0.0, 32.0));
+    if post.sun_dir_shafts.w <= 0.5 || steps == 0u {
+        return vec3<f32>(0.0);
+    }
+    let intensity = post.shaft_params.x;
+    let density = post.shaft_params.y;
+    if intensity <= 0.0 || density <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+
+    let ray_len = max(length(ray_raw), 1e-6);
+    let ray_dir = ray_raw / ray_len;
+    let max_dist = select(
+        post.shaft_params.w,
+        min(nz * ray_len, post.shaft_params.w),
+        nd < 1.0,
+    );
+    if max_dist <= 1e-4 {
+        return vec3<f32>(0.0);
+    }
+
+    let step_len = max_dist / f32(steps);
+    let seed = u32(coord.x) * 1973u ^ u32(coord.y) * 9277u ^ 0x517CC1B7u;
+    let u_jitter = f32(pcg_hash(seed) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+
+    let g = clamp(post.shaft_params.z, -0.95, 0.95);
+    let cos_theta = clamp(dot(ray_dir, post.sun_dir_shafts.xyz), -1.0, 1.0);
+    let hg_denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1e-4);
+    // Unit-sphere-normalized Henyey-Greenstein phase p(cos_theta, g) = (1 - g^2) / (4*pi * (1 + g^2 - 2g*cos_theta)^(3/2)).
+    const INV_FOUR_PI: f32 = 0.07957747;
+    let phase = INV_FOUR_PI * (1.0 - g * g) / (hg_denom * sqrt(hg_denom));
+
+    let eye = post.camera_pos_fog_max.xyz;
+    var accum = 0.0;
+    for (var i: u32 = 0u; i < steps; i = i + 1u) {
+        let t = (f32(i) + u_jitter) * step_len;
+        let p = eye + ray_dir * t;
+        let lc = post.light_view_proj * vec4<f32>(p, 1.0);
+        let inv_w = 1.0 / max(lc.w, 1e-6);
+        let ndc = lc.xyz * inv_w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let in_bounds = lc.w > 1e-6
+            && uv.x >= 0.0 && uv.x <= 1.0
+            && uv.y >= 0.0 && uv.y <= 1.0
+            && ndc.z >= 0.0 && ndc.z <= 1.0;
+        let vis = textureSampleCompareLevel(
+            sun_shadow_map,
+            sun_shadow_sampler,
+            clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+            clamp(ndc.z - 0.002, 0.0, 1.0),
+        );
+        let lit = select(0.0, vis, in_bounds);
+        let tr = exp(max(-density * t, -40.0));
+        accum = accum + lit * step_len * tr;
+    }
+
+    let sun_rad = sanitize_hdr(post.sun_color_intensity.xyz) * post.sun_color_intensity.w;
+    return sanitize_hdr(sun_rad * phase * intensity * density * accum);
+}
+
 fn eval_aa_neighbor_ldr(
     sc: vec2<i32>,
     dims_f: vec2<f32>,
@@ -306,6 +497,7 @@ fn eval_aa_neighbor_ldr(
     ao_factor: f32,
     ssgi_add: vec3<f32>,
     bloom_add: vec3<f32>,
+    sun_shafts_add: vec3<f32>,
     center_view_z: f32,
 ) -> vec3<f32> {
     var nh = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
@@ -318,16 +510,13 @@ fn eval_aa_neighbor_ldr(
         }
     }
     nh = sanitize_hdr(nh + bloom_add);
-    let fog_density = post.fog_color_density.w;
-    if post.flags.x > 0.5 && fog_density > 0.0 && nd < 1.0 {
-        let uv = (vec2<f32>(sc) + vec2<f32>(0.5)) / max(dims_f, vec2<f32>(1.0));
-        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        let ray = post.cam_fwd.xyz + ndc.x * post.cam_right.xyz + ndc.y * post.cam_up.xyz;
-        let world_dist = nz * length(ray);
-        let fog_factor = clamp(1.0 - exp(max(-world_dist * fog_density, -80.0)), 0.0, 1.0);
-        let fog_rgb = sanitize_hdr(post.fog_color_density.xyz);
-        nh = mix(nh, fog_rgb, fog_factor);
-    }
+    let uv = (vec2<f32>(sc) + vec2<f32>(0.5)) / max(dims_f, vec2<f32>(1.0));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ray = post.cam_fwd.xyz + ndc.x * post.cam_right.xyz + ndc.y * post.cam_up.xyz;
+    nh = apply_atmosphere_fog(nh, nd, nz, ray);
+    // Intentionally reuse the center pixel's `sun_shafts_add` across the 4 spatial AA
+    // neighbor taps rather than running 4x redundant bounded shadow-map raymarches.
+    nh = sanitize_hdr(nh + sun_shafts_add);
     return apply_tint_and_tonemap(nh, mode);
 }
 
@@ -534,16 +723,12 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         hdr = sanitize_hdr(hdr + bloom_add);
     }
 
-    // Optional post-pass exponential fog using true reconstructed Euclidean ray distance.
-    // Sky pixels never write depth (`depth_write_enabled = false`), so cleared depth == 1.0 exactly.
-    let fog_density = post.fog_color_density.w;
-    if post.flags.x > 0.5 && fog_density > 0.0 && d_center < 1.0 {
-        let ray = post.cam_fwd.xyz + in.ndc.x * post.cam_right.xyz + in.ndc.y * post.cam_up.xyz;
-        let world_dist = view_z * length(ray);
-        let fog_factor = clamp(1.0 - exp(max(-world_dist * fog_density, -80.0)), 0.0, 1.0);
-        let fog_rgb = sanitize_hdr(post.fog_color_density.xyz);
-        hdr = mix(hdr, fog_rgb, fog_factor);
-    }
+    // Unified single-extinction atmosphere (global depth_fog + analytical local fog volumes)
+    // followed by optional shadowed directional sun shafts, both clipped cleanly to opaque depth.
+    let center_ray = post.cam_fwd.xyz + in.ndc.x * post.cam_right.xyz + in.ndc.y * post.cam_up.xyz;
+    hdr = apply_atmosphere_fog(hdr, d_center, view_z, center_ray);
+    let sun_shafts_add = eval_sun_shafts(coord, d_center, view_z, center_ray);
+    hdr = sanitize_hdr(hdr + sun_shafts_add);
 
     // Optional depth-discontinuity silhouette outline.
     var outline_blend = 0.0;
@@ -592,10 +777,10 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         let cr = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
         let cu = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), max_coord);
         let cd = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
-        let rgb_l = eval_aa_neighbor_ldr(cl, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
-        let rgb_r = eval_aa_neighbor_ldr(cr, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
-        let rgb_u = eval_aa_neighbor_ldr(cu, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
-        let rgb_d = eval_aa_neighbor_ldr(cd, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, view_z);
+        let rgb_l = eval_aa_neighbor_ldr(cl, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, sun_shafts_add, view_z);
+        let rgb_r = eval_aa_neighbor_ldr(cr, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, sun_shafts_add, view_z);
+        let rgb_u = eval_aa_neighbor_ldr(cu, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, sun_shafts_add, view_z);
+        let rgb_d = eval_aa_neighbor_ldr(cd, dims_f, near, far, mode, ao_factor, ssgi_add, bloom_add, sun_shafts_add, view_z);
         let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
         let lc = dot(ldr, luma_w);
         let ll = dot(rgb_l, luma_w);

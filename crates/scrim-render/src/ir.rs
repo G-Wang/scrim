@@ -28,6 +28,10 @@ use std::f32::consts::PI;
 pub const MAX_POINT_LIGHTS: usize = 8;
 /// Maximum shadow-casting point lights supported per frame (`6 × 4` cube atlas).
 pub const MAX_SHADOWED_POINT_LIGHTS: usize = 4;
+/// Maximum analytical local fog volumes supported per HDR frame.
+pub const MAX_LOCAL_FOG_VOLUMES: usize = 8;
+/// Maximum shadow-map raymarch steps allowed for directional sun shafts.
+pub const MAX_SUN_SHAFT_STEPS: u32 = 32;
 /// Maximum draw instances accepted per frame.
 pub const MAX_INSTANCES: usize = 65_536;
 /// Maximum custom meshes registered per frame.
@@ -2136,12 +2140,168 @@ impl Default for SpatialAaConfig {
     }
 }
 
+/// Opt-in shadowed directional sun shafts (`Issue #67`, requires `hdr_pipeline = true` and `sun.casts_shadow = true`).
+///
+/// Raymarches along the camera ray clamped to opaque scene depth using `textureSampleCompareLevel`
+/// against the directional shadow map and stateless spatial pixel-hash jitter (zero temporal frame state).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SunShaftsConfig {
+    pub enabled: bool,
+    /// Additive volumetric scatter intensity in `[0.0, 4.0]` (default `0.6`).
+    pub intensity: f32,
+    /// Medium scatter density per meter in `[0.0, 2.0]` (default `0.08`).
+    pub density: f32,
+    /// Henyey–Greenstein phase anisotropy `g` in `[-0.95, 0.95]` (default `0.65`).
+    pub anisotropy: f32,
+    /// Maximum world integration distance in `(0.0, 500.0]` meters (default `40.0`).
+    pub max_distance: f32,
+    /// Bounded shadow-map raymarch step count in `1..=MAX_SUN_SHAFT_STEPS` (default `16`).
+    pub steps: u32,
+}
+
+impl Default for SunShaftsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 0.6,
+            density: 0.08,
+            anisotropy: 0.65,
+            max_distance: 40.0,
+            steps: 16,
+        }
+    }
+}
+
+fn is_default_sun_shafts(v: &SunShaftsConfig) -> bool {
+    *v == SunShaftsConfig::default()
+}
+
+/// Analytical world-space ellipsoid fog volume (`Issue #67`, requires `hdr_pipeline = true`).
+///
+/// Integrated analytically in unit-sphere space along each camera ray clamped to opaque scene
+/// depth (`min(opaque_world_dist, fog_max_distance)`) and composed with global `depth_fog`
+/// via single-extinction blending. Stateless animation (drift/pulsing) is caller-driven from
+/// `frame.elapsed_s`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalFogVolume {
+    /// World-space ellipsoid center `[x, y, z]`.
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub center: Vec3,
+    /// Positive ellipsoid half-axes `[rx, ry, rz]` in meters (`(0.0, 10_000.0]`).
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub radii: Vec3,
+    /// Linear RGB in-scatter color (finite `>= 0.0`).
+    pub color: [f32; 3],
+    /// Peak optical extinction density per meter in `[0.0, 10.0]` (default `0.0`).
+    pub density: f32,
+    /// Smoothness blend in `[0.0, 1.0]` (`0.0` = uniform slab, `1.0` = `C¹` quadratic falloff, default `1.0`).
+    pub falloff: f32,
+}
+
+impl Default for LocalFogVolume {
+    fn default() -> Self {
+        Self {
+            center: Vec3::ZERO,
+            radii: Vec3::ONE,
+            color: [0.65, 0.72, 0.80],
+            density: 0.0,
+            falloff: 1.0,
+        }
+    }
+}
+
+impl LocalFogVolume {
+    /// Creates a smooth-falloff (`falloff = 1.0`) ellipsoid fog volume at `center` with `radii`.
+    #[must_use]
+    pub const fn new(center: Vec3, radii: Vec3, color: [f32; 3], density: f32) -> Self {
+        Self {
+            center,
+            radii,
+            color,
+            density,
+            falloff: 1.0,
+        }
+    }
+
+    /// Sets the edge falloff blend in `[0.0, 1.0]` (`0.0` uniform, `1.0` smooth quadratic).
+    #[must_use]
+    pub const fn with_falloff(mut self, falloff: f32) -> Self {
+        self.falloff = falloff;
+        self
+    }
+
+    /// Validates all volume parameters, failing with `E-RENDER` on non-finite or out-of-range values.
+    pub fn validate(&self, idx: usize) -> Result<(), Error> {
+        if !vec3_finite(self.center) {
+            return Err(render_err(format!(
+                "local_fog_volumes[{idx}].center must be finite"
+            )));
+        }
+        for (axis, val) in [
+            ("x", self.radii.x),
+            ("y", self.radii.y),
+            ("z", self.radii.z),
+        ] {
+            if !val.is_finite() || val <= 0.0 || val > 10_000.0 {
+                return Err(render_err(format!(
+                    "local_fog_volumes[{idx}].radii.{axis} = {val} must be finite in (0.0, 10000.0]"
+                )));
+            }
+        }
+        validate_rgb(&format!("local_fog_volumes[{idx}].color"), self.color)?;
+        if !self.density.is_finite() || !(0.0..=10.0).contains(&self.density) {
+            return Err(render_err(format!(
+                "local_fog_volumes[{idx}].density = {} must be finite in [0.0, 10.0]",
+                self.density
+            )));
+        }
+        if !self.falloff.is_finite() || !(0.0..=1.0).contains(&self.falloff) {
+            return Err(render_err(format!(
+                "local_fog_volumes[{idx}].falloff = {} must be finite in [0.0, 1.0]",
+                self.falloff
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn bounded_local_fog_volumes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<LocalFogVolume>, D::Error> {
+    struct Vols;
+    impl<'de> serde::de::Visitor<'de> for Vols {
+        type Value = Vec<LocalFogVolume>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of local fog volumes")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = seq.next_element::<LocalFogVolume>()? {
+                if out.len() == MAX_LOCAL_FOG_VOLUMES {
+                    return Err(serde::de::Error::custom(
+                        "local_fog_volumes exceed MAX_LOCAL_FOG_VOLUMES",
+                    ));
+                }
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Vols)
+}
+
 /// Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` + unified post-FX
 /// settings shared identically across `render()`, `render_to_view()`, and `MultiviewCapture`.
 ///
 /// Note: translucent instances blend in linear HDR without writing depth, so depth-based
-/// post effects (`depth_fog`, `outline`, `contact_ao`, `ssgi`, `dof`) sample the opaque/sky
-/// depth buffer; leave `depth_fog = false` to preserve inline world-distance fog on glass.
+/// post effects (`depth_fog`, `local_fog_volumes`, `sun_shafts`, `outline`, `contact_ao`,
+/// `ssgi`, `dof`) sample the opaque/sky depth buffer; leave `depth_fog = false` to preserve
+/// inline world-distance fog on glass.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostFxConfig {
@@ -2175,6 +2335,12 @@ pub struct PostFxConfig {
     /// Opt-in deterministic per-pixel TPDF ±1-LSB quantization dither (default `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dither: bool,
+    /// Optional world-space distance cap `(0.0, 100_000.0]` for HDR depth fog and local fog volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_max_distance: Option<f32>,
+    /// Opt-in shadowed directional sun shafts (requires `hdr_pipeline = true` and `sun.casts_shadow = true`).
+    #[serde(default, skip_serializing_if = "is_default_sun_shafts")]
+    pub sun_shafts: SunShaftsConfig,
 }
 
 impl Default for PostFxConfig {
@@ -2192,6 +2358,8 @@ impl Default for PostFxConfig {
             spatial_aa: SpatialAaConfig::default(),
             tint_key: default_tint_key(),
             dither: false,
+            fog_max_distance: None,
+            sun_shafts: SunShaftsConfig::default(),
         }
     }
 }
@@ -2219,10 +2387,16 @@ impl PostFxConfig {
             && !self.dither
     }
 
+    /// Returns `true` when the Issue #67 atmosphere fields (`fog_max_distance`, `sun_shafts`) equal their defaults.
+    #[must_use]
+    pub fn is_atmosphere_default(&self) -> bool {
+        self.fog_max_distance.is_none() && self.sun_shafts == SunShaftsConfig::default()
+    }
+
     /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.is_v2_default() && self.is_quality_default()
+        self.is_v2_default() && self.is_quality_default() && self.is_atmosphere_default()
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -2361,6 +2535,44 @@ impl PostFxConfig {
                     "post_fx.tint_key[{c}] = {v} must be finite in [0.0, 4.0]"
                 )));
             }
+        }
+        if let Some(d) = self.fog_max_distance
+            && (!d.is_finite() || d <= 0.0 || d > 100_000.0)
+        {
+            return Err(render_err(format!(
+                "post_fx.fog_max_distance = {d} must be finite in (0.0, 100000.0]"
+            )));
+        }
+        let ss = &self.sun_shafts;
+        if !ss.intensity.is_finite() || !(0.0..=4.0).contains(&ss.intensity) {
+            return Err(render_err(format!(
+                "post_fx.sun_shafts.intensity = {} must be finite in [0.0, 4.0]",
+                ss.intensity
+            )));
+        }
+        if !ss.density.is_finite() || !(0.0..=2.0).contains(&ss.density) {
+            return Err(render_err(format!(
+                "post_fx.sun_shafts.density = {} must be finite in [0.0, 2.0]",
+                ss.density
+            )));
+        }
+        if !ss.anisotropy.is_finite() || !(-0.95..=0.95).contains(&ss.anisotropy) {
+            return Err(render_err(format!(
+                "post_fx.sun_shafts.anisotropy = {} must be finite in [-0.95, 0.95]",
+                ss.anisotropy
+            )));
+        }
+        if !ss.max_distance.is_finite() || ss.max_distance <= 0.0 || ss.max_distance > 500.0 {
+            return Err(render_err(format!(
+                "post_fx.sun_shafts.max_distance = {} must be finite in (0.0, 500.0]",
+                ss.max_distance
+            )));
+        }
+        if !(1..=MAX_SUN_SHAFT_STEPS).contains(&ss.steps) {
+            return Err(render_err(format!(
+                "post_fx.sun_shafts.steps = {} must be in 1..={MAX_SUN_SHAFT_STEPS}",
+                ss.steps
+            )));
         }
         Ok(())
     }
@@ -2594,6 +2806,13 @@ pub struct Frame {
     /// Opt-in horizontal planar reflection plane (`y = plane_y`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planar_reflection: Option<PlanarReflectionConfig>,
+    /// Opt-in analytical world-space HDR local fog volumes (capped at [`MAX_LOCAL_FOG_VOLUMES`]).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded_local_fog_volumes"
+    )]
+    pub local_fog_volumes: Vec<LocalFogVolume>,
 }
 
 impl Default for Frame {
@@ -2613,6 +2832,7 @@ impl Default for Frame {
             post_fx: PostFxConfig::default(),
             occluded_highlight: None,
             planar_reflection: None,
+            local_fog_volumes: Vec::new(),
         }
     }
 }
@@ -2805,6 +3025,15 @@ impl Frame {
         }
         if let Some(refl) = self.planar_reflection {
             refl.validate()?;
+        }
+        if self.local_fog_volumes.len() > MAX_LOCAL_FOG_VOLUMES {
+            return Err(render_err(format!(
+                "frame has {} local fog volumes (maximum is {MAX_LOCAL_FOG_VOLUMES})",
+                self.local_fog_volumes.len()
+            )));
+        }
+        for (i, vol) in self.local_fog_volumes.iter().enumerate() {
+            vol.validate(i)?;
         }
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
@@ -3640,6 +3869,30 @@ impl Frame {
                 h.write_f32(inst.material.reflection_strength);
             }
         }
+
+        // Gated Issue #67 HDR local fog volumes + sun shafts block (preserves all 29 prior golden digests).
+        if !self.local_fog_volumes.is_empty() || !self.post_fx.is_atmosphere_default() {
+            h.write_str("scrim-render-ir-atmosphere-v1");
+            h.write_bool(self.post_fx.fog_max_distance.is_some());
+            if let Some(d) = self.post_fx.fog_max_distance {
+                h.write_f32(d);
+            }
+            let ss = &self.post_fx.sun_shafts;
+            h.write_bool(ss.enabled);
+            h.write_f32(ss.intensity);
+            h.write_f32(ss.density);
+            h.write_f32(ss.anisotropy);
+            h.write_f32(ss.max_distance);
+            h.write_u32(ss.steps);
+            h.write_u64(self.local_fog_volumes.len() as u64);
+            for vol in &self.local_fog_volumes {
+                hash_vec3(&mut h, vol.center);
+                hash_vec3(&mut h, vol.radii);
+                hash_f32_slice(&mut h, &vol.color);
+                h.write_f32(vol.density);
+                h.write_f32(vol.falloff);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -3777,6 +4030,7 @@ impl Frame {
             },
             "post_fx": self.post_fx,
             "planar_reflection": self.planar_reflection,
+            "local_fog_volumes": self.local_fog_volumes,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
             "skin_palette_count": self.skin_palettes.len(),
