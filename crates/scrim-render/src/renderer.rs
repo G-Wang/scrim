@@ -19,6 +19,9 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+mod highlight;
+#[cfg(test)]
+mod highlight_tests;
 #[cfg(test)]
 mod pbr_material_tests;
 mod post_fx;
@@ -342,6 +345,7 @@ pub struct Renderer {
     hdr_caps: post_fx::HdrCaps,
     hdr: Option<post_fx::HdrState>,
     skin: Option<skin::SkinState>,
+    highlight: Option<highlight::Highlight>,
 }
 
 #[cfg(test)]
@@ -350,6 +354,7 @@ pub(crate) struct PassCounts {
     pub(crate) mesh_uploads: usize,
     pub(crate) instance_uploads: usize,
     pub(crate) skin_uploads: usize,
+    pub(crate) highlight_passes: usize,
     pub(crate) shadows: usize,
     pub(crate) shadow_draws: usize,
     pub(crate) main_draws: usize,
@@ -946,6 +951,7 @@ impl Renderer {
             hdr_caps,
             hdr: None,
             skin: None,
+            highlight: None,
         })
     }
 
@@ -1329,6 +1335,33 @@ impl Renderer {
             };
             self.primitive_cache.insert(key, mesh);
         }
+        // Resolve once per isolated instance list. No allocation, extra
+        // pass or GPU object creation for absent or unmatched selections.
+        let mut selected = Vec::<(usize, u32)>::new();
+        let cue = frame.occluded_highlight.as_ref().filter(|cue| {
+            if cue.opacity == 0.0 {
+                return false;
+            }
+            for (i, d) in draw_items.iter().enumerate() {
+                if d.translucent || !cue.ids.contains(&instances[d.idx as usize].id) {
+                    continue;
+                }
+                if let Some((start, end)) = selected.last_mut() {
+                    let first = &draw_items[*start];
+                    if *end == d.idx
+                        && first.key == d.key
+                        && first.is_custom == d.is_custom
+                        && first.mat_key == d.mat_key
+                        && first.skin_palette == d.skin_palette
+                    {
+                        *end += 1;
+                        continue;
+                    }
+                }
+                selected.push((i, d.idx + 1));
+            }
+            !selected.is_empty()
+        });
         if use_hdr {
             if let Some(hdr) = self.hdr.as_mut() {
                 hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
@@ -1350,7 +1383,15 @@ impl Renderer {
             }
         } else {
             let depth = self.depth_view.texture();
-            if depth.width() != cfg.width || depth.height() != cfg.height {
+            let resized = depth.width() != cfg.width || depth.height() != cfg.height;
+            if cue.is_some() {
+                // Upgrade only on demand. Reuse this attachment when the
+                // selection clears instead of caching a second SDR depth.
+                if resized || !depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+                    self.depth_view =
+                        post_fx::make_sampleable_depth(&self.device, cfg.width, cfg.height);
+                }
+            } else if resized {
                 self.depth_view = make_depth(&self.device, cfg);
             }
         }
@@ -1391,6 +1432,13 @@ impl Renderer {
             instances,
             MAX_TEXTURE_CACHE_BYTES,
         );
+        if cue.is_some() {
+            let skinned = selected
+                .iter()
+                .any(|(i, _)| draw_items[*i].skin_palette.is_some());
+            self.prepare_highlight(cfg, skinned);
+        }
+        let highlight = self.highlight.as_ref().zip(cue);
         let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-instances-buf"),
             size: inst_bytes.len() as u64,
@@ -1752,6 +1800,50 @@ impl Renderer {
                 );
             }
 
+            if let Some((h, cue)) = highlight {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-highlight-depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &h.selected,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                let mut silhouette = RunEmitter::new(
+                    &h.rigid,
+                    h.skinned.as_ref(),
+                    &frame_bg,
+                    Some(&self.shadow_bind_group),
+                    &self.textures,
+                    skin_upload.as_ref(),
+                    Some(2),
+                    3,
+                );
+                for &(idx, end) in &selected {
+                    let d = &draw_items[idx];
+                    if let Some(mesh) = lookup_mesh(d) {
+                        silhouette.emit(&mut pass, mesh, d.skin_palette, d.mat_key, d.idx, end);
+                    }
+                }
+                drop(pass);
+                #[cfg(test)]
+                {
+                    self.passes.highlight_passes += 2;
+                }
+                h.composite(
+                    self,
+                    &mut encoder,
+                    main_depth_view,
+                    final_color_view,
+                    camera,
+                    cue,
+                );
+            }
             if target.is_some() {
                 self.queue.submit([encoder.finish()]);
             } else {

@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `Frame::occluded_highlight` optionally tints only the hidden parts of selected opaque actors. Existing JSON and hashes are unchanged by default. Add `occluded_highlight: None` to exhaustive Rust frame literals.
 - `scrim-render` supports fixed directional shadow coverage with `DirectionalLight::with_shadow_bounds`. Old JSON and hashes keep automatic fitting. Add `shadow_bounds: None` to exhaustive Rust light literals.
 - **Visual QA Telemetry & Connected-Component Diff Region (`scrim-render`, `scrim`, closes #51):**
   - Added `FrameRenderingTelemetry`, `Renderer::hdr_fallback_reason`, and `Renderer::frame_rendering_telemetry` (emitting per-frame `"rendering"` active-path & fallback telemetry in `scrim clip` JSON: `backend`, `hdr_active`, `hdr_fallback_reason`, `bloom`, `contact_ao`, `ssgi`, `dof`, `spatial_aa`, `dither`, `sss_lut`, `shadows` matching live GPU pass/shader guards 1:1).
