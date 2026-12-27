@@ -41,8 +41,10 @@ pub use clip::{
 };
 pub use ik::{IkSolveResult, solve_look_at, solve_two_bone_ik, step_spring_bone};
 pub use metrics::{
-    AnimPoseStore, EntityPoseState, MAX_POSE_COORD, MAX_POSE_ENTITIES, MAX_POSE_SCALE,
-    MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary,
+    AnimPoseStore, AnnotatedMotionSummary, ContactPhase, ContactSlipReport, EntityPoseState,
+    FootContactAnnotation, FootSide, FrameFootContacts, MAX_POSE_COORD, MAX_POSE_ENTITIES,
+    MAX_POSE_SCALE, MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary, SlipSource,
+    SupportKind, WorstContactEvent,
 };
 pub use skeleton::{
     Bone, LocalPose, MAX_SKELETON_BONES, ModelPose, Skeleton, SkinPalette, Trs, mat4_mul_scalar,

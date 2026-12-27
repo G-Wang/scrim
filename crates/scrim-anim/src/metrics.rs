@@ -380,6 +380,12 @@ fn take_opt_vec3(cur: &mut &[u8]) -> Result<Option<Vec3>, Error> {
     }
 }
 
+mod contact;
+pub use contact::{
+    AnnotatedMotionSummary, ContactPhase, ContactSlipReport, FootContactAnnotation, FootSide,
+    FrameFootContacts, SlipSource, SupportKind, WorstContactEvent,
+};
+
 /// One sampled frame fed into [`MotionAnalyzer::analyze`] for offline/scenario motion QA.
 #[derive(Clone, Debug)]
 pub struct MotionFrame {
