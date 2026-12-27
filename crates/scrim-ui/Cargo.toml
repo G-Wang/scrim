@@ -1,0 +1,21 @@
+[package]
+name = "scrim-ui"
+description = "Clean-room, bit-exact cross-architecture deterministic UI layout, zero-alloc dirty-flag display-list pipeline, software RGBA8 rasterizer, focus navigation, SUID checkpoints, and agent UI QA for Scrim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Headless deterministic UI only: zero GPU, windowing, OS threads, wall clocks, or global mutable state.
+[dependencies]
+png = "0.18"
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[lints]
+workspace = true

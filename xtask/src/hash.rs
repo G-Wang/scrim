@@ -512,6 +512,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m6::audio_dsp_voices_wav_and_snapshot".to_string(),
         case_m6_audio_dsp_voices_wav_and_snapshot(),
     );
+    cases.insert(
+        "m6::ui_layout_focus_raster_and_snapshot".to_string(),
+        case_m6_ui_layout_focus_raster_and_snapshot(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2964,6 +2968,373 @@ fn case_m6_audio_dsp_voices_wav_and_snapshot() -> u64 {
     h.finish()
 }
 
+fn case_m6_ui_layout_focus_raster_and_snapshot() -> u64 {
+    use scrim_core::{App, Config, Ctx, Error};
+    use scrim_ui::{
+        Align, FocusDir, Layout, NodeId, PLUGIN, SizeSpec, UiCanvasBuf, UiConfig, UiEngine,
+        UiImageBuf, UiNode, UiQaBudgets, UiScriptOp, UiStore, UiTelemetry, UiTheme, WidgetKind,
+        apply_script, decode_suid, encode_suid, evaluate_qa, hit_test, move_focus, rasterize_rgba8,
+    };
+
+    let theme = UiTheme::from_toml_str(
+        r##"
+        [spacing]
+        pad_sm = 4.0
+        pad_md = 6.0
+        gap_sm = 4.0
+
+        [palette]
+        canvas_bg = "#12161c"
+        surface = "#1c212a"
+        text = "#ecf1f8"
+        accent = "#3898e4"
+        "##,
+    )
+    .expect("golden theme valid");
+
+    let mut eng = UiEngine::new(320.0, 200.0, theme).expect("golden engine");
+    let mut canvas = UiCanvasBuf::new(16, 16).expect("canvas");
+    canvas.fill([36, 98, 178, 255]);
+    canvas.set_pixel(4, 5, [250, 210, 60, 255]);
+    eng.register_canvas(1, canvas).expect("register canvas");
+
+    let mut img = vec![0u8; 8 * 8 * 4];
+    for (i, px) in img.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let v = ((i as u32) * 3) as u8;
+        *px = [64, v.wrapping_add(80), 180, 255];
+    }
+    eng.register_image(2, UiImageBuf::new(8, 8, img).expect("image"))
+        .expect("register image");
+
+    let mut root = UiNode::new(NodeId(0), None, WidgetKind::Box);
+    root.key = "root".into();
+    root.layout = Layout::Column;
+    root.width = SizeSpec::Fixed(320.0);
+    root.height = SizeSpec::Fixed(200.0);
+    root.padding = [6.0, 6.0, 6.0, 6.0];
+    root.gap = 4.0;
+    root.bg = Some(eng.theme.palette.surface);
+    let root_id = eng.add_node(None, root).unwrap();
+
+    // Row with Label, Chip, Progress
+    let mut top = UiNode::new(NodeId(0), Some(root_id), WidgetKind::Box);
+    top.layout = Layout::Row;
+    top.width = SizeSpec::Fixed(308.0);
+    top.height = SizeSpec::Fixed(26.0);
+    top.gap = 6.0;
+    top.align = Align::Center;
+    let top_id = eng.add_node(Some(root_id), top).unwrap();
+
+    let mut lbl = UiNode::new(
+        NodeId(0),
+        Some(top_id),
+        WidgetKind::Label {
+            text: "HUD OK".into(),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    lbl.key = "lbl".into();
+    lbl.width = SizeSpec::Fixed(80.0);
+    eng.add_node(Some(top_id), lbl).unwrap();
+
+    let mut chip = UiNode::new(
+        NodeId(0),
+        Some(top_id),
+        WidgetKind::Chip {
+            label: "ON".into(),
+            selected: true,
+            scale: 1,
+        },
+    );
+    chip.key = "chip".into();
+    chip.action = "ui.chip".into();
+    chip.width = SizeSpec::Fixed(48.0);
+    chip.height = SizeSpec::Fixed(24.0);
+    let _chip_id = eng.add_node(Some(top_id), chip).unwrap();
+
+    let mut prog = UiNode::new(NodeId(0), Some(top_id), WidgetKind::Progress { value: 0.6 });
+    prog.width = SizeSpec::Fixed(90.0);
+    prog.height = SizeSpec::Fixed(12.0);
+    eng.add_node(Some(top_id), prog).unwrap();
+
+    // 2x2 Grid: Button, Choice, Check, Slider
+    let mut grid = UiNode::new(NodeId(0), Some(root_id), WidgetKind::Box);
+    grid.layout = Layout::Grid { columns: 2 };
+    grid.width = SizeSpec::Fixed(308.0);
+    grid.height = SizeSpec::Fixed(60.0);
+    grid.gap = 4.0;
+    let grid_id = eng.add_node(Some(root_id), grid).unwrap();
+
+    let mut btn = UiNode::new(
+        NodeId(0),
+        Some(grid_id),
+        WidgetKind::Button {
+            label: "Go".into(),
+            scale: 1,
+        },
+    );
+    btn.key = "btn".into();
+    btn.action = "ui.go".into();
+    btn.width = SizeSpec::Fixed(120.0);
+    btn.height = SizeSpec::Fixed(26.0);
+    let btn_id = eng.add_node(Some(grid_id), btn).unwrap();
+
+    let mut choice = UiNode::new(
+        NodeId(0),
+        Some(grid_id),
+        WidgetKind::Choice {
+            options: vec!["A".into(), "B".into(), "C".into()],
+            selected: 0,
+            scale: 1,
+        },
+    );
+    choice.key = "choice".into();
+    choice.action = "ui.choice".into();
+    choice.width = SizeSpec::Fixed(120.0);
+    choice.height = SizeSpec::Fixed(26.0);
+    let choice_id = eng.add_node(Some(grid_id), choice).unwrap();
+
+    let mut check = UiNode::new(
+        NodeId(0),
+        Some(grid_id),
+        WidgetKind::Check {
+            label: "SFX".into(),
+            checked: false,
+            scale: 1,
+        },
+    );
+    check.key = "check".into();
+    check.action = "ui.sfx".into();
+    check.width = SizeSpec::Fixed(120.0);
+    check.height = SizeSpec::Fixed(26.0);
+    let check_id = eng.add_node(Some(grid_id), check).unwrap();
+
+    let mut slider = UiNode::new(
+        NodeId(0),
+        Some(grid_id),
+        WidgetKind::Slider {
+            value: 0.4,
+            min: 0.0,
+            max: 1.0,
+            step: 0.1,
+        },
+    );
+    slider.key = "slider".into();
+    slider.action = "ui.vol".into();
+    slider.width = SizeSpec::Fixed(120.0);
+    slider.height = SizeSpec::Fixed(26.0);
+    let slider_id = eng.add_node(Some(grid_id), slider).unwrap();
+
+    // Bottom Row: Stack(Radial + Canvas), Image, Scroll
+    let mut bottom = UiNode::new(NodeId(0), Some(root_id), WidgetKind::Box);
+    bottom.layout = Layout::Row;
+    bottom.width = SizeSpec::Fixed(308.0);
+    bottom.height = SizeSpec::Fixed(80.0);
+    bottom.gap = 6.0;
+    let bottom_id = eng.add_node(Some(root_id), bottom).unwrap();
+
+    let mut stack = UiNode::new(NodeId(0), Some(bottom_id), WidgetKind::Box);
+    stack.layout = Layout::Stack;
+    stack.width = SizeSpec::Fixed(52.0);
+    stack.height = SizeSpec::Fixed(52.0);
+    stack.align = Align::Center;
+    let stack_id = eng.add_node(Some(bottom_id), stack).unwrap();
+
+    let mut radial = UiNode::new(
+        NodeId(0),
+        Some(stack_id),
+        WidgetKind::Radial {
+            value: 0.72,
+            start_angle_rad: 0.0,
+            sweep_rad: core::f32::consts::TAU,
+            thickness_px: 5.0,
+        },
+    );
+    radial.width = SizeSpec::Fixed(48.0);
+    radial.height = SizeSpec::Fixed(48.0);
+    eng.add_node(Some(stack_id), radial).unwrap();
+
+    let cnode = UiNode::new(
+        NodeId(0),
+        Some(stack_id),
+        WidgetKind::Canvas {
+            id: 1,
+            width: 16,
+            height: 16,
+        },
+    );
+    eng.add_node(Some(stack_id), cnode).unwrap();
+
+    let inode = UiNode::new(
+        NodeId(0),
+        Some(bottom_id),
+        WidgetKind::Image {
+            id: 2,
+            width: 24,
+            height: 24,
+        },
+    );
+    eng.add_node(Some(bottom_id), inode).unwrap();
+
+    let mut scroll = UiNode::new(
+        NodeId(0),
+        Some(bottom_id),
+        WidgetKind::Scroll {
+            content_w: 140.0,
+            content_h: 120.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            show_bar: true,
+        },
+    );
+    scroll.width = SizeSpec::Fixed(160.0);
+    scroll.height = SizeSpec::Fixed(70.0);
+    scroll.gap = 4.0;
+    let scroll_id = eng.add_node(Some(bottom_id), scroll).unwrap();
+    for i in 0..4u32 {
+        let mut item = UiNode::new(
+            NodeId(0),
+            Some(scroll_id),
+            WidgetKind::Button {
+                label: format!("Row {i}"),
+                scale: 1,
+            },
+        );
+        item.action = format!("row.{i}");
+        item.width = SizeSpec::Fixed(130.0);
+        item.height = SizeSpec::Fixed(24.0);
+        eng.add_node(Some(scroll_id), item).unwrap();
+    }
+
+    assert!(eng.update().expect("initial update"));
+    assert!(!eng.update().expect("clean steady-state 1"));
+    assert!(!eng.update().expect("clean steady-state 2"));
+
+    // Focus, hit test, scripted edits, scroll clamp, in-place canvas paint-only update.
+    eng.set_focus(Some(btn_id)).unwrap();
+    let f1 = move_focus(&mut eng, FocusDir::Right).unwrap();
+    let f2 = move_focus(&mut eng, FocusDir::Down).unwrap();
+    let br = eng.rect_of(btn_id).unwrap();
+    let hit = hit_test(&eng, br.center_x(), br.center_y(), true);
+    let script_rep = apply_script(
+        &mut eng,
+        &[
+            UiScriptOp::ToggleCheck { node: check_id.0 },
+            UiScriptOp::SelectChoice {
+                node: choice_id.0,
+                index: 2,
+            },
+            UiScriptOp::SetSlider {
+                node: slider_id.0,
+                value: 0.8,
+            },
+            UiScriptOp::Scroll {
+                node: scroll_id.0,
+                dx: 0.0,
+                dy: 18.0,
+            },
+        ],
+    )
+    .unwrap();
+
+    let layouts_before_canvas = eng.stats().layout_passes;
+    let paints_before_canvas = eng.stats().paint_passes;
+    eng.mutate_canvas_in_place(1, |c| {
+        c.set_pixel(8, 8, [255, 80, 120, 255]);
+    })
+    .unwrap();
+    assert!(eng.update().unwrap());
+    assert_eq!(eng.stats().layout_passes, layouts_before_canvas);
+    assert_eq!(eng.stats().paint_passes, paints_before_canvas + 1);
+
+    let mut rgba = vec![0u8; 320 * 200 * 4];
+    let rstats = rasterize_rgba8(
+        eng.display_list(),
+        320,
+        200,
+        eng.theme.palette.canvas_bg,
+        &eng.assets,
+        &mut rgba,
+    )
+    .unwrap();
+
+    let qa = evaluate_qa(&eng, UiQaBudgets::default());
+    assert_eq!(qa.overlap_count, 0);
+    assert_eq!(qa.clip_count, 0);
+    assert_eq!(qa.out_of_bounds_count, 0);
+    assert_eq!(qa.small_hit_count, 0);
+    assert_eq!(qa.low_contrast_count, 0);
+    assert_eq!(qa.unreachable_focus_count, 0);
+
+    let suid = encode_suid(&eng).unwrap();
+    let rt = decode_suid(&suid).unwrap();
+    assert_eq!(rt, eng);
+
+    // Full App + PLUGIN 3-tick sim snapshot/restore check.
+    fn init_sim_ui(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let mut store = ctx.opaque_mut::<UiStore>()?;
+        let eng = store.engine_mut();
+        let mut r = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        r.width = SizeSpec::Fixed(320.0);
+        r.height = SizeSpec::Fixed(200.0);
+        r.bg = Some(eng.theme.palette.surface);
+        let rid = eng.add_node(None, r)?;
+        let mut b = UiNode::new(
+            NodeId(0),
+            Some(rid),
+            WidgetKind::Button {
+                label: "OK".into(),
+                scale: 1,
+            },
+        );
+        b.action = "ok".into();
+        b.width = SizeSpec::Fixed(80.0);
+        b.height = SizeSpec::Fixed(28.0);
+        eng.add_node(Some(rid), b)?;
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.plugin(&PLUGIN);
+    app.system("golden::init_ui", init_sim_ui)
+        .writes_opaque::<UiStore>();
+    app.schedule(r#"startup = ["golden::init_ui"]"#).unwrap();
+    let mut sim = app.build(&Config::default()).unwrap();
+    {
+        let mut cfg = sim.world.try_resource_mut::<UiConfig>().unwrap();
+        cfg.viewport_w = 320.0;
+        cfg.viewport_h = 200.0;
+    }
+    sim.step().unwrap();
+    sim.step().unwrap();
+    let snap = sim.try_snapshot().unwrap();
+    let sim_hash_2 = sim.hash().unwrap();
+    sim.step().unwrap();
+    let sim_hash_3 = sim.hash().unwrap();
+    sim.restore(&snap).unwrap();
+    assert_eq!(sim.hash().unwrap(), sim_hash_2);
+    sim.step().unwrap();
+    assert_eq!(sim.hash().unwrap(), sim_hash_3);
+    let tel = sim.world.try_resource::<UiTelemetry>().unwrap().clone();
+
+    let mut h = Fnv1a64::new();
+    h.write_u32(f1.map_or(u32::MAX, |n| n.0));
+    h.write_u32(f2.map_or(u32::MAX, |n| n.0));
+    h.write_u32(hit.map_or(u32::MAX, |n| n.0));
+    h.write_u32(script_rep.ops_applied);
+    h.write_u32(rstats.batches_drawn);
+    h.write_u32(rstats.quads_drawn);
+    h.write_u64(rstats.pixels_shaded);
+    h.write_bytes(&rgba);
+    h.write_bytes(&suid);
+    h.write_f32(qa.min_contrast_observed);
+    h.write_u32(qa.text_checked_count);
+    h.write_u64(tel.steps);
+    h.write_bytes(sim_hash_3.as_bytes());
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -3223,7 +3594,11 @@ mod tests {
             report.cases.get("render::loft"),
             Some(&0xf021_01df_c375_a6e5)
         );
-        assert_eq!(report.aggregate_hash, 0x0254_0ede_4817_f015);
+        assert_eq!(
+            report.cases.get("m6::ui_layout_focus_raster_and_snapshot"),
+            Some(&0x708e_e719_d58b_5a06)
+        );
+        assert_eq!(report.aggregate_hash, 0xe74a_671b_c123_ba61);
     }
 
     #[test]

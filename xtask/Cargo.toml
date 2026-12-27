@@ -16,6 +16,7 @@ scrim-nav = { path = "../crates/scrim-nav" }
 scrim-physics = { path = "../crates/scrim-physics" }
 scrim-render = { path = "../crates/scrim-render", default-features = false }
 scrim-stream = { path = "../crates/scrim-stream" }
+scrim-ui = { path = "../crates/scrim-ui" }
 serde_json = "1"
 
 [lints]
