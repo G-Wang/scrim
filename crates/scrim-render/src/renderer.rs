@@ -7,7 +7,7 @@
 
 use crate::image::RenderedImage;
 use crate::ir::{Camera, Frame, Instance, MAX_POINT_LIGHTS, Primitive, render_err};
-use crate::mesh::{Aabb, MeshData, Vertex, generate_primitive};
+use crate::mesh::{Aabb, MeshData, SkinInfluence, Vertex, generate_primitive};
 use bytemuck::{Pod, Zeroable};
 use scrim_core::Error;
 use scrim_core::glam::{Mat4, Vec3, Vec4};
@@ -26,6 +26,9 @@ mod post_fx;
 mod post_fx_tests;
 #[cfg(test)]
 mod pr4a_tests;
+mod skin;
+#[cfg(test)]
+mod skin_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
@@ -37,7 +40,7 @@ pub const MAX_DIMENSION: u32 = 4096;
 pub const MIN_SHADOW_SIZE: u32 = 128;
 /// Maximum number of distinct procedural primitive GPU meshes retained across frames.
 pub const MAX_CACHED_PRIMITIVES: usize = 512;
-/// Maximum aggregate vertex + index bytes uploaded for custom meshes in a single frame (128 MiB).
+/// Maximum aggregate vertex + index + skin-influence bytes uploaded for custom meshes in a single frame (128 MiB).
 pub const MAX_CUSTOM_MESH_FRAME_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Adapter selection preference for [`Renderer::new`].
@@ -148,8 +151,128 @@ struct InstanceGpu {
 
 struct GpuMesh {
     vb: wgpu::Buffer,
+    skin_vb: Option<wgpu::Buffer>,
     ib: wgpu::Buffer,
     index_count: u32,
+}
+
+/// Shared contiguous-run draw emitter across solid shadow, masked shadow, main opaque,
+/// and main translucent passes. Tracks pipeline/material/skin bind state and asserts
+/// preflight invariants in debug builds so skinned draws cannot be silently skipped.
+struct RunEmitter<'a> {
+    static_pipe: &'a wgpu::RenderPipeline,
+    skin_pipe: Option<&'a wgpu::RenderPipeline>,
+    frame_bg: &'a wgpu::BindGroup,
+    shadow_bg: Option<&'a wgpu::BindGroup>,
+    textures: &'a texture::TextureCache,
+    skin_upload: Option<&'a skin::SkinFrameUpload>,
+    mat_slot: Option<u32>,
+    skin_slot: u32,
+    bound_skinned: Option<bool>,
+    bound_mat: Option<texture::MaterialTextureKey>,
+    bound_skin_off: Option<u32>,
+    draws: usize,
+}
+
+impl<'a> RunEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        static_pipe: &'a wgpu::RenderPipeline,
+        skin_pipe: Option<&'a wgpu::RenderPipeline>,
+        frame_bg: &'a wgpu::BindGroup,
+        shadow_bg: Option<&'a wgpu::BindGroup>,
+        textures: &'a texture::TextureCache,
+        skin_upload: Option<&'a skin::SkinFrameUpload>,
+        mat_slot: Option<u32>,
+        skin_slot: u32,
+    ) -> Self {
+        Self {
+            static_pipe,
+            skin_pipe,
+            frame_bg,
+            shadow_bg,
+            textures,
+            skin_upload,
+            mat_slot,
+            skin_slot,
+            bound_skinned: None,
+            bound_mat: None,
+            bound_skin_off: None,
+            draws: 0,
+        }
+    }
+
+    fn emit(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: &GpuMesh,
+        skin_palette: Option<u64>,
+        mat_key: texture::MaterialTextureKey,
+        start: u32,
+        end: u32,
+    ) {
+        if let Some(pal_key) = skin_palette {
+            let (Some(pipe), Some(upload), Some(skin_vb)) =
+                (self.skin_pipe, self.skin_upload, mesh.skin_vb.as_ref())
+            else {
+                debug_assert!(
+                    false,
+                    "skinned draw missing prepared pipeline/upload/skin_vb"
+                );
+                return;
+            };
+            let Some(&off) = upload.offsets.get(&pal_key) else {
+                debug_assert!(false, "skinned draw missing planned skin palette offset");
+                return;
+            };
+            if self.bound_skinned != Some(true) {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, self.frame_bg, &[]);
+                if let Some(sbg) = self.shadow_bg {
+                    pass.set_bind_group(1, sbg, &[]);
+                }
+                self.bound_skinned = Some(true);
+                self.bound_mat = None;
+                self.bound_skin_off = None;
+            }
+            if let Some(mslot) = self.mat_slot
+                && self.bound_mat != Some(mat_key)
+            {
+                pass.set_bind_group(mslot, self.textures.group(mat_key), &[]);
+                self.bound_mat = Some(mat_key);
+            }
+            if self.bound_skin_off != Some(off) {
+                pass.set_bind_group(self.skin_slot, &upload.bind_group, &[off]);
+                self.bound_skin_off = Some(off);
+            }
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_vertex_buffer(1, skin_vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, start..end);
+            self.draws += 1;
+        } else {
+            if self.bound_skinned != Some(false) {
+                pass.set_pipeline(self.static_pipe);
+                pass.set_bind_group(0, self.frame_bg, &[]);
+                if let Some(sbg) = self.shadow_bg {
+                    pass.set_bind_group(1, sbg, &[]);
+                }
+                self.bound_skinned = Some(false);
+                self.bound_mat = None;
+                self.bound_skin_off = None;
+            }
+            if let Some(mslot) = self.mat_slot
+                && self.bound_mat != Some(mat_key)
+            {
+                pass.set_bind_group(mslot, self.textures.group(mat_key), &[]);
+                self.bound_mat = Some(mat_key);
+            }
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, start..end);
+            self.draws += 1;
+        }
+    }
 }
 
 /// PBR/lit `wgpu` renderer with bounded per-instance mesh caching,
@@ -161,6 +284,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     scene_shader: wgpu::ShaderModule,
+    shadow_mask_shader: wgpu::ShaderModule,
     frame_bgl: wgpu::BindGroupLayout,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
@@ -183,6 +307,7 @@ pub struct Renderer {
     textures: texture::TextureCache,
     hdr_caps: post_fx::HdrCaps,
     hdr: Option<post_fx::HdrState>,
+    skin: Option<skin::SkinState>,
 }
 
 #[cfg(test)]
@@ -190,7 +315,10 @@ pub struct Renderer {
 pub(crate) struct PassCounts {
     pub(crate) mesh_uploads: usize,
     pub(crate) instance_uploads: usize,
+    pub(crate) skin_uploads: usize,
     pub(crate) shadows: usize,
+    pub(crate) shadow_draws: usize,
+    pub(crate) main_draws: usize,
     pub(crate) views: usize,
 }
 
@@ -760,6 +888,7 @@ impl Renderer {
             device,
             queue,
             scene_shader: shader,
+            shadow_mask_shader,
             frame_bgl,
             shadow_bgl,
             shadow_bind_group,
@@ -782,6 +911,7 @@ impl Renderer {
             textures,
             hdr_caps,
             hdr: None,
+            skin: None,
         })
     }
 
@@ -921,27 +1051,40 @@ impl Renderer {
                 "instance storage buffer ({storage_bytes} bytes) exceeds device limit max_storage_buffer_binding_size={max_storage}"
             )));
         }
+        let skin_plan = skin::SkinUploadPlan::build(&self.device, frame, instances)?;
 
         // Upload ONLY custom meshes actually referenced by at least one instance,
         // enforcing both per-buffer device limits and a total per-frame byte budget.
-        let referenced_custom: BTreeSet<&str> = instances
-            .iter()
-            .filter_map(|inst| match &inst.mesh {
-                Primitive::Custom(name) => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
+        let mut referenced_custom: BTreeSet<&str> = BTreeSet::new();
+        let mut referenced_skinned_custom: BTreeSet<&str> = BTreeSet::new();
+        for inst in instances {
+            if let Primitive::Custom(name) = &inst.mesh {
+                referenced_custom.insert(name.as_str());
+                if inst.skin_palette.is_some() {
+                    referenced_skinned_custom.insert(name.as_str());
+                }
+            }
+        }
         let mut custom_bytes_total = 0u64;
         for &name in &referenced_custom {
             let mesh = frame
                 .custom_meshes
                 .get(name)
                 .ok_or_else(|| render_err(format!("referenced custom mesh {name:?} missing")))?;
+            let skin_bytes = if referenced_skinned_custom.contains(name) {
+                let inf = frame.skin_influences.get(name).ok_or_else(|| {
+                    render_err(format!(
+                        "referenced skinned custom mesh {name:?} missing skin_influences"
+                    ))
+                })?;
+                inf.byte_size() as u64
+            } else {
+                0
+            };
             let mesh_bytes = (mesh.vertices.len() as u64)
                 .saturating_mul(size_of::<Vertex>() as u64)
-                .saturating_add(
-                    (mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64),
-                );
+                .saturating_add((mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64))
+                .saturating_add(skin_bytes);
             custom_bytes_total = custom_bytes_total.saturating_add(mesh_bytes);
             if custom_bytes_total > MAX_CUSTOM_MESH_FRAME_BYTES {
                 return Err(render_err(format!(
@@ -952,11 +1095,15 @@ impl Renderer {
         let mut custom_gpu = BTreeMap::new();
         for name in referenced_custom {
             let mesh = &frame.custom_meshes[name];
-            #[cfg(test)]
-            {
-                self.passes.mesh_uploads += 1;
-            }
-            custom_gpu.insert(name.to_string(), upload_mesh(&self.device, name, mesh)?);
+            let influences = if referenced_skinned_custom.contains(name) {
+                Some(frame.skin_influences[name].influences())
+            } else {
+                None
+            };
+            custom_gpu.insert(
+                name.to_string(),
+                upload_mesh(&self.device, name, mesh, influences)?,
+            );
         }
 
         // Stage misses locally. A rejected draw must not evict the previous
@@ -967,6 +1114,8 @@ impl Renderer {
             idx: u32,
             key: String,
             is_custom: bool,
+            skin_palette: Option<u64>,
+            mat_key: texture::MaterialTextureKey,
             cast_shadow: bool,
             alpha_masked: bool,
             translucent: bool,
@@ -979,11 +1128,12 @@ impl Renderer {
             if !is_custom && !self.primitive_cache.contains_key(&key) && !pending.contains_key(&key)
             {
                 let mesh = generate_primitive(&inst.mesh)?;
-                let gpu = upload_mesh(&self.device, &key, &mesh)?;
+                let gpu = upload_mesh(&self.device, &key, &mesh, None)?;
                 pending.insert(key.clone(), gpu);
             }
             let translucent = texture::translucent(frame, &inst.material);
             let alpha_masked = inst.material.alpha_cutoff.is_some();
+            let mat_key = texture::material_key(&inst.material);
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
@@ -1044,6 +1194,8 @@ impl Renderer {
                     _ => key,
                 },
                 is_custom,
+                skin_palette: inst.skin_palette,
+                mat_key,
                 cast_shadow: inst.cast_shadow && !translucent,
                 alpha_masked,
                 translucent,
@@ -1098,6 +1250,36 @@ impl Renderer {
                 self.depth_view = make_depth(&self.device, cfg);
             }
         }
+        let skin_upload = if let Some(plan) = skin_plan {
+            let skin_state = self.skin.get_or_insert_with(|| {
+                skin::SkinState::new(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.shadow_mask_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                    self.target_format,
+                )
+            });
+            if use_hdr {
+                skin_state.ensure_hdr_pipelines(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                );
+            }
+            let upload = plan.upload(&self.device, &self.queue, &skin_state.bgl, frame);
+            #[cfg(test)]
+            {
+                self.passes.skin_uploads += 1;
+            }
+            Some(upload)
+        } else {
+            None
+        };
         self.textures.prepare(
             &self.device,
             &self.queue,
@@ -1114,6 +1296,7 @@ impl Renderer {
         self.queue.write_buffer(&inst_buf, 0, inst_bytes);
         #[cfg(test)]
         {
+            self.passes.mesh_uploads += custom_gpu.len();
             self.passes.instance_uploads += 1;
         }
 
@@ -1143,7 +1326,7 @@ impl Renderer {
         };
 
         // Each camera gets its own submit before the next uniform write. Meshes,
-        // instances, materials and the light-space shadow texture are shared.
+        // instances, materials, skin palettes, and the light-space shadow texture are shared.
         let mut images = Vec::new();
         for (view, camera) in cameras.iter().enumerate() {
             #[cfg(test)]
@@ -1159,6 +1342,9 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("scrim-render-encoder"),
                 });
+
+            let mut view_shadow_draws = 0usize;
+            let mut view_main_draws = 0usize;
 
             // Pass 0: Shadow depth map (opaque + alpha-cutout shadow casters)
             if view == 0 {
@@ -1183,42 +1369,101 @@ impl Renderer {
                 });
                 if frame.sun.casts_shadow {
                     let mut has_masked_casters = false;
-                    pass.set_pipeline(&self.shadow_pipeline);
-                    pass.set_bind_group(0, &frame_bg, &[]);
-                    for item in &draw_items {
+                    let mut solid = RunEmitter::new(
+                        &self.shadow_pipeline,
+                        self.skin.as_ref().map(|s| &s.shadow_pipeline),
+                        &frame_bg,
+                        None,
+                        &self.textures,
+                        skin_upload.as_ref(),
+                        None,
+                        1,
+                    );
+                    let mut i = 0usize;
+                    while i < draw_items.len() {
+                        let item = &draw_items[i];
                         if !item.cast_shadow {
+                            i += 1;
                             continue;
                         }
                         if item.alpha_masked {
                             has_masked_casters = true;
+                            i += 1;
                             continue;
                         }
-                        if let Some(m) = lookup_mesh(item) {
-                            pass.set_vertex_buffer(0, m.vb.slice(..));
-                            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                        let start = item.idx;
+                        let mut end = start + 1;
+                        let mut j = i + 1;
+                        while j < draw_items.len() {
+                            let next = &draw_items[j];
+                            if !next.cast_shadow
+                                || next.alpha_masked
+                                || next.idx != end
+                                || next.is_custom != item.is_custom
+                                || next.key != item.key
+                                || next.skin_palette != item.skin_palette
+                            {
+                                break;
+                            }
+                            end += 1;
+                            j += 1;
                         }
+                        if let Some(m) = lookup_mesh(item) {
+                            solid.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
+                        }
+                        i = j;
                     }
+                    view_shadow_draws += solid.draws;
+
                     if has_masked_casters {
-                        let mut bound = None;
-                        pass.set_pipeline(&self.shadow_mask_pipeline);
-                        pass.set_bind_group(0, &frame_bg, &[]);
-                        for item in &draw_items {
+                        let mut masked = RunEmitter::new(
+                            &self.shadow_mask_pipeline,
+                            self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
+                            &frame_bg,
+                            None,
+                            &self.textures,
+                            skin_upload.as_ref(),
+                            Some(1),
+                            2,
+                        );
+                        let mut i = 0usize;
+                        while i < draw_items.len() {
+                            let item = &draw_items[i];
                             if !item.cast_shadow || !item.alpha_masked {
+                                i += 1;
                                 continue;
                             }
-                            if let Some(m) = lookup_mesh(item) {
-                                let mat_key =
-                                    texture::material_key(&instances[item.idx as usize].material);
-                                if bound != Some(mat_key) {
-                                    pass.set_bind_group(1, self.textures.group(mat_key), &[]);
-                                    bound = Some(mat_key);
+                            let start = item.idx;
+                            let mut end = start + 1;
+                            let mut j = i + 1;
+                            while j < draw_items.len() {
+                                let next = &draw_items[j];
+                                if !next.cast_shadow
+                                    || !next.alpha_masked
+                                    || next.idx != end
+                                    || next.is_custom != item.is_custom
+                                    || next.key != item.key
+                                    || next.skin_palette != item.skin_palette
+                                    || next.mat_key != item.mat_key
+                                {
+                                    break;
                                 }
-                                pass.set_vertex_buffer(0, m.vb.slice(..));
-                                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                                pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                                end += 1;
+                                j += 1;
                             }
+                            if let Some(m) = lookup_mesh(item) {
+                                masked.emit(
+                                    &mut pass,
+                                    m,
+                                    item.skin_palette,
+                                    item.mat_key,
+                                    start,
+                                    end,
+                                );
+                            }
+                            i = j;
                         }
+                        view_shadow_draws += masked.draws;
                     }
                 }
             }
@@ -1243,6 +1488,14 @@ impl Renderer {
                         &self.translucent_pipeline,
                     )
                 };
+            let (skin_opaque_pipe, skin_translucent_pipe) = match (self.skin.as_ref(), use_hdr) {
+                (Some(s), true) => (
+                    s.hdr_opaque_pipeline.as_ref(),
+                    s.hdr_translucent_pipeline.as_ref(),
+                ),
+                (Some(s), false) => (Some(&s.opaque_pipeline), Some(&s.translucent_pipeline)),
+                (None, _) => (None, None),
+            };
 
             // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
             {
@@ -1275,54 +1528,110 @@ impl Renderer {
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.draw(0..3, 0..1);
 
-                // Both PBR pipelines share the same layout. Bind once per run of
-                // equal texture tuples without reordering opaque draws or alpha blending.
-                let mut bound = None;
-                let mut bind_material = |pass: &mut wgpu::RenderPass<'_>, idx: u32| {
-                    let key = texture::material_key(&instances[idx as usize].material);
-                    if bound != Some(key) {
-                        pass.set_bind_group(2, self.textures.group(key), &[]);
-                        bound = Some(key);
-                    }
-                };
-                // Opaque 3D geometry (depth write enabled)
-                pass.set_pipeline(opaque_pipe);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                pass.set_bind_group(1, &self.shadow_bind_group, &[]);
+                // Opaque 3D geometry (depth write enabled), coalescing contiguous
+                // identical (mesh, material, skin_palette) runs without reordering.
+                let mut opaque = RunEmitter::new(
+                    opaque_pipe,
+                    skin_opaque_pipe,
+                    &frame_bg,
+                    Some(&self.shadow_bind_group),
+                    &self.textures,
+                    skin_upload.as_ref(),
+                    Some(2),
+                    3,
+                );
                 let mut translucent_order = Vec::new();
-                for item in &draw_items {
+                let mut i = 0usize;
+                while i < draw_items.len() {
+                    let item = &draw_items[i];
                     if item.translucent {
                         let d2 =
                             (instances[item.idx as usize].position - camera.eye).length_squared();
                         translucent_order.push((d2, item));
+                        i += 1;
                         continue;
                     }
-                    if let Some(m) = lookup_mesh(item) {
-                        bind_material(&mut pass, item.idx);
-                        pass.set_vertex_buffer(0, m.vb.slice(..));
-                        pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                    let start = item.idx;
+                    let mut end = start + 1;
+                    let mut j = i + 1;
+                    while j < draw_items.len() {
+                        let next = &draw_items[j];
+                        if next.translucent
+                            || next.idx != end
+                            || next.is_custom != item.is_custom
+                            || next.key != item.key
+                            || next.skin_palette != item.skin_palette
+                            || next.mat_key != item.mat_key
+                        {
+                            break;
+                        }
+                        end += 1;
+                        j += 1;
                     }
+                    if let Some(m) = lookup_mesh(item) {
+                        opaque.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
+                    }
+                    i = j;
                 }
+                view_main_draws += opaque.draws;
 
                 // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
                 if !translucent_order.is_empty() {
                     translucent_order.sort_by(|(da, a), (db, b)| {
                         db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx))
                     });
-                    pass.set_pipeline(translucent_pipe);
-                    pass.set_bind_group(0, &frame_bg, &[]);
-                    pass.set_bind_group(1, &self.shadow_bind_group, &[]);
-                    for (_, item) in translucent_order {
-                        if let Some(m) = lookup_mesh(item) {
-                            bind_material(&mut pass, item.idx);
-                            pass.set_vertex_buffer(0, m.vb.slice(..));
-                            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..m.index_count, 0, item.idx..item.idx + 1);
+                    let mut translucent = RunEmitter::new(
+                        translucent_pipe,
+                        skin_translucent_pipe,
+                        &frame_bg,
+                        Some(&self.shadow_bind_group),
+                        &self.textures,
+                        skin_upload.as_ref(),
+                        Some(2),
+                        3,
+                    );
+                    let mut i = 0usize;
+                    while i < translucent_order.len() {
+                        let item = translucent_order[i].1;
+                        let start = item.idx;
+                        let mut end = start + 1;
+                        let mut j = i + 1;
+                        while j < translucent_order.len() {
+                            let next = translucent_order[j].1;
+                            if next.idx != end
+                                || next.is_custom != item.is_custom
+                                || next.key != item.key
+                                || next.skin_palette != item.skin_palette
+                                || next.mat_key != item.mat_key
+                            {
+                                break;
+                            }
+                            end += 1;
+                            j += 1;
                         }
+                        if let Some(m) = lookup_mesh(item) {
+                            translucent.emit(
+                                &mut pass,
+                                m,
+                                item.skin_palette,
+                                item.mat_key,
+                                start,
+                                end,
+                            );
+                        }
+                        i = j;
                     }
+                    view_main_draws += translucent.draws;
                 }
             }
+
+            #[cfg(test)]
+            {
+                self.passes.shadow_draws += view_shadow_draws;
+                self.passes.main_draws += view_main_draws;
+            }
+            #[cfg(not(test))]
+            let _ = (view_shadow_draws, view_main_draws);
 
             // Pass 2 (optional bloom pyramid) + Pass 3 (composite + tonemap + sRGB encode)
             if let Some(hdr) = hdr_state {
@@ -1512,7 +1821,12 @@ fn request_adapter(instance: &wgpu::Instance, pref: BackendPref) -> Result<wgpu:
     }
 }
 
-fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<GpuMesh, Error> {
+fn upload_mesh(
+    device: &wgpu::Device,
+    label: &str,
+    mesh: &MeshData,
+    influences: Option<&[SkinInfluence]>,
+) -> Result<GpuMesh, Error> {
     let max_buf = device.limits().max_buffer_size;
     let v_bytes = bytemuck::cast_slice(&mesh.vertices);
     if (v_bytes.len() as u64) > max_buf {
@@ -1528,6 +1842,25 @@ fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<Gp
             i_bytes.len()
         )));
     }
+    let s_bytes: Option<&[u8]> = if let Some(inf) = influences {
+        if inf.len() != mesh.vertices.len() {
+            return Err(render_err(format!(
+                "skin influence count {} does not match vertex count {} for `{label}`",
+                inf.len(),
+                mesh.vertices.len()
+            )));
+        }
+        let bytes = bytemuck::cast_slice(inf);
+        if (bytes.len() as u64) > max_buf {
+            return Err(render_err(format!(
+                "skin influence buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
+                bytes.len()
+            )));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
 
     let vb = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(&format!("vb:{label}")),
@@ -1540,6 +1873,27 @@ fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<Gp
         .map_err(|e| render_err(format!("vertex buffer map failed for `{label}`: {e}")))?
         .copy_from_slice(v_bytes);
     vb.unmap();
+
+    let skin_vb = if let Some(bytes) = s_bytes {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("skin_vb:{label}")),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        buf.slice(..)
+            .get_mapped_range_mut()
+            .map_err(|e| {
+                render_err(format!(
+                    "skin influence buffer map failed for `{label}`: {e}"
+                ))
+            })?
+            .copy_from_slice(bytes);
+        buf.unmap();
+        Some(buf)
+    } else {
+        None
+    };
 
     let ib = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(&format!("ib:{label}")),
@@ -1555,6 +1909,7 @@ fn upload_mesh(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Result<Gp
 
     Ok(GpuMesh {
         vb,
+        skin_vb,
         ib,
         index_count: mesh.indices.len() as u32,
     })

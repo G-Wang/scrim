@@ -76,6 +76,11 @@ a PR is merged.
   License. `envBRDFApprox` follows B. Karis, "Physically Based Shading on Mobile"
   (*SIGGRAPH Courses*, 2014).
 
+- **Schur-Complement KKT Active-Set 4-Influence Skin Weight Compressor (`compress_best_four`)** (`crates/scrim-render/src/mesh/skin.rs`):
+  Clean-room deterministic Rust port adapted from `bestFour` in `gokayfem/conceptual-smooth-rigging`
+  (<https://github.com/gokayfem/conceptual-smooth-rigging>), Copyright (c) 2026 Gökay Aydoğan,
+  MIT License.
+
 - **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.

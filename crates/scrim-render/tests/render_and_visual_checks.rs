@@ -152,6 +152,7 @@ fn sample_courtyard_frame(tick: u64, rover_x: f32, rover_y_offset: f32) -> Frame
             ),
         ],
         post_fx: Default::default(),
+        ..Default::default()
     }
 }
 

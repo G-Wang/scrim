@@ -68,10 +68,18 @@ var emissive_tex: texture_2d<f32>;
 @group(2) @binding(5)
 var micro_detail_tex: texture_2d<f32>;
 
+@group(3) @binding(0)
+var<uniform> skin_mats: array<mat4x4<f32>, 256>;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+}
+
+struct SkinIn {
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
 }
 
 // ---------- Pass 0: Directional Shadow Map ----------
@@ -183,25 +191,62 @@ struct MainOut {
     @location(3) @interpolate(flat) inst_idx: u32,
 }
 
+fn safe_normalize_normal(n_raw: vec3<f32>) -> vec3<f32> {
+    let n_max = max(abs(n_raw.x), max(abs(n_raw.y), abs(n_raw.z)));
+    let n_scaled = n_raw / max(n_max, 1e-37);
+    let n_scaled_len = length(n_scaled);
+    return select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        n_scaled / max(n_scaled_len, 1e-6),
+        n_max > 0.0 && n_scaled_len > 1e-6,
+    );
+}
+
 @vertex
 fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     let inst = instances[inst_idx];
     let world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
     let n_raw = (inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
-    let n_max = max(abs(n_raw.x), max(abs(n_raw.y), abs(n_raw.z)));
-    let n_scaled = n_raw / max(n_max, 1e-37);
-    let n_scaled_len = length(n_scaled);
-    let world_n = select(
-        vec3<f32>(0.0, 1.0, 0.0),
-        n_scaled / max(n_scaled_len, 1e-6),
-        n_max > 0.0 && n_scaled_len > 1e-6,
-    );
+    let world_n = safe_normalize_normal(n_raw);
     var out: MainOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.world_normal = world_n;
     // Untextured custom meshes may have arbitrary finite UVs. Keep such
     // varyings out of interpolation and sampling even for neutral fallbacks.
+    out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
+    out.inst_idx = inst_idx;
+    return out;
+}
+
+@vertex
+fn vs_main_skin(
+    v: VertexIn,
+    skin: SkinIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> MainOut {
+    let inst = instances[inst_idx];
+    // Pairwise blend matching CPU mesh::skin::blend.
+    let m = (skin_mats[skin.joints.x] * skin.weights.x + skin_mats[skin.joints.y] * skin.weights.y)
+        + (skin_mats[skin.joints.z] * skin.weights.z + skin_mats[skin.joints.w] * skin.weights.w);
+    let pos_skin = (m * vec4<f32>(v.position, 1.0)).xyz;
+
+    // Exact cofactor of the blended 3x3 linear part: columns are c1 x c2, c2 x c0, c0 x c1.
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let n_cof = cof0 * v.normal.x + cof1 * v.normal.y + cof2 * v.normal.z;
+    let n_skin = safe_normalize_normal(n_cof);
+
+    let world_pos = (inst.model * vec4<f32>(pos_skin, 1.0)).xyz;
+    let world_n = safe_normalize_normal((inst.normal_mat * vec4<f32>(n_skin, 0.0)).xyz);
+    var out: MainOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
     return out;

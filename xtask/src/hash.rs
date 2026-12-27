@@ -526,6 +526,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         case_m7_sss_lut_and_postfx_quality_hash(),
     );
     cases.insert(
+        "m7::instancing_and_skinning_ir_hash".to_string(),
+        case_m7_instancing_and_skinning_ir_hash(),
+    );
+    cases.insert(
         "m8::anim_retarget_adapter_hash".to_string(),
         case_m8_anim_retarget_adapter_hash(),
     );
@@ -1832,6 +1836,7 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
                 ),
             ],
             post_fx: Default::default(),
+            ..Default::default()
         };
 
         let ir_hex = frame.ir_hash().expect("ir_hash");
@@ -2213,6 +2218,179 @@ fn case_m7_sss_lut_and_postfx_quality_hash() -> u64 {
     assert_eq!(inspect["post_fx"]["dither"], true);
     assert_eq!(inspect["post_fx"]["contact_ao"]["enabled"], true);
 
+    h.write_str(&ir_hex);
+    h.write_u64(wire.len() as u64);
+    h.finish()
+}
+
+/// Exercises M7c PR 3 + PR 4b deterministic skinning IR (`SkinPaletteData`,
+/// `SkinInfluenceData`, `Instance::with_skin_palette`, deformed AABB/projection,
+/// gated `scrim-render-ir-skin-ext-v1` `ir_hash()`, JSON round-trip) and
+/// `compress_best_four` (`G = I`, correlated PSD Gram, active-set boundary, and
+/// degenerate-Gram fallback).
+fn case_m7_instancing_and_skinning_ir_hash() -> u64 {
+    use scrim_core::glam::Mat4;
+    use scrim_render::{
+        Camera, Frame, Instance, Material, MeshData, Primitive, SkinInfluence, SkinInfluenceData,
+        SkinPaletteData, Vertex, compress_best_four,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. compress_best_four: G = I with duplicate merging & N = 6 exact simplex projection.
+    let id_merged = compress_best_four(&[(3, 0.3), (1, 0.5), (3, 0.2)], None, 8).unwrap();
+    let id_six = compress_best_four(
+        &[
+            (0, 0.50),
+            (1, 0.25),
+            (2, 0.12),
+            (3, 0.07),
+            (4, 0.04),
+            (5, 0.02),
+        ],
+        None,
+        8,
+    )
+    .unwrap();
+    for inf in [id_merged, id_six] {
+        for j in inf.joints {
+            h.write_u32(u32::from(j));
+        }
+        for w in inf.weights {
+            h.write_f32(w);
+        }
+    }
+
+    // 2. compress_best_four: correlated 6-bone PSD Gram + active-set boundary + zero fallback.
+    let basis: [[f64; 3]; 6] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.6, 0.6, 0.5],
+        [0.61, 0.59, 0.50],
+        [0.2, 0.8, 0.1],
+    ];
+    let mut gram = vec![0.0_f64; 36];
+    for i in 0..6 {
+        for j in 0..6 {
+            gram[i * 6 + j] =
+                basis[i][0] * basis[j][0] + basis[i][1] * basis[j][1] + basis[i][2] * basis[j][2];
+        }
+    }
+    let six_in = [
+        (0u16, 0.30f32),
+        (1, 0.22),
+        (2, 0.16),
+        (3, 0.12),
+        (4, 0.11),
+        (5, 0.09),
+    ];
+    let gram_res = compress_best_four(&six_in, Some(&gram), 8).unwrap();
+    let zero_res = compress_best_four(&six_in, Some(&[0.0_f64; 36]), 8).unwrap();
+    for inf in [gram_res, zero_res] {
+        for j in inf.joints {
+            h.write_u32(u32::from(j));
+        }
+        for w in inf.weights {
+            h.write_f32(w);
+        }
+    }
+
+    // 3. Skinned Frame IR with 2 distinct palettes sharing 1 custom mesh + deformed AABBs/projection.
+    let mesh = MeshData {
+        vertices: vec![
+            Vertex::new([-0.5, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            Vertex::new([0.5, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            Vertex::new([0.5, 1.2, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            Vertex::new([-0.5, 1.2, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+    };
+    let inf_stream = SkinInfluenceData::new(vec![
+        SkinInfluence::rigid(0),
+        SkinInfluence::rigid(0),
+        SkinInfluence::from_two(0, 0.5, 1, 0.5).unwrap(),
+        SkinInfluence::rigid(1),
+    ])
+    .unwrap();
+    let pal_a = SkinPaletteData::new(vec![
+        Mat4::from_translation(Vec3::new(-2.0, 0.0, 0.0)).to_cols_array(),
+        (Mat4::from_translation(Vec3::new(-2.0, 0.6, 0.0))
+            * Mat4::from_quat(quat_from_rotation_z(-0.5))
+            * Mat4::from_scale(Vec3::new(1.2, 0.85, 1.0))
+            * Mat4::from_translation(Vec3::new(0.0, -0.6, 0.0)))
+        .to_cols_array(),
+    ])
+    .unwrap();
+    let pal_b = SkinPaletteData::new(vec![
+        Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)).to_cols_array(),
+        (Mat4::from_translation(Vec3::new(2.0, 0.6, 0.0))
+            * Mat4::from_quat(quat_from_rotation_z(0.5))
+            * Mat4::from_scale(Vec3::new(0.9, 1.15, 1.0))
+            * Mat4::from_translation(Vec3::new(0.0, -0.6, 0.0)))
+        .to_cols_array(),
+    ])
+    .unwrap();
+
+    let mut frame = Frame {
+        tick: 90,
+        elapsed_s: 1.5,
+        camera: Camera {
+            eye: Vec3::new(0.0, 1.0, 9.0),
+            target: Vec3::new(0.0, 0.6, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 48.0,
+            near: 0.1,
+            far: 80.0,
+        },
+        ..Default::default()
+    };
+    frame.custom_meshes.insert("rig_quad".into(), mesh);
+    frame.skin_influences.insert("rig_quad".into(), inf_stream);
+    frame.skin_palettes.insert(10, pal_a);
+    frame.skin_palettes.insert(20, pal_b);
+    frame.instances.push(
+        Instance::new(
+            1,
+            "rig_left",
+            Primitive::Custom("rig_quad".into()),
+            Vec3::ZERO,
+            Material::matte(0.8, 0.35, 0.25, 0.5),
+        )
+        .with_skin_palette(10),
+    );
+    frame.instances.push(
+        Instance::new(
+            2,
+            "rig_right",
+            Primitive::Custom("rig_quad".into()),
+            Vec3::ZERO,
+            Material::matte(0.25, 0.65, 0.85, 0.4),
+        )
+        .with_skin_palette(20),
+    );
+
+    let ir_hex = frame.ir_hash().expect("skin ir_hash");
+    let wire = serde_json::to_vec(&frame).expect("skin serde");
+    let round: Frame = serde_json::from_slice(&wire).expect("skin round-trip");
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().expect("skin round ir_hash"), ir_hex);
+
+    let projected = frame.project_instances(320, 180).expect("skin project");
+    for p in &projected {
+        h.write_u64(p.id);
+        for c in p.world_aabb.min.to_array() {
+            h.write_f32(c);
+        }
+        for c in p.world_aabb.max.to_array() {
+            h.write_f32(c);
+        }
+        if let Some(bb) = p.screen_bbox {
+            for c in bb {
+                h.write_f32(c);
+            }
+        }
+    }
     h.write_str(&ir_hex);
     h.write_u64(wire.len() as u64);
     h.finish()
@@ -4128,10 +4306,14 @@ mod tests {
             Some(&0xd8f0_79d2_17a5_929e)
         );
         assert_eq!(
+            report.cases.get("m7::instancing_and_skinning_ir_hash"),
+            Some(&0x66eb_7075_a57e_f36b)
+        );
+        assert_eq!(
             report.cases.get("m8::anim_retarget_adapter_hash"),
             Some(&0x2fa6_5867_b97b_2c74)
         );
-        assert_eq!(report.aggregate_hash, 0xe3cf_de77_9412_4147);
+        assert_eq!(report.aggregate_hash, 0xe32d_7f61_0e77_2311);
     }
 
     #[test]
