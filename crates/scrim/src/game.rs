@@ -374,11 +374,15 @@ impl<'a> Host<'a> {
     }
 }
 
-pub(crate) fn known_code(code: &str) -> &'static str {
+pub(crate) fn known_code_opt(code: &str) -> Option<&'static str> {
     crate::errors::ERROR_CODES
         .iter()
         .find(|(c, _)| *c == code)
-        .map_or("E-RUNNER", |(c, _)| *c)
+        .map(|(c, _)| *c)
+}
+
+fn known_code(code: &str) -> &'static str {
+    known_code_opt(code).unwrap_or("E-RUNNER")
 }
 
 /// Parsed `game.toml` manifest naming a game's plugins, runner binary, default

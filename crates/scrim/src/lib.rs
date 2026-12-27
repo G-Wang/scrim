@@ -19,11 +19,11 @@ pub mod scenario;
 pub use commands::{API, COMMANDS, dispatch};
 pub use control::{
     CONTROL_METHODS, ControlMeta, ControlState, DEFAULT_CONTROL_TIMEOUT_MS, DEFAULT_SERVE_ADDR,
-    LineRead, MAX_CONTROL_GET_PATHS, MAX_CONTROL_LINE_BYTES, MAX_CONTROL_STEP_TICKS,
-    MAX_CONTROL_TIMEOUT_MS, MAX_SNAPSHOT_HEX_BYTES, MAX_SNAPSHOT_SLOTS, MAX_SNAPSHOT_SLOTS_BYTES,
-    MCP_PROTOCOL_VERSIONS, attach_repl, attach_repl_io, ctl_call, handle_request,
-    read_bounded_line, serve_mcp, serve_mcp_io, serve_tcp, serve_tcp_on_listener,
-    validate_loopback_addr,
+    DEFAULT_SERVER_IO_TIMEOUT_MS, LineRead, MAX_CONTROL_GET_PATHS, MAX_CONTROL_LINE_BYTES,
+    MAX_CONTROL_STEP_TICKS, MAX_CONTROL_TIMEOUT_MS, MAX_SNAPSHOT_HEX_BYTES, MAX_SNAPSHOT_SLOTS,
+    MAX_SNAPSHOT_SLOTS_BYTES, MCP_PROTOCOL_VERSIONS, attach_repl, attach_repl_io, ctl_call,
+    handle_request, read_bounded_line, serve_mcp, serve_mcp_io, serve_tcp, serve_tcp_on_listener,
+    serve_tcp_on_listener_with_timeout, validate_loopback_addr,
 };
 pub use errors::{
     ERROR_CODES, control_err, parse_cli_value, replace_file, toml_to_json, validate_output_file_arg,

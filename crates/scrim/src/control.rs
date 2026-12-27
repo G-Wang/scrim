@@ -16,14 +16,14 @@
 use crate::errors::{
     control_err, io_err, parse_cli_value, replace_file, usage, validate_output_file_arg,
 };
-use crate::game::known_code;
+use crate::game::known_code_opt;
 use scrim_core::{Error, MAX_JSON_DEPTH, Sim, Time, Value};
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Maximum NDJSON request or response line length (`4 MiB`).
@@ -40,12 +40,15 @@ pub const MAX_SNAPSHOT_HEX_BYTES: usize = 1024 * 1024;
 pub const MAX_CONTROL_GET_PATHS: usize = 256;
 /// Default client socket connect/read/write timeout (`30_000` ms).
 pub const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 30_000;
+/// Default server-side per-connection socket read/write timeout (`30_000` ms) to prevent
+/// stalled loopback clients from blocking the single-owner TCP accept loop indefinitely.
+pub const DEFAULT_SERVER_IO_TIMEOUT_MS: u64 = 30_000;
 /// Maximum client socket timeout (`300_000` ms = 5 min).
 pub const MAX_CONTROL_TIMEOUT_MS: u64 = 300_000;
 /// Default ephemeral loopback bind address for bare `scrim run --serve`.
 pub const DEFAULT_SERVE_ADDR: &str = "127.0.0.1:0";
-/// Supported MCP protocol versions (NDJSON stdio transport).
-pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+/// Supported MCP protocol versions (NDJSON stdio transport, newest first).
+pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Stable catalog of all 13 core live control methods (`name`, `params_summary`, `doc`).
 pub const CONTROL_METHODS: &[(&str, &str, &str)] = &[
@@ -97,12 +100,12 @@ pub const CONTROL_METHODS: &[(&str, &str, &str)] = &[
     (
         "snapshot",
         "{ slot: \"...\" } | { path: \"...\" } | { hex: true }",
-        "Capture a canonical binary snapshot into a bounded memory slot, atomic file path, or inline hex (<= 1 MiB)",
+        "Capture a canonical binary snapshot into a bounded memory slot, confined relative file path, or inline hex (<= 1 MiB)",
     ),
     (
         "restore",
         "{ slot: \"...\" } | { path: \"...\" } | { hex: \"...\" }",
-        "Atomically restore the live Sim from a named slot, regular snapshot file, or inline hex payload",
+        "Atomically restore the live Sim from a named slot, confined relative snapshot file, or inline hex payload",
     ),
     (
         "hash",
@@ -123,7 +126,10 @@ pub enum LineRead {
     Eof,
     /// Complete line (trailing `\r\n` or `\n` stripped), guaranteed `<= limit` bytes.
     Line(String),
-    /// Line exceeded `limit` bytes before `\n` (buffer was never grown past `limit`).
+    /// Line exceeded `limit` bytes before `\n` (buffer never grew past `limit + 1`).
+    ///
+    /// Stream position is unspecified after `TooLong` (we deliberately do not drain
+    /// unbounded attacker bytes); callers MUST close or abort the stream immediately.
     TooLong,
 }
 
@@ -151,10 +157,13 @@ pub fn validate_loopback_addr(raw: &str) -> Result<SocketAddr, Error> {
     Ok(addr)
 }
 
-/// Reads at most `limit` bytes up to `\n` without unbounded allocation.
+/// Reads at most `limit` content bytes (excluding trailing `\r\n` or `\n`) without
+/// unbounded allocation.
 ///
-/// If a line exceeds `limit` bytes, stops buffering immediately and drains up to
-/// `drain_cap` remaining bytes seeking `\n` before returning [`LineRead::TooLong`].
+/// Handles CRLF lines of exact `limit` length even when `\r` and `\n` are split across
+/// `BufRead` chunks or when `\r` appears at EOF. On [`LineRead::TooLong`], returns
+/// immediately without draining unbounded attacker bytes — callers MUST close or abort
+/// the stream rather than attempting to read subsequent frames.
 pub fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<LineRead, Error> {
     let mut buf: Vec<u8> = Vec::new();
     let mut saw_any = false;
@@ -194,27 +203,13 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Lin
             reader.consume(nl + 1);
             break;
         }
-        if buf.len().saturating_add(chunk.len()) > limit {
-            let chunk_len = chunk.len();
-            reader.consume(chunk_len);
-            // Drain remaining bytes of this oversized line up to a hard cap so framed stdio can recover or bail cleanly.
-            let mut drained: usize = 0;
-            let drain_cap = limit.saturating_mul(2).max(1024);
-            while drained < drain_cap {
-                let more = match reader.fill_buf() {
-                    Ok([]) => break,
-                    Ok(m) => m,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                if let Some(nl) = more.iter().position(|&b| b == b'\n') {
-                    reader.consume(nl + 1);
-                    break;
-                }
-                let n = more.len();
-                reader.consume(n);
-                drained = drained.saturating_add(n);
-            }
+        let next_len = buf.len().saturating_add(chunk.len());
+        // Permit `limit + 1` buffered bytes solely when the final byte is `\r` so a split
+        // exact-`limit` CRLF (`[..limit, '\r']` + `['\n']`) or EOF `\r` succeeds cleanly.
+        let allow_pending_cr = next_len == limit.saturating_add(1) && chunk.last() == Some(&b'\r');
+        if next_len > limit && !allow_pending_cr {
+            let n = chunk.len();
+            reader.consume(n);
             return Ok(LineRead::TooLong);
         }
         let n = chunk.len();
@@ -224,6 +219,9 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Lin
 
     if buf.last() == Some(&b'\r') {
         buf.pop();
+    }
+    if buf.len() > limit {
+        return Ok(LineRead::TooLong);
     }
     let text = String::from_utf8(buf)
         .map_err(|e| control_err(format!("control line is not valid UTF-8: {e}")))?;
@@ -235,10 +233,13 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Lin
 pub struct ControlMeta {
     pub scenario_path: String,
     pub scenario_name: String,
-    pub seed: u64,
     pub tick_hz: u32,
     pub parallel: bool,
     pub schema_json: Value,
+    /// Optional base directory confining relative `snapshot.path` / `restore.path`
+    /// file operations (no absolute paths, no `..`, no symlinks). When `None`, file-path
+    /// snapshots/restores are disabled and clients must use `slot` or `hex`.
+    pub snapshot_root: Option<PathBuf>,
 }
 
 /// Single-owner mutable simulation session backing TCP JSON-RPC, MCP stdio, and tests.
@@ -249,6 +250,7 @@ pub struct ControlState {
     slots: BTreeMap<String, Vec<u8>>,
     slots_bytes: usize,
     quit_requested: bool,
+    mcp_protocol_version: &'static str,
 }
 
 impl ControlState {
@@ -261,6 +263,7 @@ impl ControlState {
             slots: BTreeMap::new(),
             slots_bytes: 0,
             quit_requested: false,
+            mcp_protocol_version: MCP_PROTOCOL_VERSIONS[0],
         }
     }
 
@@ -297,7 +300,7 @@ impl ControlState {
         Ok(json!({
             "scenario": self.meta.scenario_path,
             "name": self.meta.scenario_name,
-            "seed": self.meta.seed,
+            "seed": self.sim.seed(),
             "tick_hz": self.meta.tick_hz,
             "parallel": self.meta.parallel,
             "tick": self.sim.tick(),
@@ -335,7 +338,7 @@ impl ControlState {
                 Ok(json!({
                     "scenario": self.meta.scenario_path,
                     "name": self.meta.scenario_name,
-                    "seed": self.meta.seed,
+                    "seed": self.sim.seed(),
                     "tick_hz": self.meta.tick_hz,
                     "parallel": self.meta.parallel,
                     "methods": methods,
@@ -460,6 +463,7 @@ impl ControlState {
                                 arr.len()
                             )));
                         }
+                        let mut seen = BTreeSet::new();
                         let mut values = Map::with_capacity(arr.len());
                         for item in arr {
                             let path = item.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(
@@ -469,6 +473,11 @@ impl ControlState {
                                     )
                                 },
                             )?;
+                            if !seen.insert(path) {
+                                return Err(control_err(format!(
+                                    "duplicate path `{path}` in `get.paths`"
+                                )));
+                            }
                             values.insert(path.to_owned(), self.sim.get(path)?);
                         }
                         Ok(json!({
@@ -518,7 +527,8 @@ impl ControlState {
                         "`input.value` = {raw} must be a finite f32"
                     )));
                 }
-                let val = if raw == 0.0 { 0.0_f32 } else { raw as f32 };
+                let raw_f32 = raw as f32;
+                let val = if raw_f32 == 0.0 { 0.0_f32 } else { raw_f32 };
                 self.sim.input(action, val)?;
                 Ok(json!({
                     "action": action,
@@ -592,18 +602,17 @@ impl ControlState {
 
         if let Some(sv) = params.get("slot") {
             let slot = validate_slot_name(sv)?;
-            let bytes = self.sim.try_snapshot()?;
-            let prev_len = self.slots.get(slot).map_or(0, Vec::len);
             if !self.slots.contains_key(slot) && self.slots.len() >= MAX_SNAPSHOT_SLOTS {
                 return Err(control_err(format!(
                     "snapshot slot limit reached ({MAX_SNAPSHOT_SLOTS} slots); overwrite an existing slot"
                 )));
             }
+            let bytes = self.sim.try_snapshot()?;
+            let prev_len = self.slots.get(slot).map_or(0, Vec::len);
             let next_total = self
                 .slots_bytes
                 .saturating_sub(prev_len)
-                .checked_add(bytes.len())
-                .unwrap_or(usize::MAX);
+                .saturating_add(bytes.len());
             if next_total > MAX_SNAPSHOT_SLOTS_BYTES {
                 return Err(control_err(format!(
                     "snapshot slot `{slot}` ({} B) would exceed MAX_SNAPSHOT_SLOTS_BYTES ({MAX_SNAPSHOT_SLOTS_BYTES} B)",
@@ -627,10 +636,12 @@ impl ControlState {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| control_err("`snapshot.path` must be a non-empty string"))?;
-            let path = Path::new(raw);
-            validate_output_file_arg(path, "snapshot.path")?;
+            let resolved =
+                resolve_confined_snapshot_path(self.meta.snapshot_root.as_deref(), raw, true)?;
+            validate_output_file_arg(&resolved, "snapshot.path")
+                .map_err(|e| control_err(e.message))?;
             let bytes = self.sim.try_snapshot()?;
-            replace_file(path, &bytes)?;
+            replace_file(&resolved, &bytes)?;
             return Ok(json!({
                 "path": raw,
                 "bytes": bytes.len(),
@@ -688,7 +699,9 @@ impl ControlState {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| control_err("`restore.path` must be a non-empty string"))?;
-            let bytes = read_snapshot_file_bounded(Path::new(raw))?;
+            let resolved =
+                resolve_confined_snapshot_path(self.meta.snapshot_root.as_deref(), raw, false)?;
+            let bytes = read_snapshot_file_bounded(&resolved)?;
             self.sim.restore(&bytes)?;
         } else if let Some(hv) = params.get("hex") {
             let hex = hv
@@ -798,6 +811,157 @@ fn hex_nibble(b: u8) -> Result<u8, Error> {
     }
 }
 
+/// Resolves a relative snapshot/restore path strictly inside `root`, rejecting absolute
+/// paths, `..` traversal, trailing directory slashes, and any symlink component (parent or leaf).
+fn resolve_confined_snapshot_path(
+    root: Option<&Path>,
+    raw: &str,
+    create_parents: bool,
+) -> Result<PathBuf, Error> {
+    let label = if create_parents {
+        "snapshot.path"
+    } else {
+        "restore.path"
+    };
+    let Some(root) = root else {
+        return Err(control_err(format!(
+            "`{label}` is disabled in this control session (use `slot` or `hex`, or configure `ControlMeta::snapshot_root`)"
+        )));
+    };
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.trim() != raw
+    {
+        return Err(control_err(format!(
+            "`{label}` `{raw}` must be a clean relative file path without trailing separators or NUL bytes"
+        )));
+    }
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg.to_str().is_none() {
+                    return Err(control_err(format!(
+                        "`{label}` `{raw}` contains invalid UTF-8 path segment"
+                    )));
+                }
+                normals.push(seg);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(control_err(format!(
+                    "`{label}` `{raw}` must be a relative path confined under the session snapshot directory (absolute paths and `..` are forbidden)"
+                )));
+            }
+        }
+    }
+    if normals.is_empty() {
+        return Err(control_err(format!(
+            "`{label}` `{raw}` must name a file under the session snapshot directory"
+        )));
+    }
+
+    let base = fs::canonicalize(root).map_err(|e| {
+        io_err(format!(
+            "failed to resolve session snapshot root `{}`: {e}",
+            root.display()
+        ))
+    })?;
+    if !base.is_dir() {
+        return Err(control_err(format!(
+            "session snapshot root `{}` is not a directory",
+            base.display()
+        )));
+    }
+
+    let mut cur = base;
+    for seg in &normals[..normals.len() - 1] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(control_err(format!(
+                        "`{label}` `{raw}` traverses symlinked directory `{}` (symlinks are forbidden)",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(control_err(format!(
+                        "`{label}` `{raw}` parent `{}` is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if create_parents {
+                    fs::create_dir(&cur).map_err(|ce| {
+                        io_err(format!(
+                            "failed to create snapshot directory `{}`: {ce}",
+                            cur.display()
+                        ))
+                    })?;
+                    let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                        io_err(format!(
+                            "failed to stat created snapshot directory `{}`: {me}",
+                            cur.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(control_err(format!(
+                            "`{label}` `{raw}` parent `{}` changed concurrently",
+                            cur.display()
+                        )));
+                    }
+                } else {
+                    return Err(io_err(format!(
+                        "failed to read snapshot `{}`: {e}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(io_err(format!(
+                    "failed to stat snapshot parent `{}`: {e}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+
+    cur.push(normals[normals.len() - 1]);
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(control_err(format!(
+                    "`{label}` `{raw}` targets a symlink (symlinks are forbidden)"
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(control_err(format!(
+                    "`{label}` `{raw}` is not a regular file"
+                )));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !create_parents {
+                return Err(io_err(format!(
+                    "failed to read snapshot `{}`: {e}",
+                    cur.display()
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(io_err(format!(
+                "failed to stat snapshot `{}`: {e}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(cur)
+}
+
 fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, Error> {
     let pre = fs::symlink_metadata(path)
         .map_err(|e| io_err(format!("failed to read snapshot `{}`: {e}", path.display())))?;
@@ -823,6 +987,9 @@ fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, Error> {
             ),
         ));
     }
+    // Note: std::fs::File::open under `#![forbid(unsafe_code)]` cannot pass `O_NOFOLLOW`/
+    // `O_NONBLOCK` directly; we verify regular-file type & identity immediately on the open
+    // handle below (plus `(dev, ino)` on Unix, and length consistency on non-Unix).
     let file = fs::File::open(path)
         .map_err(|e| io_err(format!("failed to open snapshot `{}`: {e}", path.display())))?;
     let open = file
@@ -838,6 +1005,15 @@ fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, Error> {
     {
         use std::os::unix::fs::MetadataExt;
         if open.dev() != pre.dev() || open.ino() != pre.ino() {
+            return Err(control_err(format!(
+                "snapshot `{}` changed concurrently while opening",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if open.len() != pre.len() {
             return Err(control_err(format!(
                 "snapshot `{}` changed concurrently while opening",
                 path.display()
@@ -884,95 +1060,124 @@ fn jsonrpc_err(id: Value, rpc_code: i64, message: impl Into<String>, scrim_code:
 }
 
 fn validate_rpc_id(id: &Value) -> bool {
-    matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+    match id {
+        Value::Null | Value::String(_) => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
+}
+
+struct RpcEnvelope {
+    id: Option<Value>,
+    method: String,
+    params: Value,
+}
+
+/// Shared JSON-RPC 2.0 request/notification envelope parser used by both TCP control and MCP stdio.
+/// Batch arrays are intentionally rejected for bounded single-frame DoS safety.
+fn parse_jsonrpc_envelope(line: &str) -> Result<RpcEnvelope, Option<Value>> {
+    let parsed: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(Some(jsonrpc_err(
+                Value::Null,
+                -32700,
+                format!("JSON parse error: {e}"),
+                "E-CONTROL",
+            )));
+        }
+    };
+    let Some(obj) = parsed.as_object() else {
+        return Err(Some(jsonrpc_err(
+            Value::Null,
+            -32600,
+            "invalid JSON-RPC request: expected JSON object (batch arrays are not supported)",
+            "E-CONTROL",
+        )));
+    };
+    let id = match obj.get("id") {
+        Some(v) if validate_rpc_id(v) => Some(v.clone()),
+        Some(_) => {
+            return Err(Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "invalid JSON-RPC `id` (must be string, integer, or null)",
+                "E-CONTROL",
+            )));
+        }
+        None => None,
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(Some(jsonrpc_err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid JSON-RPC request: expected `\"jsonrpc\": \"2.0\"`",
+            "E-CONTROL",
+        )));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Err(Some(jsonrpc_err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid JSON-RPC request: missing string `method`",
+            "E-CONTROL",
+        )));
+    };
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Err(id.map(|req_id| {
+                jsonrpc_err(
+                    req_id,
+                    -32602,
+                    "invalid JSON-RPC `params`: expected JSON object",
+                    "E-CONTROL",
+                )
+            }));
+        }
+    };
+    Ok(RpcEnvelope {
+        id,
+        method: method.to_owned(),
+        params,
+    })
 }
 
 /// Processes a single NDJSON JSON-RPC 2.0 request line against `state`.
 ///
 /// Returns `None` for valid JSON-RPC notifications (no `"id"` key).
 pub fn handle_request(state: &mut ControlState, line: &str) -> Option<Value> {
-    let parsed: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(jsonrpc_err(
-                Value::Null,
-                -32700,
-                format!("JSON parse error: {e}"),
-                "E-CONTROL",
-            ));
-        }
+    let env = match parse_jsonrpc_envelope(line) {
+        Ok(env) => env,
+        Err(resp) => return resp,
     };
-    let Some(obj) = parsed.as_object() else {
-        return Some(jsonrpc_err(
-            Value::Null,
-            -32600,
-            "invalid JSON-RPC request: expected JSON object (batch arrays are not supported)",
-            "E-CONTROL",
-        ));
-    };
-    let id = match obj.get("id") {
-        Some(v) if validate_rpc_id(v) => Some(v.clone()),
-        Some(_) => {
-            return Some(jsonrpc_err(
-                Value::Null,
-                -32600,
-                "invalid JSON-RPC `id` (must be string, number, or null)",
-                "E-CONTROL",
-            ));
-        }
-        None => None,
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(jsonrpc_err(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "invalid JSON-RPC request: expected `\"jsonrpc\": \"2.0\"`",
-            "E-CONTROL",
-        ));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(jsonrpc_err(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "invalid JSON-RPC request: missing string `method`",
-            "E-CONTROL",
-        ));
-    };
-    let default_params = json!({});
-    let params = obj.get("params").unwrap_or(&default_params);
-    if !params.is_object() && !params.is_null() {
-        return id.map(|req_id| {
-            jsonrpc_err(
-                req_id,
-                -32602,
-                "invalid JSON-RPC `params`: expected JSON object",
-                "E-CONTROL",
-            )
-        });
-    }
-
-    let is_known = CONTROL_METHODS.iter().any(|(n, _, _)| *n == method);
+    let is_known = CONTROL_METHODS.iter().any(|(n, _, _)| *n == env.method);
     if !is_known {
-        return id.map(|req_id| {
+        return env.id.map(|req_id| {
             let valid: Vec<&str> = CONTROL_METHODS.iter().map(|(n, _, _)| *n).collect();
             jsonrpc_err(
                 req_id,
                 -32601,
-                format!("unknown control method `{method}` (available: {valid:?})"),
+                format!(
+                    "unknown control method `{}` (available: {valid:?})",
+                    env.method
+                ),
                 "E-CONTROL",
             )
         });
     }
 
-    match state.dispatch_method(method, params) {
-        Ok(res) => id.map(|req_id| jsonrpc_ok(req_id, res)),
+    match state.dispatch_method(&env.method, &env.params) {
+        Ok(res) => env.id.map(|req_id| jsonrpc_ok(req_id, res)),
         Err(err) => {
             let rpc_code = if err.code == "E-CONTROL" {
                 -32602
             } else {
                 -32000
             };
-            id.map(|req_id| jsonrpc_err(req_id, rpc_code, err.message, err.code))
+            env.id
+                .map(|req_id| jsonrpc_err(req_id, rpc_code, err.message, err.code))
         }
     }
 }
@@ -991,12 +1196,30 @@ pub fn serve_tcp(state: &mut ControlState, addr_str: &str) -> Result<(), Error> 
     serve_tcp_on_listener(state, listener, &mut lock)
 }
 
-/// Serves NDJSON JSON-RPC 2.0 over an already-bound loopback `TcpListener`, writing the
-/// startup ready line to `ready_out`.
+/// Serves NDJSON JSON-RPC 2.0 over an already-bound loopback `TcpListener` using
+/// [`DEFAULT_SERVER_IO_TIMEOUT_MS`] per-connection read/write timeouts, writing the startup
+/// ready line to `ready_out`.
 pub fn serve_tcp_on_listener<W: Write>(
     state: &mut ControlState,
     listener: TcpListener,
     ready_out: &mut W,
+) -> Result<(), Error> {
+    serve_tcp_on_listener_with_timeout(
+        state,
+        listener,
+        ready_out,
+        Duration::from_millis(DEFAULT_SERVER_IO_TIMEOUT_MS),
+    )
+}
+
+/// Serves NDJSON JSON-RPC 2.0 over an already-bound loopback `TcpListener` with an explicit
+/// per-connection socket read/write timeout so stalled clients are dropped without blocking
+/// subsequent `ctl` / `attach` / `quit` requests.
+pub fn serve_tcp_on_listener_with_timeout<W: Write>(
+    state: &mut ControlState,
+    listener: TcpListener,
+    ready_out: &mut W,
+    io_timeout: Duration,
 ) -> Result<(), Error> {
     let local_addr = listener
         .local_addr()
@@ -1012,7 +1235,7 @@ pub fn serve_tcp_on_listener<W: Write>(
         "addr": local_addr.to_string(),
         "scenario": state.meta.scenario_path,
         "name": state.meta.scenario_name,
-        "seed": state.meta.seed,
+        "seed": state.sim.seed(),
         "tick_hz": state.meta.tick_hz,
         "tick": state.sim.tick(),
         "hash": state.sim.hash()?,
@@ -1025,12 +1248,22 @@ pub fn serve_tcp_on_listener<W: Write>(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(control_err(format!("TCP accept error: {e}"))),
         };
-        let _ = serve_tcp_connection(state, stream);
+        let _ = serve_tcp_connection(state, stream, io_timeout);
     }
     Ok(())
 }
 
-fn serve_tcp_connection(state: &mut ControlState, stream: TcpStream) -> Result<(), Error> {
+fn serve_tcp_connection(
+    state: &mut ControlState,
+    stream: TcpStream,
+    io_timeout: Duration,
+) -> Result<(), Error> {
+    stream
+        .set_read_timeout(Some(io_timeout))
+        .map_err(|e| io_err(format!("set TCP read timeout: {e}")))?;
+    stream
+        .set_write_timeout(Some(io_timeout))
+        .map_err(|e| io_err(format!("set TCP write timeout: {e}")))?;
     let mut writer = stream
         .try_clone()
         .map_err(|e| io_err(format!("clone TCP stream: {e}")))?;
@@ -1067,8 +1300,8 @@ fn serve_tcp_connection(state: &mut ControlState, stream: TcpStream) -> Result<(
     Ok(())
 }
 
-/// Runs the MCP NDJSON stdio server (`2024-11-05` / `2025-03-26`, no `Content-Length` framing)
-/// over stdin/stdout until EOF or `scrim_quit`.
+/// Runs the MCP NDJSON stdio server (`2025-06-18` / `2025-03-26` / `2024-11-05`, no
+/// `Content-Length` framing) over stdin/stdout until EOF or `scrim_quit`.
 pub fn serve_mcp(state: &mut ControlState) -> Result<(), Error> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -1084,9 +1317,9 @@ pub fn serve_mcp_io<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<(), Error> {
     while !state.quit_requested() {
-        match read_bounded_line(reader, MAX_CONTROL_LINE_BYTES)? {
-            LineRead::Eof => break,
-            LineRead::TooLong => {
+        match read_bounded_line(reader, MAX_CONTROL_LINE_BYTES) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::TooLong) => {
                 let err = jsonrpc_err(
                     Value::Null,
                     -32600,
@@ -1098,7 +1331,7 @@ pub fn serve_mcp_io<R: BufRead, W: Write>(
                 write_ndjson_line(writer, &err)?;
                 break;
             }
-            LineRead::Line(line) => {
+            Ok(LineRead::Line(line)) => {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -1106,13 +1339,19 @@ pub fn serve_mcp_io<R: BufRead, W: Write>(
                     write_ndjson_line(writer, &resp)?;
                 }
             }
+            Err(e) if e.code == "E-CONTROL" => {
+                let err = jsonrpc_err(Value::Null, -32700, e.message, e.code);
+                write_ndjson_line(writer, &err)?;
+                break;
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
-fn mcp_tools_list() -> Value {
-    let tools = vec![
+fn mcp_tools_list(include_output_schema: bool) -> Value {
+    let mut tools = vec![
         json!({
             "name": "scrim_describe",
             "description": "Return reflected simulation schema, stores, actions, commands, and control methods.",
@@ -1162,8 +1401,13 @@ fn mcp_tools_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" } }
+                    "path": { "type": "string", "minLength": 1 },
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_CONTROL_GET_PATHS,
+                        "items": { "type": "string", "minLength": 1 }
+                    }
                 },
                 "additionalProperties": false
             }
@@ -1174,7 +1418,7 @@ fn mcp_tools_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": { "type": "string", "minLength": 1 },
                     "value": {}
                 },
                 "required": ["path", "value"],
@@ -1187,7 +1431,7 @@ fn mcp_tools_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string" },
+                    "action": { "type": "string", "minLength": 1 },
                     "value": { "type": "number" }
                 },
                 "required": ["action", "value"],
@@ -1200,8 +1444,8 @@ fn mcp_tools_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string" },
-                    "data": {}
+                    "name": { "type": "string", "minLength": 1 },
+                    "data": { "type": "object" }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -1209,25 +1453,25 @@ fn mcp_tools_list() -> Value {
         }),
         json!({
             "name": "scrim_snapshot",
-            "description": "Capture a canonical snapshot into a named memory `slot`, atomic file `path`, or inline `hex: true` (<= 1 MiB).",
+            "description": "Capture a canonical snapshot into a named memory `slot`, confined relative file `path`, or inline `hex: true` (<= 1 MiB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slot": { "type": "string" },
-                    "path": { "type": "string" },
-                    "hex": { "type": "boolean" }
+                    "slot": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
+                    "hex": { "type": "boolean", "const": true }
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "scrim_restore",
-            "description": "Restore the live simulation from a saved `slot`, regular file `path`, or inline `hex` payload.",
+            "description": "Restore the live simulation from a saved `slot`, confined relative file `path`, or inline `hex` payload.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slot": { "type": "string" },
-                    "path": { "type": "string" },
+                    "slot": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
                     "hex": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -1250,83 +1494,46 @@ fn mcp_tools_list() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
     ];
+    if include_output_schema {
+        for tool in &mut tools {
+            if let Some(obj) = tool.as_object_mut() {
+                obj.insert("outputSchema".into(), json!({ "type": "object" }));
+            }
+        }
+    }
     json!({ "tools": tools })
 }
 
 fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
-    let parsed: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(jsonrpc_err(
-                Value::Null,
-                -32700,
-                format!("JSON parse error: {e}"),
-                "E-CONTROL",
-            ));
-        }
+    let env = match parse_jsonrpc_envelope(line) {
+        Ok(env) => env,
+        Err(resp) => return resp,
     };
-    let Some(obj) = parsed.as_object() else {
-        return Some(jsonrpc_err(
-            Value::Null,
-            -32600,
-            "invalid MCP JSON-RPC message: expected object",
-            "E-CONTROL",
-        ));
-    };
-    let id = match obj.get("id") {
-        Some(v) if validate_rpc_id(v) => Some(v.clone()),
-        Some(_) => {
-            return Some(jsonrpc_err(
-                Value::Null,
-                -32600,
-                "invalid JSON-RPC `id`",
-                "E-CONTROL",
-            ));
-        }
-        None => None,
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(jsonrpc_err(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "expected `\"jsonrpc\": \"2.0\"`",
-            "E-CONTROL",
-        ));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(jsonrpc_err(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "missing string `method`",
-            "E-CONTROL",
-        ));
-    };
-    let default_params = json!({});
-    let params = obj.get("params").unwrap_or(&default_params);
-    if !params.is_object() && !params.is_null() {
-        return id.map(|req_id| {
-            jsonrpc_err(
-                req_id,
-                -32602,
-                "invalid MCP JSON-RPC `params`: expected JSON object",
-                "E-CONTROL",
-            )
-        });
-    }
 
-    match method {
-        "notifications/initialized" | "notifications/cancelled" => None,
-        "initialize" => {
-            let requested = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(MCP_PROTOCOL_VERSIONS[0]);
-            let negotiated = if MCP_PROTOCOL_VERSIONS.contains(&requested) {
-                requested
-            } else {
-                MCP_PROTOCOL_VERSIONS[0]
+    match (env.method.as_str(), env.id.as_ref()) {
+        ("notifications/initialized" | "notifications/cancelled", None) => None,
+        ("initialize", _) => {
+            let requested = match env.params.get("protocolVersion") {
+                None => MCP_PROTOCOL_VERSIONS[0],
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return env.id.map(|req_id| {
+                        jsonrpc_err(
+                            req_id,
+                            -32602,
+                            "`initialize.protocolVersion` must be a string",
+                            "E-CONTROL",
+                        )
+                    });
+                }
             };
-            id.map(|req_id| {
+            let negotiated = MCP_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|v| *v == requested)
+                .unwrap_or(MCP_PROTOCOL_VERSIONS[0]);
+            state.mcp_protocol_version = negotiated;
+            env.id.map(|req_id| {
                 jsonrpc_ok(
                     req_id,
                     json!({
@@ -1342,11 +1549,15 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
                 )
             })
         }
-        "ping" => id.map(|req_id| jsonrpc_ok(req_id, json!({}))),
-        "tools/list" => id.map(|req_id| jsonrpc_ok(req_id, mcp_tools_list())),
-        "tools/call" => {
-            let Some(pobj) = params.as_object() else {
-                return id.map(|req_id| {
+        ("ping", _) => env.id.map(|req_id| jsonrpc_ok(req_id, json!({}))),
+        ("tools/list", _) => {
+            let include_output_schema = state.mcp_protocol_version == "2025-06-18";
+            env.id
+                .map(|req_id| jsonrpc_ok(req_id, mcp_tools_list(include_output_schema)))
+        }
+        ("tools/call", _) => {
+            let Some(pobj) = env.params.as_object() else {
+                return env.id.map(|req_id| {
                     jsonrpc_err(
                         req_id,
                         -32602,
@@ -1356,10 +1567,12 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
                 });
             };
             if let Err(e) = reject_unknown_params(pobj, &["name", "arguments"], "tools/call") {
-                return id.map(|req_id| jsonrpc_err(req_id, -32602, e.message, e.code));
+                return env
+                    .id
+                    .map(|req_id| jsonrpc_err(req_id, -32602, e.message, e.code));
             }
             let Some(tool_name) = pobj.get("name").and_then(Value::as_str) else {
-                return id.map(|req_id| {
+                return env.id.map(|req_id| {
                     jsonrpc_err(
                         req_id,
                         -32602,
@@ -1369,7 +1582,7 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
                 });
             };
             let Some(core_method) = tool_name.strip_prefix("scrim_") else {
-                return id.map(|req_id| {
+                return env.id.map(|req_id| {
                     jsonrpc_err(
                         req_id,
                         -32602,
@@ -1379,7 +1592,7 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
                 });
             };
             if !CONTROL_METHODS.iter().any(|(n, _, _)| *n == core_method) {
-                return id.map(|req_id| {
+                return env.id.map(|req_id| {
                     jsonrpc_err(
                         req_id,
                         -32602,
@@ -1390,14 +1603,17 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
             }
             let empty_args = json!({});
             let arguments = pobj.get("arguments").unwrap_or(&empty_args);
+            let include_structured = state.mcp_protocol_version == "2025-06-18";
             let call_result = match state.dispatch_method(core_method, arguments) {
                 Ok(val) => {
                     let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": val,
-                        "isError": false,
-                    })
+                    let mut m = Map::new();
+                    m.insert("content".into(), json!([{ "type": "text", "text": text }]));
+                    if include_structured {
+                        m.insert("structuredContent".into(), val);
+                    }
+                    m.insert("isError".into(), Value::Bool(false));
+                    Value::Object(m)
                 }
                 Err(err) => {
                     let err_obj = json!({
@@ -1406,16 +1622,18 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
                         "error": err.message,
                     });
                     let text = serde_json::to_string(&err_obj).unwrap_or_else(|_| "{}".into());
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": err_obj,
-                        "isError": true,
-                    })
+                    let mut m = Map::new();
+                    m.insert("content".into(), json!([{ "type": "text", "text": text }]));
+                    if include_structured {
+                        m.insert("structuredContent".into(), err_obj);
+                    }
+                    m.insert("isError".into(), Value::Bool(true));
+                    Value::Object(m)
                 }
             };
-            id.map(|req_id| jsonrpc_ok(req_id, call_result))
+            env.id.map(|req_id| jsonrpc_ok(req_id, call_result))
         }
-        other => id.map(|req_id| {
+        (other, _) => env.id.map(|req_id| {
             jsonrpc_err(
                 req_id,
                 -32601,
@@ -1438,6 +1656,11 @@ fn write_ndjson_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), Erro
 
 fn connect_loopback(addr_str: &str, timeout_ms: u64) -> Result<(SocketAddr, TcpStream), Error> {
     let addr = validate_loopback_addr(addr_str)?;
+    if addr.port() == 0 {
+        return Err(control_err(format!(
+            "cannot connect to port 0 in `{addr}`: pass the concrete listening port printed by `scrim run --serve`"
+        )));
+    }
     if timeout_ms == 0 || timeout_ms > MAX_CONTROL_TIMEOUT_MS {
         return Err(usage(format!(
             "`--timeout-ms` must be in 1..={MAX_CONTROL_TIMEOUT_MS}, got {timeout_ms}"
@@ -1455,13 +1678,17 @@ fn connect_loopback(addr_str: &str, timeout_ms: u64) -> Result<(SocketAddr, TcpS
     Ok((addr, stream))
 }
 
+/// Sends a single JSON-RPC 2.0 request and reads its response.
+///
+/// Outer `Err` signals a fatal transport/framing/envelope error (caller must close socket);
+/// inner `Ok(Err(e))` signals a well-formed JSON-RPC error object where the socket stays open.
 fn rpc_roundtrip(
     writer: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
     id: u64,
     method: &str,
     params: &Value,
-) -> Result<Value, Error> {
+) -> Result<Result<Value, Error>, Error> {
     let req = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1484,12 +1711,40 @@ fn rpc_roundtrip(
     };
     let resp: Value = serde_json::from_str(&line)
         .map_err(|e| control_err(format!("invalid JSON-RPC response from server: {e}")))?;
-    if resp.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    let Some(obj) = resp.as_object() else {
+        return Err(control_err(
+            "invalid JSON-RPC response from server: expected JSON object",
+        ));
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(control_err(
             "invalid JSON-RPC response from server: missing `\"jsonrpc\": \"2.0\"`",
         ));
     }
-    if let Some(err_obj) = resp.get("error").and_then(Value::as_object) {
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if has_result == has_error {
+        return Err(control_err(
+            "invalid JSON-RPC response from server: must contain exactly one of `result` or `error`",
+        ));
+    }
+
+    let expected_id = json!(id);
+    if let Some(err_val) = obj.get("error") {
+        let Some(err_obj) = err_val.as_object() else {
+            return Err(control_err(
+                "invalid JSON-RPC response from server: `error` must be an object",
+            ));
+        };
+        let rpc_code = err_obj.get("code").and_then(Value::as_i64);
+        let allow_null_id = matches!(rpc_code, Some(-32700 | -32600));
+        let got_id = obj.get("id");
+        let id_ok = got_id == Some(&expected_id) || (allow_null_id && got_id == Some(&Value::Null));
+        if !id_ok {
+            return Err(control_err(format!(
+                "JSON-RPC error response `id` mismatch: expected {id}, got {got_id:?}"
+            )));
+        }
         let msg = err_obj
             .get("message")
             .and_then(Value::as_str)
@@ -1499,27 +1754,19 @@ fn rpc_roundtrip(
             .and_then(|d| d.get("code"))
             .and_then(Value::as_str)
             .unwrap_or("E-CONTROL");
-        let code = if raw_code == "E-CONTROL" {
-            "E-CONTROL"
-        } else {
-            let known = known_code(raw_code);
-            if known == "E-RUNNER" && raw_code != "E-RUNNER" {
-                "E-CONTROL"
-            } else {
-                known
-            }
-        };
-        return Err(Error::new(code, msg.to_owned()));
+        let code = known_code_opt(raw_code).unwrap_or("E-CONTROL");
+        return Ok(Err(Error::new(code, msg.to_owned())));
     }
-    if resp.get("id") != Some(&json!(id)) {
+
+    if obj.get("id") != Some(&expected_id) {
         return Err(control_err(format!(
             "JSON-RPC response `id` mismatch: expected {id}, got {:?}",
-            resp.get("id")
+            obj.get("id")
         )));
     }
-    resp.get("result")
-        .cloned()
-        .ok_or_else(|| control_err("JSON-RPC response missing `result`"))
+    Ok(Ok(obj.get("result").cloned().ok_or_else(|| {
+        control_err("JSON-RPC response missing `result`")
+    })?))
 }
 
 /// Executes a single one-shot JSON-RPC call against a running loopback Scrim server.
@@ -1540,7 +1787,7 @@ pub fn ctl_call(
         .try_clone()
         .map_err(|e| io_err(format!("clone TCP stream: {e}")))?;
     let mut reader = BufReader::new(stream);
-    let result = rpc_roundtrip(&mut writer, &mut reader, 1, method, &params)?;
+    let result = rpc_roundtrip(&mut writer, &mut reader, 1, method, &params)??;
     Ok(json!({
         "ok": true,
         "addr": addr.to_string(),
@@ -1627,7 +1874,7 @@ pub fn attach_repl_io<R: BufRead, W: Write>(
         let id = next_id;
         next_id = next_id.saturating_add(1);
         match rpc_roundtrip(&mut tcp_w, &mut tcp_r, id, &method, &params) {
-            Ok(res) => {
+            Ok(Ok(res)) => {
                 write_ndjson_line(
                     output,
                     &json!({ "ok": true, "method": method, "result": res }),
@@ -1636,11 +1883,23 @@ pub fn attach_repl_io<R: BufRead, W: Write>(
                     break;
                 }
             }
-            Err(e) => {
+            Ok(Err(rpc_err)) => {
                 write_ndjson_line(
                     output,
-                    &json!({ "ok": false, "code": e.code, "error": e.message }),
+                    &json!({ "ok": false, "code": rpc_err.code, "error": rpc_err.message }),
                 )?;
+            }
+            Err(transport_err) => {
+                write_ndjson_line(
+                    output,
+                    &json!({
+                        "ok": false,
+                        "code": transport_err.code,
+                        "error": transport_err.message,
+                        "disconnected": true,
+                    }),
+                )?;
+                break;
             }
         }
     }
@@ -1654,6 +1913,13 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
         let obj = v
             .as_object()
             .ok_or_else(|| usage("raw JSON command must be an object"))?;
+        for k in obj.keys() {
+            if k != "method" && k != "params" {
+                return Err(usage(format!(
+                    "unknown key `{k}` in raw JSON REPL command (allowed: `method`, `params`)"
+                )));
+            }
+        }
         let method = obj
             .get("method")
             .and_then(Value::as_str)
@@ -1703,7 +1969,15 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
         },
         "set" => {
             let tail = line.strip_prefix("set").map(str::trim).unwrap_or("");
-            if let Some((path, val_str)) = tail.split_once('=') {
+            let eq_before_ws = match (tail.find('='), tail.find(char::is_whitespace)) {
+                (Some(eq), Some(ws)) => eq < ws,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if eq_before_ws {
+                let Some((path, val_str)) = tail.split_once('=') else {
+                    return Err(usage("usage: `set <path>=<value>`"));
+                };
                 let p = path.trim();
                 if p.is_empty() {
                     return Err(usage("usage: `set <path>=<value>`"));
@@ -1751,37 +2025,32 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
             };
             Ok(("command".into(), json!({ "name": name, "data": data })))
         }
-        "snapshot" => match rest.as_slice() {
-            ["hex"] => Ok(("snapshot".into(), json!({ "hex": true }))),
-            [kv] => {
-                if let Some(slot) = kv.strip_prefix("slot=") {
-                    Ok(("snapshot".into(), json!({ "slot": slot })))
-                } else if let Some(path) = kv.strip_prefix("path=") {
-                    Ok(("snapshot".into(), json!({ "path": path })))
-                } else {
-                    Err(usage("usage: `snapshot slot=<name> | path=<file> | hex`"))
-                }
+        "snapshot" => {
+            let tail = line.strip_prefix("snapshot").map(str::trim).unwrap_or("");
+            if tail == "hex" {
+                Ok(("snapshot".into(), json!({ "hex": true })))
+            } else if let Some(slot) = tail.strip_prefix("slot=") {
+                Ok(("snapshot".into(), json!({ "slot": slot })))
+            } else if let Some(path) = tail.strip_prefix("path=") {
+                Ok(("snapshot".into(), json!({ "path": path })))
+            } else {
+                Err(usage("usage: `snapshot slot=<name> | path=<file> | hex`"))
             }
-            _ => Err(usage("usage: `snapshot slot=<name> | path=<file> | hex`")),
-        },
-        "restore" => match rest.as_slice() {
-            [kv] => {
-                if let Some(slot) = kv.strip_prefix("slot=") {
-                    Ok(("restore".into(), json!({ "slot": slot })))
-                } else if let Some(path) = kv.strip_prefix("path=") {
-                    Ok(("restore".into(), json!({ "path": path })))
-                } else if let Some(hex) = kv.strip_prefix("hex=") {
-                    Ok(("restore".into(), json!({ "hex": hex })))
-                } else {
-                    Err(usage(
-                        "usage: `restore slot=<name> | path=<file> | hex=<hex>`",
-                    ))
-                }
+        }
+        "restore" => {
+            let tail = line.strip_prefix("restore").map(str::trim).unwrap_or("");
+            if let Some(slot) = tail.strip_prefix("slot=") {
+                Ok(("restore".into(), json!({ "slot": slot })))
+            } else if let Some(path) = tail.strip_prefix("path=") {
+                Ok(("restore".into(), json!({ "path": path })))
+            } else if let Some(hex) = tail.strip_prefix("hex=") {
+                Ok(("restore".into(), json!({ "hex": hex })))
+            } else {
+                Err(usage(
+                    "usage: `restore slot=<name> | path=<file> | hex=<hex>`",
+                ))
             }
-            _ => Err(usage(
-                "usage: `restore slot=<name> | path=<file> | hex=<hex>`",
-            )),
-        },
+        }
         "hash" => match rest.as_slice() {
             [] => Ok(("hash".into(), json!({ "sections": false }))),
             ["sections"] => Ok(("hash".into(), json!({ "sections": true }))),

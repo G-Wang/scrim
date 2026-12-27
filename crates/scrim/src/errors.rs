@@ -182,7 +182,7 @@ fn toml_to_json_inner(v: &toml::Value, path: &str, depth: usize) -> Result<Value
     }
 }
 
-fn canonicalize_json_zeros(v: Value) -> Value {
+pub(crate) fn canonicalize_json_zeros(v: Value) -> Value {
     match v {
         Value::Number(n) => {
             if n.is_f64()

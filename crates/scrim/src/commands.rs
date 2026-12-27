@@ -1,16 +1,18 @@
-//! Built-in `scrim` CLI subcommands (`help`, `describe`, `run`, `test`,
-//! `replay`, `diff`, `fuzz`, `plot`) and public API catalog.
+//! Built-in `scrim` CLI subcommands (`help`, `describe`, `run`, `ctl`, `attach`,
+//! `test`, `replay`, `diff`, `fuzz`, `plot`) and public API catalog.
 //!
 //! Every command validates all flags strictly (rejecting unknown flags with
-//! `E-USAGE`), emits deterministic JSON, and operates solely through an explicit
-//! `&mut Host<'_>` with zero process-wide mutable globals.
+//! `E-USAGE`), emits deterministic JSON (or NDJSON on live streaming commands),
+//! and operates solely through an explicit `&mut Host<'_>` with zero process-wide
+//! mutable globals.
 
 use crate::control::{
     ControlMeta, ControlState, DEFAULT_CONTROL_TIMEOUT_MS, DEFAULT_SERVE_ADDR, attach_repl,
     ctl_call, serve_mcp, serve_tcp, validate_loopback_addr,
 };
 use crate::errors::{
-    ERROR_CODES, io_err, parse_cli_value, replace_file, scenario_err, toml_to_json, usage,
+    ERROR_CODES, canonicalize_json_zeros, io_err, parse_cli_value, replace_file, scenario_err,
+    toml_to_json, usage,
 };
 use crate::game::{
     CmdResult, Host, dir_of, find_runner_for_scenario, load_game, load_game_if_present,
@@ -44,17 +46,17 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "run",
-        "scrim run <scenario.toml> [--seed N] [--seeds N] [--ticks N] [--set path=val]... [--invariant SPEC]... [--parallel|--serial] [--print a,b] [--every N] [--events] [--trace out.jsonl] [--snapshot out.bin] [--record out.rec] [--record-inputs out.json] [--hash-only] [--det] [--serve [127.0.0.1:PORT] | --mcp]",
-        "Execute one or more seeded scenario runs (with telemetry/hashes/invariants) or start a live loopback JSON-RPC (`--serve`) or MCP stdio (`--mcp`) session",
+        "scrim run <scenario.toml> [--seed N] [--seeds N] [--ticks N] [--set path=val]... [--invariant SPEC]... [--parallel|--serial] [--print a,b] [--every N] [--events] [--trace out.jsonl] [--snapshot out.bin] [--record out.rec] [--record-inputs out.json] [--hash-only] [--det] [--serve [127.0.0.1:PORT|[::1]:PORT] | --serve=ADDR | --mcp]",
+        "Execute one or more seeded scenario runs (with telemetry/hashes/invariants) or start a live loopback JSON-RPC (`--serve`) or MCP stdio (`--mcp`) session (compatible with `--seed`, `--set`, `--parallel`, `--serial`)",
     ),
     (
         "ctl",
-        "scrim ctl <127.0.0.1:PORT> <method> [--params <json>] [--param k=v]... [--timeout-ms N]",
-        "Send a one-shot NDJSON JSON-RPC 2.0 control request to a live loopback `--serve` session",
+        "scrim ctl <127.0.0.1:PORT|[::1]:PORT> <method> [--params <json>] [--param k=v]... [--param-str k=v]... [--timeout-ms N]",
+        "Send a one-shot NDJSON JSON-RPC 2.0 control request to a live loopback `--serve` session (`--param-str` keeps hex/slot/path values as raw strings)",
     ),
     (
         "attach",
-        "scrim attach <127.0.0.1:PORT> [--timeout-ms N]",
+        "scrim attach <127.0.0.1:PORT|[::1]:PORT> [--timeout-ms N]",
         "Attach an interactive NDJSON REPL to a live loopback `--serve` session",
     ),
     (
@@ -266,6 +268,7 @@ fn is_known_value_flag(flag: &str) -> bool {
             | "--shrink-budget"
             | "--params"
             | "--param"
+            | "--param-str"
             | "--timeout-ms"
     )
 }
@@ -849,10 +852,25 @@ fn maybe_delegate_scenario_stdio(
     )))
 }
 
+fn is_windows_drive_path(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
 fn looks_like_serve_addr_token(tok: &str) -> bool {
-    !tok.starts_with('-')
-        && !tok.to_ascii_lowercase().ends_with(".toml")
-        && (tok.parse::<std::net::SocketAddr>().is_ok() || tok.contains(':'))
+    if tok.is_empty() {
+        return true;
+    }
+    if tok.starts_with('-')
+        || tok.to_ascii_lowercase().ends_with(".toml")
+        || is_windows_drive_path(tok)
+    {
+        return false;
+    }
+    tok.parse::<std::net::SocketAddr>().is_ok()
+        || tok.parse::<std::net::IpAddr>().is_ok()
+        || tok.eq_ignore_ascii_case("localhost")
+        || tok.contains(':')
 }
 
 fn cmd_run_io(host: &mut Host<'_>, args: &[String]) -> Result<DispatchOutcome, Error> {
@@ -1102,10 +1120,10 @@ fn cmd_run_io(host: &mut Host<'_>, args: &[String]) -> Result<DispatchOutcome, E
             ControlMeta {
                 scenario_path: sc.path.display().to_string(),
                 scenario_name: sc.name.clone(),
-                seed,
                 tick_hz,
                 parallel,
                 schema_json,
+                snapshot_root: Some(dir_of(&sc.path).to_path_buf()),
             },
         );
         if let Some(addr) = serve_addr {
@@ -1199,6 +1217,17 @@ fn cmd_run_io(host: &mut Host<'_>, args: &[String]) -> Result<DispatchOutcome, E
     Ok(DispatchOutcome::Json(report.json))
 }
 
+fn parse_str_kv(raw: &str, flag: &str) -> Result<(String, Value), Error> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(usage(format!("`{flag}` expects `key=value`, got `{raw}`")));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(usage(format!("`{flag}` key must not be empty in `{raw}`")));
+    }
+    Ok((key.to_string(), Value::String(v.to_string())))
+}
+
 fn cmd_ctl(args: &[String]) -> CmdResult {
     let mut addr: Option<String> = None;
     let mut method: Option<String> = None;
@@ -1226,8 +1255,35 @@ fn cmd_ctl(args: &[String]) -> CmdResult {
                     i += 1;
                     continue;
                 }
+                a if a.starts_with("--params=") => {
+                    if raw_params.is_some() {
+                        return Err(usage("duplicate `--params` flag for `ctl`"));
+                    }
+                    raw_params = Some(a.strip_prefix("--params=").unwrap_or("").to_string());
+                    i += 1;
+                    continue;
+                }
                 "--param" => {
                     let pair = parse_set_arg(next_val(args, &mut i, "--param")?, "--param")?;
+                    kv_params.push(pair);
+                    i += 1;
+                    continue;
+                }
+                a if a.starts_with("--param=") => {
+                    let pair = parse_set_arg(a.strip_prefix("--param=").unwrap_or(""), "--param")?;
+                    kv_params.push(pair);
+                    i += 1;
+                    continue;
+                }
+                "--param-str" => {
+                    let pair = parse_str_kv(next_val(args, &mut i, "--param-str")?, "--param-str")?;
+                    kv_params.push(pair);
+                    i += 1;
+                    continue;
+                }
+                a if a.starts_with("--param-str=") => {
+                    let pair =
+                        parse_str_kv(a.strip_prefix("--param-str=").unwrap_or(""), "--param-str")?;
                     kv_params.push(pair);
                     i += 1;
                     continue;
@@ -1242,9 +1298,21 @@ fn cmd_ctl(args: &[String]) -> CmdResult {
                     i += 1;
                     continue;
                 }
+                a if a.starts_with("--timeout-ms=") => {
+                    if seen_timeout {
+                        return Err(usage("duplicate `--timeout-ms` flag for `ctl`"));
+                    }
+                    seen_timeout = true;
+                    timeout_ms = parse_u64_flag(
+                        a.strip_prefix("--timeout-ms=").unwrap_or(""),
+                        "--timeout-ms",
+                    )?;
+                    i += 1;
+                    continue;
+                }
                 flag if flag.starts_with('-') => {
                     return Err(usage(format!(
-                        "unknown flag `{flag}` for `ctl` (expected `--params`, `--param`, `--timeout-ms`)"
+                        "unknown flag `{flag}` for `ctl` (expected `--params`, `--param`, `--param-str`, `--timeout-ms`)"
                     )));
                 }
                 _ => {}
@@ -1272,7 +1340,7 @@ fn cmd_ctl(args: &[String]) -> CmdResult {
         Some(raw) => {
             let parsed: Value = serde_json::from_str(&raw)
                 .map_err(|e| usage(format!("`--params` must be valid JSON object: {e}")))?;
-            match parsed {
+            match canonicalize_json_zeros(parsed) {
                 Value::Object(m) => m,
                 other => {
                     return Err(usage(format!(
@@ -1316,6 +1384,18 @@ fn cmd_attach_io(args: &[String]) -> Result<DispatchOutcome, Error> {
                     seen_timeout = true;
                     timeout_ms =
                         parse_u64_flag(next_val(args, &mut i, "--timeout-ms")?, "--timeout-ms")?;
+                    i += 1;
+                    continue;
+                }
+                a if a.starts_with("--timeout-ms=") => {
+                    if seen_timeout {
+                        return Err(usage("duplicate `--timeout-ms` flag for `attach`"));
+                    }
+                    seen_timeout = true;
+                    timeout_ms = parse_u64_flag(
+                        a.strip_prefix("--timeout-ms=").unwrap_or(""),
+                        "--timeout-ms",
+                    )?;
                     i += 1;
                     continue;
                 }
