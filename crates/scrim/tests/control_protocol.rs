@@ -10,11 +10,10 @@
 #![forbid(unsafe_code)]
 
 use scrim::{
-    CONTROL_METHODS, ControlMeta, ControlState, DELEGATE_DEPTH_ENV, ERROR_CODES, Game, LineRead,
-    MAX_CONTROL_GET_PATHS, MAX_CONTROL_LINE_BYTES, MAX_CONTROL_STEP_TICKS, MAX_SNAPSHOT_SLOTS,
-    MAX_SNAPSHOT_SLOTS_BYTES, attach_repl_io, ctl_call, exec, handle_request, read_bounded_line,
-    serve_mcp_io, serve_tcp_on_listener, serve_tcp_on_listener_with_timeout,
-    validate_loopback_addr,
+    CONTROL_METHODS, ControlMeta, ControlState, ERROR_CODES, Game, LineRead, MAX_CONTROL_GET_PATHS,
+    MAX_CONTROL_LINE_BYTES, MAX_CONTROL_STEP_TICKS, MAX_SNAPSHOT_SLOTS, MAX_SNAPSHOT_SLOTS_BYTES,
+    attach_repl_io, ctl_call, exec, handle_request, read_bounded_line, serve_mcp_io,
+    serve_tcp_on_listener, serve_tcp_on_listener_with_timeout, validate_loopback_addr,
 };
 use scrim_core::glam::Vec2;
 use scrim_core::{App, Config, Ctx, Error, Plugin, Time, Value, reflect, reflect_enum};
@@ -671,7 +670,6 @@ fn snapshot_and_restore_path_confinement_symlinks_and_atomicity() {
 
     // 2. Session with snapshot_root rejects traversal, absolute paths, trailing slashes, dirs, symlinks.
     let tmp = TempDir::new("confinement");
-    let outside = TempDir::new("outside_target");
     fs::create_dir_all(tmp.0.join("existing_dir")).unwrap();
     let mut st = make_control_state_with_root(7, Some(tmp.0.clone()));
     let _ = rpc(&mut st, 1, "snapshot", json!({ "path": "good.snap" }));
@@ -704,6 +702,7 @@ fn snapshot_and_restore_path_confinement_symlinks_and_atomicity() {
     // Leaf symlink & parent symlink rejection on BOTH snapshot and restore (Unix).
     #[cfg(unix)]
     {
+        let outside = TempDir::new("outside_target");
         let leaf_link = tmp.0.join("leaf_link.snap");
         std::os::unix::fs::symlink(tmp.0.join("good.snap"), &leaf_link).unwrap();
         let s_leaf = rpc(&mut st, 20, "snapshot", json!({ "path": "leaf_link.snap" }));
@@ -1427,6 +1426,7 @@ ticks = 1
 #[cfg(unix)]
 #[test]
 fn bare_scrim_delegates_mcp_and_serve_with_depth_and_exit_guards() {
+    use scrim::DELEGATE_DEPTH_ENV;
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new("delegate_stdio");
