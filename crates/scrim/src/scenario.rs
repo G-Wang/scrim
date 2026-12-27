@@ -8,7 +8,7 @@ use crate::errors::{
 use crate::game::{GameFile, Host, dir_of, load_game};
 use scrim_core::{
     App, Checking, Config, Detector, Error, Expect, Expecting, Invariant, Overrides, Recording,
-    ResolvedScene, Script, Sim, Value, Watching, drive_at, load_scene, scene_err,
+    ResolvedScene, Script, Sim, Value, Watching, drive_at, load_scene,
 };
 use serde::Deserialize;
 use serde_json::{Map, json};
@@ -249,13 +249,12 @@ pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
 
     let (scene_path, scene) = match &spec.scene {
         Some(rel) => {
-            if rel.trim().is_empty() {
-                return Err(scene_err(format!(
-                    "{}: `[sim] scene` path must not be empty",
-                    path.display()
-                )));
-            }
-            let sp = dir_of(path).join(rel);
+            let ctx = format!("{}: `[sim] scene`", path.display());
+            scrim_core::validate_relative_scene_path(rel, &ctx)?;
+            let base = dir_of(path);
+            let rel_path = Path::new(rel);
+            scrim_core::check_no_symlink_components(base, rel_path, &ctx)?;
+            let sp = base.join(rel_path);
             let loaded = load_scene(&sp)?;
             (Some(sp), Some(loaded))
         }

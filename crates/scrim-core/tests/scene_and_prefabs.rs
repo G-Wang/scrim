@@ -2,11 +2,15 @@
 //! (declarative TOML scenes/prefabs, inheritance, nested children, symbolic `{ ref = "..." }`
 //! links, 2-pass atomic validation, symlink/cycle/depth/DoS safety, and determinism/snapshot parity).
 
-use scrim_core::glam::{Vec2, Vec3};
+use scrim_core::glam::{IVec3, Mat3, UVec3, Vec2, Vec3};
+use scrim_core::scrim_math::hash::Fnv1a64;
+use scrim_core::scrim_math::spatial::{SQuat, Xform};
 use scrim_core::{
-    App, Config, Ctx, Entity, Error, GlobalTransform, Name, Parent, Time, Transform,
-    describe_scene_json, drive_at, load_scene, load_scene_with, parse_scene_str, reflect,
-    spawn_scene, validate_scene,
+    App, Config, Ctx, DecodeCtx, Entity, Error, Field, GlobalTransform, MAX_CHILD_DEPTH,
+    MAX_JSON_DEPTH, MAX_PREFAB_DEPTH, MAX_SCENE_DEPTH, MAX_SCENE_FILE_BYTES, Name, Parent,
+    ResolvedEntity, ResolvedScene, Time, Transform, Value, World, describe_scene_json, drive_at,
+    load_scene, load_scene_with, parse_scene_str, reflect, spawn_scene,
+    validate_relative_scene_path, validate_scene,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -39,6 +43,49 @@ reflect! {
 }
 
 reflect! {
+    pub struct DoubleOptLink {
+        pub target: Option<Option<Entity>> = None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairTag(pub [u32; 2]);
+
+impl Field for PairTag {
+    const MIN_BYTES: usize = 8;
+
+    fn ty() -> String {
+        "PairTag".into()
+    }
+    fn to_json(&self) -> Value {
+        self.0.to_json()
+    }
+    fn from_json_with(v: &Value, depth_left: usize) -> Result<Self, Error> {
+        <[u32; 2]>::from_json_with(v, depth_left).map(Self)
+    }
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+    }
+    fn take_with(input: &mut &[u8], ctx: &mut DecodeCtx) -> Result<Self, Error> {
+        <[u32; 2]>::take_with(input, ctx).map(Self)
+    }
+    fn hash_into(&self, h: &mut Fnv1a64) {
+        self.0.hash_into(h);
+    }
+}
+
+reflect! {
+    pub struct MathAndCustomFields {
+        pub mat3: Mat3 = Mat3::IDENTITY,
+        pub s_quat: SQuat = SQuat::IDENTITY,
+        pub ivec3: IVec3 = IVec3::ZERO,
+        pub uvec3: UVec3 = UVec3::ZERO,
+        pub xform: Xform = Xform::IDENTITY,
+        pub pair_tag: PairTag = PairTag([0, 0]),
+    }
+}
+
+reflect! {
     pub struct GameParams {
         pub gravity: f32 [-100.0..=0.0] = -9.81,
         pub wave: u32 [1..=99] = 1,
@@ -60,6 +107,8 @@ fn make_app() -> App {
     app.component::<Health>()
         .component::<Link>()
         .component::<NestedRef>()
+        .component::<DoubleOptLink>()
+        .component::<MathAndCustomFields>()
         .resource(GameParams::default());
     app.system("game::move", step_move)
         .reads::<Time>()
@@ -375,7 +424,7 @@ fn atomic_validation_rejects_every_fault_with_zero_world_mutation() {
         "component in resources",
     );
 
-    // 3. Dangling { ref = "missing" }
+    // 3. Dangling { ref = "missing" } and malformed { ref }
     assert_atomic_err(
         r#"
 [[entity]]
@@ -386,54 +435,125 @@ primary = { ref = "missing" }
         "E-SCENE",
         "dangling ref",
     );
-
-    // 4. Symbolic { ref = ... } inside non-entity fields: String, Vec2, [u32; 2], and [resources]
     assert_atomic_err(
-        r#"
-[[entity]]
-name = "a"
-[entity.components.health]
-tag = { ref = "a" }
-"#,
+        "[[entity]]\nname = \"a\"\n[entity.components.link]\nprimary = { ref = 123 }\n",
+        "E-SCENE",
+        "non-string ref",
+    );
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\n[entity.components.link]\nprimary = { ref = \"\" }\n",
+        "E-SCENE",
+        "empty ref",
+    );
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\n[entity.components.link]\nprimary = { ref = \" a \" }\n",
+        "E-SCENE",
+        "whitespace-padded ref",
+    );
+
+    // 4. Symbolic { ref = ... } inside non-entity fields: String, Vec2, [u32; 2], Mat3, SQuat, IVec3, UVec3, Xform, custom Field, and [resources]
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\n[entity.components.health]\ntag = { ref = \"a\" }\n",
         "E-SCENE",
         "ref in String",
     );
     assert_atomic_err(
-        r#"
-[[entity]]
-name = "a"
-[entity.components.nested_ref]
-offset2 = { ref = "a" }
-"#,
+        "[[entity]]\nname = \"a\"\n[entity.components.nested_ref]\noffset2 = { ref = \"a\" }\n",
         "E-SCENE",
         "ref in Vec2",
     );
     assert_atomic_err(
-        r#"
-[[entity]]
-name = "a"
-[entity.components.nested_ref]
-coords = { ref = "a" }
-"#,
+        "[[entity]]\nname = \"a\"\n[entity.components.nested_ref]\ncoords = { ref = \"a\" }\n",
         "E-SCENE",
         "ref in [u32; 2]",
     );
+    for (field, label) in [
+        ("mat3 = { ref = \"a\" }", "ref in Mat3"),
+        ("s_quat = { ref = \"a\" }", "ref in SQuat"),
+        ("ivec3 = { ref = \"a\" }", "ref in IVec3"),
+        ("uvec3 = { ref = \"a\" }", "ref in UVec3"),
+        ("xform = { ref = \"a\" }", "ref in Xform"),
+        ("xform = { basis = { ref = \"a\" } }", "ref in Xform.basis"),
+        (
+            "xform = { origin = { ref = \"a\" } }",
+            "ref in Xform.origin",
+        ),
+        (
+            "pair_tag = { ref = \"a\" }",
+            "ref in custom capitalized Field PairTag([u32; 2])",
+        ),
+    ] {
+        let doc = format!(
+            "[[entity]]\nname = \"a\"\n[entity.components.math_and_custom_fields]\n{field}\n"
+        );
+        assert_atomic_err(&doc, "E-SCENE", label);
+    }
     assert_atomic_err(
         "[resources.time]\nscale = { ref = \"a\" }\n[[entity]]\nname = \"a\"\n",
         "E-SCENE",
         "ref in resources",
     );
 
-    // 5. Duplicate entity name, unknown prefab, parent + explicit components.parent conflict
+    // 5. Empty [entity.components.parent] must NOT bypass Pass 0 hierarchy checks
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\n[entity.components.parent]\n",
+        "E-SCENE",
+        "empty explicit [components.parent]",
+    );
+
+    // 6. Duplicate entity name, invalid names with '/' or padding, unknown prefab, parent conflicts
     assert_atomic_err(
         "[[entity]]\nname = \"dup\"\n[[entity]]\nname = \"dup\"\n",
         "E-SCENE",
         "duplicate name",
     );
     assert_atomic_err(
+        "[[entity]]\nname = \"a/b\"\n",
+        "E-SCENE",
+        "slash in raw entity name",
+    );
+    assert_atomic_err(
+        "[[entity]]\nname = \" hero \"\n",
+        "E-SCENE",
+        "padded entity name",
+    );
+    assert_atomic_err(
         "[[entity]]\nprefab = \"ghost\"\n",
         "E-SCENE",
         "unknown prefab",
+    );
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\nparent = \"ghost\"\n",
+        "E-SCENE",
+        "unknown parent shorthand",
+    );
+    assert_atomic_err(
+        "[[entity]]\nname = \"a\"\nparent = \"a\"\n",
+        "E-SCENE",
+        "self parent shorthand",
+    );
+    assert_atomic_err(
+        r#"
+[[entity]]
+name = "root"
+[[entity.children]]
+name = "ch"
+parent = "root"
+"#,
+        "E-SCENE",
+        "nested child with parent shorthand",
+    );
+    assert_atomic_err(
+        r#"
+[[entity]]
+name = "root"
+[[entity.children]]
+name = "ch"
+[entity.children.components.parent]
+entity = { ref = "root" }
+"#,
+        "E-SCENE",
+        "nested child with explicit [components.parent]",
     );
     assert_atomic_err(
         r#"
@@ -449,7 +569,7 @@ entity = { ref = "root" }
         "parent shorthand + explicit conflict",
     );
 
-    // 6. Prefab extends cycle & recursive prefab children cycle
+    // 7. Prefab extends cycle & recursive prefab children cycle
     assert_atomic_err(
         r#"
 [prefab.a]
@@ -475,7 +595,7 @@ prefab = "a"
         "recursive prefab children cycle",
     );
 
-    // 7. Parent cycles (both shorthand and explicit { ref }) + Transform child missing parent Transform
+    // 8. Parent cycles (both shorthand and explicit { ref }) + Transform child missing parent Transform
     assert_atomic_err(
         r#"
 [[entity]]
@@ -516,7 +636,7 @@ translation = [1.0, 0.0, 0.0]
         "child Transform missing parent Transform",
     );
 
-    // 8. Non-finite float & TOML datetime rejected
+    // 9. Non-finite float & TOML datetime rejected
     assert_atomic_err(
         "[[entity]]\n[entity.components.health]\nhp = nan\n",
         "E-SCENE",
@@ -528,7 +648,7 @@ translation = [1.0, 0.0, 0.0]
         "TOML datetime",
     );
 
-    // 9. Out-of-range component value after a valid entity returns E-RANGE with ZERO partial entities!
+    // 10. Out-of-range component value after a valid entity returns E-RANGE with ZERO partial entities!
     assert_atomic_err(
         r#"
 [resources.game_params]
@@ -548,12 +668,385 @@ hp = 999.0
         "out-of-range component atomic rollback",
     );
 
-    // 10. Out-of-range resource value returns E-RANGE with ZERO world mutation
+    // 11. Out-of-range resource value returns E-RANGE with ZERO world mutation
     assert_atomic_err(
         "[resources.game_params]\nwave = 999\n",
         "E-RANGE",
         "out-of-range resource",
     );
+
+    // 12. Existing World entity without Transform cannot be explicit parent of a Transform child
+    {
+        let mut world = app.world().unwrap();
+        let bare_parent = world.spawn(); // intentionally no Transform!
+        let pre_hash = world.canonical_hash();
+        let sc = parse_scene_str(
+            "existing_no_xf.toml",
+            &format!(
+                "[[entity]]\nname = \"child\"\n[entity.components.transform]\ntranslation = [1.0, 0.0, 0.0]\n[entity.components.parent]\nentity = [{}, {}]\n",
+                bare_parent.index, bare_parent.generation
+            ),
+        )
+        .unwrap();
+        assert_eq!(spawn_scene(&sc, &mut world).unwrap_err().code, "E-SCENE");
+        assert_eq!(world.canonical_hash(), pre_hash);
+    }
+
+    // 13. parse_scene_str rejects `extends`
+    assert_eq!(
+        parse_scene_str("child.toml", "extends = \"base.toml\"\n")
+            .unwrap_err()
+            .code,
+        "E-SCENE"
+    );
+}
+
+#[test]
+fn double_option_entity_ref_custom_parent_atomicity_and_nested_prefab_children() {
+    let app = make_app();
+
+    // 1. P0 #1: Option<Option<Entity>> resolves cleanly without panicking and rejects dangling ref
+    let ok_opt = parse_scene_str(
+        "double_opt.toml",
+        r#"
+[[entity]]
+name = "goal"
+
+[[entity]]
+name = "seeker"
+[entity.components.double_opt_link]
+target = { ref = "goal" }
+"#,
+    )
+    .unwrap();
+    let mut world = app.world().unwrap();
+    let rep = spawn_scene(&ok_opt, &mut world).unwrap();
+    let goal = rep.by_name["goal"];
+    let seeker = rep.by_name["seeker"];
+    assert_eq!(
+        world.column::<DoubleOptLink>().get(seeker).unwrap().target,
+        Some(Some(goal))
+    );
+
+    let bad_opt = parse_scene_str(
+        "double_opt_bad.toml",
+        r#"
+[[entity]]
+name = "seeker"
+[entity.components.double_opt_link]
+target = { ref = "missing" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        validate_scene(&bad_opt, &world).unwrap_err().code,
+        "E-SCENE"
+    );
+
+    // 2. P0 #3: Custom World `Parent { id: Entity }` store must fail in Pass 0 with ZERO mutation
+    mod custom_parent {
+        use scrim_core::{Entity, reflect};
+        reflect! {
+            pub struct Parent {
+                pub id: Entity,
+            }
+        }
+    }
+    let mut custom_world = World::new();
+    custom_world
+        .register_resource(GameParams::default())
+        .unwrap();
+    custom_world
+        .register_component::<custom_parent::Parent>()
+        .unwrap();
+    let pre_hash = custom_world.canonical_hash();
+    let nested_sc = parse_scene_str(
+        "custom_parent.toml",
+        r#"
+[resources.game_params]
+wave = 7
+
+[[entity]]
+name = "root"
+[[entity.children]]
+name = "child"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        spawn_scene(&nested_sc, &mut custom_world).unwrap_err().code,
+        "E-SCENE"
+    );
+    assert_eq!(custom_world.live_entities(), 0);
+    assert_eq!(custom_world.canonical_hash(), pre_hash);
+
+    // 3. P1 #2: Deeply nested prefab children & extra children on prefab children inside a prefab
+    let nested_prefab = parse_scene_str(
+        "nested_prefabs.toml",
+        r#"
+[prefab.gun]
+[prefab.gun.components.transform]
+translation = [0.0, 0.5, 0.0]
+
+[prefab.tank]
+[prefab.tank.components.transform]
+translation = [0.0, 0.0, 0.0]
+
+[[prefab.tank.children]]
+name = "body"
+[prefab.tank.children.components.transform]
+translation = [0.0, 1.0, 0.0]
+[[prefab.tank.children.children]]
+name = "antenna"
+[prefab.tank.children.children.components.transform]
+translation = [0.0, 2.0, 0.0]
+
+[[prefab.tank.children]]
+name = "turret"
+prefab = "gun"
+[[prefab.tank.children.children]]
+name = "sensor"
+[prefab.tank.children.children.components.transform]
+translation = [0.0, 0.25, 0.0]
+
+[[entity]]
+name = "tank_a"
+prefab = "tank"
+[[entity.children]]
+name = "companion"
+[entity.children.components.transform]
+translation = [2.0, 0.0, 0.0]
+
+[[entity]]
+name = "tank_b"
+prefab = "tank"
+
+[[entity]]
+prefab = "tank"
+
+[[entity]]
+prefab = "tank"
+"#,
+    )
+    .unwrap();
+
+    // Named instances qualify every descendant level; scene-level extra child stays bare;
+    // both unnamed instances clear descendant names recursively without collision!
+    assert!(nested_prefab.by_name.contains_key("tank_a"));
+    assert!(nested_prefab.by_name.contains_key("tank_a/body"));
+    assert!(nested_prefab.by_name.contains_key("tank_a/body/antenna"));
+    assert!(nested_prefab.by_name.contains_key("tank_a/turret"));
+    assert!(nested_prefab.by_name.contains_key("tank_a/turret/sensor"));
+    assert!(nested_prefab.by_name.contains_key("companion"));
+    assert!(nested_prefab.by_name.contains_key("tank_b/body/antenna"));
+    assert!(nested_prefab.by_name.contains_key("tank_b/turret/sensor"));
+    assert!(!nested_prefab.by_name.contains_key("antenna"));
+    assert!(!nested_prefab.by_name.contains_key("sensor"));
+    // Each tank = 5 entities (tank, body, antenna, turret, sensor); 4 tanks + 1 companion = 21 entities
+    assert_eq!(nested_prefab.entities.len(), 21);
+    let unnamed_count = nested_prefab
+        .entities
+        .iter()
+        .filter(|e| e.name.is_none())
+        .count();
+    assert_eq!(unnamed_count, 10);
+
+    // 4. P2 #6: Hand-built ResolvedScene missing entity name in `by_name` fails validate_scene
+    let bad_by_name = ResolvedScene {
+        name: "manual".into(),
+        doc: String::new(),
+        sources: vec!["manual".into()],
+        prefabs: BTreeMap::new(),
+        resources: BTreeMap::new(),
+        entities: vec![ResolvedEntity {
+            slot: 0,
+            name: Some("orphan".into()),
+            prefab: None,
+            parent_slot: None,
+            components: BTreeMap::new(),
+        }],
+        by_name: BTreeMap::new(),
+        scene_hash: 0,
+    };
+    assert_eq!(
+        validate_scene(&bad_by_name, &world).unwrap_err().code,
+        "E-SCENE"
+    );
+}
+
+#[test]
+fn dos_bounds_deep_merge_large_merge_and_path_security_guards() {
+    // 1. P0 #4: Prefab expansion memory-amplification DoS capped cleanly at MAX_SCENE_EXPANDED_BYTES
+    let big_str = "X".repeat(64 * 1024);
+    let mut bomb = format!("[prefab.big]\n[prefab.big.components.health]\ntag = \"{big_str}\"\n");
+    for _ in 0..600 {
+        bomb.push_str("[[entity]]\nprefab = \"big\"\n");
+    }
+    assert_eq!(
+        parse_scene_str("bomb.toml", &bomb).unwrap_err().code,
+        "E-SCENE"
+    );
+
+    // 2. P1 #4: Deep TOML table merge exceeding MAX_JSON_DEPTH fails cleanly with E-SCENE
+    let mut base_deep = String::from("[[entity]]\nname = \"e\"\n[entity.components.c]\n");
+    let mut leaf_deep =
+        String::from("extends = \"base.toml\"\n[[entity]]\nname = \"e\"\n[entity.components.c]\n");
+    let depth_over = MAX_JSON_DEPTH + 4;
+    let mut path_keys = String::new();
+    for i in 0..depth_over {
+        if i > 0 {
+            path_keys.push('.');
+        }
+        path_keys.push_str(&format!("k{i}"));
+    }
+    base_deep.push_str(&format!("{path_keys}.a = 1\n"));
+    leaf_deep.push_str(&format!("{path_keys}.b = 2\n"));
+    let deep_err = load_scene_with(
+        "leaf.toml",
+        |_, rel| Ok(rel.to_owned()),
+        |id| match id {
+            "base.toml" => Ok(base_deep.clone()),
+            "leaf.toml" => Ok(leaf_deep.clone()),
+            _ => Err(Error::new("E-IO", "missing")),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(deep_err.code, "E-SCENE");
+
+    // 3. P1 #4: O(N log N) merge of 2,000 named entities patches cleanly and fast
+    let mut big_base = String::new();
+    let mut big_leaf = String::from("extends = \"base.toml\"\n");
+    for i in 0..2000 {
+        big_base.push_str(&format!(
+            "[[entity]]\nname = \"e{i}\"\n[entity.components.health]\nhp = 10.0\n"
+        ));
+        big_leaf.push_str(&format!(
+            "[[entity]]\nname = \"e{i}\"\n[entity.components.health]\nhp = 90.0\n"
+        ));
+    }
+    let merged_2k = load_scene_with(
+        "leaf.toml",
+        |_, rel| Ok(rel.to_owned()),
+        |id| match id {
+            "base.toml" => Ok(big_base.clone()),
+            "leaf.toml" => Ok(big_leaf.clone()),
+            _ => Err(Error::new("E-IO", "missing")),
+        },
+    )
+    .unwrap();
+    assert_eq!(merged_2k.entities.len(), 2000);
+    assert_eq!(
+        merged_2k.entities[1999].components["health"]["hp"],
+        json!(90.0)
+    );
+
+    // 4. Merged parent conflict (base explicit [components.parent] + overlay `parent = "..."`)
+    let conflict_err = load_scene_with(
+        "leaf.toml",
+        |_, rel| Ok(rel.to_owned()),
+        |id| match id {
+            "base.toml" => Ok(
+                "[[entity]]\nname = \"r\"\n[[entity]]\nname = \"c\"\n[entity.components.parent]\nentity = { ref = \"r\" }\n"
+                    .to_owned(),
+            ),
+            "leaf.toml" => Ok("extends = \"base.toml\"\n[[entity]]\nname = \"c\"\nparent = \"r\"\n".to_owned()),
+            _ => Err(Error::new("E-IO", "missing")),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(conflict_err.code, "E-SCENE");
+
+    // 5. MAX_PREFAB_DEPTH and MAX_CHILD_DEPTH caps
+    let mut deep_pf = String::new();
+    for i in 0..=(MAX_PREFAB_DEPTH + 1) {
+        if i == 0 {
+            deep_pf.push_str("[prefab.p0]\n");
+        } else {
+            deep_pf.push_str(&format!("[prefab.p{i}]\nextends = \"p{}\"\n", i - 1));
+        }
+    }
+    assert_eq!(
+        parse_scene_str("deep_pf.toml", &deep_pf).unwrap_err().code,
+        "E-SCENE"
+    );
+
+    let mut deep_ch = String::from("[[entity]]\nname = \"root\"\n");
+    let mut prefix = String::from("entity");
+    for i in 0..=(MAX_CHILD_DEPTH + 1) {
+        prefix.push_str(".children");
+        deep_ch.push_str(&format!("[[{prefix}]]\nname = \"c{i}\"\n"));
+    }
+    assert_eq!(
+        parse_scene_str("deep_ch.toml", &deep_ch).unwrap_err().code,
+        "E-SCENE"
+    );
+
+    // 6. load_scene_with cycle, depth, and MAX_SCENE_FILE_BYTES limits
+    assert_eq!(
+        load_scene_with(
+            "a.toml",
+            |_, rel| Ok(rel.to_owned()),
+            |id| match id {
+                "a.toml" => Ok("extends = \"b.toml\"\n".into()),
+                "b.toml" => Ok("extends = \"a.toml\"\n".into()),
+                _ => Err(Error::new("E-IO", "missing")),
+            },
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENE"
+    );
+    assert_eq!(
+        load_scene_with(
+            "d0",
+            |cur, _| {
+                let n: usize = cur[1..].parse().unwrap();
+                Ok(format!("d{}", n + 1))
+            },
+            |cur| {
+                let n: usize = cur[1..].parse().unwrap();
+                if n > MAX_SCENE_DEPTH + 2 {
+                    Ok("name = \"end\"\n".into())
+                } else {
+                    Ok("extends = \"next\"\n".into())
+                }
+            },
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENE"
+    );
+    assert_eq!(
+        load_scene_with(
+            "huge",
+            |_, _| unreachable!(),
+            |_| Ok(" ".repeat(MAX_SCENE_FILE_BYTES as usize + 1)),
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENE"
+    );
+
+    // 7. P1 #1: validate_relative_scene_path rejects backslashes, NUL, root, and Windows drive prefixes
+    for bad in [
+        "",
+        "   ",
+        " base.toml",
+        "base.toml ",
+        "sub\\base.toml",
+        "\\Windows\\base.toml",
+        "/etc/passwd",
+        "C:base.toml",
+        "C:/base.toml",
+        "bad\0.toml",
+    ] {
+        assert_eq!(
+            validate_relative_scene_path(bad, "test").unwrap_err().code,
+            "E-SCENE",
+            "expected E-SCENE for `{bad:?}`"
+        );
+    }
+    assert!(validate_relative_scene_path("../scenes/base.toml", "test").is_ok());
 }
 
 #[test]
@@ -585,7 +1078,20 @@ fn loader_rejects_extends_cycles_depth_caps_and_symlinks() {
     // Depth 16 hops (d16 -> ... -> d0) succeeds
     assert!(load_scene(&dir.0.join("d16.toml")).is_ok());
 
-    // 3. Symlink file rejected (Unix)
+    // 3. Non-regular file (directory), backslash extends, and > MAX_SCENE_FILE_BYTES rejected
+    assert_eq!(load_scene(&dir.0.join("sub")).unwrap_err().code, "E-SCENE");
+    let bs_scene = dir.0.join("backslash.toml");
+    fs::write(&bs_scene, "extends = \"sub\\\\a.toml\"\n").unwrap();
+    assert_eq!(load_scene(&bs_scene).unwrap_err().code, "E-SCENE");
+
+    let oversized = dir.0.join("oversized.toml");
+    {
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_SCENE_FILE_BYTES + 1).unwrap();
+    }
+    assert_eq!(load_scene(&oversized).unwrap_err().code, "E-SCENE");
+
+    // 4. Symlink file AND intermediate symlink directory rejected (Unix)
     #[cfg(unix)]
     {
         let real = dir.0.join("real.toml");
@@ -598,9 +1104,18 @@ fn loader_rejects_extends_cycles_depth_caps_and_symlinks() {
         let parent_link = dir.0.join("uses_link.toml");
         fs::write(&parent_link, "extends = \"link.toml\"\n").unwrap();
         assert_eq!(load_scene(&parent_link).unwrap_err().code, "E-SCENE");
+
+        // Intermediate symlink directory in extends rejected
+        let outside = TempDir::new("outside_symdir");
+        fs::write(outside.0.join("base.toml"), "name = \"outside\"\n").unwrap();
+        let symdir = dir.0.join("symdir");
+        std::os::unix::fs::symlink(&outside.0, &symdir).unwrap();
+        let via_symdir = dir.0.join("via_symdir.toml");
+        fs::write(&via_symdir, "extends = \"symdir/base.toml\"\n").unwrap();
+        assert_eq!(load_scene(&via_symdir).unwrap_err().code, "E-SCENE");
     }
 
-    // 4. validate_scene rejects unknown literal dead Entity in explicit Parent
+    // 5. validate_scene rejects unknown literal dead Entity in explicit Parent
     let app = make_app();
     let world = app.world().unwrap();
     let sc = parse_scene_str(

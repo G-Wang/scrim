@@ -71,9 +71,10 @@ pub use reflect::{
 };
 pub use scene::{
     EntitySpec, MAX_CHILD_DEPTH, MAX_PREFAB_DEPTH, MAX_SCENE_DEPTH, MAX_SCENE_ENTITIES,
-    MAX_SCENE_FILE_BYTES, PrefabSpec, ResolvedEntity, ResolvedScene, SceneReport, SceneSpec,
-    ValidatedScene, describe_scene_json, load_scene, load_scene_with, parse_scene_str, scene_err,
-    spawn_scene, validate_scene,
+    MAX_SCENE_EXPANDED_BYTES, MAX_SCENE_FILE_BYTES, PrefabSpec, ResolvedEntity, ResolvedScene,
+    SceneReport, SceneSpec, ValidatedScene, check_no_symlink_components, describe_scene_json,
+    load_scene, load_scene_with, parse_scene_str, scene_err, spawn_scene,
+    validate_relative_scene_path, validate_scene,
 };
 pub use schedule::{
     Access, Entry, MAX_SUBSTEPS, Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve,

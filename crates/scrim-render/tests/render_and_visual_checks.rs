@@ -1788,3 +1788,139 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
         "dense blue fog over 1e38 HDR surface must converge cleanly to blue fog color, got {c_fog:?}"
     );
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_inspect_and_clip_honor_declarative_sim_scene() {
+    use scrim::{Game, Host};
+    use scrim_core::{Name, Plugin, Transform};
+    use scrim_render::cli::run_inspect;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn build_prop(_app: &mut App) {}
+    static PROP_PLUGIN: Plugin = Plugin {
+        name: "prop_scene",
+        doc: "Scene prop test plugin",
+        build: build_prop,
+        methods: &[],
+        assertions: &[],
+    };
+    static PROP_GAME: Game = Game {
+        name: "prop-test",
+        doc: "Scene render CLI test",
+        plugins: &[&PROP_PLUGIN],
+        verbs: &[],
+        root: ".",
+    };
+
+    fn extract_scene_props(sim: &Sim) -> Result<Frame, scrim_core::Error> {
+        let mut frame = Frame::from_sim(sim)?;
+        frame.camera = Camera {
+            eye: Vec3::new(0.0, 4.0, 9.0),
+            target: Vec3::new(0.0, 1.0, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 100.0,
+        };
+        let xfs = sim.world.try_column::<Transform>()?;
+        let names = sim.world.try_column::<Name>()?;
+        for (idx, (e, xf)) in xfs.iter().enumerate() {
+            let label = names
+                .get(e)
+                .map_or_else(|| format!("e{idx}"), |n| n.name.clone());
+            frame.instances.push(Instance::new(
+                (idx + 1) as u64,
+                label,
+                Primitive::cube(0.75, 0.75, 0.75),
+                xf.translation,
+                Material::matte_srgb(0.85, 0.35, 0.20, 0.45),
+            ));
+        }
+        Ok(frame)
+    }
+
+    static CTR: AtomicU64 = AtomicU64::new(1);
+    let tmp = std::env::temp_dir().join(format!(
+        "scrim_render_scene_cli_{}_{}",
+        std::process::id(),
+        CTR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp.join("scenarios")).unwrap();
+
+    std::fs::write(
+        tmp.join("scenes/arena.toml"),
+        r#"
+name = "arena"
+[[entity]]
+name = "beacon_cube"
+[entity.components.transform]
+translation = [0.0, 1.0, 0.0]
+"#,
+    )
+    .unwrap();
+    let sc_path = tmp.join("scenarios/smoke.toml");
+    std::fs::write(
+        &sc_path,
+        r#"
+name = "smoke"
+[sim]
+plugins = ["prop_scene"]
+scene = "../scenes/arena.toml"
+ticks = 5
+"#,
+    )
+    .unwrap();
+
+    let mut host = Host::new(&PROP_GAME);
+    let args = vec![
+        sc_path.to_str().unwrap().to_string(),
+        "--at".into(),
+        "5".into(),
+    ];
+    let inspected = run_inspect(&mut host, &args, extract_scene_props).unwrap();
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    let insts = inspected["instances"].as_array().unwrap();
+    assert!(
+        insts.iter().any(|i| i["label"] == "beacon_cube"),
+        "inspect must see entity spawned from [sim] scene: {inspected}"
+    );
+
+    #[cfg(feature = "gpu")]
+    {
+        use scrim_render::cli::run_clip;
+        let out_png = tmp.join("scene_clip.png");
+        let insp_json = tmp.join("scene_clip_inspect.json");
+        let clip_args = vec![
+            sc_path.to_str().unwrap().to_string(),
+            "--frames".into(),
+            "2".into(),
+            "--width".into(),
+            "96".into(),
+            "--height".into(),
+            "64".into(),
+            "--shadow-size".into(),
+            "128".into(),
+            "--backend".into(),
+            "auto".into(),
+            "--out".into(),
+            out_png.to_str().unwrap().to_string(),
+            "--inspect-out".into(),
+            insp_json.to_str().unwrap().to_string(),
+        ];
+        let clipped = run_clip(&mut host, &clip_args, extract_scene_props).unwrap();
+        assert_eq!(clipped["ok"], true, "{clipped}");
+        assert!(out_png.is_file(), "clip contact sheet must be written");
+        let insp_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&insp_json).unwrap()).unwrap();
+        let clip_insts = insp_doc["frames"][0]["instances"].as_array().unwrap();
+        assert!(
+            clip_insts.iter().any(|i| i["label"] == "beacon_cube"),
+            "clip must render entity spawned from [sim] scene: {insp_doc}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

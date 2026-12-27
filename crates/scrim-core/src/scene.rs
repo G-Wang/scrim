@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum `extends` inheritance hops across scene files (root + up to 16 parents).
 pub const MAX_SCENE_DEPTH: usize = 16;
@@ -32,11 +33,105 @@ pub const MAX_CHILD_DEPTH: usize = 32;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
 /// Maximum byte length allowed per scene TOML file (`8 MiB`).
 pub const MAX_SCENE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum cumulative expanded payload budget across all resolved resources & entities (`32 MiB`).
+pub const MAX_SCENE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Prescriptive `E-SCENE` error constructor.
 #[inline]
 pub fn scene_err(msg: impl Into<String>) -> Error {
     Error::new("E-SCENE", msg)
+}
+
+/// Validates that `raw` is a portable, relative scene path (non-empty, no NUL bytes,
+/// no backslashes, no Windows drive prefixes like `C:foo`, and not absolute/rooted).
+pub fn validate_relative_scene_path(raw: &str, context: &str) -> Result<(), Error> {
+    if raw.trim().is_empty() {
+        return Err(scene_err(format!("{context}: path must not be empty")));
+    }
+    if raw != raw.trim() {
+        return Err(scene_err(format!(
+            "{context}: path `{raw}` must not have leading or trailing whitespace"
+        )));
+    }
+    if raw.contains('\0') {
+        return Err(scene_err(format!("{context}: path contains NUL byte")));
+    }
+    if raw.contains('\\') {
+        return Err(scene_err(format!(
+            "{context}: path `{raw}` must use forward slashes `/` instead of backslashes `\\`"
+        )));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(scene_err(format!(
+            "{context}: path `{raw}` must be relative (drive-prefixed paths are forbidden)"
+        )));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Err(scene_err(format!(
+            "{context}: path `{raw}` must be a relative path"
+        )));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(scene_err(format!(
+                    "{context}: path `{raw}` must be a relative path without root or drive prefix"
+                )));
+            }
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Walks every `Component::Normal` segment of relative path `rel` starting from `base`
+/// and rejects any intermediate or leaf symlink with `E-SCENE`.
+///
+/// Only segments appended beyond `base` are inspected, so host OS root symlinks
+/// (such as macOS `/var -> /private/var`) inside an already-resolved `base` do not
+/// trigger false positives.
+pub fn check_no_symlink_components(base: &Path, rel: &Path, context: &str) -> Result<(), Error> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.push("..");
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(scene_err(format!(
+                            "{context}: path `{}` traverses symlink `{}` (symlinks are forbidden for scene files)",
+                            rel.display(),
+                            cur.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Missing target will be reported cleanly as `E-IO` when opened.
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        return Err(Error::new(
+                            "E-IO",
+                            format!("{context}: failed to inspect `{}`: {e}", cur.display()),
+                        ));
+                    }
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(scene_err(format!(
+                    "{context}: path `{}` must be a relative path",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Top-level declarative TOML scene document.
@@ -116,7 +211,7 @@ pub struct ResolvedScene {
     pub doc: String,
     /// Logical source identifiers in `base -> leaf` inheritance order.
     pub sources: Vec<String>,
-    /// Merged prefab templates post-`extends`.
+    /// File-merged `[prefab.*]` templates (combined across scene `extends` files, before prefab-level `extends` flattening).
     pub prefabs: BTreeMap<String, PrefabSpec>,
     /// Merged resource overrides (canonical store name -> JSON object).
     pub resources: BTreeMap<String, Value>,
@@ -254,69 +349,129 @@ pub fn load_scene_with(
     resolve_scene_chain(chain)
 }
 
-/// Native filesystem scene loader rejecting symlinks & non-regular files on every file in the
-/// `extends` chain, enforcing [`MAX_SCENE_FILE_BYTES`], canonical cycle detection, and
+/// Opens `cur_path` with symlink/non-regular rejection, Unix `(dev, ino)` race verification,
+/// and a bounded `Read::take(MAX_SCENE_FILE_BYTES + 1)` read so pseudo-files or concurrently
+/// growing files cannot exhaust memory.
+fn read_scene_file_bounded(cur_path: &Path) -> Result<(PathBuf, String), Error> {
+    let pre_meta = fs::symlink_metadata(cur_path).map_err(|e| {
+        Error::new(
+            "E-IO",
+            format!("failed to read scene `{}`: {e}", cur_path.display()),
+        )
+    })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(scene_err(format!(
+            "scene `{}` is a symlink (symlinks are forbidden for scene files)",
+            cur_path.display()
+        )));
+    }
+    if !pre_meta.is_file() {
+        return Err(scene_err(format!(
+            "scene `{}` is not a regular file",
+            cur_path.display()
+        )));
+    }
+    if pre_meta.len() > MAX_SCENE_FILE_BYTES {
+        return Err(scene_err(format!(
+            "scene `{}` ({} B) exceeds MAX_SCENE_FILE_BYTES ({MAX_SCENE_FILE_BYTES})",
+            cur_path.display(),
+            pre_meta.len()
+        )));
+    }
+    let canon = fs::canonicalize(cur_path).map_err(|e| {
+        Error::new(
+            "E-IO",
+            format!("failed to canonicalize scene `{}`: {e}", cur_path.display()),
+        )
+    })?;
+    let file = fs::File::open(cur_path).map_err(|e| {
+        Error::new(
+            "E-IO",
+            format!("failed to open scene `{}`: {e}", cur_path.display()),
+        )
+    })?;
+    let open_meta = file.metadata().map_err(|e| {
+        Error::new(
+            "E-IO",
+            format!("failed to stat open scene `{}`: {e}", cur_path.display()),
+        )
+    })?;
+    if !open_meta.file_type().is_file() {
+        return Err(scene_err(format!(
+            "scene `{}` is not a regular file",
+            cur_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != pre_meta.dev() || open_meta.ino() != pre_meta.ino() {
+            return Err(scene_err(format!(
+                "scene `{}` changed concurrently while opening (possible symlink swap)",
+                cur_path.display()
+            )));
+        }
+    }
+    if open_meta.len() > MAX_SCENE_FILE_BYTES {
+        return Err(scene_err(format!(
+            "scene `{}` ({} B) exceeds MAX_SCENE_FILE_BYTES ({MAX_SCENE_FILE_BYTES})",
+            cur_path.display(),
+            open_meta.len()
+        )));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    file.take(MAX_SCENE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            Error::new(
+                "E-IO",
+                format!("failed to read scene `{}`: {e}", cur_path.display()),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_SCENE_FILE_BYTES {
+        return Err(scene_err(format!(
+            "scene `{}` exceeds MAX_SCENE_FILE_BYTES ({MAX_SCENE_FILE_BYTES})",
+            cur_path.display()
+        )));
+    }
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        Error::new(
+            "E-IO",
+            format!("scene `{}` is not valid UTF-8: {e}", cur_path.display()),
+        )
+    })?;
+    Ok((canon, raw))
+}
+
+/// Native filesystem scene loader rejecting symlinks (including intermediate symlink
+/// directories on relative paths) and non-regular files on every file in the `extends`
+/// chain, enforcing [`MAX_SCENE_FILE_BYTES`], canonical cycle detection, and
 /// [`MAX_SCENE_DEPTH`].
 pub fn load_scene(path: &Path) -> Result<ResolvedScene, Error> {
+    if !path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        check_no_symlink_components(Path::new("."), path, "scene")?;
+    }
+
     let mut chain: Vec<(String, SceneSpec)> = Vec::new();
     let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
     let mut cur_path = path.to_path_buf();
 
     loop {
-        if chain.len() > MAX_SCENE_DEPTH {
-            return Err(scene_err(format!(
-                "{}: scene `extends` chain exceeds MAX_SCENE_DEPTH ({MAX_SCENE_DEPTH})",
-                cur_path.display()
-            )));
-        }
-        let meta = fs::symlink_metadata(&cur_path).map_err(|e| {
-            Error::new(
-                "E-IO",
-                format!("failed to read scene `{}`: {e}", cur_path.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(scene_err(format!(
-                "scene `{}` is a symlink (symlinks are forbidden for scene files)",
-                cur_path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(scene_err(format!(
-                "scene `{}` is not a regular file",
-                cur_path.display()
-            )));
-        }
-        if meta.len() > MAX_SCENE_FILE_BYTES {
-            return Err(scene_err(format!(
-                "scene `{}` ({} B) exceeds MAX_SCENE_FILE_BYTES ({MAX_SCENE_FILE_BYTES})",
-                cur_path.display(),
-                meta.len()
-            )));
-        }
-        let canon = fs::canonicalize(&cur_path).map_err(|e| {
-            Error::new(
-                "E-IO",
-                format!("failed to canonicalize scene `{}`: {e}", cur_path.display()),
-            )
-        })?;
-        if !seen_canon.insert(canon.clone()) {
+        let (canon, raw) = read_scene_file_bounded(&cur_path)?;
+        if !seen_canon.insert(canon) {
             return Err(scene_err(format!(
                 "scene `extends` cycle detected at `{}`",
                 cur_path.display()
             )));
         }
-        let raw = fs::read_to_string(&cur_path).map_err(|e| {
-            Error::new(
-                "E-IO",
-                format!("failed to read scene `{}`: {e}", cur_path.display()),
-            )
-        })?;
-        if raw.len() as u64 > MAX_SCENE_FILE_BYTES {
+        if chain.len() > MAX_SCENE_DEPTH {
             return Err(scene_err(format!(
-                "scene `{}` ({} B) exceeds MAX_SCENE_FILE_BYTES ({MAX_SCENE_FILE_BYTES})",
-                cur_path.display(),
-                raw.len()
+                "{}: scene `extends` chain exceeds MAX_SCENE_DEPTH ({MAX_SCENE_DEPTH})",
+                cur_path.display()
             )));
         }
         let label = cur_path.display().to_string();
@@ -324,28 +479,18 @@ pub fn load_scene(path: &Path) -> Result<ResolvedScene, Error> {
             .map_err(|e| scene_err(format!("`{label}`: invalid scene TOML: {e}")))?;
         validate_spec_syntax(&label, &spec)?;
         let next_rel = spec.extends.clone();
-        chain.push((label, spec));
+        chain.push((label.clone(), spec));
 
         match next_rel {
             None => break,
             Some(rel) => {
-                if rel.contains('\0') {
-                    return Err(scene_err(format!(
-                        "`{}`: `extends` contains NUL byte",
-                        cur_path.display()
-                    )));
-                }
+                validate_relative_scene_path(&rel, &format!("`{label}`: `extends`"))?;
                 let rel_path = Path::new(&rel);
-                if rel_path.is_absolute() {
-                    return Err(scene_err(format!(
-                        "`{}`: `extends = \"{rel}\"` must be a relative path",
-                        cur_path.display()
-                    )));
-                }
                 let base_dir = cur_path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
+                check_no_symlink_components(base_dir, rel_path, &format!("`{label}`: `extends`"))?;
                 cur_path = base_dir.join(rel_path);
             }
         }
@@ -353,6 +498,23 @@ pub fn load_scene(path: &Path) -> Result<ResolvedScene, Error> {
 
     chain.reverse();
     resolve_scene_chain(chain)
+}
+
+fn validate_symbolic_ident(src: &str, kind: &str, val: &str) -> Result<(), Error> {
+    if val.trim().is_empty() {
+        return Err(scene_err(format!("`{src}`: {kind} must not be empty")));
+    }
+    if val != val.trim() {
+        return Err(scene_err(format!(
+            "`{src}`: {kind} `{val}` must not have leading or trailing whitespace"
+        )));
+    }
+    if val.contains('/') {
+        return Err(scene_err(format!(
+            "`{src}`: {kind} `{val}` must not contain `/` (reserved for `<instance>/<child>` prefab child paths)"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_spec_syntax(src: &str, spec: &SceneSpec) -> Result<(), Error> {
@@ -378,17 +540,9 @@ fn validate_spec_syntax(src: &str, spec: &SceneSpec) -> Result<(), Error> {
         }
     }
     for (pname, pspec) in &spec.prefab {
-        if pname.trim().is_empty() {
-            return Err(scene_err(format!(
-                "`{src}`: [prefab] name must not be empty"
-            )));
-        }
-        if let Some(ext) = &pspec.extends
-            && ext.trim().is_empty()
-        {
-            return Err(scene_err(format!(
-                "`{src}`: [prefab.{pname}] `extends` must not be empty"
-            )));
+        validate_symbolic_ident(src, "[prefab] name", pname)?;
+        if let Some(ext) = &pspec.extends {
+            validate_symbolic_ident(src, &format!("[prefab.{pname}] `extends`"), ext)?;
         }
         for cname in pspec.components.keys() {
             if cname.trim().is_empty() {
@@ -422,28 +576,20 @@ fn validate_entity_syntax(
         )));
     }
     if let Some(name) = &ent.name {
-        if name.trim().is_empty() {
-            return Err(scene_err(format!(
-                "`{src}`: entity `name` must not be empty"
-            )));
-        }
+        validate_symbolic_ident(src, "entity `name`", name)?;
         if !sibling_names.insert(name.clone()) {
             return Err(scene_err(format!(
                 "`{src}`: duplicate entity name `{name}` within the same scene scope"
             )));
         }
     }
-    if let Some(pf) = &ent.prefab
-        && pf.trim().is_empty()
-    {
-        return Err(scene_err(format!(
-            "`{src}`: entity `prefab` must not be empty"
-        )));
+    if let Some(pf) = &ent.prefab {
+        validate_symbolic_ident(src, "entity `prefab`", pf)?;
     }
     if let Some(par) = &ent.parent {
-        if par.trim().is_empty() {
+        if par.trim().is_empty() || par != par.trim() {
             return Err(scene_err(format!(
-                "`{src}`: entity `parent` must not be empty"
+                "`{src}`: entity `parent` `{par}` must be non-empty without leading or trailing whitespace"
             )));
         }
         if is_nested_child {
@@ -476,75 +622,218 @@ fn validate_entity_syntax(
     Ok(())
 }
 
-fn toml_table_to_json(tbl: &toml::Table, path: &str) -> Result<Value, Error> {
-    toml_to_json_inner(&toml::Value::Table(tbl.clone()), path, MAX_JSON_DEPTH)
+fn toml_table_to_json(
+    tbl: &toml::Table,
+    path: &str,
+    expanded_bytes: &mut usize,
+) -> Result<Value, Error> {
+    toml_map_to_json(tbl, path, MAX_JSON_DEPTH, expanded_bytes)
 }
 
-fn toml_to_json_inner(v: &toml::Value, path: &str, depth: usize) -> Result<Value, Error> {
+fn charge_expanded_bytes(expanded_bytes: &mut usize, delta: usize, ctx: &str) -> Result<(), Error> {
+    *expanded_bytes = expanded_bytes.saturating_add(delta);
+    if *expanded_bytes > MAX_SCENE_EXPANDED_BYTES {
+        return Err(scene_err(format!(
+            "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+        )));
+    }
+    Ok(())
+}
+
+fn toml_map_to_json(
+    tbl: &toml::Table,
+    path: &str,
+    depth: usize,
+    expanded_bytes: &mut usize,
+) -> Result<Value, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{path}: TOML value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    charge_expanded_bytes(expanded_bytes, 48, path)?;
+    let mut map = Map::with_capacity(tbl.len());
+    for (k, val) in tbl {
+        charge_expanded_bytes(expanded_bytes, 24usize.saturating_add(k.len()), path)?;
+        map.insert(
+            k.clone(),
+            toml_to_json_inner(val, &format!("{path}.{k}"), depth - 1, expanded_bytes)?,
+        );
+    }
+    Ok(Value::Object(map))
+}
+
+fn toml_to_json_inner(
+    v: &toml::Value,
+    path: &str,
+    depth: usize,
+    expanded_bytes: &mut usize,
+) -> Result<Value, Error> {
     if depth == 0 {
         return Err(scene_err(format!(
             "{path}: TOML value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
         )));
     }
     match v {
-        toml::Value::String(s) => Ok(Value::String(s.clone())),
-        toml::Value::Integer(i) => Ok(json!(*i)),
+        toml::Value::String(s) => {
+            charge_expanded_bytes(expanded_bytes, 24usize.saturating_add(s.len()), path)?;
+            Ok(Value::String(s.clone()))
+        }
+        toml::Value::Integer(i) => {
+            charge_expanded_bytes(expanded_bytes, 16, path)?;
+            Ok(json!(*i))
+        }
         toml::Value::Float(f) => {
             if !f.is_finite() {
                 return Err(scene_err(format!(
                     "{path}: non-finite float `{f}` is not allowed in scenes"
                 )));
             }
+            charge_expanded_bytes(expanded_bytes, 16, path)?;
             let clean = if *f == 0.0 { 0.0 } else { *f };
             serde_json::Number::from_f64(clean)
                 .map(Value::Number)
                 .ok_or_else(|| scene_err(format!("{path}: float `{f}` cannot encode to JSON")))
         }
-        toml::Value::Boolean(b) => Ok(Value::Bool(*b)),
+        toml::Value::Boolean(b) => {
+            charge_expanded_bytes(expanded_bytes, 16, path)?;
+            Ok(Value::Bool(*b))
+        }
         toml::Value::Datetime(dt) => Err(scene_err(format!(
             "{path}: TOML datetime `{dt}` is not a supported simulation value (use seconds or string)"
         ))),
         toml::Value::Array(arr) => {
+            charge_expanded_bytes(expanded_bytes, 24, path)?;
             let mut out = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
                 out.push(toml_to_json_inner(
                     item,
                     &format!("{path}[{idx}]"),
                     depth - 1,
+                    expanded_bytes,
                 )?);
             }
             Ok(Value::Array(out))
         }
-        toml::Value::Table(tbl) => {
-            let mut map = Map::with_capacity(tbl.len());
-            for (k, val) in tbl {
-                map.insert(
-                    k.clone(),
-                    toml_to_json_inner(val, &format!("{path}.{k}"), depth - 1)?,
-                );
+        toml::Value::Table(tbl) => toml_map_to_json(tbl, path, depth, expanded_bytes),
+    }
+}
+
+fn estimate_toml_table_bytes(tbl: &toml::Table, depth: usize, ctx: &str) -> Result<usize, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{ctx}: TOML table exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    let mut total: usize = 48;
+    for (k, v) in tbl {
+        total = total
+            .saturating_add(24)
+            .saturating_add(k.len())
+            .saturating_add(estimate_toml_value_bytes(v, depth - 1, ctx)?);
+        if total > MAX_SCENE_EXPANDED_BYTES {
+            return Err(scene_err(format!(
+                "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+            )));
+        }
+    }
+    Ok(total)
+}
+
+fn estimate_toml_value_bytes(v: &toml::Value, depth: usize, ctx: &str) -> Result<usize, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{ctx}: TOML value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    match v {
+        toml::Value::String(s) => Ok(24usize.saturating_add(s.len())),
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => Ok(16),
+        toml::Value::Array(arr) => {
+            let mut total: usize = 24;
+            for item in arr {
+                total = total.saturating_add(estimate_toml_value_bytes(item, depth - 1, ctx)?);
+                if total > MAX_SCENE_EXPANDED_BYTES {
+                    return Err(scene_err(format!(
+                        "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+                    )));
+                }
             }
-            Ok(Value::Object(map))
+            Ok(total)
+        }
+        toml::Value::Table(tbl) => estimate_toml_table_bytes(tbl, depth, ctx),
+    }
+}
+
+fn estimate_json_bytes(v: &Value, depth: usize, ctx: &str) -> Result<usize, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{ctx}: JSON value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(16),
+        Value::String(s) => Ok(24usize.saturating_add(s.len())),
+        Value::Array(arr) => {
+            let mut total: usize = 24;
+            for item in arr {
+                total = total.saturating_add(estimate_json_bytes(item, depth - 1, ctx)?);
+                if total > MAX_SCENE_EXPANDED_BYTES {
+                    return Err(scene_err(format!(
+                        "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+                    )));
+                }
+            }
+            Ok(total)
+        }
+        Value::Object(map) => {
+            let mut total: usize = 48;
+            for (k, val) in map {
+                total = total
+                    .saturating_add(24)
+                    .saturating_add(k.len())
+                    .saturating_add(estimate_json_bytes(val, depth - 1, ctx)?);
+                if total > MAX_SCENE_EXPANDED_BYTES {
+                    return Err(scene_err(format!(
+                        "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+                    )));
+                }
+            }
+            Ok(total)
         }
     }
 }
 
 /// Deep-merges two TOML tables (`overlay` wins; nested tables merge recursively;
-/// scalars, arrays, and `{ ref = ... }` tables replace wholesale).
-fn merge_toml_table(base: &toml::Table, overlay: &toml::Table) -> toml::Table {
+/// scalars, arrays, and `{ ref = ... }` tables replace wholesale) with a recursion depth cap.
+fn merge_toml_table(
+    base: &toml::Table,
+    overlay: &toml::Table,
+    depth: usize,
+) -> Result<toml::Table, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "scene TOML table merge exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
     let mut out = base.clone();
     for (k, v) in overlay {
         match (out.get(k), v) {
             (Some(toml::Value::Table(bt)), toml::Value::Table(ot))
                 if !is_toml_ref_table(bt) && !is_toml_ref_table(ot) =>
             {
-                out.insert(k.clone(), toml::Value::Table(merge_toml_table(bt, ot)));
+                let merged = merge_toml_table(bt, ot, depth - 1)?;
+                out.insert(k.clone(), toml::Value::Table(merged));
             }
             _ => {
                 out.insert(k.clone(), v.clone());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -555,22 +844,32 @@ fn is_toml_ref_table(tbl: &toml::Table) -> bool {
 fn merge_component_tables(
     base: &BTreeMap<String, toml::Table>,
     overlay: &BTreeMap<String, toml::Table>,
-) -> BTreeMap<String, toml::Table> {
+) -> Result<BTreeMap<String, toml::Table>, Error> {
     let mut out = base.clone();
     for (store, tbl) in overlay {
         match out.get(store) {
             Some(existing) => {
-                out.insert(store.clone(), merge_toml_table(existing, tbl));
+                let merged = merge_toml_table(existing, tbl, MAX_JSON_DEPTH)?;
+                out.insert(store.clone(), merged);
             }
             None => {
                 out.insert(store.clone(), tbl.clone());
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn merge_entity_spec(base: &EntitySpec, overlay: &EntitySpec) -> EntitySpec {
+fn merge_entity_spec(
+    base: &EntitySpec,
+    overlay: &EntitySpec,
+    depth: usize,
+) -> Result<EntitySpec, Error> {
+    if depth > MAX_CHILD_DEPTH {
+        return Err(scene_err(format!(
+            "merged entity `children` depth exceeds MAX_CHILD_DEPTH ({MAX_CHILD_DEPTH})"
+        )));
+    }
     let mut merged = base.clone();
     if overlay.prefab.is_some() {
         merged.prefab = overlay.prefab.clone();
@@ -578,37 +877,88 @@ fn merge_entity_spec(base: &EntitySpec, overlay: &EntitySpec) -> EntitySpec {
     if overlay.parent.is_some() {
         merged.parent = overlay.parent.clone();
     }
-    merged.components = merge_component_tables(&merged.components, &overlay.components);
-    merged.children = merge_entity_list(&merged.children, &overlay.children);
-    merged
+    merged.components = merge_component_tables(&merged.components, &overlay.components)?;
+    merged.children = merge_entity_list(&merged.children, &overlay.children, depth + 1)?;
+    Ok(merged)
 }
 
-fn merge_entity_list(base: &[EntitySpec], overlay: &[EntitySpec]) -> Vec<EntitySpec> {
+/// Merges `overlay` entities onto `base` in `O((N + M) log N)` time: named entities
+/// patch matching names in-place; new named and unnamed entities append in order.
+fn merge_entity_list(
+    base: &[EntitySpec],
+    overlay: &[EntitySpec],
+    depth: usize,
+) -> Result<Vec<EntitySpec>, Error> {
     let mut out = base.to_vec();
+    let mut idx_by_name: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, ent) in out.iter().enumerate() {
+        if let Some(name) = &ent.name {
+            idx_by_name.insert(name.clone(), idx);
+        }
+    }
     for ent in overlay {
         if let Some(name) = &ent.name
-            && let Some(existing) = out.iter_mut().find(|e| e.name.as_deref() == Some(name))
+            && let Some(&existing_idx) = idx_by_name.get(name)
         {
-            *existing = merge_entity_spec(existing, ent);
+            out[existing_idx] = merge_entity_spec(&out[existing_idx], ent, depth)?;
             continue;
+        }
+        if out.len() >= MAX_SCENE_ENTITIES {
+            return Err(scene_err(format!(
+                "merged scene entity count exceeds MAX_SCENE_ENTITIES ({MAX_SCENE_ENTITIES})"
+            )));
+        }
+        let new_idx = out.len();
+        if let Some(name) = &ent.name {
+            idx_by_name.insert(name.clone(), new_idx);
         }
         out.push(ent.clone());
     }
-    out
+    Ok(out)
 }
 
-fn merge_prefab_spec(base: &PrefabSpec, overlay: &PrefabSpec) -> PrefabSpec {
-    PrefabSpec {
+/// Merges two definitions of the same `[prefab.<name>]` across scene `extends` files.
+///
+/// Note: if the child scene overrides `extends`, base's local `components` and `children`
+/// defined directly on `<name>` are still deep-merged beneath the overlay's patches before
+/// prefab-level `extends` flattening runs.
+fn merge_prefab_spec(base: &PrefabSpec, overlay: &PrefabSpec) -> Result<PrefabSpec, Error> {
+    Ok(PrefabSpec {
         extends: overlay.extends.clone().or_else(|| base.extends.clone()),
-        components: merge_component_tables(&base.components, &overlay.components),
-        children: merge_entity_list(&base.children, &overlay.children),
-    }
+        components: merge_component_tables(&base.components, &overlay.components)?,
+        children: merge_entity_list(&base.children, &overlay.children, 1)?,
+    })
 }
 
 #[derive(Clone, Debug)]
 struct ResolvedPrefab {
     components: BTreeMap<String, toml::Table>,
     children: Vec<EntitySpec>,
+    approx_bytes: usize,
+    chain_depth: usize,
+}
+
+fn estimate_components_toml_bytes(
+    components: &BTreeMap<String, toml::Table>,
+    ctx: &str,
+) -> Result<usize, Error> {
+    let mut total: usize = 64;
+    for (cname, ctbl) in components {
+        total = total
+            .saturating_add(24)
+            .saturating_add(cname.len())
+            .saturating_add(estimate_toml_table_bytes(
+                ctbl,
+                MAX_JSON_DEPTH,
+                &format!("{ctx}.components.{cname}"),
+            )?);
+        if total > MAX_SCENE_EXPANDED_BYTES {
+            return Err(scene_err(format!(
+                "{ctx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+            )));
+        }
+    }
+    Ok(total)
 }
 
 fn resolve_prefab(
@@ -621,33 +971,70 @@ fn resolve_prefab(
     if let Some(done) = cache.get(name) {
         return Ok(done.clone());
     }
-    if depth > MAX_PREFAB_DEPTH {
-        return Err(scene_err(format!(
-            "prefab `{name}` `extends` chain exceeds MAX_PREFAB_DEPTH ({MAX_PREFAB_DEPTH})"
-        )));
-    }
-    let Some(spec) = raw_prefabs.get(name) else {
-        let valid: Vec<&str> = raw_prefabs.keys().map(String::as_str).collect();
-        return Err(scene_err(format!(
-            "unknown prefab `{name}` (defined prefabs: {valid:?})"
-        )));
-    };
     if !visiting.insert(name.to_owned()) {
         return Err(scene_err(format!(
             "prefab `extends` cycle detected involving `{name}`"
         )));
     }
-    let resolved = if let Some(parent_name) = &spec.extends {
-        let parent = resolve_prefab(parent_name, raw_prefabs, cache, visiting, depth + 1)?;
-        ResolvedPrefab {
-            components: merge_component_tables(&parent.components, &spec.components),
-            children: merge_entity_list(&parent.children, &spec.children),
+    if depth > MAX_PREFAB_DEPTH {
+        visiting.remove(name);
+        return Err(scene_err(format!(
+            "prefab `{name}` `extends` chain exceeds MAX_PREFAB_DEPTH ({MAX_PREFAB_DEPTH})"
+        )));
+    }
+    let Some(spec) = raw_prefabs.get(name) else {
+        visiting.remove(name);
+        let valid: Vec<&str> = raw_prefabs.keys().map(String::as_str).collect();
+        return Err(scene_err(format!(
+            "unknown prefab `{name}` (defined prefabs: {valid:?})"
+        )));
+    };
+    let (components, children, chain_depth) = if let Some(parent_name) = &spec.extends {
+        let parent = match resolve_prefab(parent_name, raw_prefabs, cache, visiting, depth + 1) {
+            Ok(p) => p,
+            Err(e) => {
+                visiting.remove(name);
+                return Err(e);
+            }
+        };
+        let chain_depth = parent.chain_depth.saturating_add(1);
+        if chain_depth > MAX_PREFAB_DEPTH {
+            visiting.remove(name);
+            return Err(scene_err(format!(
+                "prefab `{name}` `extends` chain depth {chain_depth} exceeds MAX_PREFAB_DEPTH ({MAX_PREFAB_DEPTH})"
+            )));
         }
+        let components = match merge_component_tables(&parent.components, &spec.components) {
+            Ok(c) => c,
+            Err(e) => {
+                visiting.remove(name);
+                return Err(e);
+            }
+        };
+        let children = match merge_entity_list(&parent.children, &spec.children, 1) {
+            Ok(c) => c,
+            Err(e) => {
+                visiting.remove(name);
+                return Err(e);
+            }
+        };
+        (components, children, chain_depth)
     } else {
-        ResolvedPrefab {
-            components: spec.components.clone(),
-            children: spec.children.clone(),
+        (spec.components.clone(), spec.children.clone(), 0)
+    };
+    let approx_bytes = match estimate_components_toml_bytes(&components, &format!("prefab.{name}"))
+    {
+        Ok(b) => b,
+        Err(e) => {
+            visiting.remove(name);
+            return Err(e);
         }
+    };
+    let resolved = ResolvedPrefab {
+        components,
+        children,
+        approx_bytes,
+        chain_depth,
     };
     visiting.remove(name);
     cache.insert(name.to_owned(), resolved.clone());
@@ -683,7 +1070,8 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
         for (rstore, rtbl) in &spec.resources {
             match merged_resources.get(rstore) {
                 Some(existing) => {
-                    merged_resources.insert(rstore.clone(), merge_toml_table(existing, rtbl));
+                    let merged = merge_toml_table(existing, rtbl, MAX_JSON_DEPTH)?;
+                    merged_resources.insert(rstore.clone(), merged);
                 }
                 None => {
                     merged_resources.insert(rstore.clone(), rtbl.clone());
@@ -693,14 +1081,15 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
         for (pname, pspec) in &spec.prefab {
             match merged_prefabs.get(pname) {
                 Some(existing) => {
-                    merged_prefabs.insert(pname.clone(), merge_prefab_spec(existing, pspec));
+                    let merged = merge_prefab_spec(existing, pspec)?;
+                    merged_prefabs.insert(pname.clone(), merged);
                 }
                 None => {
                     merged_prefabs.insert(pname.clone(), pspec.clone());
                 }
             }
         }
-        merged_entities = merge_entity_list(&merged_entities, &spec.entity);
+        merged_entities = merge_entity_list(&merged_entities, &spec.entity, 0)?;
     }
 
     // Re-check top-level merged conflicts (e.g. base had explicit `[components.parent]` and overlay set `parent = "..."`).
@@ -722,12 +1111,18 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
         resolve_prefab(pname, &merged_prefabs, &mut prefab_cache, &mut visiting, 0)?;
     }
 
-    // Convert merged resources to canonical JSON objects.
+    // Convert merged resources to canonical JSON objects under the expanded-payload budget.
+    let mut expanded_bytes: usize = 0;
     let mut resources: BTreeMap<String, Value> = BTreeMap::new();
     for (rstore, rtbl) in &merged_resources {
+        charge_expanded_bytes(
+            &mut expanded_bytes,
+            24usize.saturating_add(rstore.len()),
+            &format!("resources.{rstore}"),
+        )?;
         resources.insert(
             rstore.clone(),
-            toml_table_to_json(rtbl, &format!("resources.{rstore}"))?,
+            toml_table_to_json(rtbl, &format!("resources.{rstore}"), &mut expanded_bytes)?,
         );
     }
 
@@ -740,12 +1135,14 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
         flatten_entity(
             ent,
             None,
+            false,
             None,
             0,
             &prefab_cache,
             &mut active_prefabs,
             &mut drafts,
             &mut by_name,
+            &mut expanded_bytes,
         )?;
     }
 
@@ -796,7 +1193,7 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
             .to_owned()
     });
     let resolved_doc = doc.unwrap_or_default();
-    let scene_hash = compute_scene_hash(&resources, &entities);
+    let scene_hash = compute_scene_hash(&resources, &entities)?;
 
     Ok(ResolvedScene {
         name: resolved_name,
@@ -814,12 +1211,14 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
 fn flatten_entity(
     spec: &EntitySpec,
     structural_parent: Option<usize>,
+    in_prefab: bool,
     prefab_name_prefix: Option<&str>,
     depth: usize,
     prefabs: &BTreeMap<String, ResolvedPrefab>,
     active_prefabs: &mut BTreeSet<String>,
     drafts: &mut Vec<FlatEntityDraft>,
     by_name: &mut BTreeMap<String, usize>,
+    expanded_bytes: &mut usize,
 ) -> Result<(), Error> {
     if depth > MAX_CHILD_DEPTH {
         return Err(scene_err(format!(
@@ -832,16 +1231,28 @@ fn flatten_entity(
         )));
     }
 
-    // Compute symbolic name (qualify prefab children with `<instance>/<child>` so multiple
-    // instances of a prefab never collide on child names).
-    let symbolic_name: Option<String> = match (prefab_name_prefix, &spec.name) {
-        (Some(prefix), Some(child)) => Some(format!("{prefix}/{child}")),
-        (Some(_), None) => None,
-        (None, Some(explicit)) => Some(explicit.clone()),
-        (None, None) => None,
+    // Compute symbolic name:
+    // - Inside a prefab body (`in_prefab == true`), qualify with `<prefix>/<child>` when a
+    //   named enclosing prefix exists, or drop to `None` recursively when unnamed so repeated
+    //   unnamed (or unnamed-intermediate) prefab instances never collide.
+    // - Outside a prefab body (`in_prefab == false`), keep explicit names bare.
+    let symbolic_name: Option<String> = if in_prefab {
+        match (prefab_name_prefix, &spec.name) {
+            (Some(prefix), Some(child)) => Some(format!("{prefix}/{child}")),
+            _ => None,
+        }
+    } else {
+        spec.name.clone()
     };
 
     let slot = drafts.len();
+    let elabel = entity_label(slot, symbolic_name.as_deref());
+    charge_expanded_bytes(
+        expanded_bytes,
+        64usize.saturating_add(symbolic_name.as_ref().map_or(0, String::len)),
+        &format!("entity {elabel}"),
+    )?;
+
     if let Some(ref sym) = symbolic_name
         && by_name.insert(sym.clone(), slot).is_some()
     {
@@ -850,59 +1261,71 @@ fn flatten_entity(
         )));
     }
 
-    // Merge prefab components underneath entity's own component overrides.
-    let (merged_components_toml, prefab_children) = if let Some(ref pname) = spec.prefab {
+    // Merge prefab components underneath entity's own component overrides without cloning `pf.children`.
+    let (merged_components_toml, prefab_ref) = if let Some(ref pname) = spec.prefab {
         let Some(pf) = prefabs.get(pname) else {
             let valid: Vec<&str> = prefabs.keys().map(String::as_str).collect();
             return Err(scene_err(format!(
-                "entity {}: references unknown prefab `{pname}` (defined prefabs: {valid:?})",
-                entity_label(slot, symbolic_name.as_deref())
+                "entity {elabel}: references unknown prefab `{pname}` (defined prefabs: {valid:?})"
             )));
         };
+        // Pre-check cumulative expanded budget before allocating a merged table clone.
+        if expanded_bytes.saturating_add(pf.approx_bytes) > MAX_SCENE_EXPANDED_BYTES {
+            return Err(scene_err(format!(
+                "entity {elabel}: instantiating prefab `{pname}` exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+            )));
+        }
         if !active_prefabs.insert(pname.clone()) {
             return Err(scene_err(format!(
                 "recursive prefab instantiation cycle detected involving `{pname}`"
             )));
         }
-        (
-            merge_component_tables(&pf.components, &spec.components),
-            Some((pname.clone(), pf.children.clone())),
-        )
+        let merged = match merge_component_tables(&pf.components, &spec.components) {
+            Ok(m) => m,
+            Err(e) => {
+                active_prefabs.remove(pname);
+                return Err(e);
+            }
+        };
+        (merged, Some((pname.as_str(), pf.children.as_slice())))
     } else {
         (spec.components.clone(), None)
     };
 
     if structural_parent.is_some() && merged_components_toml.contains_key("parent") {
-        if let Some((ref pname, _)) = prefab_children {
+        if let Some((pname, _)) = prefab_ref {
             active_prefabs.remove(pname);
         }
         return Err(scene_err(format!(
-            "nested child entity {} cannot specify `[components.parent]`",
-            entity_label(slot, symbolic_name.as_deref())
+            "nested child entity {elabel} cannot specify `[components.parent]`"
         )));
     }
     if spec.parent.is_some() && merged_components_toml.contains_key("parent") {
-        if let Some((ref pname, _)) = prefab_children {
+        if let Some((pname, _)) = prefab_ref {
             active_prefabs.remove(pname);
         }
         return Err(scene_err(format!(
-            "entity {} specifies both `parent` shorthand and `[components.parent]`",
-            entity_label(slot, symbolic_name.as_deref())
+            "entity {elabel} specifies both `parent` shorthand and `[components.parent]`"
         )));
     }
 
     let mut comp_json: BTreeMap<String, Value> = BTreeMap::new();
     for (cname, ctbl) in &merged_components_toml {
-        let path = format!(
-            "entity {}.components.{cname}",
-            entity_label(slot, symbolic_name.as_deref())
-        );
-        match toml_table_to_json(ctbl, &path) {
+        let path = format!("entity {elabel}.components.{cname}");
+        if let Err(e) =
+            charge_expanded_bytes(expanded_bytes, 24usize.saturating_add(cname.len()), &path)
+        {
+            if let Some((pname, _)) = prefab_ref {
+                active_prefabs.remove(pname);
+            }
+            return Err(e);
+        }
+        match toml_table_to_json(ctbl, &path, expanded_bytes) {
             Ok(v) => {
                 comp_json.insert(cname.clone(), v);
             }
             Err(e) => {
-                if let Some((ref pname, _)) = prefab_children {
+                if let Some((pname, _)) = prefab_ref {
                     active_prefabs.remove(pname);
                 }
                 return Err(e);
@@ -919,12 +1342,18 @@ fn flatten_entity(
         components: comp_json,
     });
 
+    let extra_child_prefix = if in_prefab {
+        symbolic_name.as_deref()
+    } else {
+        None
+    };
+
     // Expand prefab children first (merging matching-named overrides from `spec.children`),
     // then append any extra children declared directly on `spec`.
-    if let Some((pname, pf_children)) = prefab_children {
+    if let Some((pname, pf_children)) = prefab_ref {
         let mut consumed_override: Vec<bool> = vec![false; spec.children.len()];
         let child_prefix = symbolic_name.as_deref();
-        for pf_ch in &pf_children {
+        for pf_ch in pf_children {
             let effective = if let Some(ch_name) = &pf_ch.name {
                 if let Some((oi, ov)) = spec
                     .children
@@ -933,34 +1362,37 @@ fn flatten_entity(
                     .find(|(_, c)| c.name.as_deref() == Some(ch_name.as_str()))
                 {
                     consumed_override[oi] = true;
-                    merge_entity_spec(pf_ch, ov)
+                    match merge_entity_spec(pf_ch, ov, depth + 1) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            active_prefabs.remove(pname);
+                            return Err(e);
+                        }
+                    }
                 } else {
                     pf_ch.clone()
                 }
             } else {
                 pf_ch.clone()
             };
-            // If parent instance is unnamed, drop prefab child's name so repeated unnamed instances don't collide.
-            let mut effective_inst = effective;
-            if child_prefix.is_none() {
-                effective_inst.name = None;
-            }
             let res = flatten_entity(
-                &effective_inst,
+                &effective,
                 Some(slot),
+                true,
                 child_prefix,
                 depth + 1,
                 prefabs,
                 active_prefabs,
                 drafts,
                 by_name,
+                expanded_bytes,
             );
             if res.is_err() {
-                active_prefabs.remove(&pname);
+                active_prefabs.remove(pname);
                 return res;
             }
         }
-        active_prefabs.remove(&pname);
+        active_prefabs.remove(pname);
 
         for (oi, extra) in spec.children.iter().enumerate() {
             if consumed_override[oi] {
@@ -969,12 +1401,14 @@ fn flatten_entity(
             flatten_entity(
                 extra,
                 Some(slot),
-                None,
+                in_prefab,
+                extra_child_prefix,
                 depth + 1,
                 prefabs,
                 active_prefabs,
                 drafts,
                 by_name,
+                expanded_bytes,
             )?;
         }
     } else {
@@ -982,12 +1416,14 @@ fn flatten_entity(
             flatten_entity(
                 ch,
                 Some(slot),
-                None,
+                in_prefab,
+                extra_child_prefix,
                 depth + 1,
                 prefabs,
                 active_prefabs,
                 drafts,
                 by_name,
+                expanded_bytes,
             )?;
         }
     }
@@ -1002,13 +1438,16 @@ fn entity_label(slot: usize, name: Option<&str>) -> String {
     }
 }
 
-fn compute_scene_hash(resources: &BTreeMap<String, Value>, entities: &[ResolvedEntity]) -> u64 {
+fn compute_scene_hash(
+    resources: &BTreeMap<String, Value>,
+    entities: &[ResolvedEntity],
+) -> Result<u64, Error> {
     let mut h = Fnv1a64::new();
     h.write_str("scrim-scene-v1");
     h.write_u64(resources.len() as u64);
     for (k, v) in resources {
         h.write_str(k);
-        hash_json(&mut h, v);
+        hash_json(&mut h, v, MAX_JSON_DEPTH)?;
     }
     h.write_u64(entities.len() as u64);
     for e in entities {
@@ -1030,13 +1469,18 @@ fn compute_scene_hash(resources: &BTreeMap<String, Value>, entities: &[ResolvedE
         h.write_u64(e.components.len() as u64);
         for (ck, cv) in &e.components {
             h.write_str(ck);
-            hash_json(&mut h, cv);
+            hash_json(&mut h, cv, MAX_JSON_DEPTH)?;
         }
     }
-    h.finish()
+    Ok(h.finish())
 }
 
-fn hash_json(h: &mut Fnv1a64, v: &Value) {
+fn hash_json(h: &mut Fnv1a64, v: &Value, depth: usize) -> Result<(), Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "scene JSON exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
     match v {
         Value::Null => h.write_u8(0),
         Value::Bool(b) => {
@@ -1067,21 +1511,21 @@ fn hash_json(h: &mut Fnv1a64, v: &Value) {
             h.write_u8(7);
             h.write_u64(arr.len() as u64);
             for item in arr {
-                hash_json(h, item);
+                hash_json(h, item, depth - 1)?;
             }
         }
         Value::Object(map) => {
             h.write_u8(8);
             h.write_u64(map.len() as u64);
-            // serde_json::Map uses BTreeMap by default in Scrim, but sort explicitly if needed.
             let ordered: BTreeMap<&str, &Value> =
                 map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             for (k, val) in ordered {
                 h.write_str(k);
-                hash_json(h, val);
+                hash_json(h, val, depth - 1)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Checks whether `v` is a symbolic `{ ref = "..." }` object.
@@ -1100,22 +1544,27 @@ fn extract_ref<'a>(v: &'a Value, ctx: &str) -> Result<Option<&'a str>, Error> {
             "{ctx}: symbolic `ref` value must be a string, got {val}"
         )));
     };
-    if target.trim().is_empty() {
+    if target.trim().is_empty() || target != target.trim() {
         return Err(scene_err(format!(
-            "{ctx}: symbolic `ref` target must not be empty"
+            "{ctx}: symbolic `ref` target `{target}` must be non-empty without leading or trailing whitespace"
         )));
     }
     Ok(Some(target))
 }
 
-fn contains_any_ref(v: &Value, ctx: &str) -> Result<bool, Error> {
+fn contains_any_ref(v: &Value, ctx: &str, depth: usize) -> Result<bool, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{ctx}: JSON value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
     if extract_ref(v, ctx)?.is_some() {
         return Ok(true);
     }
     match v {
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                if contains_any_ref(item, &format!("{ctx}[{i}]"))? {
+                if contains_any_ref(item, &format!("{ctx}[{i}]"), depth - 1)? {
                     return Ok(true);
                 }
             }
@@ -1123,7 +1572,7 @@ fn contains_any_ref(v: &Value, ctx: &str) -> Result<bool, Error> {
         }
         Value::Object(map) => {
             for (k, val) in map {
-                if contains_any_ref(val, &format!("{ctx}.{k}"))? {
+                if contains_any_ref(val, &format!("{ctx}.{k}"), depth - 1)? {
                     return Ok(true);
                 }
             }
@@ -1135,23 +1584,31 @@ fn contains_any_ref(v: &Value, ctx: &str) -> Result<bool, Error> {
 
 /// Lightweight parser over `Field::schema()` strings so symbolic `{ ref = "..." }` objects are
 /// strictly restricted to `entity` (including inside `Option<entity>`, `Vec<entity>`, `[entity; N]`,
-/// and nested `reflect!` structs) and rejected on non-entity types like `vec2` or `[u32; 2]`.
+/// and nested `reflect!` structs) and rejected on every non-entity type (scalars, vectors,
+/// matrices, quaternions, `Xform`, enums, and custom capitalized `Field` types).
 #[derive(Clone, Debug)]
 enum SchemaNode {
     Entity,
     Option(Box<SchemaNode>),
     Seq(Box<SchemaNode>),
     Struct(BTreeMap<String, SchemaNode>),
-    /// Known non-entity scalar/vector/enum leaf (e.g. `f32`, `vec2`, `String`, `enum ...`).
+    /// Known non-entity scalar, vector, matrix, quaternion, enum, or custom opaque type.
     NonEntity(String),
-    /// Cycle-truncated recursive struct name where inner fields are unknown.
-    OpaqueStruct,
 }
 
 fn parse_field_schema(s: &str) -> SchemaNode {
     let s = s.trim();
     if s == "entity" {
         return SchemaNode::Entity;
+    }
+    if s == "Xform" {
+        let mut fields = BTreeMap::new();
+        fields.insert("basis".to_owned(), SchemaNode::NonEntity("Mat3".to_owned()));
+        fields.insert(
+            "origin".to_owned(),
+            SchemaNode::NonEntity("Vec3".to_owned()),
+        );
+        return SchemaNode::Struct(fields);
     }
     if let Some(inner) = s.strip_prefix("Option<").and_then(|x| x.strip_suffix('>')) {
         return SchemaNode::Option(Box::new(parse_field_schema(inner)));
@@ -1183,19 +1640,6 @@ fn parse_field_schema(s: &str) -> SchemaNode {
             }
         }
         return SchemaNode::Struct(fields);
-    }
-    if s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && !s.starts_with("enum ")
-        && s != "String"
-        && s != "Vec2"
-        && s != "Vec3"
-        && s != "Vec4"
-        && s != "Quat"
-        && s != "Mat4"
-        && s != "IVec2"
-        && s != "UVec2"
-    {
-        return SchemaNode::OpaqueStruct;
     }
     SchemaNode::NonEntity(s.to_owned())
 }
@@ -1249,12 +1693,18 @@ fn probe_and_validate_refs(
     schema: Option<&SchemaNode>,
     by_name: &BTreeMap<String, usize>,
     ctx: &str,
+    depth: usize,
 ) -> Result<Value, Error> {
-    // Unwrap Option<T> transparently for ref type checking.
-    let eff_schema = match schema {
-        Some(SchemaNode::Option(inner)) => Some(inner.as_ref()),
-        other => other,
-    };
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "{ctx}: JSON value exceeds maximum nesting depth ({MAX_JSON_DEPTH})"
+        )));
+    }
+    // Unwrap arbitrarily nested Option<...<T>...> layers transparently for ref type checking.
+    let mut eff_schema = schema;
+    while let Some(SchemaNode::Option(inner)) = eff_schema {
+        eff_schema = Some(inner.as_ref());
+    }
 
     if let Some(target) = extract_ref(v, ctx)? {
         if !by_name.contains_key(target) {
@@ -1263,27 +1713,24 @@ fn probe_and_validate_refs(
                 "{ctx}: symbolic `ref = \"{target}\"` references unknown entity (named entities: {valid:?})"
             )));
         }
-        match eff_schema {
-            Some(SchemaNode::Entity) | Some(SchemaNode::OpaqueStruct) | None => {
-                return Ok(json!([0u32, 0u32]));
-            }
-            Some(SchemaNode::NonEntity(ty)) => {
-                return Err(scene_err(format!(
-                    "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, got `{ty}`"
-                )));
-            }
-            Some(SchemaNode::Seq(_)) => {
-                return Err(scene_err(format!(
-                    "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not an array/Vec"
-                )));
-            }
-            Some(SchemaNode::Struct(_)) => {
-                return Err(scene_err(format!(
-                    "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not a struct"
-                )));
-            }
-            Some(SchemaNode::Option(_)) => unreachable!("unwrapped above"),
-        }
+        return match eff_schema {
+            Some(SchemaNode::Entity) => Ok(json!([0u32, 0u32])),
+            Some(SchemaNode::NonEntity(ty)) => Err(scene_err(format!(
+                "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, got `{ty}`"
+            ))),
+            Some(SchemaNode::Seq(_)) => Err(scene_err(format!(
+                "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not an array/Vec"
+            ))),
+            Some(SchemaNode::Struct(_)) => Err(scene_err(format!(
+                "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not a struct"
+            ))),
+            Some(SchemaNode::Option(_)) => Err(scene_err(format!(
+                "{ctx}: symbolic `ref = \"{target}\"` could not resolve nested Option schema"
+            ))),
+            None => Err(scene_err(format!(
+                "{ctx}: symbolic `ref = \"{target}\"` cannot target unknown or non-entity field"
+            ))),
+        };
     }
 
     match v {
@@ -1299,6 +1746,7 @@ fn probe_and_validate_refs(
                     elem_schema,
                     by_name,
                     &format!("{ctx}[{i}]"),
+                    depth - 1,
                 )?);
             }
             Ok(Value::Array(out))
@@ -1313,7 +1761,13 @@ fn probe_and_validate_refs(
                 let child_schema = field_map.and_then(|m| m.get(k));
                 out.insert(
                     k.clone(),
-                    probe_and_validate_refs(val, child_schema, by_name, &format!("{ctx}.{k}"))?,
+                    probe_and_validate_refs(
+                        val,
+                        child_schema,
+                        by_name,
+                        &format!("{ctx}.{k}"),
+                        depth - 1,
+                    )?,
                 );
             }
             Ok(Value::Object(out))
@@ -1322,30 +1776,59 @@ fn probe_and_validate_refs(
     }
 }
 
-fn rewrite_refs(v: &Value, by_name: &BTreeMap<String, usize>, spawned: &[Entity]) -> Value {
+fn rewrite_refs(
+    v: &Value,
+    by_name: &BTreeMap<String, usize>,
+    spawned: &[Entity],
+    depth: usize,
+) -> Result<Value, Error> {
+    if depth == 0 {
+        return Err(scene_err(format!(
+            "scene JSON exceeds maximum nesting depth ({MAX_JSON_DEPTH}) during ref rewrite"
+        )));
+    }
     if let Some(obj) = v.as_object()
         && obj.len() == 1
         && let Some(target) = obj.get("ref").and_then(Value::as_str)
         && let Some(&slot) = by_name.get(target)
     {
         let e = spawned[slot];
-        return json!([e.index, e.generation]);
+        return Ok(json!([e.index, e.generation]));
     }
     match v {
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|x| rewrite_refs(x, by_name, spawned))
-                .collect(),
-        ),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for x in arr {
+                out.push(rewrite_refs(x, by_name, spawned, depth - 1)?);
+            }
+            Ok(Value::Array(out))
+        }
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                out.insert(k.clone(), rewrite_refs(val, by_name, spawned));
+                out.insert(k.clone(), rewrite_refs(val, by_name, spawned, depth - 1)?);
             }
-            Value::Object(out)
+            Ok(Value::Object(out))
         }
-        other => other.clone(),
+        other => Ok(other.clone()),
     }
+}
+
+fn validate_parent_store_schema(world: &World, pidx: usize, ctx: &str) -> Result<(), Error> {
+    let info = &world.info()[pidx];
+    let schema = store_schema_node(info);
+    let has_entity_field = matches!(
+        schema,
+        SchemaNode::Struct(ref fields) if matches!(fields.get("entity"), Some(SchemaNode::Entity))
+    );
+    if !has_entity_field {
+        return Err(scene_err(format!(
+            "{ctx}: registered `parent` component store does not expose field `entity: Entity`"
+        )));
+    }
+    world
+        .validate_component_json(pidx, &json!({ "entity": [0u32, 0u32] }))
+        .map_err(|e| e.with_prefix(ctx.to_owned()))
 }
 
 /// Pass 0: validates every resource override, component store, field range, symbolic `{ ref = "..." }`,
@@ -1371,38 +1854,62 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
         .map(|i| i.name.as_str())
         .collect();
 
+    let mut total_expanded_bytes: usize = 0;
+
     // 1. Validate [resources.*]
     let mut validated_resources: Vec<(String, Value)> = Vec::with_capacity(scene.resources.len());
     for (rname, rval) in &scene.resources {
+        let rctx = format!("resources.{rname}");
+        let rbytes = estimate_json_bytes(rval, MAX_JSON_DEPTH, &rctx)?;
+        charge_expanded_bytes(
+            &mut total_expanded_bytes,
+            24usize.saturating_add(rname.len()).saturating_add(rbytes),
+            &rctx,
+        )?;
         let Some(idx) = world.index_by_name(rname) else {
             return Err(scene_err(format!(
-                "resources.{rname}: unknown resource store `{rname}` (registered resources: {valid_resources:?})"
+                "{rctx}: unknown resource store `{rname}` (registered resources: {valid_resources:?})"
             )));
         };
         if world.info()[idx].kind != Kind::Resource {
             return Err(scene_err(format!(
-                "resources.{rname}: store `{rname}` is a {:?}, not a Resource",
+                "{rctx}: store `{rname}` is a {:?}, not a Resource",
                 world.info()[idx].kind
             )));
         }
-        if contains_any_ref(rval, &format!("resources.{rname}"))? {
+        if contains_any_ref(rval, &rctx, MAX_JSON_DEPTH)? {
             return Err(scene_err(format!(
-                "resources.{rname}: symbolic `{{ ref = \"...\" }}` is not allowed in `[resources]`"
+                "{rctx}: symbolic `{{ ref = \"...\" }}` is not allowed in `[resources]`"
             )));
         }
         world
             .validate_resource_json(idx, rval)
-            .map_err(|e| e.with_prefix(format!("resources.{rname}")))?;
+            .map_err(|e| e.with_prefix(rctx))?;
         validated_resources.push((rname.clone(), rval.clone()));
     }
 
-    // 2. Validate scene.by_name consistency
+    // 2. Validate scene.by_name <-> scene.entities bidirectional consistency
     for (sym, &slot) in &scene.by_name {
         if slot >= scene.entities.len()
             || scene.entities[slot].name.as_deref() != Some(sym.as_str())
         {
             return Err(scene_err(format!(
                 "scene `by_name` entry `{sym}` -> slot {slot} is inconsistent with `entities`"
+            )));
+        }
+    }
+    for (expected_slot, ent) in scene.entities.iter().enumerate() {
+        if ent.slot != expected_slot {
+            return Err(scene_err(format!(
+                "entity slot index {} out of sequence (expected {expected_slot})",
+                ent.slot
+            )));
+        }
+        if let Some(ref sym) = ent.name
+            && scene.by_name.get(sym) != Some(&expected_slot)
+        {
+            return Err(scene_err(format!(
+                "entity `{sym}` (slot {expected_slot}) is missing or mismatched in `scene.by_name`"
             )));
         }
     }
@@ -1428,14 +1935,13 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
     let mut plans: Vec<ValidatedEntityPlan> = Vec::with_capacity(scene.entities.len());
 
     // 3. Validate every entity's components, refs, auto-Parent, and auto-Name
-    for (expected_slot, ent) in scene.entities.iter().enumerate() {
-        if ent.slot != expected_slot {
-            return Err(scene_err(format!(
-                "entity slot index {} out of sequence (expected {expected_slot})",
-                ent.slot
-            )));
-        }
+    for ent in &scene.entities {
         let elabel = entity_label(ent.slot, ent.name.as_deref());
+        charge_expanded_bytes(
+            &mut total_expanded_bytes,
+            64usize.saturating_add(ent.name.as_ref().map_or(0, String::len)),
+            &format!("entity {elabel}"),
+        )?;
 
         let auto_parent = if let Some(pslot) = ent.parent_slot {
             if pslot >= scene.entities.len() || pslot == ent.slot {
@@ -1453,6 +1959,7 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
                     "entity {elabel}: parent hierarchy requires registered `parent` component store"
                 )));
             };
+            validate_parent_store_schema(world, pidx, &format!("entity {elabel} auto-parent"))?;
             parent_edges[ent.slot] = Some(ParentEdge::SceneSlot(pslot));
             Some((pidx, pslot))
         } else {
@@ -1461,6 +1968,13 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
 
         let mut comp_plans: Vec<(usize, Value)> = Vec::with_capacity(ent.components.len());
         for (cname, cval) in &ent.components {
+            let ctx = format!("entity {elabel}.components.{cname}");
+            let cbytes = estimate_json_bytes(cval, MAX_JSON_DEPTH, &ctx)?;
+            charge_expanded_bytes(
+                &mut total_expanded_bytes,
+                24usize.saturating_add(cname.len()).saturating_add(cbytes),
+                &ctx,
+            )?;
             let Some(store_idx) = world.index_by_name(cname) else {
                 return Err(scene_err(format!(
                     "entity {elabel}: unknown component store `{cname}` (registered components: {valid_components:?})"
@@ -1475,12 +1989,12 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
             }
             if !cval.is_object() {
                 return Err(scene_err(format!(
-                    "entity {elabel}.components.{cname}: component value must be a table/object"
+                    "{ctx}: component value must be a table/object"
                 )));
             }
-            let ctx = format!("entity {elabel}.components.{cname}");
             let schema = store_schema_node(info);
-            let probe = probe_and_validate_refs(cval, Some(&schema), &scene.by_name, &ctx)?;
+            let probe =
+                probe_and_validate_refs(cval, Some(&schema), &scene.by_name, &ctx, MAX_JSON_DEPTH)?;
             world
                 .validate_component_json(store_idx, &probe)
                 .map_err(|e| e.with_prefix(ctx.clone()))?;
@@ -1488,9 +2002,13 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
             if Some(store_idx) == transform_store_idx {
                 has_transform[ent.slot] = true;
             }
-            if Some(store_idx) == parent_store_idx
-                && let Some(pe) = cval.as_object().and_then(|o| o.get("entity"))
-            {
+            if Some(store_idx) == parent_store_idx {
+                validate_parent_store_schema(world, store_idx, &ctx)?;
+                let Some(pe) = cval.as_object().and_then(|o| o.get("entity")) else {
+                    return Err(scene_err(format!(
+                        "entity {elabel}: explicit `[components.parent]` requires field `entity`"
+                    )));
+                };
                 if let Some(target) = extract_ref(pe, &format!("{ctx}.entity"))? {
                     let pslot = scene.by_name[target];
                     if pslot == ent.slot {
@@ -1511,6 +2029,10 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
                         )));
                     }
                     parent_edges[ent.slot] = Some(ParentEdge::ExistingEntity(existing));
+                } else {
+                    return Err(scene_err(format!(
+                        "entity {elabel}: explicit `parent.entity` must be `{{ ref = \"...\" }}` or `[index, generation]`"
+                    )));
                 }
             }
 
@@ -1628,7 +2150,7 @@ pub(crate) fn spawn_validated_entities(
     for ep in &plan.entities {
         let ent = spawned[ep.slot];
         for (store_idx, raw_json) in &ep.components {
-            let resolved = rewrite_refs(raw_json, &plan.by_name, &spawned);
+            let resolved = rewrite_refs(raw_json, &plan.by_name, &spawned, MAX_JSON_DEPTH)?;
             world.insert_json(ent, *store_idx, &resolved)?;
         }
         if let Some((pidx, pslot)) = ep.auto_parent {
@@ -1700,6 +2222,7 @@ pub fn describe_scene_json(world: &World, scene: Option<&ResolvedScene>) -> Valu
                 "max_child_depth": MAX_CHILD_DEPTH,
                 "max_scene_entities": MAX_SCENE_ENTITIES,
                 "max_scene_file_bytes": MAX_SCENE_FILE_BYTES,
+                "max_scene_expanded_bytes": MAX_SCENE_EXPANDED_BYTES,
             },
         }),
     );

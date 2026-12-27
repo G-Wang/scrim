@@ -101,7 +101,7 @@ pub const API: &[(&str, &str)] = &[
         "Zero-global reflection, sparse-set ECS, TOML schedule DAG, and deterministic fixed-step runtime",
     ),
     (
-        "scrim_core::scene::{SceneSpec, PrefabSpec, EntitySpec, ResolvedScene, SceneReport, load_scene, parse_scene_str, validate_scene, spawn_scene, describe_scene_json}",
+        "scrim_core::scene::{SceneSpec, PrefabSpec, EntitySpec, ResolvedEntity, ResolvedScene, ValidatedScene, SceneReport, load_scene, load_scene_with, parse_scene_str, validate_scene, spawn_scene, describe_scene_json, scene_err, validate_relative_scene_path, check_no_symlink_components, MAX_SCENE_DEPTH, MAX_PREFAB_DEPTH, MAX_CHILD_DEPTH, MAX_SCENE_ENTITIES, MAX_SCENE_FILE_BYTES, MAX_SCENE_EXPANDED_BYTES}",
         "Declarative TOML scenes/prefabs with extends, nested children, symbolic { ref = \"...\" } links, and 2-pass atomic validation",
     ),
     (
@@ -487,56 +487,72 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut game_path: Option<PathBuf> = None;
     let mut plugins: Vec<String> = Vec::new();
     let mut tick_hz: Option<u32> = None;
+    let mut after_double_dash = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--game" => {
-                if game_path.is_some() {
-                    return Err(usage("duplicate `--game` flag for `describe`"));
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash {
+            match tok {
+                "--game" => {
+                    if game_path.is_some() {
+                        return Err(usage("duplicate `--game` flag for `describe`"));
+                    }
+                    let val = next_val(args, &mut i, "--game")?;
+                    if val.is_empty() {
+                        return Err(usage("`--game` path must not be empty"));
+                    }
+                    game_path = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
                 }
-                let val = next_val(args, &mut i, "--game")?;
-                if val.is_empty() {
-                    return Err(usage("`--game` path must not be empty"));
+                a if a.starts_with("--game=") => {
+                    if game_path.is_some() {
+                        return Err(usage("duplicate `--game` flag for `describe`"));
+                    }
+                    let val = a.strip_prefix("--game=").unwrap_or("");
+                    if val.is_empty() {
+                        return Err(usage("`--game=` requires a non-empty path"));
+                    }
+                    game_path = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
                 }
-                game_path = Some(PathBuf::from(val));
-            }
-            a if a.starts_with("--game=") => {
-                if game_path.is_some() {
-                    return Err(usage("duplicate `--game` flag for `describe`"));
+                "--plugin" => {
+                    plugins.push(next_val(args, &mut i, "--plugin")?.to_string());
+                    i += 1;
+                    continue;
                 }
-                let val = a.strip_prefix("--game=").unwrap_or("");
-                if val.is_empty() {
-                    return Err(usage("`--game=` requires a non-empty path"));
+                "--tick-hz" => {
+                    let hz = parse_u32_flag(next_val(args, &mut i, "--tick-hz")?, "--tick-hz")?;
+                    if !(1..=1000).contains(&hz) {
+                        return Err(usage(format!("`--tick-hz` must be in 1..=1000, got {hz}")));
+                    }
+                    tick_hz = Some(hz);
+                    i += 1;
+                    continue;
                 }
-                game_path = Some(PathBuf::from(val));
-            }
-            "--plugin" => {
-                plugins.push(next_val(args, &mut i, "--plugin")?.to_string());
-            }
-            "--tick-hz" => {
-                let hz = parse_u32_flag(next_val(args, &mut i, "--tick-hz")?, "--tick-hz")?;
-                if !(1..=1000).contains(&hz) {
-                    return Err(usage(format!("`--tick-hz` must be in 1..=1000, got {hz}")));
-                }
-                tick_hz = Some(hz);
-            }
-            flag if flag.starts_with('-') => {
-                return Err(usage(format!(
-                    "unknown flag `{flag}` for `describe` (expected `--game`, `--plugin`, `--tick-hz`)"
-                )));
-            }
-            pos => {
-                if target.is_none() {
-                    target = Some(pos);
-                } else if target == Some("scene") && scene_arg.is_none() {
-                    scene_arg = Some(PathBuf::from(pos));
-                } else {
+                flag if flag.starts_with('-') => {
                     return Err(usage(format!(
-                        "`describe` accepts topic (`game`, `scene [scene.toml]`, `api`, `invariants`, `errors`), got extra `{pos}`"
+                        "unknown flag `{flag}` for `describe` (expected `--game`, `--plugin`, `--tick-hz`)"
                     )));
                 }
+                _ => {}
             }
+        }
+        if target.is_none() {
+            target = Some(tok);
+        } else if target == Some("scene") && scene_arg.is_none() {
+            scene_arg = Some(PathBuf::from(tok));
+        } else {
+            return Err(usage(format!(
+                "`describe` accepts topic (`game`, `scene [scene.toml]`, `api`, `invariants`, `errors`), got extra `{tok}`"
+            )));
         }
         i += 1;
     }
@@ -652,7 +668,23 @@ fn cmd_describe(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         let loaded_scene = match &scene_arg {
             Some(sp) => {
                 let sc = load_scene(sp)?;
-                validate_scene(&sc, &world)?;
+                if let Err(err) = validate_scene(&sc, &world) {
+                    if game_path.is_none()
+                        && host.game().plugins.is_empty()
+                        && err.code == "E-SCENE"
+                        && (err.message.contains("unknown component store")
+                            || err.message.contains("unknown resource store"))
+                    {
+                        return Err(Error::new(
+                            err.code,
+                            format!(
+                                "{}; pass `--game <game.toml>` or run via the game binary to validate against game-registered stores",
+                                err.message
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
                 Some(sc)
             }
             None => None,
@@ -1135,7 +1167,11 @@ fn collect_scenarios(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
         };
         let lossy = os_name.to_string_lossy();
         if meta.file_type().is_dir() {
-            if os_name == "target" || lossy.starts_with('.') {
+            if os_name == "target"
+                || os_name == "scenes"
+                || os_name == "prefabs"
+                || lossy.starts_with('.')
+            {
                 continue;
             }
             collect_scenarios(&p, out)?;
@@ -1505,7 +1541,7 @@ fn cmd_replay(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                 out.insert(
                     "hint".into(),
                     json!(
-                        "If the original run used a scenario with `[sim.set]`, `[sim.schedule]`, or a specific tick count, pass `--scenario <scenario.toml>` (or matching `--set` / `--ticks` flags)."
+                        "If the original run used a scenario with `[sim] scene`, `[sim.set]`, `[sim.schedule]`, or a specific tick count, pass `--scenario <scenario.toml>` (or matching `--set` / `--ticks` flags)."
                     ),
                 );
             }
@@ -2023,20 +2059,32 @@ fn portable_game_path(repro_path: &Path, game_toml: &Path) -> String {
         .zip(&target_comps)
         .take_while(|(a, b)| a == b)
         .count();
-    if common < 2 {
+    let min_common = if matches!(base_comps.first(), Some(Component::RootDir)) {
+        1
+    } else {
+        2
+    };
+    if common < min_common {
         return target.display().to_string();
     }
-    let mut rel = PathBuf::new();
+    let mut parts: Vec<String> = Vec::new();
     for _ in common..base_comps.len() {
-        rel.push("..");
+        parts.push("..".to_string());
     }
     for comp in &target_comps[common..] {
-        rel.push(comp.as_os_str());
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_string()),
+            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+            Component::RootDir | Component::Prefix(_) => {
+                return target.display().to_string();
+            }
+        }
     }
-    if rel.as_os_str().is_empty() {
+    if parts.is_empty() {
         return target.display().to_string();
     }
-    rel.to_string_lossy().replace('\\', "/")
+    parts.join("/")
 }
 
 fn format_repro_scenario_toml(
