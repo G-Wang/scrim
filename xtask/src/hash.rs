@@ -520,6 +520,7 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m7::pbr_material_ir_hash".to_string(),
         case_m7_pbr_material_ir_hash(),
     );
+    cases.insert("m7::post_fx_ir_hash".to_string(), case_m7_post_fx_ir_hash());
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1822,6 +1823,7 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
                     Material::emissive(0.25, 0.85, 1.0, 1.5),
                 ),
             ],
+            post_fx: Default::default(),
         };
 
         let ir_hex = frame.ir_hash().expect("ir_hash");
@@ -2003,6 +2005,92 @@ fn case_m7_pbr_material_ir_hash() -> u64 {
             h.write_f32(c);
         }
     }
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 opt-in HDR + post-FX Render IR (`PostFxConfig`,
+/// `BloomConfig`, `OutlineConfig`, `TonemapMode::{Aces, Reinhard, AgX}`), legacy
+/// default-JSON backward compatibility, `ir_hash()` stability, and `to_inspect_json`.
+fn case_m7_post_fx_ir_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        BloomConfig, Frame, Instance, Material, OutlineConfig, PostFxConfig, Primitive, TonemapMode,
+    };
+
+    let mut h = Fnv1a64::new();
+    let base = Frame {
+        tick: 24,
+        elapsed_s: 0.4,
+        instances: vec![
+            Instance::new(
+                1,
+                "floor",
+                Primitive::plane(8.0, 8.0),
+                Vec3::ZERO,
+                Material::matte(0.3, 0.35, 0.4, 0.8),
+            ),
+            Instance::new(
+                2,
+                "beacon",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::new(0.0, 0.5, 0.0),
+                Material::emissive(0.95, 0.45, 0.15, 6.0),
+            ),
+        ],
+        ..Default::default()
+    };
+
+    // Default PostFxConfig must omit `post_fx` on the wire and round-trip identically.
+    let default_hash = base.ir_hash().expect("default post_fx ir_hash");
+    let legacy_val = serde_json::to_value(&base).expect("base json");
+    assert!(
+        !legacy_val
+            .as_object()
+            .expect("json obj")
+            .contains_key("post_fx")
+    );
+    let legacy_decoded: Frame = serde_json::from_value(legacy_val).expect("legacy decode");
+    assert_eq!(legacy_decoded.ir_hash().expect("legacy hash"), default_hash);
+    h.write_str(&default_hash);
+
+    for (idx, mode) in [TonemapMode::Aces, TonemapMode::Reinhard, TonemapMode::AgX]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = base.clone();
+        frame.post_fx = PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: mode,
+            exposure: 0.75 + (idx as f32) * 0.5,
+            depth_fog: idx % 2 == 0,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 1.0 + (idx as f32) * 0.25,
+                soft_knee: 0.5,
+                intensity: 0.35,
+                mip_levels: (3 + idx) as u8,
+            },
+            outline: OutlineConfig {
+                enabled: idx != 1,
+                color: [0.05, 0.08, 0.12],
+                strength: 0.8,
+                depth_threshold: 0.08,
+            },
+        };
+        let ir_hex = frame.ir_hash().expect("post_fx ir_hash");
+        let bytes = serde_json::to_vec(&frame).expect("post_fx serde");
+        let round: Frame = serde_json::from_slice(&bytes).expect("post_fx round-trip");
+        assert_eq!(round, frame);
+        assert_eq!(round.ir_hash().expect("round ir_hash"), ir_hex);
+
+        let inspect = frame.to_inspect_json(160, 90).expect("post_fx inspect");
+        assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+        assert_eq!(inspect["post_fx"]["hdr_pipeline"], true);
+
+        h.write_str(&ir_hex);
+        h.write_u64(bytes.len() as u64);
+    }
+
     h.finish()
 }
 
@@ -3690,7 +3778,11 @@ mod tests {
             report.cases.get("m7::pbr_material_ir_hash"),
             Some(&0x497e_65f4_614b_5237)
         );
-        assert_eq!(report.aggregate_hash, 0xa4ad_fc7b_c9f8_d1d0);
+        assert_eq!(
+            report.cases.get("m7::post_fx_ir_hash"),
+            Some(&0xc706_cfda_0341_8e2a)
+        );
+        assert_eq!(report.aggregate_hash, 0xfe4f_4e34_f773_12ac);
     }
 
     #[test]

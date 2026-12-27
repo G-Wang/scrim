@@ -11,9 +11,9 @@ struct FrameUniforms {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,   // xyz = world eye, w = fog_density
-    cam_right: vec4<f32>,    // xyz = right * aspect * tan(fov/2), w = 0
+    cam_right: vec4<f32>,    // xyz = right * aspect * tan(fov/2), w = skip_inline_fog (1 when hdr_pipeline && depth_fog)
     cam_up: vec4<f32>,       // xyz = up * tan(fov/2), w = 0
-    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = 0
+    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = hdr_linear_output (1 when hdr_pipeline)
     sun_dir: vec4<f32>,      // xyz = unit vector TOWARD sun, w = casts_shadow (0 or 1)
     sun_color: vec4<f32>,    // xyz = linear rgb, w = intensity
     sky_top: vec4<f32>,      // xyz = linear rgb, w = ambient_intensity
@@ -96,8 +96,13 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
     return out;
 }
 
+fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
+    let clean = select(vec3<f32>(0.0), c, c >= vec3<f32>(0.0));
+    return clamp(clean, vec3<f32>(0.0), vec3<f32>(65504.0));
+}
+
 fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
-    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let v = sanitize_hdr(x);
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;
@@ -153,7 +158,10 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let s128 = s64 * s64;
     let s256 = s128 * s128;
     let halo = s32 * 0.25 + s256 * 0.9;
-    let hdr = sky + frame.sun_color.xyz * halo * min(frame.sun_color.w, 3.0) * 0.35;
+    let hdr = sanitize_hdr(sky + frame.sun_color.xyz * halo * min(frame.sun_color.w, 3.0) * 0.35);
+    if frame.cam_fwd.w > 0.5 {
+        return vec4<f32>(hdr, 1.0);
+    }
     return vec4<f32>(encode_target(tonemap_aces(hdr)), 1.0);
 }
 
@@ -444,18 +452,21 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let ambient = diffuse_ibl + specular_ibl;
 
     let emissive = inst.emissive.xyz * emissive_texel.rgb;
-    var hdr = clamp(ambient + lo + emissive, vec3<f32>(0.0), vec3<f32>(65504.0));
+    var hdr = sanitize_hdr(ambient + lo + emissive);
 
-    // Exponential distance fog (clamped before mix so extreme HDR values never produce Inf * 0 = NaN)
+    // Exponential distance fog (skipped when HDR post-pass depth_fog owns fog).
     let fog_density = frame.camera_pos.w;
-    if fog_density > 0.0 {
+    if fog_density > 0.0 && frame.cam_right.w < 0.5 {
         let cam_dist = length(frame.camera_pos.xyz - in.world_pos);
         let fog_factor = 1.0 - exp(max(-cam_dist * fog_density, -80.0));
-        let fog_rgb = clamp(frame.fog_color.xyz, vec3<f32>(0.0), vec3<f32>(65504.0));
+        let fog_rgb = sanitize_hdr(frame.fog_color.xyz);
         hdr = mix(hdr, fog_rgb, clamp(fog_factor, 0.0, 1.0));
     }
 
-    let ldr = encode_target(tonemap_aces(hdr));
     let out_alpha = select(alpha, 1.0, inst.pbr_ext.y >= 0.0);
+    if frame.cam_fwd.w > 0.5 {
+        return vec4<f32>(sanitize_hdr(hdr), out_alpha);
+    }
+    let ldr = encode_target(tonemap_aces(hdr));
     return vec4<f32>(ldr, out_alpha);
 }

@@ -64,6 +64,19 @@
 //! Existing constructors and serialized frames default to neutral fallbacks,
 //! unchanged UVs and an empty registry. When migrating exhaustive `Frame` or
 //! `Material` literals, add `..Default::default()` or spell out the new fields.
+//!
+//! # Opt-in linear HDR & post-FX (`Frame::post_fx`)
+//!
+//! By default (`PostFxConfig::hdr_pipeline == false`), the renderer executes its
+//! zero-overhead single-pass path with zero extra VRAM or passes. Setting
+//! `frame.post_fx.hdr_pipeline = true` (check `Renderer::hdr_supported()`) lazily
+//! allocates a linear `Rgba16Float` scene color target and sampleable `Depth32Float`
+//! depth target shared identically across `render()`, `render_to_view()`, and
+//! `MultiviewCapture` (with zero raised WebGPU `required_limits`), unlocking:
+//! - Multi-level bilinear bloom (`BloomConfig`: `threshold`, `soft_knee`, `intensity`, `mip_levels 1..=5`),
+//! - Post-pass reconstructed Euclidean `depth_fog` (excluding the sky dome),
+//! - Depth-discontinuity silhouette outlines (`OutlineConfig`), and
+//! - `exposure` + selectable tone mapping (`TonemapMode::{Aces, Reinhard, AgX}`) with single sRGB encoding.
 
 #![forbid(unsafe_code)]
 
@@ -94,11 +107,12 @@ pub use invariants::{
     evaluate_frame_checks,
 };
 pub use ir::{
-    Camera, DirectionalLight, Environment, ExtractFn, Frame, Instance, MAX_CUSTOM_MESHES,
-    MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_POINT_LIGHTS,
-    MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION,
-    MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, PointLight, Primitive, ProjectedInstance,
-    SceneExtractor, TextureColorSpace, TextureData, render_err, srgb_to_linear_channel,
+    BloomConfig, Camera, DirectionalLight, Environment, ExtractFn, Frame, Instance,
+    MAX_CUSTOM_MESHES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
+    MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_TEXTURE_BYTES,
+    MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OutlineConfig, PointLight,
+    PostFxConfig, Primitive, ProjectedInstance, SceneExtractor, TextureColorSpace, TextureData,
+    TonemapMode, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, LoftOptions, LoftSection, LoftVMode, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH,

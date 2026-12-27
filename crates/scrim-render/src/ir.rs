@@ -1192,6 +1192,170 @@ impl Instance {
     }
 }
 
+/// Tone-mapping curve applied at the end of the opt-in linear HDR post-FX pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonemapMode {
+    /// Narkowicz ACES filmic rational fit (matches Scrim's default single-pass renderer).
+    #[default]
+    Aces,
+    /// Global per-channel Reinhard curve `c / (1 + c)`.
+    Reinhard,
+    /// Analytical AgX curve (inset -> log2 -> 6th-order sigmoid -> outset; see `THIRD_PARTY.md`).
+    #[serde(rename = "agx")]
+    AgX,
+}
+
+/// Multi-level bilinear bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BloomConfig {
+    pub enabled: bool,
+    /// Linear HDR luma threshold where bloom extraction begins in `[0.0, 65504.0]` (default `1.0`).
+    pub threshold: f32,
+    /// Soft transition knee width around `threshold` in `[0.0, 1.0]` (default `0.5`).
+    pub soft_knee: f32,
+    /// Additive bloom strength in `[0.0, 4.0]` (default `0.25`).
+    pub intensity: f32,
+    /// Pyramid depth in `1..=5` (default `4`).
+    pub mip_levels: u8,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: 1.0,
+            soft_knee: 0.5,
+            intensity: 0.25,
+            mip_levels: 4,
+        }
+    }
+}
+
+/// Depth-discontinuity silhouette outline configuration (reads opaque/sky scene depth).
+///
+/// Uses a 4-neighbor relative view-space depth jump (`|d_n - z| / min(z, d_n)`). At very shallow
+/// grazing angles against large flat planes (such as distant horizon floors at low resolution),
+/// raise `depth_threshold` if perspective depth gradients exceed the threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutlineConfig {
+    pub enabled: bool,
+    /// Linear RGB outline tint (finite, `>= 0.0`, default black `[0.0, 0.0, 0.0]`).
+    pub color: [f32; 3],
+    /// Blend opacity in `[0.0, 1.0]` (default `0.85`).
+    pub strength: f32,
+    /// Relative view-space depth jump threshold in `[1e-4, 10.0]` (default `0.08`).
+    pub depth_threshold: f32,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.0, 0.0, 0.0],
+            strength: 0.85,
+            depth_threshold: 0.08,
+        }
+    }
+}
+
+/// Opt-in linear HDR (`Rgba16Float`) + sampleable `Depth32Float` post-processing configuration.
+///
+/// When `hdr_pipeline` is `false` (the default), the renderer runs its zero-overhead single-pass
+/// path with no extra VRAM or passes. When `hdr_pipeline` is `true`, sky and scene geometry render
+/// into a shared linear `Rgba16Float` buffer alongside a sampleable `Depth32Float` buffer so
+/// bloom, depth fog, depth outlines, exposure, and selectable tone mapping run identically across
+/// `render()`, `render_to_view()`, and `MultiviewCapture`.
+///
+/// Note: translucent instances blend in linear HDR without writing depth, so `depth_fog` and
+/// `outline` sample the opaque/sky depth buffer; leave `depth_fog = false` to preserve inline
+/// world-distance fog on translucent glass.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostFxConfig {
+    pub hdr_pipeline: bool,
+    pub tonemap: TonemapMode,
+    /// Linear exposure multiplier in `(0.0, 64.0]` (default `1.0`).
+    pub exposure: f32,
+    pub bloom: BloomConfig,
+    pub outline: OutlineConfig,
+    /// When `true` (and `hdr_pipeline` is `true`), applies `environment.fog_*` in the composite
+    /// pass from reconstructed Euclidean ray depth instead of inline in `fs_main`.
+    pub depth_fog: bool,
+}
+
+impl Default for PostFxConfig {
+    fn default() -> Self {
+        Self {
+            hdr_pipeline: false,
+            tonemap: TonemapMode::Aces,
+            exposure: 1.0,
+            bloom: BloomConfig::default(),
+            outline: OutlineConfig::default(),
+            depth_fog: false,
+        }
+    }
+}
+
+impl PostFxConfig {
+    /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.exposure.is_finite() || self.exposure <= 0.0 || self.exposure > 64.0 {
+            return Err(render_err(format!(
+                "post_fx.exposure = {} must be finite in (0.0, 64.0]",
+                self.exposure
+            )));
+        }
+        if !self.bloom.threshold.is_finite() || !(0.0..=65504.0).contains(&self.bloom.threshold) {
+            return Err(render_err(format!(
+                "post_fx.bloom.threshold = {} must be finite in [0.0, 65504.0]",
+                self.bloom.threshold
+            )));
+        }
+        if !self.bloom.soft_knee.is_finite() || !(0.0..=1.0).contains(&self.bloom.soft_knee) {
+            return Err(render_err(format!(
+                "post_fx.bloom.soft_knee = {} must be finite in [0.0, 1.0]",
+                self.bloom.soft_knee
+            )));
+        }
+        if !self.bloom.intensity.is_finite() || !(0.0..=4.0).contains(&self.bloom.intensity) {
+            return Err(render_err(format!(
+                "post_fx.bloom.intensity = {} must be finite in [0.0, 4.0]",
+                self.bloom.intensity
+            )));
+        }
+        if !(1..=5).contains(&self.bloom.mip_levels) {
+            return Err(render_err(format!(
+                "post_fx.bloom.mip_levels = {} must be in 1..=5",
+                self.bloom.mip_levels
+            )));
+        }
+        validate_rgb("post_fx.outline.color", self.outline.color)?;
+        if !self.outline.strength.is_finite() || !(0.0..=1.0).contains(&self.outline.strength) {
+            return Err(render_err(format!(
+                "post_fx.outline.strength = {} must be finite in [0.0, 1.0]",
+                self.outline.strength
+            )));
+        }
+        if !self.outline.depth_threshold.is_finite()
+            || !(1e-4..=10.0).contains(&self.outline.depth_threshold)
+        {
+            return Err(render_err(format!(
+                "post_fx.outline.depth_threshold = {} must be finite in [1e-4, 10.0]",
+                self.outline.depth_threshold
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -1206,6 +1370,9 @@ pub struct Frame {
     #[serde(default, deserialize_with = "bounded_textures")]
     pub textures: BTreeMap<u64, TextureData>,
     pub instances: Vec<Instance>,
+    /// Opt-in linear HDR + depth post-processing pipeline settings.
+    #[serde(default, skip_serializing_if = "PostFxConfig::is_default")]
+    pub post_fx: PostFxConfig,
 }
 
 impl Default for Frame {
@@ -1220,6 +1387,7 @@ impl Default for Frame {
             custom_meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
             instances: Vec::new(),
+            post_fx: PostFxConfig::default(),
         }
     }
 }
@@ -1265,6 +1433,7 @@ impl Frame {
         self.camera.validate()?;
         self.environment.validate()?;
         self.sun.validate()?;
+        self.post_fx.validate()?;
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
                 "frame has {} point lights (maximum is {MAX_POINT_LIGHTS})",
@@ -1838,6 +2007,29 @@ impl Frame {
                 }
             }
         }
+
+        // Leave all v1 / tex-ext-v1 / pbr-ext-v2 byte streams intact when post_fx is default.
+        if !self.post_fx.is_default() {
+            let p = &self.post_fx;
+            h.write_str("scrim-render-ir-postfx-v2");
+            h.write_bool(p.hdr_pipeline);
+            h.write_u8(match p.tonemap {
+                TonemapMode::Aces => 0,
+                TonemapMode::Reinhard => 1,
+                TonemapMode::AgX => 2,
+            });
+            h.write_f32(p.exposure);
+            h.write_bool(p.depth_fog);
+            h.write_bool(p.bloom.enabled);
+            h.write_f32(p.bloom.threshold);
+            h.write_f32(p.bloom.soft_knee);
+            h.write_f32(p.bloom.intensity);
+            h.write_u8(p.bloom.mip_levels);
+            h.write_bool(p.outline.enabled);
+            hash_f32_slice(&mut h, &p.outline.color);
+            h.write_f32(p.outline.strength);
+            h.write_f32(p.outline.depth_threshold);
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -1880,6 +2072,7 @@ impl Frame {
                 "intensity": self.sun.intensity,
                 "casts_shadow": self.sun.casts_shadow,
             },
+            "post_fx": self.post_fx,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
             "texture_count":self.textures.len(),
