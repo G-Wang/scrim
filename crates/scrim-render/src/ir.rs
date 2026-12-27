@@ -1060,6 +1060,13 @@ pub struct Material {
     /// Opt-in Layer 4 contact-driven skin & tissue shading channels (default all-zero, omitted on wire).
     #[serde(default, skip_serializing_if = "ContactShadingConfig::is_default")]
     pub contact_shading: ContactShadingConfig,
+    /// Opt-in horizontal planar reflection weight in `[0.0, 1.0]` (default `0.0`, disabled).
+    ///
+    /// Surfaces with `reflection_strength > 0.0` sample the shared planar reflection pass
+    /// when [`Frame::planar_reflection`] is enabled and are excluded as casters from the
+    /// reflection pass to avoid self-reflection artifacts.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub reflection_strength: f32,
 }
 
 const fn default_contact_fold_frequency() -> f32 {
@@ -1191,6 +1198,7 @@ impl Default for Material {
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
+            reflection_strength: 0.0,
         }
     }
 }
@@ -1299,6 +1307,13 @@ impl Material {
         self
     }
 
+    /// Sets opt-in horizontal planar reflection strength in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn with_reflection_strength(mut self, strength: f32) -> Self {
+        self.reflection_strength = strength;
+        self
+    }
+
     /// Returns `true` if any UV-sampled texture channel is bound on this material.
     #[must_use]
     pub const fn has_uv_texture(&self) -> bool {
@@ -1356,6 +1371,7 @@ impl Material {
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
+            reflection_strength: 0.0,
         }
     }
 
@@ -1394,6 +1410,7 @@ impl Material {
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
+            reflection_strength: 0.0,
         }
     }
 
@@ -1432,6 +1449,7 @@ impl Material {
             micro_detail_scale: default_micro_detail_scale(),
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
+            reflection_strength: 0.0,
         }
     }
 
@@ -1522,6 +1540,13 @@ impl Material {
             )));
         }
         self.contact_shading.validate(ctx)?;
+        if !self.reflection_strength.is_finite() || !(0.0..=1.0).contains(&self.reflection_strength)
+        {
+            return Err(render_err(format!(
+                "{ctx}.reflection_strength = {} must be finite in [0.0, 1.0]",
+                self.reflection_strength
+            )));
+        }
         Ok(())
     }
 }
@@ -2424,6 +2449,114 @@ impl OccludedHighlightConfig {
     }
 }
 
+const fn default_planar_reflection_resolution_scale() -> f32 {
+    0.5
+}
+
+const fn default_planar_reflection_clip_bias() -> f32 {
+    0.02
+}
+
+const fn default_planar_reflection_distortion_scale() -> f32 {
+    0.04
+}
+
+/// Opt-in horizontal planar reflection configuration (`y = plane_y`) rendered
+/// through the shared renderer across `render()`, `render_to_view()`, and
+/// `MultiviewCapture`.
+///
+/// Reflects true off-camera geometry above (or below) the plane using a lazily
+/// allocated `Rgba16Float` reflection buffer without MRT or raised WebGPU limits.
+/// Surface ripples and wetness contrast remain caller-authored via existing PBR
+/// `normal_texture`, `roughness`, and `elapsed_s`-driven `uv_offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlanarReflectionConfig {
+    /// World-space height `Y` of the horizontal reflection plane (finite).
+    pub plane_y: f32,
+    /// Reflection target resolution scale relative to the main view in `[0.25, 1.0]` (default `0.5`).
+    #[serde(default = "default_planar_reflection_resolution_scale")]
+    pub resolution_scale: f32,
+    /// World-space clip margin on the hidden side of the plane in `[0.0, 1.0]` to prevent
+    /// waterline seam cracks (default `0.02`).
+    #[serde(default = "default_planar_reflection_clip_bias")]
+    pub clip_bias: f32,
+    /// Screen-space UV distortion amplitude driven by perturbed surface normals in `[0.0, 0.5]`
+    /// (default `0.04`).
+    #[serde(default = "default_planar_reflection_distortion_scale")]
+    pub distortion_scale: f32,
+}
+
+impl Default for PlanarReflectionConfig {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl PlanarReflectionConfig {
+    /// Creates a horizontal planar reflection plane at `y = plane_y` with default settings
+    /// (`resolution_scale = 0.5`, `clip_bias = 0.02`, `distortion_scale = 0.04`).
+    #[must_use]
+    pub const fn new(plane_y: f32) -> Self {
+        Self {
+            plane_y,
+            resolution_scale: default_planar_reflection_resolution_scale(),
+            clip_bias: default_planar_reflection_clip_bias(),
+            distortion_scale: default_planar_reflection_distortion_scale(),
+        }
+    }
+
+    /// Sets the reflection resolution scale relative to the viewport (`[0.25, 1.0]`).
+    #[must_use]
+    pub const fn with_resolution_scale(mut self, scale: f32) -> Self {
+        self.resolution_scale = scale;
+        self
+    }
+
+    /// Sets the waterline clip margin in world units (`[0.0, 1.0]`).
+    #[must_use]
+    pub const fn with_clip_bias(mut self, bias: f32) -> Self {
+        self.clip_bias = bias;
+        self
+    }
+
+    /// Sets the normal-driven screen-space UV distortion strength (`[0.0, 0.5]`).
+    #[must_use]
+    pub const fn with_distortion_scale(mut self, scale: f32) -> Self {
+        self.distortion_scale = scale;
+        self
+    }
+
+    /// Validates all fields, failing with `E-RENDER` on non-finite or out-of-range values.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.plane_y.is_finite() {
+            return Err(render_err(format!(
+                "frame.planar_reflection.plane_y = {} must be finite",
+                self.plane_y
+            )));
+        }
+        if !self.resolution_scale.is_finite() || !(0.25..=1.0).contains(&self.resolution_scale) {
+            return Err(render_err(format!(
+                "frame.planar_reflection.resolution_scale = {} must be finite in [0.25, 1.0]",
+                self.resolution_scale
+            )));
+        }
+        if !self.clip_bias.is_finite() || !(0.0..=1.0).contains(&self.clip_bias) {
+            return Err(render_err(format!(
+                "frame.planar_reflection.clip_bias = {} must be finite in [0.0, 1.0]",
+                self.clip_bias
+            )));
+        }
+        if !self.distortion_scale.is_finite() || !(0.0..=0.5).contains(&self.distortion_scale) {
+            return Err(render_err(format!(
+                "frame.planar_reflection.distortion_scale = {} must be finite in [0.0, 0.5]",
+                self.distortion_scale
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -2458,6 +2591,9 @@ pub struct Frame {
     /// Optional silhouette visible only behind an opaque blocker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluded_highlight: Option<OccludedHighlightConfig>,
+    /// Opt-in horizontal planar reflection plane (`y = plane_y`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planar_reflection: Option<PlanarReflectionConfig>,
 }
 
 impl Default for Frame {
@@ -2476,6 +2612,7 @@ impl Default for Frame {
             instances: Vec::new(),
             post_fx: PostFxConfig::default(),
             occluded_highlight: None,
+            planar_reflection: None,
         }
     }
 }
@@ -2665,6 +2802,9 @@ impl Frame {
             return Err(render_err(
                 "environment.transparent_background cannot be combined with post_fx.hdr_pipeline",
             ));
+        }
+        if let Some(refl) = self.planar_reflection {
+            refl.validate()?;
         }
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
@@ -3481,6 +3621,25 @@ impl Frame {
                 h.write_f32(cs.fold_frequency);
             }
         }
+
+        // Gated Issue #66 horizontal planar reflection block (preserves all 29 prior golden digests).
+        if self.planar_reflection.is_some()
+            || instances
+                .iter()
+                .any(|i| i.material.reflection_strength != 0.0)
+        {
+            h.write_str("scrim-render-ir-planar-reflection-v1");
+            h.write_bool(self.planar_reflection.is_some());
+            if let Some(refl) = self.planar_reflection {
+                h.write_f32(refl.plane_y);
+                h.write_f32(refl.resolution_scale);
+                h.write_f32(refl.clip_bias);
+                h.write_f32(refl.distortion_scale);
+            }
+            for inst in instances {
+                h.write_f32(inst.material.reflection_strength);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -3552,6 +3711,10 @@ impl Frame {
                     "contact_shading".into(),
                     json!(inst.material.contact_shading),
                 );
+                m.insert(
+                    "reflection_strength".into(),
+                    json!(inst.material.reflection_strength),
+                );
                 m.insert("alpha_cutoff".into(), json!(inst.material.alpha_cutoff));
                 m.insert("uv_scale".into(), json!(inst.material.uv_scale));
                 m.insert("uv_offset".into(), json!(inst.material.uv_offset));
@@ -3613,6 +3776,7 @@ impl Frame {
                 "shadow_bounds": self.sun.shadow_bounds,
             },
             "post_fx": self.post_fx,
+            "planar_reflection": self.planar_reflection,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
             "skin_palette_count": self.skin_palettes.len(),

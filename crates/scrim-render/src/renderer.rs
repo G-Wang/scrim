@@ -30,6 +30,9 @@ mod mesh_cache;
 mod mesh_cache_tests;
 #[cfg(test)]
 mod pbr_material_tests;
+mod planar_reflection;
+#[cfg(test)]
+mod planar_reflection_tests;
 mod point_shadow;
 #[cfg(test)]
 mod point_shadow_tests;
@@ -160,6 +163,18 @@ pub struct FrameRenderingTelemetry {
     /// Per-face resolution of the 6-face point-light shadow atlas (`0` when `point_shadow_lights == 0`).
     #[serde(default)]
     pub point_shadow_face_size: u32,
+    /// `true` when the horizontal planar reflection pass executes for this frame.
+    #[serde(default)]
+    pub planar_reflection_active: bool,
+    /// Width in pixels of the planar reflection target (`0` when inactive).
+    #[serde(default)]
+    pub planar_reflection_width: u32,
+    /// Height in pixels of the planar reflection target (`0` when inactive).
+    #[serde(default)]
+    pub planar_reflection_height: u32,
+    /// Human-readable reason planar reflections fell back to inactive, or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planar_reflection_fallback_reason: Option<String>,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -195,6 +210,9 @@ pub struct ViewRenderStats {
     /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
     /// views that reuse view 0's directional shadow map, or when `sun.casts_shadow == false`).
     pub shadow_draws: usize,
+    /// Planar reflection geometry draw calls executed on this view (`0` when inactive).
+    #[serde(default)]
+    pub reflection_draws: usize,
 }
 
 /// Aggregate and per-view draw and upload counts for the most recent completed
@@ -225,6 +243,12 @@ pub struct FrameRenderStats {
     /// shadows, shared across multiview cameras on view 0).
     #[serde(default)]
     pub point_shadow_passes: usize,
+    /// Number of horizontal planar reflection passes executed across all views (`0` when inactive).
+    #[serde(default)]
+    pub reflection_passes: usize,
+    /// Total planar reflection geometry draw calls across all views (`0` when inactive).
+    #[serde(default)]
+    pub reflection_draws: usize,
     /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
     pub mesh_uploads: usize,
     /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
@@ -405,9 +429,11 @@ struct FrameUniformsGpu {
     ground_color: [f32; 4],
     fog_color: [f32; 4],
     point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
+    refl_params: [f32; 4],
 }
 const LIGHT_VIEW_PROJ_OFFSET: u64 = std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 560);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -584,9 +610,12 @@ pub struct Renderer {
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     sss_lut_view: wgpu::TextureView,
+    point_shadow_fallback_view: wgpu::TextureView,
     point_shadow_uniform_buf: wgpu::Buffer,
     point_shadow_atlas: Option<point_shadow::PointShadowAtlas>,
     point_shadow_active_last_frame: bool,
+    planar_refl_fallback_view: wgpu::TextureView,
+    planar_reflection: Option<planar_reflection::PlanarReflectionState>,
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,
@@ -619,10 +648,11 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and material sampler use eight sampled textures
-    // total (shadow + sss_lut + point_shadow_atlas in group 1; base_color, normal,
-    // metallic_roughness, emissive, micro_detail in group 2) and two fragment UBOs
-    // (frame in group 0; point_shadows in group 1). Neither requires a storage texture.
+    // The comparison sampler and material sampler use nine sampled textures
+    // total (shadow + sss_lut + point_shadow_atlas + planar_reflection_tex in group 1;
+    // base_color, normal, metallic_roughness, emissive, micro_detail in group 2) and
+    // two fragment UBOs (frame in group 0; point_shadows in group 1). Neither requires
+    // a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -803,7 +833,7 @@ impl Renderer {
         //   2: pre-integrated skin SSS LUT (`texture_2d<f32>`, non-filterable)
         //   3: point-light 6-face cube shadow atlas (`texture_depth_2d`, Issue #64)
         //   4: point-light shadow uniforms (`PointShadowUniformsGpu`, Issue #64)
-        //   5: RESERVED for planar reflection color texture (Issue #66)
+        //   5: planar reflection color texture (`texture_2d<f32>`, non-filterable, Issue #66)
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scrim-shadow-bgl"),
             entries: &[
@@ -852,6 +882,16 @@ impl Renderer {
                         min_binding_size: wgpu::BufferSize::new(size_of::<
                             point_shadow::PointShadowUniformsGpu,
                         >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -1127,6 +1167,8 @@ impl Renderer {
         let sss_lut_view = sss_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let point_shadow_fallback_view = point_shadow::make_fallback_depth_view(&device);
+        let planar_refl_fallback_view =
+            planar_reflection::make_fallback_color_view(&device, &queue);
         let point_shadow_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-point-shadow-uniforms"),
             size: size_of::<point_shadow::PointShadowUniformsGpu>() as u64,
@@ -1147,6 +1189,7 @@ impl Renderer {
             &sss_lut_view,
             &point_shadow_fallback_view,
             &point_shadow_uniform_buf,
+            &planar_refl_fallback_view,
         );
 
         let unpadded = cfg.width * 4;
@@ -1198,9 +1241,12 @@ impl Renderer {
             shadow_view,
             shadow_sampler,
             sss_lut_view,
+            point_shadow_fallback_view,
             point_shadow_uniform_buf,
             point_shadow_atlas: None,
             point_shadow_active_last_frame: false,
+            planar_refl_fallback_view,
+            planar_reflection: None,
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
@@ -1245,6 +1291,10 @@ impl Renderer {
     /// Computes active-path and fallback rendering telemetry for `frame` on this [`Renderer`],
     /// matching the live GPU pass and shader execution predicates 1:1.
     ///
+    /// Note: `planar_reflection_width` and `planar_reflection_height` are computed from this
+    /// renderer's configured capture dimensions (`self.config()`); `render_to_view` and
+    /// `MultiviewCapture` scale from their own target dimensions.
+    ///
     /// Clean-room Rust design adapted from the per-frame `"rendering"` telemetry block in
     /// `georgevibing/raysynapse` (`docs/agent-json.md`, MIT License,
     /// Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
@@ -1253,6 +1303,8 @@ impl Renderer {
             &self.adapter_summary.backend,
             self.hdr_caps,
             self.device.limits().max_texture_dimension_2d,
+            self.cfg.width,
+            self.cfg.height,
             frame,
         )
     }
@@ -1614,7 +1666,7 @@ impl Renderer {
                     inst.material.emissive[0],
                     inst.material.emissive[1],
                     inst.material.emissive[2],
-                    0.0,
+                    inst.material.reflection_strength,
                 ],
                 pbr_ext: [
                     inst.material.normal_scale,
@@ -1667,6 +1719,7 @@ impl Renderer {
                 cast_shadow: inst.cast_shadow && !translucent,
                 alpha_masked,
                 translucent,
+                reflective_receiver: inst.material.reflection_strength > 0.0,
             });
         }
         if instance_gpu.is_empty() {
@@ -1867,6 +1920,7 @@ impl Renderer {
                 (0usize, 0usize)
             };
 
+        let mut need_shadow_bg_rebuild = false;
         if point_shadow_plan.active_count > 0 {
             let need_atlas = self
                 .point_shadow_atlas
@@ -1875,16 +1929,8 @@ impl Renderer {
             if need_atlas {
                 let atlas =
                     point_shadow::PointShadowAtlas::new(&self.device, point_shadow_plan.face_size);
-                self.shadow_bind_group = create_shadow_bind_group(
-                    &self.device,
-                    &self.shadow_bgl,
-                    &self.shadow_view,
-                    &self.shadow_sampler,
-                    &self.sss_lut_view,
-                    &atlas.view,
-                    &self.point_shadow_uniform_buf,
-                );
                 self.point_shadow_atlas = Some(atlas);
+                need_shadow_bg_rebuild = true;
             }
             if let Some(atlas) = self.point_shadow_atlas.as_ref() {
                 self.queue.write_buffer(
@@ -1906,6 +1952,63 @@ impl Renderer {
                 bytemuck::cast_slice(&[0.0f32; 4]),
             );
             self.point_shadow_active_last_frame = false;
+        }
+
+        let has_refl_receiver = draw_items.iter().any(|d| d.reflective_receiver);
+        let refl_enabled = frame
+            .planar_reflection
+            .filter(|_| self.hdr_caps.supported && has_refl_receiver);
+        if let Some(refl_cfg) = refl_enabled {
+            let max_tex = self.device.limits().max_texture_dimension_2d;
+            let (refl_w, refl_h) = planar_reflection::reflection_target_dims(
+                cfg.width,
+                cfg.height,
+                refl_cfg.resolution_scale,
+                max_tex,
+            );
+            if let Some(refl) = self.planar_reflection.as_mut() {
+                if refl.ensure_size(&self.device, refl_w, refl_h) {
+                    need_shadow_bg_rebuild = true;
+                }
+            } else {
+                let point_view = self
+                    .point_shadow_atlas
+                    .as_ref()
+                    .map_or(&self.point_shadow_fallback_view, |a| &a.view);
+                let refl_shadow_bg = create_shadow_bind_group(
+                    &self.device,
+                    &self.shadow_bgl,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
+                    &self.sss_lut_view,
+                    point_view,
+                    &self.point_shadow_uniform_buf,
+                    &self.planar_refl_fallback_view,
+                );
+                self.planar_reflection = Some(planar_reflection::PlanarReflectionState::new(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                    refl_shadow_bg,
+                    refl_w,
+                    refl_h,
+                ));
+                need_shadow_bg_rebuild = true;
+            }
+            if let Some(skin_state) = self.skin.as_mut() {
+                skin_state.ensure_reflection_pipelines(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                );
+            }
+        }
+        if need_shadow_bg_rebuild {
+            self.rebuild_shadow_bind_groups();
         }
 
         #[cfg(test)]
@@ -1933,6 +2036,7 @@ impl Renderer {
         let mut images = Vec::new();
         let mut submission: Option<wgpu::SubmissionIndex> = None;
         let mut visible_mask = Vec::with_capacity(instances.len());
+        let mut refl_visible_mask = Vec::with_capacity(instances.len());
         for (view, camera) in cameras.iter().enumerate() {
             #[cfg(test)]
             {
@@ -1940,11 +2044,36 @@ impl Renderer {
             }
             let mut uniforms = build_frame_uniforms(frame, camera, cfg, light_vp);
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
+            let main_view_proj = Mat4::from_cols_array_2d(&uniforms.view_proj);
+            let refl_plan = refl_enabled.and_then(|refl_cfg| {
+                planar_reflection::build_mirrored_camera_plan(
+                    &uniforms,
+                    camera,
+                    refl_cfg,
+                    main_view_proj,
+                )
+            });
+            if let (Some(refl_cfg), Some(plan)) = (refl_enabled, refl_plan.as_ref()) {
+                uniforms.cam_up[3] = 1.0;
+                uniforms.refl_params = [
+                    refl_cfg.plane_y,
+                    refl_cfg.clip_bias,
+                    0.0,
+                    refl_cfg.distortion_scale,
+                ];
+                if let Some(refl) = self.planar_reflection.as_ref() {
+                    let staged = [plan.uniforms, uniforms];
+                    self.queue.write_buffer(
+                        &refl.uniform_staging_buf,
+                        0,
+                        bytemuck::cast_slice(&staged),
+                    );
+                }
+            }
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-            let frustum =
-                frustum::Frustum::from_view_proj(Mat4::from_cols_array_2d(&uniforms.view_proj));
+            let frustum = frustum::Frustum::from_view_proj(main_view_proj);
             visible_mask.clear();
             let mut view_visible = 0usize;
             for &aabb in &world_aabbs {
@@ -1964,8 +2093,7 @@ impl Renderer {
                 });
 
             let mut view_shadow_draws = 0usize;
-            let mut view_opaque_draws = 0usize;
-            let mut view_translucent_draws = 0usize;
+            let mut view_refl_draws = 0usize;
 
             // Pass 0a: Directional shadow depth map (opaque + alpha-cutout shadow casters)
             if view == 0 {
@@ -2076,7 +2204,7 @@ impl Renderer {
                                 frame_stats.point_shadow_passes += 1;
                             }
                         }
-                        // Restore directional sun `light_view_proj` in `uniform_buf` before Pass 1.
+                        // Restore directional sun `light_view_proj` in `uniform_buf` before Pass 0r/Pass 1.
                         let sun_slot = point_shadow_plan.active_count * 6;
                         encoder.copy_buffer_to_buffer(
                             &atlas.vp_staging_buf,
@@ -2087,6 +2215,108 @@ impl Renderer {
                         );
                     }
                 }
+            }
+
+            // Pass 0r: Per-camera horizontal planar reflection into lazy Rgba16Float target
+            if let (Some(refl_cfg), Some(plan), Some(refl)) = (
+                refl_enabled,
+                refl_plan.as_ref(),
+                self.planar_reflection.as_ref(),
+            ) {
+                let uniform_bytes = size_of::<FrameUniformsGpu>() as u64;
+                encoder.copy_buffer_to_buffer(
+                    &refl.uniform_staging_buf,
+                    0,
+                    &self.uniform_buf,
+                    0,
+                    uniform_bytes,
+                );
+                let refl_frustum = frustum::Frustum::from_view_proj(plan.view_proj);
+                refl_visible_mask.clear();
+                for (item, &aabb) in draw_items.iter().zip(&world_aabbs) {
+                    if item.reflective_receiver {
+                        refl_visible_mask.push(false);
+                        continue;
+                    }
+                    let vis = match (refl_frustum, aabb) {
+                        (Some(f), Some(b)) => {
+                            !planar_reflection::is_culled_by_clip_plane(
+                                b,
+                                refl_cfg.plane_y,
+                                refl_cfg.clip_bias,
+                                plan.clip_side,
+                            ) && f.intersects_aabb(b)
+                        }
+                        (None, Some(b)) => !planar_reflection::is_culled_by_clip_plane(
+                            b,
+                            refl_cfg.plane_y,
+                            refl_cfg.clip_bias,
+                            plan.clip_side,
+                        ),
+                        _ => true,
+                    };
+                    refl_visible_mask.push(vis);
+                }
+                let (refl_skin_opaque, refl_skin_translucent) = match self.skin.as_ref() {
+                    Some(s) => (
+                        s.refl_hdr_opaque_pipeline.as_ref(),
+                        s.refl_hdr_translucent_pipeline.as_ref(),
+                    ),
+                    None => (None, None),
+                };
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: self.label_passes.then_some("scrim-planar-reflection-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &refl.color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &refl.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&refl.sky_pipeline);
+                    pass.set_bind_group(0, &self.frame_bg, &[]);
+                    pass.draw(0..3, 0..1);
+
+                    let (ro, rt) = self.encode_scene_draws(
+                        &mut pass,
+                        &refl.opaque_pipeline,
+                        &refl.translucent_pipeline,
+                        refl_skin_opaque,
+                        refl_skin_translucent,
+                        &refl.reflection_pass_shadow_bg,
+                        &draw_items,
+                        &pending,
+                        skin_upload.as_ref(),
+                        instances,
+                        plan.eye,
+                        &refl_visible_mask,
+                    );
+                    view_refl_draws += ro + rt;
+                }
+                // Restore main camera uniforms before Pass 1.
+                encoder.copy_buffer_to_buffer(
+                    &refl.uniform_staging_buf,
+                    uniform_bytes,
+                    &self.uniform_buf,
+                    0,
+                    uniform_bytes,
+                );
+                frame_stats.reflection_passes += 1;
             }
 
             let final_color_view = target.unwrap_or(&self.color_view);
@@ -2150,7 +2380,7 @@ impl Renderer {
             };
 
             // Pass 1: Sky backdrop (when opaque) -> Opaque PBR -> Back-to-front Translucent PBR
-            {
+            let (view_opaque_draws, view_translucent_draws) = {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-main-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2182,119 +2412,21 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
 
-                // Opaque 3D geometry (depth write enabled), coalescing contiguous
-                // identical (mesh, material, skin_palette) runs without reordering.
-                let mut opaque = RunEmitter::new(
+                self.encode_scene_draws(
+                    &mut pass,
                     opaque_pipe,
+                    translucent_pipe,
                     skin_opaque_pipe,
-                    &self.frame_bg,
-                    Some(&self.shadow_bind_group),
-                    &self.textures,
+                    skin_translucent_pipe,
+                    &self.shadow_bind_group,
+                    &draw_items,
+                    &pending,
                     skin_upload.as_ref(),
-                    Some(2),
-                    3,
-                );
-                let mut translucent_order = Vec::new();
-                let mut i = 0usize;
-                while i < draw_items.len() {
-                    let item = &draw_items[i];
-                    if !visible_mask[item.idx as usize] {
-                        i += 1;
-                        continue;
-                    }
-                    if item.translucent {
-                        let d2 =
-                            (instances[item.idx as usize].position - camera.eye).length_squared();
-                        translucent_order.push((d2, item));
-                        i += 1;
-                        continue;
-                    }
-                    let start = item.idx;
-                    let mut end = start + 1;
-                    let mut j = i + 1;
-                    while j < draw_items.len() {
-                        let next = &draw_items[j];
-                        if !visible_mask[next.idx as usize]
-                            || next.translucent
-                            || next.idx != end
-                            || next.is_custom != item.is_custom
-                            || next.key != item.key
-                            || next.skin_palette != item.skin_palette
-                            || next.mat_key != item.mat_key
-                        {
-                            break;
-                        }
-                        end += 1;
-                        j += 1;
-                    }
-                    if let Some(m) = if item.is_custom {
-                        self.custom_mesh_cache.get(&item.key)
-                    } else {
-                        self.primitive_cache
-                            .get(&item.key)
-                            .or_else(|| pending.get(&item.key))
-                    } {
-                        opaque.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
-                    }
-                    i = j;
-                }
-                view_opaque_draws += opaque.draws;
-
-                // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
-                if !translucent_order.is_empty() {
-                    translucent_order.sort_by(|(da, a), (db, b)| {
-                        db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx))
-                    });
-                    let mut translucent = RunEmitter::new(
-                        translucent_pipe,
-                        skin_translucent_pipe,
-                        &self.frame_bg,
-                        Some(&self.shadow_bind_group),
-                        &self.textures,
-                        skin_upload.as_ref(),
-                        Some(2),
-                        3,
-                    );
-                    let mut i = 0usize;
-                    while i < translucent_order.len() {
-                        let item = translucent_order[i].1;
-                        let start = item.idx;
-                        let mut end = start + 1;
-                        let mut j = i + 1;
-                        while j < translucent_order.len() {
-                            let next = translucent_order[j].1;
-                            if next.idx != end
-                                || next.is_custom != item.is_custom
-                                || next.key != item.key
-                                || next.skin_palette != item.skin_palette
-                                || next.mat_key != item.mat_key
-                            {
-                                break;
-                            }
-                            end += 1;
-                            j += 1;
-                        }
-                        if let Some(m) = if item.is_custom {
-                            self.custom_mesh_cache.get(&item.key)
-                        } else {
-                            self.primitive_cache
-                                .get(&item.key)
-                                .or_else(|| pending.get(&item.key))
-                        } {
-                            translucent.emit(
-                                &mut pass,
-                                m,
-                                item.skin_palette,
-                                item.mat_key,
-                                start,
-                                end,
-                            );
-                        }
-                        i = j;
-                    }
-                    view_translucent_draws += translucent.draws;
-                }
-            }
+                    instances,
+                    camera.eye,
+                    &visible_mask,
+                )
+            };
 
             let view_main_draws = view_opaque_draws + view_translucent_draws;
             #[cfg(test)]
@@ -2387,6 +2519,7 @@ impl Renderer {
             frame_stats.opaque_draws += view_opaque_draws;
             frame_stats.translucent_draws += view_translucent_draws;
             frame_stats.shadow_draws += view_shadow_draws;
+            frame_stats.reflection_draws += view_refl_draws;
             frame_stats.per_view.push(ViewRenderStats {
                 instance_count: instances.len(),
                 visible_instances: view_visible,
@@ -2395,6 +2528,7 @@ impl Renderer {
                 opaque_draws: view_opaque_draws,
                 translucent_draws: view_translucent_draws,
                 shadow_draws: view_shadow_draws,
+                reflection_draws: view_refl_draws,
             });
         }
         self.last_stats = Some(frame_stats);
@@ -2609,6 +2743,163 @@ impl Renderer {
         }
         draws
     }
+
+    fn rebuild_shadow_bind_groups(&mut self) {
+        let point_view = self
+            .point_shadow_atlas
+            .as_ref()
+            .map_or(&self.point_shadow_fallback_view, |a| &a.view);
+        let refl_view = self
+            .planar_reflection
+            .as_ref()
+            .map_or(&self.planar_refl_fallback_view, |r| &r.color_view);
+        self.shadow_bind_group = create_shadow_bind_group(
+            &self.device,
+            &self.shadow_bgl,
+            &self.shadow_view,
+            &self.shadow_sampler,
+            &self.sss_lut_view,
+            point_view,
+            &self.point_shadow_uniform_buf,
+            refl_view,
+        );
+        if let Some(refl) = self.planar_reflection.as_mut() {
+            // Pass 0r ALWAYS binds @binding(5) to the 1x1 fallback texture to prevent read/write hazards.
+            refl.reflection_pass_shadow_bg = create_shadow_bind_group(
+                &self.device,
+                &self.shadow_bgl,
+                &self.shadow_view,
+                &self.shadow_sampler,
+                &self.sss_lut_view,
+                point_view,
+                &self.point_shadow_uniform_buf,
+                &self.planar_refl_fallback_view,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scene_draws<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'a>,
+        opaque_pipe: &'a wgpu::RenderPipeline,
+        translucent_pipe: &'a wgpu::RenderPipeline,
+        skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
+        skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
+        shadow_bg: &'a wgpu::BindGroup,
+        draw_items: &'a [DrawItem],
+        pending: &'a BTreeMap<String, GpuMesh>,
+        skin_upload: Option<&'a skin::SkinFrameUpload>,
+        instances: &[Instance],
+        sort_eye: Vec3,
+        visible_mask: &[bool],
+    ) -> (usize, usize)
+    where
+        Self: 'a,
+    {
+        let mut opaque = RunEmitter::new(
+            opaque_pipe,
+            skin_opaque_pipe,
+            &self.frame_bg,
+            Some(shadow_bg),
+            &self.textures,
+            skin_upload,
+            Some(2),
+            3,
+        );
+        let mut translucent_order = Vec::new();
+        let mut i = 0usize;
+        while i < draw_items.len() {
+            let item = &draw_items[i];
+            if !visible_mask[item.idx as usize] {
+                i += 1;
+                continue;
+            }
+            if item.translucent {
+                let d2 = (instances[item.idx as usize].position - sort_eye).length_squared();
+                translucent_order.push((d2, item));
+                i += 1;
+                continue;
+            }
+            let start = item.idx;
+            let mut end = start + 1;
+            let mut j = i + 1;
+            while j < draw_items.len() {
+                let next = &draw_items[j];
+                if !visible_mask[next.idx as usize]
+                    || next.translucent
+                    || next.idx != end
+                    || next.is_custom != item.is_custom
+                    || next.key != item.key
+                    || next.skin_palette != item.skin_palette
+                    || next.mat_key != item.mat_key
+                {
+                    break;
+                }
+                end += 1;
+                j += 1;
+            }
+            if let Some(m) = if item.is_custom {
+                self.custom_mesh_cache.get(&item.key)
+            } else {
+                self.primitive_cache
+                    .get(&item.key)
+                    .or_else(|| pending.get(&item.key))
+            } {
+                opaque.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+            }
+            i = j;
+        }
+        let opaque_draws = opaque.draws;
+
+        let mut translucent_draws = 0usize;
+        if !translucent_order.is_empty() {
+            translucent_order
+                .sort_by(|(da, a), (db, b)| db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx)));
+            let mut translucent = RunEmitter::new(
+                translucent_pipe,
+                skin_translucent_pipe,
+                &self.frame_bg,
+                Some(shadow_bg),
+                &self.textures,
+                skin_upload,
+                Some(2),
+                3,
+            );
+            let mut i = 0usize;
+            while i < translucent_order.len() {
+                let item = translucent_order[i].1;
+                let start = item.idx;
+                let mut end = start + 1;
+                let mut j = i + 1;
+                while j < translucent_order.len() {
+                    let next = translucent_order[j].1;
+                    if next.idx != end
+                        || next.is_custom != item.is_custom
+                        || next.key != item.key
+                        || next.skin_palette != item.skin_palette
+                        || next.mat_key != item.mat_key
+                    {
+                        break;
+                    }
+                    end += 1;
+                    j += 1;
+                }
+                if let Some(m) = if item.is_custom {
+                    self.custom_mesh_cache.get(&item.key)
+                } else {
+                    self.primitive_cache
+                        .get(&item.key)
+                        .or_else(|| pending.get(&item.key))
+                } {
+                    translucent.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                }
+                i = j;
+            }
+            translucent_draws = translucent.draws;
+        }
+        (opaque_draws, translucent_draws)
+    }
 }
 
 struct DrawItem {
@@ -2620,8 +2911,10 @@ struct DrawItem {
     cast_shadow: bool,
     alpha_masked: bool,
     translucent: bool,
+    reflective_receiver: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_shadow_bind_group(
     device: &wgpu::Device,
     shadow_bgl: &wgpu::BindGroupLayout,
@@ -2630,6 +2923,7 @@ fn create_shadow_bind_group(
     sss_lut_view: &wgpu::TextureView,
     point_shadow_view: &wgpu::TextureView,
     point_shadow_uniform_buf: &wgpu::Buffer,
+    planar_refl_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scrim-shadow-bg"),
@@ -2654,6 +2948,10 @@ fn create_shadow_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: point_shadow_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(planar_refl_view),
             },
         ],
     })
@@ -3027,6 +3325,7 @@ fn build_frame_uniforms(
             frame.point_lights.len() as f32,
         ],
         point_lights,
+        refl_params: [0.0; 4],
     }
 }
 
@@ -3117,6 +3416,8 @@ fn compute_frame_rendering_telemetry(
     backend: &str,
     hdr_caps: post_fx::HdrCaps,
     max_texture_dimension_2d: u32,
+    view_width: u32,
+    view_height: u32,
     frame: &Frame,
 ) -> FrameRenderingTelemetry {
     let p = &frame.post_fx;
@@ -3130,6 +3431,39 @@ fn compute_frame_rendering_telemetry(
         point_shadow::choose_face_size(max_texture_dimension_2d).unwrap_or(0)
     } else {
         0
+    };
+    let has_refl_receiver = frame
+        .instances
+        .iter()
+        .any(|inst| inst.material.reflection_strength > 0.0);
+    let (
+        planar_reflection_active,
+        planar_reflection_width,
+        planar_reflection_height,
+        planar_reflection_fallback_reason,
+    ) = match frame.planar_reflection {
+        None => (false, 0, 0, None),
+        Some(_) if !hdr_caps.supported => (false, 0, 0, Some(hdr_caps.reason.to_string())),
+        Some(_) if !has_refl_receiver => (false, 0, 0, None),
+        Some(refl_cfg) => {
+            let main_vp = frame.camera.view_projection(view_width, view_height);
+            match planar_reflection::validate_mirrored_camera(
+                &frame.camera,
+                refl_cfg.plane_y,
+                main_vp,
+            ) {
+                Err(reason) => (false, 0, 0, Some(reason.to_string())),
+                Ok(_) => {
+                    let (rw, rh) = planar_reflection::reflection_target_dims(
+                        view_width,
+                        view_height,
+                        refl_cfg.resolution_scale,
+                        max_texture_dimension_2d,
+                    );
+                    (true, rw, rh, None)
+                }
+            }
+        }
     };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
@@ -3149,6 +3483,10 @@ fn compute_frame_rendering_telemetry(
         transparent_background: frame.environment.transparent_background && !p.hdr_pipeline,
         point_shadow_lights,
         point_shadow_face_size,
+        planar_reflection_active,
+        planar_reflection_width,
+        planar_reflection_height,
+        planar_reflection_fallback_reason,
     }
 }
 
@@ -3213,7 +3551,7 @@ mod tests {
             );
             assert!(required.max_bind_groups >= 4);
             assert!(required.max_uniform_buffers_per_shader_stage >= 2);
-            assert!(required.max_sampled_textures_per_shader_stage >= 8);
+            assert!(required.max_sampled_textures_per_shader_stage >= 9);
             assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);
@@ -3264,6 +3602,7 @@ mod tests {
         frame.post_fx.spatial_aa.strength = 0.7;
         frame.post_fx.dither = true;
         frame.sun.casts_shadow = true;
+        frame.planar_reflection = Some(crate::ir::PlanarReflectionConfig::new(0.0));
         let mut inst = Instance::new(
             1,
             "skin",
@@ -3276,6 +3615,7 @@ mod tests {
             crate::ir::Material::default(),
         );
         inst.material.sss_strength = 0.5;
+        inst.material.reflection_strength = 0.8;
         frame.instances.push(inst);
 
         let unsupported = post_fx::HdrCaps {
@@ -3283,7 +3623,7 @@ mod tests {
             filterable_hdr: false,
             reason: "Rgba16Float render attachment is unsupported on this adapter",
         };
-        let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, &frame);
+        let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, 320, 180, &frame);
         assert_eq!(fallback.backend, "Gl");
         assert!(!fallback.hdr_active);
         assert_eq!(
@@ -3300,13 +3640,20 @@ mod tests {
         assert!(fallback.shadows);
         assert_eq!(fallback.point_shadow_lights, 0);
         assert_eq!(fallback.point_shadow_face_size, 0);
+        assert!(!fallback.planar_reflection_active);
+        assert_eq!(fallback.planar_reflection_width, 0);
+        assert_eq!(fallback.planar_reflection_height, 0);
+        assert_eq!(
+            fallback.planar_reflection_fallback_reason.as_deref(),
+            Some("Rgba16Float render attachment is unsupported on this adapter")
+        );
 
         let supported = post_fx::HdrCaps {
             supported: true,
             filterable_hdr: true,
             reason: "",
         };
-        let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, &frame);
+        let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &frame);
         assert_eq!(active.backend, "Vulkan");
         assert!(active.hdr_active);
         assert_eq!(active.hdr_fallback_reason, None);
@@ -3318,6 +3665,10 @@ mod tests {
         assert!(active.dither);
         assert!(active.sss_lut);
         assert!(active.shadows);
+        assert!(active.planar_reflection_active);
+        assert_eq!(active.planar_reflection_width, 160);
+        assert_eq!(active.planar_reflection_height, 90);
+        assert_eq!(active.planar_reflection_fallback_reason, None);
     }
 
     #[test]

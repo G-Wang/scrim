@@ -69,6 +69,8 @@ pub(super) struct SkinState {
     pub(super) transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) hdr_opaque_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) refl_hdr_opaque_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) refl_hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
 }
 
 impl SkinState {
@@ -182,6 +184,7 @@ impl SkinState {
             material_bgl,
             &bgl,
             target_format,
+            wgpu::FrontFace::Ccw,
             "scrim-skin",
         );
 
@@ -194,6 +197,8 @@ impl SkinState {
             transparent_translucent_pipeline: None,
             hdr_opaque_pipeline: None,
             hdr_translucent_pipeline: None,
+            refl_hdr_opaque_pipeline: None,
+            refl_hdr_translucent_pipeline: None,
         }
     }
 
@@ -224,6 +229,7 @@ impl SkinState {
             &main_pl,
             scene_shader,
             target_format,
+            wgpu::FrontFace::Ccw,
             "scrim-skin-transparent",
             true,
         ));
@@ -248,10 +254,37 @@ impl SkinState {
             material_bgl,
             &self.bgl,
             wgpu::TextureFormat::Rgba16Float,
+            wgpu::FrontFace::Ccw,
             "scrim-hdr-skin",
         );
         self.hdr_opaque_pipeline = Some(opaque);
         self.hdr_translucent_pipeline = Some(translucent);
+    }
+
+    pub(super) fn ensure_reflection_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+    ) {
+        if self.refl_hdr_opaque_pipeline.is_some() {
+            return;
+        }
+        let (opaque, translucent) = create_main_skin_pipelines(
+            device,
+            scene_shader,
+            frame_bgl,
+            shadow_bgl,
+            material_bgl,
+            &self.bgl,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::FrontFace::Cw,
+            "scrim-refl-skin",
+        );
+        self.refl_hdr_opaque_pipeline = Some(opaque);
+        self.refl_hdr_translucent_pipeline = Some(translucent);
     }
 }
 
@@ -264,6 +297,7 @@ fn create_main_skin_pipelines(
     material_bgl: &wgpu::BindGroupLayout,
     skin_bgl: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
     prefix: &str,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let buffers = [Some(vertex_layout_base()), Some(vertex_layout_skin())];
@@ -289,7 +323,7 @@ fn create_main_skin_pipelines(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
+            front_face,
             cull_mode: Some(wgpu::Face::Back),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
@@ -317,17 +351,26 @@ fn create_main_skin_pipelines(
         cache: None,
     });
 
-    let translucent =
-        create_skin_translucent_pipeline(device, &main_pl, scene_shader, format, prefix, false);
+    let translucent = create_skin_translucent_pipeline(
+        device,
+        &main_pl,
+        scene_shader,
+        format,
+        front_face,
+        prefix,
+        false,
+    );
 
     (opaque, translucent)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_skin_translucent_pipeline(
     device: &wgpu::Device,
     main_pl: &wgpu::PipelineLayout,
     scene_shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
     prefix: &str,
     transparent_background: bool,
 ) -> wgpu::RenderPipeline {
@@ -357,7 +400,7 @@ fn create_skin_translucent_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
+            front_face,
             cull_mode: Some(wgpu::Face::Back),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
