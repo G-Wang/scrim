@@ -183,7 +183,7 @@ fn sampling(r: &mut Renderer) {
     glass.position = Vec3::Y * 0.8;
     f.instances.push(glass);
     f.textures.insert(9, image(1, 1, &[255, 255, 255, 0]));
-    let bounds = shadow_caster_aabb(&f, &f.instances).unwrap();
+    let bounds = shadow_caster_aabb(&PreparedFrame::prepare(&f).unwrap(), &f.instances).unwrap();
     assert_eq!(bounds.max.y, 0.);
     close(&neutral, &both(r, &f), 0);
     f.textures.insert(9, image(1, 1, &[255, 255, 255, 128]));

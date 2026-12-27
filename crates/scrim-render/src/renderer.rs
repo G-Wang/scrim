@@ -6,7 +6,7 @@
 //! Metal, and DX12, with zero process-wide mutable globals.
 
 use crate::image::RenderedImage;
-use crate::ir::{Camera, Frame, Instance, MAX_POINT_LIGHTS, Primitive, render_err};
+use crate::ir::{Camera, Frame, Instance, MAX_POINT_LIGHTS, PreparedFrame, Primitive, render_err};
 use crate::mesh::{Aabb, MeshData, SkinInfluence, Vertex, generate_primitive};
 use bytemuck::{Pod, Zeroable};
 use scrim_core::Error;
@@ -1008,6 +1008,29 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(), Error> {
+        let cfg = self.target_config(target, width, height)?;
+        self.draw_host(&PreparedFrame::prepare(frame)?, target, cfg)
+    }
+
+    /// Like [`Self::render_to_view`], reusing the prepared frame's validation
+    /// and pose bounds. Device and target checks still run on every call.
+    pub fn render_to_view_prepared(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<(), Error> {
+        let cfg = self.target_config(target, width, height)?;
+        self.draw_host(prepared, target, cfg)
+    }
+
+    fn target_config(
+        &self,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderConfig, Error> {
         let cfg = RenderConfig {
             width,
             height,
@@ -1052,9 +1075,18 @@ impl Renderer {
                 tex.usage()
             )));
         }
-        frame.validate()?;
+        Ok(cfg)
+    }
+
+    fn draw_host(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+        target: &wgpu::TextureView,
+        cfg: RenderConfig,
+    ) -> Result<(), Error> {
+        let frame = prepared.frame();
         self.draw_views(
-            frame,
+            prepared,
             &frame.instances,
             std::slice::from_ref(&frame.camera),
             Some(target),
@@ -1065,23 +1097,24 @@ impl Renderer {
 
     /// The frame and cameras have been checked by the caller. Instances
     /// are the original slice or an order-preserving subset, never a new IR.
-    pub(crate) fn render_views_validated(
+    pub(crate) fn render_views_prepared(
         &mut self,
-        frame: &Frame,
+        prepared: &PreparedFrame<'_>,
         instances: &[Instance],
         cameras: &[Camera],
     ) -> Result<Vec<RenderedImage>, Error> {
-        self.draw_views(frame, instances, cameras, None, self.cfg)
+        self.draw_views(prepared, instances, cameras, None, self.cfg)
     }
 
     fn draw_views(
         &mut self,
-        frame: &Frame,
+        prepared: &PreparedFrame<'_>,
         instances: &[Instance],
         cameras: &[Camera],
         target: Option<&wgpu::TextureView>,
         cfg: RenderConfig,
     ) -> Result<Vec<RenderedImage>, Error> {
+        let frame = prepared.frame();
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
         let use_hdr = frame.post_fx.hdr_pipeline;
         if use_hdr && !self.hdr_caps.supported {
@@ -1092,8 +1125,16 @@ impl Renderer {
         }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
-        // Compute tight shadow frustum around opaque shadow-casting instances (or scene bounds).
-        let shadow_aabb = shadow_caster_aabb(frame, instances)?;
+        let shadow_aabb = match frame.sun.shadow_bounds {
+            Some(bounds) => {
+                // Automatic fitting also checks world-space transforms. Keep that
+                // guard for custom geometry and extreme transforms, independently
+                // of the projection. Ordinary primitives need no corner scan.
+                prepared.bounds_for(instances, needs_world_overflow_check)?;
+                bounds
+            }
+            None => shadow_caster_aabb(prepared, instances)?,
+        };
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let max_storage = self.device.limits().max_storage_buffer_binding_size;
@@ -1725,10 +1766,23 @@ impl Renderer {
     /// Render at the configured capture size and read back tightly-packed 8-bit
     /// sRGB RGBA pixels, even when presenting to a BGRA surface at another size.
     pub fn render(&mut self, frame: &Frame) -> Result<RenderedImage, Error> {
-        frame.validate()?;
-        self.render_views_validated(frame, &frame.instances, std::slice::from_ref(&frame.camera))?
-            .pop()
-            .ok_or_else(|| render_err("expected one rendered image"))
+        self.render_prepared(&PreparedFrame::prepare(frame)?)
+    }
+
+    /// Capture using a prepared frame, sharing its validation and pose bounds
+    /// with CPU queries and the host presentation path.
+    pub fn render_prepared(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+    ) -> Result<RenderedImage, Error> {
+        let frame = prepared.frame();
+        self.render_views_prepared(
+            prepared,
+            &frame.instances,
+            std::slice::from_ref(&frame.camera),
+        )?
+        .pop()
+        .ok_or_else(|| render_err("expected one rendered image"))
     }
 
     fn readback(
@@ -1978,28 +2032,35 @@ fn upload_mesh(
     })
 }
 
-fn shadow_caster_aabb(frame: &Frame, instances: &[Instance]) -> Result<Aabb, Error> {
-    let bounds = frame.bounds_for(instances, |i| {
-        i.cast_shadow && !texture::translucent(frame, &i.material)
+fn needs_world_overflow_check(inst: &Instance) -> bool {
+    // All built-in bounds are symmetric. When the extents, scales and
+    // translation are <= 1e18, a TRS coordinate sums at most three rotated
+    // products on the order of 1e36, safely below f32::MAX. Otherwise check
+    // actual corners. Custom meshes may also have a posed vertex range.
+    let Some(local) = crate::mesh::primitive_local_aabb(&inst.mesh) else {
+        return true;
+    };
+    let limit = Vec3::splat(1.0e18);
+    // Instance validation has already rejected non-positive scales.
+    !(inst.scale.cmple(limit).all()
+        && inst.position.abs().cmple(limit).all()
+        && local.max.cmple(limit).all())
+}
+
+fn shadow_caster_aabb(prepared: &PreparedFrame<'_>, instances: &[Instance]) -> Result<Aabb, Error> {
+    let bounds = prepared.bounds_for(instances, |i| {
+        i.cast_shadow && !texture::translucent(prepared.frame(), &i.material)
     })?;
     match bounds {
         Some(b) => Ok(b),
-        None => frame.instances_aabb(instances),
+        None => prepared.instances_aabb(instances),
     }
 }
 
 fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Error> {
-    let center = (bounds.min + bounds.max) * 0.5;
-    let half_diag = ((bounds.max - bounds.min) * 0.5).length();
-    if !center.x.is_finite()
-        || !center.y.is_finite()
-        || !center.z.is_finite()
-        || !half_diag.is_finite()
-    {
-        return Err(render_err(
-            "shadow caster scene bounds overflowed to non-finite coordinates",
-        ));
-    }
+    let (center, half_diag) = bounds.center_and_half_diagonal().ok_or_else(|| {
+        render_err("shadow caster scene bounds overflowed to non-finite coordinates")
+    })?;
     let radius = dmath::clamp(half_diag * 1.15, 4.0, 120.0);
 
     let to_sun = -sun_direction.normalize();
@@ -2150,6 +2211,8 @@ fn compute_frame_rendering_telemetry(
 
 #[cfg(test)]
 mod presentation_tests;
+#[cfg(test)]
+mod shadow_bounds_tests;
 
 #[cfg(test)]
 mod tests {

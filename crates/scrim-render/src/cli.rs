@@ -19,9 +19,7 @@ use std::path::PathBuf;
 #[cfg(feature = "gpu")]
 use crate::image::{ContactTile, contact_sheet, contact_sheet_dimensions};
 #[cfg(feature = "gpu")]
-use crate::invariants::{FrameSample, all_passed, evaluate_clip_checks};
-#[cfg(feature = "gpu")]
-use crate::ir::Frame;
+use crate::invariants::{ProjectedSample, all_passed, evaluate_projected_checks};
 #[cfg(feature = "gpu")]
 use crate::renderer::{BackendPref, RenderConfig, Renderer};
 
@@ -553,22 +551,25 @@ pub fn run_img_diff(_host: &mut Host<'_>, args: &[String]) -> CmdResult {
     Ok(Value::Object(report))
 }
 
-// Images, inspection and hashes have already consumed the material state.
-// Clip checks retain geometry for later projection. Avoid keeping a separate
-// set of source pixels for every tick even when the extractor decodes afresh.
+// Share each pose walk and projection between inspection and checks. No
+// source assets are retained beyond this tick, even with per-tick textures.
 #[cfg(feature = "gpu")]
-fn clip_geometry(mut frame: Frame) -> Frame {
-    if !frame.textures.is_empty() {
-        frame.textures.clear();
-        for inst in &mut frame.instances {
-            inst.material.base_color_texture = None;
-            inst.material.normal_texture = None;
-            inst.material.metallic_roughness_texture = None;
-            inst.material.emissive_texture = None;
-            inst.material.micro_detail_texture = None;
-        }
+fn clip_geometry(
+    prepared: &crate::PreparedFrame<'_>,
+    width: u32,
+    height: u32,
+    ir_hash: &str,
+    inspect: Option<&mut Vec<Value>>,
+) -> Result<Vec<crate::ProjectedInstance>, Error> {
+    let projected = prepared.project_instances(width, height)?;
+    if let Some(dest) = inspect {
+        dest.push(
+            prepared
+                .frame()
+                .inspect_projected(width, height, ir_hash, &projected),
+        );
     }
-    frame
+    Ok(projected)
 }
 
 /// Executes the headless GPU/Lavapipe `clip` verb: runs a scenario, captures a
@@ -815,7 +816,8 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
     let mut sim = app.build_with_scene(&sim_cfg, sc.scene.as_ref())?;
     let mut renderer = Renderer::new(cfg_render)?;
 
-    let mut captured_frames: Vec<Frame> = Vec::with_capacity(capture_ticks.len());
+    let mut measurements = Vec::with_capacity(capture_ticks.len());
+    let mut labels = Vec::with_capacity(capture_ticks.len());
     let mut captured_images: Vec<RenderedImage> = Vec::with_capacity(capture_ticks.len());
     let mut frame_summaries: Vec<Value> = Vec::with_capacity(capture_ticks.len());
     let mut inspect_frames: Vec<Value> = Vec::new();
@@ -848,8 +850,9 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
                 frame.tick
             )));
         }
-        let ir_hash = frame.ir_hash()?;
-        let img = renderer.render(&frame)?;
+        let prepared = crate::PreparedFrame::prepare(&frame)?;
+        let ir_hash = prepared.ir_hash();
+        let img = renderer.render_prepared(&prepared)?;
         let metrics = img.metrics();
         let rendering = renderer.frame_rendering_telemetry(&frame);
 
@@ -874,25 +877,36 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
                 obj.insert("file".into(), json!(file_path.display().to_string()));
             }
         }
-        if inspect_out.is_some() {
-            inspect_frames.push(frame.to_inspect_json(width, height)?);
+        if inspect_out.is_some() || !checks.is_empty() {
+            let projected = clip_geometry(
+                &prepared,
+                width,
+                height,
+                &ir_hash,
+                inspect_out.as_ref().map(|_| &mut inspect_frames),
+            );
+            // Inspection errors are immediate. In check-only mode, preserve
+            // the original contract: write the complete evidence first.
+            match projected {
+                Err(err) if inspect_out.is_some() => return Err(err),
+                result if !checks.is_empty() => measurements.push((frame.tick, metrics, result)),
+                _ => {}
+            }
         }
-
+        if out_sheet.is_some() {
+            labels.push(format!("T={:04} {:.2}S", frame.tick, frame.elapsed_s));
+        }
         frame_summaries.push(summary);
-        captured_frames.push(clip_geometry(frame));
         captured_images.push(img);
     }
 
     // Write contact sheet & inspection JSON BEFORE checking invariants so agents can inspect failures.
     let mut sheet_info = None;
     if let Some(sheet_path) = &out_sheet {
-        let tiles: Vec<ContactTile<'_>> = captured_frames
-            .iter()
+        let tiles: Vec<ContactTile<'_>> = labels
+            .into_iter()
             .zip(&captured_images)
-            .map(|(f, img)| ContactTile {
-                label: format!("T={:04} {:.2}S", f.tick, f.elapsed_s),
-                image: img,
-            })
+            .map(|(label, image)| ContactTile { label, image })
             .collect();
         let sheet = contact_sheet(&tiles, cols, pad)?;
         sheet.write_png(sheet_path)?;
@@ -918,15 +932,22 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
         replace_file(insp_path, &bytes)?;
     }
 
-    let samples: Vec<FrameSample<'_>> = captured_frames
-        .iter()
-        .zip(&captured_images)
-        .map(|(frame, image)| FrameSample { frame, image })
-        .collect();
     let check_results = if checks.is_empty() {
         Vec::new()
     } else {
-        evaluate_clip_checks(&samples, &checks)?
+        let samples: Vec<_> = measurements
+            .into_iter()
+            .zip(&captured_images)
+            .map(|((tick, metrics, projected), image)| {
+                Ok(ProjectedSample {
+                    tick,
+                    image,
+                    metrics,
+                    projected: projected?,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        evaluate_projected_checks(&samples, &checks)?
     };
     let ok = checks.is_empty() || all_passed(&check_results);
 
@@ -1202,15 +1223,47 @@ mod tests {
                 .with_metallic_roughness_texture(6)
                 .with_emissive_texture(5, [1.0, 1.0, 1.0]),
         ));
+        let mesh = crate::mesh::build_cube(scrim_core::glam::Vec3::splat(0.5));
+        let influences = crate::SkinInfluenceData::new(vec![
+            crate::SkinInfluence::rigid(0);
+            mesh.vertices.len()
+        ])
+        .unwrap();
+        frame.custom_meshes.insert("skin".into(), mesh);
+        frame
+            .skin_influences
+            .insert("skin".into(), influences.clone());
+        frame.skin_palettes.insert(
+            1,
+            crate::SkinPaletteData::new(vec![scrim_core::glam::Mat4::IDENTITY.to_cols_array()])
+                .unwrap(),
+        );
+        frame.instances.push(
+            Instance::new(
+                2,
+                "sleeve",
+                Primitive::Custom("skin".into()),
+                scrim_core::glam::Vec3::Y,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
         let geometry = frame.project_instances(64, 64).unwrap();
+        let expected = frame.to_inspect_json(64, 64).unwrap();
         assert!(alive.upgrade().is_some());
         assert!(alive_normal.upgrade().is_some());
-        let held = clip_geometry(frame);
-        assert!(held.textures.is_empty());
-        assert!(!held.instances[0].material.has_any_texture());
+        let mut inspect = Vec::new();
+        let mut walks = 0;
+        let held = influences.count_walks(&mut walks, || {
+            let prepared = crate::PreparedFrame::prepare(&frame).unwrap();
+            clip_geometry(&prepared, 64, 64, &prepared.ir_hash(), Some(&mut inspect)).unwrap()
+        });
+        assert_eq!(walks, 1);
+        assert_eq!(inspect[0], expected);
+        drop(frame);
         assert!(alive.upgrade().is_none());
         assert!(alive_normal.upgrade().is_none());
-        assert_eq!(held.project_instances(64, 64).unwrap(), geometry);
+        assert_eq!(held, geometry);
     }
 
     fn dummy_extract(sim: &Sim) -> Result<Frame, Error> {
@@ -1256,6 +1309,34 @@ mod tests {
             assert_eq!(verbs[0].name, "inspect");
             assert_eq!(verbs[1].name, "img-diff");
         }
+    }
+
+    #[test]
+    fn command_help_uses_registered_render_metadata_without_running_a_verb() {
+        let game = Game {
+            verbs: crate::render_verbs!(dummy_extract),
+            ..Game::ENGINE
+        };
+        for verb in game.verbs {
+            let page = scrim::exec(&game, &s(&["help", verb.name])).unwrap();
+            assert_eq!(page["command"]["kind"], "verb");
+            assert_eq!(page["command"]["usage"], verb.usage);
+            assert_eq!(page["command"]["doc"], verb.doc);
+            for flag in ["--help", "-h"] {
+                let result = scrim::exec(&game, &s(&[verb.name, flag])).unwrap();
+                assert_eq!(result, page);
+            }
+        }
+        let bad = scrim::exec(&game, &s(&["img-diff", "--hlep"])).unwrap_err();
+        assert_eq!(bad.code, "E-USAGE");
+        #[cfg(feature = "gpu")]
+        {
+            let bad = scrim::exec(&game, &s(&["clip", "--framess", "2"])).unwrap_err();
+            assert_eq!(bad.code, "E-USAGE");
+        }
+        // After --, --help is an image path, so this must try to read a file.
+        let missing = scrim::exec(&game, &s(&["img-diff", "--", "--help", "b.png"])).unwrap_err();
+        assert!(missing.message.contains("--help"), "{missing}");
     }
 
     #[test]
@@ -1470,6 +1551,71 @@ mod tests {
         assert_eq!(compute_even_ticks(120, 4).unwrap(), vec![0, 40, 80, 120]);
         assert_eq!(compute_even_ticks(10, 3).unwrap(), vec![0, 5, 10]);
         assert_eq!(compute_even_ticks(2, 4).unwrap_err().code, "E-USAGE");
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn clip_check_projection_failure_keeps_sheet_and_following_pngs() {
+        use crate::{Instance, Material, Primitive};
+        use scrim_core::glam::Vec3;
+        fn overflowing(sim: &Sim) -> Result<Frame, Error> {
+            let mut frame = Frame::from_sim(sim)?;
+            frame.instances.push(Instance::new(
+                1,
+                "floor",
+                Primitive::plane(1., 1.),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+            if sim.tick() == 0 {
+                let mut inst = Instance::new(
+                    2,
+                    "wide",
+                    Primitive::cube(2., 2., 2.),
+                    Vec3::ZERO,
+                    Material::default(),
+                );
+                inst.scale.x = f32::MAX;
+                inst.cast_shadow = false;
+                frame.instances.push(inst);
+            }
+            Ok(frame)
+        }
+        let tmp = TempDir::new("projection");
+        let sc = write_test_scenario(tmp.path(), "sc.toml");
+        let sheet = tmp.path().join("result.png");
+        let frames = tmp.path().join("frames");
+        let backend = if cfg!(target_os = "macos") {
+            "auto"
+        } else {
+            "software"
+        };
+        let err = run_clip(
+            &mut Host::new(&TEST_GAME),
+            &s(&[
+                sc.to_str().unwrap(),
+                "--at",
+                "0,1",
+                "--width",
+                "64",
+                "--height",
+                "64",
+                "--backend",
+                backend,
+                "--frames-dir",
+                frames.to_str().unwrap(),
+                "--out",
+                sheet.to_str().unwrap(),
+                "--check",
+                "not_blank",
+            ]),
+            overflowing,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("world_aabb overflowed"), "{err}");
+        assert!(sheet.is_file());
+        assert!(frames.join("frame_001_t000001.png").is_file());
     }
 
     #[cfg(feature = "gpu")]
