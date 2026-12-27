@@ -33,6 +33,8 @@ struct InstanceGpu {
     pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex
     surface_sss: vec4<f32>,  // x = sss_strength, y = sss_curvature, z = micro_detail_scale, w = micro_detail_strength
     surface_fuzz: vec4<f32>, // xyz = fuzz_color (linear), w = fuzz_strength
+    contact_shading: vec4<f32>,     // x = blanch_intensity, y = shear_norm, z = crease_darkening, w = motion_fold_slope
+    contact_shading_ext: vec4<f32>, // x = contact_ao_weight, y = tension_norm, z = subcutaneous_contrast, w = fold_frequency
 }
 
 @group(0) @binding(0)
@@ -559,9 +561,82 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
     albedo = albedo * micro_cavity;
 
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let sss_strength = inst.surface_sss.x;
+    var sss_strength = inst.surface_sss.x;
     let sss_curvature = inst.surface_sss.y;
+
+    // Optional Layer 4 contact-driven skin shading (M8.3b-A): capillary blanching,
+    // crease/contact AO darkening, subcutaneous tension contrast, and motion_fold_slope relief.
+    // Strictly gated off at default zero parameters so non-contact renders stay bit-identical.
+    let cs = inst.contact_shading;
+    let cs_ext = inst.contact_shading_ext;
+    let cs_active = (cs.x + cs.y + cs.z + cs.w + cs_ext.x + cs_ext.y + cs_ext.z) > 0.0;
+    if cs_active {
+        let blanch = clamp(cs.x, 0.0, 1.0);
+        let shear = clamp(cs.y, 0.0, 1.0);
+        let crease = clamp(cs.z, 0.0, 1.0);
+        let fold_w = clamp(cs.w, 0.0, 1.0);
+        let ao_w = clamp(cs_ext.x, 0.0, 1.0);
+        let tension = clamp(cs_ext.y, 0.0, 1.0);
+        let sub_contrast = clamp(cs_ext.z, 0.0, 1.0);
+        let fold_freq = max(cs_ext.w, 1e-3);
+
+        // Capillary blood-blanching: shift pressed skin toward pale ivory and attenuate red SSS.
+        if blanch > 0.0 {
+            let pale = clamp(
+                albedo * vec3<f32>(1.12, 1.18, 1.22) + vec3<f32>(0.08, 0.10, 0.12),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            albedo = mix(albedo, pale, blanch * 0.55);
+            sss_strength = sss_strength * (1.0 - 0.65 * blanch);
+        }
+
+        // Localized skin-crease and contact-footprint cavity darkening.
+        let contact_cavity = clamp(1.0 - 0.35 * crease - 0.25 * ao_w, 0.35, 1.0);
+        albedo = albedo * contact_cavity;
+
+        // Subcutaneous tendon tension lift & micro-tightening / shear roughness modulation.
+        if tension > 0.0 {
+            let taut = clamp(albedo * 1.08 + vec3<f32>(0.02), vec3<f32>(0.0), vec3<f32>(1.0));
+            albedo = mix(albedo, taut, tension * 0.20);
+        }
+        roughness = clamp(
+            roughness * (1.0 - 0.18 * sub_contrast) + 0.08 * shear,
+            0.04,
+            1.0,
+        );
+
+        // Wire existing footprint-AA motion_fold_slope relief via seamless world-space triplanar
+        // coordinates with far-distance footprint fade to prevent distant high-frequency aliasing.
+        if fold_w > 0.0 {
+            let fp = footprint * fold_freq;
+            let fold_fade = clamp(1.0 - smoothstep(0.25, 1.5, fp), 0.0, 1.0);
+            if fold_fade > 0.001 {
+                let aw = abs(geo_n);
+                let w2 = aw * aw;
+                let w4 = w2 * w2;
+                let tri_w = w4 / max(w4.x + w4.y + w4.z, 1e-6);
+                let p_sc = in.world_pos * fold_freq;
+                let depth = 0.35 * fold_w * fold_fade;
+                let sx = motion_fold_slope(fract(p_sc.zy) - vec2<f32>(0.5), 0.42, 0.12, depth, fp);
+                let sy = motion_fold_slope(fract(p_sc.xz) - vec2<f32>(0.5), 0.42, 0.12, depth, fp);
+                let sz = motion_fold_slope(fract(p_sc.xy) - vec2<f32>(0.5), 0.42, 0.12, depth, fp);
+                let sign_x = select(-1.0, 1.0, geo_n.x >= 0.0);
+                let sign_y = select(-1.0, 1.0, geo_n.y >= 0.0);
+                let sign_z = select(-1.0, 1.0, geo_n.z >= 0.0);
+                let fold_world =
+                    vec3<f32>(0.0, sx.y, -sx.x * sign_x) * tri_w.x
+                    + vec3<f32>(sy.x * sign_y, 0.0, sy.y) * tri_w.y
+                    + vec3<f32>(sz.x * sign_z, sz.y, 0.0) * tri_w.z;
+                let fold_tan = fold_world - n * dot(fold_world, n);
+                let n_fold = n + fold_tan;
+                let nf_len = length(n_fold);
+                n = select(n, n_fold / max(nf_len, 1e-6), nf_len > 1e-6);
+            }
+        }
+    }
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS)
     let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;

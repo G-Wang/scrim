@@ -33,6 +33,8 @@ struct InstanceGpu {
     pbr_ext: vec4<f32>, // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex
     surface_sss: vec4<f32>,
     surface_fuzz: vec4<f32>,
+    contact_shading: vec4<f32>,
+    contact_shading_ext: vec4<f32>,
 }
 
 @group(0) @binding(0)

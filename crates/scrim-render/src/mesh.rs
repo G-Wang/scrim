@@ -19,7 +19,9 @@ pub use loft::{
 };
 pub mod skin;
 pub use skin::{
-    MAX_SKIN_BONES, SkinInfluence, compress_best_four, skin_vertices_into,
+    CapsuleCreasePair, MAX_SKIN_BONES, MAX_TIER_A_CREASE_PAIRS, MAX_TIER_A_MUSCLES,
+    MAX_TIER_A_SOFT_PADS, MuscleBellyDeformSpec, SkinInfluence, SoftPadDeformSpec,
+    TierADeformParams, compress_best_four, skin_vertices_dqs_into, skin_vertices_into,
     validate_skin_influences, validate_skin_palette,
 };
 
