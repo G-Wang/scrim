@@ -237,8 +237,10 @@ impl Renderer {
     /// Uses a device and queue acquired together by the host, e.g. from a surface-compatible
     /// adapter. The host owns surface acquisition, configuration and presentation.
     /// Choose RGBA8 or BGRA8 Unorm, either linear or sRGB. The configuration's size
-    /// governs [`render`](Self::render) only. Its backend preference is ignored.
-    /// Use at least downlevel limits with one storage binding in both shader stages.
+    /// governs [`render`](Self::render) only. The shadow size applies to both draw paths.
+    /// The backend preference is ignored. Only native core exposes cross-device queue checks.
+    /// Use downlevel limits with one storage binding in both shader stages. Smaller instance
+    /// buffers are allowed. Frames must fit the device's storage binding size.
     /// Supply `AdapterSummary::from(device.adapter_info())` for the selected device.
     /// Opaque colors use a single sRGB conversion. Translucency blends in linear light
     /// on sRGB targets and in encoded space on Unorm, as in existing captures.
@@ -255,7 +257,7 @@ impl Renderer {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
         ) {
             return Err(render_err(format!(
-                "unsupported render target format {target_format:?}"
+                "unsupported render target format {target_format:?}, expected Rgba8Unorm, Bgra8Unorm, Rgba8UnormSrgb or Bgra8UnormSrgb"
             )));
         }
         let info = device.adapter_info();
@@ -270,23 +272,26 @@ impl Renderer {
             return Err(render_err("queue belongs to another device"));
         }
         let limits = device.limits();
-        let mut missing = None;
-        required_limits(&limits).check_limits_with_fail_fn(
-            &limits,
-            true,
-            |field, required, allowed| {
-                missing = Some(render_err(format!(
-                    "insufficient device limit {field}: need {required}, got {allowed}"
-                )));
-            },
-        );
-        if let Some(error) = missing {
-            return Err(error);
+        let mut missing = Vec::new();
+        // The device may intentionally restrict the storage binding to a small
+        // number of instances. Even an empty draw needs space for one entry.
+        let required = wgpu::Limits {
+            max_storage_buffer_binding_size: size_of::<InstanceGpu>() as u64,
+            ..required_limits(&limits)
+        };
+        required.check_limits_with_fail_fn(&limits, false, |field, required, allowed| {
+            missing.push(format!("{field}: need {required}, got {allowed}"));
+        });
+        if !missing.is_empty() {
+            return Err(render_err(format!(
+                "insufficient device limits: {}",
+                missing.join(", ")
+            )));
         }
         let max_tex = limits.max_texture_dimension_2d;
         if cfg.width > max_tex || cfg.height > max_tex || cfg.shadow_size > max_tex {
             return Err(render_err(format!(
-                "render dimensions {}x{} / shadow {} exceed adapter limit max_texture_dimension_2d={max_tex}",
+                "render dimensions {}x{} / shadow {} exceed device limit max_texture_dimension_2d={max_tex}",
                 cfg.width, cfg.height, cfg.shadow_size
             )));
         }
@@ -653,7 +658,9 @@ impl Renderer {
     ///
     /// Pass the default view of a single-layer, single-mip, single-sample 2D render
     /// attachment from the same device, in the renderer's original target format.
-    /// Reinterpreted formats, restricted view usages and transient views are unsupported.
+    /// Reinterpreted formats, dimension overrides (e.g. `D2Array`), restricted view
+    /// usages and transient views are unsupported. The texture metadata does not
+    /// expose view overrides, so use a default view.
     /// The host must keep the target live through submission. Only the native core
     /// backend exposes the owning device for cross-device validation.
     pub fn render_to_view(
@@ -669,6 +676,12 @@ impl Renderer {
             ..self.cfg
         };
         cfg.validate()?;
+        let max_tex = self.device.limits().max_texture_dimension_2d;
+        if width > max_tex || height > max_tex {
+            return Err(render_err(format!(
+                "target {width}x{height} exceeds device limit max_texture_dimension_2d={max_tex}"
+            )));
+        }
         #[cfg(not(target_family = "wasm"))]
         if let (Some(d), Some(view)) = (self.device.as_core(), target.as_core())
             && view.same_device(&d).is_err()
@@ -689,10 +702,11 @@ impl Renderer {
                 .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
         {
             return Err(render_err(format!(
-                "expected a single-sample 2D render attachment of size {width}x{height} and format {:?}, got {:?}x{:?} {:?}, {} samples, {} mip(s), {} layer(s), usage {:?}",
+                "expected a single-sample, single-mip, single-layer 2D non-transient RENDER_ATTACHMENT of size {width}x{height} and format {:?}, got {}x{} {:?} {:?}, {} samples, {} mip(s), {} layer(s), usage {:?}",
                 self.target_format,
                 tex.width(),
                 tex.height(),
+                tex.dimension(),
                 tex.format(),
                 tex.sample_count(),
                 tex.mip_level_count(),
@@ -700,7 +714,7 @@ impl Renderer {
                 tex.usage()
             )));
         }
-        let encoder = self.encode_frame(frame, target, cfg)?;
+        let encoder = self.encode_frame(frame, Some(target), cfg)?;
         self.queue.submit([encoder.finish()]);
         Ok(())
     }
@@ -708,7 +722,7 @@ impl Renderer {
     fn encode_frame(
         &mut self,
         frame: &Frame,
-        target: &wgpu::TextureView,
+        target: Option<&wgpu::TextureView>,
         cfg: RenderConfig,
     ) -> Result<wgpu::CommandEncoder, Error> {
         frame.validate()?;
@@ -718,22 +732,12 @@ impl Renderer {
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let mut uniforms = build_frame_uniforms(frame, cfg, light_vp);
         uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
-        let depth = self.depth_view.texture();
-        if depth.width() != cfg.width || depth.height() != cfg.height {
-            self.depth_view = make_depth(&self.device, cfg);
-        }
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        // Evict stale primitive cache entries only when full AND this frame needs a new primitive.
-        if self.primitive_cache.len() >= MAX_CACHED_PRIMITIVES {
-            let has_miss = frame.instances.iter().any(|inst| {
-                !matches!(inst.mesh, Primitive::Custom(_))
-                    && !self.primitive_cache.contains_key(&inst.mesh.cache_key())
-            });
-            if has_miss {
-                self.primitive_cache.clear();
-            }
+        let storage_bytes = frame.instances.len().max(1) * size_of::<InstanceGpu>();
+        let max_storage = self.device.limits().max_storage_buffer_binding_size;
+        if storage_bytes as u64 > max_storage {
+            return Err(render_err(format!(
+                "instance storage buffer ({storage_bytes} bytes) exceeds device limit max_storage_buffer_binding_size={max_storage}"
+            )));
         }
 
         // Upload ONLY custom meshes actually referenced by at least one instance,
@@ -747,8 +751,7 @@ impl Renderer {
             })
             .collect();
         let mut custom_bytes_total = 0u64;
-        let mut custom_gpu: BTreeMap<String, GpuMesh> = BTreeMap::new();
-        for name in referenced_custom {
+        for &name in &referenced_custom {
             let mesh = frame
                 .custom_meshes
                 .get(name)
@@ -764,11 +767,16 @@ impl Renderer {
                     "referenced custom meshes ({custom_bytes_total} bytes) exceed per-frame budget {MAX_CUSTOM_MESH_FRAME_BYTES} bytes"
                 )));
             }
+        }
+        let mut custom_gpu = BTreeMap::new();
+        for name in referenced_custom {
+            let mesh = &frame.custom_meshes[name];
             custom_gpu.insert(name.to_string(), upload_mesh(&self.device, name, mesh)?);
         }
 
-        // Ephemeral procedural meshes for frames exceeding MAX_CACHED_PRIMITIVES distinct primitives.
-        let mut ephemeral_prims: BTreeMap<String, GpuMesh> = BTreeMap::new();
+        // Stage misses locally. A rejected draw must not evict the previous
+        // frame's resources, resize its depth attachment or submit uniform writes.
+        let mut pending = BTreeMap::new();
         let mut instance_gpu: Vec<InstanceGpu> = Vec::with_capacity(frame.instances.len().max(1));
         struct DrawItem {
             idx: u32,
@@ -783,17 +791,11 @@ impl Renderer {
         for (idx, inst) in frame.instances.iter().enumerate() {
             let key = inst.mesh.cache_key();
             let is_custom = matches!(inst.mesh, Primitive::Custom(_));
-            if !is_custom
-                && !self.primitive_cache.contains_key(&key)
-                && !ephemeral_prims.contains_key(&key)
+            if !is_custom && !self.primitive_cache.contains_key(&key) && !pending.contains_key(&key)
             {
                 let mesh = generate_primitive(&inst.mesh)?;
                 let gpu = upload_mesh(&self.device, &key, &mesh)?;
-                if self.primitive_cache.len() < MAX_CACHED_PRIMITIVES {
-                    self.primitive_cache.insert(key.clone(), gpu);
-                } else {
-                    ephemeral_prims.insert(key.clone(), gpu);
-                }
+                pending.insert(key.clone(), gpu);
             }
             let translucent = inst.material.albedo[3] < 1.0;
             let to_inst = inst.position - frame.camera.eye;
@@ -833,13 +835,30 @@ impl Renderer {
         }
 
         let inst_bytes = bytemuck::cast_slice(&instance_gpu);
-        let max_storage = self.device.limits().max_storage_buffer_binding_size as usize;
-        if inst_bytes.len() > max_storage {
-            return Err(render_err(format!(
-                "instance storage buffer ({} bytes) exceeds adapter limit max_storage_buffer_binding_size={max_storage}",
-                inst_bytes.len()
-            )));
+        debug_assert_eq!(inst_bytes.len(), storage_bytes);
+        // All fallible preparation passed. Under pressure retain this frame's hits,
+        // promote staged misses and draw excess primitives from the temporary map.
+        if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
+            let live: BTreeSet<&str> = draw_items
+                .iter()
+                .filter(|d| !d.is_custom)
+                .map(|d| d.key.as_str())
+                .collect();
+            self.primitive_cache
+                .retain(|key, _| live.contains(key.as_str()));
         }
+        while self.primitive_cache.len() < MAX_CACHED_PRIMITIVES {
+            let Some((key, mesh)) = pending.pop_first() else {
+                break;
+            };
+            self.primitive_cache.insert(key, mesh);
+        }
+        let depth = self.depth_view.texture();
+        if depth.width() != cfg.width || depth.height() != cfg.height {
+            self.depth_view = make_depth(&self.device, cfg);
+        }
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-instances-buf"),
             size: inst_bytes.len() as u64,
@@ -869,7 +888,7 @@ impl Renderer {
             } else {
                 self.primitive_cache
                     .get(&item.key)
-                    .or_else(|| ephemeral_prims.get(&item.key))
+                    .or_else(|| pending.get(&item.key))
             }
         };
 
@@ -917,7 +936,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: self.label_passes.then_some("scrim-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: target.unwrap_or(&self.color_view),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -986,7 +1005,7 @@ impl Renderer {
     /// Render at the configured capture size and read back tightly-packed 8-bit
     /// sRGB RGBA pixels, even when presenting to a BGRA surface at another size.
     pub fn render(&mut self, frame: &Frame) -> Result<RenderedImage, Error> {
-        let encoder = self.encode_frame(frame, &self.color_view.clone(), self.cfg)?;
+        let encoder = self.encode_frame(frame, None, self.cfg)?;
         self.readback(encoder, &self.color_tex)
     }
 

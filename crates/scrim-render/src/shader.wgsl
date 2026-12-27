@@ -1,6 +1,6 @@
 // Clean-room Scrim PBR/Lit + 3x3 PCF Shadow + Sky Backdrop + Fog shader (WGSL).
 // Renders linear HDR lighting, applies ACES-like filmic tonemapping, and encodes
-// exact sRGB into an Rgba8Unorm offscreen render target.
+// sRGB once, in WGSL for Unorm targets or by the attachment for sRGB targets.
 
 struct PointLightGpu {
     pos_range: vec4<f32>,       // xyz = world pos, w = range (> 0)
