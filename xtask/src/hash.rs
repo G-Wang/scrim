@@ -549,6 +549,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::dqs_skinning_and_contact_shading_hash".to_string(),
         case_m8_dqs_skinning_and_contact_shading_hash(),
     );
+    cases.insert(
+        "m8::soft_tissue_fem_hash".to_string(),
+        case_m8_soft_tissue_fem_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -5491,6 +5495,192 @@ fn case_m8_dqs_skinning_and_contact_shading_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_soft_tissue_fem_hash() -> u64 {
+    use scrim_math::sdf::{SdfNode, SdfPrimitive};
+    use scrim_physics::{
+        SoftTissueMaterial, SoftTissueSolveConfig, SoftTissueSolverKind, TetMesh, TetPinConstraint,
+        TetPinKind, apply_barycentric_delta, bind_vertices_to_tet_mesh, signed_svd_3x3,
+        snh_energy_and_pk1, snh_hessian_eigensystem, solve_soft_tissue_quasistatic,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Signed SVD + SNH constitutive energy/PK1 + analytic 9x9 eigensystem at inverted J < 0.
+    let f_inv = [
+        [1.02, 0.18, -0.12],
+        [0.07, 0.93, 0.21],
+        [-0.06, 0.14, -0.31],
+    ];
+    let (u, s, v) = signed_svd_3x3(f_inv);
+    for m in [u, v] {
+        for col in m {
+            for val in col {
+                h.write_f64(val);
+            }
+        }
+    }
+    for val in s {
+        h.write_f64(val);
+    }
+
+    let mat45 = SoftTissueMaterial {
+        youngs_modulus_pa: 60_000.0,
+        poisson_ratio: 0.45,
+        contact_stiffness: 250_000.0,
+        ..Default::default()
+    };
+    let (mu, lambda, _) = mat45.lame_parameters().unwrap();
+    let (psi, pk1, j_det) = snh_energy_and_pk1(f_inv, mu, lambda);
+    h.write_f64(psi);
+    h.write_f64(j_det);
+    for col in pk1 {
+        for val in col {
+            h.write_f64(val);
+        }
+    }
+    let eig = snh_hessian_eigensystem(f_inv, mu, lambda);
+    for ev in eig.eigenvalues {
+        h.write_f64(ev);
+    }
+
+    // 2. 3x2x3 Kuhn soft-pad cage under spherical SDF indentation (L-BFGS nu=0.45).
+    let pad = TetMesh::box_grid(
+        Vec3::new(-0.02, 0.0, -0.02),
+        Vec3::new(0.02, 0.015, 0.02),
+        3,
+        2,
+        3,
+    )
+    .unwrap();
+    let mut pins = Vec::new();
+    for (vi, &p) in pad.rest_positions().iter().enumerate() {
+        if p.y >= 0.015 - 1.0e-5 {
+            pins.push(TetPinConstraint {
+                vertex: vi as u32,
+                target: p,
+                kind: TetPinKind::Hard,
+            });
+        }
+    }
+    let sphere_sdf = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.015 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.0, -0.011, 0.0],
+    };
+
+    let rep_lbfgs = solve_soft_tissue_quasistatic(
+        &pad,
+        pad.rest_positions(),
+        &pins,
+        Some(&sphere_sdf),
+        mat45,
+        SoftTissueSolveConfig {
+            solver: SoftTissueSolverKind::LbfgsArmijo {
+                memory: 6,
+                max_iters: 40,
+                max_backtrack: 8,
+            },
+            grad_tol: 1.0e-4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.write_u64(rep_lbfgs.iterations as u64);
+    h.write_u64(rep_lbfgs.inverted_tets as u64);
+    h.write_f64(rep_lbfgs.final_energy);
+    h.write_f64(rep_lbfgs.min_det_f);
+    h.write_f64(rep_lbfgs.total_deformed_volume);
+    for p in &rep_lbfgs.positions {
+        h.write_f32(p.x);
+        h.write_f32(p.y);
+        h.write_f32(p.z);
+    }
+
+    // 3. Projected Newton + PCG at near-incompressible nu=0.48 with lagged Coulomb friction + tether + gravity.
+    let plane_sdf = SdfNode::Primitive(SdfPrimitive::Plane {
+        normal: [0.0, 1.0, 0.0],
+        offset: 0.002,
+    });
+    let sheared_pins: Vec<TetPinConstraint> = pins
+        .iter()
+        .enumerate()
+        .map(|(k, pin)| TetPinConstraint {
+            vertex: pin.vertex,
+            target: pin.target + Vec3::new(0.0025, 0.0, 0.0),
+            kind: if k % 3 == 0 {
+                TetPinKind::Tether {
+                    stiffness: 25_000.0,
+                }
+            } else {
+                TetPinKind::Hard
+            },
+        })
+        .collect();
+    let rep_pn = solve_soft_tissue_quasistatic(
+        &pad,
+        pad.rest_positions(),
+        &sheared_pins,
+        Some(&plane_sdf),
+        SoftTissueMaterial {
+            poisson_ratio: 0.48,
+            contact_friction: 0.6,
+            ..mat45
+        },
+        SoftTissueSolveConfig {
+            solver: SoftTissueSolverKind::ProjectedNewtonPcg {
+                max_newton: 8,
+                pcg_iters: 32,
+                max_backtrack: 8,
+            },
+            grad_tol: 1.0e-4,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.write_u64(rep_pn.iterations as u64);
+    h.write_u64(rep_pn.pcg_total_iters as u64);
+    h.write_f64(rep_pn.final_energy);
+    h.write_f64(rep_pn.total_deformed_volume);
+    for p in &rep_pn.positions {
+        h.write_f32(p.x);
+        h.write_f32(p.y);
+        h.write_f32(p.z);
+    }
+
+    // 4. Barycentric binding (interior + exterior) and delta transfer.
+    let surface_rest = [
+        Vec3::new(0.0, 0.001, 0.0),
+        Vec3::new(0.0, -0.0008, 0.0),
+        Vec3::new(0.018, 0.004, -0.012),
+    ];
+    let binds = bind_vertices_to_tet_mesh(&pad, &surface_rest).unwrap();
+    for b in &binds {
+        h.write_u64(b.tet_index as u64);
+        for w in b.weights {
+            h.write_f32(w);
+        }
+        h.write_f32(b.exterior_distance);
+    }
+    let mut out_surface = [Vec3::ZERO; 3];
+    apply_barycentric_delta(
+        &pad,
+        &binds,
+        pad.rest_positions(),
+        &rep_pn.positions,
+        &surface_rest,
+        &mut out_surface,
+    )
+    .unwrap();
+    for p in &out_surface {
+        h.write_f32(p.x);
+        h.write_f32(p.y);
+        h.write_f32(p.z);
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -5792,7 +5982,11 @@ mod tests {
                 .get("m8::dqs_skinning_and_contact_shading_hash"),
             Some(&0xaf4d_61a6_199f_4c65)
         );
-        assert_eq!(report.aggregate_hash, 0xd4d9_9be9_8754_c909);
+        assert_eq!(
+            report.cases.get("m8::soft_tissue_fem_hash"),
+            Some(&0xce3a_7c9f_99b2_c165)
+        );
+        assert_eq!(report.aggregate_hash, 0xdfcc_c70d_e312_0471);
     }
 
     #[test]
