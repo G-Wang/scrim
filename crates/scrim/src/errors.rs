@@ -25,6 +25,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Invalid declarative TOML scene/prefab schema, extends cycle/depth/symlink violation, duplicate/dangling symbolic entity ref, or Parent cycle",
     ),
     (
+        "E-CONTROL",
+        "Live control protocol (TCP JSON-RPC / MCP / ctl / attach) bind, framing, method, or snapshot slot error",
+    ),
+    (
         "E-RUNNER",
         "Failed to resolve, build, or execute a game's delegated runner binary",
     ),
@@ -110,6 +114,12 @@ pub fn io_err(msg: impl Into<String>) -> Error {
 #[inline]
 pub fn scenario_err(msg: impl Into<String>) -> Error {
     Error::new("E-SCENARIO", msg)
+}
+
+/// Constructs an `E-CONTROL` error.
+#[inline]
+pub fn control_err(msg: impl Into<String>) -> Error {
+    Error::new("E-CONTROL", msg)
 }
 
 /// Constructs an `E-RUNNER` error.
