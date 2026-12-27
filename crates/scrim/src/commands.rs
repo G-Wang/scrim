@@ -157,6 +157,10 @@ pub const API: &[(&str, &str)] = &[
         "Clean-room deterministic 48 kHz block audio mixer, voice governance, click-free declick tails, PCM16 WAV export, full SAUD checkpoints, and signal QA telemetry",
     ),
     (
+        "scrim_ui::{PLUGIN, UiTheme, UiTree, UiNode, UiEngine, UiStore, UiConfig, UiTelemetry, UiEvent, UiDisplayList, UiQaReport, FontAtlas, FocusDir, UiScriptOp, UiImage, encode_suid, decode_suid, rasterize_rgba8, wcag_contrast_ratio}",
+        "Clean-room deterministic UI layout, zero-alloc dirty-flag display-list pipeline, software RGBA8 rasterizer, 6-direction focus navigation, SUID checkpoints, and WCAG 2.1 QA",
+    ),
+    (
         "scrim_render::{Frame, Camera, Material, Primitive, Instance, Renderer, VisualCheck, render_verbs!}",
         "Typed Rust Render IR, headless Lavapipe/GPU PBR renderer, contact sheets, visual invariants, and clip/inspect/img-diff verbs",
     ),

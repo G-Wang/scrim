@@ -89,6 +89,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "Deterministic audio validation error: invalid AudioBank/Clip/Cue/Listener/AudioConfig/AudioEmitter/AudioListener, missing Transform, non-unit scale, unsupported sample rate, or invalid WAV/spectrogram/QA parameters",
     ),
     (
+        "E-UI",
+        "Deterministic UI validation error: invalid UiTheme/UiTree/UiNode/WidgetKind/UiConfig/viewport, asset dimension or byte budget overflow, cyclic/deep tree, invalid focus/scroll/script op, or PNG raster codec error",
+    ),
+    (
         "E-RENDER",
         "Render IR validation failure, GPU/Lavapipe adapter error, PNG codec failure, or visual check error",
     ),
