@@ -57,6 +57,24 @@ a PR is merged.
   <https://iolite-engine.com/blog_posts/minimal_agx_implementation>,
   Copyright (c) 2023 Benjamin Wrensch / IOLITE, MIT License).
 
+- **Pre-Integrated Skin SSS LUT, Grazing Fuzz, Screen-Space Indirect Bounce, Bokeh DoF, Edge-Aware Spatial AA, Luminance-Preserving Key Tint, and Footprint-Fading Triplanar Micro-Detail** (`crates/scrim-render/src/sss_lut.rs`, `crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room Rust/WGSL ports adapted from `azakhary/humanoit`
+  (<https://github.com/azakhary/humanoit>), Copyright (c) 2026 Avetis Zakharyan and
+  Humanoit contributors, MIT License. Skin diffusion profile follows E. d'Eon et al.,
+  "Advanced Techniques for Realistic Real-Time Skin Rendering" (*GPU Gems 3*, Ch. 14,
+  2007) and E. Penner, "Pre-Integrated Skin Shading" (*SIGGRAPH*, 2011); distance
+  roughness folding follows M. Toksvig (2005) and M. Olano & D. Baker (2010).
+
+- **15-Tap Golden-Angle Depth-Buffer Contact AO** (`crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room WGSL port adapted from `kevintngo/handcraft` (`preview/studio.js`,
+  <https://github.com/kevintngo/handcraft>), Copyright (c) 2026 Kevin Ngo, MIT License.
+
+- **Analytic Specular IBL `envBRDFApprox` & Deterministic TPDF Quantization Dither** (`crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room WGSL ports adapted from `gokayfem/glsl-studies` (`fn-189` and `fn-282`,
+  <https://github.com/gokayfem/glsl-studies>), Copyright (c) 2026 Gökay Aydoğan, MIT
+  License. `envBRDFApprox` follows B. Karis, "Physically Based Shading on Mobile"
+  (*SIGGRAPH Courses*, 2014).
+
 - **Segment–Segment Closest Points & 3D Separating Axis Theorem (OBB/OBB)** (`crates/scrim-physics/src/geometry.rs`):
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.

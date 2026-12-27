@@ -521,6 +521,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         case_m7_pbr_material_ir_hash(),
     );
     cases.insert("m7::post_fx_ir_hash".to_string(), case_m7_post_fx_ir_hash());
+    cases.insert(
+        "m7::sss_lut_and_postfx_quality_hash".to_string(),
+        case_m7_sss_lut_and_postfx_quality_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -2076,6 +2080,7 @@ fn case_m7_post_fx_ir_hash() -> u64 {
                 strength: 0.8,
                 depth_threshold: 0.08,
             },
+            ..PostFxConfig::default()
         };
         let ir_hex = frame.ir_hash().expect("post_fx ir_hash");
         let bytes = serde_json::to_vec(&frame).expect("post_fx serde");
@@ -2091,6 +2096,121 @@ fn case_m7_post_fx_ir_hash() -> u64 {
         h.write_u64(bytes.len() as u64);
     }
 
+    h.finish()
+}
+
+/// Exercises `scrim-render` v2 PR 4a bit-exact Penner/d'Eon skin SSS LUT baking
+/// (`build_sss_lut_rgba16f`, `eval_sss_delta`, `sss_lut_hash`), surface extensions
+/// (`sss_strength`, `sss_curvature`, `fuzz_color`, `fuzz_strength`, `micro_detail_*`),
+/// and quality Post-FX extensions (`contact_ao`, `ssgi`, `dof`, `spatial_aa`,
+/// `tint_key`, `dither`) across serde round-trip, `ir_hash()`, and `to_inspect_json`.
+fn case_m7_sss_lut_and_postfx_quality_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        ContactAoConfig, DofConfig, Frame, Instance, Material, PostFxConfig, Primitive,
+        SpatialAaConfig, SsgiConfig, TextureData, TonemapMode, build_sss_lut_rgba16f,
+        eval_sss_delta, sss_lut_hash,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Cross-architecture bit-exact Penner/d'Eon 6-Gaussian skin SSS LUT bake.
+    let lut_bytes = build_sss_lut_rgba16f();
+    let lut_digest = sss_lut_hash();
+    h.write_u64(lut_bytes.len() as u64);
+    h.write_str(&lut_digest);
+    for curv in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        for nl in [-0.5_f32, -0.1, 0.0, 0.1, 0.5, 1.0] {
+            let delta = eval_sss_delta(nl, curv);
+            for ch in delta {
+                h.write_f32(ch);
+            }
+        }
+    }
+
+    // 2. Full PR 4a surface + post-FX quality Frame IR round-trip & inspection.
+    let mut micro_rgba = Vec::with_capacity(4 * 4 * 4);
+    for i in 0..16u8 {
+        micro_rgba.extend_from_slice(&[112 + i * 2, 144 - i * 2, 224, 255]);
+    }
+    let mut frame = Frame {
+        tick: 42,
+        elapsed_s: 0.7,
+        instances: vec![
+            Instance::new(
+                1,
+                "skin_head",
+                Primitive::Sphere {
+                    radius: 0.5,
+                    segments: 24,
+                    rings: 12,
+                },
+                Vec3::new(0.0, 1.6, 0.0),
+                Material::matte(0.84, 0.66, 0.56, 0.45)
+                    .with_sss(0.9, 0.7)
+                    .with_fuzz([0.96, 0.88, 0.82], 0.35)
+                    .with_micro_detail_texture(11, 24.0, 0.65),
+            ),
+            Instance::new(
+                2,
+                "floor",
+                Primitive::plane(8.0, 8.0),
+                Vec3::ZERO,
+                Material::matte(0.45, 0.45, 0.48, 0.8),
+            ),
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            exposure: 1.1,
+            depth_fog: true,
+            contact_ao: ContactAoConfig {
+                enabled: true,
+                radius_px: 14.0,
+                world_radius: 0.9,
+                bias: 0.02,
+                strength: 1.15,
+            },
+            ssgi: SsgiConfig {
+                enabled: true,
+                radius_px: 18.0,
+                intensity: 0.35,
+                depth_falloff: 1.25,
+            },
+            dof: DofConfig {
+                enabled: true,
+                focus_dist: 3.5,
+                focus_range: 4.5,
+                max_blur_px: 5.0,
+            },
+            spatial_aa: SpatialAaConfig {
+                enabled: true,
+                strength: 0.8,
+                edge_threshold: 0.1,
+            },
+            tint_key: [1.06, 1.0, 0.94],
+            dither: true,
+            ..PostFxConfig::default()
+        },
+        ..Default::default()
+    };
+    frame
+        .textures
+        .insert(11, TextureData::from_rgba_linear(4, 4, micro_rgba).unwrap());
+
+    let ir_hex = frame.ir_hash().expect("pr4a ir_hash");
+    let wire = serde_json::to_vec(&frame).expect("pr4a serde");
+    let round: Frame = serde_json::from_slice(&wire).expect("pr4a round-trip");
+    assert_eq!(round, frame);
+    assert_eq!(round.ir_hash().expect("pr4a round ir_hash"), ir_hex);
+
+    let inspect = frame.to_inspect_json(160, 90).expect("pr4a inspect");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+    assert_eq!(inspect["post_fx"]["dither"], true);
+    assert_eq!(inspect["post_fx"]["contact_ao"]["enabled"], true);
+
+    h.write_str(&ir_hex);
+    h.write_u64(wire.len() as u64);
     h.finish()
 }
 
@@ -3782,7 +3902,11 @@ mod tests {
             report.cases.get("m7::post_fx_ir_hash"),
             Some(&0xc706_cfda_0341_8e2a)
         );
-        assert_eq!(report.aggregate_hash, 0xfe4f_4e34_f773_12ac);
+        assert_eq!(
+            report.cases.get("m7::sss_lut_and_postfx_quality_hash"),
+            Some(&0xd8f0_79d2_17a5_929e)
+        );
+        assert_eq!(report.aggregate_hash, 0x73de_e136_947e_7770);
     }
 
     #[test]

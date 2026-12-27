@@ -617,7 +617,7 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
             ),
         ));
         fresh.render(&cs_f).unwrap();
-        assert!(fresh.textures.has_group([Some(77), None, None, None]));
+        assert!(fresh.textures.has_group([Some(77), None, None, None, None]));
         assert_eq!(
             fresh.textures.image_color_space(77),
             Some(TextureColorSpace::Srgb)
@@ -630,9 +630,9 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
         cs_f.instances[0].material =
             Material::matte(0.8, 0.8, 0.8, 0.85).with_normal_texture(77, 1.0);
         let after_flip = fresh.render(&cs_f).unwrap();
-        // Old [Some(77), None, None, None] tuple MUST have been purged; count stays 1!
-        assert!(!fresh.textures.has_group([Some(77), None, None, None]));
-        assert!(fresh.textures.has_group([None, Some(77), None, None]));
+        // Old [Some(77), None, None, None, None] tuple MUST have been purged; count stays 1!
+        assert!(!fresh.textures.has_group([Some(77), None, None, None, None]));
+        assert!(fresh.textures.has_group([None, Some(77), None, None, None]));
         assert_eq!(
             fresh.textures.image_color_space(77),
             Some(TextureColorSpace::Linear)
@@ -650,8 +650,8 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
             "Srgb->Linear replacement must sample as Rgba8Unorm, not stale Rgba8UnormSrgb"
         );
 
-        // 5b. Slot-1 invalidation: replacing key B invalidates [Some(A), Some(B), None, None]
-        //     without touching [Some(A), None, None, None].
+        // 5b. Slot-1 invalidation: replacing key B invalidates [Some(A), Some(B), None, None, None]
+        //     without touching [Some(A), None, None, None, None].
         let mut tc = texture::TextureCache::new(&r.device, &r.queue);
         let mut sf = Frame::default();
         sf.textures.insert(
@@ -685,8 +685,8 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
             &sf.instances,
             MAX_TEXTURE_CACHE_BYTES,
         );
-        let a_only_bg = tc.group([Some(1), None, None, None]).clone();
-        let a_and_b_bg = tc.group([Some(1), Some(2), None, None]).clone();
+        let a_only_bg = tc.group([Some(1), None, None, None, None]).clone();
+        let a_and_b_bg = tc.group([Some(1), Some(2), None, None, None]).clone();
         // Replace key 2 (slot 1) with different pixels.
         sf.textures.insert(
             2,
@@ -699,8 +699,8 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
             &sf.instances,
             MAX_TEXTURE_CACHE_BYTES,
         );
-        assert_eq!(tc.group([Some(1), None, None, None]), &a_only_bg);
-        assert_ne!(tc.group([Some(1), Some(2), None, None]), &a_and_b_bg);
+        assert_eq!(tc.group([Some(1), None, None, None, None]), &a_only_bg);
+        assert_ne!(tc.group([Some(1), Some(2), None, None, None]), &a_and_b_bg);
 
         // 5c. MAX_CACHED_GROUPS (512) LRU cap + shrink-back after a >512-tuple frame.
         let mut gc = texture::TextureCache::new(&r.device, &r.queue);
@@ -759,10 +759,10 @@ fn run_pbr_suite(r: &mut Renderer, pref: BackendPref) {
             MAX_TEXTURE_CACHE_BYTES,
         );
         assert_eq!(gc.cached_group_count(), texture::MAX_CACHED_GROUPS);
-        assert!(gc.has_group([Some(23), Some(100), None, None]));
-        assert!(!gc.has_group([Some(0), Some(100), None, None]));
-        assert!(!gc.has_group([Some(0), Some(108), None, None]));
-        assert!(gc.has_group([Some(0), Some(109), None, None]));
+        assert!(gc.has_group([Some(23), Some(100), None, None, None]));
+        assert!(!gc.has_group([Some(0), Some(100), None, None, None]));
+        assert!(!gc.has_group([Some(0), Some(108), None, None, None]));
+        assert!(gc.has_group([Some(0), Some(109), None, None, None]));
 
         // 5d. MultiviewCapture with isolate: true excludes unselected texture uploads,
         //     shares 1 shadow pass across views, and exercises the cutout shadow pass cleanly.
