@@ -1149,3 +1149,118 @@ fn mixed_static_and_skinned_instances_sharing_custom_mesh_and_isolated_multiview
         "isolated MultiviewCapture of skinned instance must match standalone render bit-for-bit"
     );
 }
+
+#[test]
+fn prepared_frame_shares_pose_bounds_across_all_consumers() {
+    let (mesh, influences) = build_sleeve_mesh(0, 1);
+    let mut frame = build_sleeve_scene(
+        mesh,
+        Some(influences),
+        Some(bent_scaled_palette()),
+        Material::default(),
+        PostFxConfig::default(),
+    );
+    frame.skin_palettes.insert(
+        8,
+        SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array(); 2]).unwrap(),
+    );
+    // 6 copies of one mesh, two palettes plus the bind pose. Do not
+    // confuse the bounds of the two palettes, their transforms or IDs.
+    frame.instances[0].position.x = -1.;
+    for (i, key) in [Some(8), None, Some(7), Some(8), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut inst = frame.instances[0].clone();
+        inst.id = 3 + i as u64;
+        inst.skin_palette = key;
+        inst.position.x += (i + 1) as f32 * 0.5;
+        frame.instances.push(inst);
+    }
+
+    let (device, queue, mut renderer) = restricted_downlevel_renderer(160, 120, None);
+    let expected = renderer.render(&frame).unwrap();
+    let (tex, view) = make_host_target(&device, 160, 120);
+    let hash = frame.ir_hash().unwrap();
+    let bounds = frame.scene_aabb().unwrap();
+    let projected = frame.project_instances(160, 120).unwrap();
+    let inspect = frame.to_inspect_json(160, 120).unwrap();
+    for (instance, projection) in frame.instances.iter().zip(&projected) {
+        assert_eq!(
+            projection.world_aabb,
+            frame.instance_world_aabb(instance).unwrap()
+        );
+    }
+    let stream = &frame.skin_influences["sleeve"];
+    let mut walks = 0;
+    let (prepared, image) = stream.count_walks(&mut walks, || {
+        let prepared = PreparedFrame::prepare(&frame).unwrap();
+        assert!(std::ptr::eq(prepared.frame(), &frame));
+        assert_eq!(prepared.ir_hash(), hash);
+        assert_eq!(prepared.scene_aabb().unwrap(), bounds);
+        assert_eq!(prepared.project_instances(160, 120).unwrap(), projected);
+        assert_eq!(prepared.to_inspect_json(160, 120).unwrap(), inspect);
+        let image = renderer.render_prepared(&prepared).unwrap();
+        assert_eq!(max_channel_diff(&expected, &image), 0);
+        renderer
+            .render_to_view_prepared(&prepared, &view, 160, 120)
+            .unwrap();
+        let live = readback_host_target(&device, &queue, &tex, 160, 120);
+        assert_eq!(max_channel_diff(&expected, &live), 0);
+        assert!(
+            renderer
+                .render_to_view_prepared(&prepared, &view, 161, 120)
+                .is_err()
+        );
+        (prepared, image)
+    });
+    assert_eq!(walks, 2);
+
+    let mut capture = MultiviewCapture::new(MultiviewConfig {
+        selection: InstanceSelection::Ids(vec![1, 3]),
+        isolate: true,
+        views: ["left", "right"]
+            .into_iter()
+            .map(|label| ViewSpec {
+                name: label.into(),
+                camera: ViewCamera::Absolute(Camera {
+                    eye: Vec3::new(if label == "left" { -1.2 } else { 1.2 }, 2.2, 4.2),
+                    ..frame.camera.clone()
+                }),
+            })
+            .collect(),
+        max_ticks: 1,
+        width: 160,
+        height: 120,
+        cols: 2,
+        pad: 0,
+    })
+    .unwrap();
+    let mut walks = 0;
+    stream.count_walks(&mut walks, || {
+        capture.capture_frame(&mut renderer, &frame).unwrap()
+    });
+    assert_eq!(walks, 2);
+    assert_eq!(capture.finish().unwrap().images.len(), 2);
+
+    // A second frame reuses names, IDs, mesh bytes and the renderer. Only
+    // one palette's matrices change. Repeating preparation must see them.
+    let mut next = frame.clone();
+    next.skin_palettes
+        .insert(7, frame.skin_palettes[&8].clone());
+    let after = PreparedFrame::prepare(&next).unwrap();
+    let again = after.project_instances(160, 120).unwrap();
+    assert_ne!(after.ir_hash(), prepared.ir_hash());
+    for (i, inst) in next.instances.iter().enumerate() {
+        assert_eq!(
+            again[i].world_aabb != projected[i].world_aabb,
+            inst.skin_palette == Some(7)
+        );
+    }
+    let changed = renderer.render_prepared(&after).unwrap();
+    assert!(diff_pixel_count(&image, &changed, 10) > 50);
+    assert_eq!(
+        max_channel_diff(&image, &renderer.render_prepared(&prepared).unwrap()),
+        0
+    );
+}
