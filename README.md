@@ -9,7 +9,7 @@
 > *Scrim* (n.): in theater, a translucent screen that separates the visible illusion from the machinery behind it; in games, a practice run.
 
 > [!NOTE]
-> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/scene/fuzzing core, clean-room 3D physics, navmesh, skeletal animation/IK, spatial chunk-streaming, and 48 kHz deterministic audio crates, agent CLI + live loopback JSON-RPC/MCP control protocol, and headless 3D PBR visual verification stack are implemented and CI-verified on every PR. UI and render v2/browser viewer work are planned next; public APIs may change before `1.0`.
+> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/scene/fuzzing core, clean-room 3D physics, navmesh, skeletal animation/IK, spatial chunk-streaming, and 48 kHz deterministic audio crates, agent CLI + live loopback JSON-RPC/MCP control protocol, headless 3D PBR visual verification stack, and optional zero-bundler Three.js `Frame` viewer are implemented and CI-verified on every PR. UI (`scrim-ui`) and `scrim-render` v2 are planned next; public APIs may change before `1.0`.
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
@@ -92,6 +92,7 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 | [`crates/scrim-render`](crates/scrim-render) | Typed Rust Render IR, deterministic procedural meshes, headless `wgpu` PBR + 3×3 PCF shadows + analytic sky IBL, PNG/contact sheets, `VisualCheck`, `render_verbs!` | Optional `gpu` and `cli` features (CPU-only IR/inspect build supported) |
 | [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
 | [`examples/outside`](examples/outside) | Standalone out-of-tree Cargo workspace (`outpost-scrim`) excluded from root workspace | Proves external games build, lint, and delegate cleanly |
+| [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, bit-exact `InputRecord` replay parity |
 | [`xtask`](xtask) | Unified workspace gate (`verify`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + cross-arch canonical digest diffing |
 
 ## Quickstart
@@ -165,7 +166,8 @@ Scrim is developed incrementally in clean, verified pull requests:
 | **M6a** | `scrim-audio`: clean-room 48 kHz / 256-sample zero-alloc block mixer, voice governance, click-free declick tails, WAV export, `SAUD` checkpoints, ITU-R BS.1770-4 LUFS/signal QA | DSP/zero-alloc/WAV/QA/checkpoint tests + hash-invisible `AudioCursor` + 4-way cross-OS hash gate | Done |
 | **M6b** | `scrim-ui`: clean-room deterministic UI layout, dirty-flag display-list pipeline, software rasterizer, focus nav, `SUID` checkpoints, WCAG QA | Layout/zero-alloc/focus/QA/checkpoint tests + 4-way cross-OS hash gate | Planned |
 | **M7a** | Declarative TOML scenes & prefabs (`[sim] scene`, `describe scene`) and live loopback JSON-RPC / MCP stdio control (`--serve`, `--mcp`, `ctl`, `attach`) | Atomic scene validation, loopback/confinement/framing/MCP tests + 4-way cross-OS hash gate | Done |
-| **M7b+** | `scrim-render` v2 (extended PBR channels, shared linear HDR + depth post-FX, `SkinPalette` vertex skinning) and optional standalone `examples/web-three` Three.js `Frame` viewer (WASM `Sim` → `Frame`, zero core JS deps) | PBR/HDR/skinning pixel-QA gates + browser `Frame` viewer smoke | Planned |
+| **M7b** | Optional standalone `examples/web-three` lightweight Three.js `Frame` viewer (`wasm32-unknown-unknown` `Sim` → `Frame`, lossless timeline scrubber, `InputRecord` export/replay, zero core JS deps) | Zero-import WASM ABI & replay hash parity in CI + native `Sim::replay` tests | Done |
+| **M7c** | `scrim-render` v2: extended PBR channels (normal/MR/emissive/`alpha_cutoff`), shared linear HDR + depth post-FX, `SkinPalette` vertex skinning | PBR/HDR/skinning pixel-QA gates + cross-platform visual parity | Planned |
 
 ## Documentation
 
@@ -175,6 +177,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 - [`docs/GPU_WORKFLOW.md`](docs/GPU_WORKFLOW.md) — Optional warm Vast.ai GPU helper for high-resolution hardware Vulkan clips.
 - [`examples/sandbox/README.md`](examples/sandbox/README.md) — 3D courtyard sandbox and visual CLI walkthrough.
 - [`examples/outside/README.md`](examples/outside/README.md) — Standalone out-of-tree game workspace example.
+- [`examples/web-three/README.md`](examples/web-three/README.md) — Optional zero-bundler Three.js `Frame` viewer & `wasm32` bridge.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching rules, adversarial review gate, and CI checks.
 - [`SECURITY.md`](SECURITY.md) — Security boundaries and private vulnerability reporting.
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history.
