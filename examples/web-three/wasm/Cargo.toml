@@ -1,0 +1,38 @@
+[workspace]
+
+[package]
+name = "scrim-web-three-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Standalone raw wasm32-unknown-unknown cdylib bridge running deterministic Scrim Sim + Render IR extraction for the examples/web-three Three.js viewer"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scrim-core = { path = "../../../crates/scrim-core" }
+scrim-math = { path = "../../../crates/scrim-math" }
+scrim-render = { path = "../../../crates/scrim-render", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "deny"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = true

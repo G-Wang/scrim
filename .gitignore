@@ -1,5 +1,8 @@
 /target
 /examples/outside/target
+/examples/web-three/vendor/
+/examples/web-three/wasm/target
+/examples/web-three/*.wasm
 **/*.rs.bk
 /.scrim-out/
 /.scrim-denylist

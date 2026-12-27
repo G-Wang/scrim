@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scrim — Lightweight Three.js Frame Viewer</title>
+  <!--
+    Pinned Three.js v0.174.0 (MIT) ES module import map (zero bundler, zero npm in Scrim core).
+    For fully offline/airgapped use, run `bash fetch-three.sh` (which vendors three.module.min.js,
+    three.core.min.js, OrbitControls.js, and THREE_LICENSE with SHA-256 verification), swap the
+    two `imports` URLs below to `./vendor/three.module.min.js` and `./vendor/OrbitControls.js`,
+    and remove or re-key the CDN `"integrity"` entries to `./vendor/*`.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.min.js",
+      "three/addons/controls/OrbitControls.js": "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/controls/OrbitControls.js"
+    },
+    "integrity": {
+      "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.min.js": "sha256-VaUbkIwp3+a5WJ1FVtum+4cKFKEYZG8VW5aw0z4+K+o=",
+      "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.core.min.js": "sha256-W0i5rrE11TAYm0NKmD3fHZSD9nz1Lyat2oYip73TBwg=",
+      "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/controls/OrbitControls.js": "sha256-ZAiKHXsEDJgPYd6aXedNqiGyguqruFPtHVLa+mLsBBg="
+    }
+  }
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --panel: rgba(15, 21, 32, 0.92);
+      --border: #223047;
+      --text: #e6edf7;
+      --muted: #8ea0b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+    }
+    #app {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      grid-template-columns: 1fr 310px;
+      width: 100vw;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      margin-right: 6px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: #121b2b;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .pill label { color: var(--muted); }
+    .pill.match-ok { border-color: var(--ok); color: var(--ok); }
+    .pill.match-err { border-color: var(--err); color: var(--err); }
+    button, select, input[type="text"], input[type="number"] {
+      background: #141f33;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.active { background: #16324d; border-color: var(--accent); color: var(--accent); }
+    input[type="text"], input[type="number"] {
+      cursor: text;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    #viewport-wrap {
+      position: relative;
+      grid-column: 1;
+      grid-row: 2;
+      overflow: hidden;
+    }
+    #viewport {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #banner {
+      position: absolute;
+      left: 12px;
+      top: 12px;
+      max-width: 540px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(11, 15, 23, 0.88);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.45;
+      pointer-events: none;
+    }
+    #banner.hidden { display: none; }
+    aside {
+      grid-column: 2;
+      grid-row: 2;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      overflow-y: auto;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 4px 0;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    pre {
+      margin: 0;
+      padding: 8px;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 280px;
+      overflow: auto;
+    }
+    footer {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    #scrubber { flex: 1; accent-color: var(--accent); }
+    .spacer { flex: 1; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <span class="brand">SCRIM // WEB-THREE</span>
+      <span class="pill"><label>mode</label><span id="mode-val">loading…</span></span>
+      <span class="pill"><label>tick</label><span id="tick-val">0</span></span>
+      <span class="pill"><label>t</label><span id="time-val">0.000s</span></span>
+      <span class="pill" id="sim-hash-pill">
+        <label>sim</label><span id="sim-hash">—</span>
+        <button id="copy-sim-hash" title="Copy Sim::hash()">copy</button>
+      </span>
+      <span class="pill">
+        <label>ir</label><span id="ir-hash">—</span>
+        <button id="copy-ir-hash" title="Copy Frame::ir_hash()">copy</button>
+      </span>
+      <input id="expect-hash" type="text" placeholder="compare sim_hash…" size="18" />
+      <span class="spacer"></span>
+      <label>seed <input id="seed-input" type="text" inputmode="numeric" value="7" style="width:128px" /></label>
+      <button id="btn-reset-sim">New Seed</button>
+    </header>
+
+    <div id="viewport-wrap">
+      <canvas id="viewport"></canvas>
+      <div id="banner">Initializing WebAssembly Scrim simulation…</div>
+    </div>
+
+    <aside>
+      <div>
+        <div class="section-title">Camera</div>
+        <div class="btn-row">
+          <button id="cam-follow" class="active">Frame Follow</button>
+          <button id="cam-orbit">Free Orbit</button>
+          <button id="cam-reset">Reset</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Live Controls (WASD / Space / P)</div>
+        <div class="btn-row">
+          <button id="act-fwd">Hold Forward (W)</button>
+          <button id="act-left">Turn Left (A)</button>
+          <button id="act-right">Turn Right (D)</button>
+          <button id="act-boost">Boost (Space)</button>
+          <button id="cmd-pulse">Pulse Cmd (P)</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Replay &amp; Offline Frame Loader</div>
+        <div class="btn-row">
+          <button id="btn-export-rec">Export InputRecord</button>
+          <button id="btn-import-rec">Import InputRecord</button>
+          <button id="btn-load-frame">Load .frame.json / .ndjson</button>
+          <input id="file-record" type="file" accept=".json" hidden />
+          <input id="file-frame" type="file" accept=".json,.ndjson,.jsonl" hidden />
+        </div>
+        <pre id="replay-cmd">Export an InputRecord to inspect the exact native `Sim::replay` verification details.</pre>
+      </div>
+
+      <div>
+        <div class="section-title">Inspector (Click Any 3D Object)</div>
+        <pre id="inspector">Click an instance in the viewport to inspect its Render IR fields and live reflected Sim components.</pre>
+      </div>
+    </aside>
+
+    <footer>
+      <button id="btn-play">Pause</button>
+      <button id="btn-step1">Step +1</button>
+      <button id="btn-step10">Step +10</button>
+      <input id="scrubber" type="range" min="0" max="600" value="0" />
+      <span class="pill"><label>entries</label><span id="entries-val">0</span></span>
+    </footer>
+  </div>
+
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>
