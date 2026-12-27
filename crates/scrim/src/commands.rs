@@ -291,6 +291,7 @@ fn is_known_value_flag(flag: &str) -> bool {
             | "--max-mae"
             | "--min-psnr"
             | "--max-diff-fraction"
+            | "--max-contiguous-pixels"
             | "--plugin"
             | "--tick-hz"
             | "--print"
@@ -2910,4 +2911,14 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         "tick_hz": tick_hz,
         "targets": targets.len(),
     }))
+}
+
+#[cfg(test)]
+mod value_flag_tests {
+    use super::*;
+
+    #[test]
+    fn img_diff_max_contiguous_pixels_is_known_value_flag() {
+        assert!(is_known_value_flag("--max-contiguous-pixels"));
+    }
 }

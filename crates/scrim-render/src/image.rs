@@ -54,6 +54,19 @@ pub struct ImageMetrics {
     pub is_blank: bool,
 }
 
+/// Largest 8-connected cluster of pixels exceeding the diff tolerance.
+///
+/// Clean-room Rust design adapted from `worstContiguousRegion` in
+/// `georgevibing/raysynapse` (`docs/engineering/motion-review.md`, MIT License,
+/// Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRegion {
+    /// Total differing pixels in this 8-connected component (`>= 1`).
+    pub pixels: u64,
+    /// Inclusive axis-aligned bounding box `[x0, y0, x1, y1]` in pixel coordinates.
+    pub bbox: [u32; 4],
+}
+
 /// Quantitative comparison between two same-sized [`RenderedImage`] buffers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageDiff {
@@ -73,6 +86,8 @@ pub struct ImageDiff {
     pub diff_pixels: u64,
     /// Fraction of pixels (`0.0..=1.0`) exceeding the channel tolerance.
     pub diff_fraction: f64,
+    /// Largest 8-connected region of pixels exceeding the tolerance, or `None` when `diff_pixels == 0`.
+    pub largest_diff_region: Option<DiffRegion>,
 }
 
 /// One labeled tile in a [`contact_sheet`].
@@ -418,6 +433,18 @@ impl RenderedImage {
             Some(-20.0 * f64::from(dmath::log10(rmse_f32)))
         };
 
+        let largest_diff_region = if diff_pixels == 0 {
+            None
+        } else {
+            find_largest_8_connected_diff_region(
+                self.width,
+                self.height,
+                &self.rgba,
+                &other.rgba,
+                channel_tolerance,
+            )
+        };
+
         Ok(ImageDiff {
             width: self.width,
             height: self.height,
@@ -428,6 +455,7 @@ impl RenderedImage {
             psnr_db,
             diff_pixels,
             diff_fraction: (diff_pixels as f64) / (pixel_count as f64),
+            largest_diff_region,
         })
     }
 
@@ -919,5 +947,281 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         _ => [
             0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
         ],
+    }
+}
+
+/// Stack-safe iterative 8-connected component scan over pixels exceeding `channel_tolerance`.
+///
+/// Ties between equal-sized components are broken deterministically in row-major `(y, x)` order.
+fn find_largest_8_connected_diff_region(
+    width: u32,
+    height: u32,
+    rgba_a: &[u8],
+    rgba_b: &[u8],
+    channel_tolerance: u8,
+) -> Option<DiffRegion> {
+    let w = width as usize;
+    let h = height as usize;
+    let total = w.checked_mul(h)?;
+    if total == 0 {
+        return None;
+    }
+
+    // 0 = matching, 1 = unvisited differing pixel, 2 = queued/visited differing pixel.
+    let mut mask = vec![0u8; total];
+    for (idx, (a, b)) in rgba_a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_b.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if a[0].abs_diff(b[0]) > channel_tolerance
+            || a[1].abs_diff(b[1]) > channel_tolerance
+            || a[2].abs_diff(b[2]) > channel_tolerance
+            || a[3].abs_diff(b[3]) > channel_tolerance
+        {
+            mask[idx] = 1;
+        }
+    }
+
+    const NEIGHBORS: [(i32, i32); 8] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ];
+
+    let mut best: Option<DiffRegion> = None;
+    let mut queue: Vec<u32> = Vec::new();
+    let wi = width as i32;
+    let hi = height as i32;
+
+    for y in 0..h {
+        let row_base = y * w;
+        for x in 0..w {
+            let start = row_base + x;
+            if mask[start] != 1 {
+                continue;
+            }
+            mask[start] = 2;
+            queue.clear();
+            queue.push(start as u32);
+
+            let mut head = 0usize;
+            let mut min_x = x as u32;
+            let mut min_y = y as u32;
+            let mut max_x = x as u32;
+            let mut max_y = y as u32;
+
+            while head < queue.len() {
+                let cur = queue[head] as usize;
+                head += 1;
+                let cx = (cur % w) as u32;
+                let cy = (cur / w) as u32;
+                if cx < min_x {
+                    min_x = cx;
+                }
+                if cy < min_y {
+                    min_y = cy;
+                }
+                if cx > max_x {
+                    max_x = cx;
+                }
+                if cy > max_y {
+                    max_y = cy;
+                }
+                let cxi = cx as i32;
+                let cyi = cy as i32;
+                for (dx, dy) in NEIGHBORS {
+                    let nx = cxi + dx;
+                    let ny = cyi + dy;
+                    if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
+                        continue;
+                    }
+                    let nidx = (ny as usize) * w + (nx as usize);
+                    if mask[nidx] == 1 {
+                        mask[nidx] = 2;
+                        queue.push(nidx as u32);
+                    }
+                }
+            }
+
+            let region = DiffRegion {
+                pixels: queue.len() as u64,
+                bbox: [min_x, min_y, max_x, max_y],
+            };
+            // Strictly greater (`>`) breaks equal-size ties deterministically in row-major order.
+            if best.is_none_or(|b| region.pixels > b.pixels) {
+                best = Some(region);
+            }
+        }
+    }
+
+    best
+}
+
+#[cfg(test)]
+mod largest_diff_region_tests {
+    use super::*;
+
+    fn set_px(rgba: &mut [u8], w: u32, x: u32, y: u32, px: [u8; 4]) {
+        let i = ((y * w + x) as usize) * 4;
+        rgba[i..i + 4].copy_from_slice(&px);
+    }
+
+    #[test]
+    fn identical_images_return_none_region() {
+        let a = RenderedImage::new(8, 8, vec![20u8; 8 * 8 * 4]).unwrap();
+        let diff = a.diff(&a).unwrap();
+        assert_eq!(diff.diff_pixels, 0);
+        assert_eq!(diff.largest_diff_region, None);
+    }
+
+    #[test]
+    fn single_pixel_and_diagonal_8_connectivity_and_row_major_tie_break() {
+        let base = vec![10u8; 10 * 10 * 4];
+        let a = RenderedImage::new(10, 10, base.clone()).unwrap();
+
+        // Single pixel at (5, 7) -> inclusive bbox [5, 7, 5, 7].
+        let mut b1 = base.clone();
+        set_px(&mut b1, 10, 5, 7, [200, 10, 10, 10]);
+        let d1 = a.diff(&RenderedImage::new(10, 10, b1).unwrap()).unwrap();
+        assert_eq!(
+            d1.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 1,
+                bbox: [5, 7, 5, 7],
+            })
+        );
+
+        // Two diagonally touching pixels (1,1) and (2,2) form ONE 8-connected region of size 2.
+        let mut b2 = base.clone();
+        set_px(&mut b2, 10, 1, 1, [200, 10, 10, 10]);
+        set_px(&mut b2, 10, 2, 2, [200, 10, 10, 10]);
+        let d2 = a.diff(&RenderedImage::new(10, 10, b2).unwrap()).unwrap();
+        assert_eq!(
+            d2.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 2,
+                bbox: [1, 1, 2, 2],
+            })
+        );
+
+        // Two disjoint equal-sized 2-pixel clusters: row-major winner is the earlier top-left one.
+        let mut b3 = base;
+        // Cluster B (later row y=6)
+        set_px(&mut b3, 10, 1, 6, [200, 10, 10, 10]);
+        set_px(&mut b3, 10, 2, 6, [200, 10, 10, 10]);
+        // Cluster A (earlier row y=2)
+        set_px(&mut b3, 10, 7, 2, [200, 10, 10, 10]);
+        set_px(&mut b3, 10, 8, 2, [200, 10, 10, 10]);
+        let d3 = a.diff(&RenderedImage::new(10, 10, b3).unwrap()).unwrap();
+        assert_eq!(
+            d3.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 2,
+                bbox: [7, 2, 8, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn tolerance_splits_weakly_bridged_region_and_large_solid_diff_is_stack_safe() {
+        let mut base = vec![100u8; 8 * 8 * 4];
+        let a = RenderedImage::new(8, 8, base.clone()).unwrap();
+        // 5-pixel horizontal bar (x=1..=5, y=3) with middle bridge pixel x=3 having delta=2.
+        set_px(&mut base, 8, 1, 3, [120, 100, 100, 100]);
+        set_px(&mut base, 8, 2, 3, [120, 100, 100, 100]);
+        set_px(&mut base, 8, 3, 3, [102, 100, 100, 100]); // delta 2 bridge
+        set_px(&mut base, 8, 4, 3, [120, 100, 100, 100]);
+        set_px(&mut base, 8, 5, 3, [120, 100, 100, 100]);
+        let b = RenderedImage::new(8, 8, base).unwrap();
+
+        let d0 = a.diff_with_tolerance(&b, 0).unwrap();
+        assert_eq!(
+            d0.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 5,
+                bbox: [1, 3, 5, 3],
+            })
+        );
+        let d2 = a.diff_with_tolerance(&b, 2).unwrap();
+        assert_eq!(d2.diff_pixels, 4);
+        assert_eq!(
+            d2.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 2,
+                bbox: [1, 3, 2, 3],
+            })
+        );
+
+        // Large 512x512 solid diff verifies stack-safe iterative BFS (262,144 pixels).
+        let big_a = RenderedImage::new(512, 512, vec![0u8; 512 * 512 * 4]).unwrap();
+        let big_b = RenderedImage::new(512, 512, vec![255u8; 512 * 512 * 4]).unwrap();
+        let d_big = big_a.diff(&big_b).unwrap();
+        assert_eq!(
+            d_big.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 512 * 512,
+                bbox: [0, 0, 511, 511],
+            })
+        );
+    }
+
+    #[test]
+    fn boundary_dimensions_alpha_only_and_max_tolerance_255() {
+        // 1x1 differing pixel
+        let one_a = RenderedImage::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+        let one_b = RenderedImage::new(1, 1, vec![0, 0, 0, 200]).unwrap(); // alpha-only diff!
+        let d_one = one_a.diff(&one_b).unwrap();
+        assert_eq!(
+            d_one.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 1,
+                bbox: [0, 0, 0, 0],
+            })
+        );
+        // channel_tolerance = 255 -> diff_pixels == 0 -> None fast path even for 0 vs 255.
+        let one_max = RenderedImage::new(1, 1, vec![255, 255, 255, 0]).unwrap();
+        let d_255 = one_a.diff_with_tolerance(&one_max, 255).unwrap();
+        assert_eq!(d_255.diff_pixels, 0);
+        assert_eq!(d_255.largest_diff_region, None);
+
+        // 1x5 vertical strip (gap at y=2 splits into 2-pixel top and 2-pixel bottom; tie-break picks top).
+        let strip_a = RenderedImage::new(1, 5, vec![10u8; 5 * 4]).unwrap();
+        let mut strip_b_px = vec![10u8; 5 * 4];
+        for y in [0u32, 1, 3, 4] {
+            set_px(&mut strip_b_px, 1, 0, y, [10, 10, 10, 99]); // alpha-only diff
+        }
+        let strip_b = RenderedImage::new(1, 5, strip_b_px).unwrap();
+        let d_vert = strip_a.diff(&strip_b).unwrap();
+        assert_eq!(
+            d_vert.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 2,
+                bbox: [0, 0, 0, 1],
+            })
+        );
+
+        // 5x1 horizontal strip (contiguous x=2..=4 -> 3 pixels).
+        let row_a = RenderedImage::new(5, 1, vec![10u8; 5 * 4]).unwrap();
+        let mut row_b_px = vec![10u8; 5 * 4];
+        for x in [2u32, 3, 4] {
+            set_px(&mut row_b_px, 5, x, 0, [50, 10, 10, 10]);
+        }
+        let row_b = RenderedImage::new(5, 1, row_b_px).unwrap();
+        let d_horiz = row_a.diff(&row_b).unwrap();
+        assert_eq!(
+            d_horiz.largest_diff_region,
+            Some(DiffRegion {
+                pixels: 3,
+                bbox: [2, 0, 4, 0],
+            })
+        );
     }
 }

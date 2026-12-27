@@ -110,6 +110,37 @@ pub struct AdapterSummary {
     pub driver_info: String,
 }
 
+/// Per-frame active-path and fallback rendering telemetry emitted by [`Renderer::frame_rendering_telemetry`]
+/// and embedded in `scrim clip` JSON.
+///
+/// Clean-room Rust design adapted from `georgevibing/raysynapse` (`docs/agent-json.md`,
+/// MIT License, Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRenderingTelemetry {
+    /// Active graphics backend (`Vulkan`, `Metal`, `Dx12`, etc.).
+    pub backend: String,
+    /// `true` when the linear HDR (`Rgba16Float`) + sampleable `Depth32Float` pipeline executed.
+    pub hdr_active: bool,
+    /// Human-readable reason HDR is unavailable on this adapter, or `None` when supported.
+    pub hdr_fallback_reason: Option<String>,
+    /// `true` when the HDR bloom pyramid executed.
+    pub bloom: bool,
+    /// `true` when 15-tap depth-buffer contact AO executed.
+    pub contact_ao: bool,
+    /// `true` when 10-tap screen-space indirect bounce executed.
+    pub ssgi: bool,
+    /// `true` when 12-tap Vogel bokeh depth-of-field executed.
+    pub dof: bool,
+    /// `true` when single-pass edge-aware spatial AA executed.
+    pub spatial_aa: bool,
+    /// `true` when monochrome TPDF ±1-LSB quantization dithering executed.
+    pub dither: bool,
+    /// `true` when at least one instance sampled the pre-integrated skin SSS LUT (`sss_strength > 0`).
+    pub sss_lut: bool,
+    /// `true` when directional shadow mapping executed (`frame.sun.casts_shadow`).
+    pub shadows: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PointLightGpu {
@@ -935,6 +966,23 @@ impl Renderer {
     #[inline]
     pub fn hdr_supported(&self) -> bool {
         self.hdr_caps.supported
+    }
+
+    /// Returns the human-readable reason why the opt-in linear HDR pipeline is unavailable
+    /// on this device, or `None` when HDR is supported.
+    #[inline]
+    pub fn hdr_fallback_reason(&self) -> Option<&'static str> {
+        (!self.hdr_caps.supported).then_some(self.hdr_caps.reason)
+    }
+
+    /// Computes active-path and fallback rendering telemetry for `frame` on this [`Renderer`],
+    /// matching the live GPU pass and shader execution predicates 1:1.
+    ///
+    /// Clean-room Rust design adapted from the per-frame `"rendering"` telemetry block in
+    /// `georgevibing/raysynapse` (`docs/agent-json.md`, MIT License,
+    /// Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
+    pub fn frame_rendering_telemetry(&self, frame: &Frame) -> FrameRenderingTelemetry {
+        compute_frame_rendering_telemetry(&self.adapter_summary.backend, self.hdr_caps, frame)
     }
 
     /// Returns the number of cached procedural GPU meshes currently retained.
@@ -2075,6 +2123,31 @@ fn build_frame_uniforms(
     }
 }
 
+fn compute_frame_rendering_telemetry(
+    backend: &str,
+    hdr_caps: post_fx::HdrCaps,
+    frame: &Frame,
+) -> FrameRenderingTelemetry {
+    let p = &frame.post_fx;
+    let hdr_active = hdr_caps.supported && p.hdr_pipeline;
+    FrameRenderingTelemetry {
+        backend: backend.to_string(),
+        hdr_active,
+        hdr_fallback_reason: (!hdr_caps.supported).then(|| hdr_caps.reason.to_string()),
+        bloom: hdr_active && p.bloom.enabled && p.bloom.intensity > 0.0 && p.bloom.mip_levels > 0,
+        contact_ao: hdr_active && p.contact_ao.enabled && p.contact_ao.strength > 0.0,
+        ssgi: hdr_active && p.ssgi.enabled && p.ssgi.intensity > 0.0,
+        dof: hdr_active && p.dof.enabled && p.dof.max_blur_px > 0.0,
+        spatial_aa: hdr_active && p.spatial_aa.enabled && p.spatial_aa.strength > 0.0,
+        dither: hdr_active && p.dither,
+        sss_lut: frame
+            .instances
+            .iter()
+            .any(|inst| inst.material.sss_strength > 0.0),
+        shadows: frame.sun.casts_shadow,
+    }
+}
+
 #[cfg(test)]
 mod presentation_tests;
 
@@ -2164,5 +2237,76 @@ mod tests {
         let mat = build_light_view_proj(Vec3::new(-0.4, -0.85, -0.35), huge)
             .expect("light view proj must stay finite at x = 1e10");
         assert!(mat.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() {
+        let mut frame = Frame::default();
+        frame.post_fx.hdr_pipeline = true;
+        frame.post_fx.bloom.enabled = true;
+        frame.post_fx.bloom.intensity = 0.5;
+        frame.post_fx.bloom.mip_levels = 3;
+        frame.post_fx.contact_ao.enabled = true;
+        frame.post_fx.contact_ao.strength = 0.6;
+        frame.post_fx.ssgi.enabled = true;
+        frame.post_fx.ssgi.intensity = 0.4;
+        frame.post_fx.dof.enabled = true;
+        frame.post_fx.dof.max_blur_px = 4.0;
+        frame.post_fx.spatial_aa.enabled = true;
+        frame.post_fx.spatial_aa.strength = 0.7;
+        frame.post_fx.dither = true;
+        frame.sun.casts_shadow = true;
+        let mut inst = Instance::new(
+            1,
+            "skin",
+            Primitive::Sphere {
+                radius: 0.5,
+                segments: 12,
+                rings: 8,
+            },
+            Vec3::ZERO,
+            crate::ir::Material::default(),
+        );
+        inst.material.sss_strength = 0.5;
+        frame.instances.push(inst);
+
+        let unsupported = post_fx::HdrCaps {
+            supported: false,
+            filterable_hdr: false,
+            reason: "Rgba16Float render attachment is unsupported on this adapter",
+        };
+        let fallback = compute_frame_rendering_telemetry("Gl", unsupported, &frame);
+        assert_eq!(fallback.backend, "Gl");
+        assert!(!fallback.hdr_active);
+        assert_eq!(
+            fallback.hdr_fallback_reason.as_deref(),
+            Some("Rgba16Float render attachment is unsupported on this adapter")
+        );
+        assert!(!fallback.bloom);
+        assert!(!fallback.contact_ao);
+        assert!(!fallback.ssgi);
+        assert!(!fallback.dof);
+        assert!(!fallback.spatial_aa);
+        assert!(!fallback.dither);
+        assert!(fallback.sss_lut);
+        assert!(fallback.shadows);
+
+        let supported = post_fx::HdrCaps {
+            supported: true,
+            filterable_hdr: true,
+            reason: "",
+        };
+        let active = compute_frame_rendering_telemetry("Vulkan", supported, &frame);
+        assert_eq!(active.backend, "Vulkan");
+        assert!(active.hdr_active);
+        assert_eq!(active.hdr_fallback_reason, None);
+        assert!(active.bloom);
+        assert!(active.contact_ao);
+        assert!(active.ssgi);
+        assert!(active.dof);
+        assert!(active.spatial_aa);
+        assert!(active.dither);
+        assert!(active.sss_lut);
+        assert!(active.shadows);
     }
 }
