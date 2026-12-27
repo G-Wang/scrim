@@ -1259,6 +1259,34 @@ mod tests {
     }
 
     #[test]
+    fn command_help_uses_registered_render_metadata_without_running_a_verb() {
+        let game = Game {
+            verbs: crate::render_verbs!(dummy_extract),
+            ..Game::ENGINE
+        };
+        for verb in game.verbs {
+            let page = scrim::exec(&game, &s(&["help", verb.name])).unwrap();
+            assert_eq!(page["command"]["kind"], "verb");
+            assert_eq!(page["command"]["usage"], verb.usage);
+            assert_eq!(page["command"]["doc"], verb.doc);
+            for flag in ["--help", "-h"] {
+                let result = scrim::exec(&game, &s(&[verb.name, flag])).unwrap();
+                assert_eq!(result, page);
+            }
+        }
+        let bad = scrim::exec(&game, &s(&["img-diff", "--hlep"])).unwrap_err();
+        assert_eq!(bad.code, "E-USAGE");
+        #[cfg(feature = "gpu")]
+        {
+            let bad = scrim::exec(&game, &s(&["clip", "--framess", "2"])).unwrap_err();
+            assert_eq!(bad.code, "E-USAGE");
+        }
+        // After --, --help is an image path, so this must try to read a file.
+        let missing = scrim::exec(&game, &s(&["img-diff", "--", "--help", "b.png"])).unwrap_err();
+        assert!(missing.message.contains("--help"), "{missing}");
+    }
+
+    #[test]
     fn parse_visual_check_accepts_valid_and_rejects_invalid_specs() {
         assert!(matches!(
             parse_visual_check("not_blank").unwrap(),
