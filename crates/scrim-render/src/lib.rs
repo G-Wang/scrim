@@ -21,6 +21,9 @@
 //! - [`image`]: Tightly-packed RGBA8 [`RenderedImage`], pure-Rust PNG I/O,
 //!   [`ImageMetrics`], [`ImageDiff`], diff heatmaps, and labeled [`contact_sheet`]
 //!   composition with a built-in 5x7 ASCII bitmap font.
+//! - [`multiview`]: Resolve a selection and its cameras on the CPU, then use
+//!   `MultiviewCapture` (feature `gpu`) for a synchronized sheet with
+//!   per-tile IR and pixel hashes. Each sample borrows one shared frame.
 //! - [`invariants`]: Machine-checkable [`VisualCheck`] suite (`NotBlank`,
 //!   `MotionDetected`, `SubjectVisible`, `Grounded`, `NoAabbOverlap`) that fails
 //!   loudly on 0 samples or 0 matched entities.

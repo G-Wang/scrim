@@ -183,7 +183,7 @@ fn sampling(r: &mut Renderer) {
     glass.position = Vec3::Y * 0.8;
     f.instances.push(glass);
     f.textures.insert(9, image(1, 1, &[255, 255, 255, 0]));
-    let bounds = shadow_caster_aabb(&f).unwrap();
+    let bounds = shadow_caster_aabb(&f, &f.instances).unwrap();
     assert_eq!(bounds.max.y, 0.);
     close(&neutral, &both(r, &f), 0);
     f.textures.insert(9, image(1, 1, &[255, 255, 255, 128]));
@@ -274,17 +274,17 @@ fn cache(r: &mut Renderer) {
         f.instances.push(floor(key, key));
         f.textures.insert(key, one.clone());
     }
-    small.prepare(&r.device, &r.queue, &f, 12);
+    small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
     let keep = small.group(Some(1)).clone();
     let replace = small.group(Some(2)).clone();
     let victim = small.group(Some(3)).clone();
     f.instances.pop();
     f.textures.insert(2, image(2, 1, &[255; 8]));
-    small.prepare(&r.device, &r.queue, &f, 12);
+    small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
     assert_eq!(small.group(Some(1)), &keep);
     assert_ne!(small.group(Some(2)), &replace);
     f.instances = vec![floor(3, 3)];
-    small.prepare(&r.device, &r.queue, &f, 12);
+    small.prepare(&r.device, &r.queue, &f, &f.instances, 12);
     assert_ne!(small.group(Some(3)), &victim);
 }
 

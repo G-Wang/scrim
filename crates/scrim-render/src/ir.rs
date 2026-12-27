@@ -1223,16 +1223,51 @@ impl Frame {
 
     /// Computes the union world-space AABB across all instances (or a default unit box if empty).
     pub fn scene_aabb(&self) -> Result<Aabb, Error> {
-        let mut iter = self.instances.iter();
-        let Some(first) = iter.next() else {
-            return Ok(Aabb {
-                min: Vec3::splat(-5.0),
-                max: Vec3::splat(5.0),
-            });
-        };
-        let mut bounds = self.instance_world_aabb(first)?;
-        for inst in iter {
-            bounds = bounds.union(self.instance_world_aabb(inst)?);
+        self.instances_aabb(&self.instances)
+    }
+
+    pub(crate) fn instances_aabb(&self, instances: &[Instance]) -> Result<Aabb, Error> {
+        Ok(self.bounds_for(instances, |_| true)?.unwrap_or(Aabb {
+            min: Vec3::splat(-5.0),
+            max: Vec3::splat(5.0),
+        }))
+    }
+
+    /// Repeated draws of a custom mesh share one scan of its local vertices.
+    /// Keep the cache local to this immutable set of draws: mesh keys can be
+    /// rebound by the caller between frames.
+    pub(crate) fn bounds_for(
+        &self,
+        instances: &[Instance],
+        include: impl Fn(&Instance) -> bool,
+    ) -> Result<Option<Aabb>, Error> {
+        let mut cache = BTreeMap::new();
+        let mut bounds = None::<Aabb>;
+        for (index, inst) in instances.iter().enumerate().filter(|(_, i)| include(i)) {
+            let b = if let Primitive::Custom(key) = &inst.mesh {
+                let local = match cache.entry(key.as_str()) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let mesh = self.custom_meshes.get(key).ok_or_else(|| {
+                            render_err(format!(
+                                "instance {index} references missing custom mesh {key:?}"
+                            ))
+                        })?;
+                        *e.insert(mesh.local_aabb()?)
+                    }
+                };
+                let b = inst.world_aabb(local);
+                if !aabb_finite(b) {
+                    return Err(render_err(format!(
+                        "instance {index} (id {}, label {:?}) has non-finite bounds",
+                        inst.id, inst.label
+                    )));
+                }
+                b
+            } else {
+                self.instance_world_aabb(inst)?
+            };
+            bounds = Some(bounds.map_or(b, |a| a.union(b)));
         }
         Ok(bounds)
     }
@@ -1417,18 +1452,24 @@ impl Frame {
     }
 
     fn ir_hash_validated(&self) -> String {
+        self.ir_hash_with(&self.camera, &self.instances)
+    }
+
+    /// Only for a validated source, validated camera and an ordered subset
+    /// of the original instances. Preserve the entire asset registry in the hash.
+    pub(crate) fn ir_hash_with(&self, camera: &Camera, instances: &[Instance]) -> String {
         let mut h = Fnv1a64::new();
         h.write_str("scrim-render-ir-v1");
         h.write_u64(self.tick);
         h.write_f64(self.elapsed_s);
 
         // Camera
-        hash_vec3(&mut h, self.camera.eye);
-        hash_vec3(&mut h, self.camera.target);
-        hash_vec3(&mut h, self.camera.up);
-        h.write_f32(self.camera.fov_y_deg);
-        h.write_f32(self.camera.near);
-        h.write_f32(self.camera.far);
+        hash_vec3(&mut h, camera.eye);
+        hash_vec3(&mut h, camera.target);
+        hash_vec3(&mut h, camera.up);
+        h.write_f32(camera.fov_y_deg);
+        h.write_f32(camera.near);
+        h.write_f32(camera.far);
 
         // Environment
         hash_f32_slice(&mut h, &self.environment.sky_top);
@@ -1470,8 +1511,8 @@ impl Frame {
         }
 
         // Instances
-        h.write_u64(self.instances.len() as u64);
-        for inst in &self.instances {
+        h.write_u64(instances.len() as u64);
+        for inst in instances {
             h.write_u64(inst.id);
             h.write_str(&inst.label);
             match &inst.mesh {
@@ -1541,7 +1582,7 @@ impl Frame {
 
         // Leave the entire v1 byte stream intact on frames without texture state.
         if !self.textures.is_empty()
-            || self.instances.iter().any(|i| {
+            || instances.iter().any(|i| {
                 let m = &i.material;
                 m.base_color_texture.is_some()
                     || m.uv_scale != default_uv_scale()
@@ -1558,7 +1599,7 @@ impl Frame {
                     h.write_u64(word);
                 }
             }
-            for inst in &self.instances {
+            for inst in instances {
                 let m = &inst.material;
                 h.write_bool(m.base_color_texture.is_some());
                 if let Some(key) = m.base_color_texture {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Instance, Material, build_cube};
+use crate::{Instance, Material, Primitive, build_cube};
 
 pub(super) fn fixture() -> Frame {
     let mut f = Frame::default();
@@ -146,4 +146,80 @@ fn upfront_full_capacity_limits() {
         #[cfg(feature = "gpu")]
         assert_eq!(MultiviewCapture::new(cfg).unwrap_err(), e);
     }
+}
+
+#[test]
+fn bounded_diagnostics_and_invalid_names() {
+    let mut cfg = config();
+    for name in ["x\ry".to_owned(), "z".repeat(129), "Ê".repeat(65)] {
+        cfg.views[0].name = name;
+        let e = cfg.validate().unwrap_err();
+        assert!(e.message.contains("view 0"), "{e}");
+    }
+    cfg = config();
+    cfg.pad = 65;
+    assert!(cfg.validate().is_err());
+    cfg.pad = 2;
+    cfg.selection = InstanceSelection::Ids(vec![1; MAX_INSTANCES + 1]);
+    let e = cfg.validate().unwrap_err();
+    assert!(e.message.contains(&(MAX_INSTANCES + 1).to_string()), "{e}");
+    cfg.selection = InstanceSelection::Ids((200..300).rev().chain([200]).collect());
+    let e = cfg.resolve(&fixture()).unwrap_err();
+    assert!(
+        e.message.contains("200, 201") && e.message.ends_with("231] ... (+68 more)"),
+        "{e}"
+    );
+}
+
+#[test]
+fn selection_offset_must_describe_a_valid_camera() {
+    for (eye_offset, up, near, far, fov_y_deg) in [
+        (Vec3::ZERO, Vec3::Y, 0.1, 1., 45.),
+        (Vec3::Z, Vec3::Z, 0.1, 1., 45.),
+        (Vec3::Z, Vec3::ZERO, 0.1, 1., 45.),
+        (Vec3::Z, Vec3::Y, 1., 1., 45.),
+        (Vec3::Z, Vec3::Y, 2., 1., 45.),
+        (Vec3::Z, Vec3::Y, 0.1, 1., 180.),
+    ] {
+        let mut cfg = config();
+        cfg.views[0].camera = ViewCamera::SelectionOffset {
+            eye_offset,
+            target_offset: Vec3::ZERO,
+            up,
+            fov_y_deg,
+            near,
+            far,
+        };
+        let e = cfg.validate().unwrap_err();
+        assert!(e.message.contains("front"), "{e}");
+    }
+}
+
+#[test]
+fn custom_world_bounds_overflow_names_the_source_instance() {
+    let mut f = fixture();
+    f.instances[1].position.x = f32::MAX;
+    f.instances[1].scale.x = f32::MAX;
+    f.validate().unwrap();
+    let e = config().resolve(&f).unwrap_err();
+    assert!(
+        e.message.contains("instance 1 (id 10")
+            && e.message.contains("boot")
+            && e.message.contains("non-finite bounds"),
+        "{e}"
+    );
+}
+
+#[test]
+fn shared_custom_bounds_respect_selection_and_mesh_replacement() {
+    let mut f = fixture();
+    let before = f.scene_aabb().unwrap();
+    assert_eq!((before.min.x, before.max.x), (-1.5, 1.5));
+    f.custom_meshes
+        .insert("piece".into(), build_cube(Vec3::splat(1.)));
+    let b = config().resolve(&f).unwrap().selection_world_aabb;
+    assert_eq!((b.min.x, b.max.x), (-2., 1.));
+    assert_eq!(f.scene_aabb().unwrap().max.x, 2.);
+    f.custom_meshes.clear();
+    assert!(f.scene_aabb().is_err());
 }

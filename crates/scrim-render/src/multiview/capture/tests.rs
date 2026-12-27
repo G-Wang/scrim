@@ -1,14 +1,16 @@
 use super::*;
 use crate::multiview::tests::{config, fixture};
-use crate::{BackendPref, TextureData};
+use crate::{BackendPref, Material, Primitive, TextureData};
 use scrim_core::{App, Config};
 
 #[test]
-fn failed_view_restores_frame_and_discards_incomplete_tick() {
+fn failed_second_sample_preserves_first_and_can_retry() {
     let mut f = fixture();
     f.textures
         .insert(1, TextureData::from_rgba_srgb(1, 1, vec![255; 4]).unwrap());
     f.instances[1].material.base_color_texture = Some(1);
+    f.tick = 1;
+    f.elapsed_s = 0.1;
     let original = f.clone();
     let buffers = |f: &Frame| {
         (
@@ -19,41 +21,48 @@ fn failed_view_restores_frame_and_discards_incomplete_tick() {
     };
     let base = buffers(&f);
     let mut capture = MultiviewCapture::new(config()).unwrap();
-    let mut calls = 0;
+    let fake = || RenderedImage::filled(131, 89, [9; 4]).unwrap();
+    let ok = |_: &[Instance], cameras: &[Camera]| Ok(vec![fake(); cameras.len()]);
+    capture.capture(&f, ok).unwrap();
+    assert_eq!(f, original);
+    let first = capture.metadata.clone();
+    let first_images = capture.images.clone();
+    f.tick = 2;
+    f.elapsed_s = 0.2;
     let failure = capture
-        .capture(&mut f, |sample| {
-            calls += 1;
-            assert_eq!(buffers(sample).1, base.1);
-            assert_eq!(buffers(sample).2, base.2);
-            assert_ne!(sample.camera, original.camera);
-            assert_eq!(
-                sample.instances.iter().map(|i| i.id).collect::<Vec<_>>(),
-                [10, 11, 10]
-            );
-            if calls == 2 {
-                return Err(render_err("injected failure"));
+        .capture(&f, |instances, cameras| {
+            assert_eq!(instances.len(), 3);
+            assert_eq!(cameras.len(), 3);
+            assert_eq!(instances[0].material.base_color_texture, Some(1));
+            let mut images = Vec::new();
+            for (i, _) in cameras.iter().enumerate() {
+                if i == 1 {
+                    return Err(render_err("second camera failed"));
+                }
+                images.push(fake());
             }
-            RenderedImage::filled(131, 89, [0; 4])
+            Ok(images)
         })
         .unwrap_err();
-    assert!(failure.message.contains("side"));
-    assert_eq!(capture.images.len(), 0);
-    assert!(capture.metadata.is_empty());
+    assert!(failure.message.contains("tick 2") && failure.message.contains("second camera failed"));
+    assert!(capture.capture(&f, |_, _| Ok(vec![fake()])).is_err());
     assert_eq!(buffers(&f), base);
-    assert_eq!(f, original);
-    f.tick = 9;
-    capture
-        .capture(&mut f, |_| RenderedImage::filled(131, 89, [0; 4]))
-        .unwrap();
-    f.tick = 8;
-    assert_eq!(
-        capture
-            .capture(&mut f, |_| panic!("out of order"))
-            .unwrap_err()
-            .code,
-        "E-RENDER"
-    );
-    assert_eq!(capture.finish().unwrap().images.len(), 3);
+    assert_eq!(capture.metadata, first);
+    assert_eq!(capture.images, first_images);
+    assert_eq!(capture.metadata.last().unwrap().tick, 1);
+    capture.capture(&f, ok).unwrap();
+    for (tick, elapsed_s) in [(1, 0.3), (2, 0.1), (3, 0.1)] {
+        f.tick = tick;
+        f.elapsed_s = elapsed_s;
+        let e = capture
+            .capture(&f, |_, _| panic!("out of order"))
+            .unwrap_err();
+        assert_eq!(e.code, "E-RENDER");
+    }
+    let out = capture.finish().unwrap();
+    assert_eq!(&out.metadata[..3], first.as_slice());
+    assert_eq!(out.metadata.last().unwrap().tick, 2);
+    assert_eq!(out.images.len(), 6);
     assert!(MultiviewCapture::new(config()).unwrap().finish().is_err());
 }
 
@@ -95,25 +104,58 @@ fn check_device(backend: BackendPref) {
             ..Frame::from_sim(sim).unwrap()
         }
     };
-    let mut f = Frame::default();
+    let mut frames = Vec::new();
     for i in 0..3 {
         if i != 1 {
             sim.step().unwrap();
         }
         let before = sim.state_hash().unwrap();
-        f = extract(&sim);
+        let mut f = extract(&sim);
+        if i == 2 {
+            f.instances[2].position += Vec3::new(0.45, 1.05, 0.2);
+        }
+        f.textures.insert(
+            5,
+            TextureData::from_rgba_srgb(1, 1, [121, 35, 86, 255]).unwrap(),
+        );
+        f.instances[2].material.base_color_texture = Some(5);
+        // An excluded instance has its own assets. Keep them in the IR hash
+        // without paying for their uploads until we actually draw the context.
+        f.custom_meshes.insert(
+            "context".into(),
+            crate::build_cube(Vec3::new(0.4, 0.7, 0.25)),
+        );
+        f.instances[0].mesh = Primitive::Custom("context".into());
+        f.textures.insert(
+            7,
+            TextureData::from_rgba_srgb(1, 1, [35, 86, 121, 255]).unwrap(),
+        );
+        f.instances[0].material.base_color_texture = Some(7);
         let original = f.clone();
         let ptr = f.instances.as_ptr();
         let source = f.ir_hash().unwrap();
-        capture.capture_frame(&mut renderer, &mut f).unwrap();
+        capture.capture_frame(&mut renderer, &f).unwrap();
         assert_eq!(sim.state_hash().unwrap(), before);
         assert_eq!(f, original);
         assert_eq!(ptr, f.instances.as_ptr());
         assert_eq!(f.ir_hash().unwrap(), source);
         assert_eq!(capture.metadata[3 * i].source_ir_hash, source);
+        frames.push(f);
     }
     assert_eq!(calls, 3);
-    assert!(capture.capture_frame(&mut renderer, &mut f).is_err());
+    let f = &frames[2];
+    assert!(capture.capture_frame(&mut renderer, f).is_err());
+    assert_eq!(renderer.cached_texture_count(), 1);
+    let passes = renderer.passes;
+    assert_eq!(
+        (
+            passes.mesh_uploads,
+            passes.instance_uploads,
+            passes.shadows,
+            passes.views
+        ),
+        (3, 3, 3, 9)
+    );
     let out = capture.finish().unwrap();
     assert_eq!(out.images.len(), 9);
     assert_eq!(out.metadata.len(), 9);
@@ -124,32 +166,43 @@ fn check_device(backend: BackendPref) {
     for (j, meta) in out.metadata.iter().enumerate() {
         assert_eq!(meta.matched_ids, [10, 11]);
         assert_eq!(meta.tick, if j < 6 { 1 } else { 2 });
-        assert_eq!(
-            meta.selection_world_aabb,
-            out.metadata[0].selection_world_aabb
-        );
-        assert_eq!(meta.pixel_hash, out.images[j % 3].metrics().pixel_hash);
+        let frame = &frames[j / 3];
+        let expected = cfg.resolve(frame).unwrap();
+        assert_eq!(meta.selection_world_aabb, expected.selection_world_aabb);
+        assert_eq!(meta.camera, expected.cameras[j % 3]);
+        assert_eq!(meta.pixel_hash, out.images[j].metrics().pixel_hash);
         assert_eq!(meta.view_name, cfg.views[j % 3].name);
         assert_ne!(meta.view_ir_hash, meta.source_ir_hash);
+        let mut reference = frame.clone();
+        reference.instances.retain(|i| i.id != 23);
+        reference.camera = expected.cameras[j % 3].clone();
+        assert_eq!(reference.ir_hash().unwrap(), meta.view_ir_hash);
+        assert_eq!(
+            renderer.render(&reference).unwrap(),
+            out.images[j],
+            "tile {j}"
+        );
+        assert_tile(&out.sheet, &out.images[j], j as u32, &cfg);
     }
     assert_ne!(out.images[0], out.images[1]);
-    let mut reference = f.clone();
-    reference.instances.retain(|i| i.id != 23);
-    reference.camera = out.metadata[6].camera.clone();
-    assert_eq!(reference.ir_hash().unwrap(), out.metadata[6].view_ir_hash);
-    assert_eq!(renderer.render(&reference).unwrap(), out.images[6]);
+    for j in 0..3 {
+        assert_eq!(out.images[j], out.images[j + 3]);
+        assert_ne!(out.images[j], out.images[j + 6]);
+    }
+    opposite_transparency(&mut renderer);
     let mut wider = MultiviewCapture::new(MultiviewConfig {
         isolate: false,
         ..cfg.clone()
     })
     .unwrap();
-    wider.capture_frame(&mut renderer, &mut f).unwrap();
+    wider.capture_frame(&mut renderer, f).unwrap();
     let context = wider.finish().unwrap();
+    assert_eq!(renderer.cached_texture_count(), 2);
     assert_eq!(context.metadata[2].view_ir_hash, f.ir_hash().unwrap());
     assert_ne!(context.images[0], out.images[6]);
     let mut wrong = MultiviewCapture::new(MultiviewConfig { width: 132, ..cfg }).unwrap();
     assert_eq!(
-        wrong.capture_frame(&mut renderer, &mut f).unwrap_err().code,
+        wrong.capture_frame(&mut renderer, f).unwrap_err().code,
         "E-RENDER"
     );
 }
@@ -167,10 +220,75 @@ fn narrow_sheet_numbers_similar_view_names_and_enforces_device_dimensions() {
     cfg.cols = 2;
     let mut capture = MultiviewCapture::new(cfg).unwrap();
     capture
-        .capture(&mut fixture(), |_| RenderedImage::filled(44, 89, [0; 4]))
+        .capture(&fixture(), |_, _| {
+            Ok(vec![RenderedImage::filled(44, 89, [0; 4])?; 2])
+        })
         .unwrap();
     let out = capture.finish().unwrap();
     assert_eq!(out.metadata[1].view_name, "detail SIDE");
     // 44px fits just the first six characters. Compare the two headers.
     assert!((3..19).any(|y| (3..47).any(|x| out.sheet.pixel(x, y) != out.sheet.pixel(x + 48, y))));
+}
+
+fn assert_tile(sheet: &RenderedImage, tile: &RenderedImage, j: u32, cfg: &MultiviewConfig) {
+    let x = cfg.pad + (j % cfg.cols) * (cfg.width + 2 + cfg.pad) + 1;
+    let y = cfg.pad + (j / cfg.cols) * (cfg.height + 18 + cfg.pad) + 17;
+    let row_bytes = 4 * cfg.width as usize;
+    for row in 0..cfg.height {
+        let dst = 4 * ((row + y) * sheet.width() + x) as usize;
+        let src = row as usize * row_bytes;
+        assert_eq!(
+            &sheet.rgba()[dst..dst + row_bytes],
+            &tile.rgba()[src..src + row_bytes],
+            "tile {j}, row {row}"
+        );
+    }
+}
+
+fn opposite_transparency(renderer: &mut Renderer) {
+    let mut frame = fixture();
+    frame.instances.retain(|i| i.id != 23);
+    frame.instances.truncate(2);
+    for (i, (z, emissive)) in [(0.65, [1., 0., 0.]), (-0.65, [0., 0., 1.])]
+        .into_iter()
+        .enumerate()
+    {
+        let inst = &mut frame.instances[i];
+        inst.position = Vec3::Z * z;
+        inst.material = Material {
+            albedo: [0., 0., 0., 0.55],
+            emissive,
+            ..Default::default()
+        };
+    }
+    let mut cfg = config();
+    cfg.views = [("north", 4.), ("south", -4.)]
+        .map(|(label, z)| ViewSpec {
+            name: label.into(),
+            camera: ViewCamera::Absolute(Camera {
+                eye: Vec3::Z * z,
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                ..Default::default()
+            }),
+        })
+        .into();
+    let mut capture = MultiviewCapture::new(cfg.clone()).unwrap();
+    capture.capture_frame(renderer, &frame).unwrap();
+    let out = capture.finish().unwrap();
+    let center = |i: usize| out.images[i].pixel(cfg.width / 2, cfg.height / 2).unwrap();
+    assert!(
+        center(0)[0] > center(0)[2] && center(1)[0] < center(1)[2],
+        "opposite layers {:?} {:?}",
+        center(0),
+        center(1)
+    );
+    for (i, v) in cfg.views.iter().enumerate() {
+        let ViewCamera::Absolute(ref c) = v.camera else {
+            unreachable!()
+        };
+        frame.camera = c.clone();
+        assert_eq!(out.images[i], renderer.render(&frame).unwrap());
+        assert_eq!(out.metadata[i].view_ir_hash, frame.ir_hash().unwrap());
+    }
 }

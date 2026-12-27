@@ -79,13 +79,13 @@ impl TextureCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &Frame,
+        instances: &[crate::Instance],
         byte_limit: usize,
     ) {
         if frame.textures.is_empty() {
             return;
         }
-        let used: BTreeSet<_> = frame
-            .instances
+        let used: BTreeSet<_> = instances
             .iter()
             .filter_map(|i| i.material.base_color_texture)
             .collect();

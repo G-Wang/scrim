@@ -1,7 +1,9 @@
 //! Inspect a sequence from multiple views with one caller extraction per tick.
 //!
 //! [`MultiviewConfig::resolve`] works without a GPU. With the `gpu` feature,
-//! feed frames to `MultiviewCapture::capture_frame` in nondecreasing tick order.
+//! pass shared frames to `MultiviewCapture::capture_frame` in nondecreasing
+//! tick and elapsed-time order. Each sample uploads geometry and draws the
+//! directional shadow map once. Each view sorts transparency independently.
 //! The caller owns simulation time, replay and which instances to inspect.
 //!
 //! ```
@@ -19,7 +21,7 @@
 //! ```no_run
 //! # #[cfg(feature="gpu")]
 //! # fn record(cfg: scrim_render::MultiviewConfig, renderer: &mut scrim_render::Renderer,
-//! #   frames: &mut [scrim_render::Frame]) -> Result<(), scrim_core::Error> {
+//! #   frames: &[scrim_render::Frame]) -> Result<(), scrim_core::Error> {
 //! let mut capture = scrim_render::MultiviewCapture::new(cfg)?;
 //! for frame in frames {
 //!     capture.capture_frame(renderer, frame)?;
@@ -28,12 +30,9 @@
 //! out.sheet.write_png(std::path::Path::new("views.png"))?;
 //! # Ok(()) }
 //! ```
-use crate::{Aabb, Camera, Frame, MAX_INSTANCES, Primitive, contact_sheet_dimensions, render_err};
+use crate::{Aabb, Camera, Frame, MAX_INSTANCES, contact_sheet_dimensions, render_err};
 use scrim_core::{Error, glam::Vec3};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
-};
+use std::{collections::BTreeSet, ops::RangeInclusive};
 
 /// Maximum tiles across all views and ticks of a clip or multiview capture.
 pub const MAX_CLIP_FRAMES: usize = 64;
@@ -141,7 +140,7 @@ impl MultiviewConfig {
             .filter(|n| (1..=MAX_CLIP_FRAMES).contains(n))
             .ok_or_else(|| {
                 render_err(format!(
-                    "multiview needs 1..={MAX_CLIP_FRAMES} total tiles (max_ticks × views)"
+                    "multiview needs 1..={MAX_CLIP_FRAMES} total tiles (max_ticks × views), got {} × {}", self.max_ticks,self.views.len()
                 ))
             })?;
         let (w, h) = (self.width, self.height);
@@ -155,7 +154,8 @@ impl MultiviewConfig {
         match &self.selection {
             InstanceSelection::Ids(ids) if ids.is_empty() || ids.len() > MAX_INSTANCES => {
                 return Err(render_err(format!(
-                    "select 1..={MAX_INSTANCES} instance IDs"
+                    "select 1..={MAX_INSTANCES} instance IDs, got {}",
+                    ids.len()
                 )));
             }
             InstanceSelection::IdRange(r) if r.is_empty() => {
@@ -164,17 +164,21 @@ impl MultiviewConfig {
             _ => {}
         }
         let mut names = BTreeSet::new();
-        for view in &self.views {
+        for (index, view) in self.views.iter().enumerate() {
             if view.name.trim().is_empty()
                 || view.name.len() > 128
                 || view.name.chars().any(char::is_control)
             {
-                return Err(render_err(
-                    "multiview names need 1..=128 bytes of display text",
-                ));
+                return Err(render_err(format!(
+                    "multiview names need 1..=128 bytes of display text, view {index} has {} bytes",
+                    view.name.len()
+                )));
             }
             if !names.insert(&view.name) {
-                return Err(render_err(format!("duplicate view name {:?}", view.name)));
+                return Err(render_err(format!(
+                    "duplicate view name {:?} at index {index}",
+                    view.name
+                )));
             }
             view.at(Vec3::ZERO, w, h)?;
         }
@@ -182,7 +186,7 @@ impl MultiviewConfig {
     }
 
     /// Resolve every camera and union all selected bounds without changing
-    /// the source. Missing IDs are sorted and reported in a single error.
+    /// the source. Errors include up to 32 sorted, distinct missing IDs.
     pub fn resolve(&self, frame: &Frame) -> Result<ResolvedViews, Error> {
         self.validate()?;
         frame.validate()?;
@@ -200,7 +204,14 @@ impl MultiviewConfig {
                     }
                 }
                 if !missing.is_empty() {
-                    return Err(render_err(format!("missing instance IDs: {missing:?}")));
+                    let extra = missing.len().saturating_sub(32);
+                    let ids = missing.into_iter().take(32).collect::<Vec<_>>();
+                    let suffix = if extra == 0 {
+                        String::new()
+                    } else {
+                        format!(" ... (+{extra} more)")
+                    };
+                    return Err(render_err(format!("missing instance IDs: {ids:?}{suffix}")));
                 }
             }
             InstanceSelection::IdRange(r) => {
@@ -216,32 +227,9 @@ impl MultiviewConfig {
                 }
             }
         }
-        // Scan each referenced custom vertex buffer only once, even if an
-        // instance repeats the same mesh many times with different transforms.
-        let mut cache = BTreeMap::new();
-        let mut bounds = None::<Aabb>;
-        for inst in frame.instances.iter().filter(|i| ids.contains(&i.id)) {
-            let b = if let Primitive::Custom(key) = &inst.mesh {
-                let local = match cache.entry(key.as_str()) {
-                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        *e.insert(frame.custom_meshes[key].local_aabb()?)
-                    }
-                };
-                let b = inst.world_aabb(local);
-                if !b.min.is_finite() || !b.max.is_finite() {
-                    return Err(render_err(format!(
-                        "instance {} has non-finite bounds",
-                        inst.id
-                    )));
-                }
-                b
-            } else {
-                frame.instance_world_aabb(inst)?
-            };
-            bounds = Some(bounds.map_or(b, |a| a.union(b)));
-        }
-        let selection_world_aabb = bounds.ok_or_else(|| render_err("no matching instances"))?;
+        let selection_world_aabb = frame
+            .bounds_for(&frame.instances, |i| ids.contains(&i.id))?
+            .ok_or_else(|| render_err("no matching instances"))?;
         let pivot = selection_world_aabb.min * 0.5 + selection_world_aabb.max * 0.5;
         let cameras = self
             .views
