@@ -21,6 +21,11 @@
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
 //! - **Offline joint limits ([`angle_qa`]):** [`MotionAnalyzer::analyze_joint_angles`]
 //!   checks signed twist and swing on pose samples or final attachment rotations.
+//! - **Deterministic retargeting, joint constraints & contact fitting ([`retarget`]):**
+//!   Canonical basis-aligned skeleton/clip retargeting ([`retarget::adapter`]),
+//!   anatomical/mechanical joint limits & unilateral linear couplings ([`retarget::constraints`]),
+//!   quantile capsule fitting, stateless lever-arm SDF seating, and sign-flip-invariant
+//!   windowed smoothing ([`retarget::fit`]).
 //! - **Motion-quality telemetry & assertions ([`metrics`], [`PLUGIN`]):** Snapshot-persisted
 //!   opaque `"anim::poses"` store ([`AnimPoseStore`]), standalone [`MotionAnalyzer`], rich
 //!   [`AnimTelemetry`] (`bind_pose_frames`, `peak_bone_jerk`, `peak_foot_slide`,
@@ -59,8 +64,14 @@ pub use metrics::{
     SupportKind, WorstContactEvent,
 };
 pub use retarget::{
-    AmbiguousBoneMatch, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide, RetargetAdapter,
-    RetargetClipConfig, RetargetConfig, enforce_hemisphere_continuity, match_bone_names,
+    AmbiguousBoneMatch, BoneCapsuleSpec, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide,
+    CouplingMode, FittedCapsule, JointAxisKind, JointLimitSpec, LeverArmSeatConfig,
+    LeverArmSeatReport, LinearJointCoupling, LocalRotationJacobian, MAX_ACTIVE_DOFS,
+    MAX_CAPSULE_SPECS, MAX_COUPLING_ROWS, MAX_LEVER_ARM_ITERS, MAX_SELF_COLLISION_PAIRS,
+    MAX_SMOOTH_HALF_WINDOW, RetargetAdapter, RetargetClipConfig, RetargetConfig, SmoothingKernel,
+    WindowEdgeMode, WindowSmoothConfig, apply_couplings_q, coupling_residual_and_weight,
+    enforce_hemisphere_continuity, fit_capsule_from_samples, match_bone_names,
+    seat_chain_lever_arm_sdf, smooth_quat_window, smooth_vec3_window, validate_coupling_system,
 };
 pub use skeleton::{
     Bone, LocalPose, MAX_SKELETON_BONES, ModelPose, Skeleton, SkinPalette, Trs, mat4_mul_scalar,

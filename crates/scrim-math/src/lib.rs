@@ -16,6 +16,8 @@
 //! - [`stats`]: Total-ordered [`stats::median`], [`stats::median_high`], and
 //!   [`stats::percentile`].
 //! - [`colour`]: Deterministic Rec. 709, BT.601, and limited-range Y' luma.
+//! - [`sdf`]: Exact analytical signed distance fields ([`sdf::SdfPrimitive`],
+//!   [`sdf::SdfNode`]) and segment closest-point queries.
 //! - [`spatial`]: Fixed-order `glam` wrappers (`dot4`, `normalize4`, `quat_mul`,
 //!   `quat_rotate_vec3`, `slerp`, `nlerp`, `quat_from_*`), scalar [`spatial::SQuat`],
 //!   [`spatial::Xform`], and deterministic [`spatial::PickCamera`] / [`spatial::Ray`].
@@ -33,5 +35,6 @@ pub mod colour;
 pub mod dmath;
 pub mod hash;
 pub mod rng;
+pub mod sdf;
 pub mod spatial;
 pub mod stats;

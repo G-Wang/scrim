@@ -533,6 +533,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_retarget_adapter_hash".to_string(),
         case_m8_anim_retarget_adapter_hash(),
     );
+    cases.insert(
+        "m8::sdf_constraints_and_fit_hash".to_string(),
+        case_m8_sdf_constraints_and_fit_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -4030,6 +4034,384 @@ fn case_m8_anim_retarget_adapter_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises M8.2b (`scrim-math::sdf`, `scrim-anim::retarget::constraints`,
+/// `scrim-anim::retarget::fit`): analytical SDF trees + segment closest points,
+/// all 4 `JointAxisKind` parameterizations/Jacobians/projections, linear couplings
+/// with unilateral contact override, quantile capsule fitting, stateless lever-arm
+/// SDF seating + self-collision clearance, and sign-flip-invariant windowed smoothing.
+fn case_m8_sdf_constraints_and_fit_hash() -> u64 {
+    use scrim_anim::{
+        Bone, BoneCapsuleSpec, CouplingMode, JointAxisKind, JointFrame, JointLimitSpec,
+        LeverArmSeatConfig, LinearJointCoupling, Skeleton, SmoothingKernel, Trs, WindowEdgeMode,
+        WindowSmoothConfig, apply_couplings_q, coupling_residual_and_weight,
+        fit_capsule_from_samples, seat_chain_lever_arm_sdf, smooth_quat_window, smooth_vec3_window,
+        validate_coupling_system,
+    };
+    use scrim_math::glam::Quat;
+    use scrim_math::sdf::{
+        SdfNode, SdfPrimitive, closest_points_segment_segment_f32,
+        closest_points_segment_segment_f64,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Segment-segment closest points (skew + parallel) and composite analytical SDF tree.
+    let seg_skew = closest_points_segment_segment_f64(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.4, -0.5, 0.3],
+        [0.6, 0.7, 0.3],
+    )
+    .unwrap();
+    let seg_par = closest_points_segment_segment_f32(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.5, 0.25, 0.0),
+        Vec3::new(1.5, 0.25, 0.0),
+    )
+    .unwrap();
+    for v in [
+        seg_skew.s,
+        seg_skew.t,
+        seg_skew.dist,
+        seg_skew.c1[0],
+        seg_skew.c1[1],
+        seg_skew.c1[2],
+        seg_skew.c2[0],
+        seg_skew.c2[1],
+        seg_skew.c2[2],
+    ] {
+        h.write_f64(v);
+    }
+    for v in [
+        seg_par.0.x,
+        seg_par.0.y,
+        seg_par.0.z,
+        seg_par.1.x,
+        seg_par.1.y,
+        seg_par.1.z,
+    ] {
+        h.write_f32(v);
+    }
+
+    let q_tilt = quat_from_axis_angle(Vec3::Z, 0.45);
+    let sdf_tree = SdfNode::Union(vec![
+        SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.35 }),
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::Capsule {
+                a: [0.0, -0.2, 0.0],
+                b: [0.0, 0.2, 0.0],
+                radius: 0.12,
+            })),
+            rotation_xyzw: [
+                f64::from(q_tilt.x),
+                f64::from(q_tilt.y),
+                f64::from(q_tilt.z),
+                f64::from(q_tilt.w),
+            ],
+            translation: [0.6, 0.1, -0.2],
+        },
+        SdfNode::Transform {
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::RoundedBox {
+                half_extents: [0.2, 0.15, 0.1],
+                radius: 0.04,
+            })),
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            translation: [-0.5, 0.2, 0.3],
+        },
+        SdfNode::Primitive(SdfPrimitive::Cylinder {
+            half_height: 0.3,
+            radius: 0.15,
+        }),
+        SdfNode::Primitive(SdfPrimitive::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset: -0.4,
+        }),
+    ]);
+    sdf_tree.validate().unwrap();
+    for probe in [
+        [0.0, 0.0, 0.0],
+        [0.45, 0.15, -0.1],
+        [-0.55, 0.32, 0.41],
+        [0.1, -0.35, 0.05],
+    ] {
+        let q = sdf_tree.query(probe).unwrap();
+        h.write_f64(q.signed_distance);
+        for v in q.normal {
+            h.write_f64(v);
+        }
+        for v in q.closest_point {
+            h.write_f64(v);
+        }
+        h.write_f64(if q.min_curvature_radius.is_infinite() {
+            -1.0
+        } else {
+            q.min_curvature_radius
+        });
+    }
+
+    // 2. Joint limits, Jacobians, projections, and couplings across all 4 JointAxisKind variants.
+    let frame = JointFrame {
+        long_axis: Vec3::X,
+        flex_axis: Vec3::Y,
+        lateral_axis: Vec3::Z,
+    };
+    let (s55, c55) = dmath::sin_cos(55.0_f32.to_radians());
+    let specs = vec![
+        JointLimitSpec {
+            bone_idx: 0,
+            frame,
+            neutral_offset: quat_from_rotation_z(0.2),
+            kind: JointAxisKind::Hinge1,
+            primary_rad: [-0.5, 1.6],
+            secondary_rad: [0.0, 0.0],
+            preferred_rad: [0.1, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 1,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Condyloid2 {
+                abd_narrow_k: 0.7,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-0.4, 1.5],
+            secondary_rad: [-0.4, 0.4],
+            preferred_rad: [0.0, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 2,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::ObliqueSaddle2 {
+                axis_1: Vec3::Y,
+                axis_2: Vec3::new(0.0, c55, s55),
+                diag_slab: Some([1.0, 1.0, -0.6, 0.8]),
+            },
+            primary_rad: [-1.0, 1.0],
+            secondary_rad: [-1.0, 1.0],
+            preferred_rad: [0.0, 0.0, 0.0],
+        },
+        JointLimitSpec {
+            bone_idx: 3,
+            frame,
+            neutral_offset: quat_from_rotation_x(-0.15),
+            kind: JointAxisKind::SphericalSwingTwist3 {
+                twist_rad: [-1.1, 1.1],
+                abd_narrow_k: 0.5,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-1.4, 1.4],
+            secondary_rad: [-1.0, 1.0],
+            preferred_rad: [0.0, 0.0, 0.0],
+        },
+    ];
+    for (i, spec) in specs.iter().enumerate() {
+        let probe_q = [0.85 - (i as f32) * 0.1, 0.55, -0.35];
+        let clamped = spec.clamp_q(probe_q);
+        let rot = spec.eval_local_rotation(clamped);
+        let jac = spec.local_rotation_jacobian(clamped);
+        let (proj_q, proj_r) = spec.project_local_rotation(rot).unwrap();
+        for v in clamped.into_iter().chain(proj_q) {
+            h.write_f32(v);
+        }
+        for v in [
+            rot.x, rot.y, rot.z, rot.w, proj_r.x, proj_r.y, proj_r.z, proj_r.w,
+        ] {
+            h.write_f32(v);
+        }
+        h.write_u32(u32::from(jac.dof_count));
+        for axis in jac.axes_parent {
+            for v in axis {
+                h.write_f64(v);
+            }
+        }
+    }
+
+    let couplings = vec![
+        LinearJointCoupling {
+            dst: (1, 0),
+            bias_rad: 0.0,
+            terms: vec![((0, 0), 0.75)],
+            weight: 1.0,
+            mode: CouplingMode::Hard,
+        },
+        LinearJointCoupling {
+            dst: (2, 0),
+            bias_rad: 0.0,
+            terms: vec![((1, 0), 0.667)],
+            weight: 1.5,
+            mode: CouplingMode::UnilateralContactOverride {
+                override_pad: 0,
+                blocked_weight_fraction: 0.05,
+            },
+        },
+    ];
+    let dof_map = validate_coupling_system(&specs, &couplings, 4).unwrap();
+    let mut q_vec = [1.1_f32, 0.2, 0.35, 0.1, 0.7, 0.4, -0.2, 0.3];
+    apply_couplings_q(&specs, &couplings, 4, &mut q_vec).unwrap();
+    for v in q_vec {
+        h.write_f32(v);
+    }
+    let (res, w_eff) = coupling_residual_and_weight(
+        &couplings[1],
+        &dof_map,
+        &[1.1, 0.825, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0],
+        &[0.6],
+    )
+    .unwrap();
+    h.write_f64(res);
+    h.write_f64(w_eff);
+
+    // 3. Quantile capsule fit, lever-arm SDF seating, and windowed smoothing.
+    let mut pts = Vec::new();
+    for i in 0..12 {
+        let t = (i as f32) * 0.01;
+        let (s, c) = dmath::sin_cos((i as f32) * 0.9);
+        pts.push(Vec3::new(t, 0.018 * c, 0.018 * s));
+    }
+    pts.push(Vec3::new(4.0, 7.0, 0.0));
+    let fitted = fit_capsule_from_samples(Vec3::ZERO, Vec3::X, &pts, 0.90, 0.05, 6, 0.005).unwrap();
+    for v in [
+        fitted.a.x,
+        fitted.a.y,
+        fitted.a.z,
+        fitted.b.x,
+        fitted.b.y,
+        fitted.b.z,
+        fitted.radius,
+    ] {
+        h.write_f32(v);
+    }
+
+    let skel = Skeleton::new(
+        "m8_seat",
+        vec![
+            Bone::new("hub", None, Trs::IDENTITY),
+            Bone::new(
+                "arm_a",
+                Some(0),
+                Trs::from_translation(Vec3::new(0.025, 0.0, 0.0)),
+            ),
+            Bone::new(
+                "arm_b",
+                Some(0),
+                Trs::from_tr(
+                    Vec3::new(-0.025, 0.0, 0.0),
+                    quat_from_rotation_y(std::f32::consts::PI),
+                ),
+            ),
+        ],
+    )
+    .unwrap();
+    let seat_specs = vec![
+        JointLimitSpec {
+            bone_idx: 1,
+            frame,
+            neutral_offset: Quat::IDENTITY,
+            kind: JointAxisKind::Condyloid2 {
+                abd_narrow_k: 0.0,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-2.4, 2.4],
+            secondary_rad: [-2.4, 2.4],
+            preferred_rad: [0.0; 3],
+        },
+        JointLimitSpec {
+            bone_idx: 2,
+            frame,
+            neutral_offset: quat_from_rotation_y(std::f32::consts::PI),
+            kind: JointAxisKind::Condyloid2 {
+                abd_narrow_k: 0.0,
+                abd_neutral_flex_rad: 0.0,
+            },
+            primary_rad: [-2.4, 2.4],
+            secondary_rad: [-2.4, 2.4],
+            preferred_rad: [0.0; 3],
+        },
+    ];
+    let seat_caps = vec![
+        BoneCapsuleSpec {
+            bone_idx: 1,
+            local_a: Vec3::ZERO,
+            local_b: Vec3::new(0.05, 0.0, 0.0),
+            radius: 0.012,
+        },
+        BoneCapsuleSpec {
+            bone_idx: 2,
+            local_a: Vec3::ZERO,
+            local_b: Vec3::new(0.05, 0.0, 0.0),
+            radius: 0.012,
+        },
+    ];
+    let sphere_sdf = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.035 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.0, 0.045, 0.0],
+    };
+    let mut local_pose = skel.bind_local_pose();
+    let mut seat_q = [0.0_f32, 2.05, 0.0, 2.05];
+    let rep = seat_chain_lever_arm_sdf(
+        &skel,
+        &seat_specs,
+        &[],
+        &seat_caps,
+        &[(1, 2)],
+        &sphere_sdf,
+        LeverArmSeatConfig {
+            max_iters: 12,
+            ..LeverArmSeatConfig::default()
+        },
+        &mut local_pose,
+        &mut seat_q,
+    )
+    .unwrap();
+    for v in seat_q {
+        h.write_f32(v);
+    }
+    for v in [
+        rep.initial_max_sdf_penetration,
+        rep.final_max_sdf_penetration,
+        rep.initial_max_self_penetration,
+        rep.final_max_self_penetration,
+    ] {
+        h.write_f32(v);
+    }
+
+    let mut q_seq = Vec::new();
+    let mut v_seq = Vec::new();
+    for i in 0..11 {
+        let ang = (155.0 + (i as f32) * 5.0).to_radians();
+        let mut q = quat_from_rotation_y(ang);
+        if i % 2 == 1 {
+            q = Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        }
+        q_seq.push(q);
+        v_seq.push(Vec3::new(
+            (i as f32) * 0.1,
+            if i == 5 { 1.0 } else { 0.0 },
+            -0.2,
+        ));
+    }
+    let smooth_cfg = WindowSmoothConfig {
+        half_window: 2,
+        kernel: SmoothingKernel::Gaussian { sigma_samples: 1.2 },
+        edge_mode: WindowEdgeMode::Reflect,
+    };
+    for q in smooth_quat_window(&q_seq, smooth_cfg).unwrap() {
+        for v in [q.x, q.y, q.z, q.w] {
+            h.write_f32(v);
+        }
+    }
+    for p in smooth_vec3_window(&v_seq, smooth_cfg).unwrap() {
+        for v in [p.x, p.y, p.z] {
+            h.write_f32(v);
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -4313,7 +4695,11 @@ mod tests {
             report.cases.get("m8::anim_retarget_adapter_hash"),
             Some(&0x2fa6_5867_b97b_2c74)
         );
-        assert_eq!(report.aggregate_hash, 0xe32d_7f61_0e77_2311);
+        assert_eq!(
+            report.cases.get("m8::sdf_constraints_and_fit_hash"),
+            Some(&0xd3c4_17fb_2131_43d3)
+        );
+        assert_eq!(report.aggregate_hash, 0xc54d_63d4_8d84_040d);
     }
 
     #[test]
