@@ -26,8 +26,10 @@
 //!   anatomical/mechanical joint limits & unilateral linear couplings ([`retarget::constraints`]),
 //!   quantile capsule fitting, stateless lever-arm SDF seating, and sign-flip-invariant
 //!   windowed smoothing ([`retarget::fit`]), coupled reduced-coordinate multi-contact
-//!   Levenberg–Marquardt optimization, Coulomb friction-cone force equilibrium, and
-//!   Ferrari–Canny force-closure QA ([`retarget::contact`]), plus quarter-frame sub-frame
+//!   Levenberg–Marquardt optimization, block projected Gauss–Seidel Coulomb friction-cone
+//!   equilibrium, and Ferrari–Canny force-closure QA ([`retarget::contact`]), viscoelastic
+//!   soft-pad Hertz/Hunt–Crossley/Ciocarlie/bulge mechanics, 1D Hill MTU equilibrium, and
+//!   Layer 4 contact shading channels ([`retarget::soft_pad`]), plus quarter-frame sub-frame
 //!   contact scanning, fail-loud chain validation, and clip-stitch continuity QA
 //!   ([`retarget::contact_qa`]).
 //! - **Motion-quality telemetry & assertions ([`metrics`], [`PLUGIN`]):** Snapshot-persisted
@@ -70,19 +72,27 @@ pub use metrics::{
 pub use retarget::{
     AmbiguousBoneMatch, BoneCapsuleSpec, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide,
     BoneStitchMismatch, ClipStitchReport, ContactObjectiveSample, ContactPadSpec,
-    ContactSolveReport, ContactSolverConfig, CouplingMode, DEFAULT_STITCH_DOT_TOL, FittedCapsule,
-    ForceClosureReport, JointAxisKind, JointLimitSpec, LeverArmSeatConfig, LeverArmSeatReport,
-    LinearJointCoupling, LocalRotationJacobian, MAX_ACTIVE_DOFS, MAX_CAPSULE_SPECS,
-    MAX_CONTACT_PADS, MAX_COUPLING_ROWS, MAX_FORCE_CLOSURE_DIRECTIONS, MAX_FRICTION_ITERS,
-    MAX_LEVER_ARM_ITERS, MAX_LM_ITERS, MAX_LM_RETRIES, MAX_QA_FRAMES, MAX_SELF_COLLISION_PAIRS,
-    MAX_SMOOTH_HALF_WINDOW, PadContactDiagnostic, QUARTER_FRAME_OFFSETS, QuarterFrameContactReport,
-    QuarterFrameSample, RetargetAdapter, RetargetClipConfig, RetargetConfig, SmoothingKernel,
-    WindowEdgeMode, WindowSmoothConfig, apply_couplings_q, check_clip_stitch_continuity,
-    coupling_residual_and_weight, enforce_hemisphere_continuity, evaluate_contact_objective,
-    evaluate_ferrari_canny_epsilon, fit_capsule_from_samples, match_bone_names,
+    ContactShadingChannels, ContactSolveReport, ContactSolverConfig, CouplingMode,
+    DEFAULT_STITCH_DOT_TOL, FittedCapsule, ForceClosureReport, HC_BISECTION_ITERS,
+    HC_MIN_RESTITUTION_FLOOR, HILL_MAX_PENNATION_SIN, HILL_MAX_REST_PENNATION_RAD, HillMuscleEval,
+    HillMusclePathPoint, HillMuscleSpec, JointAxisKind, JointLimitSpec, LeverArmSeatConfig,
+    LeverArmSeatReport, LinearJointCoupling, LocalRotationJacobian, MAX_ACTIVE_DOFS,
+    MAX_CAPSULE_SPECS, MAX_CONTACT_PADS, MAX_COUPLING_ROWS, MAX_FORCE_CLOSURE_DIRECTIONS,
+    MAX_FRICTION_ITERS, MAX_HILL_ITERS, MAX_LEVER_ARM_ITERS, MAX_LM_ITERS, MAX_LM_RETRIES,
+    MAX_MUSCLES, MAX_QA_FRAMES, MAX_SELF_COLLISION_PAIRS, MAX_SMOOTH_HALF_WINDOW, MAX_SOFT_PADS,
+    MAX_VIA_POINTS, MuscleShadingChannel, PadContactDiagnostic, PadShadingChannel,
+    QUARTER_FRAME_OFFSETS, QuarterFrameContactReport, QuarterFrameSample, RetargetAdapter,
+    RetargetClipConfig, RetargetConfig, SmoothingKernel, SoftPadEvalInput, SoftPadEvalOutput,
+    SoftPadMaterial, SoftPadMaterialSpec, WindowEdgeMode, WindowSmoothConfig, apply_couplings_q,
+    build_contact_shading_channels, check_clip_stitch_continuity, coupling_residual_and_weight,
+    enforce_hemisphere_continuity, eval_hill_mtu_length, evaluate_contact_objective,
+    evaluate_ferrari_canny_epsilon, evaluate_hill_muscles, evaluate_soft_pad,
+    evaluate_soft_pad_clip_step, evaluate_soft_pads, fit_capsule_from_samples,
+    hill_active_force_length, hill_force_velocity, hill_passive_force_length,
+    hill_tendon_force_strain, match_bone_names, pad_annular_bulge_profile, pad_palmar_mask,
     require_chain_bones, sample_quarter_frame_contacts, seat_chain_lever_arm_sdf,
-    smooth_quat_window, smooth_vec3_window, solve_friction_cone_forces, solve_multi_contact_lm,
-    validate_coupling_system,
+    smooth_quat_window, smooth_vec3_window, solve_friction_cone_forces, solve_hill_mtu_equilibrium,
+    solve_multi_contact_lm, validate_coupling_system,
 };
 pub use skeleton::{
     Bone, LocalPose, MAX_SKELETON_BONES, ModelPose, Skeleton, SkinPalette, Trs, mat4_mul_scalar,

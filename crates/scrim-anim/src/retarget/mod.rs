@@ -11,6 +11,7 @@ pub mod constraints;
 pub mod contact;
 pub mod contact_qa;
 pub mod fit;
+pub mod soft_pad;
 
 pub use adapter::{
     AmbiguousBoneMatch, BoneFrameHint, BoneMatchConfig, BoneMatchReport, BoneSide, RetargetAdapter,
@@ -37,6 +38,16 @@ pub use fit::{
     MAX_LEVER_ARM_ITERS, MAX_SELF_COLLISION_PAIRS, MAX_SMOOTH_HALF_WINDOW, SmoothingKernel,
     WindowEdgeMode, WindowSmoothConfig, fit_capsule_from_samples, seat_chain_lever_arm_sdf,
     smooth_quat_window, smooth_vec3_window,
+};
+pub use soft_pad::{
+    ContactShadingChannels, HC_BISECTION_ITERS, HC_MIN_RESTITUTION_FLOOR, HILL_MAX_PENNATION_SIN,
+    HILL_MAX_REST_PENNATION_RAD, HillMuscleEval, HillMusclePathPoint, HillMuscleSpec,
+    MAX_HILL_ITERS, MAX_MUSCLES, MAX_SOFT_PADS, MAX_VIA_POINTS, MuscleShadingChannel,
+    PadShadingChannel, SoftPadEvalInput, SoftPadEvalOutput, SoftPadMaterial, SoftPadMaterialSpec,
+    build_contact_shading_channels, eval_hill_mtu_length, evaluate_hill_muscles, evaluate_soft_pad,
+    evaluate_soft_pad_clip_step, evaluate_soft_pads, hill_active_force_length, hill_force_velocity,
+    hill_passive_force_length, hill_tendon_force_strain, pad_annular_bulge_profile,
+    pad_palmar_mask, solve_hill_mtu_equilibrium,
 };
 
 use scrim_core::Error;
