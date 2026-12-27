@@ -19,6 +19,22 @@ fn test_renderer(width: u32, height: u32) -> Renderer {
     .expect("renderer init")
 }
 
+// Keep all the palette fixtures at the same downlevel ceilings. A test
+// restricting just one limit must not require unrelated color/storage slots.
+fn skin_test_limits() -> wgpu::Limits {
+    required_limits(&wgpu::Limits::downlevel_defaults())
+}
+
+#[test]
+fn skin_fixtures_fit_a_two_attachment_adapter() {
+    let mut available = wgpu::Limits::downlevel_defaults();
+    available.max_color_attachments = 2;
+    available.max_storage_buffers_per_shader_stage = 3;
+    assert!(skin_test_limits().check_limits(&available));
+    available.max_color_attachments = 0;
+    assert!(!skin_test_limits().check_limits(&available));
+}
+
 fn restricted_downlevel_renderer(
     width: u32,
     height: u32,
@@ -31,7 +47,7 @@ fn restricted_downlevel_renderer(
     let summary = AdapterSummary::from(adapter.get_info());
     // Pin exact WebGPU downlevel_defaults() ceilings (max_bind_groups=4,
     // max_uniform_buffer_binding_size=16_384, max_storage_buffers_in_vertex_stage=1).
-    let mut limits = required_limits(&wgpu::Limits::downlevel_defaults());
+    let mut limits = skin_test_limits();
     if let Some(cap) = max_storage_binding {
         limits.max_storage_buffer_binding_size = cap;
     }
@@ -777,7 +793,7 @@ fn downlevel_256_bones_multi_palette_and_atomic_rejection() {
     desc.backends = wgpu::Backends::PRIMARY;
     let inst = wgpu::Instance::new(desc);
     let adapter = request_adapter(&inst, BackendPref::Auto).expect("adapter");
-    let mut tiny_limits = wgpu::Limits::downlevel_defaults();
+    let mut tiny_limits = skin_test_limits();
     tiny_limits.max_buffer_size = 20_000;
     let (tiny_dev, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("skin-tiny-buf-device"),
@@ -790,6 +806,7 @@ fn downlevel_256_bones_multi_palette_and_atomic_rejection() {
         .err()
         .expect("3 palettes must exceed 20_000 max_buffer_size");
     assert_eq!(plan_err.code, "E-RENDER");
+    assert!(plan_err.message.contains("max_buffer_size"), "{plan_err}");
 
     // 4) Exercise every remaining SkinUploadPlan::build device-limit rejection guard
     //    (max_uniform_buffer_binding_size, max_bind_groups, max_dynamic_uniform_buffers,
@@ -817,7 +834,7 @@ fn downlevel_256_bones_multi_palette_and_atomic_rejection() {
     ];
     let mut tested_limits = 0usize;
     for (name, tweak) in limit_cases {
-        let mut lim = wgpu::Limits::downlevel_defaults();
+        let mut lim = skin_test_limits();
         tweak(&mut lim);
         if let Ok((dev, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(name),
