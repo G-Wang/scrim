@@ -541,6 +541,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_contact_solver_hash".to_string(),
         case_m8_anim_contact_solver_hash(),
     );
+    cases.insert(
+        "m8::soft_pad_and_hill_mtu_hash".to_string(),
+        case_m8_soft_pad_and_hill_mtu_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -5054,6 +5058,291 @@ fn case_m8_anim_contact_solver_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministically hashes M8.3a viscoelastic soft-pad contact mechanics (Hertz effective
+/// curvature sweep, exact implicit Hunt–Crossley bisection, dorsal backing, Ciocarlie
+/// elliptic limit-surface projection, volume-conserving annular lateral bulge, palmar mask,
+/// stateless clip-step `delta_dot`), 1D Hill musculotendon equilibrium across slack/active/
+/// concentric/eccentric/steep-pennation regimes, and Layer 4 `ContactShadingChannels`.
+fn case_m8_soft_pad_and_hill_mtu_hash() -> u64 {
+    use scrim_anim::{
+        Bone, HillMusclePathPoint, HillMuscleSpec, ModelPose, PadContactDiagnostic, Skeleton,
+        SoftPadEvalInput, SoftPadMaterial, SoftPadMaterialSpec, Trs,
+        build_contact_shading_channels, evaluate_hill_muscles, evaluate_soft_pad_clip_step,
+        evaluate_soft_pads, pad_annular_bulge_profile, pad_palmar_mask, solve_hill_mtu_equilibrium,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Material construction & Hunt–Crossley implicit restitution bisection (`ln_f64_pos`).
+    let tip = SoftPadMaterial::fingertip_default();
+    let palm = SoftPadMaterial::palm_default();
+    let damped = SoftPadMaterial::new(SoftPadMaterialSpec {
+        restitution: 0.45,
+        ref_impact_speed: 0.8,
+        ..SoftPadMaterialSpec::default()
+    })
+    .unwrap();
+    let dead = SoftPadMaterial::new(SoftPadMaterialSpec {
+        restitution: 0.0,
+        ..SoftPadMaterialSpec::default()
+    })
+    .unwrap();
+    for m in [&tip, &palm, &damped, &dead] {
+        h.write_f64(m.effective_modulus_pa());
+        h.write_f64(m.alpha_hc());
+    }
+
+    // 2. 4-pad curvature + Ciocarlie + dorsal-backing + palmar-mask sweep.
+    let mk_diag = |pad_idx: u16, pen: f32, r2: f32, ft: Vec3| PadContactDiagnostic {
+        pad_idx,
+        bone_idx: pad_idx + 1,
+        enabled: true,
+        signed_distance: -pen,
+        gap: 0.0,
+        penetration: pen,
+        target_error: 0.0,
+        normal_alignment_deg: 2.5,
+        engagement_alpha: 1.0,
+        world_point: Vec3::new(0.01 * f32::from(pad_idx), 0.05, 0.02),
+        world_normal: Vec3::NEG_Y,
+        sdf_normal: Vec3::Y,
+        min_curvature_radius: r2,
+        force_world: Vec3::new(ft.x, -2.0, ft.z),
+        normal_force: 2.0,
+        tangent_force: ft,
+    };
+    let mats = [tip, tip, damped, palm];
+    let inputs = [
+        SoftPadEvalInput {
+            contact: mk_diag(0, 0.0012, f32::INFINITY, Vec3::new(0.4, 0.0, 0.1)),
+            friction_mu: 0.75,
+            delta_dot: 0.12,
+            spin_torque_nm: 0.004,
+            tangent_force_override: None,
+            dorsal_normal_world: Some(Vec3::Y),
+        },
+        SoftPadEvalInput {
+            contact: mk_diag(1, 0.0018, 0.012, Vec3::new(3.0, 0.0, 2.0)),
+            friction_mu: 0.65,
+            delta_dot: 0.0,
+            spin_torque_nm: 0.008,
+            tangent_force_override: Some(Vec3::new(3.5, 1.5, 2.0)),
+            dorsal_normal_world: None,
+        },
+        SoftPadEvalInput {
+            contact: mk_diag(2, 0.0038, 0.0, Vec3::new(0.8, 0.0, -0.3)),
+            friction_mu: 0.80,
+            delta_dot: 0.35,
+            spin_torque_nm: -0.002,
+            tangent_force_override: None,
+            dorsal_normal_world: Some(Vec3::new(0.95, 0.312_249_9, 0.0)),
+        },
+        SoftPadEvalInput {
+            contact: mk_diag(3, 0.0024, -0.018, Vec3::new(0.2, 0.0, 0.2)),
+            friction_mu: 0.70,
+            delta_dot: -0.05,
+            spin_torque_nm: 0.001,
+            tangent_force_override: None,
+            dorsal_normal_world: Some(Vec3::NEG_Y),
+        },
+    ];
+    let pad_outs = evaluate_soft_pads(&mats, &inputs).unwrap();
+    for out in &pad_outs {
+        for v in [
+            out.effective_radius,
+            out.indentation,
+            out.clamped_geom_indentation,
+            out.hertz_stiffness,
+            out.normal_force,
+            out.backing_multiplier,
+            out.patch_radius,
+            out.geo_chord_radius,
+            out.mean_pressure_pa,
+            out.peak_pressure_pa,
+            out.blanch_intensity,
+            out.tangent_force.x,
+            out.tangent_force.y,
+            out.tangent_force.z,
+            out.spin_torque_nm,
+            out.max_spin_torque_nm,
+            out.limit_surface_ratio,
+            out.slip_ratio,
+            out.bulge_inner_radius,
+            out.bulge_outer_radius,
+            out.peak_radial_bulge,
+            out.displaced_volume,
+            out.bulge_volume,
+            out.palmar_mask,
+        ] {
+            h.write_f32(v);
+        }
+        h.write_u8(u8::from(out.is_slipping));
+    }
+
+    // 3. Stateless clip-step backward difference + bulge & palmar profile samples.
+    let step_close = evaluate_soft_pad_clip_step(&tip, &inputs[0], 0.0005, 1.0 / 60.0).unwrap();
+    let step_sep = evaluate_soft_pad_clip_step(&tip, &inputs[0], 0.0035, 1.0 / 60.0).unwrap();
+    h.write_f32(step_close.normal_force);
+    h.write_f32(step_sep.normal_force);
+    for k in 0..5u32 {
+        let u = (k as f32 + 0.5) / 5.0;
+        let r = pad_outs[0].bulge_inner_radius
+            + u * (pad_outs[0].bulge_outer_radius - pad_outs[0].bulge_inner_radius);
+        h.write_f32(pad_annular_bulge_profile(
+            r,
+            pad_outs[0].bulge_inner_radius,
+            pad_outs[0].bulge_outer_radius,
+            pad_outs[0].peak_radial_bulge,
+        ));
+        h.write_f32(pad_palmar_mask(
+            Vec3::new(1.0 - 2.0 * u, 0.25, u - 0.5),
+            Vec3::Z,
+        ));
+    }
+
+    // 4. 3-muscle Hill 1D MTU sweep across an articulated chain + edge regimes.
+    let skel = Skeleton::new(
+        "m8_hill_arm",
+        vec![
+            Bone::new("upper", None, Trs::IDENTITY),
+            Bone::new("forearm", Some(0), Trs::from_translation(Vec3::ZERO)),
+            Bone::new(
+                "hand",
+                Some(1),
+                Trs::from_translation(Vec3::new(0.0, -0.26, 0.0)),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut lp = skel.bind_local_pose();
+    lp.bones[1].rotation = quat_from_rotation_x(-0.85);
+    lp.bones[2].rotation = quat_from_rotation_x(-0.35);
+    let mut mp = ModelPose::default();
+    skel.eval_model_pose(&lp, &mut mp);
+
+    let muscles = [
+        HillMuscleSpec {
+            muscle_id: 1,
+            path: vec![
+                HillMusclePathPoint {
+                    bone_idx: 0,
+                    local_point: Vec3::new(0.0, 0.24, 0.02),
+                },
+                HillMusclePathPoint {
+                    bone_idx: 1,
+                    local_point: Vec3::new(0.0, -0.04, 0.03),
+                },
+            ],
+            max_isometric_force: 500.0,
+            optimal_fiber_length: 0.12,
+            tendon_slack_length: 0.16,
+            rest_pennation_rad: 0.20,
+            max_shortening_speed: 10.0,
+            parallel_damping: 0.1,
+            tendon_linear_stiffness: 37.5,
+            tendon_toe_strain: 0.02,
+            max_iters: 24,
+        },
+        HillMuscleSpec {
+            muscle_id: 2,
+            path: vec![
+                HillMusclePathPoint {
+                    bone_idx: 0,
+                    local_point: Vec3::new(0.0, 0.22, -0.025),
+                },
+                HillMusclePathPoint {
+                    bone_idx: 1,
+                    local_point: Vec3::new(0.0, 0.02, -0.025),
+                },
+                HillMusclePathPoint {
+                    bone_idx: 1,
+                    local_point: Vec3::new(0.0, -0.05, -0.02),
+                },
+            ],
+            max_isometric_force: 650.0,
+            optimal_fiber_length: 0.11,
+            tendon_slack_length: 0.15,
+            rest_pennation_rad: 0.35,
+            max_shortening_speed: 10.0,
+            parallel_damping: 0.1,
+            tendon_linear_stiffness: 37.5,
+            tendon_toe_strain: 0.02,
+            max_iters: 24,
+        },
+        HillMuscleSpec {
+            muscle_id: 3,
+            path: vec![
+                HillMusclePathPoint {
+                    bone_idx: 1,
+                    local_point: Vec3::new(0.0, -0.06, 0.02),
+                },
+                HillMusclePathPoint {
+                    bone_idx: 2,
+                    local_point: Vec3::new(0.0, -0.04, 0.015),
+                },
+            ],
+            max_isometric_force: 220.0,
+            optimal_fiber_length: 0.07,
+            tendon_slack_length: 0.14,
+            rest_pennation_rad: 1.15,
+            max_shortening_speed: 10.0,
+            parallel_damping: 0.1,
+            tendon_linear_stiffness: 37.5,
+            tendon_toe_strain: 0.02,
+            max_iters: 24,
+        },
+    ];
+    let mut m_evals =
+        evaluate_hill_muscles(&muscles, &mp, &[0.85, 0.30, 0.95], &[-0.25, 0.40, 0.0]).unwrap();
+    // Add passive stretch + extreme stretch probes directly.
+    m_evals.push(solve_hill_mtu_equilibrium(&muscles[0], 0.34, 0.0, 0.0).unwrap());
+    m_evals.push(solve_hill_mtu_equilibrium(&muscles[0], 0.65, 1.0, 0.3).unwrap());
+    for ev in &m_evals {
+        for v in [
+            ev.mtu_length,
+            ev.fiber_length_norm,
+            ev.tendon_length_norm,
+            ev.pennation_rad,
+            ev.active_force_norm,
+            ev.passive_force_norm,
+            ev.velocity_factor,
+            ev.tendon_force_norm,
+            ev.tendon_force_n,
+            ev.bulge_ratio,
+        ] {
+            h.write_f32(v);
+        }
+        h.write_u8(u8::from(ev.is_slack));
+        h.write_u8(u8::from(ev.is_clamped_min));
+        h.write_f64(ev.residual);
+        h.write_u32(ev.iterations);
+    }
+
+    // 5. Layer 4 ContactShadingChannels handoff.
+    let channels =
+        build_contact_shading_channels(&pad_outs, &m_evals, &[0.1, 0.4, 0.85, 0.25], 0.020)
+            .unwrap();
+    for pc in &channels.pads {
+        for v in [
+            pc.blanch_intensity,
+            pc.shear_norm,
+            pc.crease_darkening,
+            pc.contact_ao_radius,
+            pc.contact_ao_weight,
+            pc.motion_fold_slope,
+        ] {
+            h.write_f32(v);
+        }
+    }
+    for mc in &channels.muscles {
+        for v in [mc.tension_norm, mc.bulge_ratio, mc.subcutaneous_contrast] {
+            h.write_f32(v);
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -5345,7 +5634,11 @@ mod tests {
             report.cases.get("m8::anim_contact_solver_hash"),
             Some(&0xddd8_b91c_1dba_3a5c)
         );
-        assert_eq!(report.aggregate_hash, 0x4b3c_5242_2559_1fc9);
+        assert_eq!(
+            report.cases.get("m8::soft_pad_and_hill_mtu_hash"),
+            Some(&0xe64c_8aea_9d24_3772)
+        );
+        assert_eq!(report.aggregate_hash, 0x6027_f765_faad_a59f);
     }
 
     #[test]

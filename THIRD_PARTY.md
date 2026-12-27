@@ -129,6 +129,17 @@ a PR is merged.
   Convergence of Frank–Wolfe Optimization Variants" (*NeurIPS*, 2015). Zero third-party code or
   neural network weights were copied.
 
+- **Viscoelastic Soft-Pad Contact Mechanics & 1D Hill Musculotendon Equilibrium** (`crates/scrim-anim/src/retarget/soft_pad.rs`):
+  Clean-room deterministic Rust implementations of published biomechanical formulations:
+  Hertz elastic contact and non-adhesive viscoelastic normal damping from K. H. Hunt and
+  F. R. E. Crossley, "Coefficient of Restitution Interpreted as Damping in Vibroimpact"
+  (*ASME Journal of Applied Mechanics*, 1975); soft-finger elliptic friction/spin limit surface
+  from M. Ciocarlie, C. Lackner, and P. Allen, "Soft Finger Model with Adaptive Contact Geometry
+  for Grasping and Manipulation Tasks" (*IEEE World Haptics*, 2007); and smooth `C^2` 1D
+  Hill-type musculotendon equilibrium curves with parallel damping from M. Millard et al.,
+  "Flexing Computational Muscle: Modeling and Simulation of Musculotendon Dynamics" (*ASME J.
+  Biomech. Eng.*, 2013). Zero third-party code was copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):
