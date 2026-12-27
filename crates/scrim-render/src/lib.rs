@@ -60,6 +60,7 @@ pub mod image;
 pub mod invariants;
 pub mod ir;
 pub mod mesh;
+pub mod multiview;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 
@@ -70,9 +71,7 @@ pub use scrim as __scrim;
 #[cfg(all(feature = "cli", feature = "gpu"))]
 pub use cli::run_clip;
 #[cfg(feature = "cli")]
-pub use cli::{
-    MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, parse_visual_check, run_img_diff, run_inspect,
-};
+pub use cli::{parse_visual_check, run_img_diff, run_inspect};
 pub use image::{
     ContactTile, ImageDiff, ImageMetrics, MAX_DECODE_BYTES, MAX_IMAGE_DIMENSION,
     MAX_PNG_FILE_BYTES, RenderedImage, contact_sheet, contact_sheet_dimensions,
@@ -92,6 +91,12 @@ pub use mesh::{
     Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, build_capsule, build_cube,
     build_cylinder, build_plane, build_sphere, generate_primitive, primitive_local_aabb,
 };
+pub use multiview::{
+    InstanceSelection, MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, MultiviewConfig, ResolvedViews,
+    ViewCamera, ViewSpec,
+};
+#[cfg(feature = "gpu")]
+pub use multiview::{MultiviewCapture, MultiviewOutput, ViewMetadata};
 #[cfg(feature = "gpu")]
 pub use renderer::{
     AdapterSummary, BackendPref, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,

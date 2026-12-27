@@ -25,11 +25,8 @@ use crate::ir::Frame;
 #[cfg(feature = "gpu")]
 use crate::renderer::{BackendPref, RenderConfig, Renderer};
 
-/// Maximum frames captured in a single `clip` invocation.
-pub const MAX_CLIP_FRAMES: usize = 64;
-
-/// Maximum aggregate raw RGBA bytes buffered across all frames in a single `clip` invocation (256 MiB).
-pub const MAX_CLIP_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+// Preserve the original CLI paths for downstream callers.
+pub use crate::multiview::{MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES};
 
 fn usage(msg: impl Into<String>) -> Error {
     Error::new("E-USAGE", msg)
