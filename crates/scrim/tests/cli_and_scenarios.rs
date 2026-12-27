@@ -2422,7 +2422,7 @@ max = 100.0
         let runner_sh = del_dir.0.join("runner.sh");
         fs::write(
             &runner_sh,
-            "#!/bin/sh\necho '{\"ok\":true,\"topic\":\"scene\",\"delegated\":true,\"args\":\"'$*'\"}'\n",
+            "#!/bin/sh\nprintf '{\"ok\":true,\"topic\":\"scene\",\"delegated\":true,\"cmd\":\"%s %s\"}\\n' \"$1\" \"$2\"\n",
         )
         .unwrap();
         let mut perms = fs::metadata(&runner_sh).unwrap().permissions();
@@ -2447,12 +2447,6 @@ max = 100.0
         .unwrap();
         assert_eq!(delegated["ok"], true);
         assert_eq!(delegated["delegated"], true);
-        assert!(
-            delegated["args"]
-                .as_str()
-                .unwrap()
-                .contains("describe scene"),
-            "{delegated}"
-        );
+        assert_eq!(delegated["cmd"], "describe scene", "{delegated}");
     }
 }

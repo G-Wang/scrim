@@ -1793,7 +1793,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
 #[test]
 fn cli_inspect_and_clip_honor_declarative_sim_scene() {
     use scrim::{Game, Host};
-    use scrim_core::{Name, Plugin, Transform};
+    use scrim_core::{App, Name, Plugin, Sim, Transform};
     use scrim_render::cli::run_inspect;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -876,7 +876,7 @@ prefab = "tank"
 
 #[test]
 fn dos_bounds_deep_merge_large_merge_and_path_security_guards() {
-    // 1. P0 #4: Prefab expansion memory-amplification DoS capped cleanly at MAX_SCENE_EXPANDED_BYTES
+    // 1. P0 #4 + Pass 2 P1: Prefab expansion & prefab_cache alias memory-amplification DoS capped at MAX_SCENE_EXPANDED_BYTES
     let big_str = "X".repeat(64 * 1024);
     let mut bomb = format!("[prefab.big]\n[prefab.big.components.health]\ntag = \"{big_str}\"\n");
     for _ in 0..600 {
@@ -884,6 +884,33 @@ fn dos_bounds_deep_merge_large_merge_and_path_security_guards() {
     }
     assert_eq!(
         parse_scene_str("bomb.toml", &bomb).unwrap_err().code,
+        "E-SCENE"
+    );
+
+    // 0-entity prefab alias bomb (600 aliases extending one 64 KiB prefab component) -> E-SCENE
+    let mut alias_bomb =
+        format!("[prefab.big]\n[prefab.big.components.health]\ntag = \"{big_str}\"\n");
+    for i in 0..600 {
+        alias_bomb.push_str(&format!("[prefab.p{i:04}]\nextends = \"big\"\n"));
+    }
+    assert_eq!(
+        parse_scene_str("alias_bomb.toml", &alias_bomb)
+            .unwrap_err()
+            .code,
+        "E-SCENE"
+    );
+
+    // 0-entity prefab child alias bomb (600 aliases extending one prefab with a 64 KiB child) -> E-SCENE
+    let mut child_alias_bomb = format!(
+        "[prefab.big]\n[[prefab.big.children]]\nname = \"ch\"\n[prefab.big.children.components.health]\ntag = \"{big_str}\"\n"
+    );
+    for i in 0..600 {
+        child_alias_bomb.push_str(&format!("[prefab.p{i:04}]\nextends = \"big\"\n"));
+    }
+    assert_eq!(
+        parse_scene_str("child_alias_bomb.toml", &child_alias_bomb)
+            .unwrap_err()
+            .code,
         "E-SCENE"
     );
 

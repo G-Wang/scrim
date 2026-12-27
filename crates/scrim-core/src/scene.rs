@@ -961,10 +961,44 @@ fn estimate_components_toml_bytes(
     Ok(total)
 }
 
+fn estimate_entity_list_toml_bytes(
+    entities: &[EntitySpec],
+    depth: usize,
+    ctx: &str,
+) -> Result<usize, Error> {
+    if depth > MAX_CHILD_DEPTH + 1 {
+        return Err(scene_err(format!(
+            "{ctx}: nested `children` depth exceeds MAX_CHILD_DEPTH ({MAX_CHILD_DEPTH})"
+        )));
+    }
+    let mut total: usize = 0;
+    for (idx, ent) in entities.iter().enumerate() {
+        let ectx = format!("{ctx}[{idx}]");
+        let name_len = ent.name.as_ref().map_or(0, String::len);
+        let pf_len = ent.prefab.as_ref().map_or(0, String::len);
+        let par_len = ent.parent.as_ref().map_or(0, String::len);
+        let comp_bytes = estimate_components_toml_bytes(&ent.components, &ectx)?;
+        let child_bytes = estimate_entity_list_toml_bytes(&ent.children, depth + 1, &ectx)?;
+        total = total
+            .saturating_add(name_len)
+            .saturating_add(pf_len)
+            .saturating_add(par_len)
+            .saturating_add(comp_bytes)
+            .saturating_add(child_bytes);
+        if total > MAX_SCENE_EXPANDED_BYTES {
+            return Err(scene_err(format!(
+                "{ectx}: expanded scene payload exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
+            )));
+        }
+    }
+    Ok(total)
+}
+
 fn resolve_prefab(
     name: &str,
     raw_prefabs: &BTreeMap<String, PrefabSpec>,
     cache: &mut BTreeMap<String, ResolvedPrefab>,
+    prefab_cache_bytes: &mut usize,
     visiting: &mut BTreeSet<String>,
     depth: usize,
 ) -> Result<ResolvedPrefab, Error> {
@@ -990,7 +1024,14 @@ fn resolve_prefab(
         )));
     };
     let (components, children, chain_depth) = if let Some(parent_name) = &spec.extends {
-        let parent = match resolve_prefab(parent_name, raw_prefabs, cache, visiting, depth + 1) {
+        let parent = match resolve_prefab(
+            parent_name,
+            raw_prefabs,
+            cache,
+            prefab_cache_bytes,
+            visiting,
+            depth + 1,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 visiting.remove(name);
@@ -1002,6 +1043,13 @@ fn resolve_prefab(
             visiting.remove(name);
             return Err(scene_err(format!(
                 "prefab `{name}` `extends` chain depth {chain_depth} exceeds MAX_PREFAB_DEPTH ({MAX_PREFAB_DEPTH})"
+            )));
+        }
+        // Pre-check cumulative prefab cache budget before cloning/merging parent's payload.
+        if prefab_cache_bytes.saturating_add(parent.approx_bytes) > MAX_SCENE_EXPANDED_BYTES {
+            visiting.remove(name);
+            return Err(scene_err(format!(
+                "prefab `{name}` extending `{parent_name}` exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
             )));
         }
         let components = match merge_component_tables(&parent.components, &spec.components) {
@@ -1022,14 +1070,28 @@ fn resolve_prefab(
     } else {
         (spec.components.clone(), spec.children.clone(), 0)
     };
-    let approx_bytes = match estimate_components_toml_bytes(&components, &format!("prefab.{name}"))
-    {
+    let comp_bytes = match estimate_components_toml_bytes(&components, &format!("prefab.{name}")) {
         Ok(b) => b,
         Err(e) => {
             visiting.remove(name);
             return Err(e);
         }
     };
+    let child_bytes =
+        match estimate_entity_list_toml_bytes(&children, 1, &format!("prefab.{name}.children")) {
+            Ok(b) => b,
+            Err(e) => {
+                visiting.remove(name);
+                return Err(e);
+            }
+        };
+    let approx_bytes = comp_bytes.saturating_add(child_bytes);
+    if let Err(e) =
+        charge_expanded_bytes(prefab_cache_bytes, approx_bytes, &format!("prefab.{name}"))
+    {
+        visiting.remove(name);
+        return Err(e);
+    }
     let resolved = ResolvedPrefab {
         components,
         children,
@@ -1104,11 +1166,19 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
         }
     }
 
-    // Resolve all prefab inheritance chains in deterministic BTreeMap order.
+    // Resolve all prefab inheritance chains in deterministic BTreeMap order under cumulative budget.
     let mut prefab_cache: BTreeMap<String, ResolvedPrefab> = BTreeMap::new();
+    let mut prefab_cache_bytes: usize = 0;
     for pname in merged_prefabs.keys() {
         let mut visiting = BTreeSet::new();
-        resolve_prefab(pname, &merged_prefabs, &mut prefab_cache, &mut visiting, 0)?;
+        resolve_prefab(
+            pname,
+            &merged_prefabs,
+            &mut prefab_cache,
+            &mut prefab_cache_bytes,
+            &mut visiting,
+            0,
+        )?;
     }
 
     // Convert merged resources to canonical JSON objects under the expanded-payload budget.
@@ -1354,29 +1424,26 @@ fn flatten_entity(
         let mut consumed_override: Vec<bool> = vec![false; spec.children.len()];
         let child_prefix = symbolic_name.as_deref();
         for pf_ch in pf_children {
-            let effective = if let Some(ch_name) = &pf_ch.name {
-                if let Some((oi, ov)) = spec
+            let effective: std::borrow::Cow<'_, EntitySpec> = if let Some(ch_name) = &pf_ch.name
+                && let Some((oi, ov)) = spec
                     .children
                     .iter()
                     .enumerate()
                     .find(|(_, c)| c.name.as_deref() == Some(ch_name.as_str()))
-                {
-                    consumed_override[oi] = true;
-                    match merge_entity_spec(pf_ch, ov, depth + 1) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            active_prefabs.remove(pname);
-                            return Err(e);
-                        }
+            {
+                consumed_override[oi] = true;
+                match merge_entity_spec(pf_ch, ov, depth + 1) {
+                    Ok(m) => std::borrow::Cow::Owned(m),
+                    Err(e) => {
+                        active_prefabs.remove(pname);
+                        return Err(e);
                     }
-                } else {
-                    pf_ch.clone()
                 }
             } else {
-                pf_ch.clone()
+                std::borrow::Cow::Borrowed(pf_ch)
             };
             let res = flatten_entity(
-                &effective,
+                effective.as_ref(),
                 Some(slot),
                 true,
                 child_prefix,
