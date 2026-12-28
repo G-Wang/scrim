@@ -263,6 +263,67 @@ impl MeshData {
         }
         Ok(Aabb { min, max })
     }
+
+    /// Raw GPU vertex + index buffer byte size (`vertices * size_of::<Vertex>() + indices * 4`).
+    #[inline]
+    pub(crate) fn raw_byte_size(&self) -> u64 {
+        (self.vertices.len() as u64)
+            .saturating_mul(std::mem::size_of::<Vertex>() as u64)
+            .saturating_add(
+                (self.indices.len() as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            )
+    }
+
+    /// Computes a deterministic 128-bit content hash (two independent seeded FNV-1a streams)
+    /// over raw vertex and index bytes plus element counts for GPU cache invalidation.
+    pub(crate) fn content_hash(&self) -> [u64; 2] {
+        use scrim_math::hash::Fnv1a64;
+
+        let v_bytes: &[u8] = bytemuck::cast_slice(&self.vertices);
+        let i_bytes: &[u8] = bytemuck::cast_slice(&self.indices);
+
+        let mut a = Fnv1a64::new();
+        a.write_str("scrim-custom-mesh-a-v1");
+        a.write_u64(self.vertices.len() as u64);
+        a.write_u64(self.indices.len() as u64);
+        a.write_bytes(v_bytes);
+        a.write_bytes(i_bytes);
+
+        let mut b = Fnv1a64::new();
+        b.write_str("scrim-custom-mesh-b-v1");
+        b.write_u64(self.indices.len() as u64);
+        b.write_u64(self.vertices.len() as u64);
+        b.write_bytes(i_bytes);
+        b.write_bytes(v_bytes);
+
+        [a.finish(), b.finish()]
+    }
+
+    /// Computes a canonical, endian-independent (`-0.0 -> +0.0`) 128-bit digest for
+    /// cross-architecture `Frame::ir_hash()` stability.
+    pub(crate) fn ir_content_hash(&self) -> [u64; 2] {
+        use scrim_math::hash::Fnv1a64;
+
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x517c_c1b7_2722_0a95);
+        a.write_str("scrim-prepared-mesh-ir-a-v1");
+        b.write_str("scrim-prepared-mesh-ir-b-v1");
+        a.write_u64(self.vertices.len() as u64);
+        b.write_u64(self.vertices.len() as u64);
+        for v in &self.vertices {
+            for &c in v.position.iter().chain(v.normal.iter()).chain(v.uv.iter()) {
+                a.write_f32(c);
+                b.write_f32(c);
+            }
+        }
+        a.write_u64(self.indices.len() as u64);
+        b.write_u64(self.indices.len() as u64);
+        for &idx in &self.indices {
+            a.write_u32(idx);
+            b.write_u32(idx);
+        }
+        [a.finish(), b.finish()]
+    }
 }
 
 /// Generates deterministic local geometry for any non-custom [`Primitive`].

@@ -13,7 +13,9 @@ use crate::mesh::skin::{
     MAX_SKIN_BONES, SkinInfluence, validate_and_bounds_skinned, validate_skin_influences,
     validate_skin_palette,
 };
-use crate::mesh::{Aabb, MAX_VERTICES_PER_MESH, MeshData, primitive_local_aabb};
+use crate::mesh::{
+    Aabb, MAX_INDICES_PER_MESH, MAX_VERTICES_PER_MESH, MeshData, Vertex, primitive_local_aabb,
+};
 use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
 use scrim_core::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use scrim_core::{Error, Sim, Value};
@@ -1923,6 +1925,14 @@ impl Primitive {
         ctx: &str,
         custom_meshes: &BTreeMap<String, MeshData>,
     ) -> Result<(), Error> {
+        self.validate_with_lookup(ctx, |name| custom_meshes.contains_key(name))
+    }
+
+    fn validate_with_lookup(
+        &self,
+        ctx: &str,
+        has_custom_mesh: impl Fn(&str) -> bool,
+    ) -> Result<(), Error> {
         match self {
             Self::Cube { half_extents: h } => {
                 if !vec3_finite(*h)
@@ -2052,9 +2062,9 @@ impl Primitive {
                 }
             }
             Self::Custom(name) => {
-                if !custom_meshes.contains_key(name) {
+                if !has_custom_mesh(name) {
                     return Err(render_err(format!(
-                        "{ctx}: Primitive::Custom({name:?}) not found in Frame::custom_meshes"
+                        "{ctx}: Primitive::Custom({name:?}) not found in Frame::custom_meshes or Frame::prepared_meshes"
                     )));
                 }
             }
@@ -2136,6 +2146,14 @@ impl Instance {
         idx: usize,
         custom_meshes: &BTreeMap<String, MeshData>,
     ) -> Result<(), Error> {
+        self.validate_with_lookup(idx, |name| custom_meshes.contains_key(name))
+    }
+
+    fn validate_with_lookup(
+        &self,
+        idx: usize,
+        has_custom_mesh: impl Fn(&str) -> bool,
+    ) -> Result<(), Error> {
         let ctx = format!("instances[{idx}] ({})", self.label);
         if !vec3_finite(self.position) {
             return Err(render_err(format!("{ctx}: non-finite position")));
@@ -2164,7 +2182,7 @@ impl Instance {
                 "{ctx}: transform produces non-finite model or normal matrix"
             )));
         }
-        self.mesh.validate(&ctx, custom_meshes)?;
+        self.mesh.validate_with_lookup(&ctx, has_custom_mesh)?;
         if let Primitive::Billboard { half_extents: h } = self.mesh {
             let r_xz = h.x * self.scale.x.abs();
             let hy = h.y * self.scale.y.abs();
@@ -3072,6 +3090,217 @@ impl PlanarReflectionConfig {
     }
 }
 
+#[derive(Debug)]
+struct PreparedMeshInner {
+    mesh: MeshData,
+    content_hash: [u64; 2],
+    ir_content_hash: [u64; 2],
+    local_aabb: Aabb,
+    uv_in_bounds: bool,
+    raw_bytes: u64,
+}
+
+/// Validated, immutable, cheaply cloneable (`Arc`-backed) custom triangle mesh.
+///
+/// Precomputes mesh validation, local AABB, UV range check, and 128-bit content digests
+/// once at construction so reusing static geometry across ticks in [`Frame::prepared_meshes`]
+/// avoids both `Vec` cloning and per-frame CPU rehashing during GPU cache staging.
+#[derive(Clone, Debug)]
+pub struct PreparedMesh {
+    inner: std::sync::Arc<PreparedMeshInner>,
+}
+
+impl PreparedMesh {
+    /// Validates `mesh` and caches its local AABB, UV range check, and content hashes once.
+    pub fn new(mesh: MeshData) -> Result<Self, Error> {
+        mesh.validate("prepared_mesh")?;
+        let local_aabb = mesh.local_aabb()?;
+        let uv_in_bounds = mesh
+            .vertices
+            .iter()
+            .all(|v| v.uv.iter().all(|c| c.abs() <= MAX_UV_MAGNITUDE));
+        let content_hash = mesh.content_hash();
+        let ir_content_hash = mesh.ir_content_hash();
+        let raw_bytes = mesh.raw_byte_size();
+        Ok(Self {
+            inner: std::sync::Arc::new(PreparedMeshInner {
+                mesh,
+                content_hash,
+                ir_content_hash,
+                local_aabb,
+                uv_in_bounds,
+                raw_bytes,
+            }),
+        })
+    }
+
+    /// Underlying validated [`MeshData`].
+    #[inline]
+    pub fn mesh(&self) -> &MeshData {
+        &self.inner.mesh
+    }
+
+    /// Deterministic 128-bit content hash over raw vertex/index bytes and counts
+    /// (matches `CustomMeshCache` invalidation verbatim).
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.inner.content_hash
+    }
+
+    /// Precomputed local-space bounding box of this mesh.
+    #[inline]
+    pub fn local_aabb(&self) -> Aabb {
+        self.inner.local_aabb
+    }
+
+    /// Raw GPU vertex + index buffer byte size.
+    #[inline]
+    pub fn byte_size(&self) -> u64 {
+        self.inner.raw_bytes
+    }
+
+    /// Number of vertices in this mesh.
+    #[inline]
+    pub fn vertex_count(&self) -> usize {
+        self.inner.mesh.vertices.len()
+    }
+
+    /// Number of triangle indices in this mesh.
+    #[inline]
+    pub fn index_count(&self) -> usize {
+        self.inner.mesh.indices.len()
+    }
+
+    #[inline]
+    pub(crate) fn uv_in_bounds(&self) -> bool {
+        self.inner.uv_in_bounds
+    }
+
+    #[inline]
+    pub(crate) fn ir_content_hash(&self) -> [u64; 2] {
+        self.inner.ir_content_hash
+    }
+}
+
+impl PartialEq for PreparedMesh {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.ir_content_hash == other.inner.ir_content_hash
+                && self.inner.mesh == other.inner.mesh)
+    }
+}
+
+impl Serialize for PreparedMesh {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.mesh().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PreparedMesh {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "MeshData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_mesh_vertices")]
+            vertices: Vec<Vertex>,
+            #[serde(deserialize_with = "bounded_mesh_indices")]
+            indices: Vec<u32>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(MeshData {
+            vertices: raw.vertices,
+            indices: raw.indices,
+        })
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_mesh_vertices<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vertex>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<Vertex>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of mesh Vertex entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = seq.next_element::<Vertex>()? {
+                if out.len() == MAX_VERTICES_PER_MESH {
+                    return Err(serde::de::Error::custom(format!(
+                        "prepared mesh vertex count exceeds MAX_VERTICES_PER_MESH ({MAX_VERTICES_PER_MESH})"
+                    )));
+                }
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+fn bounded_mesh_indices<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<u32>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of mesh u32 triangle indices")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(idx) = seq.next_element::<u32>()? {
+                if out.len() == MAX_INDICES_PER_MESH {
+                    return Err(serde::de::Error::custom(format!(
+                        "prepared mesh index count exceeds MAX_INDICES_PER_MESH ({MAX_INDICES_PER_MESH})"
+                    )));
+                }
+                out.push(idx);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+fn bounded_prepared_meshes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, PreparedMesh>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<String, PreparedMesh>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique prepared mesh names")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut meshes = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if meshes.len() == MAX_CUSTOM_MESHES {
+                    return Err(serde::de::Error::custom(format!(
+                        "prepared_meshes exceed MAX_CUSTOM_MESHES ({MAX_CUSTOM_MESHES})"
+                    )));
+                }
+                if meshes.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate prepared_meshes key {key:?}"
+                    )));
+                }
+                let mesh = map.next_value::<PreparedMesh>()?;
+                meshes.insert(key, mesh);
+            }
+            Ok(meshes)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -3082,6 +3311,15 @@ pub struct Frame {
     pub sun: DirectionalLight,
     pub point_lights: Vec<PointLight>,
     pub custom_meshes: BTreeMap<String, MeshData>,
+    /// Opt-in validated, immutable [`PreparedMesh`] registry for zero-copy, zero-rehash
+    /// static custom geometry shared across frames (`Primitive::Custom(name)` resolves
+    /// against both `custom_meshes` and `prepared_meshes`; duplicate keys are rejected).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_prepared_meshes"
+    )]
+    pub prepared_meshes: BTreeMap<String, PreparedMesh>,
     /// Optional per-vertex [`SkinInfluence`] streams keyed by custom mesh name.
     #[serde(
         default,
@@ -3177,6 +3415,7 @@ impl Default for Frame {
             sun: DirectionalLight::default(),
             point_lights: Vec::new(),
             custom_meshes: BTreeMap::new(),
+            prepared_meshes: BTreeMap::new(),
             skin_influences: BTreeMap::new(),
             skin_palettes: BTreeMap::new(),
             textures: BTreeMap::new(),
@@ -3210,6 +3449,7 @@ pub struct ProjectedInstance {
 }
 
 type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
+type CustomMeshHashes<'a> = BTreeMap<&'a str, std::sync::OnceLock<[u64; 2]>>;
 
 /// One validated, immutable frame and the local bounds of every referenced
 /// custom mesh in each pose. Share it across inspection, projection, hashing
@@ -3228,14 +3468,17 @@ type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
 pub struct PreparedFrame<'a> {
     frame: &'a Frame,
     custom_bounds: CustomBounds<'a>,
+    custom_mesh_hashes: CustomMeshHashes<'a>,
 }
 
 impl<'a> PreparedFrame<'a> {
     /// Validate and collect local bounds once per distinct mesh/palette pair.
     pub fn prepare(frame: &'a Frame) -> Result<Self, Error> {
+        let (custom_bounds, custom_mesh_hashes) = frame.validate_and_collect(true)?;
         Ok(Self {
             frame,
-            custom_bounds: frame.validate_and_collect(true)?,
+            custom_bounds,
+            custom_mesh_hashes,
         })
     }
 
@@ -3247,6 +3490,25 @@ impl<'a> PreparedFrame<'a> {
     /// Canonical Render IR digest. Reuses validation, including skin checks.
     pub fn ir_hash(&self) -> String {
         self.frame.ir_hash_validated()
+    }
+
+    /// Returns `(content_hash, bytes_hashed_now)` for a custom or prepared mesh.
+    ///
+    /// `bytes_hashed_now` is `0` for [`PreparedMesh`] entries (hashed once at construction)
+    /// and for repeat lookups of raw `Frame::custom_meshes` on the same [`PreparedFrame`].
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn custom_mesh_hash(&self, name: &str) -> Option<([u64; 2], u64)> {
+        if let Some(pm) = self.frame.prepared_meshes.get(name) {
+            return Some((pm.content_hash(), 0));
+        }
+        let cell = self.custom_mesh_hashes.get(name)?;
+        let mut hashed_bytes = 0u64;
+        let hash = *cell.get_or_init(|| {
+            let mesh = &self.frame.custom_meshes[name];
+            hashed_bytes = mesh.raw_byte_size();
+            mesh.content_hash()
+        });
+        Some((hash, hashed_bytes))
     }
 
     /// World bounds of the entire scene, or the standard empty-scene box.
@@ -3352,13 +3614,30 @@ impl Frame {
         })
     }
 
+    /// Looks up a custom mesh by key in either [`Frame::custom_meshes`] or [`Frame::prepared_meshes`].
+    #[inline]
+    pub fn custom_mesh(&self, name: &str) -> Option<&MeshData> {
+        self.custom_meshes
+            .get(name)
+            .or_else(|| self.prepared_meshes.get(name).map(PreparedMesh::mesh))
+    }
+
+    /// Returns `true` if `name` is registered in either [`Frame::custom_meshes`] or [`Frame::prepared_meshes`].
+    #[inline]
+    pub fn has_custom_mesh(&self, name: &str) -> bool {
+        self.custom_meshes.contains_key(name) || self.prepared_meshes.contains_key(name)
+    }
+
     /// Validates every camera, light, environment, custom mesh, skin registry, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
         self.validate_and_collect(false).map(drop)
     }
 
     // Validation alone need not walk unskinned vertices a second time.
-    fn validate_and_collect(&self, collect_static: bool) -> Result<CustomBounds<'_>, Error> {
+    fn validate_and_collect(
+        &self,
+        collect_static: bool,
+    ) -> Result<(CustomBounds<'_>, CustomMeshHashes<'_>), Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
             return Err(render_err(format!(
                 "frame.elapsed_s = {} must be finite and >= 0.0",
@@ -3416,17 +3695,34 @@ impl Frame {
                 "frame has {shadowed_points} shadowed point lights (maximum is {MAX_SHADOWED_POINT_LIGHTS})"
             )));
         }
-        if self.custom_meshes.len() > MAX_CUSTOM_MESHES {
+        let total_custom_meshes = self
+            .custom_meshes
+            .len()
+            .saturating_add(self.prepared_meshes.len());
+        if total_custom_meshes > MAX_CUSTOM_MESHES {
             return Err(render_err(format!(
-                "frame has {} custom meshes (maximum is {MAX_CUSTOM_MESHES})",
-                self.custom_meshes.len()
+                "frame has {total_custom_meshes} custom meshes (maximum is {MAX_CUSTOM_MESHES})"
             )));
         }
+        let mut custom_mesh_hashes = CustomMeshHashes::new();
         for (name, mesh) in &self.custom_meshes {
             if name.trim().is_empty() {
                 return Err(render_err("custom_meshes key must not be empty"));
             }
             mesh.validate(&format!("custom_meshes[{name:?}]"))?;
+            if collect_static {
+                custom_mesh_hashes.insert(name.as_str(), std::sync::OnceLock::new());
+            }
+        }
+        for name in self.prepared_meshes.keys() {
+            if name.trim().is_empty() {
+                return Err(render_err("prepared_meshes key must not be empty"));
+            }
+            if self.custom_meshes.contains_key(name) {
+                return Err(render_err(format!(
+                    "duplicate custom mesh key {name:?} in both Frame::custom_meshes and Frame::prepared_meshes"
+                )));
+            }
         }
         if self.skin_palettes.len() > MAX_SKIN_PALETTES {
             return Err(render_err(format!(
@@ -3455,16 +3751,16 @@ impl Frame {
         }
         let mut remaining_skin_bytes = MAX_FRAME_SKIN_INFLUENCE_BYTES;
         for (name, inf) in &self.skin_influences {
-            let mesh = self.custom_meshes.get(name).ok_or_else(|| {
+            let mesh = self.custom_mesh(name).ok_or_else(|| {
                 render_err(format!(
-                    "skin_influences[{name:?}] has no matching custom_meshes entry"
+                    "skin_influences[{name:?}] has no matching custom_meshes or prepared_meshes entry"
                 ))
             })?;
             validate_skin_influences(inf.influences(), MAX_SKIN_BONES)
                 .map_err(|e| render_err(format!("skin_influences[{name:?}]: {}", e.message)))?;
             if inf.len() != mesh.vertices.len() {
                 return Err(render_err(format!(
-                    "skin_influences[{name:?}] length {} does not match custom_meshes[{name:?}] vertex count {}",
+                    "skin_influences[{name:?}] length {} does not match custom mesh {name:?} vertex count {}",
                     inf.len(),
                     mesh.vertices.len()
                 )));
@@ -3509,7 +3805,7 @@ impl Frame {
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
-            inst.validate(i, &self.custom_meshes)?;
+            inst.validate_with_lookup(i, |name| self.has_custom_mesh(name))?;
             if let Some(pkey) = inst.skin_palette {
                 let Primitive::Custom(name) = &inst.mesh else {
                     return Err(render_err(format!(
@@ -3532,7 +3828,9 @@ impl Frame {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     bounds.entry((name.as_str(), Some(pkey)))
                 {
-                    let mesh = &self.custom_meshes[name];
+                    let mesh = self
+                        .custom_mesh(name)
+                        .expect("validated custom mesh exists");
                     let local = inf.posed_bounds(mesh, pal).map_err(|e| {
                         render_err(format!(
                             "instances[{i}] ({}) skinning validation failed: {}",
@@ -3546,7 +3844,12 @@ impl Frame {
                 && let std::collections::btree_map::Entry::Vacant(entry) =
                     bounds.entry((name.as_str(), None))
             {
-                entry.insert(self.custom_meshes[name].local_aabb()?);
+                let local = if let Some(pm) = self.prepared_meshes.get(name) {
+                    pm.local_aabb()
+                } else {
+                    self.custom_meshes[name].local_aabb()?
+                };
+                entry.insert(local);
             }
             if let Some(shader_key) = inst.material.surface_shader
                 && !self.surface_shaders.contains_key(&shader_key)
@@ -3559,14 +3862,20 @@ impl Frame {
             if (inst.material.has_uv_texture() || inst.material.surface_shader.is_some())
                 && let Primitive::Custom(name) = &inst.mesh
                 && sampled_meshes.insert(name)
-                && self.custom_meshes[name]
-                    .vertices
-                    .iter()
-                    .any(|v| v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE))
             {
-                return Err(render_err(format!(
-                    "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
-                )));
+                let uv_out_of_bounds = if let Some(pm) = self.prepared_meshes.get(name) {
+                    !pm.uv_in_bounds()
+                } else {
+                    self.custom_meshes[name]
+                        .vertices
+                        .iter()
+                        .any(|v| v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE))
+                };
+                if uv_out_of_bounds {
+                    return Err(render_err(format!(
+                        "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
+                    )));
+                }
             }
             if !inst.material.has_any_texture() {
                 continue;
@@ -3624,7 +3933,7 @@ impl Frame {
                 }
             }
         }
-        Ok(bounds)
+        Ok((bounds, custom_mesh_hashes))
     }
 
     fn custom_local_aabb(
@@ -3633,10 +3942,10 @@ impl Frame {
         skin_palette: Option<u64>,
         label: &str,
     ) -> Result<Aabb, Error> {
-        let mesh = self.custom_meshes.get(name).ok_or_else(|| {
-            render_err(format!("instance {label:?}: unknown custom mesh {name:?}"))
-        })?;
         if let Some(pkey) = skin_palette {
+            let mesh = self.custom_mesh(name).ok_or_else(|| {
+                render_err(format!("instance {label:?}: unknown custom mesh {name:?}"))
+            })?;
             let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
                 render_err(format!(
                     "instance {label:?}: missing skin_palette key {pkey}"
@@ -3648,7 +3957,12 @@ impl Frame {
                 ))
             })?;
             inf.posed_bounds(mesh, pal)
+        } else if let Some(pm) = self.prepared_meshes.get(name) {
+            Ok(pm.local_aabb())
         } else {
+            let mesh = self.custom_meshes.get(name).ok_or_else(|| {
+                render_err(format!("instance {label:?}: unknown custom mesh {name:?}"))
+            })?;
             mesh.local_aabb()
         }
     }
@@ -4348,6 +4662,20 @@ impl Frame {
                 }
             }
         }
+
+        // Gated Issue #142 PreparedMesh block (O(1) per mesh; preserves all 30 prior golden digests when empty).
+        if !self.prepared_meshes.is_empty() {
+            h.write_str("scrim-render-ir-prepared-meshes-v1");
+            h.write_u64(self.prepared_meshes.len() as u64);
+            for (name, pm) in &self.prepared_meshes {
+                h.write_str(name);
+                h.write_u64(pm.vertex_count() as u64);
+                h.write_u64(pm.index_count() as u64);
+                for word in pm.ir_content_hash() {
+                    h.write_u64(word);
+                }
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -4489,7 +4817,7 @@ impl Frame {
             "area_light_count": self.area_lights.len(),
             "area_lights": self.area_lights,
             "point_light_count": self.point_lights.len(),
-            "custom_mesh_count": self.custom_meshes.len(),
+            "custom_mesh_count": self.custom_meshes.len() + self.prepared_meshes.len(),
             "skin_palette_count": self.skin_palettes.len(),
             "skin_palettes": skin_palettes_json,
             "skin_influence_count": self.skin_influences.len(),
@@ -4871,5 +5199,190 @@ mod highlight_ir_tests {
             });
             assert_eq!(f.ir_hash().is_ok(), n.is_finite() && n >= 0.);
         }
+    }
+
+    #[test]
+    fn prepared_mesh_and_prepared_frame_hash_caching_contract() {
+        use crate::mesh::build_cube;
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PreparedFrame<'_>>();
+        assert_send_sync::<PreparedMesh>();
+
+        // 1. PreparedMesh::new rejects invalid meshes with E-RENDER.
+        let empty = MeshData {
+            vertices: vec![],
+            indices: vec![],
+        };
+        assert_eq!(PreparedMesh::new(empty).unwrap_err().code, "E-RENDER");
+
+        let mut bad_idx = build_cube(Vec3::splat(0.5));
+        bad_idx.indices[0] = 9999;
+        assert_eq!(PreparedMesh::new(bad_idx).unwrap_err().code, "E-RENDER");
+
+        let mut zero_norm = build_cube(Vec3::splat(0.5));
+        zero_norm.vertices[0].normal = [0.0, 0.0, 0.0];
+        assert_eq!(PreparedMesh::new(zero_norm).unwrap_err().code, "E-RENDER");
+
+        // 2. Accessors, PartialEq (-0.0 vs +0.0), content_hash vs ir_content_hash, and Arc sharing.
+        let cube = build_cube(Vec3::splat(0.5));
+        let pm1 = PreparedMesh::new(cube.clone()).unwrap();
+        let pm2 = PreparedMesh::new(cube.clone()).unwrap();
+        assert_eq!(pm1, pm1.clone());
+        assert_eq!(pm1, pm2);
+        assert_eq!(pm1.vertex_count(), cube.vertices.len());
+        assert_eq!(pm1.index_count(), cube.indices.len());
+        assert_eq!(pm1.byte_size(), cube.raw_byte_size());
+        assert_eq!(pm1.local_aabb(), cube.local_aabb().unwrap());
+        assert_eq!(pm1.content_hash(), cube.content_hash());
+
+        let mut neg_zero_cube = cube.clone();
+        neg_zero_cube.vertices[0].position[0] = -0.0;
+        let mut pos_zero_cube = cube.clone();
+        pos_zero_cube.vertices[0].position[0] = 0.0;
+        let pm_neg = PreparedMesh::new(neg_zero_cube).unwrap();
+        let pm_pos = PreparedMesh::new(pos_zero_cube).unwrap();
+        // PartialEq and ir_content_hash follow canonical IEEE-754 equality (-0.0 == +0.0),
+        // while raw GPU content_hash distinguishes exact vertex bytes.
+        assert_eq!(pm_neg, pm_pos);
+        assert_eq!(pm_neg.ir_content_hash(), pm_pos.ir_content_hash());
+        assert_ne!(pm_neg.content_hash(), pm_pos.content_hash());
+
+        // 3. Serde round-trip omits hashes/bounds, rejects forged fields and invalid meshes.
+        let pm_json = serde_json::to_string(&pm1).unwrap();
+        assert!(!pm_json.contains("content_hash"));
+        assert!(!pm_json.contains("local_aabb"));
+        let pm_rt: PreparedMesh = serde_json::from_str(&pm_json).unwrap();
+        assert_eq!(pm_rt, pm1);
+        assert_eq!(pm_rt.content_hash(), pm1.content_hash());
+
+        let forged = format!(r#"{{"content_hash":[0,0],{}"#, &pm_json[1..]);
+        assert!(serde_json::from_str::<PreparedMesh>(&forged).is_err());
+
+        // Duplicate JSON keys in Frame::prepared_meshes are rejected at deserialize time.
+        let dup_json = format!(r#"{{"a":{pm_json},"a":{pm_json}}}"#);
+        let frame_json: Value = serde_json::to_value(Frame::default()).unwrap();
+        assert!(frame_json.get("prepared_meshes").is_none());
+        let dup_frame_str = format!(
+            r#"{{"prepared_meshes":{dup_json},{}"#,
+            &serde_json::to_string(&frame_json).unwrap()[1..]
+        );
+        assert!(serde_json::from_str::<Frame>(&dup_frame_str).is_err());
+
+        // 4. Frame validation: duplicate key across custom_meshes & prepared_meshes, empty key,
+        //    combined MAX_CUSTOM_MESHES cap, and O(1) UV magnitude check.
+        let mut f = Frame::default();
+        let baseline_hash = f.ir_hash().unwrap();
+        f.custom_meshes.insert("dup".into(), cube.clone());
+        f.prepared_meshes.insert("dup".into(), pm1.clone());
+        assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+
+        let mut f_empty_key = Frame::default();
+        f_empty_key
+            .prepared_meshes
+            .insert("   ".into(), pm1.clone());
+        assert_eq!(f_empty_key.validate().unwrap_err().code, "E-RENDER");
+
+        let mut f_cap = Frame::default();
+        for i in 0..MAX_CUSTOM_MESHES {
+            f_cap.prepared_meshes.insert(format!("p{i}"), pm1.clone());
+        }
+        f_cap.custom_meshes.insert("overflow".into(), cube.clone());
+        assert_eq!(f_cap.validate().unwrap_err().code, "E-RENDER");
+
+        // O(1) UV bounds rejection on textured PreparedMesh.
+        let mut bad_uv_mesh = cube.clone();
+        bad_uv_mesh.vertices[0].uv[0] = MAX_UV_MAGNITUDE + 1.0;
+        let bad_uv_pm = PreparedMesh::new(bad_uv_mesh).unwrap();
+        let mut f_uv = Frame::default();
+        f_uv.textures.insert(
+            1,
+            TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap(),
+        );
+        f_uv.prepared_meshes.insert("bad_uv".into(), bad_uv_pm);
+        f_uv.instances.push(Instance::new(
+            1,
+            "bad_uv",
+            Primitive::Custom("bad_uv".into()),
+            Vec3::ZERO,
+            Material {
+                base_color_texture: Some(1),
+                ..Material::default()
+            },
+        ));
+        assert_eq!(f_uv.validate().unwrap_err().code, "E-RENDER");
+
+        // 5. Gated ir_hash & combined inspect custom_mesh_count + canonical -0.0 == +0.0.
+        assert_eq!(Frame::default().ir_hash().unwrap(), baseline_hash);
+        let mut f_pm_neg = Frame::default();
+        f_pm_neg.prepared_meshes.insert("room".into(), pm_neg);
+        f_pm_neg.instances.push(Instance::new(
+            1,
+            "room",
+            Primitive::Custom("room".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let mut f_pm_pos = f_pm_neg.clone();
+        f_pm_pos.prepared_meshes.insert("room".into(), pm_pos);
+        let h_neg = f_pm_neg.ir_hash().unwrap();
+        let h_pos = f_pm_pos.ir_hash().unwrap();
+        assert_eq!(h_neg, h_pos);
+        assert_ne!(h_neg, baseline_hash);
+
+        let inspect = f_pm_neg.to_inspect_json(64, 64).unwrap();
+        assert_eq!(inspect["custom_mesh_count"], json!(1));
+        assert_eq!(inspect["ir_hash"], json!(h_neg));
+
+        // 6. PreparedFrame lazy hash caching: first raw lookup hashes exact bytes, repeat hashes 0;
+        //    PreparedMesh lookup hashes 0 on the very first call; skinned raw mesh caches too.
+        let mut f_mix = Frame::default();
+        f_mix.custom_meshes.insert("raw".into(), cube.clone());
+        f_mix.custom_meshes.insert("sk".into(), cube.clone());
+        f_mix.prepared_meshes.insert("prep".into(), pm1.clone());
+        f_mix.skin_influences.insert(
+            "sk".into(),
+            SkinInfluenceData::new(vec![SkinInfluence::rigid(0); cube.vertices.len()]).unwrap(),
+        );
+        f_mix.skin_palettes.insert(
+            1,
+            SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+        );
+        f_mix.instances.push(Instance::new(
+            1,
+            "raw",
+            Primitive::Custom("raw".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        f_mix.instances.push(
+            Instance::new(
+                2,
+                "sk",
+                Primitive::Custom("sk".into()),
+                Vec3::X,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
+        f_mix.instances.push(Instance::new(
+            3,
+            "prep",
+            Primitive::Custom("prep".into()),
+            Vec3::NEG_X,
+            Material::default(),
+        ));
+        let pf = PreparedFrame::prepare(&f_mix).unwrap();
+        assert_eq!(pf.custom_mesh_hash("prep"), Some((pm1.content_hash(), 0)));
+        assert_eq!(
+            pf.custom_mesh_hash("raw"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(pf.custom_mesh_hash("raw"), Some((cube.content_hash(), 0)));
+        assert_eq!(
+            pf.custom_mesh_hash("sk"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(pf.custom_mesh_hash("sk"), Some((cube.content_hash(), 0)));
     }
 }

@@ -181,10 +181,10 @@ pub use ir::{
     MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES,
     MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES,
     MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig,
-    OutlineConfig, PlanarReflectionConfig, PointLight, PostFxConfig, PreparedFrame, Primitive,
-    ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig,
-    SsgiConfig, SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode, render_err,
-    srgb_to_linear_channel,
+    OutlineConfig, PlanarReflectionConfig, PointLight, PostFxConfig, PreparedFrame, PreparedMesh,
+    Primitive, ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData,
+    SpatialAaConfig, SsgiConfig, SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode,
+    render_err, srgb_to_linear_channel,
 };
 pub use ltc_lut::{
     LTC_LUT_BAND_HEIGHT, LTC_LUT_BYTES, LTC_LUT_HEIGHT, LTC_LUT_WIDTH, build_ltc_lut_rgba16f,

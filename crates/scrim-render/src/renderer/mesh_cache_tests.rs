@@ -1,7 +1,7 @@
 use super::*;
 use crate::ir::{
-    Camera, DirectionalLight, Environment, Frame, Instance, Material, Primitive, SkinInfluenceData,
-    SkinPaletteData,
+    Camera, DirectionalLight, Environment, Frame, Instance, Material, PreparedMesh, Primitive,
+    SkinInfluenceData, SkinPaletteData,
 };
 use crate::mesh::{SkinInfluence, build_cube};
 use scrim_core::glam::{Mat4, Vec3};
@@ -560,5 +560,278 @@ fn custom_mesh_cache_handles_shared_instances_mixed_skinning_and_upgrade_rollbac
     assert_eq!(
         img_mixed.rgba(),
         cache_test_renderer(48, 48).render(&mixed).unwrap().rgba()
+    );
+}
+
+fn build_indexed_xy_grid(n: usize) -> MeshData {
+    let stride = n + 1;
+    let mut vertices = Vec::with_capacity(stride * stride);
+    let inv = 1.0 / (n as f32);
+    for row in 0..=n {
+        let v = row as f32 * inv;
+        let y = v - 0.5;
+        for col in 0..=n {
+            let u = col as f32 * inv;
+            let x = u - 0.5;
+            vertices.push(Vertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [u, v]));
+        }
+    }
+    let mut indices = Vec::with_capacity(6 * n * n);
+    for row in 0..n {
+        for col in 0..n {
+            let a = (row * stride + col) as u32;
+            let s = stride as u32;
+            indices.extend_from_slice(&[a, a + 1, a + s + 1, a, a + s + 1, a + s]);
+        }
+    }
+    MeshData { vertices, indices }
+}
+
+#[test]
+fn prepared_frame_and_prepared_mesh_avoid_geometry_rehash_while_preserving_invariants() {
+    let mut renderer = cache_test_renderer(64, 64);
+
+    // 1. Issue #142 repeat-PreparedFrame repro on raw `Frame::custom_meshes` (n = 64 -> 233,504 B):
+    //    First `render_prepared` hashes lazily once; repeat calls hash 0 bytes with 0 GPU uploads.
+    let grid = build_indexed_xy_grid(64);
+    let grid_bytes = grid.raw_byte_size();
+    assert_eq!(grid_bytes, 233_504);
+
+    let mut raw_frame = cache_base_frame();
+    raw_frame.sun.casts_shadow = false;
+    raw_frame.custom_meshes.insert("grid".into(), grid.clone());
+    raw_frame.instances.push(Instance::new(
+        1,
+        "grid",
+        Primitive::Custom("grid".into()),
+        Vec3::ZERO,
+        Material::matte(0.8, 0.35, 0.25, 0.6),
+    ));
+
+    let prepared = PreparedFrame::prepare(&raw_frame).expect("prepare raw grid frame");
+    let img_p1 = renderer.render_prepared(&prepared).expect("prepared 1");
+    let st_p1 = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_p1.mesh_uploads, 1);
+    assert_eq!(st_p1.custom_mesh_cache_misses, 1);
+    assert_eq!(st_p1.custom_mesh_cache_hits, 0);
+    assert_eq!(st_p1.custom_mesh_rehash_bytes, grid_bytes);
+
+    let img_p2 = renderer.render_prepared(&prepared).expect("prepared 2");
+    let st_p2 = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_p2.mesh_uploads, 0);
+    assert_eq!(st_p2.custom_mesh_cache_hits, 1);
+    assert_eq!(st_p2.custom_mesh_cache_misses, 0);
+    assert_eq!(
+        st_p2.custom_mesh_rehash_bytes, 0,
+        "repeat render_prepared on same PreparedFrame must rehash 0 geometry bytes"
+    );
+    assert_eq!(img_p1.rgba(), img_p2.rgba());
+
+    // Calling un-prepared `render(&raw_frame)` builds a fresh PreparedFrame and hashes raw bytes,
+    // while still hitting the resident GPU cache.
+    let img_raw = renderer.render(&raw_frame).expect("raw render hit");
+    let st_raw = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_raw.mesh_uploads, 0);
+    assert_eq!(st_raw.custom_mesh_cache_hits, 1);
+    assert_eq!(st_raw.custom_mesh_rehash_bytes, grid_bytes);
+    assert_eq!(img_raw.rgba(), img_p1.rgba());
+
+    // 2. Repeat-PreparedFrame zero-rehash also works for SKINNED raw `Frame::custom_meshes`.
+    let sk_cube = build_cube(Vec3::splat(0.6));
+    let sk_cube_bytes = sk_cube.raw_byte_size();
+    let sk_inf =
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); sk_cube.vertices.len()]).unwrap();
+    let sk_pal = SkinPaletteData::new(vec![
+        Mat4::from_translation(Vec3::new(0.4, 0.0, 0.0)).to_cols_array(),
+    ])
+    .unwrap();
+    let mut sk_raw = cache_base_frame();
+    sk_raw
+        .custom_meshes
+        .insert("sk_raw".into(), sk_cube.clone());
+    sk_raw
+        .skin_influences
+        .insert("sk_raw".into(), sk_inf.clone());
+    sk_raw.skin_palettes.insert(1, sk_pal.clone());
+    sk_raw.instances.push(
+        Instance::new(
+            2,
+            "sk_raw",
+            Primitive::Custom("sk_raw".into()),
+            Vec3::ZERO,
+            Material::matte(0.25, 0.7, 0.35, 0.6),
+        )
+        .with_skin_palette(1),
+    );
+    let sk_prep = PreparedFrame::prepare(&sk_raw).unwrap();
+    let sk_img1 = renderer.render_prepared(&sk_prep).unwrap();
+    assert_eq!(
+        renderer
+            .last_render_stats()
+            .unwrap()
+            .custom_mesh_rehash_bytes,
+        sk_cube_bytes
+    );
+    let sk_img2 = renderer.render_prepared(&sk_prep).unwrap();
+    let st_sk2 = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_sk2.custom_mesh_cache_hits, 1);
+    assert_eq!(st_sk2.mesh_uploads, 0);
+    assert_eq!(st_sk2.custom_mesh_rehash_bytes, 0);
+    assert_eq!(sk_img1.rgba(), sk_img2.rgba());
+
+    // 3. Cross-frame `PreparedMesh` reuse across newly constructed `Frame`s:
+    //    0 rehash bytes on EVERY call (cold miss AND warm hits) + pixel parity with raw `custom_meshes`.
+    let mut pm_renderer = cache_test_renderer(64, 64);
+    let room_pm = PreparedMesh::new(grid.clone()).expect("prepare room mesh");
+    assert_eq!(room_pm.byte_size(), grid_bytes);
+
+    let mut tick1 = cache_base_frame();
+    tick1.sun.casts_shadow = false;
+    tick1.prepared_meshes.insert("room".into(), room_pm.clone());
+    tick1.instances.push(Instance::new(
+        1,
+        "room",
+        Primitive::Custom("room".into()),
+        Vec3::ZERO,
+        Material::matte(0.8, 0.35, 0.25, 0.6),
+    ));
+    let pm_img1 = pm_renderer.render(&tick1).expect("prepared mesh tick 1");
+    let st_pm1 = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_pm1.mesh_uploads, 1);
+    assert_eq!(st_pm1.custom_mesh_cache_misses, 1);
+    assert_eq!(st_pm1.custom_mesh_cache_hits, 0);
+    assert_eq!(st_pm1.custom_mesh_rehash_bytes, 0);
+    assert_eq!(pm_img1.rgba(), img_p1.rgba());
+
+    // New Frame on tick 2 with the cloned Arc PreparedMesh and a moving dynamic prop.
+    let mut tick2 = cache_base_frame();
+    tick2.tick = 2;
+    tick2.sun.casts_shadow = false;
+    tick2.prepared_meshes.insert("room".into(), room_pm.clone());
+    tick2.instances.push(Instance::new(
+        1,
+        "room",
+        Primitive::Custom("room".into()),
+        Vec3::ZERO,
+        Material::matte(0.8, 0.35, 0.25, 0.6),
+    ));
+    tick2.instances.push(Instance::new(
+        2,
+        "prop",
+        Primitive::cube(0.25, 0.25, 0.25),
+        Vec3::new(0.8, 0.1, 0.4),
+        Material::matte(0.2, 0.5, 0.9, 0.5),
+    ));
+    let pm_img2 = pm_renderer.render(&tick2).expect("prepared mesh tick 2");
+    let st_pm2 = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_pm2.mesh_uploads, 0);
+    assert_eq!(st_pm2.custom_mesh_cache_hits, 1);
+    assert_eq!(st_pm2.custom_mesh_cache_misses, 0);
+    assert_eq!(st_pm2.custom_mesh_rehash_bytes, 0);
+
+    // 4. Cross-map move (`prepared_meshes` -> `custom_meshes` with identical bytes): warm GPU hit!
+    let mut moved_to_raw = tick2.clone();
+    moved_to_raw.prepared_meshes.clear();
+    moved_to_raw.custom_meshes.insert("room".into(), grid);
+    let moved_img = pm_renderer.render(&moved_to_raw).expect("cross-map hit");
+    let st_moved = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_moved.mesh_uploads, 0);
+    assert_eq!(st_moved.custom_mesh_cache_hits, 1);
+    assert_eq!(st_moved.custom_mesh_rehash_bytes, grid_bytes);
+    assert_eq!(moved_img.rgba(), pm_img2.rgba());
+
+    // 5. Same-key edit on `prepared_meshes` invalidates cache with 0 rehash bytes and updates pixels.
+    let small_cube = build_cube(Vec3::splat(0.7));
+    let small_cube_pm = PreparedMesh::new(small_cube.clone()).unwrap();
+    let mut edited = tick1.clone();
+    edited
+        .prepared_meshes
+        .insert("room".into(), small_cube_pm.clone());
+    let edited_img = pm_renderer.render(&edited).expect("same-key edit");
+    let st_ed = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_ed.mesh_uploads, 1);
+    assert_eq!(st_ed.custom_mesh_cache_misses, 1);
+    assert_eq!(st_ed.custom_mesh_rehash_bytes, 0);
+    assert_ne!(edited_img.rgba(), pm_img1.rgba());
+
+    // 6. Independent skin-only upgrade on `PreparedMesh` preserves 0 rehash bytes.
+    let cube_inf =
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); small_cube.vertices.len()]).unwrap();
+    let mut upgraded = edited.clone();
+    upgraded.skin_influences.insert("room".into(), cube_inf);
+    upgraded.skin_palettes.insert(1, sk_pal);
+    upgraded.instances[0] = upgraded.instances[0].clone().with_skin_palette(1);
+    let up_img1 = pm_renderer.render(&upgraded).expect("skin upgrade");
+    let st_up1 = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_up1.mesh_uploads, 1);
+    assert_eq!(st_up1.custom_mesh_cache_misses, 1);
+    assert_eq!(st_up1.custom_mesh_rehash_bytes, 0);
+    let up_img2 = pm_renderer.render(&upgraded).expect("skin warm hit");
+    let st_up2 = pm_renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_up2.mesh_uploads, 0);
+    assert_eq!(st_up2.custom_mesh_cache_hits, 1);
+    assert_eq!(st_up2.custom_mesh_rehash_bytes, 0);
+    assert_eq!(up_img1.rgba(), up_img2.rgba());
+
+    // 7. LRU eviction & failed-stage atomicity on `PreparedMesh`.
+    let cube_b_pm = PreparedMesh::new(build_cube(Vec3::splat(0.5))).unwrap();
+    let small_bytes = small_cube_pm.byte_size();
+    let mut evict_r = cache_test_renderer(48, 48);
+    evict_r.custom_mesh_cache.set_limits(small_bytes, 1);
+    let mut f_a = cache_base_frame();
+    f_a.prepared_meshes
+        .insert("a".into(), small_cube_pm.clone());
+    f_a.instances.push(Instance::new(
+        1,
+        "a",
+        Primitive::Custom("a".into()),
+        Vec3::ZERO,
+        Material::default(),
+    ));
+    evict_r.render(&f_a).unwrap();
+    assert_eq!(evict_r.cached_custom_mesh_count(), 1);
+    assert_eq!(evict_r.cached_custom_mesh_bytes(), small_bytes);
+
+    // Failed frame (exceeds tight cache byte cap with 2 meshes) must leave cache & stats untouched.
+    let mut f_fail = f_a.clone();
+    f_fail.prepared_meshes.insert("b".into(), cube_b_pm.clone());
+    f_fail.instances.push(Instance::new(
+        2,
+        "b",
+        Primitive::Custom("b".into()),
+        Vec3::X,
+        Material::default(),
+    ));
+    assert_eq!(evict_r.render(&f_fail).unwrap_err().code, "E-RENDER");
+    assert_eq!(evict_r.cached_custom_mesh_count(), 1);
+    assert_eq!(evict_r.cached_custom_mesh_bytes(), small_bytes);
+    assert_eq!(
+        evict_r
+            .last_render_stats()
+            .unwrap()
+            .custom_mesh_rehash_bytes,
+        0
+    );
+
+    // Valid single-mesh swap evicts "a" and caches "b" with 0 rehash bytes.
+    let mut f_b = cache_base_frame();
+    f_b.prepared_meshes.insert("b".into(), cube_b_pm);
+    f_b.instances.push(Instance::new(
+        2,
+        "b",
+        Primitive::Custom("b".into()),
+        Vec3::ZERO,
+        Material::default(),
+    ));
+    evict_r.render(&f_b).unwrap();
+    assert_eq!(evict_r.cached_custom_mesh_count(), 1);
+    assert!(evict_r.custom_mesh_cache.get("a").is_none());
+    assert!(evict_r.custom_mesh_cache.get("b").is_some());
+    assert_eq!(
+        evict_r
+            .last_render_stats()
+            .unwrap()
+            .custom_mesh_rehash_bytes,
+        0
     );
 }
