@@ -213,6 +213,7 @@ fn local_fog_volumes_clip_at_opaque_depth_support_large_offsets_and_merge_with_d
             intensity: 0.3,
             casts_shadow: false,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,
@@ -412,6 +413,7 @@ fn shadowed_sun_shafts_carve_occluder_gap_clip_walls_and_preserve_seek_and_multi
             intensity: 3.0,
             casts_shadow: true,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

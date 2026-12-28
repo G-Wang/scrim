@@ -49,6 +49,7 @@ fn transparent_base_frame() -> Frame {
             intensity: 2.2,
             casts_shadow: false,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         ..Frame::default()
     }

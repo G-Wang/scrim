@@ -36,6 +36,7 @@ fn dark_area_scene(instances: Vec<Instance>, area_lights: Vec<AreaLight>) -> Fra
             intensity: 0.0,
             casts_shadow: false,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         instances,
         area_lights,
@@ -708,6 +709,7 @@ fn ltc_overflow_radiance_never_poisons_other_lights_with_nan() {
         intensity: 1.5,
         casts_shadow: false,
         shadow_bounds: None,
+        shadow_bias: None,
     };
     let img = r.render(&frame).unwrap();
 

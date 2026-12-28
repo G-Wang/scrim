@@ -325,6 +325,7 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
         intensity: 3.1,
         casts_shadow: true,
         shadow_bounds: None,
+        shadow_bias: None,
     };
 
     // Pulsing cyan beacon point light (freezes cleanly with `rover_freeze`).

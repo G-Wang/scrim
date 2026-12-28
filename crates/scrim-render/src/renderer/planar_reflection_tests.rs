@@ -152,7 +152,7 @@ fn planar_reflection_ir_validation_serde_hash_and_math() {
             shadow_size: MIN_SHADOW_SIZE,
             backend: BackendPref::Software,
         },
-        Mat4::IDENTITY,
+        SunShadowProjection::legacy(Mat4::IDENTITY),
     );
     assert!(
         planar_reflection::build_mirrored_camera_plan(
@@ -204,6 +204,7 @@ fn planar_reflection_reflects_off_camera_geometry_and_clips_submerged() {
             intensity: 0.4,
             casts_shadow: false,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         instances: vec![
             // Reflective smooth dark water plane at y = 0.
@@ -439,6 +440,7 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
             intensity: 1.5,
             casts_shadow: true,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         point_lights: vec![PointLight {
             position: Vec3::new(0.0, 4.5, 1.0),

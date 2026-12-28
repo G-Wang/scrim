@@ -22,7 +22,7 @@ struct FrameUniforms {
     fog_color: vec4<f32>,
     point_lights: array<PointLightGpu, 8>,
     refl_params: vec4<f32>,
-    time_params: vec4<f32>,
+    time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
 }
 
 struct InstanceGpu {

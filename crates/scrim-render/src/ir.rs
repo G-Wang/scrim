@@ -271,6 +271,102 @@ impl Environment {
     }
 }
 
+/// Opt-in directional shadow receiver bias policy (`None` on [`DirectionalLight::shadow_bias`]
+/// preserves the legacy `0.02` world-unit normal offset, `0.0015` clip-space depth bias,
+/// and `4.0` world-unit minimum orthographic radius floor bit-identically).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectionalShadowBias {
+    /// Scale-invariant bias expressed in directional shadow-map texels.
+    ///
+    /// Also lifts the legacy `4.0` world-unit orthographic shadow radius floor down to
+    /// `0.01` with `near = radius * 0.025`, so uniform world-scale changes (e.g. 1:1 metre
+    /// tabletop props vs. 10× scaled scenes) keep identical shadow footprints and bias.
+    TexelScaled {
+        /// Receiver offset along the geometric normal in shadow-map texels (`0.0..=16.0`).
+        normal_texels: f32,
+        /// Light-ray depth bias in shadow-map texels (`0.0..=16.0`).
+        depth_texels: f32,
+    },
+    /// Explicit world-space normal offset and light-clip depth bias.
+    ///
+    /// Also lifts the legacy `4.0` world-unit orthographic shadow radius floor down to
+    /// `0.01` with `near = radius * 0.025`.
+    Fixed {
+        /// Receiver offset along the geometric normal in world units (`0.0..=10.0`).
+        normal_bias: f32,
+        /// Light-clip NDC depth bias (`0.0..=0.1`).
+        depth_bias: f32,
+    },
+}
+
+impl DirectionalShadowBias {
+    /// Constructs a scale-invariant texel-scaled directional shadow bias.
+    #[must_use]
+    pub const fn texel_scaled(normal_texels: f32, depth_texels: f32) -> Self {
+        Self::TexelScaled {
+            normal_texels,
+            depth_texels,
+        }
+    }
+
+    /// Recommended scale-invariant texel bias (`1.5` normal texels, `2.0` depth texels)
+    /// balancing crisp small-scale contact shadows against slope shadow-acne suppression.
+    #[must_use]
+    pub const fn texel_default() -> Self {
+        Self::TexelScaled {
+            normal_texels: 1.5,
+            depth_texels: 2.0,
+        }
+    }
+
+    /// Constructs an explicit world-space normal offset and light-clip NDC depth bias.
+    #[must_use]
+    pub const fn fixed(normal_bias: f32, depth_bias: f32) -> Self {
+        Self::Fixed {
+            normal_bias,
+            depth_bias,
+        }
+    }
+
+    /// Validates that bias parameters are finite and within safe non-negative bounds.
+    pub fn validate(self) -> Result<(), Error> {
+        match self {
+            Self::TexelScaled {
+                normal_texels,
+                depth_texels,
+            } => {
+                if !normal_texels.is_finite() || !(0.0..=16.0).contains(&normal_texels) {
+                    return Err(render_err(format!(
+                        "sun.shadow_bias.normal_texels = {normal_texels} must be finite in [0.0, 16.0]"
+                    )));
+                }
+                if !depth_texels.is_finite() || !(0.0..=16.0).contains(&depth_texels) {
+                    return Err(render_err(format!(
+                        "sun.shadow_bias.depth_texels = {depth_texels} must be finite in [0.0, 16.0]"
+                    )));
+                }
+            }
+            Self::Fixed {
+                normal_bias,
+                depth_bias,
+            } => {
+                if !normal_bias.is_finite() || !(0.0..=10.0).contains(&normal_bias) {
+                    return Err(render_err(format!(
+                        "sun.shadow_bias.normal_bias = {normal_bias} must be finite in [0.0, 10.0]"
+                    )));
+                }
+                if !depth_bias.is_finite() || !(0.0..=0.1).contains(&depth_bias) {
+                    return Err(render_err(format!(
+                        "sun.shadow_bias.depth_bias = {depth_bias} must be finite in [0.0, 0.1]"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Primary directional sun light (with optional PCF shadow map).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DirectionalLight {
@@ -285,6 +381,11 @@ pub struct DirectionalLight {
     /// See [`Self::with_shadow_bounds`] for coverage limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_bounds: Option<Aabb>,
+    /// Opt-in receiver bias policy and tight small-scale shadow fit.
+    /// `None` preserves the legacy `0.02` world-unit normal offset, `0.0015` clip-space
+    /// depth bias, and `4.0` world-unit radius floor bit-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_bias: Option<DirectionalShadowBias>,
 }
 
 impl Default for DirectionalLight {
@@ -295,6 +396,7 @@ impl Default for DirectionalLight {
             intensity: 2.6,
             casts_shadow: true,
             shadow_bounds: None,
+            shadow_bias: None,
         }
     }
 }
@@ -304,14 +406,23 @@ impl DirectionalLight {
     /// Enclose the relevant casters and receivers. This is a projection fit,
     /// not a filter on which instances cast shadows.
     ///
-    /// The orthographic half-width and half-height are
-    /// `radius = clamp(half_diagonal * 1.15, 4.0, 120.0)` in world units.
-    /// The eye is two radii toward the sun from the box center. The near
-    /// distance is 0.1 and the far distance is `radius * 4.5`. A large box
+    /// By default (`shadow_bias == None`), the orthographic half-width and half-height are
+    /// `radius = clamp(half_diagonal * 1.15, 4.0, 120.0)` in world units, with `near = 0.1`
+    /// and `far = radius * 4.5`. When [`Self::shadow_bias`] is `Some(_)`, the radius floor
+    /// lifts down to `0.01` with `near = radius * 0.025` for crisp 1:1 close-up shadows.
+    /// The eye is two radii toward the sun from the box center. A large box
     /// can therefore extend outside the projection.
     #[must_use]
     pub fn with_shadow_bounds(mut self, bounds: Aabb) -> Self {
         self.shadow_bounds = Some(bounds);
+        self
+    }
+
+    /// Sets an opt-in directional shadow receiver bias policy and enables tight
+    /// small-scale shadow projection bounds (`radius >= 0.01`, `near = radius * 0.025`).
+    #[must_use]
+    pub fn with_shadow_bias(mut self, bias: DirectionalShadowBias) -> Self {
+        self.shadow_bias = Some(bias);
         self
     }
 
@@ -333,6 +444,9 @@ impl DirectionalLight {
                     "sun.shadow_bounds center or half-diagonal overflowed",
                 ));
             }
+        }
+        if let Some(bias) = self.shadow_bias {
+            bias.validate()?;
         }
         validate_rgb("sun.color", self.color)?;
         if !self.intensity.is_finite() || self.intensity < 0.0 {
@@ -4265,6 +4379,27 @@ impl Frame {
             hash_vec3(&mut h, bounds.min);
             hash_vec3(&mut h, bounds.max);
         }
+        if let Some(bias) = self.sun.shadow_bias {
+            h.write_str("scrim-render-ir-sun-shadow-bias-v1");
+            match bias {
+                DirectionalShadowBias::TexelScaled {
+                    normal_texels,
+                    depth_texels,
+                } => {
+                    h.write_u8(0);
+                    h.write_f32(normal_texels);
+                    h.write_f32(depth_texels);
+                }
+                DirectionalShadowBias::Fixed {
+                    normal_bias,
+                    depth_bias,
+                } => {
+                    h.write_u8(1);
+                    h.write_f32(normal_bias);
+                    h.write_f32(depth_bias);
+                }
+            }
+        }
 
         if let Some(cue) = &self.occluded_highlight {
             h.write_str("scrim-render-ir-occluded-highlight-v1");
@@ -4810,6 +4945,7 @@ impl Frame {
                 "intensity": self.sun.intensity,
                 "casts_shadow": self.sun.casts_shadow,
                 "shadow_bounds": self.sun.shadow_bounds,
+                "shadow_bias": self.sun.shadow_bias,
             },
             "post_fx": self.post_fx,
             "planar_reflection": self.planar_reflection,
@@ -4983,6 +5119,73 @@ mod tests {
                 assert!(error.message.contains("sun.shadow_bounds"));
                 assert!(f.ir_hash().is_err());
             }
+        }
+    }
+
+    #[test]
+    fn sun_shadow_bias_hash_serde_and_validation_rules() {
+        let mut f = Frame::default();
+        let baseline = f.ir_hash().unwrap();
+        let baseline_json = serde_json::to_string(&f).unwrap();
+        assert!(
+            !baseline_json.contains("shadow_bias"),
+            "default frame JSON must omit shadow_bias"
+        );
+
+        let texel = DirectionalShadowBias::texel_default();
+        f.sun = f.sun.with_shadow_bias(texel);
+        let h_texel = f.ir_hash().unwrap();
+        assert_ne!(h_texel, baseline);
+
+        // Round-trip JSON + inspect JSON exposure.
+        let decoded: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(decoded.sun.shadow_bias, Some(texel));
+        assert_eq!(decoded.ir_hash().unwrap(), h_texel);
+        let inspect = f.to_inspect_json(320, 200).unwrap();
+        assert_eq!(
+            inspect["sun"]["shadow_bias"],
+            serde_json::to_value(texel).unwrap()
+        );
+
+        // Fixed mode hashes distinctly from TexelScaled even for identical floats, and -0.0 canonicalizes.
+        let mut a = Frame::default();
+        a.sun.shadow_bias = Some(DirectionalShadowBias::texel_scaled(-0.0, 0.0));
+        let mut b = Frame::default();
+        b.sun.shadow_bias = Some(DirectionalShadowBias::texel_scaled(0.0, -0.0));
+        assert_eq!(a.ir_hash().unwrap(), b.ir_hash().unwrap());
+        let mut c = Frame::default();
+        c.sun.shadow_bias = Some(DirectionalShadowBias::fixed(0.0, 0.0));
+        assert_ne!(a.ir_hash().unwrap(), c.ir_hash().unwrap());
+
+        // Resetting back to None restores exact baseline hash.
+        f.sun.shadow_bias = None;
+        assert_eq!(f.ir_hash().unwrap(), baseline);
+
+        // Reject invalid bias parameters even when casts_shadow == false.
+        let invalid_cases = [
+            DirectionalShadowBias::texel_scaled(-0.1, 1.0),
+            DirectionalShadowBias::texel_scaled(16.1, 1.0),
+            DirectionalShadowBias::texel_scaled(f32::NAN, 1.0),
+            DirectionalShadowBias::texel_scaled(1.0, -0.01),
+            DirectionalShadowBias::texel_scaled(1.0, 16.5),
+            DirectionalShadowBias::texel_scaled(1.0, f32::INFINITY),
+            DirectionalShadowBias::fixed(-0.001, 0.001),
+            DirectionalShadowBias::fixed(10.5, 0.001),
+            DirectionalShadowBias::fixed(f32::NAN, 0.001),
+            DirectionalShadowBias::fixed(0.01, -0.0001),
+            DirectionalShadowBias::fixed(0.01, 0.11),
+            DirectionalShadowBias::fixed(0.01, f32::INFINITY),
+        ];
+        let mut bad = Frame::default();
+        bad.sun.casts_shadow = false;
+        for (idx, bias) in invalid_cases.into_iter().enumerate() {
+            bad.sun.shadow_bias = Some(bias);
+            let err = bad
+                .validate()
+                .expect_err(&format!("invalid shadow_bias case {idx} must fail"));
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("sun.shadow_bias"), "{err}");
+            assert!(bad.ir_hash().is_err());
         }
     }
 

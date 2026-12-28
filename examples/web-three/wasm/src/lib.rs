@@ -378,6 +378,7 @@ pub fn extract_demo_frame(sim: &Sim) -> Result<Frame, Error> {
         intensity: 2.6,
         casts_shadow: true,
         shadow_bounds: None,
+        shadow_bias: None,
     };
 
     // Register procedural sRGB textures (opaque chassis + translucent upright badge) and custom mesh.
