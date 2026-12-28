@@ -1,0 +1,905 @@
+use super::{BackendPref, MAX_SURFACE_SHADER_CACHE_PIPELINES, RenderConfig, Renderer};
+use crate::ir::{
+    AreaLight, BloomConfig, Camera, DirectionalLight, Environment, Frame, Instance, Material,
+    PlanarReflectionConfig, PostFxConfig, Primitive, SkinInfluenceData, SkinPaletteData,
+};
+use crate::mesh::{SkinInfluence, build_cube};
+use crate::surface_shader::{MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceShaderData};
+use scrim_core::glam::{Mat4, Vec3};
+use scrim_math::spatial;
+
+fn headless_renderer(width: u32, height: u32) -> Renderer {
+    Renderer::new(RenderConfig {
+        width,
+        height,
+        shadow_size: 256,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    })
+    .expect("headless renderer should initialize")
+}
+
+fn flat_scene_frame() -> Frame {
+    Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.0, 3.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 50.0,
+        },
+        environment: Environment {
+            sky_top: [0.05, 0.08, 0.14],
+            sky_horizon: [0.05, 0.08, 0.14],
+            ground_color: [0.04, 0.04, 0.04],
+            ambient_intensity: 0.4,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_density: 0.0,
+            transparent_background: false,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(-0.2, -0.6, -1.0).normalize(),
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.5,
+            casts_shadow: true,
+            shadow_bounds: None,
+        },
+        ..Frame::default()
+    }
+}
+
+fn px_rgba(img: &crate::RenderedImage, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * img.width() + x) * 4) as usize;
+    let b = img.rgba();
+    [b[idx], b[idx + 1], b[idx + 2], b[idx + 3]]
+}
+
+#[test]
+fn surface_shader_ir_hash_invariance_sensitivity_and_serde_bounds() {
+    let mut baseline = flat_scene_frame();
+    baseline.instances.push(Instance::new(
+        1,
+        "box",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5),
+    ));
+    let base_hash = baseline.ir_hash().unwrap();
+
+    // JSON round-trip omits default empty surface_shaders and zero surface_params.
+    let json = serde_json::to_string(&baseline).unwrap();
+    assert!(!json.contains("surface_shaders"));
+    assert!(!json.contains("surface_shader"));
+    assert!(!json.contains("surface_params"));
+
+    let mut with_shader = baseline.clone();
+    with_shader.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+        )
+        .unwrap(),
+    );
+    let reg_only_hash = with_shader.ir_hash().unwrap();
+    assert_ne!(reg_only_hash, base_hash);
+
+    with_shader.instances[0].material =
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(1, [[1.0, 2.0, -0.0, 0.0]; 4]);
+    let bound_hash = with_shader.ir_hash().unwrap();
+    assert_ne!(bound_hash, reg_only_hash);
+
+    // -0.0 == +0.0 canonicalization across all 16 surface_params lanes.
+    let mut canon_frame = with_shader.clone();
+    canon_frame.instances[0].material.surface_params = [[1.0, 2.0, 0.0, 0.0]; 4];
+    assert_eq!(bound_hash, canon_frame.ir_hash().unwrap());
+
+    // Changing any lane of surface_params changes ir_hash.
+    canon_frame.instances[0].material.surface_params[3][3] = 0.25;
+    assert_ne!(bound_hash, canon_frame.ir_hash().unwrap());
+
+    // Missing reference rejected by Frame::validate.
+    let mut missing = baseline.clone();
+    missing.instances[0].material.surface_shader = Some(999);
+    assert!(missing.validate().is_err());
+
+    // Non-finite surface_params rejected by Material::validate.
+    let mut bad_param = with_shader.clone();
+    bad_param.instances[0].material.surface_params[2][1] = f32::NAN;
+    assert!(bad_param.validate().is_err());
+
+    // Bounded serde rejects > MAX_SURFACE_SHADERS entries early.
+    let mut entries = Vec::new();
+    for i in 0..=MAX_SURFACE_SHADERS {
+        entries.push(format!(
+            "\"{i}\":{{\"source\":\"fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ return surface_output_from_input(in); }}\"}}"
+        ));
+    }
+    let over_cap_json = format!(
+        "{{\"tick\":0,\"elapsed_s\":0.0,\"camera\":{},\"environment\":{},\"sun\":{},\"point_lights\":[],\"custom_meshes\":{{}},\"instances\":[],\"surface_shaders\":{{{}}}}}",
+        serde_json::to_string(&baseline.camera).unwrap(),
+        serde_json::to_string(&baseline.environment).unwrap(),
+        serde_json::to_string(&baseline.sun).unwrap(),
+        entries.join(",")
+    );
+    let err = serde_json::from_str::<Frame>(&over_cap_json).unwrap_err();
+    assert!(err.to_string().contains("MAX_SURFACE_SHADERS"), "{err}");
+
+    // Bounded serde rejects oversized WGSL string early.
+    let huge_src = format!(
+        "{{\"source\":\"fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ /* {} */ return surface_output_from_input(in); }}\"}}",
+        "x".repeat(MAX_SURFACE_SHADER_BYTES)
+    );
+    let err = serde_json::from_str::<SurfaceShaderData>(&huge_src).unwrap_err();
+    assert!(
+        err.to_string().contains("MAX_SURFACE_SHADER_BYTES"),
+        "{err}"
+    );
+}
+
+#[test]
+fn surface_shader_procedural_stripes_fwidth_instanced_coalescing_and_baseline_invariance() {
+    let mut renderer = headless_renderer(160, 120);
+
+    // 1. Baseline frame with zero surface shaders: zero compiles, telemetry.surface_shaders == 0.
+    let mut baseline = flat_scene_frame();
+    baseline.instances.push(Instance::new(
+        1,
+        "cube",
+        Primitive::cube(0.7, 0.7, 0.7),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5),
+    ));
+    let img_before = renderer.render(&baseline).unwrap();
+    assert_eq!(renderer.surface_shader_cache_stats(), (0, 0, 0, 0));
+    assert_eq!(
+        renderer
+            .frame_rendering_telemetry(&baseline)
+            .surface_shaders,
+        0
+    );
+
+    // 2. Two adjacent cubes sharing the SAME procedural SurfaceShader (using `fwidth`!)
+    //    with DIFFERENT `surface_params` colors must coalesce into ONE single opaque draw call
+    //    while rendering visibly different left (red) vs right (blue) stripes.
+    let mut frame = flat_scene_frame();
+    frame.surface_shaders.insert(
+        10,
+        SurfaceShaderData::new(
+            r#"
+const PI: f32 = 3.14159265;
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    let phase = in.uv.x * in.params[0].x;
+    let w = max(fwidth(phase), 1e-4);
+    let s = smoothstep(0.5 - w, 0.5 + w, fract(phase));
+    let tint_a = in.params[1].xyz;
+    let tint_b = in.params[2].xyz;
+    out.albedo = mix(tint_a, tint_b, s);
+    out.roughness = 0.6;
+    return out;
+}
+"#,
+        )
+        .unwrap(),
+    );
+    let left_mat = Material::matte(1.0, 1.0, 1.0, 0.5).with_surface_shader(
+        10,
+        [
+            [4.0, 0.0, 0.0, 0.0],
+            [0.95, 0.05, 0.05, 0.0],
+            [0.35, 0.02, 0.02, 0.0],
+            [0.0; 4],
+        ],
+    );
+    let right_mat = Material::matte(1.0, 1.0, 1.0, 0.5).with_surface_shader(
+        10,
+        [
+            [4.0, 0.0, 0.0, 0.0],
+            [0.05, 0.15, 0.95, 0.0],
+            [0.02, 0.05, 0.35, 0.0],
+            [0.0; 4],
+        ],
+    );
+    frame.instances.push(Instance::new(
+        10,
+        "left",
+        Primitive::cube(0.55, 0.55, 0.55),
+        Vec3::new(-0.75, 0.0, 0.0),
+        left_mat,
+    ));
+    frame.instances.push(Instance::new(
+        11,
+        "right",
+        Primitive::cube(0.55, 0.55, 0.55),
+        Vec3::new(0.75, 0.0, 0.0),
+        right_mat,
+    ));
+
+    assert_eq!(
+        renderer.frame_rendering_telemetry(&frame).surface_shaders,
+        1
+    );
+    let img = renderer.render(&frame).unwrap();
+    let stats = renderer.last_render_stats().unwrap();
+    assert_eq!(
+        stats.opaque_draws, 1,
+        "same SurfaceShader with differing surface_params must coalesce into 1 instanced draw"
+    );
+    assert_eq!(renderer.surface_shader_cache_stats(), (1, 1, 1, 1));
+
+    // Verify left cube is strongly red-dominant and right cube is strongly blue-dominant,
+    // and stripes vary spatially across the left cube's face.
+    let left_px = px_rgba(&img, 48, 60);
+    let right_px = px_rgba(&img, 112, 60);
+    assert!(
+        left_px[0] > left_px[2] + 60,
+        "expected red-dominant left cube, got {left_px:?}"
+    );
+    assert!(
+        right_px[2] > right_px[0] + 60,
+        "expected blue-dominant right cube, got {right_px:?}"
+    );
+    let mut left_reds = Vec::new();
+    for x in 36..62 {
+        left_reds.push(px_rgba(&img, x, 60)[0]);
+    }
+    let min_r = *left_reds.iter().min().unwrap();
+    let max_r = *left_reds.iter().max().unwrap();
+    assert!(
+        max_r.saturating_sub(min_r) >= 40,
+        "expected visible procedural stripe contrast across left face, min={min_r} max={max_r}"
+    );
+
+    // 3. Re-rendering baseline after custom shader produces bit-exact identical pixels and zero extra compiles.
+    let img_after = renderer.render(&baseline).unwrap();
+    assert_eq!(img_before.rgba(), img_after.rgba());
+    assert_eq!(renderer.surface_shader_cache_stats(), (1, 1, 1, 1));
+}
+
+#[test]
+fn surface_shader_elapsed_time_seek_determinism_and_normal_perturbation() {
+    let mut renderer = headless_renderer(128, 128);
+    let mut frame = flat_scene_frame();
+    frame.sun.direction = Vec3::new(-0.85, -0.25, -0.45).normalize();
+    frame.surface_shaders.insert(
+        20,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    let pulse = 0.5 + 0.5 * sin(in.elapsed_s * 3.14159265);
+    let ndotv = clamp(dot(in.world_normal, in.view_dir), 0.0, 1.0);
+    out.albedo = vec3<f32>(0.15 + 0.75 * pulse * ndotv, 0.25, 0.85 - 0.7 * pulse);
+    out.normal_offset = vec3<f32>(in.params[0].x, in.params[0].y, in.params[0].z);
+    return out;
+}
+"#,
+        )
+        .unwrap(),
+    );
+    frame.instances.push(Instance::new(
+        1,
+        "panel",
+        Primitive::cube(0.8, 0.8, 0.2),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.6).with_surface_shader(20, [[0.0; 4]; 4]),
+    ));
+
+    frame.elapsed_s = 0.0;
+    let img_t0_a = renderer.render(&frame).unwrap();
+    frame.elapsed_s = 0.5;
+    let img_t05_a = renderer.render(&frame).unwrap();
+    frame.elapsed_s = 0.0;
+    let img_t0_b = renderer.render(&frame).unwrap();
+    frame.elapsed_s = 0.5;
+    let img_t05_b = renderer.render(&frame).unwrap();
+
+    assert_eq!(
+        img_t0_a.rgba(),
+        img_t0_b.rgba(),
+        "seeking back to t=0 must be bit-exact"
+    );
+    assert_eq!(
+        img_t05_a.rgba(),
+        img_t05_b.rgba(),
+        "seeking to t=0.5 must be bit-exact"
+    );
+    assert_ne!(
+        px_rgba(&img_t0_a, 64, 64),
+        px_rgba(&img_t05_a, 64, 64),
+        "elapsed_s must drive visible shader output"
+    );
+
+    // Normal perturbation toward sun (+X) must brighten center pixel relative to tilting away (-X).
+    frame.elapsed_s = 0.0;
+    frame.instances[0].material.surface_params[0] = [1.5, 0.0, 0.0, 0.0];
+    let img_toward = renderer.render(&frame).unwrap();
+    frame.instances[0].material.surface_params[0] = [-1.5, 0.0, 0.0, 0.0];
+    let img_away = renderer.render(&frame).unwrap();
+
+    let c_toward = px_rgba(&img_toward, 64, 64);
+    let c_away = px_rgba(&img_away, 64, 64);
+    let lum_toward = u32::from(c_toward[0]) + u32::from(c_toward[1]) + u32::from(c_toward[2]);
+    let lum_away = u32::from(c_away[0]) + u32::from(c_away[1]) + u32::from(c_away[2]);
+    assert!(
+        lum_toward > lum_away + 40,
+        "normal_offset toward sun should be significantly brighter: toward={c_toward:?} away={c_away:?}"
+    );
+}
+
+#[test]
+fn surface_shader_sanitizes_nan_inf_and_respects_cutout_translucent_and_opaque_alpha() {
+    let mut renderer = headless_renderer(128, 128);
+
+    // 1. NaN / Inf / out-of-range outputs + exact zero-length normal fallback must stay lit & opaque.
+    let mut poison = flat_scene_frame();
+    poison.surface_shaders.insert(
+        30,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    let zero = in.params[0].x;
+    let nan_v = zero / zero;
+    let inf_v = 1.0 / zero;
+    return SurfaceOutput(
+        vec3<f32>(nan_v, inf_v, -5.0),
+        nan_v,
+        inf_v,
+        vec3<f32>(nan_v, inf_v, -10.0),
+        vec3<f32>(nan_v, inf_v, -1.0),
+        nan_v,
+    );
+}
+"#,
+        )
+        .unwrap(),
+    );
+    poison.instances.push(Instance::new(
+        1,
+        "cube",
+        Primitive::cube(0.8, 0.8, 0.8),
+        Vec3::ZERO,
+        Material::matte(0.6, 0.4, 0.2, 0.5).with_surface_shader(30, [[0.0; 4]; 4]),
+    ));
+    let poison_img = renderer.render(&poison).unwrap();
+    let center = px_rgba(&poison_img, 64, 64);
+    assert!(
+        center[0] > 40 && center[1] < 220 && center[3] == 255,
+        "sanitized fallback should remain lit & opaque without Inf emissive blowup, got {center:?}"
+    );
+
+    // 2. Alpha-cutout dissolve driven by eval_surface: left half discarded, right half solid.
+    let mut cutout = flat_scene_frame();
+    cutout.environment.sky_top = [0.0, 0.0, 0.8];
+    cutout.environment.sky_horizon = [0.0, 0.0, 0.8];
+    cutout.surface_shaders.insert(
+        31,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    out.albedo = vec3<f32>(0.9, 0.1, 0.1);
+    out.alpha = select(0.1, 1.0, in.uv.x >= 0.5);
+    return out;
+}
+"#,
+        )
+        .unwrap(),
+    );
+    cutout.instances.push(Instance::new(
+        1,
+        "cutout_cube",
+        Primitive::cube(0.9, 0.9, 0.1),
+        Vec3::ZERO,
+        Material::matte(1.0, 1.0, 1.0, 0.5)
+            .with_alpha_cutoff(0.5)
+            .with_surface_shader(31, [[0.0; 4]; 4]),
+    ));
+    let cutout_img = renderer.render(&cutout).unwrap();
+    let left_hole = px_rgba(&cutout_img, 48, 64);
+    let right_solid = px_rgba(&cutout_img, 80, 64);
+    assert!(
+        left_hole[2] > left_hole[0] + 60,
+        "discarded left half should reveal blue sky, got {left_hole:?}"
+    );
+    assert!(
+        right_solid[0] > right_solid[2] + 60,
+        "surviving right half should show red surface, got {right_solid:?}"
+    );
+
+    // 3. Solid opaque SurfaceShader returning alpha=0.1 under transparent_background must STILL output alpha=255.
+    let mut opaque_tbg = flat_scene_frame();
+    opaque_tbg.environment.transparent_background = true;
+    opaque_tbg.surface_shaders.insert(
+        32,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    out.albedo = vec3<f32>(0.2, 0.85, 0.3);
+    out.alpha = 0.1;
+    return out;
+}
+"#,
+        )
+        .unwrap(),
+    );
+    opaque_tbg.instances.push(Instance::new(
+        1,
+        "opaque_box",
+        Primitive::cube(0.7, 0.7, 0.7),
+        Vec3::ZERO,
+        Material::matte(1.0, 1.0, 1.0, 0.5).with_surface_shader(32, [[0.0; 4]; 4]),
+    ));
+    let opaque_tbg_img = renderer.render(&opaque_tbg).unwrap();
+    assert_eq!(
+        px_rgba(&opaque_tbg_img, 4, 4)[3],
+        0,
+        "corner sky must stay transparent"
+    );
+    assert_eq!(
+        px_rgba(&opaque_tbg_img, 64, 64)[3],
+        255,
+        "solid opaque custom shader must not punch accidental partial alpha into transparent_background"
+    );
+
+    // 4. Translucent custom shader (albedo[3] < 1.0) modulates blend alpha under transparent_background.
+    opaque_tbg.instances[0].material.albedo[3] = 0.5;
+    let trans_tbg_img = renderer.render(&opaque_tbg).unwrap();
+    let trans_center = px_rgba(&trans_tbg_img, 64, 64);
+    assert!(
+        trans_center[3] > 10 && trans_center[3] < 60,
+        "translucent custom shader returning alpha=0.1 should write ~25 alpha, got {trans_center:?}"
+    );
+}
+
+#[test]
+fn surface_shader_interoperates_with_hdr_bloom_ltc_planar_reflection_skinning_and_billboard() {
+    let mut renderer = headless_renderer(160, 120);
+    let mut frame = Frame {
+        elapsed_s: 1.25,
+        camera: Camera {
+            eye: Vec3::new(0.0, 1.4, 4.2),
+            target: Vec3::new(0.0, 0.4, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 50.0,
+        },
+        environment: Environment {
+            sky_top: [0.02, 0.03, 0.06],
+            sky_horizon: [0.04, 0.05, 0.08],
+            ground_color: [0.02, 0.02, 0.02],
+            ambient_intensity: 0.25,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_density: 0.0,
+            transparent_background: false,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(0.3, 0.8, 0.5).normalize(),
+            color: [1.0, 0.98, 0.95],
+            intensity: 1.5,
+            casts_shadow: true,
+            shadow_bounds: None,
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 0.8,
+                soft_knee: 0.2,
+                intensity: 0.8,
+                mip_levels: 3,
+                spread: 1.0,
+            },
+            ..PostFxConfig::default()
+        },
+        planar_reflection: Some(PlanarReflectionConfig::new(0.0)),
+        ..Frame::default()
+    };
+    frame.area_lights.push(
+        AreaLight::new(Vec3::new(0.0, 2.2, 1.5), [0.8, 0.4], [1.0, 0.9, 0.8], 3.0).with_rotation(
+            spatial::quat_from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
+        ),
+    );
+
+    frame.surface_shaders.insert(
+        40,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    let band = step(0.0, sin(in.local_pos.y * 12.0 + in.elapsed_s * 2.0));
+    out.albedo = mix(vec3<f32>(0.1, 0.2, 0.3), vec3<f32>(0.9, 0.4, 0.1), band);
+    out.emissive = vec3<f32>(in.params[0].x, in.params[0].y, in.params[0].z);
+    return out;
+}
+"#,
+        )
+        .unwrap(),
+    );
+
+    // Reflective mirror floor (stock material).
+    frame.instances.push(Instance::new(
+        1,
+        "mirror",
+        Primitive::plane(4.0, 4.0),
+        Vec3::ZERO,
+        Material::matte(0.05, 0.06, 0.08, 0.06).with_reflection_strength(0.9),
+    ));
+
+    // Skinned custom mesh with SurfaceShader reflected in mirror and casting shadow.
+    let cube = build_cube(Vec3::new(0.45, 0.55, 0.45));
+    let influences: Vec<SkinInfluence> = vec![
+        SkinInfluence {
+            joints: [0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        cube.vertices.len()
+    ];
+    frame.custom_meshes.insert("rig_cube".to_string(), cube);
+    frame.skin_influences.insert(
+        "rig_cube".to_string(),
+        SkinInfluenceData::new(influences).unwrap(),
+    );
+    frame.skin_palettes.insert(
+        7,
+        SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+    );
+    frame.instances.push(
+        Instance::new(
+            2,
+            "skinned_glow",
+            Primitive::Custom("rig_cube".to_string()),
+            Vec3::new(-0.8, 0.85, 0.0),
+            Material::matte(0.5, 0.5, 0.5, 0.4)
+                .with_surface_shader(40, [[4.0, 0.3, 0.1, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]),
+        )
+        .with_skin_palette(7),
+    );
+
+    // Upright billboard card using the same SurfaceShader.
+    frame.instances.push(Instance::new(
+        3,
+        "billboard_glow",
+        Primitive::billboard(0.45, 0.55),
+        Vec3::new(0.85, 0.85, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4)
+            .with_surface_shader(40, [[0.1, 3.5, 0.4, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]),
+    ));
+
+    let img = renderer.render(&frame).unwrap();
+    let telemetry = renderer.frame_rendering_telemetry(&frame);
+    assert!(telemetry.hdr_active);
+    assert!(telemetry.planar_reflection_active);
+    assert_eq!(telemetry.area_lights, 1);
+    assert_eq!(telemetry.surface_shaders, 1);
+
+    // Check that the mirror floor beneath the red-glowing skinned cube reflects warm red light,
+    // and beneath the green-glowing billboard reflects bright green light.
+    let mut max_floor_red = 0u8;
+    for y in 85..112 {
+        for x in 35..75 {
+            max_floor_red = max_floor_red.max(px_rgba(&img, x, y)[0]);
+        }
+    }
+    let mut max_floor_green = 0u8;
+    for y in 85..112 {
+        for x in 85..130 {
+            max_floor_green = max_floor_green.max(px_rgba(&img, x, y)[1]);
+        }
+    }
+    assert!(
+        max_floor_red >= 80,
+        "expected planar reflection of red skinned SurfaceShader on floor, max_r={max_floor_red}"
+    );
+    assert!(
+        max_floor_green >= 80,
+        "expected planar reflection of green billboard SurfaceShader on floor, max_g={max_floor_green}"
+    );
+}
+
+#[test]
+fn surface_shader_naga_error_remaps_line_numbers_and_preserves_cache_atomically() {
+    let mut renderer = headless_renderer(64, 64);
+
+    // Seed cache with one valid shader.
+    let mut ok_frame = flat_scene_frame();
+    ok_frame.surface_shaders.insert(
+        50,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.2, 0.8, 0.2); return out; }",
+        )
+        .unwrap(),
+    );
+    ok_frame.instances.push(Instance::new(
+        1,
+        "ok",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(50, [[0.0; 4]; 4]),
+    ));
+    let good_before = renderer.render(&ok_frame).unwrap();
+    let stats_before = renderer.surface_shader_cache_stats();
+    assert_eq!(stats_before, (1, 1, 1, 1));
+
+    // Submit a shader with an intentional WGSL frontend error on line 4 of the user snippet.
+    let mut bad_frame = flat_scene_frame();
+    bad_frame.surface_shaders.insert(
+        51,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    let x: f32 = 1.0;\n    out.albedo = vec3<f32>(nonexistent_var + x, 0.0, 0.0);\n    return out;\n}",
+        )
+        .unwrap(),
+    );
+    bad_frame.instances.push(Instance::new(
+        1,
+        "bad",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(51, [[0.0; 4]; 4]),
+    ));
+    let err = renderer.render(&bad_frame).unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message.contains("line 4, col"),
+        "expected snippet-relative 'line 4, col' in Naga error, got: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains(":10"),
+        "Naga diagnostic header must remap spliced line numbers, got: {}",
+        err.message
+    );
+    assert_eq!(
+        renderer.surface_shader_cache_stats(),
+        stats_before,
+        "failed compilation must not mutate cache"
+    );
+
+    // Also verify WGSL validation type-mismatch errors remap pretty-printed gutter lines.
+    let mut bad_type_frame = flat_scene_frame();
+    bad_type_frame.surface_shaders.insert(
+        53,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    let x: vec2<f32> = vec2<f32>(1.0, 2.0);\n    out.albedo = x;\n    return out;\n}",
+        )
+        .unwrap(),
+    );
+    bad_type_frame.instances.push(Instance::new(
+        1,
+        "bad_type",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(53, [[0.0; 4]; 4]),
+    ));
+    let type_err = renderer.render(&bad_type_frame).unwrap_err();
+    assert_eq!(type_err.code, "E-RENDER");
+    assert!(
+        type_err.message.contains("4 │") && !type_err.message.contains("107"),
+        "expected remapped snippet gutter line 4 without leaked template lines, got: {}",
+        type_err.message
+    );
+    assert_eq!(renderer.surface_shader_cache_stats(), stats_before);
+
+    // Wrong eval_surface signature reports hook contract mismatch cleanly.
+    let mut wrong_sig = flat_scene_frame();
+    wrong_sig.surface_shaders.insert(
+        52,
+        SurfaceShaderData::new("fn eval_surface(x: f32) -> f32 { return x; }").unwrap(),
+    );
+    wrong_sig.instances.push(Instance::new(
+        1,
+        "sig",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(52, [[0.0; 4]; 4]),
+    ));
+    let sig_err = renderer.render(&wrong_sig).unwrap_err();
+    assert_eq!(sig_err.code, "E-RENDER");
+    assert!(
+        sig_err.message.contains("hook contract mismatch"),
+        "expected hook contract mismatch message, got: {}",
+        sig_err.message
+    );
+
+    // Multi-shader frame where shader #1 compiles cleanly and shader #2 fails must NOT
+    // leak shader #1 into the persistent cache (strict all-or-nothing frame atomicity).
+    let mut mixed_frame = flat_scene_frame();
+    mixed_frame.surface_shaders.insert(
+        54,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.1, 0.2, 0.9); return out; }",
+        )
+        .unwrap(),
+    );
+    mixed_frame.surface_shaders.insert(
+        55,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(bad_ident, 0.0, 0.0); return out; }",
+        )
+        .unwrap(),
+    );
+    mixed_frame.instances.push(Instance::new(
+        1,
+        "good_in_mixed",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(-0.5, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(54, [[0.0; 4]; 4]),
+    ));
+    mixed_frame.instances.push(Instance::new(
+        2,
+        "bad_in_mixed",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(0.5, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(55, [[0.0; 4]; 4]),
+    ));
+    let mixed_err = renderer.render(&mixed_frame).unwrap_err();
+    assert_eq!(mixed_err.code, "E-RENDER");
+    assert_eq!(
+        renderer.surface_shader_cache_stats(),
+        stats_before,
+        "multi-shader frame failure must not commit earlier succeeded shaders to cache"
+    );
+
+    // Prior valid shader still hits cache with zero extra compiles and bit-identical pixels.
+    let good_after = renderer.render(&ok_frame).unwrap();
+    assert_eq!(good_before.rgba(), good_after.rgba());
+    assert_eq!(renderer.surface_shader_cache_stats(), stats_before);
+}
+
+#[test]
+fn surface_shader_lru_cache_evicts_cold_entries_and_hits_hot_entries() {
+    assert_eq!(MAX_SURFACE_SHADER_CACHE_PIPELINES, 64);
+    let mut renderer = headless_renderer(32, 32);
+    renderer.set_surface_shader_cache_caps_for_test(4, 3);
+
+    let mut hot_frame = flat_scene_frame();
+    hot_frame.surface_shaders.insert(
+        1000,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.9, 0.1, 0.1); return out; }",
+        )
+        .unwrap(),
+    );
+    hot_frame.instances.push(Instance::new(
+        1,
+        "hot",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(1000, [[0.0; 4]; 4]),
+    ));
+    renderer.render(&hot_frame).unwrap();
+
+    for i in 0..7usize {
+        let mut f = flat_scene_frame();
+        let key = (i + 1) as u64;
+        let src = format!(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ var out = surface_output_from_input(in); out.albedo = vec3<f32>({:.4}, 0.2, 0.3); return out; }}",
+            (i as f32) * 0.1
+        );
+        f.surface_shaders
+            .insert(key, SurfaceShaderData::new(src).unwrap());
+        f.instances.push(Instance::new(
+            1,
+            "c",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(key, [[0.0; 4]; 4]),
+        ));
+        renderer.render(&f).unwrap();
+        // Keep `hot` warm in LRU so cold shaders evict before `hot`.
+        if i % 2 == 0 {
+            renderer.render(&hot_frame).unwrap();
+        }
+    }
+
+    let (cached_mods, cached_pipes, _, compiles_before_hot) = renderer.surface_shader_cache_stats();
+    assert_eq!(
+        cached_pipes, 4,
+        "cached pipelines should hit configured LRU cap"
+    );
+    assert_eq!(
+        cached_mods, 3,
+        "cached modules should hit configured LRU cap"
+    );
+
+    // Rendering `hot` again must hit the LRU cache with zero recompilation.
+    renderer.render(&hot_frame).unwrap();
+    let (_, _, _, compiles_after_hot) = renderer.surface_shader_cache_stats();
+    assert_eq!(
+        compiles_before_hot, compiles_after_hot,
+        "hot SurfaceShader pipeline should have stayed resident in LRU cache"
+    );
+
+    // Rendering the oldest evicted shader (`key = 1`) must trigger a recompile (eviction proof).
+    let mut cold_frame = flat_scene_frame();
+    cold_frame.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.0000, 0.2, 0.3); return out; }",
+        )
+        .unwrap(),
+    );
+    cold_frame.instances.push(Instance::new(
+        1,
+        "cold",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(1, [[0.0; 4]; 4]),
+    ));
+    renderer.render(&cold_frame).unwrap();
+    let (_, _, _, compiles_after_cold) = renderer.surface_shader_cache_stats();
+    assert_eq!(
+        compiles_after_cold,
+        compiles_after_hot + 1,
+        "evicted cold shader must recompile on re-use"
+    );
+}
+
+#[test]
+fn surface_shader_single_frame_overflow_renders_all_variants_via_ephemeral_fallback() {
+    let mut renderer = headless_renderer(120, 64);
+    renderer.set_surface_shader_cache_caps_for_test(2, 2);
+
+    // Single frame uses 3 distinct shaders (> max_pipelines = 2) placed left, center, right.
+    let mut frame = flat_scene_frame();
+    frame.camera.eye = Vec3::new(0.0, 0.0, 4.5);
+    frame.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.95, 0.05, 0.05); return out; }",
+        )
+        .unwrap(),
+    );
+    frame.surface_shaders.insert(
+        2,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.05, 0.95, 0.05); return out; }",
+        )
+        .unwrap(),
+    );
+    frame.surface_shaders.insert(
+        3,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.05, 0.05, 0.95); return out; }",
+        )
+        .unwrap(),
+    );
+    for (id, x, key) in [(1u64, -1.2f32, 1u64), (2, 0.0, 2), (3, 1.2, 3)] {
+        frame.instances.push(Instance::new(
+            id,
+            format!("cube_{id}"),
+            Primitive::cube(0.4, 0.4, 0.4),
+            Vec3::new(x, 0.0, 0.0),
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(key, [[0.0; 4]; 4]),
+        ));
+    }
+
+    let img = renderer.render(&frame).unwrap();
+    let left = px_rgba(&img, 39, 32);
+    let mid = px_rgba(&img, 60, 32);
+    let right = px_rgba(&img, 81, 32);
+    assert!(
+        left[0] > left[1] + 60 && left[0] > left[2] + 60,
+        "left cube must render red without drop, got {left:?}"
+    );
+    assert!(
+        mid[1] > mid[0] + 60 && mid[1] > mid[2] + 60,
+        "center cube must render green without drop, got {mid:?}"
+    );
+    assert!(
+        right[2] > right[0] + 60 && right[2] > right[1] + 60,
+        "right cube must render blue via ephemeral fallback, got {right:?}"
+    );
+
+    let (cached_mods, cached_pipes, _, _) = renderer.surface_shader_cache_stats();
+    assert!(
+        cached_pipes <= 2 && cached_mods <= 2,
+        "persistent cache caps must remain bounded after ephemeral overflow: mods={cached_mods} pipes={cached_pipes}"
+    );
+}

@@ -51,6 +51,9 @@ mod pr4a_tests;
 mod skin;
 #[cfg(test)]
 mod skin_tests;
+mod surface_shader;
+#[cfg(test)]
+mod surface_shader_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
@@ -58,6 +61,7 @@ mod timing;
 #[cfg(test)]
 mod timing_tests;
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
+pub use surface_shader::MAX_SURFACE_SHADER_CACHE_PIPELINES;
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
 pub use timing::{
     CpuTimingBreakdown, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
@@ -197,6 +201,9 @@ pub struct FrameRenderingTelemetry {
     /// Number of active rectangular LTC area lights evaluated in the main pass (`0..=MAX_AREA_LIGHTS`).
     #[serde(default)]
     pub area_lights: usize,
+    /// Number of distinct opt-in `SurfaceShader` (`eval_surface`) hooks referenced by instances in this frame.
+    #[serde(default)]
+    pub surface_shaders: usize,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -452,10 +459,11 @@ struct FrameUniformsGpu {
     fog_color: [f32; 4],
     point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
     refl_params: [f32; 4],
+    time_params: [f32; 4],
 }
 const LIGHT_VIEW_PROJ_OFFSET: u64 = std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 560);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 576);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -472,8 +480,9 @@ struct InstanceGpu {
     contact_shading: [f32; 4],
     contact_shading_ext: [f32; 4],
     billboard: [f32; 4],
+    surface_params: [[f32; 4]; 4],
 }
-const _: () = assert!(size_of::<InstanceGpu>() == 288);
+const _: () = assert!(size_of::<InstanceGpu>() == 352);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -482,19 +491,43 @@ struct GpuMesh {
     index_count: u32,
 }
 
+#[derive(Clone, Copy)]
+struct SurfacePipelineResolver<'a> {
+    cache: &'a surface_shader::SurfaceShaderCache,
+    ephemeral: &'a BTreeMap<surface_shader::SurfacePipelineKey, wgpu::RenderPipeline>,
+    target: surface_shader::SurfaceTargetFormat,
+    blend: surface_shader::SurfaceBlendMode,
+    reflection_cw: bool,
+}
+
+impl<'a> SurfacePipelineResolver<'a> {
+    fn resolve(&self, shader_hash: [u64; 2], skinned: bool) -> Option<&'a wgpu::RenderPipeline> {
+        let key = surface_shader::SurfacePipelineKey {
+            shader_hash,
+            target: self.target,
+            blend: self.blend,
+            skinned,
+            reflection_cw: self.reflection_cw,
+        };
+        self.cache.get(&key).or_else(|| self.ephemeral.get(&key))
+    }
+}
+
 /// Shared contiguous-run draw emitter across solid shadow, masked shadow, main opaque,
 /// and main translucent passes. Tracks pipeline/material/skin bind state and asserts
-/// preflight invariants in debug builds so skinned draws cannot be silently skipped.
+/// preflight invariants in debug builds so skinned or custom-shader draws cannot be
+/// silently skipped.
 struct RunEmitter<'a> {
     static_pipe: &'a wgpu::RenderPipeline,
     skin_pipe: Option<&'a wgpu::RenderPipeline>,
+    surface_resolver: Option<SurfacePipelineResolver<'a>>,
     frame_bg: &'a wgpu::BindGroup,
     shadow_bg: Option<&'a wgpu::BindGroup>,
     textures: &'a texture::TextureCache,
     skin_upload: Option<&'a skin::SkinFrameUpload>,
     mat_slot: Option<u32>,
     skin_slot: u32,
-    bound_skinned: Option<bool>,
+    bound_pipeline: Option<(bool, Option<[u64; 2]>)>,
     bound_mat: Option<texture::MaterialTextureKey>,
     bound_skin_off: Option<u32>,
     draws: usize,
@@ -505,6 +538,7 @@ impl<'a> RunEmitter<'a> {
     fn new(
         static_pipe: &'a wgpu::RenderPipeline,
         skin_pipe: Option<&'a wgpu::RenderPipeline>,
+        surface_resolver: Option<SurfacePipelineResolver<'a>>,
         frame_bg: &'a wgpu::BindGroup,
         shadow_bg: Option<&'a wgpu::BindGroup>,
         textures: &'a texture::TextureCache,
@@ -515,31 +549,41 @@ impl<'a> RunEmitter<'a> {
         Self {
             static_pipe,
             skin_pipe,
+            surface_resolver,
             frame_bg,
             shadow_bg,
             textures,
             skin_upload,
             mat_slot,
             skin_slot,
-            bound_skinned: None,
+            bound_pipeline: None,
             bound_mat: None,
             bound_skin_off: None,
             draws: 0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         mesh: &GpuMesh,
         skin_palette: Option<u64>,
+        surface_shader: Option<[u64; 2]>,
         mat_key: texture::MaterialTextureKey,
         start: u32,
         end: u32,
     ) {
         if let Some(pal_key) = skin_palette {
+            let pipe = if let Some(hash) = surface_shader {
+                self.surface_resolver
+                    .as_ref()
+                    .and_then(|r| r.resolve(hash, true))
+            } else {
+                self.skin_pipe
+            };
             let (Some(pipe), Some(upload), Some(skin_vb)) =
-                (self.skin_pipe, self.skin_upload, mesh.skin_vb.as_ref())
+                (pipe, self.skin_upload, mesh.skin_vb.as_ref())
             else {
                 debug_assert!(
                     false,
@@ -551,13 +595,14 @@ impl<'a> RunEmitter<'a> {
                 debug_assert!(false, "skinned draw missing planned skin palette offset");
                 return;
             };
-            if self.bound_skinned != Some(true) {
+            let desired = (true, surface_shader);
+            if self.bound_pipeline != Some(desired) {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, self.frame_bg, &[]);
                 if let Some(sbg) = self.shadow_bg {
                     pass.set_bind_group(1, sbg, &[]);
                 }
-                self.bound_skinned = Some(true);
+                self.bound_pipeline = Some(desired);
                 self.bound_mat = None;
                 self.bound_skin_off = None;
             }
@@ -577,13 +622,30 @@ impl<'a> RunEmitter<'a> {
             pass.draw_indexed(0..mesh.index_count, 0, start..end);
             self.draws += 1;
         } else {
-            if self.bound_skinned != Some(false) {
-                pass.set_pipeline(self.static_pipe);
+            let pipe = if let Some(hash) = surface_shader {
+                let Some(p) = self
+                    .surface_resolver
+                    .as_ref()
+                    .and_then(|r| r.resolve(hash, false))
+                else {
+                    debug_assert!(
+                        false,
+                        "static draw missing prepared surface shader pipeline"
+                    );
+                    return;
+                };
+                p
+            } else {
+                self.static_pipe
+            };
+            let desired = (false, surface_shader);
+            if self.bound_pipeline != Some(desired) {
+                pass.set_pipeline(pipe);
                 pass.set_bind_group(0, self.frame_bg, &[]);
                 if let Some(sbg) = self.shadow_bg {
                     pass.set_bind_group(1, sbg, &[]);
                 }
-                self.bound_skinned = Some(false);
+                self.bound_pipeline = Some(desired);
                 self.bound_mat = None;
                 self.bound_skin_off = None;
             }
@@ -651,7 +713,9 @@ pub struct Renderer {
     textures: texture::TextureCache,
     hdr_caps: post_fx::HdrCaps,
     hdr: Option<post_fx::HdrState>,
+    skin_bgl: Option<wgpu::BindGroupLayout>,
     skin: Option<skin::SkinState>,
+    surface_shaders: surface_shader::SurfaceShaderCache,
     highlight: Option<highlight::Highlight>,
     last_stats: Option<FrameRenderStats>,
     timing: timing::TimingState,
@@ -1348,11 +1412,28 @@ impl Renderer {
             textures,
             hdr_caps,
             hdr: None,
+            skin_bgl: None,
             skin: None,
+            surface_shaders: surface_shader::SurfaceShaderCache::new(),
             highlight: None,
             last_stats: None,
             timing,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn surface_shader_cache_stats(&self) -> (usize, usize, usize, usize) {
+        self.surface_shaders.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_surface_shader_cache_caps_for_test(
+        &mut self,
+        max_pipelines: usize,
+        max_modules: usize,
+    ) {
+        self.surface_shaders
+            .set_caps_for_test(max_pipelines, max_modules);
     }
 
     /// Returns the active renderer configuration.
@@ -1843,6 +1924,12 @@ impl Renderer {
             let translucent = texture::translucent(frame, &inst.material);
             let alpha_masked = inst.material.alpha_cutoff.is_some();
             let mat_key = texture::material_key(&inst.material);
+            let surface_shader = inst
+                .material
+                .surface_shader
+                .and_then(|key| frame.surface_shaders.get(&key))
+                .map(crate::surface_shader::SurfaceShaderData::content_hash);
+            let translucent_flag = if translucent { 1.0 } else { 0.0 };
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
@@ -1877,7 +1964,7 @@ impl Renderer {
                     } else {
                         0.0
                     },
-                    if inst.material.has_uv_texture() {
+                    if inst.material.has_uv_texture() || surface_shader.is_some() {
                         1.0
                     } else {
                         0.0
@@ -1908,11 +1995,15 @@ impl Renderer {
                     inst.material.contact_shading.fold_frequency,
                 ],
                 billboard: match inst.mesh {
-                    Primitive::Billboard { half_extents: h } => {
-                        [1.0, h.x * inst.scale.x.abs(), h.y * inst.scale.y.abs(), 0.0]
-                    }
-                    _ => [0.0; 4],
+                    Primitive::Billboard { half_extents: h } => [
+                        1.0,
+                        h.x * inst.scale.x.abs(),
+                        h.y * inst.scale.y.abs(),
+                        translucent_flag,
+                    ],
+                    _ => [0.0, 0.0, 0.0, translucent_flag],
                 },
+                surface_params: inst.material.surface_params,
             });
             draw_items.push(DrawItem {
                 idx: idx as u32,
@@ -1922,6 +2013,7 @@ impl Renderer {
                 },
                 is_custom,
                 skin_palette: inst.skin_palette,
+                surface_shader,
                 mat_key,
                 cast_shadow: inst.cast_shadow && !translucent,
                 alpha_masked,
@@ -1935,8 +2027,39 @@ impl Renderer {
         }
 
         debug_assert_eq!(instance_gpu.len() * size_of::<InstanceGpu>(), storage_bytes);
-        // All fallible preparation passed. Under pressure retain this frame's hits,
-        // promote staged misses and draw excess primitives from the temporary map.
+
+        let has_refl_receiver = draw_items.iter().any(|d| d.reflective_receiver);
+        let refl_enabled = frame
+            .planar_reflection
+            .filter(|_| self.hdr_caps.supported && has_refl_receiver);
+        let staged_skin_bgl = if skin_plan.is_some() && self.skin_bgl.is_none() {
+            Some(skin::create_skin_bgl(&self.device))
+        } else {
+            None
+        };
+        let skin_bgl_ref = self.skin_bgl.as_ref().or(staged_skin_bgl.as_ref());
+        let surface_stage = self.surface_shaders.stage(
+            &self.device,
+            &self.main_pl,
+            &self.frame_bgl,
+            &self.shadow_bgl,
+            &self.textures.layout,
+            skin_bgl_ref,
+            self.target_format,
+            frame,
+            instances,
+            use_hdr,
+            transparent_bg,
+            refl_enabled.is_some(),
+        )?;
+
+        // All fallible preparation passed. Commit staged shader/mesh/primitive resources
+        // and promote staged misses. Under pressure retain this frame's hits and draw
+        // excess primitives or surface pipelines from the temporary frame-local maps.
+        if let Some(bgl) = staged_skin_bgl {
+            self.skin_bgl = Some(bgl);
+        }
+        let ephemeral_surface_pipelines = self.surface_shaders.commit(surface_stage);
         if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
             let live: BTreeSet<&str> = draw_items
                 .iter()
@@ -2033,9 +2156,14 @@ impl Renderer {
             ));
         }
         let skin_upload = if let Some(plan) = skin_plan {
+            let bgl = self
+                .skin_bgl
+                .get_or_insert_with(|| skin::create_skin_bgl(&self.device))
+                .clone();
             let skin_state = self.skin.get_or_insert_with(|| {
                 skin::SkinState::new(
                     &self.device,
+                    bgl,
                     &self.scene_shader,
                     &self.shadow_mask_shader,
                     &self.frame_bgl,
@@ -2180,10 +2308,6 @@ impl Renderer {
             self.area_light_active_last_frame = false;
         }
 
-        let has_refl_receiver = draw_items.iter().any(|d| d.reflective_receiver);
-        let refl_enabled = frame
-            .planar_reflection
-            .filter(|_| self.hdr_caps.supported && has_refl_receiver);
         if let Some(refl_cfg) = refl_enabled {
             let max_tex = self.device.limits().max_texture_dimension_2d;
             let (refl_w, refl_h) = planar_reflection::reflection_target_dims(
@@ -2558,6 +2682,10 @@ impl Renderer {
                         &refl.translucent_pipeline,
                         refl_skin_opaque,
                         refl_skin_translucent,
+                        &ephemeral_surface_pipelines,
+                        surface_shader::SurfaceTargetFormat::Hdr,
+                        surface_shader::SurfaceBlendMode::Translucent,
+                        true,
                         &refl.reflection_pass_shadow_bg,
                         &draw_items,
                         &pending,
@@ -2675,12 +2803,26 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
 
+                let main_target = if use_hdr {
+                    surface_shader::SurfaceTargetFormat::Hdr
+                } else {
+                    surface_shader::SurfaceTargetFormat::Sdr
+                };
+                let main_translucent_blend = if !use_hdr && transparent_bg {
+                    surface_shader::SurfaceBlendMode::TransparentTranslucent
+                } else {
+                    surface_shader::SurfaceBlendMode::Translucent
+                };
                 self.encode_scene_draws(
                     &mut pass,
                     opaque_pipe,
                     translucent_pipe,
                     skin_opaque_pipe,
                     skin_translucent_pipe,
+                    &ephemeral_surface_pipelines,
+                    main_target,
+                    main_translucent_blend,
+                    false,
                     &self.shadow_bind_group,
                     &draw_items,
                     &pending,
@@ -2735,6 +2877,7 @@ impl Renderer {
                 let mut silhouette = RunEmitter::new(
                     &h.rigid,
                     h.skinned.as_ref(),
+                    None,
                     &self.frame_bg,
                     Some(&self.shadow_bind_group),
                     &self.textures,
@@ -2751,7 +2894,15 @@ impl Renderer {
                             .get(&d.key)
                             .or_else(|| pending.get(&d.key))
                     } {
-                        silhouette.emit(&mut pass, mesh, d.skin_palette, d.mat_key, d.idx, end);
+                        silhouette.emit(
+                            &mut pass,
+                            mesh,
+                            d.skin_palette,
+                            None,
+                            d.mat_key,
+                            d.idx,
+                            end,
+                        );
                     }
                 }
                 drop(pass);
@@ -3075,6 +3226,7 @@ impl Renderer {
         let mut solid = RunEmitter::new(
             &self.shadow_pipeline,
             self.skin.as_ref().map(|s| &s.shadow_pipeline),
+            None,
             &self.frame_bg,
             None,
             &self.textures,
@@ -3118,7 +3270,7 @@ impl Renderer {
                     .get(&item.key)
                     .or_else(|| pending.get(&item.key))
             } {
-                solid.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                solid.emit(pass, m, item.skin_palette, None, item.mat_key, start, end);
             }
             i = j;
         }
@@ -3128,6 +3280,7 @@ impl Renderer {
             let mut masked = RunEmitter::new(
                 &self.shadow_mask_pipeline,
                 self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
+                None,
                 &self.frame_bg,
                 None,
                 &self.textures,
@@ -3167,7 +3320,7 @@ impl Renderer {
                         .get(&item.key)
                         .or_else(|| pending.get(&item.key))
                 } {
-                    masked.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                    masked.emit(pass, m, item.skin_palette, None, item.mat_key, start, end);
                 }
                 i = j;
             }
@@ -3222,6 +3375,13 @@ impl Renderer {
         translucent_pipe: &'a wgpu::RenderPipeline,
         skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
         skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
+        ephemeral_surface_pipelines: &'a BTreeMap<
+            surface_shader::SurfacePipelineKey,
+            wgpu::RenderPipeline,
+        >,
+        surface_target: surface_shader::SurfaceTargetFormat,
+        translucent_blend: surface_shader::SurfaceBlendMode,
+        reflection_cw: bool,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
         pending: &'a BTreeMap<String, GpuMesh>,
@@ -3236,6 +3396,13 @@ impl Renderer {
         let mut opaque = RunEmitter::new(
             opaque_pipe,
             skin_opaque_pipe,
+            Some(SurfacePipelineResolver {
+                cache: &self.surface_shaders,
+                ephemeral: ephemeral_surface_pipelines,
+                target: surface_target,
+                blend: surface_shader::SurfaceBlendMode::Opaque,
+                reflection_cw,
+            }),
             &self.frame_bg,
             Some(shadow_bg),
             &self.textures,
@@ -3268,6 +3435,7 @@ impl Renderer {
                     || next.is_custom != item.is_custom
                     || next.key != item.key
                     || next.skin_palette != item.skin_palette
+                    || next.surface_shader != item.surface_shader
                     || next.mat_key != item.mat_key
                 {
                     break;
@@ -3282,7 +3450,15 @@ impl Renderer {
                     .get(&item.key)
                     .or_else(|| pending.get(&item.key))
             } {
-                opaque.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                opaque.emit(
+                    pass,
+                    m,
+                    item.skin_palette,
+                    item.surface_shader,
+                    item.mat_key,
+                    start,
+                    end,
+                );
             }
             i = j;
         }
@@ -3295,6 +3471,13 @@ impl Renderer {
             let mut translucent = RunEmitter::new(
                 translucent_pipe,
                 skin_translucent_pipe,
+                Some(SurfacePipelineResolver {
+                    cache: &self.surface_shaders,
+                    ephemeral: ephemeral_surface_pipelines,
+                    target: surface_target,
+                    blend: translucent_blend,
+                    reflection_cw,
+                }),
                 &self.frame_bg,
                 Some(shadow_bg),
                 &self.textures,
@@ -3314,6 +3497,7 @@ impl Renderer {
                         || next.is_custom != item.is_custom
                         || next.key != item.key
                         || next.skin_palette != item.skin_palette
+                        || next.surface_shader != item.surface_shader
                         || next.mat_key != item.mat_key
                     {
                         break;
@@ -3328,7 +3512,15 @@ impl Renderer {
                         .get(&item.key)
                         .or_else(|| pending.get(&item.key))
                 } {
-                    translucent.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                    translucent.emit(
+                        pass,
+                        m,
+                        item.skin_palette,
+                        item.surface_shader,
+                        item.mat_key,
+                        start,
+                        end,
+                    );
                 }
                 i = j;
             }
@@ -3343,6 +3535,7 @@ struct DrawItem {
     key: String,
     is_custom: bool,
     skin_palette: Option<u64>,
+    surface_shader: Option<[u64; 2]>,
     mat_key: texture::MaterialTextureKey,
     cast_shadow: bool,
     alpha_masked: bool,
@@ -3772,6 +3965,7 @@ fn build_frame_uniforms(
         ],
         point_lights,
         refl_params: [0.0; 4],
+        time_params: [frame.elapsed_s as f32, 0.0, 0.0, 0.0],
     }
 }
 
@@ -3932,6 +4126,12 @@ fn compute_frame_rendering_telemetry(
     } else {
         0
     };
+    let active_surface_shaders: BTreeSet<u64> = frame
+        .instances
+        .iter()
+        .filter_map(|inst| inst.material.surface_shader)
+        .filter(|key| frame.surface_shaders.contains_key(key))
+        .collect();
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -3957,6 +4157,7 @@ fn compute_frame_rendering_telemetry(
         local_fog_volumes,
         sun_shaft_steps,
         area_lights: area_light::active_area_light_count(&frame.area_lights),
+        surface_shaders: active_surface_shaders.len(),
     }
 }
 
