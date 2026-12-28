@@ -74,6 +74,25 @@ var<uniform> point_shadows: PointShadowUniforms;
 @group(1) @binding(5)
 var planar_reflection_tex: texture_2d<f32>;
 
+struct AreaLightGpu {
+    center_two_sided: vec4<f32>, // xyz = world center, w = 1.0 if two_sided else 0.0
+    right_hx: vec4<f32>,         // xyz = unit right * half_width, w = half_width
+    up_hy: vec4<f32>,            // xyz = unit up * half_height, w = half_height
+    normal_pad: vec4<f32>,       // xyz = unit emitting normal (+Z rotated), w = 0.0
+    color_intensity: vec4<f32>,  // xyz = linear rgb, w = intensity
+}
+
+struct AreaLightUniforms {
+    params: vec4<f32>,           // x = active_count (0..=8), yzw = 0
+    lights: array<AreaLightGpu, 8>,
+}
+
+@group(1) @binding(6)
+var ltc_lut_tex: texture_2d<f32>;
+
+@group(1) @binding(7)
+var<uniform> area_lights: AreaLightUniforms;
+
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
 
@@ -652,6 +671,254 @@ fn sample_planar_reflection(uv: vec2<f32>) -> vec3<f32> {
     return mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
 }
 
+// ---------- Opt-in Unrolled Horizon-Clipped LTC Rectangular Area Lights (Issue #114) ----------
+
+// Branchless orthonormal tangent vector perpendicular to unit normal `n` (Duff et al., JCGT 2017).
+fn duff_tangent_x(n: vec3<f32>) -> vec3<f32> {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+}
+
+// Overflow-safe unit direction helper for arbitrary world scales.
+fn ltc_safe_unit(v: vec3<f32>) -> vec3<f32> {
+    let peak = max(abs(v.x), max(abs(v.y), abs(v.z)));
+    if !(peak > 0.0) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let s = v / peak;
+    let len = length(s);
+    return select(vec3<f32>(0.0, 0.0, 1.0), s / max(len, 1e-6), len > 1e-6);
+}
+
+// Manual ClampToEdge 4-tap bilinear fetch within one 64x64 band of the 64x128 Rgba16Float LTC LUT
+// (`band_y = 0` for M^-1 [m00, m02, m20, m22]; `band_y = 64` for [norm, fresnel, 0, 1]).
+// Uses `textureLoad` so it needs zero extra samplers, works in non-uniform control flow (zero
+// fetches when `area_lights.params.x == 0`), and stays identical regardless of f16 filterability.
+fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
+    let u = clamp((roughness - 0.04) / 0.96, 0.0, 1.0) * 63.0;
+    let v = sqrt(clamp(1.0 - clamp(n_dot_v, 0.0, 1.0), 0.0, 1.0)) * 63.0;
+    let x0 = clamp(i32(floor(u)), 0, 63);
+    let y0 = clamp(i32(floor(v)), 0, 63);
+    let x1 = min(x0 + 1, 63);
+    let y1 = min(y0 + 1, 63);
+    let fx = clamp(u - f32(x0), 0.0, 1.0);
+    let fy = clamp(v - f32(y0), 0.0, 1.0);
+    let c00 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y0), 0);
+    let c10 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y0), 0);
+    let c01 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y1), 0);
+    let c11 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y1), 0);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+// Exact z-component of the spherical-polygon edge integral (Heitz et al., SIGGRAPH 2016;
+// Hill & Heitz cubic rational fit avoiding acos/sin singularities near dot = ±1, BSD-3-Clause).
+fn ltc_integrate_edge_z(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
+    let x = clamp(dot(v1, v2), -0.999999, 0.999999);
+    let y = abs(x);
+    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let b = 3.4175940 + (4.1616724 + y) * y;
+    let v = a / b;
+    let theta_sintheta = select(
+        0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v,
+        v,
+        x > 0.0,
+    );
+    return cross(v1, v2).z * theta_sintheta;
+}
+
+fn ltc_clip_horizon_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let denom = a.z - b.z;
+    if abs(denom) < 1e-30 {
+        return vec3<f32>(a.x, a.y, 0.0);
+    }
+    let t = clamp(a.z / denom, 0.0, 1.0);
+    let p = mix(a, b, t);
+    return vec3<f32>(p.x, p.y, 0.0);
+}
+
+// Unrolled, array-free 16-case bitmask horizon clipper + 5-edge spherical polygon integrator
+// (avoids dynamic indexable arrays that trigger DXC/Naga register spills).
+fn eval_ltc_quad_unrolled(
+    q0: vec3<f32>,
+    q1: vec3<f32>,
+    q2: vec3<f32>,
+    q3: vec3<f32>,
+    two_sided: bool,
+) -> f32 {
+    let mask = select(0u, 1u, q0.z > 0.0)
+        | select(0u, 2u, q1.z > 0.0)
+        | select(0u, 4u, q2.z > 0.0)
+        | select(0u, 8u, q3.z > 0.0);
+    if mask == 0u || mask == 5u || mask == 10u {
+        return 0.0;
+    }
+
+    var v0 = q0;
+    var v1 = q1;
+    var v2 = q2;
+    var v3 = q3;
+    var v4 = q3;
+
+    switch mask {
+        case 1u: {
+            v0 = q0;
+            v1 = ltc_clip_horizon_edge(q0, q1);
+            v2 = ltc_clip_horizon_edge(q3, q0);
+            v3 = v2;
+            v4 = v2;
+        }
+        case 2u: {
+            v0 = q1;
+            v1 = ltc_clip_horizon_edge(q1, q2);
+            v2 = ltc_clip_horizon_edge(q0, q1);
+            v3 = v2;
+            v4 = v2;
+        }
+        case 3u: {
+            v0 = q0;
+            v1 = q1;
+            v2 = ltc_clip_horizon_edge(q1, q2);
+            v3 = ltc_clip_horizon_edge(q3, q0);
+            v4 = v3;
+        }
+        case 4u: {
+            v0 = q2;
+            v1 = ltc_clip_horizon_edge(q2, q3);
+            v2 = ltc_clip_horizon_edge(q1, q2);
+            v3 = v2;
+            v4 = v2;
+        }
+        case 6u: {
+            v0 = q1;
+            v1 = q2;
+            v2 = ltc_clip_horizon_edge(q2, q3);
+            v3 = ltc_clip_horizon_edge(q0, q1);
+            v4 = v3;
+        }
+        case 7u: {
+            v0 = q0;
+            v1 = q1;
+            v2 = q2;
+            v3 = ltc_clip_horizon_edge(q2, q3);
+            v4 = ltc_clip_horizon_edge(q3, q0);
+        }
+        case 8u: {
+            v0 = q3;
+            v1 = ltc_clip_horizon_edge(q3, q0);
+            v2 = ltc_clip_horizon_edge(q2, q3);
+            v3 = v2;
+            v4 = v2;
+        }
+        case 9u: {
+            v0 = q3;
+            v1 = q0;
+            v2 = ltc_clip_horizon_edge(q0, q1);
+            v3 = ltc_clip_horizon_edge(q2, q3);
+            v4 = v3;
+        }
+        case 11u: {
+            v0 = q3;
+            v1 = q0;
+            v2 = q1;
+            v3 = ltc_clip_horizon_edge(q1, q2);
+            v4 = ltc_clip_horizon_edge(q2, q3);
+        }
+        case 12u: {
+            v0 = q2;
+            v1 = q3;
+            v2 = ltc_clip_horizon_edge(q3, q0);
+            v3 = ltc_clip_horizon_edge(q1, q2);
+            v4 = v3;
+        }
+        case 13u: {
+            v0 = q2;
+            v1 = q3;
+            v2 = q0;
+            v3 = ltc_clip_horizon_edge(q0, q1);
+            v4 = ltc_clip_horizon_edge(q1, q2);
+        }
+        case 14u: {
+            v0 = q1;
+            v1 = q2;
+            v2 = q3;
+            v3 = ltc_clip_horizon_edge(q3, q0);
+            v4 = ltc_clip_horizon_edge(q0, q1);
+        }
+        default: {
+            // mask == 15u: all 4 vertices strictly above horizon
+            v0 = q0;
+            v1 = q1;
+            v2 = q2;
+            v3 = q3;
+            v4 = q3;
+        }
+    }
+
+    let u0 = ltc_safe_unit(v0);
+    let u1 = ltc_safe_unit(v1);
+    let u2 = ltc_safe_unit(v2);
+    let u3 = ltc_safe_unit(v3);
+    let u4 = ltc_safe_unit(v4);
+
+    let sum = ltc_integrate_edge_z(u0, u1)
+        + ltc_integrate_edge_z(u1, u2)
+        + ltc_integrate_edge_z(u2, u3)
+        + ltc_integrate_edge_z(u3, u4)
+        + ltc_integrate_edge_z(u4, u0);
+    let form = select(max(sum, 0.0), abs(sum), two_sided);
+    return clamp(form, 0.0, 1.0);
+}
+
+fn eval_ltc_area_light(
+    al: AreaLightGpu,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    t1: vec3<f32>,
+    t2: vec3<f32>,
+    m_inv: vec4<f32>,
+    spec_scale: vec3<f32>,
+    kd_albedo: vec3<f32>,
+) -> vec3<f32> {
+    let center = al.center_two_sided.xyz;
+    let two_sided = al.center_two_sided.w > 0.5;
+    if !two_sided && dot(world_pos - center, al.normal_pad.xyz) <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+
+    let rx = al.right_hx.xyz;
+    let uy = al.up_hy.xyz;
+    // Corners in CCW order when viewed from the emitting (+Z) side of the light.
+    let d0 = (center - rx - uy) - world_pos;
+    let d1 = (center - rx + uy) - world_pos;
+    let d2 = (center + rx + uy) - world_pos;
+    let d3 = (center + rx - uy) - world_pos;
+
+    // Transform into shading tangent frame (T1, T2, N).
+    let l0 = vec3<f32>(dot(d0, t1), dot(d0, t2), dot(d0, n));
+    let l1 = vec3<f32>(dot(d1, t1), dot(d1, t2), dot(d1, n));
+    let l2 = vec3<f32>(dot(d2, t1), dot(d2, t2), dot(d2, n));
+    let l3 = vec3<f32>(dot(d3, t1), dot(d3, t2), dot(d3, n));
+
+    // Reject lights lying completely on or below the surface plane before LTC transform.
+    if max(max(l0.z, l1.z), max(l2.z, l3.z)) <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+
+    let diff_form = eval_ltc_quad_unrolled(l0, l1, l2, l3, two_sided);
+
+    // Apply sparse inverse LTC matrix M^-1 = [[m00, 0, m02], [0, 1, 0], [m20, 0, m22]].
+    let q0 = vec3<f32>(m_inv.x * l0.x + m_inv.y * l0.z, l0.y, m_inv.z * l0.x + m_inv.w * l0.z);
+    let q1 = vec3<f32>(m_inv.x * l1.x + m_inv.y * l1.z, l1.y, m_inv.z * l1.x + m_inv.w * l1.z);
+    let q2 = vec3<f32>(m_inv.x * l2.x + m_inv.y * l2.z, l2.y, m_inv.z * l2.x + m_inv.w * l2.z);
+    let q3 = vec3<f32>(m_inv.x * l3.x + m_inv.y * l3.z, l3.y, m_inv.z * l3.x + m_inv.w * l3.z);
+    let spec_form = eval_ltc_quad_unrolled(q0, q1, q2, q3, two_sided);
+
+    let rad = al.color_intensity.xyz * al.color_intensity.w;
+    return rad * (kd_albedo * diff_form + spec_scale * spec_form);
+}
+
 @fragment
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
@@ -892,6 +1159,38 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
                 rad,
                 sss_strength,
                 sss_curvature,
+            );
+        }
+    }
+
+    // Opt-in rectangular area lights via Linearly Transformed Cosines (zero cost when count == 0)
+    let al_count = u32(clamp(area_lights.params.x + 0.5, 0.0, 8.0));
+    if al_count > 0u {
+        let al_ndv = max(dot(n, v), 0.0);
+        let m_inv = sample_ltc_band(roughness, al_ndv, 0);
+        let ltc2 = sample_ltc_band(roughness, al_ndv, 64);
+        let v_tan = v - n * dot(v, n);
+        let v_tan_sq = dot(v_tan, v_tan);
+        let t1 = select(
+            duff_tangent_x(n),
+            v_tan * inverseSqrt(max(v_tan_sq, 1e-12)),
+            v_tan_sq > 1e-8,
+        );
+        let t2 = cross(n, t1);
+        let spec_scale = f0 * ltc2.x + (vec3<f32>(1.0) - f0) * ltc2.y;
+        let kd_albedo = clamp(vec3<f32>(1.0) - spec_scale, vec3<f32>(0.0), vec3<f32>(1.0))
+            * (1.0 - metallic)
+            * albedo;
+        for (var ai: u32 = 0u; ai < al_count; ai = ai + 1u) {
+            lo = lo + eval_ltc_area_light(
+                area_lights.lights[ai],
+                in.world_pos,
+                n,
+                t1,
+                t2,
+                m_inv,
+                spec_scale,
+                kd_albedo,
             );
         }
     }
