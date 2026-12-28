@@ -357,6 +357,7 @@ pub fn extract_demo_frame(sim: &Sim) -> Result<Frame, Error> {
         ambient_intensity: 0.34,
         fog_color: [0.46, 0.59, 0.75],
         fog_density: 0.008,
+        transparent_background: false,
     };
     frame.sun = DirectionalLight {
         direction: Vec3::new(-0.45, -0.82, -0.36),

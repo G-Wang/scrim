@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Transparent Background Coverage (`scrim-render`, closes #69):**
+  - Added opt-in `Environment::transparent_background` (`#[serde(default, skip_serializing_if = "is_false")]`, `Environment::with_transparent_background`), skipping the sky dome pass, clearing to transparent `(0, 0, 0, 0)`, and lazily compiling premultiplied-alpha Porter-Duff OVER translucent pipelines (static and skinned) across `render`, `render_to_view`, and `MultiviewCapture` with zero WGSL changes or raised WebGPU limits.
+  - Rejected `environment.transparent_background && post_fx.hdr_pipeline` with `E-RENDER`, added gated `scrim-render-ir-transparent-bg-v1` IR hashing (preserving all 29 prior golden digests), surfaced `"environment"` in `Frame::to_inspect_json`, and added `transparent_background` to `FrameRenderingTelemetry`. Add `transparent_background: false` to exhaustive Rust `Environment` literals.
 - **Bounded Host-Target Frame Pacing (`scrim-render`, closes #73):**
   - Added `FramePacer`, `MAX_IN_FLIGHT_FRAMES` (`64`), and `Renderer::render_to_view_paced` (returning `Result<Option<wgpu::SubmissionIndex>, Error>`), enabling bounded in-flight host-target presentation via `wgpu::PollType::Wait { submission_index: Some(oldest), .. }` without full-queue stalls (`render_to_view` preserves its existing signature and delegates to `render_to_view_paced`).
 - **Live & Headless Render Batch Diagnostics (`scrim-render`, `scrim`, closes #70):**

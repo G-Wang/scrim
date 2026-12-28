@@ -1028,6 +1028,7 @@ fn lavapipe_renders_pbr_shadows_point_lights_hdr_emissive_and_translucency() {
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,
@@ -1366,6 +1367,7 @@ fn lavapipe_visual_invariants_pass_clean_and_catch_all_planted_visual_bugs() {
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             intensity: 0.0,
@@ -1602,6 +1604,7 @@ fn lavapipe_metallic_specular_ibl_reflects_sky_and_respects_zero_ambient() {
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, -1.0, 0.0),
@@ -1669,6 +1672,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
             ambient_intensity: 0.0,
             fog_color: [0.0, 0.0, 0.0],
             fog_density: 0.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             // Rays travel slightly UPWARD (+Y) so `to_sun = -direction` points slightly BELOW horizon (-Y).
@@ -1722,6 +1726,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
                 ambient_intensity: 0.8,
                 fog_color: [0.0, 0.0, 0.0],
                 fog_density: 0.0,
+                transparent_background: false,
             },
             sun: DirectionalLight {
                 direction: Vec3::new(0.0, -0.3, -1.0),
@@ -1770,6 +1775,7 @@ fn lavapipe_shader_blocks_backlit_sun_ibl_leak_and_survives_extreme_scale_and_hd
             ambient_intensity: 0.5,
             fog_color: [0.15, 0.35, 0.65],
             fog_density: 10.0,
+            transparent_background: false,
         },
         sun: DirectionalLight {
             direction: Vec3::new(0.0, 0.0, -1.0),

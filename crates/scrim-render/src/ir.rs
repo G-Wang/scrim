@@ -200,6 +200,21 @@ pub struct Environment {
     pub ambient_intensity: f32,
     pub fog_color: [f32; 3],
     pub fog_density: f32,
+    /// When `true`, skips the background sky dome pass and clears the color target
+    /// to transparent `(0, 0, 0, 0)` for compositing over UI or backdrop art.
+    ///
+    /// Hemisphere ambient lighting (`sky_top`, `sky_horizon`, `ground_color`) and
+    /// geometry distance fog (`fog_*` when `fog_density > 0.0`) still apply to drawn
+    /// surfaces. Opaque and alpha-cutout pixels write alpha `1.0`; translucent pixels
+    /// accumulate coverage using premultiplied-alpha Porter-Duff OVER
+    /// (`rgb = src_rgb * src_a + dst_rgb * (1 - src_a)`, `a = src_a + dst_a * (1 - src_a)`).
+    /// On `Unorm` targets (`Renderer::render`), sRGB encoding happens in-shader before
+    /// blending; on `*Srgb` host targets (`Renderer::render_to_view`), blending runs in
+    /// linear light before hardware sRGB encoding, matching linear-space GPU compositors.
+    ///
+    /// Cannot be combined with `post_fx.hdr_pipeline` (rejected during [`Frame::validate`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transparent_background: bool,
 }
 
 impl Default for Environment {
@@ -211,11 +226,19 @@ impl Default for Environment {
             ambient_intensity: 0.32,
             fog_color: [0.26, 0.37, 0.52],
             fog_density: 0.006,
+            transparent_background: false,
         }
     }
 }
 
 impl Environment {
+    /// Enables or disables transparent background coverage (`(0, 0, 0, 0)` clear,
+    /// sky dome skipped, premultiplied-alpha OVER coverage for translucent draws).
+    pub fn with_transparent_background(mut self, enabled: bool) -> Self {
+        self.transparent_background = enabled;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         validate_rgb("environment.sky_top", self.sky_top)?;
         validate_rgb("environment.sky_horizon", self.sky_horizon)?;
@@ -2625,6 +2648,11 @@ impl Frame {
         if let Some(highlight) = &self.occluded_highlight {
             highlight.validate()?;
         }
+        if self.environment.transparent_background && self.post_fx.hdr_pipeline {
+            return Err(render_err(
+                "environment.transparent_background cannot be combined with post_fx.hdr_pipeline",
+            ));
+        }
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
                 "frame has {} point lights (maximum is {MAX_POINT_LIGHTS})",
@@ -3117,6 +3145,10 @@ impl Frame {
         h.write_f32(self.environment.ambient_intensity);
         hash_f32_slice(&mut h, &self.environment.fog_color);
         h.write_f32(self.environment.fog_density);
+        if self.environment.transparent_background {
+            h.write_str("scrim-render-ir-transparent-bg-v1");
+            h.write_bool(true);
+        }
 
         // Sun
         hash_vec3(&mut h, self.sun.direction);
@@ -3536,6 +3568,15 @@ impl Frame {
                 "near": self.camera.near,
                 "far": self.camera.far,
             },
+            "environment": {
+                "sky_top": self.environment.sky_top,
+                "sky_horizon": self.environment.sky_horizon,
+                "ground_color": self.environment.ground_color,
+                "ambient_intensity": self.environment.ambient_intensity,
+                "fog_color": self.environment.fog_color,
+                "fog_density": self.environment.fog_density,
+                "transparent_background": self.environment.transparent_background,
+            },
             "sun": {
                 "direction": self.sun.direction.to_array(),
                 "color": self.sun.color,
@@ -3789,6 +3830,40 @@ mod tests {
             Material::metal_srgb(0.80, 0.85, 0.92, 0.22),
             Material::metal_srgb(0.80, 0.85, 0.92, 0.22)
         );
+    }
+
+    #[test]
+    fn transparent_background_ir_serde_hash_inspect_and_hdr_rejection() {
+        let default_env = Environment::default();
+        assert!(!default_env.transparent_background);
+        let json_default = serde_json::to_value(&default_env).unwrap();
+        assert!(json_default.get("transparent_background").is_none());
+
+        let legacy: Environment = serde_json::from_str(
+            r#"{"sky_top":[0.1,0.2,0.3],"sky_horizon":[0.4,0.5,0.6],"ground_color":[0.1,0.1,0.1],"ambient_intensity":0.3,"fog_color":[0.2,0.2,0.2],"fog_density":0.01}"#,
+        )
+        .unwrap();
+        assert!(!legacy.transparent_background);
+
+        let f_opaque = Frame::default();
+        let mut f_trans = Frame::default();
+        f_trans.environment = f_trans.environment.with_transparent_background(true);
+        assert_ne!(f_opaque.ir_hash().unwrap(), f_trans.ir_hash().unwrap());
+        assert_eq!(
+            f_opaque.to_inspect_json(64, 64).unwrap()["environment"]["transparent_background"],
+            false
+        );
+        assert_eq!(
+            f_trans.to_inspect_json(64, 64).unwrap()["environment"]["transparent_background"],
+            true
+        );
+
+        let mut f_invalid = f_trans;
+        f_invalid.post_fx.hdr_pipeline = true;
+        let err = f_invalid.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("transparent_background"));
+        assert_eq!(f_invalid.ir_hash().unwrap_err().code, "E-RENDER");
     }
 }
 

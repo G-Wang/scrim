@@ -142,6 +142,8 @@ pub struct FrameRenderingTelemetry {
     pub sss_lut: bool,
     /// `true` when directional shadow mapping executed (`frame.sun.casts_shadow`).
     pub shadows: bool,
+    /// `true` when the sky dome pass was skipped and the target cleared to transparent `(0, 0, 0, 0)`.
+    pub transparent_background: bool,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -524,11 +526,13 @@ pub struct Renderer {
     frame_bgl: wgpu::BindGroupLayout,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
+    main_pl: wgpu::PipelineLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_mask_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
+    transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
     uniform_buf: wgpu::Buffer,
     target_format: wgpu::TextureFormat,
     color_tex: wgpu::Texture,
@@ -958,56 +962,8 @@ impl Renderer {
         });
 
         // Translucent pass: depth test on, depth write off, preserve opaque destination alpha (= 1.0).
-        let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scrim-translucent-pipeline"),
-            layout: Some(&main_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(vertex_layout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let translucent_pipeline =
+            create_translucent_pipeline(&device, &main_pl, &shader, target_format, false);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-frame-uniforms"),
@@ -1131,11 +1087,13 @@ impl Renderer {
             frame_bgl,
             shadow_bgl,
             shadow_bind_group,
+            main_pl,
             shadow_pipeline,
             shadow_mask_pipeline,
             sky_pipeline,
             opaque_pipeline,
             translucent_pipeline,
+            transparent_translucent_pipeline: None,
             uniform_buf,
             target_format,
             color_tex,
@@ -1390,7 +1348,13 @@ impl Renderer {
     ) -> Result<(Vec<RenderedImage>, Option<wgpu::SubmissionIndex>), Error> {
         let frame = prepared.frame();
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
+        let transparent_bg = frame.environment.transparent_background;
         let use_hdr = frame.post_fx.hdr_pipeline;
+        if transparent_bg && use_hdr {
+            return Err(render_err(
+                "environment.transparent_background cannot be combined with post_fx.hdr_pipeline",
+            ));
+        }
         if use_hdr && !self.hdr_caps.supported {
             return Err(render_err(format!(
                 "post_fx.hdr_pipeline is not supported on this device: {}",
@@ -1663,6 +1627,24 @@ impl Renderer {
                 self.depth_view = make_depth(&self.device, cfg);
             }
         }
+        let has_static_translucent = draw_items
+            .iter()
+            .any(|d| d.translucent && d.skin_palette.is_none());
+        let has_skinned_translucent = draw_items
+            .iter()
+            .any(|d| d.translucent && d.skin_palette.is_some());
+        if transparent_bg
+            && has_static_translucent
+            && self.transparent_translucent_pipeline.is_none()
+        {
+            self.transparent_translucent_pipeline = Some(create_translucent_pipeline(
+                &self.device,
+                &self.main_pl,
+                &self.scene_shader,
+                self.target_format,
+                true,
+            ));
+        }
         let skin_upload = if let Some(plan) = skin_plan {
             let skin_state = self.skin.get_or_insert_with(|| {
                 skin::SkinState::new(
@@ -1682,6 +1664,16 @@ impl Renderer {
                     &self.frame_bgl,
                     &self.shadow_bgl,
                     &self.textures.layout,
+                );
+            }
+            if transparent_bg && has_skinned_translucent {
+                skin_state.ensure_transparent_translucent_pipeline(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                    self.target_format,
                 );
             }
             let upload = plan.upload(&self.device, &self.queue, &skin_state.bgl, frame);
@@ -1912,12 +1904,24 @@ impl Renderer {
                         &hdr.hdr_translucent_pipeline,
                     )
                 } else {
+                    debug_assert!(
+                        !transparent_bg
+                            || !has_static_translucent
+                            || self.transparent_translucent_pipeline.is_some()
+                    );
+                    let translucent = if transparent_bg {
+                        self.transparent_translucent_pipeline
+                            .as_ref()
+                            .unwrap_or(&self.translucent_pipeline)
+                    } else {
+                        &self.translucent_pipeline
+                    };
                     (
                         final_color_view,
                         &self.depth_view,
                         &self.sky_pipeline,
                         &self.opaque_pipeline,
-                        &self.translucent_pipeline,
+                        translucent,
                     )
                 };
             let (skin_opaque_pipe, skin_translucent_pipe) = match (self.skin.as_ref(), use_hdr) {
@@ -1925,11 +1929,30 @@ impl Renderer {
                     s.hdr_opaque_pipeline.as_ref(),
                     s.hdr_translucent_pipeline.as_ref(),
                 ),
-                (Some(s), false) => (Some(&s.opaque_pipeline), Some(&s.translucent_pipeline)),
+                (Some(s), false) => {
+                    debug_assert!(
+                        !transparent_bg
+                            || !has_skinned_translucent
+                            || s.transparent_translucent_pipeline.is_some()
+                    );
+                    let translucent = if transparent_bg {
+                        s.transparent_translucent_pipeline
+                            .as_ref()
+                            .unwrap_or(&s.translucent_pipeline)
+                    } else {
+                        &s.translucent_pipeline
+                    };
+                    (Some(&s.opaque_pipeline), Some(translucent))
+                }
                 (None, _) => (None, None),
             };
+            let clear_color = if transparent_bg {
+                wgpu::Color::TRANSPARENT
+            } else {
+                wgpu::Color::BLACK
+            };
 
-            // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
+            // Pass 1: Sky backdrop (when opaque) -> Opaque PBR -> Back-to-front Translucent PBR
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-main-pass"),
@@ -1938,7 +1961,7 @@ impl Renderer {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load: wgpu::LoadOp::Clear(clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -1955,10 +1978,12 @@ impl Renderer {
                     multiview_mask: None,
                 });
 
-                // Sky gradient backdrop (writes alpha = 1.0 across entire target)
-                pass.set_pipeline(sky_pipe);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                pass.draw(0..3, 0..1);
+                // Sky gradient backdrop (writes alpha = 1.0 across entire target; skipped when transparent)
+                if !transparent_bg {
+                    pass.set_pipeline(sky_pipe);
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
 
                 // Opaque 3D geometry (depth write enabled), coalescing contiguous
                 // identical (mesh, material, skin_palette) runs without reordering.
@@ -2575,6 +2600,89 @@ fn build_frame_uniforms(
     }
 }
 
+fn create_translucent_pipeline(
+    device: &wgpu::Device,
+    main_pl: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    transparent_background: bool,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+        ],
+    };
+    let (label, alpha_blend) = if transparent_background {
+        (
+            "scrim-transparent-translucent-pipeline",
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        )
+    } else {
+        (
+            "scrim-translucent-pipeline",
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        )
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(main_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: alpha_blend,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn compute_frame_rendering_telemetry(
     backend: &str,
     hdr_caps: post_fx::HdrCaps,
@@ -2597,6 +2705,7 @@ fn compute_frame_rendering_telemetry(
             .iter()
             .any(|inst| inst.material.sss_strength > 0.0),
         shadows: frame.sun.casts_shadow,
+        transparent_background: frame.environment.transparent_background && !p.hdr_pipeline,
     }
 }
 
@@ -2604,6 +2713,8 @@ fn compute_frame_rendering_telemetry(
 mod presentation_tests;
 #[cfg(test)]
 mod shadow_bounds_tests;
+#[cfg(test)]
+mod transparent_bg_tests;
 
 #[cfg(test)]
 mod tests {
