@@ -461,13 +461,13 @@ pub fn apply_force_at_point(
 reflect! {
     /// Analytical 3D collision shape component paired with [`Transform`].
     pub struct Collider {
-        /// Primitive geometry kind (`Sphere`, `Box`, or `Capsule`).
+        /// Primitive geometry kind (`Sphere`, `Box`, `Capsule`, or `Cylinder`).
         pub shape: ShapeKind = ShapeKind::Box,
         /// Half-extents along local X, Y, Z for `ShapeKind::Box`.
         pub half_extents: Vec3 ["m"] [0.001..=10_000.0] = Vec3::splat(0.5),
-        /// Radius for `ShapeKind::Sphere` and `ShapeKind::Capsule`.
+        /// Radius for `ShapeKind::Sphere`, `ShapeKind::Capsule`, and `ShapeKind::Cylinder`.
         pub radius: f32 ["m"] [0.001..=10_000.0] = 0.5,
-        /// Segment half-height along local `+Y` for `ShapeKind::Capsule` (total height = `2 * (half_height + radius)`).
+        /// Half-height along local `+Y` for `ShapeKind::Capsule` (total height = `2 * (half_height + radius)`) and `ShapeKind::Cylinder` (`>= MIN_CYLINDER_HALF_HEIGHT`, total height = `2 * half_height`).
         pub half_height: f32 ["m"] [0.0..=10_000.0] = 0.5,
         /// Local center offset rotated by [`Transform::rotation`] and added to [`Transform::translation`].
         pub offset: Vec3 ["m"] [-10_000.0..=10_000.0] = Vec3::ZERO,
