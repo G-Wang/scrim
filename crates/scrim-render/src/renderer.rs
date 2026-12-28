@@ -19,6 +19,9 @@ use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use wgpu::wgc::resource::ParentDevice;
 
+mod area_light;
+#[cfg(test)]
+mod area_light_tests;
 #[cfg(test)]
 mod atmosphere_tests;
 #[cfg(test)]
@@ -191,6 +194,9 @@ pub struct FrameRenderingTelemetry {
     /// Number of shadowed sun-shaft raymarch steps executed in the HDR composite pass (`0` when inactive).
     #[serde(default)]
     pub sun_shaft_steps: u32,
+    /// Number of active rectangular LTC area lights evaluated in the main pass (`0..=MAX_AREA_LIGHTS`).
+    #[serde(default)]
+    pub area_lights: usize,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -627,6 +633,9 @@ pub struct Renderer {
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     sss_lut_view: wgpu::TextureView,
+    ltc_lut_view: wgpu::TextureView,
+    area_light_uniform_buf: wgpu::Buffer,
+    area_light_active_last_frame: bool,
     point_shadow_fallback_view: wgpu::TextureView,
     point_shadow_uniform_buf: wgpu::Buffer,
     point_shadow_atlas: Option<point_shadow::PointShadowAtlas>,
@@ -666,11 +675,11 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and material sampler use nine sampled textures
-    // total (shadow + sss_lut + point_shadow_atlas + planar_reflection_tex in group 1;
-    // base_color, normal, metallic_roughness, emissive, micro_detail in group 2) and
-    // two fragment UBOs (frame in group 0; point_shadows in group 1). Neither requires
-    // a storage texture.
+    // The comparison sampler and material sampler use ten sampled textures
+    // total (shadow + sss_lut + point_shadow_atlas + planar_reflection_tex +
+    // ltc_lut_tex in group 1; base_color, normal, metallic_roughness, emissive,
+    // micro_detail in group 2) and three fragment UBOs (frame in group 0;
+    // point_shadows + area_lights in group 1). Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -766,8 +775,10 @@ impl Renderer {
     /// Choose RGBA8 or BGRA8 Unorm, either linear or sRGB. The configuration's size
     /// governs [`render`](Self::render) only. The shadow size applies to both draw paths.
     /// The backend preference is ignored. Only native core exposes cross-device queue checks.
-    /// Use downlevel limits with one storage binding in both shader stages. Smaller instance
-    /// buffers are allowed. Frames must fit the device's storage binding size.
+    /// Use downlevel limits with one storage binding in both shader stages (at least 4 bind
+    /// groups, 10 sampled textures, 3 fragment UBOs, and 2 samplers — all within
+    /// `wgpu::Limits::downlevel_defaults()`). Smaller instance buffers are allowed. Frames must
+    /// fit the device's storage binding size.
     /// Supply `AdapterSummary::from(device.adapter_info())` for the selected device.
     /// Opaque colors use a single sRGB conversion. Translucency blends in linear light
     /// on sRGB targets and in encoded space on Unorm, as in existing captures.
@@ -873,6 +884,8 @@ impl Renderer {
         //   3: point-light 6-face cube shadow atlas (`texture_depth_2d`, Issue #64)
         //   4: point-light shadow uniforms (`PointShadowUniformsGpu`, Issue #64)
         //   5: planar reflection color texture (`texture_2d<f32>`, non-filterable, Issue #66)
+        //   6: GGX LTC 64x128 2-band LUT (`texture_2d<f32>`, non-filterable, Issue #114)
+        //   7: rectangular area-light uniforms (`AreaLightUniformsGpu`, Issue #114)
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scrim-shadow-bgl"),
             entries: &[
@@ -931,6 +944,28 @@ impl Renderer {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<
+                            area_light::AreaLightUniformsGpu,
+                        >() as u64),
                     },
                     count: None,
                 },
@@ -1204,6 +1239,18 @@ impl Renderer {
             sss_lut_size,
         );
         let sss_lut_view = sss_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let ltc_lut_view = area_light::create_ltc_lut_texture(&device, &queue);
+        let area_light_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-area-light-uniforms"),
+            size: size_of::<area_light::AreaLightUniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &area_light_uniform_buf,
+            0,
+            bytemuck::bytes_of(&area_light::AreaLightUniformsGpu::zeroed()),
+        );
 
         let point_shadow_fallback_view = point_shadow::make_fallback_depth_view(&device);
         let planar_refl_fallback_view =
@@ -1229,6 +1276,8 @@ impl Renderer {
             &point_shadow_fallback_view,
             &point_shadow_uniform_buf,
             &planar_refl_fallback_view,
+            &ltc_lut_view,
+            &area_light_uniform_buf,
         );
 
         let unpadded = cfg.width * 4;
@@ -1281,6 +1330,9 @@ impl Renderer {
             shadow_view,
             shadow_sampler,
             sss_lut_view,
+            ltc_lut_view,
+            area_light_uniform_buf,
+            area_light_active_last_frame: false,
             point_shadow_fallback_view,
             point_shadow_uniform_buf,
             point_shadow_atlas: None,
@@ -2073,6 +2125,23 @@ impl Renderer {
             self.point_shadow_active_last_frame = false;
         }
 
+        if area_light::active_area_light_count(&frame.area_lights) > 0 {
+            let area_uniforms = area_light::build_area_light_uniforms(&frame.area_lights);
+            self.queue.write_buffer(
+                &self.area_light_uniform_buf,
+                0,
+                bytemuck::bytes_of(&area_uniforms),
+            );
+            self.area_light_active_last_frame = true;
+        } else if self.area_light_active_last_frame {
+            self.queue.write_buffer(
+                &self.area_light_uniform_buf,
+                0,
+                bytemuck::cast_slice(&[0.0f32; 4]),
+            );
+            self.area_light_active_last_frame = false;
+        }
+
         let has_refl_receiver = draw_items.iter().any(|d| d.reflective_receiver);
         let refl_enabled = frame
             .planar_reflection
@@ -2103,6 +2172,8 @@ impl Renderer {
                     point_view,
                     &self.point_shadow_uniform_buf,
                     &self.planar_refl_fallback_view,
+                    &self.ltc_lut_view,
+                    &self.area_light_uniform_buf,
                 );
                 self.planar_reflection = Some(planar_reflection::PlanarReflectionState::new(
                     &self.device,
@@ -3075,6 +3146,8 @@ impl Renderer {
             point_view,
             &self.point_shadow_uniform_buf,
             refl_view,
+            &self.ltc_lut_view,
+            &self.area_light_uniform_buf,
         );
         if let Some(refl) = self.planar_reflection.as_mut() {
             // Pass 0r ALWAYS binds @binding(5) to the 1x1 fallback texture to prevent read/write hazards.
@@ -3087,6 +3160,8 @@ impl Renderer {
                 point_view,
                 &self.point_shadow_uniform_buf,
                 &self.planar_refl_fallback_view,
+                &self.ltc_lut_view,
+                &self.area_light_uniform_buf,
             );
         }
     }
@@ -3237,6 +3312,8 @@ fn create_shadow_bind_group(
     point_shadow_view: &wgpu::TextureView,
     point_shadow_uniform_buf: &wgpu::Buffer,
     planar_refl_view: &wgpu::TextureView,
+    ltc_lut_view: &wgpu::TextureView,
+    area_light_uniform_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scrim-shadow-bg"),
@@ -3265,6 +3342,14 @@ fn create_shadow_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(planar_refl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(ltc_lut_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: area_light_uniform_buf.as_entire_binding(),
             },
         ],
     })
@@ -3823,6 +3908,7 @@ fn compute_frame_rendering_telemetry(
         planar_reflection_fallback_reason,
         local_fog_volumes,
         sun_shaft_steps,
+        area_lights: area_light::active_area_light_count(&frame.area_lights),
     }
 }
 
@@ -3886,8 +3972,8 @@ mod tests {
                 Some(8)
             );
             assert!(required.max_bind_groups >= 4);
-            assert!(required.max_uniform_buffers_per_shader_stage >= 2);
-            assert!(required.max_sampled_textures_per_shader_stage >= 9);
+            assert!(required.max_uniform_buffers_per_shader_stage >= 3);
+            assert!(required.max_sampled_textures_per_shader_stage >= 10);
             assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);
@@ -3945,6 +4031,18 @@ mod tests {
             [0.6, 0.7, 0.8],
             0.25,
         ));
+        frame.area_lights.push(crate::ir::AreaLight::new(
+            Vec3::new(0.0, 2.0, -2.0),
+            [1.0, 0.5],
+            [1.0, 0.9, 0.8],
+            6.0,
+        ));
+        frame.area_lights.push(crate::ir::AreaLight::new(
+            Vec3::new(0.0, 3.0, -2.0),
+            [0.5, 0.5],
+            [1.0, 1.0, 1.0],
+            0.0,
+        ));
         frame.sun.casts_shadow = true;
         frame.planar_reflection = Some(crate::ir::PlanarReflectionConfig::new(0.0));
         let mut inst = Instance::new(
@@ -3993,6 +4091,7 @@ mod tests {
         );
         assert_eq!(fallback.local_fog_volumes, 0);
         assert_eq!(fallback.sun_shaft_steps, 0);
+        assert_eq!(fallback.area_lights, 1);
 
         let supported = post_fx::HdrCaps {
             supported: true,
@@ -4017,6 +4116,7 @@ mod tests {
         assert_eq!(active.planar_reflection_fallback_reason, None);
         assert_eq!(active.local_fog_volumes, 1);
         assert_eq!(active.sun_shaft_steps, 16);
+        assert_eq!(active.area_lights, 1);
 
         // Disabling sun shadows disables sun shafts telemetry while keeping local fog active.
         let mut no_shadow = frame.clone();
@@ -4025,6 +4125,7 @@ mod tests {
             compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &no_shadow);
         assert_eq!(active_no_shadow.local_fog_volumes, 1);
         assert_eq!(active_no_shadow.sun_shaft_steps, 0);
+        assert_eq!(active_no_shadow.area_lights, 1);
     }
 
     #[test]
