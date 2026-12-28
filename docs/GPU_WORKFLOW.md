@@ -35,7 +35,9 @@ Create one `Renderer` outside the capture loop and call `render` for each frame.
 
 ### Parallel hardware tests crash when a thread exits
 
-If a Linux Vulkan test process exits with `SIGSEGV` and the stack includes `__nptl_deallocate_tsd`, rerun the same tests serially. Keep the hardware adapter, filters and environment unchanged. Append `--test-threads=1` after Cargo's `--`. This example runs the ignored hardware tests one at a time. Keep your original test group when comparing outcomes.
+If a Linux Vulkan test process exits with `SIGSEGV` and the stack includes `__nptl_deallocate_tsd`, rerun the same tests serially. Keep the same driver, test filters and environment for both runs. Add `--test-threads=1` after Cargo's `--`, inserting `--` first if it is missing.
+
+The example below runs the ignored hardware tests one at a time. If `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` restricts Vulkan to a software driver, expose the physical driver as shown above before running the example.
 
 ```sh
 cargo test --locked -p scrim-render --lib hardware -- --ignored --test-threads=1 --nocapture
