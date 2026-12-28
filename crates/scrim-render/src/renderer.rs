@@ -290,6 +290,10 @@ pub struct FrameRenderStats {
     pub custom_mesh_cache_misses: usize,
     /// Total resident GPU bytes currently held by the renderer's custom mesh cache after this submission.
     pub custom_mesh_cache_bytes: u64,
+    /// Raw vertex + index bytes hashed by `mesh_content_hash` during custom-mesh cache
+    /// lookup for this submission (`0` on warm `PreparedFrame` or `PreparedMesh` hits).
+    #[serde(default)]
+    pub custom_mesh_rehash_bytes: u64,
     /// Number of instance storage buffer uploads for this submission (`0` when unchanged, `1` when dirty).
     pub instance_uploads: usize,
     /// Number of bytes written to the persistent instance storage buffer for this submission (`0` when unchanged).
@@ -1903,7 +1907,7 @@ impl Renderer {
         }
         let custom_stage = self.custom_mesh_cache.stage(
             &self.device,
-            frame,
+            prepared,
             &referenced_custom,
             &referenced_skinned_custom,
         )?;
@@ -2217,6 +2221,7 @@ impl Renderer {
         }
         let custom_hits = custom_stage.hits;
         let custom_misses = custom_stage.misses;
+        let custom_rehash_bytes = custom_stage.rehash_bytes;
         self.custom_mesh_cache.commit(custom_stage);
         let custom_cache_bytes = self.custom_mesh_cache.bytes();
 
@@ -2384,6 +2389,7 @@ impl Renderer {
             custom_mesh_cache_hits: custom_hits,
             custom_mesh_cache_misses: custom_misses,
             custom_mesh_cache_bytes: custom_cache_bytes,
+            custom_mesh_rehash_bytes: custom_rehash_bytes,
             instance_uploads,
             instance_uploaded_bytes,
             skin_uploads: usize::from(skin_upload.is_some()),

@@ -3,40 +3,14 @@
 //! content hashing and atomic staging/commit semantics.
 
 use super::{GpuMesh, MAX_CUSTOM_MESH_FRAME_BYTES, upload_mesh, upload_skin_vb};
-use crate::ir::{Frame, MAX_CUSTOM_MESHES, render_err};
-use crate::mesh::{MeshData, Vertex};
+use crate::ir::{MAX_CUSTOM_MESHES, PreparedFrame, render_err};
 use scrim_core::Error;
-use scrim_math::hash::Fnv1a64;
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::size_of;
 
 /// Maximum distinct custom mesh keys resident on one [`super::Renderer`].
 pub const MAX_CACHED_CUSTOM_MESHES: usize = MAX_CUSTOM_MESHES;
 /// Maximum resident GPU vertex/index/skin-influence bytes for cached custom meshes (`128 MiB`).
 pub const MAX_CUSTOM_MESH_CACHE_BYTES: u64 = MAX_CUSTOM_MESH_FRAME_BYTES;
-
-/// Computes a deterministic 128-bit content hash (two independent seeded FNV-1a streams)
-/// over raw vertex and index bytes plus element counts.
-pub(super) fn mesh_content_hash(mesh: &MeshData) -> [u64; 2] {
-    let v_bytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
-    let i_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
-
-    let mut a = Fnv1a64::new();
-    a.write_str("scrim-custom-mesh-a-v1");
-    a.write_u64(mesh.vertices.len() as u64);
-    a.write_u64(mesh.indices.len() as u64);
-    a.write_bytes(v_bytes);
-    a.write_bytes(i_bytes);
-
-    let mut b = Fnv1a64::new();
-    b.write_str("scrim-custom-mesh-b-v1");
-    b.write_u64(mesh.indices.len() as u64);
-    b.write_u64(mesh.vertices.len() as u64);
-    b.write_bytes(i_bytes);
-    b.write_bytes(v_bytes);
-
-    [a.finish(), b.finish()]
-}
 
 struct CachedCustomMesh {
     mesh_hash: [u64; 2],
@@ -76,6 +50,7 @@ pub(super) struct CustomMeshStage {
     referenced_skinned: BTreeSet<String>,
     pub(super) hits: usize,
     pub(super) misses: usize,
+    pub(super) rehash_bytes: u64,
     staged_full: BTreeMap<String, StagedFullMesh>,
     staged_skin_upgrades: BTreeMap<String, StagedSkinUpgrade>,
 }
@@ -126,7 +101,7 @@ impl CustomMeshCache {
     pub(super) fn stage(
         &self,
         device: &wgpu::Device,
-        frame: &Frame,
+        prepared: &PreparedFrame<'_>,
         referenced_custom: &BTreeSet<&str>,
         referenced_skinned_custom: &BTreeSet<&str>,
     ) -> Result<CustomMeshStage, Error> {
@@ -138,11 +113,11 @@ impl CustomMeshCache {
             )));
         }
 
+        let frame = prepared.frame();
         let mut custom_bytes_total = 0u64;
         for &name in referenced_custom {
             let mesh = frame
-                .custom_meshes
-                .get(name)
+                .custom_mesh(name)
                 .ok_or_else(|| render_err(format!("referenced custom mesh {name:?} missing")))?;
             let skin_bytes = if referenced_skinned_custom.contains(name) {
                 let inf = frame.skin_influences.get(name).ok_or_else(|| {
@@ -154,10 +129,7 @@ impl CustomMeshCache {
             } else {
                 0
             };
-            let mesh_bytes = (mesh.vertices.len() as u64)
-                .saturating_mul(size_of::<Vertex>() as u64)
-                .saturating_add((mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64))
-                .saturating_add(skin_bytes);
+            let mesh_bytes = mesh.raw_byte_size().saturating_add(skin_bytes);
             custom_bytes_total = custom_bytes_total.saturating_add(mesh_bytes);
             if custom_bytes_total > self.max_bytes {
                 return Err(render_err(format!(
@@ -169,23 +141,25 @@ impl CustomMeshCache {
 
         let mut hits = 0usize;
         let mut misses = 0usize;
+        let mut rehash_bytes = 0u64;
         let mut staged_full = BTreeMap::new();
         let mut staged_skin_upgrades = BTreeMap::new();
 
         for &name in referenced_custom {
-            let mesh = &frame.custom_meshes[name];
+            let mesh = frame
+                .custom_mesh(name)
+                .ok_or_else(|| render_err(format!("referenced custom mesh {name:?} missing")))?;
             let req_skin = if referenced_skinned_custom.contains(name) {
                 Some(&frame.skin_influences[name])
             } else {
                 None
             };
-            let mhash = mesh_content_hash(mesh);
+            let (mhash, hashed_bytes) = prepared
+                .custom_mesh_hash(name)
+                .unwrap_or_else(|| (mesh.content_hash(), mesh.raw_byte_size()));
+            rehash_bytes = rehash_bytes.saturating_add(hashed_bytes);
             let shash = req_skin.map(|inf| inf.content_hash());
-            let base_bytes = (mesh.vertices.len() as u64)
-                .saturating_mul(size_of::<Vertex>() as u64)
-                .saturating_add(
-                    (mesh.indices.len() as u64).saturating_mul(size_of::<u32>() as u64),
-                );
+            let base_bytes = mesh.raw_byte_size();
             let skin_bytes = req_skin.map_or(0, |inf| inf.byte_size() as u64);
 
             if let Some(cached) = self.entries.get(name)
@@ -236,6 +210,7 @@ impl CustomMeshCache {
                 .collect(),
             hits,
             misses,
+            rehash_bytes,
             staged_full,
             staged_skin_upgrades,
         })

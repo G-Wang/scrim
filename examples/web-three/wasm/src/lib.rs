@@ -1022,9 +1022,9 @@ impl Session {
     }
 
     /// Packs vertex floats (`8 * f32` = 32 bytes/vertex: pos3, norm3, uv2) and `u32`
-    /// indices for `custom_meshes[name]` into contiguous little-endian byte buffers.
+    /// indices for `custom_meshes[name]` or `prepared_meshes[name]` into contiguous little-endian byte buffers.
     pub fn prepare_custom_mesh_bytes(&mut self, name: &str) -> Option<(usize, usize)> {
-        let mesh = self.last_frame.custom_meshes.get(name)?;
+        let mesh = self.last_frame.custom_mesh(name)?;
         self.custom_mesh_verts_buf.clear();
         self.custom_mesh_verts_buf
             .reserve(mesh.vertices.len().saturating_mul(32));
@@ -1161,8 +1161,14 @@ fn build_frame_shared_meta(frame: &Frame) -> (Map<String, Value>, Vec<String>) {
             }),
         );
     }
-    let mut custom_mesh_names: Vec<String> = frame.custom_meshes.keys().cloned().collect();
+    let mut custom_mesh_names: Vec<String> = frame
+        .custom_meshes
+        .keys()
+        .chain(frame.prepared_meshes.keys())
+        .cloned()
+        .collect();
     custom_mesh_names.sort();
+    custom_mesh_names.dedup();
     (tex_meta, custom_mesh_names)
 }
 

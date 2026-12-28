@@ -559,9 +559,14 @@ class ThreeFrameView {
         if (raw) {
           sig = hashCustomMeshBuffers(raw.verts, raw.indices);
         }
-      } else if (frame.custom_meshes && frame.custom_meshes[name]) {
-        jsonMesh = frame.custom_meshes[name];
-        sig = hashCustomMeshJson(jsonMesh);
+      } else {
+        const candidate =
+          (frame.custom_meshes && frame.custom_meshes[name]) ||
+          (frame.prepared_meshes && frame.prepared_meshes[name]);
+        if (candidate) {
+          jsonMesh = candidate;
+          sig = hashCustomMeshJson(jsonMesh);
+        }
       }
       const key = `Custom:${name}:${sig}`;
       if (this.geoCache.has(key)) return { key, geo: this.geoCache.get(key) };
