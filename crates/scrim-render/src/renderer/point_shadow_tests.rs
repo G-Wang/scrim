@@ -1,6 +1,8 @@
+use super::frustum::CullClass;
 use super::point_shadow::{
     DEFAULT_POINT_SHADOW_FACE_SIZE, MIN_POINT_SHADOW_FACE_SIZE, POINT_SHADOW_ATLAS_COLS,
-    POINT_SHADOW_ATLAS_ROWS, choose_face_size, point_face_view_proj, point_shadow_near, tile_rect,
+    POINT_SHADOW_ATLAS_ROWS, aabb_intersects_sphere, choose_face_size, classify_aabb_sphere,
+    point_face_view_proj, point_shadow_near, tile_rect,
 };
 use super::*;
 use crate::ir::{
@@ -242,7 +244,8 @@ fn point_light_shadows_darken_occluded_floor_and_match_across_render_host_and_mu
     let shadowed = renderer.render(&shadowed_scene).unwrap();
     assert!(renderer.point_shadow_atlas.is_some());
     let st_on = renderer.last_render_stats().unwrap().clone();
-    assert_eq!(st_on.point_shadow_passes, 6);
+    // Floor + blocker all lie below the lamp (y = 2.8), so the +Y face is empty and skipped.
+    assert_eq!(st_on.point_shadow_passes, 5);
     let tel_on = renderer.frame_rendering_telemetry(&shadowed_scene);
     assert_eq!(tel_on.point_shadow_lights, 1);
     assert_eq!(
@@ -324,8 +327,8 @@ fn point_light_shadows_darken_occluded_floor_and_match_across_render_host_and_mu
     mv.capture_frame(&mut renderer, &shadowed_scene).unwrap();
     assert_eq!(
         renderer.last_render_stats().unwrap().point_shadow_passes,
-        6,
-        "multiview must render point-shadow atlas only once on view 0"
+        5,
+        "multiview must render non-empty point-shadow faces only once on view 0"
     );
     let mv_out = mv.finish().unwrap();
     let mut back_ref_scene = shadowed_scene.clone();
@@ -500,7 +503,8 @@ fn point_light_shadows_support_alpha_cutout_skinned_offcamera_casters_and_four_l
     }
     let four_shadowed = renderer.render(&four).unwrap();
     let st_four = renderer.last_render_stats().unwrap().clone();
-    assert_eq!(st_four.point_shadow_passes, 24);
+    // Each of the 4 lights has 1 empty cube face skipped (light 0: +Z; lights 1-3: +Y -> 20/24).
+    assert_eq!(st_four.point_shadow_passes, 20);
     assert_eq!(st_four.per_view[0].visible_instances, 1);
     assert_eq!(st_four.per_view[0].culled_instances, 1);
 
@@ -604,4 +608,832 @@ fn point_light_shadows_coexist_with_sun_shadows_sparse_indices_and_hdr() {
             hdr_unshadowed.metrics().mean_luma
         );
     }
+}
+
+#[test]
+fn classify_aabb_sphere_handles_boundaries_large_coords_and_invalid_inputs() {
+    let center = Vec3::new(1.0, 2.0, -3.0);
+    let range = 4.0;
+    let face_size = DEFAULT_POINT_SHADOW_FACE_SIZE;
+    let box_at = |c: Vec3, h: Vec3| Aabb {
+        min: c - h,
+        max: c + h,
+    };
+
+    // Strictly inside sphere.
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(center + Vec3::X, Vec3::splat(0.5)),
+            center,
+            range,
+            face_size
+        ),
+        CullClass::Inside
+    );
+    assert!(aabb_intersects_sphere(
+        box_at(center + Vec3::X, Vec3::splat(0.5)),
+        center,
+        range,
+        face_size
+    ));
+
+    // Enclosing box (sphere strictly inside AABB): Intersecting (not Inside, not Outside).
+    assert_eq!(
+        classify_aabb_sphere(box_at(center, Vec3::splat(10.0)), center, range, face_size),
+        CullClass::Intersecting
+    );
+
+    // Straddling the sphere boundary.
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(center + Vec3::new(range, 0.0, 0.0), Vec3::splat(0.5)),
+            center,
+            range,
+            face_size
+        ),
+        CullClass::Intersecting
+    );
+
+    // Grazing the sphere surface from outside (closest point at exact distance == range): kept.
+    let grazer = Aabb {
+        min: center + Vec3::new(range, -0.5, -0.5),
+        max: center + Vec3::new(range + 1.0, 0.5, 0.5),
+    };
+    assert_eq!(
+        classify_aabb_sphere(grazer, center, range, face_size),
+        CullClass::Intersecting
+    );
+    assert!(aabb_intersects_sphere(grazer, center, range, face_size));
+
+    // P1-1 regression 1: small-range tangential normal bias (`POINT_SHADOW_NORMAL_BIAS_WORLD + 0.005*dist`)
+    // keeps a caster at (0.0990, 0.020315, 0.0) inside +X face for range = 0.1.
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(Vec3::new(0.0990, 0.020315, 0.0), Vec3::splat(0.0005)),
+            Vec3::ZERO,
+            0.1,
+            DEFAULT_POINT_SHADOW_FACE_SIZE
+        ),
+        CullClass::Intersecting
+    );
+
+    // P1-1 regression 2: 3x3 bilinear PCF corner tap on MIN_POINT_SHADOW_FACE_SIZE (16 px)
+    // keeps a caster at (9.90, 1.3068, 1.2375) inside +X face for range = 10.0.
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(Vec3::new(9.90, 1.3068, 1.2375), Vec3::splat(0.02)),
+            Vec3::ZERO,
+            10.0,
+            MIN_POINT_SHADOW_FACE_SIZE
+        ),
+        CullClass::Intersecting
+    );
+
+    // Strictly outside axially.
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(center + Vec3::new(range + 1.0, 0.0, 0.0), Vec3::splat(0.5)),
+            center,
+            range,
+            face_size
+        ),
+        CullClass::Outside
+    );
+    assert!(!aabb_intersects_sphere(
+        box_at(center + Vec3::new(range + 1.0, 0.0, 0.0), Vec3::splat(0.5)),
+        center,
+        range,
+        face_size
+    ));
+
+    // Strictly outside sphere while still inside the [-r, r]^3 cube corner:
+    // closest point is at (0.8r, 0.8r, 0.8r), dist = sqrt(1.92) * r ≈ 1.386 * r > r_outer.
+    let corner = Aabb {
+        min: center + Vec3::splat(0.8 * range),
+        max: center + Vec3::splat(0.95 * range),
+    };
+    assert_eq!(
+        classify_aabb_sphere(corner, center, range, face_size),
+        CullClass::Outside
+    );
+
+    // Large world coordinates & f32::MAX range never overflow in f64 arithmetic
+    // ((5e25)^2 = 2.5e51 overflows f32::MAX ≈ 3.4e38, yet resolves cleanly in f64).
+    let huge_center = Vec3::new(1e30, -2e30, 3e30);
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(huge_center + Vec3::new(5e25, 0.0, 0.0), Vec3::splat(1e24)),
+            huge_center,
+            1e25,
+            face_size
+        ),
+        CullClass::Outside
+    );
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(huge_center + Vec3::new(1e24, 0.0, 0.0), Vec3::splat(1e24)),
+            huge_center,
+            1e25,
+            face_size
+        ),
+        CullClass::Inside
+    );
+    assert_eq!(
+        classify_aabb_sphere(
+            box_at(Vec3::ZERO, Vec3::splat(1.0)),
+            Vec3::ZERO,
+            f32::MAX,
+            face_size
+        ),
+        CullClass::Inside
+    );
+
+    // Non-finite, inverted, non-positive range, or zero face_size inputs fail open as Intersecting.
+    let nan_aabb = Aabb {
+        min: Vec3::new(f32::NAN, 0.0, 0.0),
+        max: Vec3::splat(1.0),
+    };
+    let inv_aabb = Aabb {
+        min: Vec3::splat(2.0),
+        max: Vec3::splat(1.0),
+    };
+    for (aabb, c, r, fs) in [
+        (nan_aabb, Vec3::ZERO, 5.0, face_size),
+        (inv_aabb, Vec3::ZERO, 5.0, face_size),
+        (
+            box_at(Vec3::ZERO, Vec3::ONE),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            5.0,
+            face_size,
+        ),
+        (
+            box_at(Vec3::ZERO, Vec3::ONE),
+            Vec3::ZERO,
+            f32::NAN,
+            face_size,
+        ),
+        (box_at(Vec3::ZERO, Vec3::ONE), Vec3::ZERO, 0.0, face_size),
+        (box_at(Vec3::ZERO, Vec3::ONE), Vec3::ZERO, -2.0, face_size),
+        (box_at(Vec3::ZERO, Vec3::ONE), Vec3::ZERO, 5.0, 0),
+    ] {
+        assert_eq!(
+            classify_aabb_sphere(aabb, c, r, fs),
+            CullClass::Intersecting
+        );
+        assert!(aabb_intersects_sphere(aabb, c, r, fs));
+    }
+}
+
+#[test]
+fn point_shadow_culling_matches_unculled_and_cuts_out_of_range_and_back_face_draws() {
+    let mut renderer = point_shadow_renderer(96, 96);
+
+    // 1. Issue #138 repro: 512 props on +X (128 in range strictly inside +X face, 384 past range)
+    //    with sun.casts_shadow = false. Tests alternating single-instance runs, grouped runs,
+    //    and a straddling multi-instance run with bit-exact parity.
+    let mut base = dark_room_frame();
+    base.camera = Camera {
+        eye: Vec3::new(1.2, 2.4, 5.5),
+        target: Vec3::new(3.2, 1.5, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 50.0,
+        near: 0.2,
+        far: 40.0,
+    };
+    base.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 1.5, 0.0),
+        color: [1.0, 0.96, 0.9],
+        intensity: 28.0,
+        range: 5.0,
+        casts_shadow: true,
+    });
+    // Non-shadow-casting receiver wall on +X so only the 512 props act as shadow casters.
+    let mut wall = Instance::new(
+        1,
+        "plus_x_wall",
+        Primitive::cube(0.1, 2.5, 4.0),
+        Vec3::new(4.3, 1.5, 0.0),
+        Material::matte(0.92, 0.92, 0.92, 0.85),
+    );
+    wall.cast_shadow = false;
+    base.instances.push(wall);
+
+    let prop_mat = Material::matte(0.35, 0.35, 0.4, 0.8);
+    let mut in_range_positions = Vec::with_capacity(128);
+    for ix in 0..8 {
+        for iy in 0..4 {
+            for iz in 0..4 {
+                in_range_positions.push(Vec3::new(
+                    2.0 + ix as f32 * 0.22,
+                    1.5 + (iy as f32 - 1.5) * 0.22,
+                    (iz as f32 - 1.5) * 0.22,
+                ));
+            }
+        }
+    }
+    let mut far_positions = Vec::with_capacity(384);
+    for idx in 0..384 {
+        let row = (idx / 24) as f32;
+        let col = (idx % 24) as f32;
+        far_positions.push(Vec3::new(12.0 + col * 0.4, 1.5 + (row - 8.0) * 0.3, -15.0));
+    }
+
+    // 1a. Alternating primitives (cube / cylinder): 512 single-instance caster runs.
+    let mut alt_scene = base.clone();
+    let mut alt_ref = base.clone();
+    let mut next_id = 10u64;
+    for (i, &pos) in in_range_positions.iter().enumerate() {
+        let mesh = if i % 2 == 0 {
+            Primitive::cube(0.08, 0.08, 0.08)
+        } else {
+            Primitive::cylinder(0.08, 0.08)
+        };
+        let inst = Instance::new(next_id, format!("in_{i}"), mesh, pos, prop_mat);
+        alt_scene.instances.push(inst.clone());
+        alt_ref.instances.push(inst);
+        next_id += 1;
+    }
+    for (i, &pos) in far_positions.iter().enumerate() {
+        let mesh = if i % 2 == 0 {
+            Primitive::cube(0.08, 0.08, 0.08)
+        } else {
+            Primitive::cylinder(0.08, 0.08)
+        };
+        let inst = Instance::new(next_id, format!("far_{i}"), mesh, pos, prop_mat);
+        alt_scene.instances.push(inst.clone());
+        let mut non_caster = inst;
+        non_caster.cast_shadow = false;
+        alt_ref.instances.push(non_caster);
+        next_id += 1;
+    }
+
+    let alt_img = renderer.render(&alt_scene).unwrap();
+    let alt_stats = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(
+        alt_stats.point_shadow_passes, 1,
+        "only the +X cube face has in-range casters (5 empty faces skipped)"
+    );
+    assert_eq!(
+        alt_stats.shadow_draws, 128,
+        "out-of-range and back-face casters must be culled (128 draws vs 3,072 unculled)"
+    );
+    assert_eq!(alt_stats.per_view[0].shadow_draws, 128);
+    let alt_ref_img = renderer.render(&alt_ref).unwrap();
+    assert_eq!(
+        alt_img.rgba(),
+        alt_ref_img.rgba(),
+        "culled 512-caster scene must match the 128 in-range caster baseline bit-for-bit"
+    );
+    let mut alt_unshadowed = alt_scene.clone();
+    alt_unshadowed.point_lights[0].casts_shadow = false;
+    let alt_lit = renderer.render(&alt_unshadowed).unwrap();
+    assert!(
+        alt_img.metrics().mean_luma + 0.02 < alt_lit.metrics().mean_luma,
+        "in-range +X casters must visibly shadow the +X wall ({:.4} vs {:.4})",
+        alt_img.metrics().mean_luma,
+        alt_lit.metrics().mean_luma
+    );
+
+    // 1b. Grouped runs (64 in-range cubes, 64 in-range cylinders, 192 far cubes, 192 far cylinders):
+    //     both far runs cull in O(1) and each in-range run emits in O(1) -> 2 shadow draws total.
+    let mut grouped_scene = base.clone();
+    let mut gid = 1000u64;
+    for (i, &pos) in in_range_positions.iter().enumerate() {
+        if i % 2 == 0 {
+            grouped_scene.instances.push(Instance::new(
+                gid,
+                "g_in_cube",
+                Primitive::cube(0.08, 0.08, 0.08),
+                pos,
+                prop_mat,
+            ));
+            gid += 1;
+        }
+    }
+    for (i, &pos) in in_range_positions.iter().enumerate() {
+        if i % 2 == 1 {
+            grouped_scene.instances.push(Instance::new(
+                gid,
+                "g_in_cyl",
+                Primitive::cylinder(0.08, 0.08),
+                pos,
+                prop_mat,
+            ));
+            gid += 1;
+        }
+    }
+    for (i, &pos) in far_positions.iter().enumerate() {
+        if i % 2 == 0 {
+            grouped_scene.instances.push(Instance::new(
+                gid,
+                "g_far_cube",
+                Primitive::cube(0.08, 0.08, 0.08),
+                pos,
+                prop_mat,
+            ));
+            gid += 1;
+        }
+    }
+    for (i, &pos) in far_positions.iter().enumerate() {
+        if i % 2 == 1 {
+            grouped_scene.instances.push(Instance::new(
+                gid,
+                "g_far_cyl",
+                Primitive::cylinder(0.08, 0.08),
+                pos,
+                prop_mat,
+            ));
+            gid += 1;
+        }
+    }
+    let grouped_img = renderer.render(&grouped_scene).unwrap();
+    let grouped_stats = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(grouped_stats.point_shadow_passes, 1);
+    assert_eq!(grouped_stats.shadow_draws, 2);
+    assert_eq!(
+        grouped_img.rgba(),
+        alt_ref_img.rgba(),
+        "grouped multi-instance fast path must match alternating baseline bit-for-bit"
+    );
+
+    // 1c. Straddling multi-instance run: [in, in, far, far, in, in] of identical mesh splits
+    //     cleanly into 2 contiguous visible sub-runs with bit-exact parity.
+    let mut straddle = base.clone();
+    let mut straddle_ref = base.clone();
+    let straddle_pts = [
+        (Vec3::new(2.2, 1.3, -0.2), true),
+        (Vec3::new(2.2, 1.7, -0.2), true),
+        (Vec3::new(14.0, 1.5, -15.0), false),
+        (Vec3::new(15.0, 1.5, -15.0), false),
+        (Vec3::new(2.4, 1.3, 0.2), true),
+        (Vec3::new(2.4, 1.7, 0.2), true),
+    ];
+    for (idx, &(pos, in_range)) in straddle_pts.iter().enumerate() {
+        let inst = Instance::new(
+            2000 + idx as u64,
+            "straddle_cube",
+            Primitive::cube(0.18, 0.18, 0.18),
+            pos,
+            prop_mat,
+        );
+        straddle.instances.push(inst.clone());
+        let mut r = inst;
+        r.cast_shadow = in_range;
+        straddle_ref.instances.push(r);
+    }
+    let straddle_img = renderer.render(&straddle).unwrap();
+    let straddle_stats = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(straddle_stats.point_shadow_passes, 1);
+    assert_eq!(straddle_stats.shadow_draws, 2);
+    let straddle_ref_img = renderer.render(&straddle_ref).unwrap();
+    assert_eq!(straddle_img.rgba(), straddle_ref_img.rgba());
+
+    // 2. Non-zero first face clear latch & all-culled stale-depth clear:
+    //    Frame 0 renders only face 0 (+X); Frame 1 moves caster strictly to face 1 (-X),
+    //    so face 0 is skipped and face 1 MUST clear the entire atlas; Frame 2 moves caster
+    //    past range so all 6 faces cull and the single clear pass wipes stale depth.
+    let mut latch_base = dark_room_frame();
+    latch_base.camera = Camera {
+        eye: Vec3::new(0.0, 2.0, 8.5),
+        target: Vec3::new(0.0, 2.0, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 55.0,
+        near: 0.2,
+        far: 40.0,
+    };
+    latch_base.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        color: [1.0, 0.95, 0.9],
+        intensity: 24.0,
+        range: 8.0,
+        casts_shadow: true,
+    });
+    for (id, x) in [(1u64, 3.6f32), (2u64, -3.6f32)] {
+        let mut w = Instance::new(
+            id,
+            "side_wall",
+            Primitive::cube(0.1, 2.5, 3.0),
+            Vec3::new(x, 2.0, 0.0),
+            Material::matte(0.9, 0.9, 0.9, 0.85),
+        );
+        w.cast_shadow = false;
+        latch_base.instances.push(w);
+    }
+
+    let mut frame_px = latch_base.clone();
+    frame_px.instances.push(Instance::new(
+        3,
+        "blocker",
+        Primitive::cube(0.3, 0.3, 0.3),
+        Vec3::new(1.8, 2.0, 0.0),
+        prop_mat,
+    ));
+    let _img_px = renderer.render(&frame_px).unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().point_shadow_passes, 1);
+    assert_eq!(renderer.last_render_stats().unwrap().shadow_draws, 1);
+
+    let mut frame_nx = latch_base.clone();
+    frame_nx.instances.push(Instance::new(
+        3,
+        "blocker",
+        Primitive::cube(0.3, 0.3, 0.3),
+        Vec3::new(-1.8, 2.0, 0.0),
+        prop_mat,
+    ));
+    let img_nx_after_px = renderer.render(&frame_nx).unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().point_shadow_passes, 1);
+    assert_eq!(renderer.last_render_stats().unwrap().shadow_draws, 1);
+    let mut fresh = point_shadow_renderer(96, 96);
+    let img_nx_fresh = fresh.render(&frame_nx).unwrap();
+    assert_eq!(
+        img_nx_after_px.rgba(),
+        img_nx_fresh.rgba(),
+        "skipping face 0 (+X) must still clear the entire atlas on the first active face (-X)"
+    );
+
+    let mut frame_all_culled = latch_base.clone();
+    frame_all_culled.instances.push(Instance::new(
+        3,
+        "blocker_far",
+        Primitive::cube(0.3, 0.3, 0.3),
+        Vec3::new(-20.0, 2.0, 0.0),
+        prop_mat,
+    ));
+    let img_all_culled = renderer.render(&frame_all_culled).unwrap();
+    let st_culled = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_culled.shadow_draws, 0);
+    assert_eq!(st_culled.point_shadow_passes, 1);
+    let mut frame_all_culled_unshadowed = frame_all_culled.clone();
+    frame_all_culled_unshadowed.point_lights[0].casts_shadow = false;
+    let img_all_culled_ref = renderer.render(&frame_all_culled_unshadowed).unwrap();
+    assert_eq!(
+        img_all_culled.rgba(),
+        img_all_culled_ref.rgba(),
+        "all-culled frame must clear stale atlas depth to match unshadowed baseline bit-for-bit"
+    );
+
+    // 3. Cube-face seam straddler (+X / +Z 45-degree boundary): both faces emit and render it.
+    let mut seam = dark_room_frame();
+    seam.camera = Camera {
+        eye: Vec3::new(-1.2, 2.6, -1.2),
+        target: Vec3::new(2.2, 2.0, 2.2),
+        up: Vec3::Y,
+        fov_y_deg: 55.0,
+        near: 0.2,
+        far: 40.0,
+    };
+    seam.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        color: [1.0, 0.95, 0.9],
+        intensity: 26.0,
+        range: 10.0,
+        casts_shadow: true,
+    });
+    let mut seam_wall_x = Instance::new(
+        1,
+        "wall_x",
+        Primitive::cube(0.1, 2.5, 4.0),
+        Vec3::new(3.5, 2.0, 2.0),
+        Material::matte(0.9, 0.9, 0.9, 0.85),
+    );
+    seam_wall_x.cast_shadow = false;
+    let mut seam_wall_z = Instance::new(
+        2,
+        "wall_z",
+        Primitive::cube(4.0, 2.5, 0.1),
+        Vec3::new(2.0, 2.0, 3.5),
+        Material::matte(0.9, 0.9, 0.9, 0.85),
+    );
+    seam_wall_z.cast_shadow = false;
+    seam.instances.push(seam_wall_x);
+    seam.instances.push(seam_wall_z);
+    seam.instances.push(Instance::new(
+        3,
+        "seam_blocker",
+        Primitive::cube(0.35, 0.35, 0.35),
+        Vec3::new(1.8, 2.0, 1.8),
+        prop_mat,
+    ));
+    let seam_shadowed = renderer.render(&seam).unwrap();
+    let st_seam = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_seam.point_shadow_passes, 2);
+    assert_eq!(st_seam.shadow_draws, 2);
+    let mut seam_lit_frame = seam.clone();
+    seam_lit_frame.point_lights[0].casts_shadow = false;
+    let seam_lit = renderer.render(&seam_lit_frame).unwrap();
+    assert!(
+        seam_shadowed.metrics().mean_luma + 0.01 < seam_lit.metrics().mean_luma,
+        "seam-straddling caster must shadow across the +X/+Z boundary ({:.4} vs {:.4})",
+        seam_shadowed.metrics().mean_luma,
+        seam_lit.metrics().mean_luma
+    );
+
+    // 4. Skinned caster uses its POSED world AABB for culling:
+    //    4a. Bind pose outside range (+20) posed into -X (-1.8) -> NOT culled, casts shadow.
+    //    4b. Bind pose inside range (-1.8) posed past range (+20) -> culled cleanly.
+    let rig_cube = build_cube(Vec3::splat(0.35));
+    let rig_vcount = rig_cube.vertices.len();
+    let mut sk_in = latch_base.clone();
+    sk_in.custom_meshes.insert("cull_rig".into(), rig_cube);
+    sk_in.skin_influences.insert(
+        "cull_rig".into(),
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); rig_vcount]).unwrap(),
+    );
+    sk_in.skin_palettes.insert(
+        1,
+        SkinPaletteData::new(vec![
+            Mat4::from_translation(Vec3::new(-21.8, 0.0, 0.0)).to_cols_array(),
+        ])
+        .unwrap(),
+    );
+    sk_in.instances.push(
+        Instance::new(
+            10,
+            "skinned_posed_in",
+            Primitive::Custom("cull_rig".into()),
+            Vec3::new(20.0, 2.0, 0.0),
+            prop_mat,
+        )
+        .with_skin_palette(1),
+    );
+    let sk_in_img = renderer.render(&sk_in).unwrap();
+    let st_sk_in = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_sk_in.point_shadow_passes, 1);
+    assert_eq!(st_sk_in.shadow_draws, 1);
+    let mut sk_in_lit_frame = sk_in.clone();
+    sk_in_lit_frame.point_lights[0].casts_shadow = false;
+    let sk_in_lit = renderer.render(&sk_in_lit_frame).unwrap();
+    assert!(
+        sk_in_img.metrics().mean_luma + 0.01 < sk_in_lit.metrics().mean_luma,
+        "skinned caster posed into range must not be culled ({:.4} vs {:.4})",
+        sk_in_img.metrics().mean_luma,
+        sk_in_lit.metrics().mean_luma
+    );
+
+    let mut sk_out = sk_in.clone();
+    sk_out.skin_palettes.insert(
+        1,
+        SkinPaletteData::new(vec![
+            Mat4::from_translation(Vec3::new(21.8, 0.0, 0.0)).to_cols_array(),
+        ])
+        .unwrap(),
+    );
+    sk_out.instances[2].position = Vec3::new(-1.8, 2.0, 0.0);
+    let sk_out_img = renderer.render(&sk_out).unwrap();
+    let st_sk_out = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_sk_out.shadow_draws, 0);
+    assert_eq!(st_sk_out.point_shadow_passes, 1);
+    let mut sk_out_lit_frame = sk_out.clone();
+    sk_out_lit_frame.point_lights[0].casts_shadow = false;
+    let sk_out_lit = renderer.render(&sk_out_lit_frame).unwrap();
+    assert_eq!(sk_out_img.rgba(), sk_out_lit.rgba());
+
+    // 5. Alpha-cutout-only caster on -Z (solid_ranges empty, masked_ranges non-empty):
+    //    binds shadow_mask_pipeline cleanly, skips the other 5 faces, and casts shadow.
+    let mut masked_only = dark_room_frame();
+    masked_only.camera = Camera {
+        eye: Vec3::new(0.0, 2.2, 4.5),
+        target: Vec3::new(0.0, 2.0, -3.5),
+        up: Vec3::Y,
+        fov_y_deg: 50.0,
+        near: 0.2,
+        far: 40.0,
+    };
+    masked_only.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        color: [1.0, 0.95, 0.9],
+        intensity: 24.0,
+        range: 8.0,
+        casts_shadow: true,
+    });
+    masked_only.textures.insert(
+        1,
+        TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap(),
+    );
+    let mut back_wall = Instance::new(
+        1,
+        "minus_z_wall",
+        Primitive::cube(3.0, 2.5, 0.1),
+        Vec3::new(0.0, 2.0, -3.5),
+        Material::matte(0.9, 0.9, 0.9, 0.85),
+    );
+    back_wall.cast_shadow = false;
+    masked_only.instances.push(back_wall);
+    masked_only.instances.push(Instance::new(
+        2,
+        "cutout_blocker",
+        Primitive::cube(0.45, 0.45, 0.1),
+        Vec3::new(0.0, 2.0, -1.8),
+        Material {
+            base_color_texture: Some(1),
+            alpha_cutoff: Some(0.5),
+            ..Material::matte(0.3, 0.3, 0.35, 0.8)
+        },
+    ));
+    let masked_img = renderer.render(&masked_only).unwrap();
+    let st_masked = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_masked.point_shadow_passes, 1);
+    assert_eq!(st_masked.shadow_draws, 1);
+    let mut masked_lit_frame = masked_only.clone();
+    masked_lit_frame.point_lights[0].casts_shadow = false;
+    let masked_lit = renderer.render(&masked_lit_frame).unwrap();
+    assert!(
+        masked_img.metrics().mean_luma + 0.01 < masked_lit.metrics().mean_luma,
+        "alpha-cutout-only caster on -Z must darken the -Z wall ({:.4} vs {:.4})",
+        masked_img.metrics().mean_luma,
+        masked_lit.metrics().mean_luma
+    );
+
+    // 6. P1-1 end-to-end small-range tangential normal-bias caster is NOT falsely culled.
+    let mut small_range = dark_room_frame();
+    small_range.point_lights.push(PointLight {
+        position: Vec3::ZERO,
+        color: [1.0, 1.0, 1.0],
+        intensity: 4.0,
+        range: 0.1,
+        casts_shadow: true,
+    });
+    small_range.instances.push(Instance::new(
+        1,
+        "tangential_bias_caster",
+        Primitive::cube(0.0005, 0.0005, 0.0005),
+        Vec3::new(0.0990, 0.020315, 0.0),
+        prop_mat,
+    ));
+    let _small_img = renderer.render(&small_range).unwrap();
+    let st_small = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_small.point_shadow_passes, 1);
+    assert_eq!(st_small.shadow_draws, 1);
+
+    // 7. P2-1 multi-instance run strictly Inside the light sphere yet straddling cube faces
+    //    (+X and -X), exercising `need_sphere_check == false` in `cull_shadow_runs_into`.
+    let mut inside_straddle = latch_base.clone();
+    inside_straddle.instances.push(Instance::new(
+        20,
+        "pair_cube",
+        Primitive::cube(0.3, 0.3, 0.3),
+        Vec3::new(1.8, 2.0, 0.0),
+        prop_mat,
+    ));
+    inside_straddle.instances.push(Instance::new(
+        21,
+        "pair_cube",
+        Primitive::cube(0.3, 0.3, 0.3),
+        Vec3::new(-1.8, 2.0, 0.0),
+        prop_mat,
+    ));
+    let inside_img = renderer.render(&inside_straddle).unwrap();
+    let st_inside = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_inside.point_shadow_passes, 2);
+    assert_eq!(st_inside.shadow_draws, 2);
+    let mut inside_lit_frame = inside_straddle.clone();
+    inside_lit_frame.point_lights[0].casts_shadow = false;
+    let inside_lit = renderer.render(&inside_lit_frame).unwrap();
+    assert!(
+        inside_img.metrics().mean_luma + 0.01 < inside_lit.metrics().mean_luma,
+        "sphere-inside frustum-straddling run must shadow both side walls ({:.4} vs {:.4})",
+        inside_img.metrics().mean_luma,
+        inside_lit.metrics().mean_luma
+    );
+
+    // 8. P2-2 all-culled point shadow with `sun.casts_shadow = true`: skipping `sun_slot`
+    //    restore when `!atlas_cleared` leaves the directional sun shadow completely intact.
+    let mut sun_plus_culled_pl = dark_room_frame();
+    sun_plus_culled_pl.sun = DirectionalLight {
+        direction: Vec3::new(0.4, -0.8, -0.2).normalize(),
+        color: [1.0, 0.98, 0.92],
+        intensity: 2.0,
+        casts_shadow: true,
+        shadow_bounds: Some(Aabb {
+            min: Vec3::new(-6.0, -1.0, -6.0),
+            max: Vec3::new(6.0, 5.0, 6.0),
+        }),
+    };
+    let mut sun_floor = Instance::new(
+        1,
+        "sun_floor",
+        Primitive::plane(6.0, 6.0),
+        Vec3::ZERO,
+        Material::matte(0.9, 0.9, 0.9, 0.85),
+    );
+    sun_floor.cast_shadow = false;
+    sun_plus_culled_pl.instances.push(sun_floor);
+    sun_plus_culled_pl.instances.push(Instance::new(
+        2,
+        "sun_blocker",
+        Primitive::cube(0.8, 0.4, 0.8),
+        Vec3::new(-0.5, 1.2, 0.0),
+        prop_mat,
+    ));
+    // Shadowed point light far away (range = 2.0 at x = 20.0): every caster is culled.
+    sun_plus_culled_pl.point_lights.push(PointLight {
+        position: Vec3::new(20.0, 2.0, 0.0),
+        color: [1.0, 0.9, 0.8],
+        intensity: 10.0,
+        range: 2.0,
+        casts_shadow: true,
+    });
+    let sun_with_culled_pl = renderer.render(&sun_plus_culled_pl).unwrap();
+    let st_sun_pl = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(st_sun_pl.point_shadow_passes, 1);
+    assert_eq!(
+        st_sun_pl.shadow_draws, 1,
+        "only the directional sun shadow draw should run when all point-shadow casters cull"
+    );
+    let mut sun_no_pl_shadow = sun_plus_culled_pl.clone();
+    sun_no_pl_shadow.point_lights[0].casts_shadow = false;
+    let sun_only = renderer.render(&sun_no_pl_shadow).unwrap();
+    assert_eq!(sun_with_culled_pl.rgba(), sun_only.rgba());
+    let mut sun_no_shadows = sun_no_pl_shadow.clone();
+    sun_no_shadows.sun.casts_shadow = false;
+    let sun_unshadowed = renderer.render(&sun_no_shadows).unwrap();
+    assert!(
+        sun_with_culled_pl.metrics().mean_luma + 0.005 < sun_unshadowed.metrics().mean_luma,
+        "directional sun shadow must remain intact after an all-culled point-shadow clear"
+    );
+}
+
+#[test]
+fn shadow_run_culling_fails_open_when_member_lacks_world_aabb_or_face_frustum() {
+    let mat_key = texture::material_key(&Material::default());
+    let make_item = |idx: u32| DrawItem {
+        idx,
+        key: "cube".into(),
+        is_custom: false,
+        skin_palette: None,
+        surface_shader: None,
+        mat_key,
+        cast_shadow: true,
+        alpha_masked: false,
+        translucent: false,
+        reflective_receiver: false,
+    };
+    let box_at = |c: Vec3, h: f32| Aabb {
+        min: c - Vec3::splat(h),
+        max: c + Vec3::splat(h),
+    };
+
+    // Single contiguous batchable run of 4 casters:
+    //   0: strictly outside range (+20)
+    //   1: missing world AABB (None -> must fail open!)
+    //   2: strictly inside +X face & range (+2)
+    //   3: inside range (-2) on -X face (outside +X face frustum)
+    let items: Vec<DrawItem> = (0..4).map(make_item).collect();
+    let aabbs = vec![
+        Some(box_at(Vec3::new(20.0, 0.0, 0.0), 0.2)),
+        None,
+        Some(box_at(Vec3::new(2.0, 0.0, 0.0), 0.2)),
+        Some(box_at(Vec3::new(-2.0, 0.0, 0.0), 0.2)),
+    ];
+
+    let (solid_runs, masked_runs) = collect_shadow_runs(&items, &aabbs);
+    assert_eq!(solid_runs.len(), 1);
+    assert!(masked_runs.is_empty());
+    assert!(
+        solid_runs[0].union_aabb.is_none(),
+        "any None member must invalidate run union_aabb to force per-instance fallback"
+    );
+
+    let face_size = DEFAULT_POINT_SHADOW_FACE_SIZE;
+    let mut light_runs = Vec::new();
+    filter_shadow_runs_for_light(&solid_runs, Vec3::ZERO, 5.0, face_size, &mut light_runs);
+    assert_eq!(light_runs.len(), 1);
+    assert_eq!(light_runs[0].sphere_class, CullClass::Intersecting);
+
+    let px_vp = point_face_view_proj(Vec3::ZERO, 5.0, 0).unwrap();
+    let px_frustum = super::frustum::Frustum::from_view_proj(px_vp);
+    let mut ranges = Vec::new();
+    cull_shadow_runs_into(
+        &solid_runs,
+        &light_runs,
+        &items,
+        &aabbs,
+        Vec3::ZERO,
+        5.0,
+        face_size,
+        px_frustum,
+        &mut ranges,
+    );
+    // Index 0 culled by sphere, index 3 culled by +X frustum; indices [1, 2] merge into 1 sub-run.
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].first_item, 1);
+    assert_eq!(ranges[0].start_idx, 1);
+    assert_eq!(ranges[0].end_idx, 3);
+
+    // When face_frustum is None (fail-open), sphere culling still drops index 0 while keeping [1, 2, 3].
+    cull_shadow_runs_into(
+        &solid_runs,
+        &light_runs,
+        &items,
+        &aabbs,
+        Vec3::ZERO,
+        5.0,
+        face_size,
+        None,
+        &mut ranges,
+    );
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].first_item, 1);
+    assert_eq!(ranges[0].start_idx, 1);
+    assert_eq!(ranges[0].end_idx, 4);
 }

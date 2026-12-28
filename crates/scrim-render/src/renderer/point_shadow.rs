@@ -13,7 +13,9 @@
 //! `FrameUniformsGpu::light_view_proj` (byte offset `64`) via `copy_buffer_to_buffer`
 //! and restoring the sun's `light_view_proj` before Pass 1.
 
+use super::frustum::{CullClass, Frustum};
 use crate::ir::{Frame, MAX_SHADOWED_POINT_LIGHTS, render_err};
+use crate::mesh::Aabb;
 use bytemuck::{Pod, Zeroable};
 use scrim_core::Error;
 use scrim_core::glam::{Mat4, Vec3, Vec4};
@@ -177,6 +179,94 @@ pub(super) fn point_shadow_near(range: f32) -> f32 {
     dmath::min(dmath::clamp(range * 0.02, 0.05, 0.25), range * 0.25)
 }
 
+/// Conservatively classifies `aabb` against a point light's influence sphere `(center, range)`
+/// in `f64` arithmetic so large world coordinates and `f32::MAX` ranges never overflow.
+///
+/// The outer cull radius expands past `range` to cover both `sample_point_shadow_pcf`'s
+/// world-space normal offset (`POINT_SHADOW_NORMAL_BIAS_WORLD + 0.005 * dist`) and its
+/// `3 × 3` bilinear PCF footprint (`±1.5` texels on a `face_size × face_size` cube face,
+/// i.e. `3 * sqrt(2) / face_size <= 4.25 / face_size` lateral reach per unit depth), while
+/// the inner containment radius stays strictly inside `range`. Any non-finite input, inverted
+/// AABB, non-positive range, or zero `face_size` fails open as [`CullClass::Intersecting`].
+pub(super) fn classify_aabb_sphere(
+    aabb: Aabb,
+    center: Vec3,
+    range: f32,
+    face_size: u32,
+) -> CullClass {
+    if !aabb.min.is_finite()
+        || !aabb.max.is_finite()
+        || !center.is_finite()
+        || !range.is_finite()
+        || range <= 0.0
+        || face_size == 0
+        || aabb.min.x > aabb.max.x
+        || aabb.min.y > aabb.max.y
+        || aabb.min.z > aabb.max.z
+    {
+        return CullClass::Intersecting;
+    }
+
+    let axis_bounds = |c: f32, lo: f32, hi: f32| -> (f64, f64) {
+        let c = f64::from(c);
+        let lo = f64::from(lo);
+        let hi = f64::from(hi);
+        let d_min = if c < lo {
+            lo - c
+        } else if c > hi {
+            c - hi
+        } else {
+            0.0
+        };
+        let d_max = dmath::max_f64((c - lo).abs(), (hi - c).abs());
+        (d_min, d_max)
+    };
+
+    let (dx_min, dx_max) = axis_bounds(center.x, aabb.min.x, aabb.max.x);
+    let (dy_min, dy_max) = axis_bounds(center.y, aabb.min.y, aabb.max.y);
+    let (dz_min, dz_max) = axis_bounds(center.z, aabb.min.z, aabb.max.z);
+
+    let min_dist_sq = dx_min * dx_min + dy_min * dy_min + dz_min * dz_min;
+    let max_dist_sq = dx_max * dx_max + dy_max * dy_max + dz_max * dz_max;
+
+    let r = f64::from(range);
+    let eps = r * 1e-5 + 1e-5;
+    // Matches `shader.wgsl::sample_point_shadow_pcf`:
+    //   bias_scale = POINT_SHADOW_NORMAL_BIAS_WORLD + 0.005 * dist
+    // plus `3 × 3` bilinear PCF (`±1.5` texels = `±3 / face_size` in NDC, diagonal `3*sqrt(2) < 4.25`).
+    let bias_max = f64::from(POINT_SHADOW_NORMAL_BIAS_WORLD) + 0.005 * r;
+    let r_biased = r + bias_max;
+    let pcf_pad = (4.25 / f64::from(face_size)) * r_biased;
+    let r_outer = r_biased + pcf_pad + eps;
+    let r_inner = dmath::max_f64(r - eps, 0.0);
+
+    if !min_dist_sq.is_finite() || !max_dist_sq.is_finite() || !r_outer.is_finite() {
+        return CullClass::Intersecting;
+    }
+    if min_dist_sq > r_outer * r_outer {
+        CullClass::Outside
+    } else if r_inner > 0.0 && max_dist_sq < r_inner * r_inner {
+        CullClass::Inside
+    } else {
+        CullClass::Intersecting
+    }
+}
+
+/// Returns `true` if `aabb` intersects (or conservatively grazes) the padded shadow influence
+/// sphere `(center, range, face_size)`.
+pub(super) fn aabb_intersects_sphere(aabb: Aabb, center: Vec3, range: f32, face_size: u32) -> bool {
+    classify_aabb_sphere(aabb, center, range, face_size) != CullClass::Outside
+}
+
+/// Per-shadowed-point-light culling volumes derived from the exact face matrices
+/// uploaded into [`PointShadowUniformsGpu`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PointShadowLightCull {
+    pub(super) position: Vec3,
+    pub(super) range: f32,
+    pub(super) face_frustums: [Option<Frustum>; 6],
+}
+
 /// Builds the right-handed WebGPU (`z ∈ [0, 1]`, 90° FOV, aspect 1:1) view-projection
 /// matrix for `face ∈ 0..6` of a point light at `eye` with radius `range`.
 ///
@@ -216,6 +306,7 @@ pub(super) struct PointShadowPlan {
     pub(super) face_size: u32,
     pub(super) uniforms: PointShadowUniformsGpu,
     pub(super) vp_staging: Vec<[[f32; 4]; 4]>,
+    pub(super) lights: Vec<PointShadowLightCull>,
 }
 
 impl PointShadowPlan {
@@ -237,6 +328,7 @@ impl PointShadowPlan {
                 face_size: 0,
                 uniforms: PointShadowUniformsGpu::zeroed(),
                 vp_staging: Vec::new(),
+                lights: Vec::new(),
             });
         }
 
@@ -260,16 +352,24 @@ impl PointShadowPlan {
         ];
 
         let mut vp_staging = Vec::with_capacity(shadowed_indices.len() * 6 + 1);
+        let mut lights = Vec::with_capacity(shadowed_indices.len());
         for (slot, &pl_idx) in shadowed_indices.iter().enumerate() {
             let pl = &frame.point_lights[pl_idx];
             let near = point_shadow_near(pl.range);
             let mut face_vp = [[[0.0f32; 4]; 4]; 6];
+            let mut face_frustums = [None; 6];
             for (face, dst) in face_vp.iter_mut().enumerate() {
                 let m = point_face_view_proj(pl.position, pl.range, face)?;
+                face_frustums[face] = Frustum::from_view_proj(m);
                 let cols = m.to_cols_array_2d();
                 *dst = cols;
                 vp_staging.push(cols);
             }
+            lights.push(PointShadowLightCull {
+                position: pl.position,
+                range: pl.range,
+                face_frustums,
+            });
             let block_col = (slot % 2) as f32;
             let block_row = (slot / 2) as f32;
             uniforms.lights[slot] = PointShadowLightGpu {
@@ -291,6 +391,7 @@ impl PointShadowPlan {
             face_size,
             uniforms,
             vp_staging,
+            lights,
         })
     }
 }
