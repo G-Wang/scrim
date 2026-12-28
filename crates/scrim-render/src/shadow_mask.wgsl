@@ -41,6 +41,9 @@ struct InstanceGpu {
     surface_params: array<vec4<f32>, 4>,
     lightmap_uv_transform: vec4<f32>,
     lightmap_params: vec4<f32>,
+    diffuse_irradiance_r: vec4<f32>,
+    diffuse_irradiance_g: vec4<f32>,
+    diffuse_irradiance_b: vec4<f32>,
 }
 
 @group(0) @binding(0)
