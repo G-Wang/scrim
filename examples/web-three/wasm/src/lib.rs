@@ -49,6 +49,19 @@ const ROVER_ID_BASE: u64 = 1_000_000;
 /// Non-aliasing base instance ID for beacon orb entities (`ORB_ID_BASE + entity.index`).
 const ORB_ID_BASE: u64 = 2_000_000;
 
+/// 4-byte ASCII magic identifying a versioned little-endian Scrim typed instance stream (`"SCRI"`).
+pub const INSTANCE_STREAM_MAGIC: [u8; 4] = *b"SCRI";
+/// Current binary layout version for `wasm_frame_typed_json` / `wasm_instances_bin_*`.
+pub const INSTANCE_STREAM_VERSION: u32 = 1;
+/// Fixed header size in bytes (8-byte aligned: magic, version, count, stride, 3 dict counts, flags).
+pub const INSTANCE_STREAM_HEADER_BYTES: usize = 32;
+/// Fixed per-instance record stride in bytes (8-byte & 16-byte aligned).
+pub const INSTANCE_STREAM_RECORD_STRIDE: usize = 128;
+/// Sentinel value (`0xFFFF_FFFF`) indicating `None` for optional `u32` fields (`entity_index`, `base_color_tex_idx`).
+pub const INSTANCE_STREAM_NONE_U32: u32 = u32::MAX;
+/// Per-instance flags bit 0: `Instance::cast_shadow`.
+pub const INSTANCE_FLAG_CAST_SHADOW: u32 = 1 << 0;
+
 reflect! {
     /// Deterministic courtyard rover entity driven by keyboard/button actions or commands.
     pub struct Rover {
@@ -584,6 +597,8 @@ pub struct Session {
     last_frame: Frame,
     custom_mesh_verts_buf: Vec<u8>,
     custom_mesh_idx_buf: Vec<u8>,
+    instances_bin_buf: Vec<u8>,
+    instances_bin_scratch: Vec<u8>,
     out_buf: Vec<u8>,
 }
 
@@ -611,6 +626,8 @@ impl Session {
             last_frame,
             custom_mesh_verts_buf: Vec::new(),
             custom_mesh_idx_buf: Vec::new(),
+            instances_bin_buf: Vec::new(),
+            instances_bin_scratch: Vec::new(),
             out_buf: Vec::new(),
         })
     }
@@ -674,6 +691,8 @@ impl Session {
             last_frame,
             custom_mesh_verts_buf: Vec::new(),
             custom_mesh_idx_buf: Vec::new(),
+            instances_bin_buf: Vec::new(),
+            instances_bin_scratch: Vec::new(),
             out_buf: Vec::new(),
         })
     }
@@ -691,6 +710,13 @@ impl Session {
     #[inline]
     pub fn out_bytes(&self) -> &[u8] {
         &self.out_buf
+    }
+
+    /// Returns the packed little-endian `scrim-frame-typed-v1` binary instance buffer populated
+    /// by the most recent successful [`Self::frame_typed_envelope_json`] call.
+    #[inline]
+    pub fn instances_bin_bytes(&self) -> &[u8] {
+        &self.instances_bin_buf
     }
 
     fn apply_entries_at_current_tick(&mut self) -> Result<(), Error> {
@@ -867,70 +893,9 @@ impl Session {
         let sim_hash = self.sim.hash()?;
         let elapsed_s = self.sim.try_elapsed()?;
 
-        // Map instance ids (`ROVER_ID_BASE + idx` / `ORB_ID_BASE + idx`) back to live entity index.
-        let live_indices: BTreeMap<u32, ()> = self
-            .sim
-            .world
-            .alive()
-            .into_iter()
-            .map(|e| (e.index, ()))
-            .collect();
-
-        let mut tex_meta = Map::new();
-        for (&key, tex) in &frame.textures {
-            let h = tex.content_hash();
-            tex_meta.insert(
-                key.to_string(),
-                json!({
-                    "width": tex.width(),
-                    "height": tex.height(),
-                    "byte_size": tex.byte_size(),
-                    "has_alpha": tex.has_alpha(),
-                    "content_hash": format!("{:016x}{:016x}", h[0], h[1]),
-                }),
-            );
-        }
-
-        let mut custom_mesh_names: Vec<String> = frame.custom_meshes.keys().cloned().collect();
-        custom_mesh_names.sort();
-
-        let instances: Vec<Value> = frame
-            .instances
-            .iter()
-            .map(|inst| {
-                let entity_index = if inst.id >= ORB_ID_BASE {
-                    u32::try_from(inst.id - ORB_ID_BASE)
-                        .ok()
-                        .filter(|idx| live_indices.contains_key(idx))
-                } else if inst.id >= ROVER_ID_BASE {
-                    u32::try_from(inst.id - ROVER_ID_BASE)
-                        .ok()
-                        .filter(|idx| live_indices.contains_key(idx))
-                } else {
-                    None
-                };
-                json!({
-                    "id": inst.id.to_string(),
-                    "entity_index": entity_index,
-                    "label": inst.label,
-                    "mesh": inst.mesh,
-                    "position": inst.position.to_array(),
-                    "rotation": inst.rotation.to_array(),
-                    "scale": inst.scale.to_array(),
-                    "material": {
-                        "albedo": inst.material.albedo,
-                        "metallic": inst.material.metallic,
-                        "roughness": inst.material.roughness,
-                        "emissive": inst.material.emissive,
-                        "checker_scale": inst.material.checker_scale,
-                        "base_color_texture": inst.material.base_color_texture.map(|k| k.to_string()),
-                        "uv_scale": inst.material.uv_scale,
-                        "uv_offset": inst.material.uv_offset,
-                    },
-                    "cast_shadow": inst.cast_shadow,
-                })
-            })
-            .collect();
+        let live_indices = collect_live_indices(&self.sim);
+        let (tex_meta, custom_mesh_names) = build_frame_shared_meta(&frame);
+        let instances = pack_frame_instances_json(&frame, &live_indices);
 
         let envelope = json!({
             "format": "scrim-frame-v1",
@@ -954,9 +919,66 @@ impl Session {
             }
         });
 
+        let text = serde_json::to_string(&envelope)
+            .map_err(|e| Error::path(format!("serialize frame envelope: {e}")))?;
+        self.instances_bin_buf.clear();
         self.last_frame = frame;
-        serde_json::to_string(&envelope)
-            .map_err(|e| Error::path(format!("serialize frame envelope: {e}")))
+        Ok(text)
+    }
+
+    /// Extracts the current `Frame`, packs all instances into the versioned little-endian
+    /// binary stream (`self.instances_bin_bytes()`, `"SCRI"` v1, 32-byte header + 128-byte
+    /// records), caches `last_frame`, and returns the compact `scrim-frame-typed-v1` JSON
+    /// metadata envelope (omitting per-instance JSON while preserving exact `ir_hash`,
+    /// `sim_hash`, dictionaries, full 64-bit `u64` IDs, repeated IDs, and instance order).
+    ///
+    /// Strictly atomic on error: neither `last_frame` nor `instances_bin_buf` is modified if
+    /// extraction, hashing, packing, or JSON serialization fails.
+    pub fn frame_typed_envelope_json(&mut self) -> Result<String, Error> {
+        let frame = extract_demo_frame(&self.sim)?;
+        let ir_hash = frame.ir_hash()?;
+        let sim_hash = self.sim.hash()?;
+        let elapsed_s = self.sim.try_elapsed()?;
+
+        let live_indices = collect_live_indices(&self.sim);
+        let (tex_meta, custom_mesh_names) = build_frame_shared_meta(&frame);
+
+        let dicts =
+            pack_frame_instances_stream(&frame, &live_indices, &mut self.instances_bin_scratch)?;
+
+        let envelope = json!({
+            "format": "scrim-frame-typed-v1",
+            "seed": self.seed.to_string(),
+            "tick_hz": self.tick_hz,
+            "tick": self.sim.tick(),
+            "elapsed_s": elapsed_s,
+            "sim_hash": sim_hash,
+            "ir_hash": ir_hash,
+            "entries_count": self.master_entries.len(),
+            "frame": {
+                "tick": frame.tick,
+                "elapsed_s": frame.elapsed_s,
+                "camera": frame.camera,
+                "environment": frame.environment,
+                "sun": frame.sun,
+                "point_lights": frame.point_lights,
+                "custom_mesh_names": custom_mesh_names,
+                "textures": Value::Object(tex_meta),
+                "instance_count": frame.instances.len(),
+                "stream_version": INSTANCE_STREAM_VERSION,
+                "stream_header_bytes": INSTANCE_STREAM_HEADER_BYTES,
+                "instance_stride_bytes": INSTANCE_STREAM_RECORD_STRIDE,
+                "mesh_dict": dicts.mesh_dict,
+                "label_dict": dicts.label_dict,
+                "texture_key_dict": dicts.texture_key_dict,
+            }
+        });
+
+        let text = serde_json::to_string(&envelope)
+            .map_err(|e| Error::path(format!("serialize typed frame envelope: {e}")))?;
+        std::mem::swap(&mut self.instances_bin_buf, &mut self.instances_bin_scratch);
+        self.last_frame = frame;
+        Ok(text)
     }
 
     /// Returns reflected component JSON for live entity `entity_idx` (or `E-PATH`).
@@ -1058,6 +1080,459 @@ impl Session {
         .to_string();
         self.out_buf = msg.into_bytes();
     }
+}
+
+/// Deduplicated dictionaries accompanying a packed `scrim-frame-typed-v1` binary instance stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstanceStreamDicts {
+    pub mesh_dict: Vec<Primitive>,
+    pub label_dict: Vec<String>,
+    pub texture_key_dict: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MeshDictKey<'a> {
+    Cube([u32; 3]),
+    Sphere(u32, u16, u16),
+    Cylinder(u32, u32, u16),
+    Capsule(u32, u32, u16, u16),
+    Plane([u32; 2], u16),
+    Custom(&'a str),
+}
+
+fn mesh_dict_key(mesh: &Primitive) -> MeshDictKey<'_> {
+    match mesh {
+        Primitive::Cube { half_extents } => MeshDictKey::Cube([
+            half_extents.x.to_bits(),
+            half_extents.y.to_bits(),
+            half_extents.z.to_bits(),
+        ]),
+        Primitive::Sphere {
+            radius,
+            segments,
+            rings,
+        } => MeshDictKey::Sphere(radius.to_bits(), *segments, *rings),
+        Primitive::Cylinder {
+            radius,
+            half_height,
+            segments,
+        } => MeshDictKey::Cylinder(radius.to_bits(), half_height.to_bits(), *segments),
+        Primitive::Capsule {
+            radius,
+            half_height,
+            segments,
+            rings,
+        } => MeshDictKey::Capsule(radius.to_bits(), half_height.to_bits(), *segments, *rings),
+        Primitive::Plane {
+            half_extents,
+            subdivisions,
+        } => MeshDictKey::Plane(
+            [half_extents.x.to_bits(), half_extents.y.to_bits()],
+            *subdivisions,
+        ),
+        Primitive::Custom(name) => MeshDictKey::Custom(name.as_str()),
+    }
+}
+
+fn collect_live_indices(sim: &Sim) -> BTreeMap<u32, ()> {
+    sim.world
+        .alive()
+        .into_iter()
+        .map(|e| (e.index, ()))
+        .collect()
+}
+
+fn build_frame_shared_meta(frame: &Frame) -> (Map<String, Value>, Vec<String>) {
+    let mut tex_meta = Map::new();
+    for (&key, tex) in &frame.textures {
+        let h = tex.content_hash();
+        tex_meta.insert(
+            key.to_string(),
+            json!({
+                "width": tex.width(),
+                "height": tex.height(),
+                "byte_size": tex.byte_size(),
+                "has_alpha": tex.has_alpha(),
+                "content_hash": format!("{:016x}{:016x}", h[0], h[1]),
+            }),
+        );
+    }
+    let mut custom_mesh_names: Vec<String> = frame.custom_meshes.keys().cloned().collect();
+    custom_mesh_names.sort();
+    (tex_meta, custom_mesh_names)
+}
+
+fn resolve_entity_index(inst_id: u64, live_indices: &BTreeMap<u32, ()>) -> Option<u32> {
+    if inst_id >= ORB_ID_BASE {
+        u32::try_from(inst_id - ORB_ID_BASE)
+            .ok()
+            .filter(|idx| live_indices.contains_key(idx))
+    } else if inst_id >= ROVER_ID_BASE {
+        u32::try_from(inst_id - ROVER_ID_BASE)
+            .ok()
+            .filter(|idx| live_indices.contains_key(idx))
+    } else {
+        None
+    }
+}
+
+/// Serializes all instances in `frame` into the canonical `scrim-frame-v1` JSON array
+/// representation (decimal-string `u64` IDs and texture keys).
+pub fn pack_frame_instances_json(frame: &Frame, live_indices: &BTreeMap<u32, ()>) -> Vec<Value> {
+    frame
+        .instances
+        .iter()
+        .map(|inst| {
+            json!({
+                "id": inst.id.to_string(),
+                "entity_index": resolve_entity_index(inst.id, live_indices),
+                "label": inst.label,
+                "mesh": inst.mesh,
+                "position": inst.position.to_array(),
+                "rotation": inst.rotation.to_array(),
+                "scale": inst.scale.to_array(),
+                "material": {
+                    "albedo": inst.material.albedo,
+                    "metallic": inst.material.metallic,
+                    "roughness": inst.material.roughness,
+                    "emissive": inst.material.emissive,
+                    "checker_scale": inst.material.checker_scale,
+                    "base_color_texture": inst.material.base_color_texture.map(|k| k.to_string()),
+                    "uv_scale": inst.material.uv_scale,
+                    "uv_offset": inst.material.uv_offset,
+                },
+                "cast_shadow": inst.cast_shadow,
+            })
+        })
+        .collect()
+}
+
+/// Packs all instances in `frame` into a versioned little-endian binary stream (`"SCRI"` v1)
+/// with 32-byte header and fixed 128-byte per-instance records.
+///
+/// # Binary Layout (all little-endian)
+/// - Header (`32` bytes, 8-byte aligned):
+///   - `0..4`: magic `b"SCRI"`
+///   - `4..8`: `version: u32 = 1`
+///   - `8..12`: `instance_count: u32`
+///   - `12..16`: `record_stride_bytes: u32 = 128`
+///   - `16..20`: `mesh_dict_len: u32`
+///   - `20..24`: `label_dict_len: u32`
+///   - `24..28`: `texture_dict_len: u32`
+///   - `28..32`: `flags: u32 = 0` (reserved)
+/// - Record `i` (`128` bytes at `32 + i * 128`, 8-byte & 16-byte aligned):
+///   - `0..8`: `id: u64` (full 64-bit unsigned ID, including values `> 2^53`)
+///   - `8..12`: `entity_index: u32` (`0xFFFF_FFFF` for `None`)
+///   - `12..16`: `mesh_idx: u32` (index into `mesh_dict`)
+///   - `16..20`: `label_idx: u32` (index into `label_dict`)
+///   - `20..24`: `base_color_tex_idx: u32` (`0xFFFF_FFFF` for `None`, index into `texture_key_dict`)
+///   - `24..28`: `flags: u32` (bit 0 = `cast_shadow`, remaining bits `0`)
+///   - `28..32`: `reserved: u32 = 0`
+///   - `32..44`: `position: [f32; 3]`
+///   - `44..60`: `rotation: [f32; 4]` (`[x, y, z, w]`)
+///   - `60..72`: `scale: [f32; 3]`
+///   - `72..88`: `albedo: [f32; 4]`
+///   - `88..92`: `metallic: f32`
+///   - `92..96`: `roughness: f32`
+///   - `96..108`: `emissive: [f32; 3]`
+///   - `108..112`: `checker_scale: f32`
+///   - `112..120`: `uv_scale: [f32; 2]`
+///   - `120..128`: `uv_offset: [f32; 2]`
+///
+/// # Alignment & WASM Linear Memory Lifetime
+/// All field offsets within the buffer are naturally aligned (8-byte for `u64`, 4-byte for
+/// `u32`/`f32`). Because Rust `Vec<u8>` guarantees 1-byte base alignment and any subsequent
+/// WASM call may grow linear memory and detach views over `memory.buffer`, JS callers should
+/// copy the bytes immediately via `new Uint8Array(memory.buffer, ptr, len).slice()` (which
+/// returns a fresh, detached-safe, 8-byte aligned `ArrayBuffer`) or decode synchronously with
+/// `DataView` before invoking another WASM export.
+pub fn pack_frame_instances_stream(
+    frame: &Frame,
+    live_indices: &BTreeMap<u32, ()>,
+    out: &mut Vec<u8>,
+) -> Result<InstanceStreamDicts, Error> {
+    let instance_count = u32::try_from(frame.instances.len())
+        .map_err(|_| Error::path("instance count exceeds u32::MAX"))?;
+    let total_bytes = INSTANCE_STREAM_HEADER_BYTES
+        .checked_add(
+            frame
+                .instances
+                .len()
+                .checked_mul(INSTANCE_STREAM_RECORD_STRIDE)
+                .ok_or_else(|| Error::path("typed instance stream byte size overflow"))?,
+        )
+        .ok_or_else(|| Error::path("typed instance stream byte size overflow"))?;
+    u32::try_from(total_bytes)
+        .map_err(|_| Error::path("typed instance stream byte size exceeds u32::MAX"))?;
+
+    let mut mesh_map: BTreeMap<MeshDictKey<'_>, u32> = BTreeMap::new();
+    let mut mesh_dict: Vec<Primitive> = Vec::new();
+    let mut label_map: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut label_dict: Vec<String> = Vec::new();
+    let mut tex_map: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut texture_key_dict: Vec<String> = Vec::new();
+
+    out.clear();
+    out.reserve(total_bytes);
+    // Reserve 32-byte header; patched with finalized dictionary lengths below.
+    out.resize(INSTANCE_STREAM_HEADER_BYTES, 0);
+
+    for inst in &frame.instances {
+        let entity_idx = match resolve_entity_index(inst.id, live_indices) {
+            Some(idx) => {
+                if idx == INSTANCE_STREAM_NONE_U32 {
+                    return Err(Error::path(
+                        "entity_index collides with INSTANCE_STREAM_NONE_U32 sentinel",
+                    ));
+                }
+                idx
+            }
+            None => INSTANCE_STREAM_NONE_U32,
+        };
+
+        let m_key = mesh_dict_key(&inst.mesh);
+        let mesh_idx = if let Some(&idx) = mesh_map.get(&m_key) {
+            idx
+        } else {
+            let idx = u32::try_from(mesh_dict.len())
+                .map_err(|_| Error::path("mesh_dict exceeds u32::MAX"))?;
+            mesh_dict.push(inst.mesh.clone());
+            mesh_map.insert(m_key, idx);
+            idx
+        };
+
+        let label_idx = if let Some(&idx) = label_map.get(inst.label.as_str()) {
+            idx
+        } else {
+            let idx = u32::try_from(label_dict.len())
+                .map_err(|_| Error::path("label_dict exceeds u32::MAX"))?;
+            label_dict.push(inst.label.clone());
+            label_map.insert(inst.label.as_str(), idx);
+            idx
+        };
+
+        let tex_idx = match inst.material.base_color_texture {
+            Some(tex_key) => {
+                if let Some(&idx) = tex_map.get(&tex_key) {
+                    idx
+                } else {
+                    let idx = u32::try_from(texture_key_dict.len())
+                        .ok()
+                        .filter(|&i| i != INSTANCE_STREAM_NONE_U32)
+                        .ok_or_else(|| Error::path("texture_key_dict exceeds sentinel capacity"))?;
+                    texture_key_dict.push(tex_key.to_string());
+                    tex_map.insert(tex_key, idx);
+                    idx
+                }
+            }
+            None => INSTANCE_STREAM_NONE_U32,
+        };
+
+        let flags = if inst.cast_shadow {
+            INSTANCE_FLAG_CAST_SHADOW
+        } else {
+            0
+        };
+
+        out.extend_from_slice(&inst.id.to_le_bytes());
+        out.extend_from_slice(&entity_idx.to_le_bytes());
+        out.extend_from_slice(&mesh_idx.to_le_bytes());
+        out.extend_from_slice(&label_idx.to_le_bytes());
+        out.extend_from_slice(&tex_idx.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        for f in inst.position.to_array() {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in inst.rotation.to_array() {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in inst.scale.to_array() {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in inst.material.albedo {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&inst.material.metallic.to_le_bytes());
+        out.extend_from_slice(&inst.material.roughness.to_le_bytes());
+        for f in inst.material.emissive {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&inst.material.checker_scale.to_le_bytes());
+        for f in inst.material.uv_scale {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in inst.material.uv_offset {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    let mesh_dict_len = u32::try_from(mesh_dict.len())
+        .map_err(|_| Error::path("mesh_dict length exceeds u32::MAX"))?;
+    let label_dict_len = u32::try_from(label_dict.len())
+        .map_err(|_| Error::path("label_dict length exceeds u32::MAX"))?;
+    let tex_dict_len = u32::try_from(texture_key_dict.len())
+        .map_err(|_| Error::path("texture_key_dict length exceeds u32::MAX"))?;
+
+    out[0..4].copy_from_slice(&INSTANCE_STREAM_MAGIC);
+    out[4..8].copy_from_slice(&INSTANCE_STREAM_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&instance_count.to_le_bytes());
+    out[12..16].copy_from_slice(&(INSTANCE_STREAM_RECORD_STRIDE as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&mesh_dict_len.to_le_bytes());
+    out[20..24].copy_from_slice(&label_dict_len.to_le_bytes());
+    out[24..28].copy_from_slice(&tex_dict_len.to_le_bytes());
+    out[28..32].copy_from_slice(&0u32.to_le_bytes());
+
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(InstanceStreamDicts {
+        mesh_dict,
+        label_dict,
+        texture_key_dict,
+    })
+}
+
+/// Decodes a `scrim-frame-typed-v1` binary instance buffer + dictionaries back into the
+/// exact JSON instance representation emitted by [`Session::frame_envelope_json`].
+pub fn unpack_frame_instances_stream(
+    dicts: &InstanceStreamDicts,
+    bytes: &[u8],
+) -> Result<Vec<Value>, Error> {
+    if bytes.len() < INSTANCE_STREAM_HEADER_BYTES {
+        return Err(Error::path(format!(
+            "typed instance stream too short: {} < {INSTANCE_STREAM_HEADER_BYTES}",
+            bytes.len()
+        )));
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    };
+    let read_f32 = |off: usize| -> f32 { f32::from_le_bytes(read_u32(off).to_le_bytes()) };
+
+    if bytes[0..4] != INSTANCE_STREAM_MAGIC {
+        return Err(Error::path("typed instance stream magic mismatch"));
+    }
+    let version = read_u32(4);
+    if version != INSTANCE_STREAM_VERSION {
+        return Err(Error::path(format!(
+            "unsupported typed instance stream version {version}"
+        )));
+    }
+    let count = read_u32(8) as usize;
+    let stride = read_u32(12) as usize;
+    if stride != INSTANCE_STREAM_RECORD_STRIDE {
+        return Err(Error::path(format!(
+            "unexpected typed instance record stride {stride} (expected {INSTANCE_STREAM_RECORD_STRIDE})"
+        )));
+    }
+    let mesh_len = read_u32(16) as usize;
+    let label_len = read_u32(20) as usize;
+    let tex_len = read_u32(24) as usize;
+    let header_flags = read_u32(28);
+    if header_flags != 0 {
+        return Err(Error::path(format!(
+            "unsupported typed instance stream header flags {header_flags:#x}"
+        )));
+    }
+    if mesh_len != dicts.mesh_dict.len()
+        || label_len != dicts.label_dict.len()
+        || tex_len != dicts.texture_key_dict.len()
+    {
+        return Err(Error::path(
+            "typed instance stream dictionary lengths do not match metadata envelope",
+        ));
+    }
+    let expected_len = INSTANCE_STREAM_HEADER_BYTES
+        .checked_add(
+            count
+                .checked_mul(INSTANCE_STREAM_RECORD_STRIDE)
+                .ok_or_else(|| Error::path("typed instance stream length overflow"))?,
+        )
+        .ok_or_else(|| Error::path("typed instance stream length overflow"))?;
+    if bytes.len() != expected_len {
+        return Err(Error::path(format!(
+            "typed instance stream byte length {} != expected {expected_len}",
+            bytes.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = INSTANCE_STREAM_HEADER_BYTES + i * INSTANCE_STREAM_RECORD_STRIDE;
+        let id = read_u64(base);
+        let entity_raw = read_u32(base + 8);
+        let entity_index = (entity_raw != INSTANCE_STREAM_NONE_U32).then_some(entity_raw);
+        let mesh_idx = read_u32(base + 12) as usize;
+        let label_idx = read_u32(base + 16) as usize;
+        let tex_raw = read_u32(base + 20);
+        let flags = read_u32(base + 24);
+        let reserved = read_u32(base + 28);
+        if (flags & !INSTANCE_FLAG_CAST_SHADOW) != 0 || reserved != 0 {
+            return Err(Error::path(format!(
+                "typed instance {i} carries unknown flags ({flags:#x}) or reserved bits ({reserved:#x})"
+            )));
+        }
+        let mesh = dicts
+            .mesh_dict
+            .get(mesh_idx)
+            .ok_or_else(|| Error::path(format!("typed instance {i}: mesh_idx {mesh_idx} OOB")))?;
+        let label = dicts
+            .label_dict
+            .get(label_idx)
+            .ok_or_else(|| Error::path(format!("typed instance {i}: label_idx {label_idx} OOB")))?;
+        let base_color_texture = if tex_raw == INSTANCE_STREAM_NONE_U32 {
+            None
+        } else {
+            let key = dicts
+                .texture_key_dict
+                .get(tex_raw as usize)
+                .ok_or_else(|| Error::path(format!("typed instance {i}: tex_idx {tex_raw} OOB")))?;
+            Some(key.clone())
+        };
+        out.push(json!({
+            "id": id.to_string(),
+            "entity_index": entity_index,
+            "label": label,
+            "mesh": mesh,
+            "position": [read_f32(base + 32), read_f32(base + 36), read_f32(base + 40)],
+            "rotation": [
+                read_f32(base + 44),
+                read_f32(base + 48),
+                read_f32(base + 52),
+                read_f32(base + 56),
+            ],
+            "scale": [read_f32(base + 60), read_f32(base + 64), read_f32(base + 68)],
+            "material": {
+                "albedo": [
+                    read_f32(base + 72),
+                    read_f32(base + 76),
+                    read_f32(base + 80),
+                    read_f32(base + 84),
+                ],
+                "metallic": read_f32(base + 88),
+                "roughness": read_f32(base + 92),
+                "emissive": [read_f32(base + 96), read_f32(base + 100), read_f32(base + 104)],
+                "checker_scale": read_f32(base + 108),
+                "base_color_texture": base_color_texture,
+                "uv_scale": [read_f32(base + 112), read_f32(base + 116)],
+                "uv_offset": [read_f32(base + 120), read_f32(base + 124)],
+            },
+            "cast_shadow": (flags & INSTANCE_FLAG_CAST_SHADOW) != 0,
+        }));
+    }
+    Ok(out)
 }
 
 /// Safe `wasm32-unknown-unknown` C-ABI module.
@@ -1354,6 +1829,37 @@ mod wasm_abi {
                 s.set_err(&e);
                 0
             }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn wasm_frame_typed_json(handle: u32) -> u32 {
+        with_session_checked(handle, 0, |s| match s.frame_typed_envelope_json() {
+            Ok(text) => s.set_out(text),
+            Err(e) => {
+                set_last_err(&e);
+                s.set_err(&e);
+                0
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn wasm_instances_bin_ptr(handle: u32) -> *const u8 {
+        with_session(handle, std::ptr::null(), |s| {
+            let bytes = s.instances_bin_bytes();
+            if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn wasm_instances_bin_len(handle: u32) -> u32 {
+        with_session(handle, 0, |s| {
+            u32::try_from(s.instances_bin_bytes().len()).unwrap_or(0)
         })
     }
 
@@ -1701,5 +2207,509 @@ mod tests {
         let ej: Value = serde_json::from_str(&sess.entity_json(0).unwrap()).unwrap();
         assert_eq!(ej["entity_index"], 0);
         assert!(ej["components"]["rover"].is_object());
+    }
+
+    fn parse_dicts(typed_env: &Value) -> InstanceStreamDicts {
+        let f = &typed_env["frame"];
+        InstanceStreamDicts {
+            mesh_dict: serde_json::from_value(f["mesh_dict"].clone()).unwrap(),
+            label_dict: serde_json::from_value(f["label_dict"].clone()).unwrap(),
+            texture_key_dict: serde_json::from_value(f["texture_key_dict"].clone()).unwrap(),
+        }
+    }
+
+    fn assert_typed_matches_json_session(sess: &mut Session) {
+        let json_str = sess.frame_envelope_json().unwrap();
+        assert!(
+            sess.instances_bin_bytes().is_empty(),
+            "frame_envelope_json must clear stale typed binary buffer"
+        );
+        let typed_str = sess.frame_typed_envelope_json().unwrap();
+        let bin = sess.instances_bin_bytes().to_vec();
+
+        let env_json: Value = serde_json::from_str(&json_str).unwrap();
+        let env_typed: Value = serde_json::from_str(&typed_str).unwrap();
+
+        assert_eq!(env_json["format"], "scrim-frame-v1");
+        assert_eq!(env_typed["format"], "scrim-frame-typed-v1");
+        for key in [
+            "seed",
+            "tick_hz",
+            "tick",
+            "elapsed_s",
+            "sim_hash",
+            "ir_hash",
+            "entries_count",
+        ] {
+            assert_eq!(env_typed[key], env_json[key], "envelope.{key} mismatch");
+        }
+        for key in [
+            "tick",
+            "elapsed_s",
+            "camera",
+            "environment",
+            "sun",
+            "point_lights",
+            "custom_mesh_names",
+            "textures",
+        ] {
+            assert_eq!(
+                env_typed["frame"][key], env_json["frame"][key],
+                "frame.{key} mismatch"
+            );
+        }
+        assert!(env_typed["frame"].get("instances").is_none());
+
+        let expected_instances = env_json["frame"]["instances"].as_array().unwrap();
+        assert_eq!(
+            env_typed["frame"]["instance_count"].as_u64().unwrap() as usize,
+            expected_instances.len()
+        );
+        assert_eq!(
+            env_typed["frame"]["stream_version"].as_u64().unwrap() as u32,
+            INSTANCE_STREAM_VERSION
+        );
+        assert_eq!(
+            env_typed["frame"]["stream_header_bytes"].as_u64().unwrap() as usize,
+            INSTANCE_STREAM_HEADER_BYTES
+        );
+        assert_eq!(
+            env_typed["frame"]["instance_stride_bytes"]
+                .as_u64()
+                .unwrap() as usize,
+            INSTANCE_STREAM_RECORD_STRIDE
+        );
+        assert_eq!(
+            bin.len(),
+            INSTANCE_STREAM_HEADER_BYTES + expected_instances.len() * INSTANCE_STREAM_RECORD_STRIDE
+        );
+
+        let dicts = parse_dicts(&env_typed);
+        let unpacked = unpack_frame_instances_stream(&dicts, &bin).unwrap();
+        assert_eq!(unpacked, *expected_instances);
+    }
+
+    #[test]
+    fn typed_stream_matches_json_envelope_across_steps_commands_and_seeks() {
+        let mut sess = Session::new(42, 60).unwrap();
+        assert_typed_matches_json_session(&mut sess);
+
+        sess.input("forward", 1.0).unwrap();
+        sess.input("boost", 1.0).unwrap();
+        sess.step(30).unwrap();
+        assert_typed_matches_json_session(&mut sess);
+
+        sess.command("pulse_cmd", r#"{"strength": 2.5}"#).unwrap();
+        sess.input("turn", -0.6).unwrap();
+        sess.step(30).unwrap();
+        assert_typed_matches_json_session(&mut sess);
+
+        // Direct backward & forward seeks must keep exact parity between JSON and typed paths.
+        for tick in [0_u64, 15, 30, 60, 0, 60] {
+            sess.seek(tick).unwrap();
+            assert_typed_matches_json_session(&mut sess);
+        }
+
+        // Calling JSON path afterwards clears typed buffer so stale bytes cannot be misread.
+        let _ = sess.frame_envelope_json().unwrap();
+        assert!(sess.instances_bin_bytes().is_empty());
+    }
+
+    #[test]
+    fn typed_stream_preserves_high_u64_ids_repeated_ids_all_primitives_and_insert_remove() {
+        let mut live_indices = BTreeMap::new();
+        live_indices.insert(2_u32, ());
+        live_indices.insert(5_u32, ());
+
+        let make_inst = |id: u64,
+                         label: &str,
+                         mesh: Primitive,
+                         pos: Vec3,
+                         rot: scrim_core::glam::Quat,
+                         scale: Vec3,
+                         tex: Option<u64>,
+                         cast_shadow: bool| {
+            let mut mat = Material {
+                albedo: [0.25, 0.5, 0.75, if cast_shadow { 1.0 } else { 0.4 }],
+                metallic: 0.35,
+                roughness: 0.625,
+                emissive: [0.1, 0.2, 0.3],
+                checker_scale: if tex.is_none() { 0.5 } else { 0.0 },
+                ..Material::default()
+            };
+            if let Some(k) = tex {
+                mat = mat.with_base_color_texture(k, [2.0, -1.0], [0.25, 0.75]);
+            }
+            let mut inst = Instance::new(id, label, mesh, pos, mat)
+                .with_rotation(rot)
+                .with_scale(scale)
+                .with_cast_shadow(cast_shadow);
+            // Exercise exact bit preservation including negative zero in a float slot.
+            inst.material.uv_offset[0] = -0.0;
+            inst
+        };
+
+        let mut reusable_buf = Vec::new();
+        let make_frame = |tick: u64, elapsed_s: f64| Frame {
+            tick,
+            elapsed_s,
+            ..Frame::default()
+        };
+
+        // 1. Empty frame (0 instances) packs a valid 32-byte header.
+        let empty = make_frame(0, 0.0);
+        let empty_dicts =
+            pack_frame_instances_stream(&empty, &live_indices, &mut reusable_buf).unwrap();
+        assert_eq!(reusable_buf.len(), INSTANCE_STREAM_HEADER_BYTES);
+        assert!(empty_dicts.mesh_dict.is_empty());
+        assert!(empty_dicts.label_dict.is_empty());
+        assert!(empty_dicts.texture_key_dict.is_empty());
+        assert_eq!(
+            unpack_frame_instances_stream(&empty_dicts, &reusable_buf).unwrap(),
+            pack_frame_instances_json(&empty, &live_indices)
+        );
+
+        // 2. Populated frame covering u64 > 2^53, u64::MAX, repeated IDs, all Primitive variants,
+        //    Some/None entity_index & texture keys, and both cast_shadow states.
+        let mut frame = make_frame(7, 7.0 / 60.0);
+        let q1 = scrim_core::glam::Quat::from_xyzw(0.0, 0.70710677, 0.0, 0.70710677);
+        let q2 = scrim_core::glam::Quat::from_xyzw(0.5, -0.5, 0.5, 0.5);
+        frame.instances = vec![
+            make_inst(
+                u64::MAX,
+                "max_id_cube",
+                Primitive::cube(1.0, 2.0, 3.0),
+                Vec3::new(1.0, 2.0, 3.0),
+                q1,
+                Vec3::new(1.0, 1.5, 2.0),
+                Some(u64::MAX - 9),
+                true,
+            ),
+            // Repeated ID #1 (u64::MAX - 7)
+            make_inst(
+                u64::MAX - 7,
+                "dup_a",
+                Primitive::Sphere {
+                    radius: 0.5,
+                    segments: 16,
+                    rings: 10,
+                },
+                Vec3::new(-3.0, 0.5, 1.25),
+                q2,
+                Vec3::splat(1.25),
+                None,
+                false,
+            ),
+            make_inst(
+                (1_u64 << 53) + 1,
+                "above_2_53_plus_1",
+                Primitive::Cylinder {
+                    radius: 0.4,
+                    half_height: 1.2,
+                    segments: 12,
+                },
+                Vec3::new(0.0, 1.0, -2.0),
+                scrim_core::glam::Quat::IDENTITY,
+                Vec3::ONE,
+                Some(TEX_CHASSIS_KEY),
+                true,
+            ),
+            // Repeated ID #2 (same u64::MAX - 7, different position/mesh/material/shadow)
+            make_inst(
+                u64::MAX - 7,
+                "dup_b",
+                Primitive::Capsule {
+                    radius: 0.25,
+                    half_height: 0.75,
+                    segments: 12,
+                    rings: 6,
+                },
+                Vec3::new(4.5, 1.5, -0.5),
+                q1,
+                Vec3::new(0.8, 1.2, 0.8),
+                Some(u64::MAX - 9),
+                true,
+            ),
+            make_inst(
+                ROVER_ID_BASE + 2, // alive entity_index = Some(2)
+                "live_rover",
+                Primitive::Plane {
+                    half_extents: Vec2::new(6.0, 6.0),
+                    subdivisions: 4,
+                },
+                Vec3::new(0.0, 0.0, 0.0),
+                scrim_core::glam::Quat::IDENTITY,
+                Vec3::ONE,
+                None,
+                true,
+            ),
+            make_inst(
+                ORB_ID_BASE + 99, // dead entity -> entity_index = None
+                "dead_orb",
+                Primitive::Custom("beacon_pyramid".to_string()),
+                Vec3::new(2.0, 3.0, 4.0),
+                q2,
+                Vec3::ONE,
+                Some(TEX_DECAL_KEY),
+                false,
+            ),
+            // Repeated ID #3 (same u64::MAX - 7, same label/mesh as #1 to test dict reuse + order)
+            make_inst(
+                u64::MAX - 7,
+                "dup_a",
+                Primitive::Sphere {
+                    radius: 0.5,
+                    segments: 16,
+                    rings: 10,
+                },
+                Vec3::new(9.0, 2.0, -7.0),
+                q2,
+                Vec3::splat(2.0),
+                None,
+                true,
+            ),
+        ];
+
+        let dicts = pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
+        let unpacked = unpack_frame_instances_stream(&dicts, &reusable_buf).unwrap();
+        let expected = pack_frame_instances_json(&frame, &live_indices);
+        assert_eq!(unpacked, expected);
+        // Spot-check exact 64-bit decimal IDs and preserved duplicate ordering.
+        assert_eq!(unpacked[0]["id"], u64::MAX.to_string());
+        assert_eq!(unpacked[1]["id"], (u64::MAX - 7).to_string());
+        assert_eq!(unpacked[2]["id"], ((1_u64 << 53) + 1).to_string());
+        assert_eq!(unpacked[3]["id"], (u64::MAX - 7).to_string());
+        assert_eq!(unpacked[4]["entity_index"], 2);
+        assert!(unpacked[5]["entity_index"].is_null());
+        assert_eq!(unpacked[6]["id"], (u64::MAX - 7).to_string());
+        assert_eq!(unpacked[6]["position"][0], 9.0);
+        // Directly verify -0.0 sign bit is preserved verbatim in the packed binary record.
+        let uv0_off = INSTANCE_STREAM_HEADER_BYTES + 120;
+        assert_eq!(
+            u32::from_le_bytes(reusable_buf[uv0_off..uv0_off + 4].try_into().unwrap()),
+            (-0.0_f32).to_bits()
+        );
+
+        // 3. Insert an instance, pack into the SAME buffer, then remove several and shrink.
+        frame.instances.push(make_inst(
+            ORB_ID_BASE + 5,
+            "inserted_orb",
+            Primitive::cube(0.3, 0.3, 0.3),
+            Vec3::new(-1.0, 4.0, 1.0),
+            scrim_core::glam::Quat::IDENTITY,
+            Vec3::ONE,
+            Some((1_u64 << 53) + 7),
+            true,
+        ));
+        let dicts_ins =
+            pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
+        assert_eq!(
+            reusable_buf.len(),
+            INSTANCE_STREAM_HEADER_BYTES + 8 * INSTANCE_STREAM_RECORD_STRIDE
+        );
+        assert_eq!(
+            unpack_frame_instances_stream(&dicts_ins, &reusable_buf).unwrap(),
+            pack_frame_instances_json(&frame, &live_indices)
+        );
+
+        // Remove 5 instances (leaving 3) and ensure reusable buffer trims cleanly with zero residue.
+        frame.instances.drain(1..6);
+        let dicts_rem =
+            pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
+        assert_eq!(
+            reusable_buf.len(),
+            INSTANCE_STREAM_HEADER_BYTES + 3 * INSTANCE_STREAM_RECORD_STRIDE
+        );
+        assert_eq!(
+            unpack_frame_instances_stream(&dicts_rem, &reusable_buf).unwrap(),
+            pack_frame_instances_json(&frame, &live_indices)
+        );
+    }
+
+    #[test]
+    fn typed_stream_payload_size_scales_efficiently_from_demo_to_dense_frames() {
+        let mut sess = Session::new(7, 60).unwrap();
+        sess.step(15).unwrap();
+        let demo_json_len = sess.frame_envelope_json().unwrap().len();
+        let demo_typed_meta_len = sess.frame_typed_envelope_json().unwrap().len();
+        let demo_typed_total = demo_typed_meta_len + sess.instances_bin_bytes().len();
+        assert!(
+            demo_typed_total < demo_json_len,
+            "typed total ({demo_typed_total} B) should beat JSON ({demo_json_len} B) even on the 14-instance demo"
+        );
+
+        // Compare at 1,038 and 4,110 instances (matching Issue #96 benchmark densities).
+        let live_indices = BTreeMap::new();
+        let mut bin_buf = Vec::new();
+        for count in [1_038_usize, 4_110_usize] {
+            let mut frame = Frame {
+                tick: 60,
+                elapsed_s: 1.0,
+                ..Frame::default()
+            };
+            frame.instances.reserve(count);
+            for i in 0..count {
+                let mesh = match i % 4 {
+                    0 => Primitive::cube(0.5, 0.5, 0.5),
+                    1 => Primitive::Sphere {
+                        radius: 0.35,
+                        segments: 12,
+                        rings: 8,
+                    },
+                    2 => Primitive::Cylinder {
+                        radius: 0.25,
+                        half_height: 0.6,
+                        segments: 10,
+                    },
+                    _ => Primitive::Custom("beacon_pyramid".to_string()),
+                };
+                let label = match i % 4 {
+                    0 => "crate",
+                    1 => "orb",
+                    2 => "pillar",
+                    _ => "beacon",
+                };
+                let mat = Material {
+                    albedo: [0.3, 0.6, 0.9, 1.0],
+                    metallic: 0.2,
+                    roughness: 0.5,
+                    emissive: [0.0, 0.0, 0.0],
+                    ..Material::default()
+                }
+                .with_base_color_texture(TEX_CHASSIS_KEY, [1.0, 1.0], [0.0, 0.0]);
+                let x = (i % 64) as f32 * 1.5;
+                let z = (i / 64) as f32 * 1.5;
+                frame.instances.push(Instance::new(
+                    (1_u64 << 53) + (i as u64) + 1,
+                    label,
+                    mesh,
+                    Vec3::new(x, 0.5, z),
+                    mat,
+                ));
+            }
+
+            let json_instances = pack_frame_instances_json(&frame, &live_indices);
+            let json_bytes = serde_json::to_string(&json_instances).unwrap().len();
+
+            let dicts = pack_frame_instances_stream(&frame, &live_indices, &mut bin_buf).unwrap();
+            let dict_json_bytes = serde_json::to_string(&json!({
+                "mesh_dict": dicts.mesh_dict,
+                "label_dict": dicts.label_dict,
+                "texture_key_dict": dicts.texture_key_dict,
+            }))
+            .unwrap()
+            .len();
+            let typed_total_bytes = dict_json_bytes + bin_buf.len();
+
+            // Verify >3x wire reduction and bounded dictionary metadata.
+            assert!(
+                dict_json_bytes < 2048,
+                "deduplicated dicts for {count} instances should stay tiny, got {dict_json_bytes} B"
+            );
+            assert!(
+                typed_total_bytes * 3 < json_bytes,
+                "at {count} instances expected >3x wire reduction: typed={typed_total_bytes} B vs json={json_bytes} B"
+            );
+
+            // Verify full round-trip parity at 1,038 instances.
+            if count == 1_038 {
+                let unpacked = unpack_frame_instances_stream(&dicts, &bin_buf).unwrap();
+                assert_eq!(unpacked, json_instances);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_stream_decoder_and_packer_reject_malformed_inputs() {
+        let mut live_indices = BTreeMap::new();
+        live_indices.insert(u32::MAX, ());
+
+        // Packer must reject entity_index colliding with INSTANCE_STREAM_NONE_U32 sentinel.
+        let mut bad_frame = Frame::default();
+        bad_frame.instances.push(Instance::new(
+            ORB_ID_BASE + u64::from(u32::MAX),
+            "sentinel_collision",
+            Primitive::cube(1.0, 1.0, 1.0),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let mut buf = Vec::new();
+        assert!(
+            pack_frame_instances_stream(&bad_frame, &live_indices, &mut buf).is_err(),
+            "entity_index == u32::MAX must be rejected rather than aliasing None sentinel"
+        );
+
+        // Build one valid single-instance stream to mutate for negative decoder tests.
+        let empty_live = BTreeMap::new();
+        let mut ok_frame = Frame::default();
+        ok_frame.instances.push(Instance::new(
+            77,
+            "box",
+            Primitive::cube(1.0, 1.0, 1.0),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(TEX_CHASSIS_KEY, [1.0, 1.0], [0.0, 0.0]),
+        ));
+        let dicts = pack_frame_instances_stream(&ok_frame, &empty_live, &mut buf).unwrap();
+        assert!(unpack_frame_instances_stream(&dicts, &buf).is_ok());
+
+        // Truncated header
+        assert!(unpack_frame_instances_stream(&dicts, &buf[..16]).is_err());
+
+        // Wrong magic
+        let mut m = buf.clone();
+        m[0] = b'X';
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Wrong version
+        let mut m = buf.clone();
+        m[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Wrong stride
+        let mut m = buf.clone();
+        m[12..16].copy_from_slice(&64_u32.to_le_bytes());
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Non-zero header flags
+        let mut m = buf.clone();
+        m[28..32].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Dictionary length mismatches
+        let mut bad_dicts = dicts.clone();
+        bad_dicts.mesh_dict.clear();
+        assert!(unpack_frame_instances_stream(&bad_dicts, &buf).is_err());
+        let mut bad_dicts = dicts.clone();
+        bad_dicts.label_dict.clear();
+        assert!(unpack_frame_instances_stream(&bad_dicts, &buf).is_err());
+        let mut bad_dicts = dicts.clone();
+        bad_dicts.texture_key_dict.clear();
+        assert!(unpack_frame_instances_stream(&bad_dicts, &buf).is_err());
+
+        // Truncated payload & trailing garbage
+        assert!(unpack_frame_instances_stream(&dicts, &buf[..buf.len() - 4]).is_err());
+        let mut m = buf.clone();
+        m.extend_from_slice(&[0; 4]);
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Unknown per-instance flag bit
+        let mut m = buf.clone();
+        m[INSTANCE_STREAM_HEADER_BYTES + 24..INSTANCE_STREAM_HEADER_BYTES + 28]
+            .copy_from_slice(&(1_u32 << 1).to_le_bytes());
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // Non-zero per-instance reserved word
+        let mut m = buf.clone();
+        m[INSTANCE_STREAM_HEADER_BYTES + 28..INSTANCE_STREAM_HEADER_BYTES + 32]
+            .copy_from_slice(&1_u32.to_le_bytes());
+        assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+
+        // OOB mesh_idx, label_idx, base_color_tex_idx
+        for off in [12_usize, 16, 20] {
+            let mut m = buf.clone();
+            m[INSTANCE_STREAM_HEADER_BYTES + off..INSTANCE_STREAM_HEADER_BYTES + off + 4]
+                .copy_from_slice(&99_u32.to_le_bytes());
+            assert!(unpack_frame_instances_stream(&dicts, &m).is_err());
+        }
     }
 }
