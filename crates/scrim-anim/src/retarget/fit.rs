@@ -403,17 +403,7 @@ fn sync_pose_from_q(
     local_pose: &mut LocalPose,
     model_pose: &mut ModelPose,
 ) {
-    let mut offset = 0usize;
-    for spec in specs {
-        let n = spec.dof_count() as usize;
-        let mut local = [0.0_f32; 3];
-        local[..n].copy_from_slice(&q[offset..offset + n]);
-        let clamped = spec.clamp_q(local);
-        q[offset..offset + n].copy_from_slice(&clamped[..n]);
-        local_pose.bones[spec.bone_idx as usize].rotation = spec.eval_local_rotation(clamped);
-        offset += n;
-    }
-    skeleton.eval_model_pose(local_pose, model_pose);
+    super::constraints::write_q_to_pose_unchecked(skeleton, specs, q, local_pose, model_pose, true);
 }
 
 /// Stateless lever-arm SDF seating and pairwise inter-limb self-collision clearance.

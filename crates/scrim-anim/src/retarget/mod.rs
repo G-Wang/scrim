@@ -19,8 +19,8 @@ pub use adapter::{
 };
 pub use constraints::{
     CouplingMode, JointAxisKind, JointLimitSpec, LinearJointCoupling, LocalRotationJacobian,
-    MAX_ACTIVE_DOFS, MAX_COUPLING_ROWS, apply_couplings_q, coupling_residual_and_weight,
-    validate_coupling_system,
+    MAX_ACTIVE_DOFS, MAX_COUPLING_ROWS, apply_couplings_q, apply_q_to_pose,
+    coupling_residual_and_weight, validate_coupling_system,
 };
 pub use contact::{
     ContactObjectiveSample, ContactPadSpec, ContactSolveReport, ContactSolverConfig,
