@@ -2305,6 +2305,89 @@ impl PostFxConfig {
     }
 }
 
+/// A depth-tested cue for the selected opaque objects hidden by other opaque geometry.
+/// All parts sharing an ID participate. Alpha-tested holes stay open. Blended
+/// geometry neither hides nor receives a cue, as it does not write scene depth.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OccludedHighlightConfig {
+    /// One to 64 distinct instance IDs. Matching happens after view isolation.
+    /// The IR hash preserves the list order. Sort IDs before submitting if
+    /// differently ordered selections should produce the same hash.
+    #[serde(deserialize_with = "bounded_highlight_ids")]
+    pub ids: Vec<u64>,
+    /// Linear display RGB in [0, 1], applied after post-processing.
+    pub color: [f32; 3],
+    /// Fraction of the highlight color blended over the image, in [0, 1].
+    /// The hardware blends in linear light on `*UnormSrgb` targets and
+    /// in sRGB-encoded space on `*Unorm` targets (including headless
+    /// `Rgba8Unorm`). Half green over black gives green byte 188 or 128,
+    /// respectively. The destination alpha is preserved.
+    pub opacity: f32,
+    /// Minimum separation in view-space metres. Must be finite and nonnegative.
+    pub depth_threshold: f32,
+}
+
+const MAX_HIGHLIGHT_IDS: usize = 64;
+
+fn bounded_highlight_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    struct Ids;
+    impl<'de> serde::de::Visitor<'de> for Ids {
+        type Value = Vec<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most 64 highlight IDs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut ids = Vec::new();
+            while let Some(id) = seq.next_element()? {
+                if ids.len() == MAX_HIGHLIGHT_IDS {
+                    return Err(serde::de::Error::custom(
+                        "occluded_highlight.ids exceeds 64 IDs",
+                    ));
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+    }
+    d.deserialize_seq(Ids)
+}
+
+impl OccludedHighlightConfig {
+    fn validate(&self) -> Result<(), Error> {
+        if !(1..=MAX_HIGHLIGHT_IDS).contains(&self.ids.len())
+            || self
+                .ids
+                .iter()
+                .enumerate()
+                .any(|(i, id)| self.ids[..i].contains(id))
+        {
+            return Err(render_err(
+                "occluded_highlight.ids requires 1..=64 distinct instance IDs",
+            ));
+        }
+        if self.color.iter().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err(render_err(
+                "occluded_highlight.color must be finite linear RGB in [0, 1]",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err(render_err(
+                "occluded_highlight.opacity must be finite in [0, 1]",
+            ));
+        }
+        if !self.depth_threshold.is_finite() || self.depth_threshold < 0.0 {
+            return Err(render_err(
+                "occluded_highlight.depth_threshold must be finite and nonnegative",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -2336,6 +2419,9 @@ pub struct Frame {
     /// Opt-in linear HDR + depth post-processing pipeline settings.
     #[serde(default, skip_serializing_if = "PostFxConfig::is_default")]
     pub post_fx: PostFxConfig,
+    /// Optional silhouette visible only behind an opaque blocker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occluded_highlight: Option<OccludedHighlightConfig>,
 }
 
 impl Default for Frame {
@@ -2353,6 +2439,7 @@ impl Default for Frame {
             textures: BTreeMap::new(),
             instances: Vec::new(),
             post_fx: PostFxConfig::default(),
+            occluded_highlight: None,
         }
     }
 }
@@ -2535,6 +2622,9 @@ impl Frame {
         self.environment.validate()?;
         self.sun.validate()?;
         self.post_fx.validate()?;
+        if let Some(highlight) = &self.occluded_highlight {
+            highlight.validate()?;
+        }
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
                 "frame has {} point lights (maximum is {MAX_POINT_LIGHTS})",
@@ -3039,6 +3129,17 @@ impl Frame {
             hash_vec3(&mut h, bounds.max);
         }
 
+        if let Some(cue) = &self.occluded_highlight {
+            h.write_str("scrim-render-ir-occluded-highlight-v1");
+            h.write_u64(cue.ids.len() as u64);
+            for &id in &cue.ids {
+                h.write_u64(id);
+            }
+            hash_f32_slice(&mut h, &cue.color);
+            h.write_f32(cue.opacity);
+            h.write_f32(cue.depth_threshold);
+        }
+
         // Point lights
         h.write_u64(self.point_lights.len() as u64);
         for pl in &self.point_lights {
@@ -3422,7 +3523,7 @@ impl Frame {
                 })
             })
             .collect();
-        json!({
+        let mut report = json!({
             "tick": self.tick,
             "elapsed_s": self.elapsed_s,
             "viewport": [width, height],
@@ -3465,7 +3566,11 @@ impl Frame {
                 "max": scene_aabb.max.to_array(),
             },
             "instances": instances_json,
-        })
+        });
+        if let Some(cue) = &self.occluded_highlight {
+            report["occluded_highlight"] = json!(cue);
+        }
+        report
     }
 }
 
@@ -3684,5 +3789,109 @@ mod tests {
             Material::metal_srgb(0.80, 0.85, 0.92, 0.22),
             Material::metal_srgb(0.80, 0.85, 0.92, 0.22)
         );
+    }
+}
+
+#[cfg(test)]
+mod highlight_ir_tests {
+    use super::*;
+
+    fn cue() -> OccludedHighlightConfig {
+        OccludedHighlightConfig {
+            ids: vec![4, 5],
+            color: [0.1, 0.4, 0.9],
+            opacity: 0.6,
+            depth_threshold: 0.01,
+        }
+    }
+
+    #[test]
+    fn highlight_is_opt_in_inspectable_and_hashed_only_when_present() {
+        let mut frame = Frame::default();
+        let original = frame.ir_hash().unwrap();
+        assert!(
+            frame
+                .to_inspect_json(90, 75)
+                .unwrap()
+                .get("occluded_highlight")
+                .is_none()
+        );
+        let json = serde_json::to_value(&frame).unwrap();
+        assert!(json.get("occluded_highlight").is_none());
+        let old: Frame = serde_json::from_value(json).unwrap();
+        assert_eq!(old.occluded_highlight, None);
+        assert_eq!(old.ir_hash().unwrap(), original);
+        frame.occluded_highlight = Some(cue());
+        let hash = frame.ir_hash().unwrap();
+        assert_ne!(hash, original);
+        let copy: Frame = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(copy, frame);
+        assert_eq!(
+            copy.to_inspect_json(90, 75).unwrap()["occluded_highlight"],
+            serde_json::to_value(cue()).unwrap()
+        );
+        for c in [
+            OccludedHighlightConfig {
+                ids: vec![5],
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                color: [0.1, 0.5, 0.9],
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                opacity: 0.7,
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                depth_threshold: 0.0,
+                ..cue()
+            },
+        ] {
+            frame.occluded_highlight = Some(c);
+            assert_ne!(frame.ir_hash().unwrap(), hash);
+        }
+        let zero = frame.ir_hash().unwrap();
+        frame.occluded_highlight.as_mut().unwrap().depth_threshold = -0.;
+        assert_eq!(frame.ir_hash().unwrap(), zero);
+        frame.occluded_highlight = None;
+        assert_eq!(frame.ir_hash().unwrap(), original);
+    }
+
+    #[test]
+    fn highlight_rejects_invalid_values_even_on_an_empty_frame() {
+        let mut f = Frame {
+            occluded_highlight: Some(OccludedHighlightConfig {
+                ids: (0..64).collect(),
+                ..cue()
+            }),
+            ..Frame::default()
+        };
+        f.validate().unwrap();
+        for ids in [vec![], vec![2, 1, 2], (0..65).collect()] {
+            f.occluded_highlight = Some(OccludedHighlightConfig { ids, ..cue() });
+            assert_eq!(PreparedFrame::prepare(&f).err().unwrap().code, "E-RENDER");
+        }
+        assert!(serde_json::from_slice::<Frame>(&serde_json::to_vec(&f).unwrap()).is_err());
+        for n in [-0.01, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.01] {
+            for c in [
+                OccludedHighlightConfig {
+                    color: [1., n, 0.],
+                    ..cue()
+                },
+                OccludedHighlightConfig {
+                    opacity: n,
+                    ..cue()
+                },
+            ] {
+                f.occluded_highlight = Some(c);
+                assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+            }
+            f.occluded_highlight = Some(OccludedHighlightConfig {
+                depth_threshold: n,
+                ..cue()
+            });
+            assert_eq!(f.ir_hash().is_ok(), n.is_finite() && n >= 0.);
+        }
     }
 }

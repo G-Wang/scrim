@@ -186,7 +186,8 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 // ---------- Pass 1b: Main Lit PBR + 3x3 PCF Shadows ----------
 
 struct MainOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    // The selected-depth and opaque pipelines must agree at zero threshold.
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -462,6 +463,18 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
     let visibility = sum / 9.0;
     let use_shadow = in_bounds && (frame.sun_dir.w > 0.5);
     return select(1.0, visibility, use_shadow);
+}
+
+// Same coverage and vertex path as the opaque pass. There is no
+// lighting or color attachment when resolving a selected silhouette.
+@fragment
+fn fs_selected_depth(in: MainOut) {
+    let inst = instances[in.inst_idx];
+    let uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
+    let alpha = inst.albedo.w * textureSample(base_color_tex, material_sampler, uv).a;
+    if inst.pbr_ext.y >= 0.0 && alpha < inst.pbr_ext.y {
+        discard;
+    }
 }
 
 @fragment

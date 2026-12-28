@@ -27,7 +27,7 @@ const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     4 => Float32x4,
 ];
 
-fn vertex_layout_base() -> wgpu::VertexBufferLayout<'static> {
+pub(super) fn vertex_layout_base() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -35,7 +35,7 @@ fn vertex_layout_base() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-fn vertex_layout_skin() -> wgpu::VertexBufferLayout<'static> {
+pub(super) fn vertex_layout_skin() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: size_of::<SkinInfluence>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,

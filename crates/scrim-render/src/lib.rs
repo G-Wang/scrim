@@ -65,9 +65,31 @@
 //! unchanged UVs and an empty registry. When migrating exhaustive `Frame` or
 //! `Material` literals, add `..Default::default()` or spell out the new fields.
 //!
+//! # Highlight an actor behind a blocker
+//!
+//! ```
+//! use scrim_render::{Frame, OccludedHighlightConfig};
+//! let mut frame = Frame::default();
+//! frame.occluded_highlight = Some(OccludedHighlightConfig {
+//!     ids: vec![7], color: [0.9, 0.55, 0.1], opacity: 0.35, depth_threshold: 0.02,
+//! });
+//! frame.validate()?;
+//! # Ok::<(), scrim_core::Error>(())
+//! ```
+//!
+//! Selection happens after multiview isolation. Repeated IDs select every
+//! part. The nearest selected opaque or cutout surface is tinted only when
+//! an opaque blocker is closer by more than the threshold, in view metres.
+//! This preserves visible parts of the selected group. Blended surfaces do
+//! not participate in either depth test. The cue composites after post-FX.
+//! No match, zero opacity and `None` skip both passes. Depth targets and
+//! pipelines are created on demand and kept for reuse. One extra 32-bit
+//! depth target holds the selection. SDR upgrades its existing scene depth
+//! to a sampleable target on first use.
+//!
 //! # Opt-in linear HDR & post-FX (`Frame::post_fx`)
 //!
-//! By default (`PostFxConfig::hdr_pipeline == false`), the renderer executes its
+//! With post-FX and occluded highlights disabled, the renderer executes its
 //! zero-overhead single-pass path with zero extra VRAM or passes. Setting
 //! `frame.post_fx.hdr_pipeline = true` (check `Renderer::hdr_supported()`) lazily
 //! allocates a linear `Rgba16Float` scene color target and sampleable `Depth32Float`
@@ -115,9 +137,9 @@ pub use ir::{
     MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
     MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_SKIN_PALETTES,
     MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material,
-    OutlineConfig, PointLight, PostFxConfig, PreparedFrame, Primitive, ProjectedInstance,
-    SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig, SsgiConfig,
-    TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
+    OccludedHighlightConfig, OutlineConfig, PointLight, PostFxConfig, PreparedFrame, Primitive,
+    ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig,
+    SsgiConfig, TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, CapsuleCreasePair, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole,
