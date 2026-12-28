@@ -33,6 +33,16 @@ Look for `cannot allocate memory in static TLS block` while loading a driver. On
 
 Create one `Renderer` outside the capture loop and call `render` for each frame. A host that already owns a compatible device and queue can use [`Renderer::from_device`](../crates/scrim-render/src/renderer.rs) with that pair. Keep the renderer in the host or test fixture for its useful lifetime.
 
+### Parallel hardware tests crash when a thread exits
+
+If a Linux Vulkan test process exits with `SIGSEGV` and the stack includes `__nptl_deallocate_tsd`, rerun the same tests serially. Keep the hardware adapter, filters and environment unchanged. Append `--test-threads=1` after Cargo's `--`. This example runs the ignored hardware tests one at a time. Keep your original test group when comparing outcomes.
+
+```sh
+cargo test --locked -p scrim-render --lib hardware -- --ignored --test-threads=1 --nocapture
+```
+
+In [#129](https://github.com/G-Wang/scrim/issues/129), a separate three-test hardware fixture failed in 2 of 24 parallel runs and 0 of 12 serial runs on Ubuntu 20.04 (glibc 2.31, NVIDIA 535.183.01). The cause is unconfirmed. If it recurs, include the driver, loader and glibc versions, backtrace and serial result in the issue. A serial pass only checks that configuration.
+
 ## Safety & Security Guardrails
 
 - **Strict single-instance isolation:** `up` acquires an exclusive lockfile before renting and writes ONLY its own rented `instance_id` to a gitignored `0600` receipt at `.scrim-out/vast-receipt.json` (never committed, never containing API keys or tokens). `down` destroys **only** that recorded `instance_id` and polls Vast.ai (with strict JSON response validation) until the instance disappears — it will never touch any other Vast.ai instance on your account.
