@@ -967,7 +967,25 @@ impl<'a> ValidatedSdf<'a> {
         if !is_finite3(p) {
             return Err(SdfError::new("ValidatedSdf::query: point must be finite"));
         }
-        self.node.query_validated(p, 0)
+        self.node.query_validated(p, None, 0)
+    }
+
+    /// Query at `origin + offset`, keeping the displacement separate across
+    /// transforms until the query reaches a primitive. This preserves small
+    /// offsets when the point and the SDF share a large translation. The
+    /// returned witness is still a world-space point with ordinary f64
+    /// precision. Use [`Self::query`] for an already composed point.
+    pub fn query_with_offset(
+        &self,
+        origin: [f64; 3],
+        offset: [f64; 3],
+    ) -> Result<SdfQuery, SdfError> {
+        if !is_finite3(origin) || !is_finite3(offset) || !is_finite3(add3(origin, offset)) {
+            return Err(SdfError::new(
+                "ValidatedSdf::query_with_offset: origin, offset and sum must be finite",
+            ));
+        }
+        self.node.query_validated(origin, Some(offset), 0)
     }
 
     /// Evaluates both [`SdfQuery`] and the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))`
@@ -1080,14 +1098,19 @@ impl SdfNode {
         Ok(self.query(p)?.signed_distance)
     }
 
-    fn query_validated(&self, p: [f64; 3], depth: usize) -> Result<SdfQuery, SdfError> {
+    fn query_validated(
+        &self,
+        p: [f64; 3],
+        offset: Option<[f64; 3]>,
+        depth: usize,
+    ) -> Result<SdfQuery, SdfError> {
         if depth > MAX_SDF_DEPTH {
             return Err(SdfError::new(format!(
                 "SdfNode nesting depth exceeds MAX_SDF_DEPTH={MAX_SDF_DEPTH}"
             )));
         }
         match self {
-            Self::Primitive(prim) => prim.query_validated(p),
+            Self::Primitive(prim) => prim.query_validated(offset.map_or(p, |v| add3(p, v))),
             Self::Transform {
                 child,
                 rotation_xyzw,
@@ -1101,7 +1124,8 @@ impl SdfNode {
                     ));
                 }
                 let p_local = quat_rotate_inv_f64(q, shifted);
-                let local = child.query_validated(p_local, depth + 1)?;
+                let local_offset = offset.map(|v| quat_rotate_inv_f64(q, v));
+                let local = child.query_validated(p_local, local_offset, depth + 1)?;
                 let normal_world = quat_rotate_f64(q, local.normal);
                 let cp_world = add3(quat_rotate_f64(q, local.closest_point), *translation);
                 finalize_query(SdfQuery {
@@ -1112,9 +1136,9 @@ impl SdfNode {
                 })
             }
             Self::Union(children) => {
-                let mut best = children[0].query_validated(p, depth + 1)?;
+                let mut best = children[0].query_validated(p, offset, depth + 1)?;
                 for child in &children[1..] {
-                    let cand = child.query_validated(p, depth + 1)?;
+                    let cand = child.query_validated(p, offset, depth + 1)?;
                     if cand.signed_distance < best.signed_distance {
                         best = cand;
                     }
