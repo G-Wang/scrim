@@ -17,7 +17,7 @@ fn test_renderer(width: u32, height: u32) -> Renderer {
     .expect("renderer init")
 }
 
-fn host_device(
+pub(super) fn host_device(
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
@@ -75,7 +75,7 @@ pub(super) fn make_target(
     (tex, view)
 }
 
-fn readback_texture(
+pub(super) fn readback_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &wgpu::Texture,

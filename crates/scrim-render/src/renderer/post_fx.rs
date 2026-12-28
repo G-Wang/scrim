@@ -862,7 +862,11 @@ fn make_hdr_target(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn make_sampleable_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+pub(super) fn make_sampleable_depth(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scrim-hdr-depth-target"),
         size: wgpu::Extent3d {
