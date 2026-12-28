@@ -7,9 +7,9 @@ use scrim_anim::{
     Bone, BoneCapsuleSpec, CouplingMode, JointAxisKind, JointFrame, JointLimitSpec,
     LeverArmSeatConfig, LinearJointCoupling, LocalPose, MAX_ACTIVE_DOFS, MAX_COUPLING_ROWS,
     MAX_LEVER_ARM_ITERS, MAX_SMOOTH_HALF_WINDOW, ModelPose, Skeleton, SmoothingKernel, Trs,
-    WindowEdgeMode, WindowSmoothConfig, apply_couplings_q, coupling_residual_and_weight,
-    fit_capsule_from_samples, seat_chain_lever_arm_sdf, smooth_quat_window, smooth_vec3_window,
-    validate_coupling_system,
+    WindowEdgeMode, WindowSmoothConfig, apply_couplings_q, apply_q_to_pose,
+    coupling_residual_and_weight, fit_capsule_from_samples, seat_chain_lever_arm_sdf,
+    smooth_quat_window, smooth_vec3_window, validate_coupling_system,
 };
 use scrim_math::dmath;
 use scrim_math::glam::{Quat, Vec3};
@@ -1378,4 +1378,405 @@ fn pass1_adversarial_regressions_slab_narrowing_override_pad_and_180_smoothing()
         assert_eq!(a.z.to_bits(), b.z.to_bits());
         assert_eq!(a.w.to_bits(), b.w.to_bits());
     }
+}
+
+#[test]
+fn apply_q_to_pose_replays_mixed_dofs_flexion_splay_and_fails_atomically() {
+    let assert_e_anim = |res: Result<(), scrim_core::Error>, ctx: &str| {
+        let err = res.expect_err(ctx);
+        assert_eq!(err.code, "E-ANIM", "{ctx}: {err:?}");
+    };
+
+    let r_root = normalize4(quat_from_axis_angle(Vec3::Y, 0.35));
+    let r_spacer = normalize4(quat_from_axis_angle(Vec3::Z, -0.42));
+    let r_branch = normalize4(quat_from_axis_angle(Vec3::X, 0.27));
+
+    let skel = Skeleton::new(
+        "mixed_playback",
+        vec![
+            Bone {
+                name: "root".to_string(),
+                parent: None,
+                bind_local: Trs {
+                    translation: Vec3::new(0.2, 1.0, -0.1),
+                    rotation: r_root,
+                    scale: Vec3::new(1.1, 0.9, 1.05),
+                },
+            },
+            Bone {
+                name: "base_2dof".to_string(),
+                parent: Some(0),
+                bind_local: Trs {
+                    translation: Vec3::new(0.15, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(1.0, 1.2, 0.85),
+                },
+            },
+            Bone {
+                name: "untouched_spacer".to_string(),
+                parent: Some(1),
+                bind_local: Trs {
+                    translation: Vec3::new(0.12, 0.03, 0.0),
+                    rotation: r_spacer,
+                    scale: Vec3::new(0.95, 1.05, 1.0),
+                },
+            },
+            Bone {
+                name: "hinge_1dof".to_string(),
+                parent: Some(2),
+                bind_local: Trs {
+                    translation: Vec3::new(0.10, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(1.0, 0.9, 1.15),
+                },
+            },
+            Bone {
+                name: "untouched_branch".to_string(),
+                parent: Some(0),
+                bind_local: Trs {
+                    translation: Vec3::new(-0.08, 0.04, 0.06),
+                    rotation: r_branch,
+                    scale: Vec3::new(1.02, 0.98, 1.0),
+                },
+            },
+            Bone {
+                name: "thumb_3dof".to_string(),
+                parent: Some(4),
+                bind_local: Trs {
+                    translation: Vec3::new(0.09, -0.02, 0.05),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(0.88, 1.12, 0.96),
+                },
+            },
+        ],
+    )
+    .expect("valid 6-bone mixed skeleton");
+
+    // Non-consecutive constrained bone indices: 1 (2-DOF Condyloid2), 3 (1-DOF Hinge1),
+    // 5 (3-DOF SphericalSwingTwist3) => 6 total active DOFs.
+    let spec_base = JointLimitSpec {
+        bone_idx: 1,
+        frame: default_frame(),
+        neutral_offset: normalize4(quat_from_axis_angle(Vec3::X, 0.15)),
+        kind: JointAxisKind::Condyloid2 {
+            abd_narrow_k: 0.75,
+            abd_neutral_flex_rad: 0.0,
+        },
+        primary_rad: [-0.2, 1.6],
+        secondary_rad: [-0.6, 0.6],
+        preferred_rad: [0.0, 0.0, 0.0],
+    };
+    let spec_hinge = JointLimitSpec {
+        bone_idx: 3,
+        frame: default_frame(),
+        neutral_offset: Quat::IDENTITY,
+        kind: JointAxisKind::Hinge1,
+        primary_rad: [0.0, 1.8],
+        secondary_rad: [0.0, 0.0],
+        preferred_rad: [0.0, 0.0, 0.0],
+    };
+    let spec_thumb = JointLimitSpec {
+        bone_idx: 5,
+        frame: rotated_frame(quat_from_axis_angle(Vec3::Z, 0.25)),
+        neutral_offset: normalize4(quat_from_axis_angle(Vec3::Y, -0.2)),
+        kind: JointAxisKind::SphericalSwingTwist3 {
+            twist_rad: [-0.7, 0.7],
+            abd_narrow_k: 0.5,
+            abd_neutral_flex_rad: 0.0,
+        },
+        primary_rad: [-0.4, 1.2],
+        secondary_rad: [-0.5, 0.5],
+        preferred_rad: [0.0, 0.0, 0.0],
+    };
+    let specs = [spec_base, spec_hinge, spec_thumb];
+
+    // Blend two poses: pose A has deep flexion with zero splay, pose B has extended fingers
+    // with wide splay. Their blend lands at high flexion + wide splay, which MUST be narrowed
+    // by Condyloid2's flexion-dependent splay limit.
+    let q_a = [1.5_f32, 0.0, 1.4, 1.0, 0.0, 0.3];
+    let q_b = [0.9_f32, 0.6, 0.2, 0.8, 0.5, 0.9]; // note q_b[5]=0.9 exceeds twist max 0.7
+    let alpha = 0.6_f32;
+    let mut q_blended = [0.0_f32; 6];
+    for i in 0..6 {
+        q_blended[i] = q_a[i] * (1.0 - alpha) + q_b[i] * alpha;
+    }
+    // Over-splay the blended secondary coordinate to prove flexion-dependent narrowing engages.
+    q_blended[1] = 0.55;
+
+    let mut q_expected = q_blended;
+    apply_couplings_q(&specs, &[], skel.bone_count(), &mut q_expected)
+        .expect("empty-coupling projection");
+    // At flex ~1.14 / 1.6 with k=0.75, narrowed max splay is ~0.6 * (1 - 0.75 * 1.14/1.6) ~ 0.28 < 0.55.
+    assert!(
+        q_expected[1] < 0.35 && q_expected[1] > 0.15,
+        "flexion-dependent splay narrowing must engage: q_expected={q_expected:?}"
+    );
+
+    let initial_local = skel.bind_local_pose();
+    let mut local_pose = initial_local.clone();
+    let mut model_pose = ModelPose::default();
+    let mut q_live = q_blended;
+
+    apply_q_to_pose(
+        &skel,
+        &specs,
+        &[],
+        &mut q_live,
+        &mut local_pose,
+        &mut model_pose,
+    )
+    .expect("apply_q_to_pose with empty couplings");
+
+    // 1. Projected coordinates match apply_couplings_q(..., &[], ...) bit-for-bit.
+    for i in 0..6 {
+        assert_eq!(q_live[i].to_bits(), q_expected[i].to_bits());
+    }
+
+    // 2. Controlled bone rotations match individual specs; untouched bones & all translations/scales survive bit-for-bit.
+    let expected_r1 = spec_base.eval_local_rotation([q_live[0], q_live[1], 0.0]);
+    let expected_r3 = spec_hinge.eval_local_rotation([q_live[2], 0.0, 0.0]);
+    let expected_r5 = spec_thumb.eval_local_rotation([q_live[3], q_live[4], q_live[5]]);
+    assert_eq!(local_pose.bones[1].rotation, expected_r1);
+    assert_eq!(local_pose.bones[3].rotation, expected_r3);
+    assert_eq!(local_pose.bones[5].rotation, expected_r5);
+
+    for untouched in [0_usize, 2, 4] {
+        assert_eq!(local_pose.bones[untouched], initial_local.bones[untouched]);
+    }
+    for i in 0..skel.bone_count() {
+        assert_eq!(
+            local_pose.bones[i].translation,
+            initial_local.bones[i].translation
+        );
+        assert_eq!(local_pose.bones[i].scale, initial_local.bones[i].scale);
+    }
+
+    // 3. ModelPose matches independent Skeleton::eval_model_pose bit-for-bit.
+    let mut expected_model = ModelPose::default();
+    skel.eval_model_pose(&local_pose, &mut expected_model);
+    assert_eq!(model_pose, expected_model);
+
+    // 4. Non-empty LinearJointCoupling (bone 3 hinge tracks 0.8 * bone 1 flexion).
+    let couplings = [LinearJointCoupling {
+        dst: (3, 0),
+        bias_rad: 0.0,
+        terms: vec![((1, 0), 0.8)],
+        weight: 1.0,
+        mode: CouplingMode::Hard,
+    }];
+    let mut q_coupled = q_blended;
+    let mut local_coupled = initial_local.clone();
+    let mut model_coupled = ModelPose::default();
+    apply_q_to_pose(
+        &skel,
+        &specs,
+        &couplings,
+        &mut q_coupled,
+        &mut local_coupled,
+        &mut model_coupled,
+    )
+    .expect("apply_q_to_pose with hard coupling");
+    assert!((q_coupled[2] - 0.8 * q_coupled[0]).abs() < 1e-6);
+    assert_eq!(
+        local_coupled.bones[3].rotation,
+        spec_hinge.eval_local_rotation([q_coupled[2], 0.0, 0.0])
+    );
+
+    // 5. Empty specs/q succeeds cleanly and evaluates FK.
+    let mut empty_q: [f32; 0] = [];
+    let mut local_empty = initial_local.clone();
+    let mut model_empty = ModelPose::default();
+    apply_q_to_pose(
+        &skel,
+        &[],
+        &[],
+        &mut empty_q,
+        &mut local_empty,
+        &mut model_empty,
+    )
+    .expect("empty specs");
+    assert_eq!(local_empty, initial_local);
+    let mut expected_bind_model = ModelPose::default();
+    skel.eval_model_pose(&initial_local, &mut expected_bind_model);
+    assert_eq!(model_empty, expected_bind_model);
+
+    // 5b. Non-monotonic unique spec order ([5, 1, 3]) produces bit-identical local & model poses.
+    let specs_reordered = [spec_thumb, spec_base, spec_hinge];
+    let mut q_reordered = [
+        q_blended[3],
+        q_blended[4],
+        q_blended[5],
+        q_blended[0],
+        q_blended[1],
+        q_blended[2],
+    ];
+    let mut local_reordered = initial_local.clone();
+    let mut model_reordered = ModelPose::default();
+    apply_q_to_pose(
+        &skel,
+        &specs_reordered,
+        &[],
+        &mut q_reordered,
+        &mut local_reordered,
+        &mut model_reordered,
+    )
+    .expect("non-monotonic specs");
+    assert_eq!(local_reordered, local_pose);
+    assert_eq!(model_reordered, model_pose);
+
+    // 6. Strict atomicity on every malformed input: q, local_pose, and model_pose stay unchanged.
+    let saved_local = local_pose.clone();
+    let saved_model = model_pose.clone();
+
+    // (a) Wrong q length (short & long)
+    let mut q_short = [0.1_f32; 5];
+    let q_short_orig = q_short;
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs,
+            &[],
+            &mut q_short,
+            &mut local_pose,
+            &mut model_pose,
+        ),
+        "short q",
+    );
+    assert_eq!(q_short, q_short_orig);
+    assert_eq!(local_pose, saved_local);
+    assert_eq!(model_pose, saved_model);
+
+    let mut q_long = [0.1_f32; 7];
+    let q_long_orig = q_long;
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs,
+            &[],
+            &mut q_long,
+            &mut local_pose,
+            &mut model_pose,
+        ),
+        "long q",
+    );
+    assert_eq!(q_long, q_long_orig);
+    assert_eq!(local_pose, saved_local);
+    assert_eq!(model_pose, saved_model);
+
+    // (b) Non-finite q (NaN and +inf)
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut q_bad = [0.2_f32; 6];
+        q_bad[4] = bad_val;
+        assert_e_anim(
+            apply_q_to_pose(
+                &skel,
+                &specs,
+                &[],
+                &mut q_bad,
+                &mut local_pose,
+                &mut model_pose,
+            ),
+            "non-finite q",
+        );
+        assert_eq!(q_bad[0], 0.2_f32);
+        assert_eq!(q_bad[4].to_bits(), bad_val.to_bits());
+        assert_eq!(local_pose, saved_local);
+        assert_eq!(model_pose, saved_model);
+    }
+
+    // (c) Out-of-bounds bone index & duplicate bone index
+    let mut specs_oob = specs;
+    specs_oob[2].bone_idx = 99;
+    let mut q_ok = [0.2_f32; 6];
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs_oob,
+            &[],
+            &mut q_ok,
+            &mut local_pose,
+            &mut model_pose,
+        ),
+        "oob bone_idx",
+    );
+    assert_eq!(q_ok, [0.2_f32; 6]);
+    assert_eq!(local_pose, saved_local);
+    assert_eq!(model_pose, saved_model);
+
+    let specs_dup = [spec_base, spec_base];
+    let mut q_dup = [0.2_f32; 4];
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs_dup,
+            &[],
+            &mut q_dup,
+            &mut local_pose,
+            &mut model_pose,
+        ),
+        "duplicate bone_idx",
+    );
+    assert_eq!(q_dup, [0.2_f32; 4]);
+    assert_eq!(local_pose, saved_local);
+    assert_eq!(model_pose, saved_model);
+
+    // (d) Mismatched local_pose length & non-finite bone transform in local_pose
+    let mut short_local = LocalPose {
+        bones: initial_local.bones[..3].to_vec(),
+    };
+    let short_local_orig = short_local.clone();
+    let mut q_mut = [0.9_f32; 6]; // intentionally out-of-range for splay so mutation would be visible
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs,
+            &[],
+            &mut q_mut,
+            &mut short_local,
+            &mut model_pose,
+        ),
+        "short local_pose",
+    );
+    assert_eq!(q_mut, [0.9_f32; 6]);
+    assert_eq!(short_local, short_local_orig);
+    assert_eq!(model_pose, saved_model);
+
+    let mut nan_local = initial_local.clone();
+    nan_local.bones[2].translation.x = f32::NAN;
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs,
+            &[],
+            &mut q_mut,
+            &mut nan_local,
+            &mut model_pose,
+        ),
+        "NaN local_pose",
+    );
+    assert_eq!(q_mut, [0.9_f32; 6]);
+    assert_eq!(model_pose, saved_model);
+
+    // (e) Invalid coupling referencing inactive bone 2
+    let bad_coupling = [LinearJointCoupling {
+        dst: (2, 0),
+        bias_rad: 0.0,
+        terms: vec![((1, 0), 0.5)],
+        weight: 1.0,
+        mode: CouplingMode::Hard,
+    }];
+    assert_e_anim(
+        apply_q_to_pose(
+            &skel,
+            &specs,
+            &bad_coupling,
+            &mut q_mut,
+            &mut local_pose,
+            &mut model_pose,
+        ),
+        "inactive coupling dst",
+    );
+    assert_eq!(q_mut, [0.9_f32; 6]);
+    assert_eq!(local_pose, saved_local);
+    assert_eq!(model_pose, saved_model);
 }

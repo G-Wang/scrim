@@ -442,19 +442,9 @@ fn sync_pose_from_q(
     model_pose: &mut ModelPose,
     clamp: bool,
 ) {
-    let mut offset = 0usize;
-    for spec in specs {
-        let n = spec.dof_count() as usize;
-        let mut local = [0.0_f32; 3];
-        local[..n].copy_from_slice(&q[offset..offset + n]);
-        let used = if clamp { spec.clamp_q(local) } else { local };
-        if clamp {
-            q[offset..offset + n].copy_from_slice(&used[..n]);
-        }
-        local_pose.bones[spec.bone_idx as usize].rotation = spec.eval_local_rotation(used);
-        offset += n;
-    }
-    skeleton.eval_model_pose(local_pose, model_pose);
+    super::constraints::write_q_to_pose_unchecked(
+        skeleton, specs, q, local_pose, model_pose, clamp,
+    );
 }
 
 fn measure_bone_lengths(skeleton: &Skeleton, model: &ModelPose) -> Vec<f64> {

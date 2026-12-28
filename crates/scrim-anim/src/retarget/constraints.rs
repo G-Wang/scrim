@@ -23,7 +23,9 @@ use scrim_math::spatial::{
 
 use crate::angle_qa::JointFrame;
 use crate::anim_err;
-use crate::skeleton::{quat_conjugate, vec3_cross, vec3_dot, vec3_len};
+use crate::skeleton::{
+    LocalPose, ModelPose, Skeleton, quat_conjugate, vec3_cross, vec3_dot, vec3_len,
+};
 use crate::types::{canon_f32, canon_quat};
 
 /// Maximum total active DOFs in a single coupled constraint island.
@@ -1047,6 +1049,16 @@ pub fn validate_coupling_system(
 /// Applies joint limit clamping and linear couplings to flat generalized coordinates `q`
 /// via 4 fixed deterministic Gauss–Seidel passes (re-clamping to joint limits after each pass).
 ///
+/// Passing an empty `couplings` slice (`&[]`) is explicitly supported and performs pure
+/// per-joint limit projection across the packed variable-width coordinate slice — including
+/// flexion-dependent secondary abduction narrowing (`JointAxisKind::Condyloid2`) and convex
+/// `Box ∩ Slab` projection (`JointAxisKind::ObliqueSaddle2`) — without cross-joint couplings.
+/// Note that [`CouplingMode::UnilateralContactOverride`] rows have no pad-engagement input
+/// here and are therefore enforced as unblocked [`CouplingMode::UnilateralAtLeast`].
+///
+/// To also unpack projected `q` directly into bone rotations and forward kinematics without
+/// running IK or contact fitting, see [`apply_q_to_pose`].
+///
 /// Atomic on error: if validation fails, `q` is not modified.
 pub fn apply_couplings_q(
     specs: &[JointLimitSpec],
@@ -1112,6 +1124,73 @@ pub fn apply_couplings_q(
     }
 
     q.copy_from_slice(&work);
+    Ok(())
+}
+
+/// Shared internal helper writing pre-validated packed joint coordinates `q` into
+/// `local_pose` bone rotations (preserving untouched bones and all translations/scales)
+/// and updating `model_pose` via forward kinematics.
+pub(crate) fn write_q_to_pose_unchecked(
+    skeleton: &Skeleton,
+    specs: &[JointLimitSpec],
+    q: &mut [f32],
+    local_pose: &mut LocalPose,
+    model_pose: &mut ModelPose,
+    clamp: bool,
+) {
+    let mut offset = 0usize;
+    for spec in specs {
+        let n = spec.dof_count() as usize;
+        let mut local = [0.0_f32; 3];
+        local[..n].copy_from_slice(&q[offset..offset + n]);
+        let used = if clamp { spec.clamp_q(local) } else { local };
+        if clamp {
+            q[offset..offset + n].copy_from_slice(&used[..n]);
+        }
+        local_pose.bones[spec.bone_idx as usize].rotation = spec.eval_local_rotation(used);
+        offset += n;
+    }
+    skeleton.eval_model_pose(local_pose, model_pose);
+}
+
+/// Projects a packed generalized-coordinate slice `q` through joint limits and optional
+/// linear couplings, writes the resulting bone rotations into `local_pose`, and evaluates
+/// forward kinematics into `model_pose` without running IK or contact fitting.
+///
+/// Designed for deterministic playback of recorded or blended motor trajectories:
+/// - Pass `couplings = &[]` (same empty-coupling projection mode supported by
+///   [`apply_couplings_q`]) when only per-joint bounds (including flexion-dependent
+///   `Condyloid2` splay narrowing and `ObliqueSaddle2` slabs) are needed.
+/// - Non-empty `couplings` follow [`apply_couplings_q`] semantics (including treating
+///   [`CouplingMode::UnilateralContactOverride`] as unblocked
+///   [`CouplingMode::UnilateralAtLeast`] when no pad-engagement state is supplied).
+/// - Untouched bones keep their exact existing `local_pose` [`crate::Trs`], and **all**
+///   bone translations and scales (including non-uniform positive scales) are preserved.
+/// - **Strictly atomic on error:** validates `local_pose` length/transforms, `specs`,
+///   `couplings`, `q.len()`, and finiteness before mutating `q`, `local_pose`, or
+///   `model_pose`.
+pub fn apply_q_to_pose(
+    skeleton: &Skeleton,
+    specs: &[JointLimitSpec],
+    couplings: &[LinearJointCoupling],
+    q: &mut [f32],
+    local_pose: &mut LocalPose,
+    model_pose: &mut ModelPose,
+) -> Result<(), Error> {
+    let bone_count = skeleton.bone_count();
+    if local_pose.bones.len() != bone_count {
+        return Err(anim_err(format!(
+            "apply_q_to_pose: local_pose has {} bones, skeleton has {bone_count}",
+            local_pose.bones.len()
+        )));
+    }
+    for (idx, trs) in local_pose.bones.iter().enumerate() {
+        let _ = trs.validated(&format!("apply_q_to_pose local_pose.bones[{idx}]"))?;
+    }
+
+    // Atomically validates specs, couplings, q.len(), and finiteness before mutating q.
+    apply_couplings_q(specs, couplings, bone_count, q)?;
+    write_q_to_pose_unchecked(skeleton, specs, q, local_pose, model_pose, false);
     Ok(())
 }
 
