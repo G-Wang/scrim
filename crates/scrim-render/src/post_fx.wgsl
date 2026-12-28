@@ -678,28 +678,21 @@ fn ssgi_accum_kept_tap(
     return compressed * kw;
 }
 
-// Pass 2d: Optional half-resolution 12-tap IGN-rotated golden-angle SSGI gather with
-// zero-spill SSA upper-20% continuous trimming and an exact flat-surface fast path.
-// Preserves Issue #137 smooth monotonic close-up penumbras and Issue #105 isolated HDR
-// glint suppression while eliminating thread-local array spills and 3/4 of gather pixels.
-@fragment
-fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
-    let dims_f = vec2<f32>(dims);
-    let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
-    // Map each half-res output texel to its representative full-res pixel `hcoord * 2`.
-    let hcoord = max(vec2<i32>(in.clip_pos.xy), vec2<i32>(0));
-    let coord = min(hcoord * 2, max_coord);
-
-    let d_center = textureLoad(scene_depth_tex, coord, 0);
-    if d_center >= 1.0 {
-        return vec4<f32>(0.0);
-    }
-
+// Shared 12-tap IGN-rotated golden-angle SSGI gather with zero-spill SSA upper-20%
+// continuous trimming and an exact flat-surface fast path. Called at half-res in
+// `fs_ssgi_gather` and as an inline fallback in `fs_composite_ssgi` only for orphan
+// full-res pixels (e.g. 1 px odd-column/row silhouettes) whose bilateral support drops to zero.
+fn eval_ssgi_at(
+    coord: vec2<i32>,
+    hash_coord: vec2<i32>,
+    dims_f: vec2<f32>,
+    max_coord: vec2<i32>,
+    d_center: f32,
+    near: f32,
+    far: f32,
+) -> vec3<f32> {
     const TWO_PI: f32 = 6.2831853;
 
-    let near = post.params0.y;
-    let far = post.params0.z;
     let radius_px = post.ssgi_params.x;
     let intensity = post.ssgi_params.y;
     let inv_falloff = 1.0 / max(post.ssgi_params.z, 1e-4);
@@ -707,8 +700,8 @@ fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
     let center_pos = view_pos_from_depth(coord, d_center, dims_f, near, far);
     let n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
 
-    // Deterministic stateless interleaved gradient noise rotation per half-res pixel (zero flicker).
-    let rot = fract(52.9829189 * fract(dot(vec2<f32>(hcoord), vec2<f32>(0.06711056, 0.00583715)))) * TWO_PI;
+    // Deterministic stateless interleaved gradient noise rotation (zero flicker).
+    let rot = fract(52.9829189 * fract(dot(vec2<f32>(hash_coord), vec2<f32>(0.06711056, 0.00583715)))) * TWO_PI;
     let cs = vec2<f32>(cos(rot), sin(rot));
 
     // Unrolled 12-tap gather storing weights and peak magnitudes strictly in 6 SSA vec4 registers
@@ -787,14 +780,13 @@ fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
     let ones4 = vec4<f32>(1.0);
     let w_sum = dot(ws0, ones4) + dot(ws1, ones4) + dot(ws2, ones4);
     if w_sum <= 1e-4 || hi <= 1e-6 {
-        return vec4<f32>(0.0);
+        return vec3<f32>(0.0);
     }
 
     // Exact uniform-neighborhood fast path: when all valid taps share nearly identical
     // magnitude, trimming 20% leaves the weighted mean unchanged, skipping bisection & re-fetch.
     if (hi - lo_mag) <= max(hi * 0.02, 1e-4) {
-        let ssgi_flat = sanitize_hdr((flat_bounce / max(w_sum, 1.0)) * intensity);
-        return vec4<f32>(ssgi_flat, 1.0);
+        return sanitize_hdr((flat_bounce / max(w_sum, 1.0)) * intensity);
     }
 
     // Non-uniform contour / glint neighborhood: 8-step branchless vec4 SSA bisection
@@ -849,12 +841,43 @@ fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
     bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_11, kw2.w);
 
     let denom = select(keep_w, max(keep_w, 1.0 - SSGI_TRIM_ALPHA), w_sum < 1.0);
-    let ssgi_rgb = sanitize_hdr((bounce / max(denom, 1e-4)) * intensity);
+    return sanitize_hdr((bounce / max(denom, 1e-4)) * intensity);
+}
+
+// Pass 2d: Optional half-resolution SSGI gather evaluating representatives at `(2x, 2y)`.
+@fragment
+fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
+    let dims_f = vec2<f32>(dims);
+    let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
+    // Map each half-res output texel to its representative full-res pixel `hcoord * 2`.
+    let hcoord = max(vec2<i32>(in.clip_pos.xy), vec2<i32>(0));
+    let coord = min(hcoord * 2, max_coord);
+
+    let d_center = textureLoad(scene_depth_tex, coord, 0);
+    if d_center >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+
+    let near = post.params0.y;
+    let far = post.params0.z;
+    let ssgi_rgb = eval_ssgi_at(coord, hcoord, dims_f, max_coord, d_center, near, far);
     return vec4<f32>(ssgi_rgb, 1.0);
 }
 
-@fragment
-fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
+struct CompositePre {
+    hdr: vec3<f32>,
+    bloom_sample: vec3<f32>,
+    coord: vec2<i32>,
+    dims_f: vec2<f32>,
+    max_coord: vec2<i32>,
+    d_center: f32,
+    view_z: f32,
+    ao_factor: f32,
+    blur_r: f32,
+};
+
+fn composite_pre(in: FullscreenOut) -> CompositePre {
     let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
     let dims_f = vec2<f32>(dims);
     let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
@@ -871,7 +894,6 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let view_z = linear_depth(d_center, near, far);
 
     let want_ao = post.tint_key.w > 0.5 && post.ao_params.w > 0.0 && d_center < 1.0;
-    let want_ssgi = post.ssgi_params.w > 0.5 && post.ssgi_params.y > 0.0 && d_center < 1.0;
 
     var center_pos = vec4<f32>(0.0);
     var n_est = -post.cam_fwd.xyz;
@@ -1004,62 +1026,29 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         hdr = sanitize_hdr(hdr * ao_factor);
     }
 
-    // Optional continuous subpixel R=2.0 depth-bilateral tent upsample of half-res Pass 2d SSGI
-    // gather (`textureLoad`-only; aligns exactly to Pass 2d's representative pixel `hcoord * 2`
-    // so even/odd pixels have zero staircase and zero spatial shift while preserving silhouettes).
-    var ssgi_add = vec3<f32>(0.0);
-    if want_ssgi {
-        let half_dims = vec2<i32>(textureDimensions(ssgi_tex, 0));
-        let fx = 0.5 * f32(coord.x);
-        let fy = 0.5 * f32(coord.y);
-        let cx0 = coord.x >> 1u;
-        let cy0 = coord.y >> 1u;
-        var acc = vec3<f32>(0.0);
-        var w_sum = 0.0;
-        for (var dy: i32 = -1; dy <= 2; dy = dy + 1) {
-            let hy = cy0 + dy;
-            if hy < 0 || hy >= half_dims.y {
-                continue;
-            }
-            let wy = max(0.0, 2.0 - abs(fy - f32(hy)));
-            if wy <= 0.0 {
-                continue;
-            }
-            let rep_y = min(hy * 2, max_coord.y);
-            for (var dx: i32 = -1; dx <= 2; dx = dx + 1) {
-                let hx = cx0 + dx;
-                if hx < 0 || hx >= half_dims.x {
-                    continue;
-                }
-                let wx = max(0.0, 2.0 - abs(fx - f32(hx)));
-                if wx <= 0.0 {
-                    continue;
-                }
-                let d_coord = vec2<i32>(min(hx * 2, max_coord.x), rep_y);
-                let ds = textureLoad(scene_depth_tex, d_coord, 0);
-                if ds >= 1.0 {
-                    continue;
-                }
-                let zs = linear_depth(ds, near, far);
-                let rel_dz = abs(zs - view_z) / max(min(zs, view_z), near);
-                let dw = 1.0 - smoothstep(0.02, 0.15, rel_dz);
-                let w = wx * wy * dw;
-                if w > 0.0 {
-                    let s = sanitize_hdr(textureLoad(ssgi_tex, vec2<i32>(hx, hy), 0).rgb);
-                    acc = acc + s * w;
-                    w_sum = w_sum + w;
-                }
-            }
-        }
-        if w_sum > 1e-4 {
-            ssgi_add = sanitize_hdr(acc / w_sum);
-            hdr = sanitize_hdr(hdr + ssgi_add);
-        }
-    }
+    return CompositePre(hdr, bloom_sample, coord, dims_f, max_coord, d_center, view_z, ao_factor, blur_r);
+}
+
+fn composite_post(
+    in: FullscreenOut,
+    pre: CompositePre,
+    hdr_in: vec3<f32>,
+    ssgi_add: vec3<f32>,
+) -> vec4<f32> {
+    let near = post.params0.y;
+    let far = post.params0.z;
+    let coord = pre.coord;
+    let dims_f = pre.dims_f;
+    let max_coord = pre.max_coord;
+    let d_center = pre.d_center;
+    let view_z = pre.view_z;
+    let ao_factor = pre.ao_factor;
+    let blur_r = pre.blur_r;
+    var hdr = hdr_in;
 
     var bloom_add = vec3<f32>(0.0);
     if post.flags.y > 0.5 {
-        bloom_add = sanitize_hdr(bloom_sample * post.params1.z);
+        bloom_add = sanitize_hdr(pre.bloom_sample * post.params1.z);
         hdr = sanitize_hdr(hdr + bloom_add);
     }
 
@@ -1150,4 +1139,85 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(encode_target(ldr), 1.0);
+}
+
+// Pass 3 (SSGI disabled): zero SSGI call-graph or register overhead on non-SSGI HDR frames.
+@fragment
+fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let pre = composite_pre(in);
+    return composite_post(in, pre, pre.hdr, vec3<f32>(0.0));
+}
+
+// Pass 3 (SSGI active): continuous subpixel R=2.0 depth-bilateral tent upsample of half-res
+// Pass 2d SSGI gather, with an exact inline full-res fallback (`eval_ssgi_at`) when all
+// surrounding even-coordinate representatives are depth-rejected (e.g. 1 px odd-column/row
+// silhouettes, Issue #160).
+@fragment
+fn fs_composite_ssgi(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let pre = composite_pre(in);
+    let near = post.params0.y;
+    let far = post.params0.z;
+    var hdr = pre.hdr;
+    var ssgi_add = vec3<f32>(0.0);
+
+    if post.ssgi_params.w > 0.5 && post.ssgi_params.y > 0.0 && pre.d_center < 1.0 {
+        let half_dims = vec2<i32>(textureDimensions(ssgi_tex, 0));
+        let fx = 0.5 * f32(pre.coord.x);
+        let fy = 0.5 * f32(pre.coord.y);
+        let cx0 = pre.coord.x >> 1u;
+        let cy0 = pre.coord.y >> 1u;
+        var acc = vec3<f32>(0.0);
+        var w_sum = 0.0;
+        for (var dy: i32 = -1; dy <= 2; dy = dy + 1) {
+            let hy = cy0 + dy;
+            if hy < 0 || hy >= half_dims.y {
+                continue;
+            }
+            let wy = max(0.0, 2.0 - abs(fy - f32(hy)));
+            if wy <= 0.0 {
+                continue;
+            }
+            let rep_y = min(hy * 2, pre.max_coord.y);
+            for (var dx: i32 = -1; dx <= 2; dx = dx + 1) {
+                let hx = cx0 + dx;
+                if hx < 0 || hx >= half_dims.x {
+                    continue;
+                }
+                let wx = max(0.0, 2.0 - abs(fx - f32(hx)));
+                if wx <= 0.0 {
+                    continue;
+                }
+                let d_coord = vec2<i32>(min(hx * 2, pre.max_coord.x), rep_y);
+                let ds = textureLoad(scene_depth_tex, d_coord, 0);
+                if ds >= 1.0 {
+                    continue;
+                }
+                let zs = linear_depth(ds, near, far);
+                let rel_dz = abs(zs - pre.view_z) / max(min(zs, pre.view_z), near);
+                let dw = 1.0 - smoothstep(0.02, 0.15, rel_dz);
+                let w = wx * wy * dw;
+                if w > 0.0 {
+                    let s = sanitize_hdr(textureLoad(ssgi_tex, vec2<i32>(hx, hy), 0).rgb);
+                    acc = acc + s * w;
+                    w_sum = w_sum + w;
+                }
+            }
+        }
+        if w_sum > 1e-4 {
+            ssgi_add = sanitize_hdr(acc / w_sum);
+        } else {
+            ssgi_add = eval_ssgi_at(
+                pre.coord,
+                pre.coord,
+                pre.dims_f,
+                pre.max_coord,
+                pre.d_center,
+                near,
+                far,
+            );
+        }
+        hdr = sanitize_hdr(hdr + ssgi_add);
+    }
+
+    return composite_post(in, pre, hdr, ssgi_add);
 }

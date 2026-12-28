@@ -1518,6 +1518,164 @@ fn ssgi_halfres_handles_odd_and_tiny_viewports_sky_and_flat_fast_path() {
 }
 
 #[test]
+fn ssgi_halfres_one_pixel_bar_is_phase_stable_across_depths_and_orientations() {
+    // Issue #160 regression: a fully covered 1 px foreground bar shifted across 4 adjacent
+    // even/odd pixel phases must stay phase-stable (no 177-level flash when odd columns/rows
+    // have zero depth-compatible half-res representatives) at both z=0.08/0.12 (rel_dz > 0.15)
+    // and z=0.03 (rel_dz < 0.15), for both vertical (column) and transposed horizontal (row) bars.
+    let (w, h) = (320u32, 180u32);
+    let mut r = test_renderer(w, h);
+    let half_tan = dmath::tan(20.0_f32.to_radians());
+
+    let median_u8 = |vals: &mut [u8]| -> u8 {
+        vals.sort_unstable();
+        vals[vals.len() / 2]
+    };
+
+    for (transposed, z_bar) in [
+        (false, 0.08_f32),
+        (false, 0.12),
+        (false, 0.21),
+        (false, 0.03),
+        (true, 0.08),
+        (true, 0.03),
+    ] {
+        let pitch = (0.55 - 0.001 - z_bar) * half_tan / (h as f32 * 0.5);
+        let mut off_medians = [0u8; 4];
+        let mut on_medians = [0u8; 4];
+
+        for phase in 0..4usize {
+            let center_offset = (phase as f32 + 0.5) * pitch;
+            let (bar_prim, bar_pos, back_pos) = if !transposed {
+                (
+                    Primitive::cube(pitch * 0.5, 1.0, 0.001),
+                    Vec3::new(center_offset, 0.0, z_bar),
+                    Vec3::new(-0.06, 0.0, 0.0),
+                )
+            } else {
+                // Transposed horizontal 1 px bar moving downward (+row = -Y in world space).
+                (
+                    Primitive::cube(1.0, pitch * 0.5, 0.001),
+                    Vec3::new(0.0, -center_offset, z_bar),
+                    Vec3::new(0.0, 0.06, 0.0),
+                )
+            };
+
+            let mut frame = Frame {
+                camera: Camera {
+                    eye: Vec3::Z * 0.55,
+                    target: Vec3::ZERO,
+                    up: Vec3::Y,
+                    fov_y_deg: 40.0,
+                    near: 0.01,
+                    far: 100.0,
+                },
+                sun: DirectionalLight {
+                    intensity: 0.0,
+                    ..DirectionalLight::default()
+                },
+                environment: Environment {
+                    fog_density: 0.0,
+                    ambient_intensity: 0.0,
+                    ..Environment::default()
+                },
+                post_fx: PostFxConfig {
+                    hdr_pipeline: true,
+                    tonemap: TonemapMode::AgX,
+                    ssgi: SsgiConfig {
+                        enabled: false,
+                        radius_px: 28.0,
+                        intensity: 0.73,
+                        depth_falloff: 1.9,
+                    },
+                    ..PostFxConfig::default()
+                },
+                instances: vec![
+                    Instance::new(
+                        1,
+                        "back",
+                        Primitive::cube(1.0, 1.0, 0.001),
+                        back_pos,
+                        Material {
+                            emissive: [1.0, 1.0, 1.0],
+                            ..Material::default()
+                        },
+                    )
+                    .with_cast_shadow(false),
+                    Instance::new(
+                        2,
+                        "bar",
+                        bar_prim,
+                        bar_pos,
+                        Material {
+                            emissive: [0.004, 0.004, 0.004],
+                            ..Material::default()
+                        },
+                    )
+                    .with_cast_shadow(false),
+                ],
+                ..Frame::default()
+            };
+
+            let img_off = r.render(&frame).unwrap();
+            frame.post_fx.ssgi.enabled = true;
+            let img_on = r.render(&frame).unwrap();
+
+            if !transposed {
+                let target_x = w / 2 + phase as u32;
+                let probe_y = h / 2;
+                let dark_cols: Vec<u32> = ((w / 2 - 12)..(w / 2 + 16))
+                    .filter(|&x| img_off.pixel(x, probe_y).unwrap()[0] < 32)
+                    .collect();
+                assert_eq!(
+                    dark_cols,
+                    vec![target_x],
+                    "z={z_bar} phase={phase} off render must have exact 1 px dark bar at x={target_x}, got {dark_cols:?}"
+                );
+                let mut off_col: Vec<u8> = (45..135)
+                    .map(|y| img_off.pixel(target_x, y).unwrap()[0])
+                    .collect();
+                let mut on_col: Vec<u8> = (45..135)
+                    .map(|y| img_on.pixel(target_x, y).unwrap()[0])
+                    .collect();
+                off_medians[phase] = median_u8(&mut off_col);
+                on_medians[phase] = median_u8(&mut on_col);
+            } else {
+                let target_y = h / 2 + phase as u32;
+                let probe_x = w / 2;
+                let dark_rows: Vec<u32> = ((h / 2 - 12)..(h / 2 + 16))
+                    .filter(|&y| img_off.pixel(probe_x, y).unwrap()[0] < 32)
+                    .collect();
+                assert_eq!(
+                    dark_rows,
+                    vec![target_y],
+                    "transposed z={z_bar} phase={phase} off render must have exact 1 px dark bar at y={target_y}, got {dark_rows:?}"
+                );
+                let mut off_row: Vec<u8> = (80..240)
+                    .map(|x| img_off.pixel(x, target_y).unwrap()[0])
+                    .collect();
+                let mut on_row: Vec<u8> = (80..240)
+                    .map(|x| img_on.pixel(x, target_y).unwrap()[0])
+                    .collect();
+                off_medians[phase] = median_u8(&mut off_row);
+                on_medians[phase] = median_u8(&mut on_row);
+            }
+        }
+
+        let min_on = *on_medians.iter().min().unwrap();
+        let max_on = *on_medians.iter().max().unwrap();
+        assert!(
+            off_medians.iter().all(|&v| v <= 10),
+            "transposed={transposed} z={z_bar}: expected dark off bar, got {off_medians:?}"
+        );
+        assert!(
+            min_on >= 150 && max_on - min_on <= 4,
+            "transposed={transposed} z={z_bar}: 1 px bar flashed across phases: on={on_medians:?} (off={off_medians:?})"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires a hardware GPU"]
 fn ssgi_gather_hardware_timing_probe() {
     // Issue #148 hardware benchmark probe: runs alternating off/on/on/off blocks with

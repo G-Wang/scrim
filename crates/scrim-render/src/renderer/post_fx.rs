@@ -145,6 +145,7 @@ pub(super) struct HdrState {
     bloom_upsample_pipeline: wgpu::RenderPipeline,
     ssgi_gather_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    composite_ssgi_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     black_fallback: wgpu::TextureView,
@@ -590,6 +591,13 @@ impl HdrState {
             target_format,
             wgpu::BlendState::REPLACE,
         );
+        let composite_ssgi_pipeline = make_fullscreen_pipeline(
+            "scrim-post-composite-ssgi",
+            &composite_pl,
+            "fs_composite_ssgi",
+            target_format,
+            wgpu::BlendState::REPLACE,
+        );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("scrim-post-fx-sampler"),
@@ -655,6 +663,7 @@ impl HdrState {
             bloom_upsample_pipeline,
             ssgi_gather_pipeline,
             composite_pipeline,
+            composite_ssgi_pipeline,
             sampler,
             uniform_buf,
             black_fallback,
@@ -1027,7 +1036,11 @@ impl HdrState {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_pipeline(if ssgi_active {
+            &self.composite_ssgi_pipeline
+        } else {
+            &self.composite_pipeline
+        });
         pass.set_bind_group(0, &composite_bg, &[]);
         pass.set_bind_group(1, &self.sun_shadow_bg, &[]);
         pass.draw(0..3, 0..1);
