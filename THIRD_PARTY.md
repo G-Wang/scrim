@@ -197,8 +197,8 @@ a PR is merged.
   Clean-room Rust/WGSL implementation of Eric Heitz, Jonathan Dupuy, Stephen Hill, and David Neubelt,
   "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" (*ACM SIGGRAPH*, 2016)
   and `selfshadow/ltc_code` (<https://github.com/selfshadow/ltc_code>, BSD-3-Clause License;
-  full notice below), evaluating the exact spherical-polygon edge integral via a half-angle cross
-  product and `atan2`;
+  full notice below), evaluating the spherical-polygon edge integral via a branchless half-angle
+  cross product paired with Hill & Heitz's cubic rational fit;
   branchless orthonormal basis from T. Duff et al., "Building an Orthonormal Basis, Revisited"
   (*Journal of Computer Graphics Techniques*, 2017); and unrolled array-free 16-case horizon-clip
   structure noted during architectural audit of `EddizEge/nobody` (`src/cizici/{temel.wgsl,ltc.ts}`,
