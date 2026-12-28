@@ -99,6 +99,46 @@
 //! - Post-pass reconstructed Euclidean `depth_fog` (excluding the sky dome),
 //! - Depth-discontinuity silhouette outlines (`OutlineConfig`), and
 //! - `exposure` + selectable tone mapping (`TonemapMode::{Aces, Reinhard, AgX}`) with single sRGB encoding.
+//!
+//! # Opt-in bounded surface shaders (`Frame::surface_shaders`)
+//!
+//! For rapid procedural material iteration without shipping shader bloat or exposing raw
+//! `wgpu` pipelines, register up to [`MAX_SURFACE_SHADERS`] bounded WGSL snippets
+//! (each up to [`MAX_SURFACE_SHADER_BYTES`]) in [`Frame::surface_shaders`] via
+//! [`SurfaceShaderData::new`] and attach one to any [`Material`] with
+//! [`Material::with_surface_shader`] (keeping `Material: Copy` and instanced draw coalescing
+//! across distinct `surface_params`):
+//!
+//! ```
+//! use scrim_render::{Frame, Material, SurfaceShaderData};
+//! let mut frame = Frame::default();
+//! frame.surface_shaders.insert(
+//!     1,
+//!     SurfaceShaderData::new(
+//!         "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { \
+//!             var out = surface_output_from_input(in); \
+//!             let s = step(0.5, fract(in.uv.x * in.params[0].x)); \
+//!             out.albedo = mix(in.base_albedo, vec3<f32>(0.9, 0.2, 0.1), s); \
+//!             return out; \
+//!         }",
+//!     )?,
+//! );
+//! let mat = Material::matte(0.2, 0.3, 0.4, 0.5)
+//!     .with_surface_shader(1, [[8.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+//! assert_eq!(mat.surface_shader, Some(1));
+//! # Ok::<(), scrim_core::Error>(())
+//! ```
+//!
+//! Snippets implement a single pure `fn eval_surface(in: SurfaceInput) -> SurfaceOutput`
+//! (plus optional private pure helpers) evaluated before any `discard` so screen-space
+//! derivatives (`fwidth`, `dpdx`, `dpdy`) work cleanly under strict WGSL uniformity.
+//! Outputs are sanitized (`albedo`, `roughness`, `metallic`, `emissive`, `normal_offset`,
+//! `alpha`) and fed back into Scrim's full PBR lighting, shadows, LTC area lights, planar
+//! reflections, skinning, billboards, and HDR post-FX pipeline. `eval_surface` runs in main
+//! and planar-reflection color passes; directional/point shadow maps and occluded-highlight
+//! silhouettes test `alpha_cutoff` against base `albedo[3] * base_color_texture.a` (set
+//! `cast_shadow = false` for procedural dissolve effects). Unused snippets add zero
+//! pipeline overhead and preserve `Frame::ir_hash` bit-for-bit.
 
 #![forbid(unsafe_code)]
 
@@ -114,6 +154,7 @@ pub mod multiview;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 pub mod sss_lut;
+pub mod surface_shader;
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]
@@ -171,9 +212,11 @@ pub use renderer::{
     FrameRenderingTelemetry, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
     MAX_CACHED_CUSTOM_MESHES, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
     MAX_CUSTOM_MESH_CACHE_BYTES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, RenderConfig, Renderer, ViewRenderStats,
+    MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, RenderConfig,
+    Renderer, ViewRenderStats,
 };
 pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,
     f32_to_f16_bits, sss_lut_hash,
 };
+pub use surface_shader::{MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceShaderData};

@@ -22,6 +22,7 @@ struct FrameUniforms {
     fog_color: vec4<f32>,    // xyz = linear rgb, w = point_light_count
     point_lights: array<PointLightGpu, 8>,
     refl_params: vec4<f32>,  // x = plane_y, y = clip_bias, z = clip_side (+1/-1 in Pass 0r, 0 in Pass 1), w = distortion_scale
+    time_params: vec4<f32>,  // x = elapsed_s, yzw = 0.0
 }
 
 struct InstanceGpu {
@@ -31,12 +32,13 @@ struct InstanceGpu {
     pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = has_micro_detail_tex
     emissive: vec4<f32>, // xyz = linear emissive rgb, w = reflection_strength (0..=1)
     uv_transform: vec4<f32>, // xy = scale, zw = offset
-    pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex
+    pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex_or_surface_shader
     surface_sss: vec4<f32>,  // x = sss_strength, y = sss_curvature, z = micro_detail_scale, w = micro_detail_strength
     surface_fuzz: vec4<f32>, // xyz = fuzz_color (linear), w = fuzz_strength
     contact_shading: vec4<f32>,     // x = blanch_intensity, y = shear_norm, z = crease_darkening, w = motion_fold_slope
     contact_shading_ext: vec4<f32>, // x = contact_ao_weight, y = tension_norm, z = subcutaneous_contrast, w = fold_frequency
-    billboard: vec4<f32>,           // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = 0
+    billboard: vec4<f32>,           // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = is_translucent
+    surface_params: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0)
@@ -290,6 +292,7 @@ struct MainOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) @interpolate(flat) inst_idx: u32,
+    @location(4) local_pos: vec3<f32>,
 }
 
 fn safe_normalize_normal(n_raw: vec3<f32>) -> vec3<f32> {
@@ -308,6 +311,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     let inst = instances[inst_idx];
     var world_pos: vec3<f32>;
     var world_n: vec3<f32>;
+    var local_pos: vec3<f32>;
     if inst.billboard.x > 0.5 {
         let center = inst.model[3].xyz;
         let b = eval_upright_billboard(
@@ -319,10 +323,12 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
         );
         world_pos = b.world_pos;
         world_n = b.world_normal;
+        local_pos = vec3<f32>(v.position.xy * inst.billboard.yz, 0.0);
     } else {
         world_pos = (inst.model * vec4<f32>(v.position, 1.0)).xyz;
         let n_raw = (inst.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
         world_n = safe_normalize_normal(n_raw);
+        local_pos = v.position;
     }
     var out: MainOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
@@ -332,6 +338,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     // varyings out of interpolation and sampling even for neutral fallbacks.
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
+    out.local_pos = local_pos;
     return out;
 }
 
@@ -365,16 +372,17 @@ fn vs_main_skin(
     out.world_normal = world_n;
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
+    out.local_pos = v.position;
     return out;
 }
 
-const PI: f32 = 3.14159265359;
+const SCRIM_PI: f32 = 3.14159265359;
 
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * denom * denom, 1e-10);
+    return a2 / max(SCRIM_PI * denom * denom, 1e-10);
 }
 
 fn geometry_schlick_ggx(n_dot_x: f32, roughness: f32) -> f32 {
@@ -471,7 +479,7 @@ fn eval_brdf(
 
     let spec = (ndf * geom * fres) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
     let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
-    let diff = kd * albedo / PI;
+    let diff = kd * albedo / SCRIM_PI;
     return (diff + spec) * radiance * n_dot_l;
 }
 
@@ -490,7 +498,7 @@ fn eval_light_with_sss(
     var contrib = eval_brdf(n, v, l, albedo, metallic, roughness, f0, radiance);
     if sss_strength > 0.0 {
         let delta = sample_sss_delta(dot(n, l), sss_curvature);
-        let sss_term = albedo * (1.0 - metallic) * (delta / PI) * sss_strength * radiance;
+        let sss_term = albedo * (1.0 - metallic) * (delta / SCRIM_PI) * sss_strength * radiance;
         contrib = max(contrib + sss_term, vec3<f32>(0.0));
     }
     return contrib;
@@ -1026,6 +1034,7 @@ fn eval_ltc_area_light(
     return rad * (kd_albedo * diff_form + spec_scale * spec_form);
 }
 
+// __SCRIM_SURFACE_HOOK_DECL__
 @fragment
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
@@ -1050,6 +1059,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     // Use geometric normal for shadow receiver bias to avoid acne on steep normal-map ridges.
     let shadow = sample_shadow_pcf(in.world_pos, geo_n);
 
+    // __SCRIM_SURFACE_EARLY_DISCARD_BEGIN__
     // Planar reflection clip-plane discard (strictly after all implicit-derivative ops).
     if abs(frame.refl_params.z) > 0.5 {
         let signed_dist = (in.world_pos.y - frame.refl_params.x) * frame.refl_params.z;
@@ -1058,10 +1068,11 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let alpha = inst.albedo.w * base_texel.a;
+    var alpha = inst.albedo.w * base_texel.a;
     if inst.pbr_ext.y >= 0.0 && alpha < inst.pbr_ext.y {
         discard;
     }
+    // __SCRIM_SURFACE_EARLY_DISCARD_END__
 
     let perturbed_n = perturb_normal(
         geo_n,
@@ -1085,7 +1096,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
 
     // glTF 2.0 metallic-roughness packing: G = roughness, B = metallic.
-    let metallic = clamp(inst.pbr.x * mr_texel.b, 0.0, 1.0);
+    var metallic = clamp(inst.pbr.x * mr_texel.b, 0.0, 1.0);
     var roughness = clamp(inst.pbr.y * mr_texel.g, 0.04, 1.0);
 
     // Optional footprint-fading triplanar micro-detail + variance-to-roughness folding
@@ -1205,6 +1216,9 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             }
         }
     }
+
+    var emissive = inst.emissive.xyz * emissive_texel.rgb;
+    // __SCRIM_SURFACE_HOOK_CALL__
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
@@ -1381,7 +1395,6 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         fuzz = inst.surface_fuzz.xyz * inst.surface_fuzz.w * rim4 * (1.0 - metallic) * fuzz_light;
     }
 
-    let emissive = inst.emissive.xyz * emissive_texel.rgb;
     var hdr = sanitize_hdr(ambient + lo + fuzz + emissive);
 
     // Exponential distance fog (skipped when HDR post-pass depth_fog owns fog).

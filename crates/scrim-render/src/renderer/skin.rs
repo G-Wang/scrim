@@ -74,8 +74,10 @@ pub(super) struct SkinState {
 }
 
 impl SkinState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         device: &wgpu::Device,
+        bgl: wgpu::BindGroupLayout,
         scene_shader: &wgpu::ShaderModule,
         shadow_mask_shader: &wgpu::ShaderModule,
         frame_bgl: &wgpu::BindGroupLayout,
@@ -83,7 +85,6 @@ impl SkinState {
         material_bgl: &wgpu::BindGroupLayout,
         target_format: wgpu::TextureFormat,
     ) -> Self {
-        let bgl = create_skin_bgl(device);
         let shadow_skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scrim-shadow-skin-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shadow_skin.wgsl").into()),

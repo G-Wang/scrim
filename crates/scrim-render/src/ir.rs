@@ -14,6 +14,7 @@ use crate::mesh::skin::{
     validate_skin_palette,
 };
 use crate::mesh::{Aabb, MAX_VERTICES_PER_MESH, MeshData, primitive_local_aabb};
+use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
 use scrim_core::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use scrim_core::{Error, Sim, Value};
 use scrim_math::dmath;
@@ -1189,8 +1190,14 @@ pub struct Material {
     #[serde(default)]
     pub emissive_texture: Option<u64>,
     /// Optional alpha-test cutoff in `[0.0, 1.0]`. When `Some(c)`, fragments with `alpha < c`
-    /// are discarded in both the main opaque pass and the directional shadow pass, and
+    /// are discarded in both the main opaque pass and the directional/point shadow passes, and
     /// surviving fragments render opaque (overriding alpha blending).
+    ///
+    /// Note: when combined with [`Material::surface_shader`], `eval_surface`'s returned `alpha`
+    /// controls discards in the main and planar-reflection color passes, whereas shadow maps and
+    /// occluded-highlight silhouettes evaluate cutout against base `albedo[3] * base_color_texture.a`
+    /// (set `cast_shadow = false` for procedural dissolve effects or author shadow holes in
+    /// `base_color_texture`).
     #[serde(default)]
     pub alpha_cutoff: Option<f32>,
     /// Pre-integrated subsurface scattering strength in `[0.0, 1.0]` (default `0.0`, disabled).
@@ -1230,6 +1237,21 @@ pub struct Material {
     /// reflection pass to avoid self-reflection artifacts.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub reflection_strength: f32,
+    /// Optional numeric key into [`Frame::surface_shaders`] selecting a bounded WGSL
+    /// `eval_surface(in: SurfaceInput) -> SurfaceOutput` material hook.
+    ///
+    /// Runs in main and planar-reflection color passes; shadow-map and occluded-highlight
+    /// depth cutouts follow base `albedo[3] * base_color_texture.a`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_shader: Option<u64>,
+    /// Sixteen bounded per-material scalar parameters (`array<vec4<f32>, 4>`) forwarded
+    /// to `SurfaceInput.params` when `surface_shader` is set (default all zero).
+    #[serde(default, skip_serializing_if = "is_zero_surface_params")]
+    pub surface_params: [[f32; 4]; 4],
+}
+
+fn is_zero_surface_params(v: &[[f32; 4]; 4]) -> bool {
+    v.iter().all(|row| row.iter().all(|&x| x == 0.0))
 }
 
 const fn default_contact_fold_frequency() -> f32 {
@@ -1362,6 +1384,8 @@ impl Default for Material {
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
             reflection_strength: 0.0,
+            surface_shader: None,
+            surface_params: [[0.0; 4]; 4],
         }
     }
 }
@@ -1477,6 +1501,26 @@ impl Material {
         self
     }
 
+    /// Binds an opt-in [`Frame::surface_shaders`] numeric key (`eval_surface` WGSL hook)
+    /// and sets its 4×`vec4<f32>` `surface_params`.
+    ///
+    /// `eval_surface` executes in main and planar-reflection color passes; directional/point
+    /// shadow maps and occluded-highlight silhouettes evaluate `alpha_cutoff` from base
+    /// `albedo[3] * base_color_texture.a`.
+    #[must_use]
+    pub const fn with_surface_shader(mut self, key: u64, params: [[f32; 4]; 4]) -> Self {
+        self.surface_shader = Some(key);
+        self.surface_params = params;
+        self
+    }
+
+    /// Sets the 4×`vec4<f32>` per-material parameters forwarded to `SurfaceInput.params`.
+    #[must_use]
+    pub const fn with_surface_params(mut self, params: [[f32; 4]; 4]) -> Self {
+        self.surface_params = params;
+        self
+    }
+
     /// Returns `true` if any UV-sampled texture channel is bound on this material.
     #[must_use]
     pub const fn has_uv_texture(&self) -> bool {
@@ -1510,6 +1554,12 @@ impl Material {
         !self.contact_shading.is_default()
     }
 
+    /// Returns `true` if `surface_shader` is set or any `surface_params` lane is non-zero.
+    #[must_use]
+    pub fn has_surface_shader_state(&self) -> bool {
+        self.surface_shader.is_some() || !is_zero_surface_params(&self.surface_params)
+    }
+
     /// Convenience constructor for a matte/dielectric PBR material (linear RGB).
     pub const fn matte(r: f32, g: f32, b: f32, roughness: f32) -> Self {
         Self {
@@ -1535,6 +1585,8 @@ impl Material {
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
             reflection_strength: 0.0,
+            surface_shader: None,
+            surface_params: [[0.0; 4]; 4],
         }
     }
 
@@ -1574,6 +1626,8 @@ impl Material {
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
             reflection_strength: 0.0,
+            surface_shader: None,
+            surface_params: [[0.0; 4]; 4],
         }
     }
 
@@ -1613,6 +1667,8 @@ impl Material {
             micro_detail_strength: 0.0,
             contact_shading: ContactShadingConfig::DEFAULT,
             reflection_strength: 0.0,
+            surface_shader: None,
+            surface_params: [[0.0; 4]; 4],
         }
     }
 
@@ -1709,6 +1765,15 @@ impl Material {
                 "{ctx}.reflection_strength = {} must be finite in [0.0, 1.0]",
                 self.reflection_strength
             )));
+        }
+        for (r, row) in self.surface_params.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(render_err(format!(
+                        "{ctx}.surface_params[{r}][{c}] = {v} must be finite"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -3058,6 +3123,48 @@ pub struct Frame {
         deserialize_with = "bounded_area_lights"
     )]
     pub area_lights: Vec<AreaLight>,
+    /// Opt-in bounded WGSL `eval_surface` surface shader snippets keyed by stable
+    /// numeric ID (capped at [`MAX_SURFACE_SHADERS`]).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_surface_shaders"
+    )]
+    pub surface_shaders: BTreeMap<u64, SurfaceShaderData>,
+}
+
+fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, SurfaceShaderData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<u64, SurfaceShaderData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique surface shader keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut shaders = BTreeMap::new();
+            while let Some(key) = map.next_key::<u64>()? {
+                if shaders.len() == MAX_SURFACE_SHADERS {
+                    return Err(serde::de::Error::custom(format!(
+                        "surface_shaders exceed MAX_SURFACE_SHADERS ({MAX_SURFACE_SHADERS})"
+                    )));
+                }
+                if shaders.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate surface_shaders key {key}"
+                    )));
+                }
+                let shader = map.next_value::<SurfaceShaderData>()?;
+                shaders.insert(key, shader);
+            }
+            Ok(shaders)
+        }
+    }
+    d.deserialize_map(Registry)
 }
 
 impl Default for Frame {
@@ -3079,6 +3186,7 @@ impl Default for Frame {
             planar_reflection: None,
             local_fog_volumes: Vec::new(),
             area_lights: Vec::new(),
+            surface_shaders: BTreeMap::new(),
         }
     }
 }
@@ -3375,6 +3483,12 @@ impl Frame {
                 self.instances.len()
             )));
         }
+        if self.surface_shaders.len() > MAX_SURFACE_SHADERS {
+            return Err(render_err(format!(
+                "frame has {} surface shaders (maximum is {MAX_SURFACE_SHADERS})",
+                self.surface_shaders.len()
+            )));
+        }
         if self.textures.len() > MAX_TEXTURES {
             return Err(render_err(format!(
                 "frame has {} textures (maximum is {MAX_TEXTURES})",
@@ -3434,11 +3548,15 @@ impl Frame {
             {
                 entry.insert(self.custom_meshes[name].local_aabb()?);
             }
-            if !inst.material.has_any_texture() {
-                continue;
+            if let Some(shader_key) = inst.material.surface_shader
+                && !self.surface_shaders.contains_key(&shader_key)
+            {
+                return Err(render_err(format!(
+                    "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
+                )));
             }
-            // Check UV-textured custom meshes only, once per mesh regardless of key reuse.
-            if inst.material.has_uv_texture()
+            // Check UV-sampled custom meshes (textured or surface-shader), once per mesh regardless of key reuse.
+            if (inst.material.has_uv_texture() || inst.material.surface_shader.is_some())
                 && let Primitive::Custom(name) = &inst.mesh
                 && sampled_meshes.insert(name)
                 && self.custom_meshes[name]
@@ -3449,6 +3567,9 @@ impl Frame {
                 return Err(render_err(format!(
                     "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
                 )));
+            }
+            if !inst.material.has_any_texture() {
+                continue;
             }
             let slots = [
                 (
@@ -4198,6 +4319,33 @@ impl Frame {
                 hash_f32_slice(&mut h, &al.color);
                 h.write_f32(al.intensity);
                 h.write_bool(al.two_sided);
+            }
+        }
+
+        // Gated Issue #121 bounded SurfaceShader block (preserves all 30 prior golden digests when unused).
+        if !self.surface_shaders.is_empty()
+            || instances
+                .iter()
+                .any(|i| i.material.has_surface_shader_state())
+        {
+            h.write_str("scrim-render-ir-surface-shader-v1");
+            h.write_u64(self.surface_shaders.len() as u64);
+            for (&key, shader) in &self.surface_shaders {
+                h.write_u64(key);
+                h.write_u64(shader.byte_size() as u64);
+                for word in shader.content_hash() {
+                    h.write_u64(word);
+                }
+            }
+            for inst in instances {
+                let m = &inst.material;
+                h.write_bool(m.surface_shader.is_some());
+                if let Some(key) = m.surface_shader {
+                    h.write_u64(key);
+                }
+                for row in &m.surface_params {
+                    hash_f32_slice(&mut h, row);
+                }
             }
         }
         format!("{:016x}", h.finish())

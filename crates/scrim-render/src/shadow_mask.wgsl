@@ -22,6 +22,7 @@ struct FrameUniforms {
     fog_color: vec4<f32>,
     point_lights: array<PointLightGpu, 8>,
     refl_params: vec4<f32>,
+    time_params: vec4<f32>,
 }
 
 struct InstanceGpu {
@@ -36,7 +37,8 @@ struct InstanceGpu {
     surface_fuzz: vec4<f32>,
     contact_shading: vec4<f32>,
     contact_shading_ext: vec4<f32>,
-    billboard: vec4<f32>, // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = 0
+    billboard: vec4<f32>, // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = is_translucent
+    surface_params: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0)
