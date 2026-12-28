@@ -49,6 +49,7 @@ fn base_frame() -> Frame {
             intensity: 2.5,
             casts_shadow: true,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         ..Frame::default()
     }

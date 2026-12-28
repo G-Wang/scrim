@@ -54,6 +54,7 @@ fn dark_room_frame() -> Frame {
             intensity: 0.0,
             casts_shadow: false,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         ..Frame::default()
     }
@@ -539,6 +540,7 @@ fn point_light_shadows_coexist_with_sun_shadows_sparse_indices_and_hdr() {
             min: Vec3::new(-6.0, -1.0, -6.0),
             max: Vec3::new(6.0, 5.0, 6.0),
         }),
+        shadow_bias: None,
     };
     scene.instances.push(Instance::new(
         1,
@@ -1308,6 +1310,7 @@ fn point_shadow_culling_matches_unculled_and_cuts_out_of_range_and_back_face_dra
             min: Vec3::new(-6.0, -1.0, -6.0),
             max: Vec3::new(6.0, 5.0, 6.0),
         }),
+        shadow_bias: None,
     };
     let mut sun_floor = Instance::new(
         1,

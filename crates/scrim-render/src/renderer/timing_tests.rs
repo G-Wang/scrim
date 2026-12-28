@@ -39,6 +39,7 @@ fn sample_scene() -> Frame {
             intensity: 2.0,
             casts_shadow: true,
             shadow_bounds: None,
+            shadow_bias: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

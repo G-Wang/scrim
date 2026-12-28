@@ -22,7 +22,7 @@ struct FrameUniforms {
     fog_color: vec4<f32>,    // xyz = linear rgb, w = point_light_count
     point_lights: array<PointLightGpu, 8>,
     refl_params: vec4<f32>,  // x = plane_y, y = clip_bias, z = clip_side (+1/-1 in Pass 0r, 0 in Pass 1), w = distortion_scale
-    time_params: vec4<f32>,  // x = elapsed_s, yzw = 0.0
+    time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
 }
 
 struct InstanceGpu {
@@ -555,8 +555,9 @@ fn perturb_normal(
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
-    // Small normal offset reduces self-shadowing artifacts on grazing surfaces.
-    let biased_pos = world_pos + world_n * 0.02;
+    // Receiver normal offset and light-clip depth bias default to (0.02, 0.0015) and
+    // scale automatically when opt-in `DirectionalShadowBias` is configured (Issue #155).
+    let biased_pos = world_pos + world_n * frame.time_params.z;
     let light_clip = frame.light_view_proj * vec4<f32>(biased_pos, 1.0);
     let inv_w = 1.0 / max(abs(light_clip.w), 1e-6);
     let ndc = light_clip.xyz * inv_w;
@@ -565,7 +566,7 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
 
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && z >= 0.0 && z <= 1.0;
     let safe_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let safe_z = clamp(z - 0.0015, 0.0, 1.0);
+    let safe_z = clamp(z - frame.time_params.w, 0.0, 1.0);
     let texel = frame.sky_horizon.w;
 
     // Called unconditionally in uniform control flow for strict WGSL compliance.

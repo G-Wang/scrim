@@ -1867,7 +1867,8 @@ impl Renderer {
                 }
             },
         };
-        let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
+        let sun_shadow = build_sun_shadow_projection(&frame.sun, shadow_aabb, cfg.shadow_size)?;
+        let light_vp = sun_shadow.light_vp;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let limits = self.device.limits();
         let point_shadow_plan = point_shadow::PointShadowPlan::prepare(
@@ -2406,7 +2407,7 @@ impl Renderer {
                 self.passes.views += 1;
             }
             let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
-            let mut uniforms = build_frame_uniforms(frame, camera, cfg, light_vp);
+            let mut uniforms = build_frame_uniforms(frame, camera, cfg, sun_shadow);
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
             let main_view_proj = Mat4::from_cols_array_2d(&uniforms.view_proj);
             let refl_plan = refl_enabled.and_then(|refl_cfg| {
@@ -4163,13 +4164,43 @@ fn shadow_caster_aabb(prepared: &PreparedFrame<'_>, instances: &[Instance]) -> R
     }
 }
 
-fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Error> {
+const LEGACY_SUN_SHADOW_NORMAL_BIAS: f32 = 0.02;
+const LEGACY_SUN_SHADOW_DEPTH_BIAS: f32 = 0.0015;
+
+#[derive(Clone, Copy, Debug)]
+struct SunShadowProjection {
+    light_vp: Mat4,
+    normal_bias: f32,
+    depth_bias: f32,
+}
+
+impl SunShadowProjection {
+    #[cfg(test)]
+    const fn legacy(light_vp: Mat4) -> Self {
+        Self {
+            light_vp,
+            normal_bias: LEGACY_SUN_SHADOW_NORMAL_BIAS,
+            depth_bias: LEGACY_SUN_SHADOW_DEPTH_BIAS,
+        }
+    }
+}
+
+fn build_sun_shadow_projection(
+    sun: &crate::ir::DirectionalLight,
+    bounds: Aabb,
+    shadow_size: u32,
+) -> Result<SunShadowProjection, Error> {
     let (center, half_diag) = bounds.center_and_half_diagonal().ok_or_else(|| {
         render_err("shadow caster scene bounds overflowed to non-finite coordinates")
     })?;
-    let radius = dmath::clamp(half_diag * 1.15, 4.0, 120.0);
+    let (radius, near) = if sun.shadow_bias.is_some() {
+        let r = dmath::clamp(half_diag * 1.15, 0.01, 120.0);
+        (r, r * 0.025)
+    } else {
+        (dmath::clamp(half_diag * 1.15, 4.0, 120.0), 0.1_f32)
+    };
 
-    let to_sun = -sun_direction.normalize();
+    let to_sun = -sun.direction.normalize();
     let eye = center + to_sun * (radius * 2.0);
     let up = if to_sun.y.abs() > 0.98 {
         Vec3::Z
@@ -4190,7 +4221,6 @@ fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Erro
 
     // Orthographic projection into right-handed WebGPU NDC (z in [0, 1]).
     let inv_r = 1.0 / radius;
-    let near = 0.1_f32;
     let far = radius * 4.5;
     let inv_depth = 1.0 / (near - far);
     let proj = Mat4::from_cols(
@@ -4199,20 +4229,58 @@ fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Erro
         Vec4::new(0.0, 0.0, inv_depth, 0.0),
         Vec4::new(0.0, 0.0, near * inv_depth, 1.0),
     );
-    let m = proj * view;
-    if !m.to_cols_array().iter().all(|v| v.is_finite()) {
+    let light_vp = proj * view;
+    if !light_vp.to_cols_array().iter().all(|v| v.is_finite()) {
         return Err(render_err(
             "directional shadow view-projection matrix overflowed to non-finite values",
         ));
     }
-    Ok(m)
+
+    let (normal_bias, depth_bias) = match sun.shadow_bias {
+        None => (LEGACY_SUN_SHADOW_NORMAL_BIAS, LEGACY_SUN_SHADOW_DEPTH_BIAS),
+        Some(crate::ir::DirectionalShadowBias::TexelScaled {
+            normal_texels,
+            depth_texels,
+        }) => {
+            let world_texel = (2.0 * radius) / (shadow_size.max(1) as f32);
+            let depth_range = far - near;
+            (
+                normal_texels * world_texel,
+                (depth_texels * world_texel) / depth_range,
+            )
+        }
+        Some(crate::ir::DirectionalShadowBias::Fixed {
+            normal_bias,
+            depth_bias,
+        }) => (normal_bias, depth_bias),
+    };
+    if !normal_bias.is_finite() || !depth_bias.is_finite() {
+        return Err(render_err(
+            "directional shadow bias overflowed to non-finite values",
+        ));
+    }
+
+    Ok(SunShadowProjection {
+        light_vp,
+        normal_bias,
+        depth_bias,
+    })
+}
+
+#[cfg(test)]
+fn build_light_view_proj(sun_direction: Vec3, bounds: Aabb) -> Result<Mat4, Error> {
+    let sun = crate::ir::DirectionalLight {
+        direction: sun_direction,
+        ..Default::default()
+    };
+    Ok(build_sun_shadow_projection(&sun, bounds, 1024)?.light_vp)
 }
 
 fn build_frame_uniforms(
     frame: &Frame,
     camera: &Camera,
     cfg: RenderConfig,
-    light_vp: Mat4,
+    sun_shadow: SunShadowProjection,
 ) -> FrameUniformsGpu {
     let view_proj = camera.view_projection(cfg.width, cfg.height);
     let f = (camera.target - camera.eye).normalize();
@@ -4235,7 +4303,7 @@ fn build_frame_uniforms(
 
     FrameUniformsGpu {
         view_proj: view_proj.to_cols_array_2d(),
-        light_view_proj: light_vp.to_cols_array_2d(),
+        light_view_proj: sun_shadow.light_vp.to_cols_array_2d(),
         camera_pos: [
             camera.eye.x,
             camera.eye.y,
@@ -4288,7 +4356,12 @@ fn build_frame_uniforms(
         ],
         point_lights,
         refl_params: [0.0; 4],
-        time_params: [frame.elapsed_s as f32, 0.0, 0.0, 0.0],
+        time_params: [
+            frame.elapsed_s as f32,
+            0.0,
+            sun_shadow.normal_bias,
+            sun_shadow.depth_bias,
+        ],
     }
 }
 
