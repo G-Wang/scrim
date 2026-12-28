@@ -6,21 +6,33 @@
 //!   `HashMap`/`HashSet`, and zero mutable process-wide or thread-local globals.
 //! - All math flows strictly through `scrim-math` (`dmath`, `spatial`, scalar
 //!   `glam`) under the workspace `clippy.toml` bans.
-//! - **Scope (M5a):** [`RigidBody`] simulates **linear/translational** 3D
-//!   dynamics (momentum, gravity, forces, impulses, restitution, Coulomb
-//!   friction; no angular velocity, torque, or inertia tensor — `Transform::rotation`
-//!   stays fixed unless changed by gameplay code). Physics entities must keep
-//!   unit `Transform::scale == Vec3::ONE` (size shapes via [`Collider`]; non-unit
-//!   scales fail loudly with `E-PHYSICS`). [`CharacterController`] must not be
-//!   combined with [`RigidBody`] (`E-PHYSICS`).
+//! - **Plugins (`PLUGIN` vs `ANGULAR_PLUGIN`):**
+//!   - [`PLUGIN`] (`"physics"`) registers linear/translational 3D [`RigidBody`]
+//!     dynamics (preserving existing store layout and replay digests;
+//!     `Transform::rotation` stays fixed unless changed by gameplay code).
+//!   - [`ANGULAR_PLUGIN`] (`"physics_angular"`) is a drop-in replacement for
+//!     [`PLUGIN`] (do not register both on the same [`App`]) that adds the
+//!     reflected [`AngularBody`] component, off-center contact lever-arm impulses,
+//!     anisotropic Coulomb friction, angular-momentum-conserving midpoint
+//!     orientation integration, and off-center helpers ([`apply_impulse_at_point`],
+//!     [`apply_force_at_point`], [`velocity_at_point`]). Entities without
+//!     [`AngularBody`] still simulate purely linearly in the same world.
+//!   - All physics entities must keep unit `Transform::scale == Vec3::ONE` (size
+//!     shapes via [`Collider`] and match [`AngularBody`] inertia parameters;
+//!     non-unit scales fail loudly with `E-PHYSICS`). [`CharacterController`]
+//!     must not be combined with [`RigidBody`] (`E-PHYSICS`).
 //! - **Reflected ECS types ([`types`]):** [`RigidBody`], [`BodyKind`],
-//!   [`Collider`], [`ShapeKind`], [`CharacterController`], [`PhysicsConfig`],
-//!   [`PhysicsTelemetry`], and [`ContactEvent`] — all inspectable via
-//!   `scrim describe`, overridable via `[sim.set]`, and snapshot/diff safe.
-//! - **Exact narrowphase ([`geometry`]):** All 6 Sphere / Oriented Box (3D SAT
-//!   with Sutherland–Hodgman face clipping and closest-edge contacts) / Capsule
-//!   (exact exterior & interior box depth) pairs plus cancellation-safe analytic
-//!   ray intersections.
+//!   [`AngularBody`], [`Collider`], [`ShapeKind`], [`CharacterController`],
+//!   [`PhysicsConfig`], [`PhysicsTelemetry`], and [`ContactEvent`] — all
+//!   inspectable via `scrim describe`, overridable via `[sim.set]`, and
+//!   snapshot/diff safe.
+//! - **Exact narrowphase ([`geometry`], [`collide_cylinder_cylinder`]):** All 10 Sphere /
+//!   Oriented Box (3D SAT with Sutherland–Hodgman face clipping and closest-edge
+//!   contacts) / Capsule (exact exterior & interior box depth) / flat-ended
+//!   Cylinder ([`Collider::cylinder`] aligned along local `+Y`, pairing with
+//!   [`AngularBody::solid_cylinder_y`] at unit `Transform::scale == Vec3::ONE`)
+//!   pairs plus cancellation-safe analytic ray intersections ([`ray_cylinder`],
+//!   [`raycast_shape`]).
 //! - **Deterministic solver ([`solver`]):** Sorted X-axis Sweep-and-Prune
 //!   broadphase, substepped Projected Gauss–Seidel (Sequential Impulse) rigid
 //!   body solver with restitution and Coulomb friction, and a swept
@@ -33,6 +45,127 @@
 //!   `ProjectedNewtonPcg` with Chen et al. 2024 abs-eigenvalue filtering),
 //!   unilateral `C^2` `scrim-math::sdf` contact + lagged Coulomb friction, and
 //!   atomic barycentric delta transfer onto arbitrary surface meshes.
+//!
+//! # Opt-In 6-DOF Release & Flat-Ended Cylinder Stack Example
+//!
+//! Register [`ANGULAR_PLUGIN`] instead of [`PLUGIN`], pair [`Collider::cylinder`]
+//! with [`AngularBody::solid_cylinder_y`] along local `+Y` (unit scale), and switch
+//! a turning kinematic prop to [`BodyKind::Dynamic`] before `"physics::step"` while
+//! keeping its solved pose, linear velocity, and angular velocity:
+//!
+//! ```
+//! use scrim_core::glam::{Quat, Vec3};
+//! use scrim_core::{App, Config, Ctx, Error, Transform};
+//! use scrim_physics::{
+//!     ANGULAR_PLUGIN, AngularBody, BodyKind, Collider, PhysicsConfig, RigidBody,
+//!     apply_impulse_at_point,
+//! };
+//!
+//! fn release_once(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+//!     if ctx.tick() != 1 {
+//!         return Ok(());
+//!     }
+//!     let mut rbs = ctx.write::<RigidBody>()?;
+//!     let mut angs = ctx.write::<AngularBody>()?;
+//!     let tfs = ctx.read::<Transform>()?;
+//!     for (e, mut rb) in rbs.iter_mut() {
+//!         if rb.kind == BodyKind::Kinematic {
+//!             let tf = tfs.get(e).cloned().unwrap_or_default();
+//!             // Preserve the solved pose (`tf`) and both velocities across the handoff.
+//!             // `RigidBody::kinematic()` defaults `gravity_scale` to `0.0`, so restore it here.
+//!             rb.kind = BodyKind::Dynamic;
+//!             rb.mass = 0.5;
+//!             rb.gravity_scale = 1.0;
+//!             if let Some(mut ang) = angs.get_mut(e) {
+//!                 // Queue one off-center impulse at the top cap (+Y lever arm) before `physics::step`.
+//!                 apply_impulse_at_point(
+//!                     &mut rb,
+//!                     &mut ang,
+//!                     tf.translation,
+//!                     Vec3::new(0.5, 0.0, 0.0),
+//!                     tf.translation + Vec3::new(0.0, 0.03, 0.0),
+//!                 );
+//!             }
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//!
+//! let mut app = App::new();
+//! app.tick_hz = 60;
+//! app.plugin(&ANGULAR_PLUGIN);
+//! app.system("game::release", release_once)
+//!     .reads::<Transform>()
+//!     .writes::<RigidBody>()
+//!     .writes::<AngularBody>();
+//! app.schedule(
+//!     r#"
+//!     [[tick]]
+//!     name = "game::release"
+//!     before = ["physics::step"]
+//!     "#,
+//! )?;
+//! let mut sim = app.build(&Config::default())?;
+//! sim.world.try_resource_mut::<PhysicsConfig>()?.floor_y = Some(0.0);
+//!
+//! // Stack of two flat-ended cylinders aligned along local +Y (unit scale).
+//! let (r, hh, mass) = (0.08, 0.04, 0.25);
+//! let mut top_cylinder = None;
+//! for level in 0..2 {
+//!     let c = sim.world.spawn();
+//!     sim.world.insert(
+//!         c,
+//!         Transform {
+//!             translation: Vec3::new(1.0, hh + (level as f32) * (2.0 * hh), 0.0),
+//!             ..Transform::default()
+//!         },
+//!     );
+//!     sim.world.insert(c, RigidBody::dynamic(mass).with_friction(0.6));
+//!     sim.world.insert(c, AngularBody::solid_cylinder_y(mass, r, hh));
+//!     sim.world.insert(c, Collider::cylinder(r, hh));
+//!     top_cylinder = Some(c);
+//! }
+//!
+//! // Turning kinematic prop handed off to dynamic physics on tick 1.
+//! let prop = sim.world.spawn();
+//! sim.world.insert(
+//!     prop,
+//!     Transform {
+//!         translation: Vec3::new(0.0, 0.40, 0.0),
+//!         rotation: Quat::IDENTITY,
+//!         scale: Vec3::ONE,
+//!     },
+//! );
+//! sim.world.insert(
+//!     prop,
+//!     RigidBody::kinematic().with_velocity(Vec3::new(2.0, 0.0, 0.0)),
+//! );
+//! sim.world.insert(
+//!     prop,
+//!     AngularBody::solid_cylinder_y(0.5, 0.05, 0.03)
+//!         .with_angular_velocity(Vec3::new(0.0, 4.0, 0.0)),
+//! );
+//! sim.world.insert(prop, Collider::cylinder(0.05, 0.03));
+//!
+//! for _ in 0..6 {
+//!     sim.step()?;
+//! }
+//! let prop_rb = sim.world.try_column::<RigidBody>()?.get(prop).unwrap().clone();
+//! let prop_ang = sim.world.try_column::<AngularBody>()?.get(prop).unwrap().clone();
+//! let prop_tf = sim.world.try_column::<Transform>()?.get(prop).unwrap().clone();
+//! let top_tf = sim
+//!     .world
+//!     .try_column::<Transform>()?
+//!     .get(top_cylinder.unwrap())
+//!     .unwrap()
+//!     .clone();
+//! assert_eq!(prop_rb.kind, BodyKind::Dynamic);
+//! assert!(prop_tf.translation.x > 0.15);
+//! assert!(prop_tf.translation.y < 0.40);
+//! assert!(prop_ang.angular_velocity.z < 0.0);
+//! assert!(top_tf.translation.y > 0.10);
+//! # Ok::<(), Error>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -248,9 +381,10 @@ pub static PLUGIN: Plugin = Plugin {
     assertions: ASSERTIONS,
 };
 
-/// Opt-in 6-DOF physics plugin extending [`PLUGIN`] with the reflected [`AngularBody`]
-/// component, off-center contact lever-arm impulses, anisotropic Coulomb friction, and
-/// angular-momentum-conserving midpoint orientation integration.
+/// Opt-in 6-DOF physics plugin (`"physics_angular"`) extending [`PLUGIN`] with the
+/// reflected [`AngularBody`] component, off-center contact lever-arm impulses, anisotropic
+/// Coulomb friction, angular-momentum-conserving midpoint orientation integration, and
+/// built-in assertions (`physics_angular::max_penetration`, `physics_angular::all_grounded`).
 ///
 /// Use `ANGULAR_PLUGIN` as a drop-in replacement for [`PLUGIN`] (do not register both on
 /// the same [`App`]). Entities without [`AngularBody`] still simulate purely linearly in
