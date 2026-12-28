@@ -204,6 +204,258 @@ impl RigidBody {
     }
 }
 
+/// Minimum supported principal moment of inertia (`kg*m^2`) for [`AngularBody`].
+/// Covers tiny props down to gram-scale coins/beads while rejecting zero and subnormal moments.
+pub const MIN_INERTIA_MOMENT: f32 = 1.0e-9;
+
+/// Maximum supported principal moment of inertia (`kg*m^2`) for [`AngularBody`].
+pub const MAX_INERTIA_MOMENT: f32 = 1_000_000.0;
+
+reflect! {
+    /// Opt-in 3D angular dynamics component paired with [`RigidBody`] and [`Transform`]
+    /// when using [`crate::ANGULAR_PLUGIN`].
+    ///
+    /// Principal moments `inertia` (`kg*m^2`) are defined about the body's center of mass
+    /// (`Transform::translation`) in the local principal frame `inertia_frame` (unit
+    /// quaternion relative to `Transform::rotation`). Adding `AngularBody` leaves linear-only
+    /// scenes on [`crate::PLUGIN`] completely unchanged and bit-exact.
+    pub struct AngularBody {
+        /// Principal moments of inertia `[Ix, Iy, Iz]` (`kg*m^2`, strictly positive in `[1e-9, 1_000_000.0]`).
+        pub inertia: Vec3 ["kg*m^2"] [1.0e-9..=1_000_000.0] = Vec3::ONE,
+        /// Local principal inertia frame orientation (unit quaternion relative to `Transform::rotation`).
+        pub inertia_frame: Quat = Quat::IDENTITY,
+        /// World-space angular velocity (`rad/s`).
+        pub angular_velocity: Vec3 ["rad/s"] [-1_000.0..=1_000.0] = Vec3::ZERO,
+        /// Accumulated external world-space torque (`N*m`) applied to `Dynamic` bodies on the next tick (cleared after stepping; preserved on `Static`/`Kinematic`).
+        pub torque: Vec3 ["N*m"] [-1_000_000.0..=1_000_000.0] = Vec3::ZERO,
+        /// Accumulated instantaneous world-space angular impulse (`N*m*s`) applied to `Dynamic` bodies on the next tick (cleared after stepping; preserved on `Static`/`Kinematic`).
+        pub angular_impulse: Vec3 ["N*m*s"] [-1_000_000.0..=1_000_000.0] = Vec3::ZERO,
+        /// Exponential-like angular velocity damping rate (`1/s`, `L /= 1 + angular_damping * dt`).
+        pub angular_damping: f32 ["1/s"] [0.0..=100.0] = 0.05,
+        /// Maximum angular speed magnitude clamp (`rad/s`).
+        pub max_angular_speed: f32 ["rad/s"] [0.0..=1_000.0] = 500.0,
+    }
+}
+
+impl AngularBody {
+    /// Creates an [`AngularBody`] with explicit principal moments of inertia (`kg*m^2`).
+    pub fn new(inertia: Vec3) -> Self {
+        Self {
+            inertia,
+            ..Self::default()
+        }
+    }
+
+    /// Principal moments for a uniform solid sphere of mass `mass` (`kg`) and `radius` (`m`):
+    /// `I = (2/5) * m * r^2`.
+    pub fn solid_sphere(mass: f32, radius: f32) -> Self {
+        let i = (0.4_f64 * f64::from(mass) * f64::from(radius) * f64::from(radius)) as f32;
+        Self::new(Vec3::splat(i))
+    }
+
+    /// Principal moments for a uniform solid box of mass `mass` (`kg`) and `half_extents` (`m`):
+    /// `Ix = (1/3) * m * (hy^2 + hz^2)` (and cyclic permutations).
+    pub fn solid_box(mass: f32, half_extents: Vec3) -> Self {
+        let m = f64::from(mass) / 3.0;
+        let hx2 = f64::from(half_extents.x) * f64::from(half_extents.x);
+        let hy2 = f64::from(half_extents.y) * f64::from(half_extents.y);
+        let hz2 = f64::from(half_extents.z) * f64::from(half_extents.z);
+        Self::new(Vec3::new(
+            (m * (hy2 + hz2)) as f32,
+            (m * (hx2 + hz2)) as f32,
+            (m * (hx2 + hy2)) as f32,
+        ))
+    }
+
+    /// Principal moments for a uniform thin solid disk of mass `mass` (`kg`) and `radius` (`m`)
+    /// with symmetry axis along local `+Z` (`Ix = Iy = 1/4 m r^2`, `Iz = 1/2 m r^2`).
+    pub fn solid_disk_z(mass: f32, radius: f32) -> Self {
+        let mr2 = f64::from(mass) * f64::from(radius) * f64::from(radius);
+        let i_perp = (0.25 * mr2) as f32;
+        let i_axis = (0.5 * mr2) as f32;
+        Self::new(Vec3::new(i_perp, i_perp, i_axis))
+    }
+
+    /// Principal moments for a uniform solid cylinder of mass `mass` (`kg`), `radius` (`m`),
+    /// and `half_height` (`m`) aligned along local `+Y` (`Iy = 1/2 m r^2`,
+    /// `Ix = Iz = 1/4 m r^2 + 1/3 m h^2`).
+    pub fn solid_cylinder_y(mass: f32, radius: f32, half_height: f32) -> Self {
+        let m = f64::from(mass);
+        let r2 = f64::from(radius) * f64::from(radius);
+        let h2 = f64::from(half_height) * f64::from(half_height);
+        let i_axis = (0.5 * m * r2) as f32;
+        let i_perp = (0.25 * m * r2 + (m * h2) / 3.0) as f32;
+        Self::new(Vec3::new(i_perp, i_axis, i_perp))
+    }
+
+    /// Builder setting the local principal inertia frame orientation (must be unit length).
+    pub fn with_inertia_frame(mut self, inertia_frame: Quat) -> Self {
+        self.inertia_frame = inertia_frame;
+        self
+    }
+
+    /// Builder setting initial world-space angular velocity (`rad/s`).
+    pub fn with_angular_velocity(mut self, angular_velocity: Vec3) -> Self {
+        self.angular_velocity = angular_velocity;
+        self
+    }
+
+    /// Builder setting angular velocity damping (`1/s`, `0.0..=100.0`).
+    pub fn with_angular_damping(mut self, angular_damping: f32) -> Self {
+        self.angular_damping = angular_damping;
+        self
+    }
+
+    /// Builder setting maximum angular speed magnitude (`rad/s`, `0.0..=1_000.0`).
+    pub fn with_max_angular_speed(mut self, max_angular_speed: f32) -> Self {
+        self.max_angular_speed = max_angular_speed;
+        self
+    }
+
+    /// Adds an external world-space torque (`N*m`) to be integrated on the next step.
+    pub fn apply_torque(&mut self, tau: Vec3) {
+        self.torque += tau;
+    }
+
+    /// Adds an instantaneous world-space angular impulse (`N*m*s`) to be applied on the next step.
+    pub fn apply_angular_impulse(&mut self, j_ang: Vec3) {
+        self.angular_impulse += j_ang;
+    }
+
+    /// Computes world-space angular momentum `L = I_world * angular_velocity` (`kg*m^2/s`)
+    /// in `f64` precision for diagnostics and conservation checks.
+    pub fn world_angular_momentum(&self, body_rotation: Quat) -> Vec3 {
+        let q_b = crate::angular::quat_to_f64(body_rotation);
+        let q_f = crate::angular::quat_to_f64(self.inertia_frame);
+        let i_world = crate::angular::world_tensor_from_principal(
+            q_b,
+            q_f,
+            crate::angular::v3_to_f64(self.inertia),
+        );
+        crate::angular::f64_to_v3(crate::angular::mat3_mul_vec3(
+            i_world,
+            crate::angular::v3_to_f64(self.angular_velocity),
+        ))
+    }
+
+    /// Validates numeric fields strictly against declared `reflect!` bounds and checks
+    /// that `inertia_frame` is finite and unit length (`|len^2 - 1| <= 1e-2`).
+    pub fn validate(&self, entity: Entity) -> Result<Quat, Error> {
+        if !vec3_in_range(self.inertia, MIN_INERTIA_MOMENT, MAX_INERTIA_MOMENT) {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody inertia={:?} must be finite and in [{MIN_INERTIA_MOMENT}, {MAX_INERTIA_MOMENT}]",
+                entity, self.inertia
+            )));
+        }
+        let q = self.inertia_frame;
+        if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody inertia_frame={:?} must be finite",
+                entity, q
+            )));
+        }
+        let l2 = spatial::dot4(q, q);
+        if !l2.is_finite() || (l2 - 1.0).abs() > 1.0e-2 {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody inertia_frame={:?} must be a unit quaternion (len^2={l2})",
+                entity, q
+            )));
+        }
+        if !vec3_in_range(self.angular_velocity, -1_000.0, 1_000.0) {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody angular_velocity={:?} must be finite and in [-1000.0, 1000.0]",
+                entity, self.angular_velocity
+            )));
+        }
+        if !vec3_in_range(self.torque, -1_000_000.0, 1_000_000.0) {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody torque={:?} must be finite and in [-1000000.0, 1000000.0]",
+                entity, self.torque
+            )));
+        }
+        if !vec3_in_range(self.angular_impulse, -1_000_000.0, 1_000_000.0) {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody angular_impulse={:?} must be finite and in [-1000000.0, 1000000.0]",
+                entity, self.angular_impulse
+            )));
+        }
+        if !self.angular_damping.is_finite() || !(0.0..=100.0).contains(&self.angular_damping) {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody angular_damping={} must be finite and in [0.0, 100.0]",
+                entity, self.angular_damping
+            )));
+        }
+        if !self.max_angular_speed.is_finite() || !(0.0..=1_000.0).contains(&self.max_angular_speed)
+        {
+            return Err(physics_err(format!(
+                "entity {:?} AngularBody max_angular_speed={} must be finite and in [0.0, 1000.0]",
+                entity, self.max_angular_speed
+            )));
+        }
+        Ok(spatial::normalize4(q))
+    }
+}
+
+/// Computes the instantaneous world-space velocity (`m/s`) of a point `world_point` rigidly
+/// attached to a body with center of mass `com_pos`, linear velocity `linear_velocity`, and
+/// world-space angular velocity `angular_velocity`: `v + omega × (world_point - com_pos)`.
+pub fn velocity_at_point(
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
+    com_pos: Vec3,
+    world_point: Vec3,
+) -> Vec3 {
+    let r = crate::angular::sub3(
+        crate::angular::v3_to_f64(world_point),
+        crate::angular::v3_to_f64(com_pos),
+    );
+    crate::angular::f64_to_v3(crate::angular::point_velocity_f64(
+        crate::angular::v3_to_f64(linear_velocity),
+        crate::angular::v3_to_f64(angular_velocity),
+        r,
+    ))
+}
+
+/// Queues a world-space instantaneous impulse `world_impulse` (`N*s`) applied at
+/// `world_point` (`m`) on a rigid body whose center of mass is `com_pos`, adding both linear
+/// impulse `J` to `rb` and angular impulse `(world_point - com_pos) × J` to `ang`.
+pub fn apply_impulse_at_point(
+    rb: &mut RigidBody,
+    ang: &mut AngularBody,
+    com_pos: Vec3,
+    world_impulse: Vec3,
+    world_point: Vec3,
+) {
+    let r = crate::angular::sub3(
+        crate::angular::v3_to_f64(world_point),
+        crate::angular::v3_to_f64(com_pos),
+    );
+    let j = crate::angular::v3_to_f64(world_impulse);
+    let j_ang = crate::angular::f64_to_v3(crate::angular::cross3(r, j));
+    rb.apply_impulse(world_impulse);
+    ang.apply_angular_impulse(j_ang);
+}
+
+/// Queues a world-space force `world_force` (`N`) applied at `world_point` (`m`) on a rigid
+/// body whose center of mass is `com_pos`, adding both linear force `F` to `rb` and world
+/// torque `(world_point - com_pos) × F` to `ang`.
+pub fn apply_force_at_point(
+    rb: &mut RigidBody,
+    ang: &mut AngularBody,
+    com_pos: Vec3,
+    world_force: Vec3,
+    world_point: Vec3,
+) {
+    let r = crate::angular::sub3(
+        crate::angular::v3_to_f64(world_point),
+        crate::angular::v3_to_f64(com_pos),
+    );
+    let f = crate::angular::v3_to_f64(world_force);
+    let tau = crate::angular::f64_to_v3(crate::angular::cross3(r, f));
+    rb.apply_force(world_force);
+    ang.apply_torque(tau);
+}
+
 reflect! {
     /// Analytical 3D collision shape component paired with [`Transform`].
     pub struct Collider {

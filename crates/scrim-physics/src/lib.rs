@@ -36,6 +36,7 @@
 
 #![forbid(unsafe_code)]
 
+mod angular;
 pub mod geometry;
 pub mod query;
 pub mod soft_tissue;
@@ -57,8 +58,9 @@ pub use soft_tissue::{
     signed_svd_3x3, snh_energy_and_pk1, snh_hessian_eigensystem, solve_soft_tissue_quasistatic,
 };
 pub use types::{
-    BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry,
-    RigidBody, ShapeKind, validate_transform,
+    AngularBody, BodyKind, CharacterController, Collider, ContactEvent, MAX_INERTIA_MOMENT,
+    MIN_INERTIA_MOMENT, PhysicsConfig, PhysicsTelemetry, RigidBody, ShapeKind,
+    apply_force_at_point, apply_impulse_at_point, validate_transform, velocity_at_point,
 };
 
 use scrim_core::{App, Assertion, Entity, Error, Plugin, Sim, Transform, Value};
@@ -197,13 +199,61 @@ fn build_plugin(app: &mut App) {
     .expect("valid scrim-physics schedule");
 }
 
-/// Core `physics` simulation plugin registering reflected physics types,
+fn build_angular_plugin(app: &mut App) {
+    app.component::<RigidBody>()
+        .component::<AngularBody>()
+        .component::<Collider>()
+        .component::<CharacterController>()
+        .resource(PhysicsConfig::default())
+        .resource(PhysicsTelemetry::default())
+        .event::<ContactEvent>();
+
+    app.system("physics::step", solver::step_physics_6dof)
+        .doc("deterministic substepped 6-DOF rigid-body (linear + opt-in AngularBody) and character-controller physics tick")
+        .reads::<PhysicsConfig>()
+        .reads::<Collider>()
+        .writes::<Transform>()
+        .writes::<RigidBody>()
+        .writes::<AngularBody>()
+        .writes::<CharacterController>()
+        .writes::<PhysicsTelemetry>()
+        .emits::<ContactEvent>();
+
+    app.schedule(
+        r#"
+        [[tick]]
+        name = "physics::step"
+        "#,
+    )
+    .expect("valid scrim-physics 6-DOF schedule");
+}
+
+/// Core `physics` simulation plugin registering reflected linear-only physics types,
 /// `physics::step`, and built-in physics assertions (`physics::max_penetration`,
 /// `physics::all_grounded`).
+///
+/// Linear-only scenes using `PLUGIN` keep their exact store layout and replay hashes
+/// untouched. For opt-in 6-DOF rigid-body angular dynamics, register [`ANGULAR_PLUGIN`]
+/// instead.
 pub static PLUGIN: Plugin = Plugin {
     name: "physics",
-    doc: "Clean-room deterministic 3D rigid-body physics, character controller, and spatial queries",
+    doc: "Clean-room deterministic 3D linear rigid-body physics, character controller, and spatial queries",
     build: build_plugin,
+    methods: &[],
+    assertions: ASSERTIONS,
+};
+
+/// Opt-in 6-DOF physics plugin extending [`PLUGIN`] with the reflected [`AngularBody`]
+/// component, off-center contact lever-arm impulses, anisotropic Coulomb friction, and
+/// angular-momentum-conserving midpoint orientation integration.
+///
+/// Use `ANGULAR_PLUGIN` as a drop-in replacement for [`PLUGIN`] (do not register both on
+/// the same [`App`]). Entities without [`AngularBody`] still simulate purely linearly in
+/// the same world.
+pub static ANGULAR_PLUGIN: Plugin = Plugin {
+    name: "physics_angular",
+    doc: "Clean-room deterministic 3D 6-DOF rigid-body physics (linear + opt-in AngularBody), character controller, and spatial queries",
+    build: build_angular_plugin,
     methods: &[],
     assertions: ASSERTIONS,
 };

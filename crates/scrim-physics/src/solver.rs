@@ -4,14 +4,19 @@
 //! Zero `HashMap`/`HashSet`, zero mutable globals, strictly canonical `Entity`
 //! and `f32::total_cmp` ordering for `x86_64 == arm64` bit-exact parity.
 
+use crate::angular::{
+    self, ZERO_MAT3, add3, clamp_len3, cross3, dot3, f64_to_quat, f64_to_v3,
+    integrate_dynamic_angular_substep, mat3_mul_vec3, point_velocity_f64, quat_exp_step_f64,
+    quat_to_f64, scale3, sub3, tangent_basis_f64, v3_to_f64, world_tensor_from_principal,
+};
 use crate::geometry::{
     Aabb3, ContactManifold, WorldShape, clamp_vec3_length, collide_shape_floor, collide_shapes,
     try_normalize_vec3, vec3_dot, vec3_len, vec3_len_sq,
 };
 use crate::physics_err;
 use crate::types::{
-    BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig, PhysicsTelemetry,
-    RigidBody, validate_transform,
+    AngularBody, BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig,
+    PhysicsTelemetry, RigidBody, validate_transform,
 };
 use scrim_core::glam::{Quat, Vec3};
 use scrim_core::{Ctx, Entity, Error, Transform};
@@ -72,10 +77,12 @@ pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)>
 struct BodyState {
     entity: Entity,
     has_rigid_body: bool,
+    has_angular: bool,
     is_character_proxy: bool,
     kind: BodyKind,
     pos: Vec3,
     rot: Quat,
+    rot_f64: [f64; 4],
     vel: Vec3,
     force: Vec3,
     impulse: Vec3,
@@ -86,6 +93,18 @@ struct BodyState {
     gravity_scale: f32,
     grounded: bool,
     collider: Option<Collider>,
+    inertia_frame_f64: [f64; 4],
+    inertia_principal: [f64; 3],
+    inv_inertia_principal: [f64; 3],
+    inv_inertia_world: [[f64; 3]; 3],
+    omega: [f64; 3],
+    raw_angular_velocity: Vec3,
+    torque: [f64; 3],
+    raw_torque: Vec3,
+    angular_impulse: [f64; 3],
+    raw_angular_impulse: Vec3,
+    angular_damping: f64,
+    max_angular_speed: f64,
 }
 
 impl BodyState {
@@ -108,6 +127,8 @@ struct SolverContact {
     friction: f32,
     acc_normal_impulse: f32,
     acc_tangent_impulse: Vec3,
+    acc_normal_f64: f64,
+    acc_tangent_f64: [f64; 3],
     sensor: bool,
 }
 
@@ -130,8 +151,18 @@ struct Obstacle {
     sensor: bool,
 }
 
-/// Main deterministic physics tick system (`physics::step`).
+/// Main deterministic linear-only physics tick system (`PLUGIN` `physics::step`).
 pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    step_physics_inner(ctx, false)
+}
+
+/// Deterministic 6-DOF physics tick system (`ANGULAR_PLUGIN` `physics::step`), supporting
+/// opt-in [`AngularBody`] rotational dynamics alongside linear-only bodies.
+pub(crate) fn step_physics_6dof(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    step_physics_inner(ctx, true)
+}
+
+fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Error> {
     let cfg = ctx.res::<PhysicsConfig>()?.clone();
     cfg.validate()?;
 
@@ -148,8 +179,13 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         let rigid_bodies = ctx.read::<RigidBody>()?;
         let colliders = ctx.read::<Collider>()?;
         let controllers = ctx.read::<CharacterController>()?;
+        let angular_bodies = if angular_enabled {
+            Some(ctx.read::<AngularBody>()?)
+        } else {
+            None
+        };
 
-        // Validate every CharacterController has Transform + Collider and NO RigidBody.
+        // Validate every CharacterController has Transform + Collider and NO RigidBody or AngularBody.
         let mut char_entities: Vec<Entity> = controllers.entities().to_vec();
         char_entities.sort_unstable();
         let mut chars = Vec::with_capacity(char_entities.len());
@@ -181,6 +217,15 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     e
                 )));
             }
+            if angular_bodies
+                .as_ref()
+                .is_some_and(|ab| ab.get(e).is_some())
+            {
+                return Err(physics_err(format!(
+                    "entity {:?} cannot combine CharacterController with AngularBody",
+                    e
+                )));
+            }
             let idx = chars.len();
             char_map.insert(e, idx);
             chars.push(CharWork {
@@ -192,10 +237,15 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             });
         }
 
-        // Collect all RigidBody, Collider, and CharacterController entities in canonical Entity order.
+        // Collect all RigidBody, AngularBody, Collider, and CharacterController entities in canonical Entity order.
         let mut body_entities = std::collections::BTreeSet::new();
         for &e in rigid_bodies.entities() {
             body_entities.insert(e);
+        }
+        if let Some(ab) = angular_bodies.as_ref() {
+            for &e in ab.entities() {
+                body_entities.insert(e);
+            }
         }
         for &e in colliders.entities() {
             body_entities.insert(e);
@@ -213,10 +263,12 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 bodies.push(BodyState {
                     entity: e,
                     has_rigid_body: false,
+                    has_angular: false,
                     is_character_proxy: true,
                     kind: BodyKind::Static,
                     pos: ch.pos,
                     rot: ch.rot,
+                    rot_f64: quat_to_f64(ch.rot),
                     vel: Vec3::ZERO,
                     force: Vec3::ZERO,
                     impulse: Vec3::ZERO,
@@ -227,16 +279,29 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     gravity_scale: 0.0,
                     grounded: false,
                     collider: Some(ch.collider.clone()),
+                    inertia_frame_f64: [0.0, 0.0, 0.0, 1.0],
+                    inertia_principal: [1.0; 3],
+                    inv_inertia_principal: [0.0; 3],
+                    inv_inertia_world: ZERO_MAT3,
+                    omega: [0.0; 3],
+                    raw_angular_velocity: Vec3::ZERO,
+                    torque: [0.0; 3],
+                    raw_torque: Vec3::ZERO,
+                    angular_impulse: [0.0; 3],
+                    raw_angular_impulse: Vec3::ZERO,
+                    angular_damping: 0.0,
+                    max_angular_speed: 0.0,
                 });
                 continue;
             }
             let tf = transforms.get(e).ok_or_else(|| {
                 physics_err(format!(
-                    "entity {:?} has RigidBody or Collider without Transform",
+                    "entity {:?} has RigidBody, AngularBody, or Collider without Transform",
                     e
                 ))
             })?;
             let rot = validate_transform(e, tf)?;
+            let rot_f64 = quat_to_f64(rot);
             let col = match colliders.get(e) {
                 Some(c) => {
                     c.validate(e)?;
@@ -244,15 +309,83 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 }
                 None => None,
             };
+            let ang_opt = angular_bodies.as_ref().and_then(|ab| ab.get(e));
             if let Some(rb) = rigid_bodies.get(e) {
                 rb.validate(e)?;
+                let (
+                    has_angular,
+                    inertia_frame_f64,
+                    inertia_principal,
+                    inv_inertia_principal,
+                    inv_inertia_world,
+                    omega,
+                    raw_angular_velocity,
+                    torque,
+                    raw_torque,
+                    angular_impulse,
+                    raw_angular_impulse,
+                    angular_damping,
+                    max_angular_speed,
+                ) = if let Some(ang) = ang_opt {
+                    let valid_frame = ang.validate(e)?;
+                    let frame_f64 = quat_to_f64(valid_frame);
+                    let principal = v3_to_f64(ang.inertia);
+                    let inv_principal = if rb.kind == BodyKind::Dynamic {
+                        [1.0 / principal[0], 1.0 / principal[1], 1.0 / principal[2]]
+                    } else {
+                        [0.0; 3]
+                    };
+                    let inv_world = if rb.kind == BodyKind::Dynamic {
+                        world_tensor_from_principal(rot_f64, frame_f64, inv_principal)
+                    } else {
+                        ZERO_MAT3
+                    };
+                    let eff_omega = if rb.kind == BodyKind::Static {
+                        [0.0; 3]
+                    } else {
+                        v3_to_f64(ang.angular_velocity)
+                    };
+                    (
+                        true,
+                        frame_f64,
+                        principal,
+                        inv_principal,
+                        inv_world,
+                        eff_omega,
+                        ang.angular_velocity,
+                        v3_to_f64(ang.torque),
+                        ang.torque,
+                        v3_to_f64(ang.angular_impulse),
+                        ang.angular_impulse,
+                        f64::from(ang.angular_damping),
+                        f64::from(ang.max_angular_speed),
+                    )
+                } else {
+                    (
+                        false,
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0; 3],
+                        [0.0; 3],
+                        ZERO_MAT3,
+                        [0.0; 3],
+                        Vec3::ZERO,
+                        [0.0; 3],
+                        Vec3::ZERO,
+                        [0.0; 3],
+                        Vec3::ZERO,
+                        0.0,
+                        0.0,
+                    )
+                };
                 bodies.push(BodyState {
                     entity: e,
                     has_rigid_body: true,
+                    has_angular,
                     is_character_proxy: false,
                     kind: rb.kind,
                     pos: tf.translation,
                     rot,
+                    rot_f64,
                     vel: rb.velocity,
                     force: rb.force,
                     impulse: rb.impulse,
@@ -263,16 +396,36 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     gravity_scale: rb.gravity_scale,
                     grounded: false,
                     collider: col,
+                    inertia_frame_f64,
+                    inertia_principal,
+                    inv_inertia_principal,
+                    inv_inertia_world,
+                    omega,
+                    raw_angular_velocity,
+                    torque,
+                    raw_torque,
+                    angular_impulse,
+                    raw_angular_impulse,
+                    angular_damping,
+                    max_angular_speed,
                 });
             } else {
+                if ang_opt.is_some() {
+                    return Err(physics_err(format!(
+                        "entity {:?} has AngularBody without RigidBody",
+                        e
+                    )));
+                }
                 // Collider without RigidBody acts as a clean static obstacle / sensor.
                 bodies.push(BodyState {
                     entity: e,
                     has_rigid_body: false,
+                    has_angular: false,
                     is_character_proxy: false,
                     kind: BodyKind::Static,
                     pos: tf.translation,
                     rot,
+                    rot_f64,
                     vel: Vec3::ZERO,
                     force: Vec3::ZERO,
                     impulse: Vec3::ZERO,
@@ -283,6 +436,18 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     gravity_scale: 0.0,
                     grounded: false,
                     collider: col,
+                    inertia_frame_f64: [0.0, 0.0, 0.0, 1.0],
+                    inertia_principal: [1.0; 3],
+                    inv_inertia_principal: [0.0; 3],
+                    inv_inertia_world: ZERO_MAT3,
+                    omega: [0.0; 3],
+                    raw_angular_velocity: Vec3::ZERO,
+                    torque: [0.0; 3],
+                    raw_torque: Vec3::ZERO,
+                    angular_impulse: [0.0; 3],
+                    raw_angular_impulse: Vec3::ZERO,
+                    angular_damping: 0.0,
+                    max_angular_speed: 0.0,
                 });
             }
         }
@@ -291,18 +456,19 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     };
 
     if dt == 0.0 {
-        // Paused: entities validated, queued forces/impulses/jumps preserved, world frozen cleanly.
+        // Paused: entities validated, queued forces/impulses/torques/jumps preserved, world frozen cleanly.
         return Ok(());
     }
 
     let substeps = cfg.substeps.max(1);
     let sub_dt = dt / (substeps as f32);
+    let sub_dt_f64 = f64::from(dt) / f64::from(substeps);
     let mut contact_map: BTreeMap<(Entity, Option<Entity>), ContactEvent> = BTreeMap::new();
     let mut last_broadphase_pairs = 0u32;
 
     // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
     for step_idx in 0..substeps {
-        // 2a. Reset per-substep grounded flag and integrate linear velocity and tentative positions.
+        // 2a. Reset per-substep grounded flag and integrate linear/angular velocity and tentative poses.
         for b in &mut bodies {
             b.grounded = false;
             match b.kind {
@@ -310,6 +476,11 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 BodyKind::Kinematic => {
                     b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
                     b.pos += b.vel * sub_dt;
+                    if b.has_angular {
+                        b.omega = clamp_len3(b.omega, b.max_angular_speed);
+                        b.rot_f64 = quat_exp_step_f64(b.rot_f64, b.omega, sub_dt_f64);
+                        b.rot = f64_to_quat(b.rot_f64);
+                    }
                 }
                 BodyKind::Dynamic => {
                     let accel = cfg.gravity * b.gravity_scale + b.force * b.inv_mass;
@@ -321,6 +492,30 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     b.vel *= damp;
                     b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
                     b.pos += b.vel * sub_dt;
+
+                    if b.has_angular {
+                        let imp_ang = if step_idx == 0 {
+                            b.angular_impulse
+                        } else {
+                            [0.0; 3]
+                        };
+                        let (q_next, omega_next, inv_i_next) = integrate_dynamic_angular_substep(
+                            b.rot_f64,
+                            b.inertia_frame_f64,
+                            b.inertia_principal,
+                            b.inv_inertia_principal,
+                            b.omega,
+                            b.torque,
+                            imp_ang,
+                            b.angular_damping,
+                            b.max_angular_speed,
+                            sub_dt_f64,
+                        );
+                        b.rot_f64 = q_next;
+                        b.rot = f64_to_quat(q_next);
+                        b.omega = omega_next;
+                        b.inv_inertia_world = inv_i_next;
+                    }
                 }
             }
         }
@@ -368,8 +563,17 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             let shape_a = shapes[ia].expect("shape a");
             let shape_b = shapes[ib].expect("shape b");
             if let Some(m) = collide_shapes(shape_a, shape_b) {
-                let rv = ba.vel - bb.vel;
-                let vn = vec3_dot(rv, m.normal);
+                let vn = if angular_enabled && (ba.has_angular || bb.has_angular) {
+                    let p = v3_to_f64(m.point);
+                    let ra = sub3(p, v3_to_f64(ba.pos));
+                    let rb = sub3(p, v3_to_f64(bb.pos));
+                    let va = point_velocity_f64(v3_to_f64(ba.vel), ba.omega, ra);
+                    let vb = point_velocity_f64(v3_to_f64(bb.vel), bb.omega, rb);
+                    dot3(sub3(va, vb), v3_to_f64(m.normal)) as f32
+                } else {
+                    let rv = ba.vel - bb.vel;
+                    vec3_dot(rv, m.normal)
+                };
                 let bounce_bias = if !is_sensor && vn < -cfg.restitution_threshold {
                     -dmath::max(ba.restitution, bb.restitution) * vn
                 } else {
@@ -386,6 +590,8 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     friction: fric,
                     acc_normal_impulse: 0.0,
                     acc_tangent_impulse: Vec3::ZERO,
+                    acc_normal_f64: 0.0,
+                    acc_tangent_f64: [0.0; 3],
                     sensor: is_sensor,
                 });
             }
@@ -404,7 +610,14 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 }
                 let shape_a = shapes[ia].expect("shape a");
                 if let Some(m) = collide_shape_floor(shape_a, floor_y) {
-                    let vn = vec3_dot(ba.vel, m.normal);
+                    let vn = if angular_enabled && ba.has_angular {
+                        let p = v3_to_f64(m.point);
+                        let ra = sub3(p, v3_to_f64(ba.pos));
+                        let va = point_velocity_f64(v3_to_f64(ba.vel), ba.omega, ra);
+                        dot3(va, v3_to_f64(m.normal)) as f32
+                    } else {
+                        vec3_dot(ba.vel, m.normal)
+                    };
                     let bounce_bias = if !ca.sensor && vn < -cfg.restitution_threshold {
                         -ba.restitution * vn
                     } else {
@@ -420,6 +633,8 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         friction: ba.friction,
                         acc_normal_impulse: 0.0,
                         acc_tangent_impulse: Vec3::ZERO,
+                        acc_normal_f64: 0.0,
+                        acc_tangent_f64: [0.0; 3],
                         sensor: ca.sensor,
                     });
                 }
@@ -427,54 +642,178 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         }
 
         // 2d. Projected Gauss-Seidel (Sequential Impulse) velocity solver.
-        for _ in 0..cfg.solver_iterations {
-            for c in &mut contacts {
-                if c.sensor {
-                    continue;
-                }
-                let inv_ma = bodies[c.idx_a].inv_mass;
-                let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
-                let inv_sum = inv_ma + inv_mb;
-                if inv_sum <= 0.0 {
-                    continue;
-                }
-
-                let va = bodies[c.idx_a].vel;
-                let vb = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
-                let rv = va - vb;
-
-                // Normal impulse targeting `vn >= c.bounce_bias` with accumulated clamping (>= 0).
-                let vn = vec3_dot(rv, c.normal);
-                let dj = (c.bounce_bias - vn) / inv_sum;
-                let new_j = dmath::max(c.acc_normal_impulse + dj, 0.0);
-                let delta_j = new_j - c.acc_normal_impulse;
-                c.acc_normal_impulse = new_j;
-
-                let imp_n = c.normal * delta_j;
-                bodies[c.idx_a].vel += imp_n * inv_ma;
-                if let Some(ib) = c.idx_b {
-                    bodies[ib].vel -= imp_n * inv_mb;
-                }
-
-                // Coulomb tangential friction with cone clamping (unwinds stale tangent impulse if normal unloads to 0).
-                if c.friction > 0.0
-                    && (c.acc_normal_impulse > 0.0 || vec3_len_sq(c.acc_tangent_impulse) > 0.0)
-                {
-                    let va2 = bodies[c.idx_a].vel;
-                    let vb2 = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
-                    let rv2 = va2 - vb2;
-                    let vt = rv2 - c.normal * vec3_dot(rv2, c.normal);
-                    let dj_t = -vt * (1.0 / inv_sum);
-                    let cand_t = c.acc_tangent_impulse + dj_t;
-                    let max_t = c.friction * c.acc_normal_impulse;
-                    let clamped_t = clamp_vec3_length(cand_t, max_t);
-                    let delta_t = clamped_t - c.acc_tangent_impulse;
-                    c.acc_tangent_impulse = clamped_t;
-
-                    bodies[c.idx_a].vel += delta_t * inv_ma;
-                    if let Some(ib) = c.idx_b {
-                        bodies[ib].vel -= delta_t * inv_mb;
+        if !angular_enabled {
+            for _ in 0..cfg.solver_iterations {
+                for c in &mut contacts {
+                    if c.sensor {
+                        continue;
                     }
+                    let inv_ma = bodies[c.idx_a].inv_mass;
+                    let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
+                    let inv_sum = inv_ma + inv_mb;
+                    if inv_sum <= 0.0 {
+                        continue;
+                    }
+
+                    let va = bodies[c.idx_a].vel;
+                    let vb = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
+                    let rv = va - vb;
+
+                    // Normal impulse targeting `vn >= c.bounce_bias` with accumulated clamping (>= 0).
+                    let vn = vec3_dot(rv, c.normal);
+                    let dj = (c.bounce_bias - vn) / inv_sum;
+                    let new_j = dmath::max(c.acc_normal_impulse + dj, 0.0);
+                    let delta_j = new_j - c.acc_normal_impulse;
+                    c.acc_normal_impulse = new_j;
+
+                    let imp_n = c.normal * delta_j;
+                    bodies[c.idx_a].vel += imp_n * inv_ma;
+                    if let Some(ib) = c.idx_b {
+                        bodies[ib].vel -= imp_n * inv_mb;
+                    }
+
+                    // Coulomb tangential friction with cone clamping (unwinds stale tangent impulse if normal unloads to 0).
+                    if c.friction > 0.0
+                        && (c.acc_normal_impulse > 0.0 || vec3_len_sq(c.acc_tangent_impulse) > 0.0)
+                    {
+                        let va2 = bodies[c.idx_a].vel;
+                        let vb2 = c.idx_b.map_or(Vec3::ZERO, |ib| bodies[ib].vel);
+                        let rv2 = va2 - vb2;
+                        let vt = rv2 - c.normal * vec3_dot(rv2, c.normal);
+                        let dj_t = -vt * (1.0 / inv_sum);
+                        let cand_t = c.acc_tangent_impulse + dj_t;
+                        let max_t = c.friction * c.acc_normal_impulse;
+                        let clamped_t = clamp_vec3_length(cand_t, max_t);
+                        let delta_t = clamped_t - c.acc_tangent_impulse;
+                        c.acc_tangent_impulse = clamped_t;
+
+                        bodies[c.idx_a].vel += delta_t * inv_ma;
+                        if let Some(ib) = c.idx_b {
+                            bodies[ib].vel -= delta_t * inv_mb;
+                        }
+                    }
+                }
+            }
+        } else {
+            // 6-DOF rotational normal + anisotropic 2x2 Coulomb friction solve strictly in f64
+            // so linear velocity and angular velocity share identical f64 precision across all
+            // PGS iterations (avoiding sub-ULP f32 linear loss on fast light props).
+            let mut vel_f64: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.vel)).collect();
+            for _ in 0..cfg.solver_iterations {
+                for c in &mut contacts {
+                    if c.sensor {
+                        continue;
+                    }
+                    let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
+                    let inv_mb = c.idx_b.map_or(0.0, |ib| f64::from(bodies[ib].inv_mass));
+                    let inv_ia = bodies[c.idx_a].inv_inertia_world;
+                    let inv_ib = c.idx_b.map_or(ZERO_MAT3, |ib| bodies[ib].inv_inertia_world);
+
+                    let n = v3_to_f64(c.normal);
+                    let p = v3_to_f64(c.point);
+                    let ra = sub3(p, v3_to_f64(bodies[c.idx_a].pos));
+                    let rb = c
+                        .idx_b
+                        .map_or([0.0; 3], |ib| sub3(p, v3_to_f64(bodies[ib].pos)));
+
+                    let rn_a = cross3(ra, n);
+                    let rn_b = cross3(rb, n);
+                    let k_n = inv_ma
+                        + inv_mb
+                        + dot3(rn_a, mat3_mul_vec3(inv_ia, rn_a))
+                        + dot3(rn_b, mat3_mul_vec3(inv_ib, rn_b));
+                    if k_n <= 0.0 {
+                        continue;
+                    }
+
+                    let va = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
+                    let vb = c.idx_b.map_or([0.0; 3], |ib| {
+                        point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
+                    });
+                    let vn = dot3(sub3(va, vb), n);
+                    let dj = (f64::from(c.bounce_bias) - vn) / k_n;
+                    let new_j = dmath::max_f64(c.acc_normal_f64 + dj, 0.0);
+                    let delta_j = new_j - c.acc_normal_f64;
+                    c.acc_normal_f64 = new_j;
+                    c.acc_normal_impulse = angular::canon_f32(new_j as f32);
+
+                    if delta_j != 0.0 {
+                        let imp_n = scale3(n, delta_j);
+                        vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(imp_n, inv_ma));
+                        bodies[c.idx_a].omega = add3(
+                            bodies[c.idx_a].omega,
+                            mat3_mul_vec3(inv_ia, cross3(ra, imp_n)),
+                        );
+                        if let Some(ib) = c.idx_b {
+                            vel_f64[ib] = sub3(vel_f64[ib], scale3(imp_n, inv_mb));
+                            bodies[ib].omega =
+                                sub3(bodies[ib].omega, mat3_mul_vec3(inv_ib, cross3(rb, imp_n)));
+                        }
+                    }
+
+                    if c.friction > 0.0
+                        && (c.acc_normal_f64 > 0.0
+                            || dot3(c.acc_tangent_f64, c.acc_tangent_f64) > 0.0)
+                    {
+                        let (t1, t2) = tangent_basis_f64(n);
+                        let va2 = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
+                        let vb2 = c.idx_b.map_or([0.0; 3], |ib| {
+                            point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
+                        });
+                        let rv2 = sub3(va2, vb2);
+                        let vt1 = dot3(rv2, t1);
+                        let vt2 = dot3(rv2, t2);
+
+                        let rt1_a = cross3(ra, t1);
+                        let rt2_a = cross3(ra, t2);
+                        let rt1_b = cross3(rb, t1);
+                        let rt2_b = cross3(rb, t2);
+                        let inv_m_sum = inv_ma + inv_mb;
+                        let a00 = inv_m_sum
+                            + dot3(rt1_a, mat3_mul_vec3(inv_ia, rt1_a))
+                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt1_b));
+                        let a11 = inv_m_sum
+                            + dot3(rt2_a, mat3_mul_vec3(inv_ia, rt2_a))
+                            + dot3(rt2_b, mat3_mul_vec3(inv_ib, rt2_b));
+                        let a01 = dot3(rt1_a, mat3_mul_vec3(inv_ia, rt2_a))
+                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt2_b));
+                        let det = a00 * a11 - a01 * a01;
+
+                        let (dj1, dj2) = if det > 1.0e-24 {
+                            (
+                                -(a11 * vt1 - a01 * vt2) / det,
+                                -(-a01 * vt1 + a00 * vt2) / det,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let cand_t =
+                            add3(c.acc_tangent_f64, add3(scale3(t1, dj1), scale3(t2, dj2)));
+                        let max_t = f64::from(c.friction) * c.acc_normal_f64;
+                        let clamped_t = clamp_len3(cand_t, max_t);
+                        let delta_t = sub3(clamped_t, c.acc_tangent_f64);
+                        c.acc_tangent_f64 = clamped_t;
+
+                        if dot3(delta_t, delta_t) > 0.0 {
+                            vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(delta_t, inv_ma));
+                            bodies[c.idx_a].omega = add3(
+                                bodies[c.idx_a].omega,
+                                mat3_mul_vec3(inv_ia, cross3(ra, delta_t)),
+                            );
+                            if let Some(ib) = c.idx_b {
+                                vel_f64[ib] = sub3(vel_f64[ib], scale3(delta_t, inv_mb));
+                                bodies[ib].omega = sub3(
+                                    bodies[ib].omega,
+                                    mat3_mul_vec3(inv_ib, cross3(rb, delta_t)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (b, v) in bodies.iter_mut().zip(vel_f64) {
+                if b.kind == BodyKind::Dynamic {
+                    b.vel = f64_to_v3(v);
                 }
             }
         }
@@ -524,6 +863,9 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         for b in &mut bodies {
             if b.kind == BodyKind::Dynamic {
                 b.vel = clamp_vec3_length(b.vel, cfg.max_speed);
+                if b.has_angular {
+                    b.omega = clamp_len3(b.omega, b.max_angular_speed);
+                }
             }
         }
     }
@@ -585,7 +927,13 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
 
     // 4. Write updated state back to ECS columns in deterministic order and verify finiteness.
     for b in &bodies {
-        if !b.pos.is_finite() || !b.vel.is_finite() {
+        if !b.pos.is_finite()
+            || !b.vel.is_finite()
+            || !b.rot.is_finite()
+            || !b.omega[0].is_finite()
+            || !b.omega[1].is_finite()
+            || !b.omega[2].is_finite()
+        {
             return Err(physics_err(format!(
                 "entity {:?} produced non-finite physics state",
                 b.entity
@@ -605,15 +953,24 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         let mut transforms = ctx.write::<Transform>()?;
         let mut rigid_bodies = ctx.write::<RigidBody>()?;
         let mut controllers = ctx.write::<CharacterController>()?;
+        let mut angular_bodies = if angular_enabled {
+            Some(ctx.write::<AngularBody>()?)
+        } else {
+            None
+        };
 
         for b in &bodies {
-            if b.kind != BodyKind::Static
-                && transforms
-                    .get(b.entity)
-                    .is_some_and(|tf| tf.translation != b.pos)
-                && let Some(mut tf) = transforms.get_mut(b.entity)
-            {
-                tf.translation = b.pos;
+            if b.kind != BodyKind::Static {
+                let want_rot = b.has_angular;
+                let needs_tf = transforms.get(b.entity).is_some_and(|tf| {
+                    tf.translation != b.pos || (want_rot && tf.rotation != b.rot)
+                });
+                if needs_tf && let Some(mut tf) = transforms.get_mut(b.entity) {
+                    tf.translation = b.pos;
+                    if want_rot {
+                        tf.rotation = b.rot;
+                    }
+                }
             }
             if b.has_rigid_body {
                 let next_vel = clamp_vec3_components(b.vel, 10_000.0);
@@ -638,6 +995,35 @@ pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     rb.force = next_force;
                     rb.impulse = next_impulse;
                     rb.grounded = b.grounded;
+                }
+            }
+            if b.has_angular
+                && let Some(ang_col) = angular_bodies.as_mut()
+            {
+                let next_omega = if b.kind == BodyKind::Static {
+                    b.raw_angular_velocity
+                } else {
+                    clamp_vec3_components(f64_to_v3(b.omega), 1_000.0)
+                };
+                let next_torque = if b.kind == BodyKind::Dynamic {
+                    Vec3::ZERO
+                } else {
+                    b.raw_torque
+                };
+                let next_ang_imp = if b.kind == BodyKind::Dynamic {
+                    Vec3::ZERO
+                } else {
+                    b.raw_angular_impulse
+                };
+                let needs_write = ang_col.get(b.entity).is_some_and(|ab| {
+                    ab.angular_velocity != next_omega
+                        || ab.torque != next_torque
+                        || ab.angular_impulse != next_ang_imp
+                });
+                if needs_write && let Some(mut ab) = ang_col.get_mut(b.entity) {
+                    ab.angular_velocity = next_omega;
+                    ab.torque = next_torque;
+                    ab.angular_impulse = next_ang_imp;
                 }
             }
         }
