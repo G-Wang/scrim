@@ -39,6 +39,8 @@ struct InstanceGpu {
     contact_shading_ext: vec4<f32>,
     billboard: vec4<f32>, // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = is_translucent
     surface_params: array<vec4<f32>, 4>,
+    lightmap_uv_transform: vec4<f32>,
+    lightmap_params: vec4<f32>,
 }
 
 @group(0) @binding(0)

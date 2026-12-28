@@ -1,15 +1,17 @@
 //! Renderer-owned, byte-bounded deterministic LRU cache for custom GPU meshes
-//! (`vb`, `ib`, and optional `skin_vb`) with split geometry + skin-influence
-//! content hashing and atomic staging/commit semantics.
+//! (`vb`, `ib`, optional `skin_vb`, and optional `lm_vb`) with split geometry,
+//! skin-influence, and lightmap-UV content hashing plus atomic staging/commit semantics.
 
-use super::{GpuMesh, MAX_CUSTOM_MESH_FRAME_BYTES, upload_mesh, upload_skin_vb};
+use super::{
+    GpuMesh, MAX_CUSTOM_MESH_FRAME_BYTES, upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
+};
 use crate::ir::{MAX_CUSTOM_MESHES, PreparedFrame, render_err};
 use scrim_core::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum distinct custom mesh keys resident on one [`super::Renderer`].
 pub const MAX_CACHED_CUSTOM_MESHES: usize = MAX_CUSTOM_MESHES;
-/// Maximum resident GPU vertex/index/skin-influence bytes for cached custom meshes (`128 MiB`).
+/// Maximum resident GPU vertex/index/skin-influence/lightmap-UV bytes for cached custom meshes (`128 MiB`).
 pub const MAX_CUSTOM_MESH_CACHE_BYTES: u64 = MAX_CUSTOM_MESH_FRAME_BYTES;
 
 struct CachedCustomMesh {
@@ -17,11 +19,14 @@ struct CachedCustomMesh {
     vertex_count: usize,
     index_count: usize,
     skin_hash: Option<[u64; 2]>,
+    lightmap_uv_hash: Option<[u64; 2]>,
     gpu: GpuMesh,
-    /// Resident GPU bytes (`vb + ib + skin_vb`).
+    /// Resident GPU bytes (`vb + ib + skin_vb + lm_vb`).
     bytes: u64,
     /// Portion of `bytes` attributable to `gpu.skin_vb` (`0` if unskinned).
     skin_bytes: u64,
+    /// Portion of `bytes` attributable to `gpu.lm_vb` (`0` if no lightmap UV1 buffer).
+    lightmap_uv_bytes: u64,
     last_used: u64,
 }
 
@@ -30,15 +35,16 @@ struct StagedFullMesh {
     vertex_count: usize,
     index_count: usize,
     skin_hash: Option<[u64; 2]>,
+    lightmap_uv_hash: Option<[u64; 2]>,
     gpu: GpuMesh,
     bytes: u64,
     skin_bytes: u64,
+    lightmap_uv_bytes: u64,
 }
 
-struct StagedSkinUpgrade {
-    skin_hash: [u64; 2],
-    skin_vb: wgpu::Buffer,
-    skin_bytes: u64,
+struct StagedStreamUpgrade {
+    skin: Option<([u64; 2], wgpu::Buffer, u64)>,
+    lightmap: Option<([u64; 2], wgpu::Buffer, u64)>,
 }
 
 /// Fallible staging output built against an immutable `&CustomMeshCache`.
@@ -48,11 +54,12 @@ struct StagedSkinUpgrade {
 pub(super) struct CustomMeshStage {
     referenced: BTreeSet<String>,
     referenced_skinned: BTreeSet<String>,
+    referenced_lightmap: BTreeSet<String>,
     pub(super) hits: usize,
     pub(super) misses: usize,
     pub(super) rehash_bytes: u64,
     staged_full: BTreeMap<String, StagedFullMesh>,
-    staged_skin_upgrades: BTreeMap<String, StagedSkinUpgrade>,
+    staged_stream_upgrades: BTreeMap<String, StagedStreamUpgrade>,
 }
 
 pub(super) struct CustomMeshCache {
@@ -96,14 +103,15 @@ impl CustomMeshCache {
     }
 
     /// Validates per-frame custom mesh budgets and uploads ONLY cache misses
-    /// (or skin-influence-only upgrades) into a local staging struct without
-    /// mutating the resident cache.
+    /// (or auxiliary skin-influence / lightmap-UV1 stream upgrades) into a local
+    /// staging struct without mutating the resident cache.
     pub(super) fn stage(
         &self,
         device: &wgpu::Device,
         prepared: &PreparedFrame<'_>,
         referenced_custom: &BTreeSet<&str>,
         referenced_skinned_custom: &BTreeSet<&str>,
+        referenced_lightmap_custom: &BTreeSet<&str>,
     ) -> Result<CustomMeshStage, Error> {
         if referenced_custom.len() > self.max_entries {
             return Err(render_err(format!(
@@ -129,7 +137,20 @@ impl CustomMeshCache {
             } else {
                 0
             };
-            let mesh_bytes = mesh.raw_byte_size().saturating_add(skin_bytes);
+            let lm_bytes = if referenced_lightmap_custom.contains(name) {
+                let lm = frame.lightmap_uvs.get(name).ok_or_else(|| {
+                    render_err(format!(
+                        "referenced lightmapped custom mesh {name:?} missing lightmap_uvs"
+                    ))
+                })?;
+                lm.byte_size() as u64
+            } else {
+                0
+            };
+            let mesh_bytes = mesh
+                .raw_byte_size()
+                .saturating_add(skin_bytes)
+                .saturating_add(lm_bytes);
             custom_bytes_total = custom_bytes_total.saturating_add(mesh_bytes);
             if custom_bytes_total > self.max_bytes {
                 return Err(render_err(format!(
@@ -143,7 +164,7 @@ impl CustomMeshCache {
         let mut misses = 0usize;
         let mut rehash_bytes = 0u64;
         let mut staged_full = BTreeMap::new();
-        let mut staged_skin_upgrades = BTreeMap::new();
+        let mut staged_stream_upgrades = BTreeMap::new();
 
         for &name in referenced_custom {
             let mesh = frame
@@ -154,39 +175,66 @@ impl CustomMeshCache {
             } else {
                 None
             };
+            let req_lm = if referenced_lightmap_custom.contains(name) {
+                Some(&frame.lightmap_uvs[name])
+            } else {
+                None
+            };
             let (mhash, hashed_bytes) = prepared
                 .custom_mesh_hash(name)
                 .unwrap_or_else(|| (mesh.content_hash(), mesh.raw_byte_size()));
             rehash_bytes = rehash_bytes.saturating_add(hashed_bytes);
             let shash = req_skin.map(|inf| inf.content_hash());
+            let lm_hash = req_lm.map(|lm| lm.content_hash());
             let base_bytes = mesh.raw_byte_size();
             let skin_bytes = req_skin.map_or(0, |inf| inf.byte_size() as u64);
+            let lm_bytes = req_lm.map_or(0, |lm| lm.byte_size() as u64);
 
             if let Some(cached) = self.entries.get(name)
                 && cached.mesh_hash == mhash
                 && cached.vertex_count == mesh.vertices.len()
                 && cached.index_count == mesh.indices.len()
             {
-                if req_skin.is_none() || cached.skin_hash == shash {
+                let need_skin = req_skin.is_some() && cached.skin_hash != shash;
+                let need_lm = req_lm.is_some() && cached.lightmap_uv_hash != lm_hash;
+                if !need_skin && !need_lm {
                     hits += 1;
                     continue;
                 }
-                // Geometry matches, only skin_influences need an upload/upgrade.
-                let inf = req_skin.expect("req_skin checked Some");
-                let skin_vb = upload_skin_vb(device, name, mesh.vertices.len(), inf.influences())?;
+                // Geometry matches; upload only changed auxiliary vertex streams in place.
+                let skin_upg = if need_skin {
+                    let inf = req_skin.expect("req_skin checked Some");
+                    let skin_vb =
+                        upload_skin_vb(device, name, mesh.vertices.len(), inf.influences())?;
+                    Some((shash.expect("shash checked Some"), skin_vb, skin_bytes))
+                } else {
+                    None
+                };
+                let lm_upg = if need_lm {
+                    let lm = req_lm.expect("req_lm checked Some");
+                    let lm_vb = upload_lightmap_uv_vb(device, name, mesh.vertices.len(), lm.uvs())?;
+                    Some((lm_hash.expect("lm_hash checked Some"), lm_vb, lm_bytes))
+                } else {
+                    None
+                };
                 misses += 1;
-                staged_skin_upgrades.insert(
+                staged_stream_upgrades.insert(
                     name.to_string(),
-                    StagedSkinUpgrade {
-                        skin_hash: shash.expect("shash checked Some"),
-                        skin_vb,
-                        skin_bytes,
+                    StagedStreamUpgrade {
+                        skin: skin_upg,
+                        lightmap: lm_upg,
                     },
                 );
                 continue;
             }
 
-            let gpu = upload_mesh(device, name, mesh, req_skin.map(|inf| inf.influences()))?;
+            let gpu = upload_mesh(
+                device,
+                name,
+                mesh,
+                req_skin.map(|inf| inf.influences()),
+                req_lm.map(|lm| lm.uvs()),
+            )?;
             misses += 1;
             staged_full.insert(
                 name.to_string(),
@@ -195,9 +243,13 @@ impl CustomMeshCache {
                     vertex_count: mesh.vertices.len(),
                     index_count: mesh.indices.len(),
                     skin_hash: shash,
+                    lightmap_uv_hash: lm_hash,
                     gpu,
-                    bytes: base_bytes.saturating_add(skin_bytes),
+                    bytes: base_bytes
+                        .saturating_add(skin_bytes)
+                        .saturating_add(lm_bytes),
                     skin_bytes,
+                    lightmap_uv_bytes: lm_bytes,
                 },
             );
         }
@@ -208,11 +260,15 @@ impl CustomMeshCache {
                 .iter()
                 .map(|&s| s.to_string())
                 .collect(),
+            referenced_lightmap: referenced_lightmap_custom
+                .iter()
+                .map(|&s| s.to_string())
+                .collect(),
             hits,
             misses,
             rehash_bytes,
             staged_full,
-            staged_skin_upgrades,
+            staged_stream_upgrades,
         })
     }
 
@@ -233,21 +289,31 @@ impl CustomMeshCache {
             }
         }
 
-        // 2. Apply skin-only upgrades to live entries in place.
-        for (key, upg) in stage.staged_skin_upgrades {
+        // 2. Apply auxiliary stream upgrades (`skin_vb` / `lm_vb`) to live entries in place.
+        for (key, upg) in stage.staged_stream_upgrades {
             if let Some(entry) = self.entries.get_mut(&key) {
-                let next_bytes = entry
-                    .bytes
-                    .saturating_sub(entry.skin_bytes)
-                    .saturating_add(upg.skin_bytes);
+                let mut next_bytes = entry.bytes;
+                if let Some((skin_hash, skin_vb, skin_bytes)) = upg.skin {
+                    next_bytes = next_bytes
+                        .saturating_sub(entry.skin_bytes)
+                        .saturating_add(skin_bytes);
+                    entry.gpu.skin_vb = Some(skin_vb);
+                    entry.skin_hash = Some(skin_hash);
+                    entry.skin_bytes = skin_bytes;
+                }
+                if let Some((lm_hash, lm_vb, lm_bytes)) = upg.lightmap {
+                    next_bytes = next_bytes
+                        .saturating_sub(entry.lightmap_uv_bytes)
+                        .saturating_add(lm_bytes);
+                    entry.gpu.lm_vb = Some(lm_vb);
+                    entry.lightmap_uv_hash = Some(lm_hash);
+                    entry.lightmap_uv_bytes = lm_bytes;
+                }
                 self.bytes = self
                     .bytes
                     .saturating_sub(entry.bytes)
                     .saturating_add(next_bytes);
-                entry.gpu.skin_vb = Some(upg.skin_vb);
-                entry.skin_hash = Some(upg.skin_hash);
                 entry.bytes = next_bytes;
-                entry.skin_bytes = upg.skin_bytes;
                 entry.last_used = seq;
             }
         }
@@ -284,16 +350,16 @@ impl CustomMeshCache {
             }
         }
 
-        // 5. If live unskinned hits still carry old unused `skin_vb` buffers that push
-        //    projected bytes over budget, strip those unused skin buffers deterministically.
+        // 5. If live hits still carry old unused `skin_vb` or `lm_vb` buffers that push
+        //    projected bytes over budget, strip those unused streams deterministically.
         if projected_bytes > self.max_bytes {
-            let strip_keys: Vec<String> = self
+            let strip_skin_keys: Vec<String> = self
                 .entries
                 .iter()
                 .filter(|(k, e)| e.skin_bytes > 0 && !stage.referenced_skinned.contains(k.as_str()))
                 .map(|(k, _)| k.clone())
                 .collect();
-            for key in strip_keys {
+            for key in strip_skin_keys {
                 if projected_bytes <= self.max_bytes {
                     break;
                 }
@@ -303,6 +369,30 @@ impl CustomMeshCache {
                     entry.skin_hash = None;
                     entry.bytes -= freed;
                     entry.skin_bytes = 0;
+                    self.bytes -= freed;
+                    projected_bytes -= freed;
+                }
+            }
+        }
+        if projected_bytes > self.max_bytes {
+            let strip_lm_keys: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|(k, e)| {
+                    e.lightmap_uv_bytes > 0 && !stage.referenced_lightmap.contains(k.as_str())
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in strip_lm_keys {
+                if projected_bytes <= self.max_bytes {
+                    break;
+                }
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    let freed = entry.lightmap_uv_bytes;
+                    entry.gpu.lm_vb = None;
+                    entry.lightmap_uv_hash = None;
+                    entry.bytes -= freed;
+                    entry.lightmap_uv_bytes = 0;
                     self.bytes -= freed;
                     projected_bytes -= freed;
                 }
@@ -319,9 +409,11 @@ impl CustomMeshCache {
                     vertex_count: staged.vertex_count,
                     index_count: staged.index_count,
                     skin_hash: staged.skin_hash,
+                    lightmap_uv_hash: staged.lightmap_uv_hash,
                     gpu: staged.gpu,
                     bytes: staged.bytes,
                     skin_bytes: staged.skin_bytes,
+                    lightmap_uv_bytes: staged.lightmap_uv_bytes,
                     last_used: seq,
                 },
             );

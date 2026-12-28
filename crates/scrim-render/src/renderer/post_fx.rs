@@ -239,7 +239,10 @@ impl HdrState {
                 module: scene_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(vertex_layout.clone())],
+                buffers: &[
+                    Some(vertex_layout.clone()),
+                    Some(skin::vertex_layout_lightmap_uv()),
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -280,7 +283,7 @@ impl HdrState {
                     module: scene_shader,
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(vertex_layout)],
+                    buffers: &[Some(vertex_layout), Some(skin::vertex_layout_lightmap_uv())],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,

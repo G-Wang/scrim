@@ -589,6 +589,8 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "metallic_roughness_tex",
     "emissive_tex",
     "micro_detail_tex",
+    "lightmap_tex",
+    "lightmap_sampler",
     "skin_mats",
     // Internal structs & constants
     "SCRIM_PI",
@@ -601,6 +603,7 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "AreaLightUniforms",
     "VertexIn",
     "SkinIn",
+    "LightmapUvIn",
     "BillboardBasis",
     "SkyOut",
     "MainOut",

@@ -12,8 +12,9 @@ pub const MAX_TEXTURE_CACHE_BYTES: usize = crate::ir::MAX_FRAME_TEXTURE_BYTES;
 /// single validated frame simultaneously references more distinct tuples).
 pub(super) const MAX_CACHED_GROUPS: usize = 512;
 
-/// Canonical 5-slot material binding tuple: `[base_color, normal, metallic_roughness, emissive, micro_detail]`.
-pub(super) type MaterialTextureKey = [Option<u64>; 5];
+/// Canonical 6-slot material binding tuple:
+/// `[base_color, normal, metallic_roughness, emissive, micro_detail, lightmap]`.
+pub(super) type MaterialTextureKey = [Option<u64>; 6];
 
 pub(super) fn material_key(m: &Material) -> MaterialTextureKey {
     [
@@ -22,6 +23,7 @@ pub(super) fn material_key(m: &Material) -> MaterialTextureKey {
         m.metallic_roughness_texture,
         m.emissive_texture,
         m.micro_detail_texture,
+        m.lightmap_texture,
     ]
 }
 
@@ -55,9 +57,11 @@ struct CachedGroup {
 pub(super) struct TextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    lightmap_sampler: wgpu::Sampler,
     white_srgb: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     white_linear: wgpu::TextureView,
+    black_linear: wgpu::TextureView,
     default_group: wgpu::BindGroup,
     images: BTreeMap<u64, CachedImage>,
     groups: BTreeMap<MaterialTextureKey, CachedGroup>,
@@ -93,12 +97,27 @@ impl TextureCache {
                 tex_entry(3),
                 tex_entry(4),
                 tex_entry(5),
+                tex_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("scrim-material-repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let lightmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scrim-lightmap-clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
@@ -130,22 +149,35 @@ impl TextureCache {
             &[255, 255, 255, 255],
             "scrim-fallback-white-linear",
         );
+        let black_linear = upload_image(
+            device,
+            queue,
+            1,
+            1,
+            TextureColorSpace::Linear,
+            &[0, 0, 0, 255],
+            "scrim-fallback-black-linear",
+        );
         let default_group = create_material_group(
             device,
             &layout,
             &sampler,
+            &lightmap_sampler,
             &white_srgb,
             &flat_normal,
             &white_linear,
             &white_srgb,
             &flat_normal,
+            &black_linear,
         );
         Self {
             layout,
             sampler,
+            lightmap_sampler,
             white_srgb,
             flat_normal,
             white_linear,
+            black_linear,
             default_group,
             images: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -170,7 +202,7 @@ impl TextureCache {
         let mut used_tuples = BTreeSet::new();
         for inst in instances {
             let tuple = material_key(&inst.material);
-            if tuple != [None; 5] {
+            if tuple != [None; 6] {
                 used_tuples.insert(tuple);
                 for key in tuple.into_iter().flatten() {
                     used_keys.insert(key);
@@ -251,15 +283,18 @@ impl TextureCache {
             let mr_v = tuple[2].map_or(&self.white_linear, |k| &self.images[&k].view);
             let emissive_v = tuple[3].map_or(&self.white_srgb, |k| &self.images[&k].view);
             let micro_v = tuple[4].map_or(&self.flat_normal, |k| &self.images[&k].view);
+            let lightmap_v = tuple[5].map_or(&self.black_linear, |k| &self.images[&k].view);
             let group = create_material_group(
                 device,
                 &self.layout,
                 &self.sampler,
+                &self.lightmap_sampler,
                 base_v,
                 normal_v,
                 mr_v,
                 emissive_v,
                 micro_v,
+                lightmap_v,
             );
             self.groups.insert(
                 tuple,
@@ -290,7 +325,7 @@ impl TextureCache {
     }
 
     pub(super) fn group(&self, key: MaterialTextureKey) -> &wgpu::BindGroup {
-        if key == [None; 5] {
+        if key == [None; 6] {
             &self.default_group
         } else {
             &self.groups[&key].group
@@ -299,7 +334,7 @@ impl TextureCache {
 
     #[cfg(test)]
     pub(super) fn base_group(&self, key: Option<u64>) -> &wgpu::BindGroup {
-        self.group([key, None, None, None, None])
+        self.group([key, None, None, None, None, None])
     }
 
     #[cfg(test)]
@@ -406,11 +441,13 @@ fn create_material_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
+    lightmap_sampler: &wgpu::Sampler,
     base_color: &wgpu::TextureView,
     normal: &wgpu::TextureView,
     metallic_roughness: &wgpu::TextureView,
     emissive: &wgpu::TextureView,
     micro_detail: &wgpu::TextureView,
+    lightmap: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         layout,
@@ -439,6 +476,14 @@ fn create_material_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(micro_detail),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(lightmap),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
             },
         ],
     })
