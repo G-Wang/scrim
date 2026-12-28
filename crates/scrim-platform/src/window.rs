@@ -379,73 +379,261 @@ impl GpuState {
         self.reconfigure();
         Ok(())
     }
+}
 
-    fn render_and_present(
-        &mut self,
-        frame: &Frame,
-        tex: wgpu::SurfaceTexture,
-        w: u32,
-        h: u32,
-        reconfigure_after: bool,
-    ) -> Result<PresentOutcome, Error> {
-        if tex.texture.width() != w || tex.texture.height() != h {
-            drop(tex);
-            self.reconfigure();
-            return Ok(PresentOutcome::Skipped);
-        }
-        let view = tex
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        self.renderer.render_to_view(frame, &view, w, h)?;
-        self.window.pre_present_notify();
-        self.queue.present(tex);
-        if reconfigure_after {
-            self.reconfigure();
-        }
-        Ok(PresentOutcome::Presented)
+/// Borrowed post-tonemap presentation target and read-only simulation handle
+/// passed to the optional overlay callback in [`run_desktop_with_overlay`].
+///
+/// The swapchain texture behind [`Self::view`] already holds the completed,
+/// tonemapped `scrim-render` frame (`StoreOp::Store`) and accepts a subsequent
+/// render pass with `LoadOp::Load` matching [`Self::format`].
+///
+/// # Presentation-Only Guarantee
+/// Desktop overlays are strictly presentation-only:
+/// - They never mutate simulation state and never affect `Sim::hash` or
+///   `Frame::ir_hash`.
+/// - Ordinary offline captures (`Renderer::render`, `Renderer::render_to_view`,
+///   and `scrim clip`) do **not** run desktop overlays.
+/// - Skipped, occluded, timed-out, or size-mismatched frames never invoke the
+///   overlay callback.
+/// - For straight RGBA8 buffers (such as `scrim_ui::rasterize_rgba8`), upload
+///   to an `Rgba8UnormSrgb` texture when `format.has_srgb_suffix()` (or
+///   `Rgba8Unorm` otherwise), premultiply in the fragment shader
+///   (`vec4(s.rgb * s.a, s.a)`), and blend with
+///   `BlendState::PREMULTIPLIED_ALPHA_BLENDING` to avoid double-darkening
+///   semi-transparent edges on sRGB swapchains.
+#[non_exhaustive]
+pub struct OverlayContext<'a> {
+    /// Device owning [`Self::view`] and the swapchain surface.
+    pub device: &'a wgpu::Device,
+    /// Queue paired with [`Self::device`]; `render_to_view` has already submitted.
+    pub queue: &'a wgpu::Queue,
+    /// Default view of the acquired swapchain texture (`RENDER_ATTACHMENT`).
+    pub view: &'a wgpu::TextureView,
+    /// Swapchain texture format (prefers `Bgra8UnormSrgb` / `Rgba8UnormSrgb`).
+    pub format: wgpu::TextureFormat,
+    /// Clamped physical width in pixels matching `view`.
+    pub width: u32,
+    /// Clamped physical height in pixels matching `view`.
+    pub height: u32,
+    /// Read-only simulation view (exposes `sim.tick()`, `sim.elapsed()`, and any
+    /// game-owned pause/menu/HUD resources).
+    pub sim: &'a Sim,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_target_with_overlay<O>(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &Frame,
+    sim: &Sim,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    overlay: &mut O,
+) -> Result<(), Error>
+where
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error>,
+{
+    renderer.render_to_view(frame, view, width, height)?;
+    let ctx = OverlayContext {
+        device,
+        queue,
+        view,
+        format,
+        width,
+        height,
+        sim,
+    };
+    overlay(&ctx)
+}
+
+trait SurfaceTarget {
+    fn dimensions(&self) -> (u32, u32);
+}
+
+impl SurfaceTarget for wgpu::SurfaceTexture {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.texture.width(), self.texture.height())
     }
+}
 
-    fn present_frame(&mut self, frame: &Frame) -> Result<PresentOutcome, Error> {
-        let w = self.surface_cfg.width;
-        let h = self.surface_cfg.height;
-        if w == 0 || h == 0 {
-            return Ok(PresentOutcome::Skipped);
-        }
-        if self.surface.is_none() {
-            self.recreate_surface()?;
-        }
-        if !self.configured {
-            self.reconfigure();
-        }
-        let Some(surface) = &self.surface else {
-            return Ok(PresentOutcome::Skipped);
-        };
-        match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex) => {
-                self.render_and_present(frame, tex, w, h, false)
-            }
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                // Present valid suboptimal frames (e.g. Wayland fractional scaling)
-                // before reconfiguring so the window never freezes blank.
-                self.render_and_present(frame, tex, w, h, true)
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => Ok(PresentOutcome::TimedOut),
-            wgpu::CurrentSurfaceTexture::Occluded => Ok(PresentOutcome::Occluded),
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.reconfigure();
-                Ok(PresentOutcome::Skipped)
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                self.recreate_surface()?;
-                Ok(PresentOutcome::Skipped)
-            }
-            wgpu::CurrentSurfaceTexture::Validation => Err(render_err(
-                "wgpu surface acquisition failed with a validation error",
-            )),
+enum SurfaceAcquire<T> {
+    Success(T),
+    Suboptimal(T),
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+impl SurfaceAcquire<wgpu::SurfaceTexture> {
+    fn from_wgpu(tex: wgpu::CurrentSurfaceTexture) -> Self {
+        match tex {
+            wgpu::CurrentSurfaceTexture::Success(t) => Self::Success(t),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => Self::Suboptimal(t),
+            wgpu::CurrentSurfaceTexture::Timeout => Self::Timeout,
+            wgpu::CurrentSurfaceTexture::Occluded => Self::Occluded,
+            wgpu::CurrentSurfaceTexture::Outdated => Self::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => Self::Lost,
+            wgpu::CurrentSurfaceTexture::Validation => Self::Validation,
         }
     }
 }
 
+trait PresentHost {
+    type SurfaceTex: SurfaceTarget;
+
+    fn surface_size(&self) -> (u32, u32);
+    fn has_surface(&self) -> bool;
+    fn is_configured(&self) -> bool;
+    fn reconfigure(&mut self);
+    fn recreate_surface(&mut self) -> Result<(), Error>;
+    fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>>;
+    fn render_and_overlay(&mut self, tex: &Self::SurfaceTex, w: u32, h: u32) -> Result<(), Error>;
+    fn pre_present_and_present(&mut self, tex: Self::SurfaceTex);
+}
+
+fn drive_present_frame<H: PresentHost>(host: &mut H) -> Result<PresentOutcome, Error> {
+    let (w, h) = host.surface_size();
+    if w == 0 || h == 0 {
+        return Ok(PresentOutcome::Skipped);
+    }
+    if !host.has_surface() {
+        host.recreate_surface()?;
+    }
+    if !host.is_configured() {
+        host.reconfigure();
+    }
+    let Some(acquired) = host.acquire_texture() else {
+        return Ok(PresentOutcome::Skipped);
+    };
+    let (tex, reconfigure_after) = match acquired {
+        SurfaceAcquire::Success(tex) => (tex, false),
+        SurfaceAcquire::Suboptimal(tex) => {
+            // Present valid suboptimal frames (e.g. Wayland fractional scaling)
+            // before reconfiguring so the window never freezes blank.
+            (tex, true)
+        }
+        SurfaceAcquire::Timeout => return Ok(PresentOutcome::TimedOut),
+        SurfaceAcquire::Occluded => return Ok(PresentOutcome::Occluded),
+        SurfaceAcquire::Outdated => {
+            host.reconfigure();
+            return Ok(PresentOutcome::Skipped);
+        }
+        SurfaceAcquire::Lost => {
+            host.recreate_surface()?;
+            return Ok(PresentOutcome::Skipped);
+        }
+        SurfaceAcquire::Validation => {
+            return Err(render_err(
+                "wgpu surface acquisition failed with a validation error",
+            ));
+        }
+    };
+    let (tw, th) = tex.dimensions();
+    if tw != w || th != h {
+        drop(tex);
+        host.reconfigure();
+        return Ok(PresentOutcome::Skipped);
+    }
+    if let Err(err) = host.render_and_overlay(&tex, w, h) {
+        drop(tex);
+        return Err(err);
+    }
+    host.pre_present_and_present(tex);
+    if reconfigure_after {
+        host.reconfigure();
+    }
+    Ok(PresentOutcome::Presented)
+}
+
+struct GpuPresentAdapter<'a, O> {
+    gpu: &'a mut GpuState,
+    frame: &'a Frame,
+    sim: &'a Sim,
+    overlay: &'a mut O,
+}
+
+impl<O> PresentHost for GpuPresentAdapter<'_, O>
+where
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error>,
+{
+    type SurfaceTex = wgpu::SurfaceTexture;
+
+    fn surface_size(&self) -> (u32, u32) {
+        (self.gpu.surface_cfg.width, self.gpu.surface_cfg.height)
+    }
+
+    fn has_surface(&self) -> bool {
+        self.gpu.surface.is_some()
+    }
+
+    fn is_configured(&self) -> bool {
+        self.gpu.configured
+    }
+
+    fn reconfigure(&mut self) {
+        self.gpu.reconfigure();
+    }
+
+    fn recreate_surface(&mut self) -> Result<(), Error> {
+        self.gpu.recreate_surface()
+    }
+
+    fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>> {
+        let surface = self.gpu.surface.as_ref()?;
+        Some(SurfaceAcquire::from_wgpu(surface.get_current_texture()))
+    }
+
+    fn render_and_overlay(&mut self, tex: &Self::SurfaceTex, w: u32, h: u32) -> Result<(), Error> {
+        let view = tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        render_target_with_overlay(
+            &mut self.gpu.renderer,
+            &self.gpu.device,
+            &self.gpu.queue,
+            self.frame,
+            self.sim,
+            &view,
+            self.gpu.surface_cfg.format,
+            w,
+            h,
+            self.overlay,
+        )
+    }
+
+    fn pre_present_and_present(&mut self, tex: Self::SurfaceTex) {
+        self.gpu.window.pre_present_notify();
+        self.gpu.queue.present(tex);
+    }
+}
+
+impl GpuState {
+    fn present_frame<O>(
+        &mut self,
+        frame: &Frame,
+        sim: &Sim,
+        overlay: &mut O,
+    ) -> Result<PresentOutcome, Error>
+    where
+        O: FnMut(&OverlayContext<'_>) -> Result<(), Error>,
+    {
+        let mut adapter = GpuPresentAdapter {
+            gpu: self,
+            frame,
+            sim,
+            overlay,
+        };
+        drive_present_frame(&mut adapter)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentOutcome {
     Presented,
     Skipped,
@@ -472,10 +660,11 @@ fn request_compatible_adapter(
     })
 }
 
-struct DesktopApp<F> {
+struct DesktopApp<F, O> {
     cfg: PlatformConfig,
     session: LiveSession,
     extract: F,
+    overlay: O,
     gpu: Option<GpuState>,
     last_frame: Instant,
     last_cursor: Option<(f64, f64)>,
@@ -483,9 +672,10 @@ struct DesktopApp<F> {
     error: Option<Error>,
 }
 
-impl<F> DesktopApp<F>
+impl<F, O> DesktopApp<F, O>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
 {
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: Error) {
         if self.error.is_none() {
@@ -501,9 +691,10 @@ where
     }
 }
 
-impl<F> ApplicationHandler for DesktopApp<F>
+impl<F, O> ApplicationHandler for DesktopApp<F, O>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
@@ -662,8 +853,9 @@ where
                         return;
                     }
                 };
+                let sim = self.session.sim();
                 let outcome = match &mut self.gpu {
-                    Some(gpu) => gpu.present_frame(&frame),
+                    Some(gpu) => gpu.present_frame(&frame, sim, &mut self.overlay),
                     None => return,
                 };
                 match outcome {
@@ -714,19 +906,16 @@ where
     }
 }
 
-/// Runs an interactive desktop window for `sim` and returns the session's
-/// lossless [`InputRecord`] when the user closes the window.
-///
-/// The returned [`InputRecord`] feeds directly into `Sim::replay`, `scrim replay`,
-/// `scrim inspect`, and `scrim clip` for bit-exact offline reproduction.
-pub fn run_desktop<F>(
+fn run_desktop_inner<F, O>(
     sim: Sim,
     bindings: Bindings,
     cfg: PlatformConfig,
     extract: F,
+    overlay: O,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
 {
     let session = LiveSession::new(sim, bindings, &cfg)?;
     let event_loop = EventLoop::new()
@@ -736,6 +925,7 @@ where
         cfg,
         session,
         extract,
+        overlay,
         gpu: None,
         last_frame: Instant::now(),
         last_cursor: None,
@@ -750,6 +940,55 @@ where
         return Err(err);
     }
     Ok(app.session.record())
+}
+
+/// Runs an interactive desktop window for `sim` and returns the session's
+/// lossless [`InputRecord`] when the user closes the window.
+///
+/// The returned [`InputRecord`] feeds directly into `Sim::replay`, `scrim replay`,
+/// `scrim inspect`, and `scrim clip` for bit-exact offline reproduction.
+pub fn run_desktop<F>(
+    sim: Sim,
+    bindings: Bindings,
+    cfg: PlatformConfig,
+    extract: F,
+) -> Result<InputRecord, Error>
+where
+    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+{
+    run_desktop_inner(sim, bindings, cfg, extract, |_: &OverlayContext<'_>| Ok(()))
+}
+
+/// Runs an interactive desktop window for `sim` with an opt-in post-tonemap
+/// `overlay` callback invoked on every presented frame right between
+/// `Renderer::render_to_view` and swapchain presentation.
+///
+/// Use this hook to composite sharp viewport-space UI/HUD passes (such as a
+/// `scrim_ui::rasterize_rgba8` texture blit) after 3D post-processing (DoF,
+/// bloom, exposure, tonemapping) without owning a second window/surface loop
+/// or adding a `scrim-ui` dependency to `scrim-platform`.
+///
+/// # Presentation-Only Contract
+/// - Overlays never mutate `Sim` and never change `Sim::hash`, `Frame::ir_hash`,
+///   or the returned [`InputRecord`].
+/// - Ordinary offline captures (`Renderer::render`, `Renderer::render_to_view`,
+///   and `scrim clip`) do **not** run desktop overlays.
+/// - Skipped (`0x0`, `Outdated`, `Lost`, dimension mismatch), timed-out, and
+///   occluded surfaces do **not** invoke `overlay`.
+/// - Returning `Err(err)` from `overlay` drops the swapchain texture without
+///   presenting and exits the window loop cleanly with `Err(err)`.
+pub fn run_desktop_with_overlay<F, O>(
+    sim: Sim,
+    bindings: Bindings,
+    cfg: PlatformConfig,
+    extract: F,
+    overlay: O,
+) -> Result<InputRecord, Error>
+where
+    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+{
+    run_desktop_inner(sim, bindings, cfg, extract, overlay)
 }
 
 #[cfg(test)]
@@ -965,5 +1204,845 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "E-RENDER");
+    }
+
+    #[derive(Clone, Copy)]
+    struct FakeTex(u32, u32);
+
+    impl SurfaceTarget for FakeTex {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.0, self.1)
+        }
+    }
+
+    struct MockPresentHost {
+        size: (u32, u32),
+        has_surface: bool,
+        configured: bool,
+        next_acquire: Option<SurfaceAcquire<FakeTex>>,
+        render_ok: bool,
+        overlay_err: Option<&'static str>,
+        recreate_err: Option<&'static str>,
+        reconfigure_calls: usize,
+        recreate_calls: usize,
+        render_calls: usize,
+        overlay_calls: usize,
+        overlay_sizes: Vec<(u32, u32)>,
+        present_calls: usize,
+    }
+
+    impl MockPresentHost {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                size: (width, height),
+                has_surface: true,
+                configured: true,
+                next_acquire: None,
+                render_ok: true,
+                overlay_err: None,
+                recreate_err: None,
+                reconfigure_calls: 0,
+                recreate_calls: 0,
+                render_calls: 0,
+                overlay_calls: 0,
+                overlay_sizes: Vec::new(),
+                present_calls: 0,
+            }
+        }
+    }
+
+    impl PresentHost for MockPresentHost {
+        type SurfaceTex = FakeTex;
+
+        fn surface_size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        fn has_surface(&self) -> bool {
+            self.has_surface
+        }
+
+        fn is_configured(&self) -> bool {
+            self.configured
+        }
+
+        fn reconfigure(&mut self) {
+            self.reconfigure_calls += 1;
+            self.configured = self.has_surface && self.size.0 > 0 && self.size.1 > 0;
+        }
+
+        fn recreate_surface(&mut self) -> Result<(), Error> {
+            self.recreate_calls += 1;
+            if let Some(msg) = self.recreate_err {
+                return Err(render_err(msg));
+            }
+            self.has_surface = true;
+            self.reconfigure();
+            Ok(())
+        }
+
+        fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>> {
+            if !self.has_surface {
+                return None;
+            }
+            self.next_acquire.take()
+        }
+
+        fn render_and_overlay(
+            &mut self,
+            _tex: &Self::SurfaceTex,
+            w: u32,
+            h: u32,
+        ) -> Result<(), Error> {
+            self.render_calls += 1;
+            if !self.render_ok {
+                return Err(render_err("render_to_view failed"));
+            }
+            self.overlay_calls += 1;
+            self.overlay_sizes.push((w, h));
+            if let Some(msg) = self.overlay_err {
+                return Err(Error::new("E-OVERLAY", msg));
+            }
+            Ok(())
+        }
+
+        fn pre_present_and_present(&mut self, _tex: Self::SurfaceTex) {
+            self.present_calls += 1;
+        }
+    }
+
+    #[test]
+    fn drive_present_frame_skips_overlay_on_unavailable_and_aborts_on_error() {
+        // 1. Minimized 0x0 skips without invoking render, overlay, or present.
+        let mut h = MockPresentHost::new(0, 480);
+        h.next_acquire = Some(SurfaceAcquire::Success(FakeTex(0, 480)));
+        assert_eq!(
+            drive_present_frame(&mut h).unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            (h.render_calls, h.overlay_calls, h.present_calls),
+            (0, 0, 0)
+        );
+
+        // 2. Outdated, Lost, Timeout, Occluded, and Validation never invoke overlay.
+        for (acq, expected) in [
+            (SurfaceAcquire::Outdated, PresentOutcome::Skipped),
+            (SurfaceAcquire::Lost, PresentOutcome::Skipped),
+            (SurfaceAcquire::Timeout, PresentOutcome::TimedOut),
+            (SurfaceAcquire::Occluded, PresentOutcome::Occluded),
+        ] {
+            let mut h = MockPresentHost::new(640, 360);
+            h.next_acquire = Some(acq);
+            assert_eq!(drive_present_frame(&mut h).unwrap(), expected);
+            assert_eq!(
+                (h.render_calls, h.overlay_calls, h.present_calls),
+                (0, 0, 0)
+            );
+        }
+        let mut h_val = MockPresentHost::new(640, 360);
+        h_val.next_acquire = Some(SurfaceAcquire::Validation);
+        assert_eq!(
+            drive_present_frame(&mut h_val).unwrap_err().code,
+            "E-RENDER"
+        );
+        assert_eq!(
+            (h_val.render_calls, h_val.overlay_calls, h_val.present_calls),
+            (0, 0, 0)
+        );
+
+        // 3. Stale swapchain texture dimensions skip and reconfigure without overlay.
+        let mut h_mis = MockPresentHost::new(640, 360);
+        h_mis.next_acquire = Some(SurfaceAcquire::Success(FakeTex(320, 180)));
+        assert_eq!(
+            drive_present_frame(&mut h_mis).unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(h_mis.reconfigure_calls, 1);
+        assert_eq!(
+            (h_mis.render_calls, h_mis.overlay_calls, h_mis.present_calls),
+            (0, 0, 0)
+        );
+
+        // 4. Missing surface that fails recreation returns Err without invoking overlay.
+        let mut h_rec = MockPresentHost::new(640, 360);
+        h_rec.has_surface = false;
+        h_rec.recreate_err = Some("lost surface");
+        assert_eq!(
+            drive_present_frame(&mut h_rec).unwrap_err().code,
+            "E-RENDER"
+        );
+        assert_eq!(
+            (
+                h_rec.recreate_calls,
+                h_rec.overlay_calls,
+                h_rec.present_calls
+            ),
+            (1, 0, 0)
+        );
+
+        // 5. Render error short-circuits before overlay and present.
+        let mut h_rerr = MockPresentHost::new(640, 360);
+        h_rerr.render_ok = false;
+        h_rerr.next_acquire = Some(SurfaceAcquire::Success(FakeTex(640, 360)));
+        assert_eq!(
+            drive_present_frame(&mut h_rerr).unwrap_err().code,
+            "E-RENDER"
+        );
+        assert_eq!(
+            (
+                h_rerr.render_calls,
+                h_rerr.overlay_calls,
+                h_rerr.present_calls
+            ),
+            (1, 0, 0)
+        );
+
+        // 6. Overlay error propagates and drops texture without presenting.
+        let mut h_oerr = MockPresentHost::new(640, 360);
+        h_oerr.overlay_err = Some("overlay failure");
+        h_oerr.next_acquire = Some(SurfaceAcquire::Success(FakeTex(640, 360)));
+        assert_eq!(
+            drive_present_frame(&mut h_oerr).unwrap_err().code,
+            "E-OVERLAY"
+        );
+        assert_eq!(
+            (
+                h_oerr.render_calls,
+                h_oerr.overlay_calls,
+                h_oerr.present_calls
+            ),
+            (1, 1, 0)
+        );
+
+        // 7. Suboptimal valid texture invokes overlay, presents, then reconfigures.
+        let mut h_sub = MockPresentHost::new(640, 360);
+        h_sub.next_acquire = Some(SurfaceAcquire::Suboptimal(FakeTex(640, 360)));
+        assert_eq!(
+            drive_present_frame(&mut h_sub).unwrap(),
+            PresentOutcome::Presented
+        );
+        assert_eq!(
+            (
+                h_sub.render_calls,
+                h_sub.overlay_calls,
+                h_sub.present_calls,
+                h_sub.reconfigure_calls
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(h_sub.overlay_sizes, vec![(640, 360)]);
+
+        // 8. Resized Success passes updated physical dimensions to overlay.
+        h_sub.size = (800, 600);
+        h_sub.next_acquire = Some(SurfaceAcquire::Success(FakeTex(800, 600)));
+        assert_eq!(
+            drive_present_frame(&mut h_sub).unwrap(),
+            PresentOutcome::Presented
+        );
+        assert_eq!(h_sub.overlay_sizes, vec![(640, 360), (800, 600)]);
+
+        // 9. Unconfigured surface reconfigures before acquiring and presenting.
+        let mut h_unconf = MockPresentHost::new(640, 360);
+        h_unconf.configured = false;
+        h_unconf.next_acquire = Some(SurfaceAcquire::Success(FakeTex(640, 360)));
+        assert_eq!(
+            drive_present_frame(&mut h_unconf).unwrap(),
+            PresentOutcome::Presented
+        );
+        assert!(h_unconf.configured);
+        assert_eq!(
+            (
+                h_unconf.reconfigure_calls,
+                h_unconf.overlay_calls,
+                h_unconf.present_calls
+            ),
+            (1, 1, 1)
+        );
+
+        // 10. acquire_texture() == None skips cleanly without invoking overlay or present.
+        let mut h_none = MockPresentHost::new(640, 360);
+        h_none.next_acquire = None;
+        assert_eq!(
+            drive_present_frame(&mut h_none).unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            (
+                h_none.render_calls,
+                h_none.overlay_calls,
+                h_none.present_calls
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    fn request_headless_test_device() -> (wgpu::Device, wgpu::Queue, AdapterSummary) {
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends =
+            wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(instance_desc);
+        let try_req = |fallback: bool| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: fallback,
+                apply_limit_buckets: false,
+            }))
+        };
+        let adapter = if cfg!(target_os = "macos") {
+            try_req(false).or_else(|_| try_req(true))
+        } else {
+            try_req(true).or_else(|_| try_req(false))
+        }
+        .expect("headless GPU or software adapter for overlay test");
+        let limits = required_limits(&adapter.limits());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("scrim-platform-overlay-test-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless overlay test device");
+        let summary = AdapterSummary::from(device.adapter_info());
+        (device, queue, summary)
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(height);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-test-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("overlay-test-copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bpr as usize;
+            out.extend_from_slice(&data[start..start + unpadded_bpr as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        out
+    }
+
+    fn blit_straight_rgba8_rect(
+        ctx: &OverlayContext<'_>,
+        rect: (u32, u32, u32, u32),
+        rgba: [u8; 4],
+    ) {
+        const WGSL: &str = r#"
+@group(0) @binding(0) var overlay_tex: texture_2d<f32>;
+@group(0) @binding(1) var overlay_sampler: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(1 - i32(vid & 2u) * 2);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    return out;
+}
+@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let s = textureSample(overlay_tex, overlay_sampler, in.uv);
+    return vec4<f32>(s.rgb * s.a, s.a);
+}
+"#;
+        let tex_fmt = if ctx.format.has_srgb_suffix() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let mut pixels = vec![0u8; (ctx.width * ctx.height * 4) as usize];
+        let (x0, y0, x1, y1) = rect;
+        for y in y0.min(ctx.height)..y1.min(ctx.height) {
+            for x in x0.min(ctx.width)..x1.min(ctx.width) {
+                let idx = ((y * ctx.width + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        }
+        let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-overlay-src"),
+            size: wgpu::Extent3d {
+                width: ctx.width,
+                height: ctx.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: tex_fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ctx.width * 4),
+                rows_per_image: Some(ctx.height),
+            },
+            wgpu::Extent3d {
+                width: ctx.width,
+                height: ctx.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let bgl = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("test-overlay-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test-overlay-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("test-overlay-shader"),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(WGSL)),
+            });
+        let pl = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("test-overlay-pl"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+        let pipeline = ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("test-overlay-pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ctx.format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-overlay-enc"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ctx.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        ctx.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    #[test]
+    fn overlay_blits_premultiplied_rect_across_resize_pause_and_formats_without_affecting_hashes() {
+        use scrim_core::glam::Vec3;
+        use scrim_core::{App, Config, Ctx, reflect};
+        use scrim_render::{Camera, Instance, Material, Primitive};
+
+        reflect! {
+            pub struct TestPauseMenu {
+                pub paused: bool = false,
+                pub steps: u32 = 0,
+            }
+        }
+
+        fn step_menu(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+            let mut m = ctx.res_mut::<TestPauseMenu>()?;
+            if !m.paused {
+                m.steps = m.steps.saturating_add(1);
+            }
+            Ok(())
+        }
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.resource(TestPauseMenu::default());
+        app.system("test::step", step_menu)
+            .writes::<TestPauseMenu>();
+        app.schedule("[[tick]]\nname = \"test::step\"\n").unwrap();
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.step().unwrap();
+
+        let mut frame = Frame {
+            tick: sim.tick(),
+            camera: Camera {
+                eye: Vec3::new(0.0, 1.0, 3.0),
+                target: Vec3::new(0.0, 0.5, 0.0),
+                up: Vec3::Y,
+                fov_y_deg: 50.0,
+                near: 0.05,
+                far: 50.0,
+            },
+            ..Frame::default()
+        };
+        frame.instances.push(Instance::new(
+            1,
+            "cube",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::new(0.0, 0.5, 0.0),
+            Material {
+                albedo: [0.12, 0.14, 0.18, 1.0],
+                roughness: 0.8,
+                ..Material::default()
+            },
+        ));
+
+        let sim_hash_before = sim.hash().unwrap();
+        let ir_hash_before = frame.ir_hash().unwrap();
+        let (device, queue, summary) = request_headless_test_device();
+
+        for target_format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            let mut renderer = Renderer::from_device(
+                device.clone(),
+                queue.clone(),
+                summary.clone(),
+                target_format,
+                RenderConfig {
+                    width: 64,
+                    height: 48,
+                    shadow_size: 256,
+                    backend: BackendPref::Auto,
+                },
+            )
+            .unwrap();
+
+            for (step_idx, (w, h, paused, rect, rgba)) in [
+                (
+                    0usize,
+                    (64u32, 48u32, false, (6, 6, 26, 20), [230, 48, 32, 180]),
+                ),
+                (
+                    1usize,
+                    (96u32, 64u32, true, (10, 8, 42, 26), [40, 224, 140, 192]),
+                ),
+            ] {
+                if paused {
+                    sim.world
+                        .try_resource_mut::<TestPauseMenu>()
+                        .unwrap()
+                        .paused = true;
+                    let steps_before = sim.world.try_resource::<TestPauseMenu>().unwrap().steps;
+                    sim.step().unwrap();
+                    assert_eq!(
+                        sim.world.try_resource::<TestPauseMenu>().unwrap().steps,
+                        steps_before,
+                        "paused game state remains frozen while tick advances"
+                    );
+                }
+
+                let make_target = |label: &str| {
+                    device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: target_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                };
+
+                let base_tex = make_target("base-target");
+                let base_view = base_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                render_target_with_overlay(
+                    &mut renderer,
+                    &device,
+                    &queue,
+                    &frame,
+                    &sim,
+                    &base_view,
+                    target_format,
+                    w,
+                    h,
+                    &mut |_: &OverlayContext<'_>| Ok(()),
+                )
+                .unwrap();
+                let base_px = readback_rgba8(&device, &queue, &base_tex, w, h);
+
+                let sim_hash_pre = sim.hash().unwrap();
+                let ir_hash_pre = frame.ir_hash().unwrap();
+
+                let ov_tex = make_target("overlay-target");
+                let ov_view = ov_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut observed = None;
+                render_target_with_overlay(
+                    &mut renderer,
+                    &device,
+                    &queue,
+                    &frame,
+                    &sim,
+                    &ov_view,
+                    target_format,
+                    w,
+                    h,
+                    &mut |ctx: &OverlayContext<'_>| {
+                        let is_paused = ctx.sim.world.try_resource::<TestPauseMenu>()?.paused;
+                        observed = Some((ctx.width, ctx.height, ctx.format, is_paused));
+                        blit_straight_rgba8_rect(ctx, rect, rgba);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(observed, Some((w, h, target_format, paused)));
+                assert_eq!(
+                    sim.hash().unwrap(),
+                    sim_hash_pre,
+                    "overlay must never change Sim::hash"
+                );
+                assert_eq!(
+                    frame.ir_hash().unwrap(),
+                    ir_hash_pre,
+                    "overlay must never change Frame::ir_hash"
+                );
+                let ov_px = readback_rgba8(&device, &queue, &ov_tex, w, h);
+
+                // Outside the overlay rect: 0 byte difference vs un-overlaid `render_to_view`.
+                // Inside the overlay rect: verify exact premultiplied blend within ±2 LSB
+                // in linear light (for `Rgba8UnormSrgb`) or encoded space (for `Rgba8Unorm`).
+                let linear_to_srgb = |c: f32| -> f32 {
+                    let c = scrim_math::dmath::clamp(c, 0.0, 1.0);
+                    if c <= 0.003_130_8 {
+                        c * 12.92
+                    } else {
+                        1.055 * scrim_math::dmath::powf(c, 1.0 / 2.4) - 0.055
+                    }
+                };
+                let srgb_to_lin = |b: u8| -> f32 {
+                    let s = f32::from(b) / 255.0;
+                    if s <= 0.040_45 {
+                        s / 12.92
+                    } else {
+                        scrim_math::dmath::powf((s + 0.055) / 1.055, 2.4)
+                    }
+                };
+                let a = f32::from(rgba[3]) / 255.0;
+
+                let mut exterior_diffs = 0usize;
+                let mut interior_checked = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * w + x) * 4) as usize;
+                        let inside = x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3;
+                        if inside {
+                            interior_checked += 1;
+                            for c in 0..3 {
+                                let expected = if target_format.has_srgb_suffix() {
+                                    let lin = srgb_to_lin(rgba[c]) * a
+                                        + srgb_to_lin(base_px[idx + c]) * (1.0 - a);
+                                    (linear_to_srgb(lin) * 255.0 + 0.5) as i32
+                                } else {
+                                    let enc = (f32::from(rgba[c]) / 255.0) * a
+                                        + (f32::from(base_px[idx + c]) / 255.0) * (1.0 - a);
+                                    (enc * 255.0 + 0.5) as i32
+                                };
+                                let actual = i32::from(ov_px[idx + c]);
+                                assert!(
+                                    (actual - expected).abs() <= 2,
+                                    "pixel ({x},{y}) ch {c} mismatch for {target_format:?}: actual={actual}, expected={expected} (base={}, ov={})",
+                                    base_px[idx + c],
+                                    rgba[c]
+                                );
+                            }
+                            let ch = if step_idx == 0 { 0 } else { 1 };
+                            assert!(
+                                ov_px[idx + ch] > base_px[idx + ch].saturating_add(15),
+                                "pixel ({x},{y}) ch {ch} should visibly brighten toward badge tint"
+                            );
+                        } else if ov_px[idx..idx + 4] != base_px[idx..idx + 4] {
+                            exterior_diffs += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    exterior_diffs, 0,
+                    "pixels outside overlay rect must stay bit-identical ({target_format:?}, {w}x{h})"
+                );
+                let rect_area = ((rect.2 - rect.0) * (rect.3 - rect.1)) as usize;
+                assert_eq!(interior_checked, rect_area);
+
+                // Ordinary offline `Renderer::render` never runs desktop overlays.
+                if step_idx == 0 && target_format == wgpu::TextureFormat::Rgba8UnormSrgb {
+                    let offline = renderer.render(&frame).unwrap();
+                    assert_eq!(
+                        offline.rgba(),
+                        base_px.as_slice(),
+                        "offline Renderer::render must exclude desktop overlays"
+                    );
+                }
+
+                // Reset pause flag for second format iteration.
+                if paused {
+                    sim.world
+                        .try_resource_mut::<TestPauseMenu>()
+                        .unwrap()
+                        .paused = false;
+                }
+            }
+
+            // Overlay error propagates cleanly without panicking.
+            let err_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("err-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 48,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let err_view = err_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let err = render_target_with_overlay(
+                &mut renderer,
+                &device,
+                &queue,
+                &frame,
+                &sim,
+                &err_view,
+                target_format,
+                64,
+                48,
+                &mut |_: &OverlayContext<'_>| Err(Error::new("E-OVERLAY", "synthetic fail")),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "E-OVERLAY");
+        }
+
+        // Simulation and Frame hashes remain bit-exact against an overlay-free reference run.
+        let mut ref_sim = app.build(&Config::default()).unwrap();
+        ref_sim.step().unwrap();
+        assert_eq!(ref_sim.hash().unwrap(), sim_hash_before);
+        assert_eq!(frame.ir_hash().unwrap(), ir_hash_before);
     }
 }
