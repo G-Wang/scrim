@@ -269,7 +269,9 @@ pub struct FrameRenderStats {
     /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
     pub shadow_passes: usize,
     /// Number of point-light cube-atlas depth passes executed (`0` when no point light casts
-    /// shadows, shared across multiview cameras on view 0).
+    /// shadows, shared across multiview cameras on view 0; cube faces with zero casters in
+    /// light range and face frustum are skipped, falling back to a single clear pass when every
+    /// face is empty).
     #[serde(default)]
     pub point_shadow_passes: usize,
     /// Number of horizontal planar reflection passes executed across all views (`0` when inactive).
@@ -2500,13 +2502,135 @@ impl Renderer {
                     }
                 }
 
-                // Pass 0b: Selected point-light 6-face rectilinear cube atlas (unculled against main camera)
+                // Pass 0b: Selected point-light 6-face rectilinear cube atlas (unculled against
+                // main camera, but culled per light range sphere and per cube-face frustum).
                 if point_shadow_plan.active_count > 0
                     && let Some(atlas) = self.point_shadow_atlas.as_ref()
                 {
-                    let has_casters = draw_items.iter().any(|d| d.cast_shadow);
-                    if !has_casters {
-                        // Still clear the atlas so no stale depth survives from a prior frame.
+                    let (solid_runs, masked_runs) = collect_shadow_runs(&draw_items, &world_aabbs);
+                    let mut atlas_cleared = false;
+                    if !solid_runs.is_empty() || !masked_runs.is_empty() {
+                        let mat_bytes = size_of::<[[f32; 4]; 4]>() as u64;
+                        let mut light_solid_runs = Vec::with_capacity(solid_runs.len());
+                        let mut light_masked_runs = Vec::with_capacity(masked_runs.len());
+                        let mut solid_ranges = Vec::new();
+                        let mut masked_ranges = Vec::new();
+                        for (slot, light) in point_shadow_plan.lights.iter().enumerate() {
+                            filter_shadow_runs_for_light(
+                                &solid_runs,
+                                light.position,
+                                light.range,
+                                atlas.face_size,
+                                &mut light_solid_runs,
+                            );
+                            filter_shadow_runs_for_light(
+                                &masked_runs,
+                                light.position,
+                                light.range,
+                                atlas.face_size,
+                                &mut light_masked_runs,
+                            );
+                            if light_solid_runs.is_empty() && light_masked_runs.is_empty() {
+                                continue;
+                            }
+                            for face in 0..6usize {
+                                cull_shadow_runs_into(
+                                    &solid_runs,
+                                    &light_solid_runs,
+                                    &draw_items,
+                                    &world_aabbs,
+                                    light.position,
+                                    light.range,
+                                    atlas.face_size,
+                                    light.face_frustums[face],
+                                    &mut solid_ranges,
+                                );
+                                cull_shadow_runs_into(
+                                    &masked_runs,
+                                    &light_masked_runs,
+                                    &draw_items,
+                                    &world_aabbs,
+                                    light.position,
+                                    light.range,
+                                    atlas.face_size,
+                                    light.face_frustums[face],
+                                    &mut masked_ranges,
+                                );
+                                if solid_ranges.is_empty() && masked_ranges.is_empty() {
+                                    continue;
+                                }
+                                let vp_slot = slot * 6 + face;
+                                encoder.copy_buffer_to_buffer(
+                                    &atlas.vp_staging_buf,
+                                    (vp_slot as u64) * mat_bytes,
+                                    &self.uniform_buf,
+                                    LIGHT_VIEW_PROJ_OFFSET,
+                                    mat_bytes,
+                                );
+                                let (tx, ty, tw, th) =
+                                    point_shadow::tile_rect(slot, face, atlas.face_size);
+                                let timestamp_writes = gpu_rec.as_mut().and_then(|t| {
+                                    t.next_pass_writes(
+                                        format!("point_shadow_s{slot}_f{face}"),
+                                        view,
+                                    )
+                                });
+                                let load = if !atlas_cleared {
+                                    atlas_cleared = true;
+                                    wgpu::LoadOp::Clear(1.0)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                };
+                                let mut pass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: self
+                                            .label_passes
+                                            .then_some("scrim-point-shadow-pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: &atlas.view,
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load,
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes,
+                                        occlusion_query_set: None,
+                                        multiview_mask: None,
+                                    });
+                                pass.set_viewport(
+                                    tx as f32, ty as f32, tw as f32, th as f32, 0.0, 1.0,
+                                );
+                                pass.set_scissor_rect(tx, ty, tw, th);
+                                view_shadow_draws += self.encode_shadow_ranges(
+                                    &mut pass,
+                                    &draw_items,
+                                    &solid_ranges,
+                                    &masked_ranges,
+                                    &pending,
+                                    skin_upload.as_ref(),
+                                );
+                                frame_stats.point_shadow_passes += 1;
+                            }
+                        }
+                        if atlas_cleared {
+                            // Restore directional sun `light_view_proj` in `uniform_buf` before Pass 0r/Pass 1.
+                            let sun_slot = point_shadow_plan.active_count * 6;
+                            encoder.copy_buffer_to_buffer(
+                                &atlas.vp_staging_buf,
+                                (sun_slot as u64) * mat_bytes,
+                                &self.uniform_buf,
+                                LIGHT_VIEW_PROJ_OFFSET,
+                                mat_bytes,
+                            );
+                        }
+                    }
+                    if !atlas_cleared {
+                        // Still clear the atlas so no stale depth survives from a prior frame
+                        // (whether there were zero scene casters or every caster was culled).
                         let timestamp_writes = gpu_rec
                             .as_mut()
                             .and_then(|t| t.next_pass_writes("point_shadow_clear", view));
@@ -2528,72 +2652,6 @@ impl Renderer {
                             multiview_mask: None,
                         });
                         frame_stats.point_shadow_passes += 1;
-                    } else {
-                        let mat_bytes = size_of::<[[f32; 4]; 4]>() as u64;
-                        for slot in 0..point_shadow_plan.active_count {
-                            for face in 0..6usize {
-                                let vp_slot = slot * 6 + face;
-                                encoder.copy_buffer_to_buffer(
-                                    &atlas.vp_staging_buf,
-                                    (vp_slot as u64) * mat_bytes,
-                                    &self.uniform_buf,
-                                    LIGHT_VIEW_PROJ_OFFSET,
-                                    mat_bytes,
-                                );
-                                let (tx, ty, tw, th) =
-                                    point_shadow::tile_rect(slot, face, atlas.face_size);
-                                let timestamp_writes = gpu_rec.as_mut().and_then(|t| {
-                                    t.next_pass_writes(
-                                        format!("point_shadow_s{slot}_f{face}"),
-                                        view,
-                                    )
-                                });
-                                let mut pass =
-                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                        label: self
-                                            .label_passes
-                                            .then_some("scrim-point-shadow-pass"),
-                                        color_attachments: &[],
-                                        depth_stencil_attachment: Some(
-                                            wgpu::RenderPassDepthStencilAttachment {
-                                                view: &atlas.view,
-                                                depth_ops: Some(wgpu::Operations {
-                                                    load: if vp_slot == 0 {
-                                                        wgpu::LoadOp::Clear(1.0)
-                                                    } else {
-                                                        wgpu::LoadOp::Load
-                                                    },
-                                                    store: wgpu::StoreOp::Store,
-                                                }),
-                                                stencil_ops: None,
-                                            },
-                                        ),
-                                        timestamp_writes,
-                                        occlusion_query_set: None,
-                                        multiview_mask: None,
-                                    });
-                                pass.set_viewport(
-                                    tx as f32, ty as f32, tw as f32, th as f32, 0.0, 1.0,
-                                );
-                                pass.set_scissor_rect(tx, ty, tw, th);
-                                view_shadow_draws += self.encode_shadow_draws(
-                                    &mut pass,
-                                    &draw_items,
-                                    &pending,
-                                    skin_upload.as_ref(),
-                                );
-                                frame_stats.point_shadow_passes += 1;
-                            }
-                        }
-                        // Restore directional sun `light_view_proj` in `uniform_buf` before Pass 0r/Pass 1.
-                        let sun_slot = point_shadow_plan.active_count * 6;
-                        encoder.copy_buffer_to_buffer(
-                            &atlas.vp_staging_buf,
-                            (sun_slot as u64) * mat_bytes,
-                            &self.uniform_buf,
-                            LIGHT_VIEW_PROJ_OFFSET,
-                            mat_bytes,
-                        );
                     }
                 }
             }
@@ -3249,17 +3307,7 @@ impl Renderer {
             let start = item.idx;
             let mut end = start + 1;
             let mut j = i + 1;
-            while j < draw_items.len() {
-                let next = &draw_items[j];
-                if !next.cast_shadow
-                    || next.alpha_masked
-                    || next.idx != end
-                    || next.is_custom != item.is_custom
-                    || next.key != item.key
-                    || next.skin_palette != item.skin_palette
-                {
-                    break;
-                }
+            while j < draw_items.len() && same_shadow_run(item, &draw_items[j], end, false) {
                 end += 1;
                 j += 1;
             }
@@ -3298,18 +3346,7 @@ impl Renderer {
                 let start = item.idx;
                 let mut end = start + 1;
                 let mut j = i + 1;
-                while j < draw_items.len() {
-                    let next = &draw_items[j];
-                    if !next.cast_shadow
-                        || !next.alpha_masked
-                        || next.idx != end
-                        || next.is_custom != item.is_custom
-                        || next.key != item.key
-                        || next.skin_palette != item.skin_palette
-                        || next.mat_key != item.mat_key
-                    {
-                        break;
-                    }
+                while j < draw_items.len() && same_shadow_run(item, &draw_items[j], end, true) {
                     end += 1;
                     j += 1;
                 }
@@ -3323,6 +3360,89 @@ impl Renderer {
                     masked.emit(pass, m, item.skin_palette, None, item.mat_key, start, end);
                 }
                 i = j;
+            }
+            draws += masked.draws;
+        }
+        draws
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_shadow_ranges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw_items: &[DrawItem],
+        solid_ranges: &[ShadowDrawRange],
+        masked_ranges: &[ShadowDrawRange],
+        pending: &BTreeMap<String, GpuMesh>,
+        skin_upload: Option<&skin::SkinFrameUpload>,
+    ) -> usize {
+        let mut draws = 0usize;
+        if !solid_ranges.is_empty() {
+            let mut solid = RunEmitter::new(
+                &self.shadow_pipeline,
+                self.skin.as_ref().map(|s| &s.shadow_pipeline),
+                None,
+                &self.frame_bg,
+                None,
+                &self.textures,
+                skin_upload,
+                None,
+                1,
+            );
+            for r in solid_ranges {
+                let item = &draw_items[r.first_item];
+                if let Some(m) = if item.is_custom {
+                    self.custom_mesh_cache.get(&item.key)
+                } else {
+                    self.primitive_cache
+                        .get(&item.key)
+                        .or_else(|| pending.get(&item.key))
+                } {
+                    solid.emit(
+                        pass,
+                        m,
+                        item.skin_palette,
+                        None,
+                        item.mat_key,
+                        r.start_idx,
+                        r.end_idx,
+                    );
+                }
+            }
+            draws += solid.draws;
+        }
+
+        if !masked_ranges.is_empty() {
+            let mut masked = RunEmitter::new(
+                &self.shadow_mask_pipeline,
+                self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
+                None,
+                &self.frame_bg,
+                None,
+                &self.textures,
+                skin_upload,
+                Some(1),
+                2,
+            );
+            for r in masked_ranges {
+                let item = &draw_items[r.first_item];
+                if let Some(m) = if item.is_custom {
+                    self.custom_mesh_cache.get(&item.key)
+                } else {
+                    self.primitive_cache
+                        .get(&item.key)
+                        .or_else(|| pending.get(&item.key))
+                } {
+                    masked.emit(
+                        pass,
+                        m,
+                        item.skin_palette,
+                        None,
+                        item.mat_key,
+                        r.start_idx,
+                        r.end_idx,
+                    );
+                }
             }
             draws += masked.draws;
         }
@@ -3541,6 +3661,203 @@ struct DrawItem {
     alpha_masked: bool,
     translucent: bool,
     reflective_receiver: bool,
+}
+
+/// Maximal contiguous run of batchable shadow casters (`draw_items[item_start..item_end]`).
+struct ShadowRun {
+    item_start: usize,
+    item_end: usize,
+    /// Union world AABB of all instances in `item_start..item_end`, or `None` if any
+    /// instance in the run lacks a finite world AABB (forces per-instance fail-open check).
+    union_aabb: Option<Aabb>,
+}
+
+/// Shadow run that survived per-light range-sphere filtering for a single shadowed point light.
+#[derive(Clone, Copy)]
+struct LightShadowRun {
+    run_idx: usize,
+    sphere_class: frustum::CullClass,
+}
+
+/// Contiguous visible sub-run of shadow casters emitted for a single point-shadow cube face.
+#[derive(Clone, Copy)]
+struct ShadowDrawRange {
+    first_item: usize,
+    start_idx: u32,
+    end_idx: u32,
+}
+
+fn same_shadow_run(first: &DrawItem, next: &DrawItem, expected_idx: u32, masked: bool) -> bool {
+    next.cast_shadow
+        && next.alpha_masked == masked
+        && next.idx == expected_idx
+        && next.is_custom == first.is_custom
+        && next.key == first.key
+        && next.skin_palette == first.skin_palette
+        && (!masked || next.mat_key == first.mat_key)
+}
+
+fn collect_shadow_runs(
+    draw_items: &[DrawItem],
+    world_aabbs: &[Option<Aabb>],
+) -> (Vec<ShadowRun>, Vec<ShadowRun>) {
+    debug_assert_eq!(draw_items.len(), world_aabbs.len());
+    let mut solid = Vec::new();
+    let mut masked = Vec::new();
+    let mut i = 0usize;
+    while i < draw_items.len() {
+        let item = &draw_items[i];
+        if !item.cast_shadow {
+            i += 1;
+            continue;
+        }
+        let is_masked = item.alpha_masked;
+        let mut end_idx = item.idx + 1;
+        let mut union_aabb = world_aabbs[i];
+        let mut j = i + 1;
+        while j < draw_items.len() && same_shadow_run(item, &draw_items[j], end_idx, is_masked) {
+            union_aabb = match (union_aabb, world_aabbs[j]) {
+                (Some(u), Some(b)) => Some(u.union(b)),
+                _ => None,
+            };
+            end_idx += 1;
+            j += 1;
+        }
+        let run = ShadowRun {
+            item_start: i,
+            item_end: j,
+            union_aabb,
+        };
+        if is_masked {
+            masked.push(run);
+        } else {
+            solid.push(run);
+        }
+        i = j;
+    }
+    (solid, masked)
+}
+
+fn filter_shadow_runs_for_light(
+    runs: &[ShadowRun],
+    light_pos: Vec3,
+    light_range: f32,
+    face_size: u32,
+    out: &mut Vec<LightShadowRun>,
+) {
+    out.clear();
+    for (run_idx, run) in runs.iter().enumerate() {
+        let sphere_class = match run.union_aabb {
+            Some(union) => {
+                point_shadow::classify_aabb_sphere(union, light_pos, light_range, face_size)
+            }
+            None => frustum::CullClass::Intersecting,
+        };
+        if sphere_class != frustum::CullClass::Outside {
+            out.push(LightShadowRun {
+                run_idx,
+                sphere_class,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_shadow_runs_into(
+    runs: &[ShadowRun],
+    light_runs: &[LightShadowRun],
+    draw_items: &[DrawItem],
+    world_aabbs: &[Option<Aabb>],
+    light_pos: Vec3,
+    light_range: f32,
+    face_size: u32,
+    face_frustum: Option<frustum::Frustum>,
+    out: &mut Vec<ShadowDrawRange>,
+) {
+    out.clear();
+    for &lr in light_runs {
+        let run = &runs[lr.run_idx];
+        let count = run.item_end - run.item_start;
+        // Single-instance fast path: range-sphere classification already passed for this light.
+        if count == 1 {
+            let visible = match (face_frustum, world_aabbs[run.item_start]) {
+                (Some(f), Some(aabb)) => f.intersects_aabb(aabb),
+                _ => true,
+            };
+            if visible {
+                let idx = draw_items[run.item_start].idx;
+                out.push(ShadowDrawRange {
+                    first_item: run.item_start,
+                    start_idx: idx,
+                    end_idx: idx + 1,
+                });
+            }
+            continue;
+        }
+
+        // Multi-instance coarse check using the run's union AABB when every instance has finite bounds.
+        if let Some(union) = run.union_aabb {
+            let frustum_class = match face_frustum {
+                Some(f) => f.classify_aabb(union),
+                None => frustum::CullClass::Inside,
+            };
+            if frustum_class == frustum::CullClass::Outside {
+                continue;
+            }
+            if lr.sphere_class == frustum::CullClass::Inside
+                && frustum_class == frustum::CullClass::Inside
+            {
+                let start_idx = draw_items[run.item_start].idx;
+                out.push(ShadowDrawRange {
+                    first_item: run.item_start,
+                    start_idx,
+                    end_idx: start_idx + count as u32,
+                });
+                continue;
+            }
+        }
+
+        // Straddling or fail-open (`union_aabb == None`) multi-instance run: split into
+        // maximal contiguous visible sub-runs preserving exact submission order.
+        let need_sphere_check = lr.sphere_class != frustum::CullClass::Inside;
+        let mut sub_start: Option<usize> = None;
+        for (offset, &aabb_opt) in world_aabbs[run.item_start..run.item_end].iter().enumerate() {
+            let k = run.item_start + offset;
+            let visible = match aabb_opt {
+                None => true,
+                Some(aabb) => {
+                    let in_sphere = !need_sphere_check
+                        || point_shadow::aabb_intersects_sphere(
+                            aabb,
+                            light_pos,
+                            light_range,
+                            face_size,
+                        );
+                    in_sphere && face_frustum.is_none_or(|f| f.intersects_aabb(aabb))
+                }
+            };
+            if visible {
+                if sub_start.is_none() {
+                    sub_start = Some(k);
+                }
+            } else if let Some(s) = sub_start.take() {
+                let start_idx = draw_items[s].idx;
+                out.push(ShadowDrawRange {
+                    first_item: s,
+                    start_idx,
+                    end_idx: start_idx + (k - s) as u32,
+                });
+            }
+        }
+        if let Some(s) = sub_start {
+            let start_idx = draw_items[s].idx;
+            out.push(ShadowDrawRange {
+                first_item: s,
+                start_idx,
+                end_idx: start_idx + (run.item_end - s) as u32,
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

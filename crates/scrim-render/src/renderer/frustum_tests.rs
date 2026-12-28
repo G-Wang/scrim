@@ -113,6 +113,57 @@ fn frustum_planes_enforce_webgpu_z_zero_to_one_and_fail_open() {
 
     // Non-finite view_proj fails open (returns None).
     assert!(Frustum::from_view_proj(Mat4::from_cols_array(&[f32::NAN; 16])).is_none());
+
+    // Three-way classify_aabb checks (Inside / Intersecting / Outside + fail-open).
+    use super::frustum::CullClass;
+    // Strictly inside frustum (z = -8, half = 0.5 well away from near=2, far=20, and ±8 sides).
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(0.0, 0.0, -8.0), Vec3::splat(0.5))),
+        CullClass::Inside
+    );
+    // Straddling near, far, right, and grazing right -> Intersecting (never Outside or Inside).
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(0.0, 0.0, -2.0), Vec3::splat(0.5))),
+        CullClass::Intersecting
+    );
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(0.0, 0.0, -20.0), Vec3::splat(1.0))),
+        CullClass::Intersecting
+    );
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(5.0, 0.0, -5.0), Vec3::splat(0.5))),
+        CullClass::Intersecting
+    );
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(5.5, 0.0, -5.0), Vec3::splat(0.5))),
+        CullClass::Intersecting
+    );
+    // Strictly outside (WebGPU near z in (0, near), beyond far, and lateral).
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(0.0, 0.0, -1.0), Vec3::splat(0.4))),
+        CullClass::Outside
+    );
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(0.0, 0.0, -25.0), Vec3::splat(1.0))),
+        CullClass::Outside
+    );
+    assert_eq!(
+        frustum.classify_aabb(aabb_centered(Vec3::new(7.0, 0.0, -5.0), Vec3::splat(0.5))),
+        CullClass::Outside
+    );
+    // Non-finite and inverted AABBs fail open as Intersecting (and intersects_aabb == true).
+    let nan_aabb = Aabb {
+        min: Vec3::new(f32::NAN, 0.0, -5.0),
+        max: Vec3::new(1.0, 1.0, -4.0),
+    };
+    let inv_aabb = Aabb {
+        min: Vec3::new(10.0, 0.0, -5.0),
+        max: Vec3::new(5.0, 1.0, -4.0),
+    };
+    assert_eq!(frustum.classify_aabb(nan_aabb), CullClass::Intersecting);
+    assert!(frustum.intersects_aabb(nan_aabb));
+    assert_eq!(frustum.classify_aabb(inv_aabb), CullClass::Intersecting);
+    assert!(frustum.intersects_aabb(inv_aabb));
 }
 
 #[test]
