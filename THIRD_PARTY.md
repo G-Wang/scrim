@@ -185,7 +185,7 @@ a PR is merged.
   (`src/yontu/sdf.ts`, <https://github.com/EddizEge/nobody>, Copyright (c) 2026 Ediz Ege
   Mercan, MIT License). Zero third-party code or measured portrait tables were copied.
 
-- **Jimenez 13-Tap Checkerboard Bloom Downsample, 3×3 Tent Upsample & Variance-Matched Small-CoC DoF Fallback** (`crates/scrim-render/src/post_fx.wgsl`):
+- **Jimenez 13-Tap Checkerboard Downsample (Bloom & Planar Reflection Filter Mips), 3×3 Tent Upsample & Variance-Matched Small-CoC DoF Fallback** (`crates/scrim-render/src/post_fx.wgsl`, `crates/scrim-render/src/planar_blur.wgsl`):
   Clean-room WGSL implementation of Jorge Jimenez, "Next Generation Post Processing in Call of Duty:
   Advanced Warfare" (*ACM SIGGRAPH Advances in Real-Time Rendering*, 2014), with shader structure
   and variance-matched `3×3` sub-pixel Circle-of-Confusion fallback identified during architectural
