@@ -180,7 +180,9 @@ pub struct FrameRenderingTelemetry {
     /// Per-face resolution of the 6-face point-light shadow atlas (`0` when `point_shadow_lights == 0`).
     #[serde(default)]
     pub point_shadow_face_size: u32,
-    /// `true` when the horizontal planar reflection pass executes for this frame.
+    /// `true` when horizontal planar reflections are configured and valid for this frame
+    /// (individual camera views still skip Pass 0r when no reflective receiver is visible;
+    /// see [`FrameRenderStats::reflection_passes`]).
     #[serde(default)]
     pub planar_reflection_active: bool,
     /// Width in pixels of the planar reflection target (`0` when inactive).
@@ -239,7 +241,8 @@ pub struct ViewRenderStats {
     /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
     /// views that reuse view 0's directional shadow map, or when `sun.casts_shadow == false`).
     pub shadow_draws: usize,
-    /// Planar reflection geometry draw calls executed on this view (`0` when inactive).
+    /// Planar reflection geometry draw calls executed on this view (`0` when inactive or when
+    /// no reflective receiver is visible in this view).
     #[serde(default)]
     pub reflection_draws: usize,
 }
@@ -274,10 +277,12 @@ pub struct FrameRenderStats {
     /// face is empty).
     #[serde(default)]
     pub point_shadow_passes: usize,
-    /// Number of horizontal planar reflection passes executed across all views (`0` when inactive).
+    /// Number of horizontal planar reflection passes executed across all views (`0` when inactive
+    /// or when every camera view culls all reflective receivers).
     #[serde(default)]
     pub reflection_passes: usize,
-    /// Total planar reflection geometry draw calls across all views (`0` when inactive).
+    /// Total planar reflection geometry draw calls across all views (`0` when inactive or when
+    /// every camera view culls all reflective receivers).
     #[serde(default)]
     pub reflection_draws: usize,
     /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
@@ -2410,14 +2415,35 @@ impl Renderer {
             let mut uniforms = build_frame_uniforms(frame, camera, cfg, sun_shadow);
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
             let main_view_proj = Mat4::from_cols_array_2d(&uniforms.view_proj);
-            let refl_plan = refl_enabled.and_then(|refl_cfg| {
-                planar_reflection::build_mirrored_camera_plan(
-                    &uniforms,
-                    camera,
-                    refl_cfg,
-                    main_view_proj,
-                )
-            });
+            if let Some(sw) = view_upload_sw {
+                cpu_timing.upload_prep_ms += sw.elapsed_ms();
+            }
+
+            let cull_sw = timing_on.then(scrim_core::time::StopWatch::start);
+            let frustum = frustum::Frustum::from_view_proj(main_view_proj);
+            let (view_visible, view_has_refl_receiver) =
+                cull_view_instances(frustum, &draw_items, &world_aabbs, &mut visible_mask);
+            let view_culled = instances.len() - view_visible;
+            if let Some(sw) = cull_sw {
+                cpu_timing.bounds_and_cull_ms += sw.elapsed_ms();
+            }
+
+            let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
+            // Skip Pass 0r when this view's conservative main frustum mask contains no
+            // reflective receiver. Unknown bounds stay `true` in `visible_mask` so they remain
+            // conservative, and Pass 0r still uses the separate mirrored frustum for casters.
+            let refl_plan = if view_has_refl_receiver {
+                refl_enabled.and_then(|refl_cfg| {
+                    planar_reflection::build_mirrored_camera_plan(
+                        &uniforms,
+                        camera,
+                        refl_cfg,
+                        main_view_proj,
+                    )
+                })
+            } else {
+                None
+            };
             if let (Some(refl_cfg), Some(plan)) = (refl_enabled, refl_plan.as_ref()) {
                 uniforms.cam_up[3] = 1.0;
                 uniforms.refl_params = [
@@ -2439,23 +2465,6 @@ impl Renderer {
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
             if let Some(sw) = view_upload_sw {
                 cpu_timing.upload_prep_ms += sw.elapsed_ms();
-            }
-
-            let cull_sw = timing_on.then(scrim_core::time::StopWatch::start);
-            let frustum = frustum::Frustum::from_view_proj(main_view_proj);
-            visible_mask.clear();
-            let mut view_visible = 0usize;
-            for &aabb in &world_aabbs {
-                let vis = match (frustum, aabb) {
-                    (Some(f), Some(b)) => f.intersects_aabb(b),
-                    _ => true,
-                };
-                visible_mask.push(vis);
-                view_visible += usize::from(vis);
-            }
-            let view_culled = instances.len() - view_visible;
-            if let Some(sw) = cull_sw {
-                cpu_timing.bounds_and_cull_ms += sw.elapsed_ms();
             }
 
             let mut gpu_rec = if timing_on {
@@ -3692,6 +3701,35 @@ struct ShadowDrawRange {
     first_item: usize,
     start_idx: u32,
     end_idx: u32,
+}
+
+/// Populates `visible_mask` for a single camera view and returns
+/// `(visible_count, has_visible_reflective_receiver)`.
+///
+/// Missing world bounds (`None`) or a degenerate frustum (`None`) fail open (`true`)
+/// so culling stays conservative for both main-pass visibility and planar-reflection gating.
+fn cull_view_instances(
+    frustum: Option<frustum::Frustum>,
+    draw_items: &[DrawItem],
+    world_aabbs: &[Option<Aabb>],
+    visible_mask: &mut Vec<bool>,
+) -> (usize, bool) {
+    debug_assert_eq!(draw_items.len(), world_aabbs.len());
+    visible_mask.clear();
+    let mut visible = 0usize;
+    let mut has_refl_receiver = false;
+    for (item, &aabb) in draw_items.iter().zip(world_aabbs) {
+        let vis = match (frustum, aabb) {
+            (Some(f), Some(b)) => f.intersects_aabb(b),
+            _ => true,
+        };
+        visible_mask.push(vis);
+        visible += usize::from(vis);
+        if vis && item.reflective_receiver {
+            has_refl_receiver = true;
+        }
+    }
+    (visible, has_refl_receiver)
 }
 
 fn same_shadow_run(first: &DrawItem, next: &DrawItem, expected_idx: u32, masked: bool) -> bool {
