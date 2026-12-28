@@ -1586,7 +1586,7 @@ pub enum Primitive {
     /// Upright camera-facing card centered at [`Instance::position`] (`+Y` world up).
     ///
     /// [`Instance::rotation`] is ignored by upright billboards; `half_extents` are
-    /// scaled by `instance.scale.xy`. Each view (including [`crate::MultiviewCapture`]
+    /// scaled by `instance.scale.xy`. Each view (including `MultiviewCapture`
     /// and horizontal planar reflections) orients the card independently in the vertex
     /// shader while shadow passes (directional and point-light) orient toward the
     /// directional sun (`+Z` fallback when the sun is strictly vertical) so shadows
