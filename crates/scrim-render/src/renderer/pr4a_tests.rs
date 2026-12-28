@@ -1100,3 +1100,132 @@ fn pr4a_full_stack_matches_across_render_render_to_view_and_multiview() {
         "MultiviewCapture must match standalone render for full PR 4a stack"
     );
 }
+
+#[test]
+fn ssgi_suppresses_isolated_hdr_glint_echoes_across_hues_and_widths() {
+    // Issue #105 minimal repro: tiny 32x-emissive square on a matte slab must NOT repeat as a
+    // ring of 10 bright ghost copies across the 8 <= r < 48 px annulus when SSGI is enabled.
+    // Broad diffuse bounce preservation is paired-verified in
+    // `hdr_contact_ao_ssgi_dof_tint_key_spatial_aa_and_tpdf_dither_pass_pixel_qa`.
+    let (w, h) = (256, 256);
+    let mut r = test_renderer(w, h);
+    let mut frame = Frame {
+        camera: Camera {
+            eye: Vec3::Z * 2.0,
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 40.0,
+            near: 0.1,
+            far: 5.0,
+        },
+        instances: vec![
+            Instance::new(
+                1,
+                "slab",
+                Primitive::cube(2.0, 2.0, 0.02),
+                Vec3::ZERO,
+                Material::matte(0.28, 0.23, 0.22, 0.81),
+            ),
+            Instance::new(
+                2,
+                "spot",
+                Primitive::cube(0.024, 0.024, 0.008),
+                Vec3::Z * 0.016,
+                Material::emissive(1.0, 0.26, 0.03, 32.0),
+            ),
+        ],
+        ..Frame::default()
+    };
+    frame.sun.direction = Vec3::NEG_Z;
+    frame.sun.intensity = 1.0;
+    frame.sun.casts_shadow = false;
+    frame.environment.fog_density = 0.0;
+    frame.environment.ambient_intensity = 0.2;
+    frame.post_fx.hdr_pipeline = true;
+    frame.post_fx.ssgi = SsgiConfig {
+        enabled: false,
+        radius_px: 44.0,
+        intensity: 0.207,
+        depth_falloff: 0.23,
+    };
+
+    let measure_annulus =
+        |img: &RenderedImage, ch: usize, r_min: usize, r_max: usize| -> (u8, u8, usize) {
+            let mut low = u8::MAX;
+            let mut high = 0u8;
+            let mut bright = 0usize;
+            for (i, px) in img.rgba().as_chunks::<4>().0.iter().enumerate() {
+                let dx = (i % (w as usize)).abs_diff(128);
+                let dy = (i / (w as usize)).abs_diff(128);
+                let r2 = dx * dx + dy * dy;
+                if (r_min * r_min..r_max * r_max).contains(&r2) {
+                    let v = px[ch];
+                    low = low.min(v);
+                    high = high.max(v);
+                    bright += usize::from(v > 160);
+                }
+            }
+            (low, high, bright)
+        };
+
+    let off = r.render(&frame).unwrap();
+    let (off_low, off_high, off_bright) = measure_annulus(&off, 0, 8, 48);
+    assert_eq!(
+        off_bright, 0,
+        "baseline SSGI off must have no annulus spikes"
+    );
+
+    frame.post_fx.ssgi.enabled = true;
+    let on = r.render(&frame).unwrap();
+    let on_repeat = r.render(&frame).unwrap();
+    assert_eq!(
+        on.metrics().pixel_hash,
+        on_repeat.metrics().pixel_hash,
+        "SSGI glint suppression must remain bit-exact repeatable"
+    );
+    let (on_low, on_high, on_bright) = measure_annulus(&on, 0, 8, 48);
+    assert_eq!(
+        on_bright, 0,
+        "SSGI must not repeat isolated red-orange HDR highlight at sample offsets (off={off_low}..{off_high}, on={on_low}..{on_high}, over_160={on_bright})"
+    );
+    assert!(
+        on_high.saturating_sub(on_low) <= 4,
+        "annulus around isolated glint must stay smooth without 10-tap echo ring (on={on_low}..{on_high})"
+    );
+
+    // Pure-blue extreme HDR glint must be suppressed identically (max-channel ranking, not Rec.709-only).
+    frame.instances[1].material = Material::emissive(0.02, 0.05, 1.0, 64.0);
+    let on_blue = r.render(&frame).unwrap();
+    let (b_low, b_high, b_bright) = measure_annulus(&on_blue, 2, 8, 48);
+    assert_eq!(
+        b_bright, 0,
+        "SSGI must suppress isolated pure-blue HDR highlights symmetrically (blue={b_low}..{b_high})"
+    );
+    assert!(
+        b_high.saturating_sub(b_low) <= 4,
+        "pure-blue glint annulus must stay smooth without echo ring (blue={b_low}..{b_high})"
+    );
+
+    // Slightly wider isolated glint spanning 2 adjacent tap offsets must also remain suppressed
+    // in the annulus outside the wider emissive square itself.
+    frame.instances[1].scale = Vec3::new(2.5, 2.5, 1.0);
+    frame.instances[1].material = Material::emissive(1.0, 0.26, 0.03, 32.0);
+    frame.post_fx.ssgi.enabled = false;
+    let off_wide = r.render(&frame).unwrap();
+    let (_, _, off_wide_bright) = measure_annulus(&off_wide, 0, 16, 48);
+    assert_eq!(
+        off_wide_bright, 0,
+        "wide baseline annulus must clear the source square"
+    );
+    frame.post_fx.ssgi.enabled = true;
+    let on_wide = r.render(&frame).unwrap();
+    let (w_low, w_high, w_bright) = measure_annulus(&on_wide, 0, 16, 48);
+    assert_eq!(
+        w_bright, 0,
+        "SSGI must suppress slightly wider isolated HDR highlights without echo ring (wide={w_low}..{w_high})"
+    );
+    assert!(
+        w_high.saturating_sub(w_low) <= 4,
+        "wide glint annulus must stay smooth without echo ring (wide={w_low}..{w_high})"
+    );
+}

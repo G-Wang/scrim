@@ -446,13 +446,23 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     // Optional 10-tap golden-angle depth-buffer indirect bounce (SSGI; adapted from azakhary/humanoit, MIT).
+    // Uses hue-preserving soft HDR peak compression plus deterministic weight-ranked Winsorization
+    // so isolated specular/emissive glints do not echo at the 10 sample offsets while broad diffuse
+    // indirect bounce remains intact with the exact same 10-tap budget.
     var ssgi_add = vec3<f32>(0.0);
     if want_ssgi {
+        const SSGI_RADIANCE_CEIL: f32 = 4.0;
         let radius_px = post.ssgi_params.x;
         let intensity = post.ssgi_params.y;
         let falloff = max(post.ssgi_params.z, 1e-4);
         var bounce = vec3<f32>(0.0);
         var w_sum = 0.0;
+        var valid_taps: i32 = 0;
+        var m1 = 0.0;
+        var e1 = vec3<f32>(0.0);
+        var m2 = 0.0;
+        var e2 = vec3<f32>(0.0);
+        var m3 = 0.0;
         for (var i: i32 = 0; i < 10; i = i + 1) {
             let fi = f32(i);
             let r = sqrt((fi + 0.5) / 10.0) * radius_px;
@@ -476,8 +486,41 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
             let diff_dir = safe_normalize(diff, n_est);
             let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
             let w = depth_w * facing;
-            bounce = bounce + sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb) * w;
+            let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+            let raw_peak = max(raw.r, max(raw.g, raw.b));
+            let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
+            let contrib = compressed * w;
+            let mag = max(contrib.r, max(contrib.g, contrib.b));
+            if mag >= m1 {
+                m3 = m2;
+                m2 = m1;
+                e2 = e1;
+                m1 = mag;
+                e1 = contrib;
+            } else if mag >= m2 {
+                m3 = m2;
+                m2 = mag;
+                e2 = contrib;
+            } else if mag > m3 {
+                m3 = mag;
+            }
+            bounce = bounce + contrib;
             w_sum = w_sum + w;
+            valid_taps = valid_taps + 1;
+        }
+        if valid_taps >= 5 {
+            if m1 > m3 && m1 > 1e-6 {
+                bounce = bounce - e1 * (1.0 - m3 / m1);
+            }
+            if m2 > m3 && m2 > 1e-6 {
+                bounce = bounce - e2 * (1.0 - m3 / m2);
+            }
+            bounce = max(bounce, vec3<f32>(0.0));
+        } else if valid_taps >= 3 {
+            if m1 > m2 && m1 > 1e-6 {
+                bounce = bounce - e1 * (1.0 - m2 / m1);
+            }
+            bounce = max(bounce, vec3<f32>(0.0));
         }
         if w_sum > 1e-4 {
             ssgi_add = sanitize_hdr((bounce / max(w_sum, 1.0)) * intensity);
