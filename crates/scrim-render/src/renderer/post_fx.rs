@@ -699,7 +699,9 @@ impl HdrState {
         let need_ssgi = post_fx.ssgi.enabled && post_fx.ssgi.intensity > 0.0;
         if need_ssgi {
             if self.ssgi_view.is_none() {
-                self.ssgi_view = Some(make_hdr_target(device, width, height, "scrim-ssgi-gather"));
+                let ssgi_w = width.div_ceil(2);
+                let ssgi_h = height.div_ceil(2);
+                self.ssgi_view = Some(make_hdr_target(device, ssgi_w, ssgi_h, "scrim-ssgi-gather"));
             }
         } else if self.ssgi_view.is_some() {
             self.ssgi_view = None;
@@ -922,7 +924,7 @@ impl HdrState {
             }
         }
 
-        // Optional Pass 2d: 16-tap IGN-rotated upper-20% trimmed SSGI gather.
+        // Optional Pass 2d: half-res 12-tap IGN-rotated upper-20% trimmed SSGI gather (zero-spill SSA).
         if let Some(ssgi_dst) = self.ssgi_view.as_ref().filter(|_| ssgi_active) {
             let ssgi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("scrim-ssgi-bg"),
@@ -1075,6 +1077,14 @@ impl HdrState {
     #[cfg(test)]
     pub(super) fn has_ssgi_target(&self) -> bool {
         self.ssgi_view.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ssgi_target_size(&self) -> Option<(u32, u32)> {
+        self.ssgi_view.as_ref().map(|view| {
+            let tex = view.texture();
+            (tex.width(), tex.height())
+        })
     }
 }
 

@@ -1386,5 +1386,295 @@ fn ssgi_closeup_broad_contour_has_smooth_monotonic_penumbra_across_radii() {
     let (_tex, view) = make_target(&dev, wgpu::TextureFormat::Rgba8Unorm, 96, 64);
     nf.render_to_view(&frame, &view, 96, 64).unwrap();
     assert_eq!(nf.hdr.as_ref().expect("hdr state").target_size(), (96, 64));
-    assert!(nf.hdr.as_ref().expect("hdr state").has_ssgi_target());
+    assert_eq!(
+        nf.hdr.as_ref().expect("hdr state").ssgi_target_size(),
+        Some((48, 32))
+    );
+}
+
+#[test]
+fn ssgi_halfres_handles_odd_and_tiny_viewports_sky_and_flat_fast_path() {
+    // 1. Odd viewport (161x91): verify half-res `div_ceil(2)` allocation (`81x46`),
+    // pure-sky early-out, flat-card uniform fast path (zero even/odd staircase), and
+    // real two-box discontinuity repeatability without OOB access.
+    let mut r = test_renderer(161, 91);
+    let mut base = Frame {
+        camera: Camera {
+            eye: Vec3::Z * 0.55,
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 40.0,
+            near: 0.01,
+            far: 100.0,
+        },
+        sun: DirectionalLight {
+            intensity: 0.0,
+            ..DirectionalLight::default()
+        },
+        environment: Environment {
+            fog_density: 0.0,
+            ambient_intensity: 0.0,
+            ..Environment::default()
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            ssgi: SsgiConfig {
+                enabled: false,
+                radius_px: 20.0,
+                intensity: 0.73,
+                depth_falloff: 1.9,
+            },
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+
+    // Pure sky frame: SSGI on must stay bit-identical to SSGI off (`d_center >= 1.0`).
+    let sky_off = r.render(&base).unwrap();
+    assert_eq!(r.hdr.as_ref().expect("hdr state").ssgi_target_size(), None);
+    base.post_fx.ssgi.enabled = true;
+    let sky_on = r.render(&base).unwrap();
+    assert_eq!(
+        r.hdr.as_ref().expect("hdr state").ssgi_target_size(),
+        Some((81, 46))
+    );
+    assert_eq!(
+        sky_off.rgba(),
+        sky_on.rgba(),
+        "pure-sky pixels must early-out identically when SSGI is enabled"
+    );
+
+    // Uniform flat card covering the full viewport (exercises exact flat-surface fast path).
+    base.instances.push(
+        Instance::new(
+            1,
+            "flat_card",
+            Primitive::cube(2.0, 2.0, 0.001),
+            Vec3::ZERO,
+            Material {
+                emissive: [0.20, 0.14, 0.08],
+                ..Material::default()
+            },
+        )
+        .with_cast_shadow(false),
+    );
+    base.post_fx.ssgi.enabled = false;
+    let flat_off = r.render(&base).unwrap();
+    base.post_fx.ssgi.enabled = true;
+    let flat_on = r.render(&base).unwrap();
+    let off_c = flat_off.pixel(80, 45).unwrap()[0];
+    let on_c = flat_on.pixel(80, 45).unwrap()[0];
+    assert!(
+        on_c >= off_c + 10,
+        "uniform flat card fast path must preserve indirect diffuse bounce (off={off_c}, on={on_c})"
+    );
+    // Zero even/odd staircase across interior row & column on odd 161x91 viewport.
+    let row_vals: Vec<u8> = (40..120)
+        .map(|x| flat_on.pixel(x, 45).unwrap()[0])
+        .collect();
+    let row_span =
+        row_vals.iter().copied().max().unwrap() - row_vals.iter().copied().min().unwrap();
+    assert!(
+        row_span <= 1,
+        "flat-card half-res upsample must not introduce horizontal staircase (span={row_span}, row={row_vals:?})"
+    );
+    let col_vals: Vec<u8> = (20..70).map(|y| flat_on.pixel(80, y).unwrap()[0]).collect();
+    let col_span =
+        col_vals.iter().copied().max().unwrap() - col_vals.iter().copied().min().unwrap();
+    assert!(
+        col_span <= 1,
+        "flat-card half-res upsample must not introduce vertical staircase (span={col_span}, col={col_vals:?})"
+    );
+
+    // Real discontinuity at odd 161x91 remains bit-exact repeatable.
+    base.instances.push(
+        Instance::new(
+            2,
+            "fg_card",
+            Primitive::cube(0.11, 1.0, 0.001),
+            Vec3::new(-0.11, 0.0, 0.08),
+            Material {
+                emissive: [0.76, 0.31, 0.12],
+                ..Material::default()
+            },
+        )
+        .with_cast_shadow(false),
+    );
+    let disc_a = r.render(&base).unwrap();
+    let disc_b = r.render(&base).unwrap();
+    assert_eq!(disc_a.metrics().pixel_hash, disc_b.metrics().pixel_hash);
+
+    // 2. Tiny viewports (3x3 and 1x1) clamp cleanly without panics or OOB textureLoad.
+    for (w, h, expected_half) in [(3u32, 3u32, (2u32, 2u32)), (1u32, 1u32, (1u32, 1u32))] {
+        let mut tiny = test_renderer(w, h);
+        let img = tiny.render(&base).unwrap();
+        assert_eq!((img.width(), img.height()), (w, h));
+        assert_eq!(
+            tiny.hdr.as_ref().expect("hdr state").ssgi_target_size(),
+            Some(expected_half)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn ssgi_gather_hardware_timing_probe() {
+    // Issue #148 hardware benchmark probe: runs alternating off/on/on/off blocks with
+    // `render_to_view_paced` (two frames in flight) across empty/sky, flat-card, and the
+    // two-box discontinuity fixture at 1280x720 and 1920x1080, printing paired medians.
+    fn make_scene(kind: &str, ssgi_enabled: bool) -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::Z * 0.55,
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 40.0,
+                near: 0.01,
+                far: 100.0,
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                ..DirectionalLight::default()
+            },
+            environment: Environment {
+                fog_density: 0.0,
+                ambient_intensity: 0.0,
+                ..Environment::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::AgX,
+                ssgi: SsgiConfig {
+                    enabled: ssgi_enabled,
+                    radius_px: 28.0,
+                    intensity: 0.73,
+                    depth_falloff: 1.9,
+                },
+                ..PostFxConfig::default()
+            },
+            ..Frame::default()
+        };
+        match kind {
+            "empty_sky" => {}
+            "flat_card" => {
+                f.instances.push(
+                    Instance::new(
+                        1,
+                        "card",
+                        Primitive::cube(1.0, 1.0, 0.001),
+                        Vec3::new(-0.06, 0.0, 0.0),
+                        Material {
+                            emissive: [0.025; 3],
+                            ..Material::default()
+                        },
+                    )
+                    .with_cast_shadow(false),
+                );
+            }
+            _ => {
+                for (id, w, x, z, emissive) in [
+                    (1u64, 1.0_f32, -0.06_f32, 0.0_f32, [0.025; 3]),
+                    (2u64, 0.11_f32, -0.11_f32, 0.08_f32, [0.76, 0.31, 0.12]),
+                ] {
+                    f.instances.push(
+                        Instance::new(
+                            id,
+                            "card",
+                            Primitive::cube(w, 1.0, 0.001),
+                            Vec3::new(x, 0.0, z),
+                            Material {
+                                emissive,
+                                ..Material::default()
+                            },
+                        )
+                        .with_cast_shadow(false),
+                    );
+                }
+            }
+        }
+        f
+    }
+
+    fn median_f64(vals: &mut [f64]) -> f64 {
+        if vals.is_empty() {
+            return f64::NAN;
+        }
+        vals.sort_by(f64::total_cmp);
+        vals[vals.len() / 2]
+    }
+
+    for (w, h, timed_frames) in [(1280u32, 720u32, 72usize), (1920u32, 1080u32, 48usize)] {
+        let mut r = Renderer::new_with_gpu_timestamps(RenderConfig {
+            width: w,
+            height: h,
+            shadow_size: 2048,
+            backend: BackendPref::Hardware,
+        })
+        .expect("hardware GPU renderer with timestamps");
+        r.set_timing_enabled(true);
+        let (_tex, view) = make_target(&r.device, r.target_format, w, h);
+
+        for kind in ["empty_sky", "flat_card", "two_box_discontinuity"] {
+            let mut off_busy = Vec::new();
+            let mut on_busy = Vec::new();
+            let mut gather_ms = Vec::new();
+            for enabled in [false, true, true, false] {
+                let frame = make_scene(kind, enabled);
+                for _ in 0..12 {
+                    r.render_to_view_paced(&frame, &view, w, h).unwrap();
+                }
+                let mut wanted = std::collections::BTreeSet::new();
+                for _ in 0..timed_frames {
+                    r.render_to_view_paced(&frame, &view, w, h).unwrap();
+                    if let Some(rep) = r.last_frame_timing() {
+                        wanted.insert(rep.frame_seq);
+                    }
+                    for g in r.poll_gpu_timings() {
+                        if let Some(seq) = g.frame_seq
+                            && wanted.remove(&seq)
+                            && let Some(busy) = g.total_gpu_busy_ms
+                        {
+                            if enabled {
+                                on_busy.push(busy);
+                                if let Some(p) =
+                                    g.passes.iter().find(|p| p.pass_name == "ssgi_gather")
+                                {
+                                    gather_ms.push(p.duration_ms);
+                                }
+                            } else {
+                                off_busy.push(busy);
+                            }
+                        }
+                    }
+                }
+                let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+                for g in r.poll_gpu_timings() {
+                    if let Some(seq) = g.frame_seq
+                        && wanted.remove(&seq)
+                        && let Some(busy) = g.total_gpu_busy_ms
+                    {
+                        if enabled {
+                            on_busy.push(busy);
+                            if let Some(p) = g.passes.iter().find(|p| p.pass_name == "ssgi_gather")
+                            {
+                                gather_ms.push(p.duration_ms);
+                            }
+                        } else {
+                            off_busy.push(busy);
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "ssgi_probe adapter={:?} {w}x{h} {kind}: off_busy={:.3}ms on_busy={:.3}ms gather={:.3}ms (n_off={}, n_on={})",
+                r.adapter_summary().name,
+                median_f64(&mut off_busy),
+                median_f64(&mut on_busy),
+                median_f64(&mut gather_ms),
+                off_busy.len(),
+                on_busy.len()
+            );
+        }
+    }
 }
