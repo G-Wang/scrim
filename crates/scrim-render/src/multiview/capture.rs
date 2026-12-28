@@ -1,5 +1,7 @@
 use super::*;
-use crate::{ContactTile, Instance, RenderConfig, RenderedImage, Renderer, contact_sheet};
+use crate::{
+    ContactTile, Instance, RenderConfig, RenderedImage, Renderer, ViewRenderStats, contact_sheet,
+};
 use serde::Serialize;
 
 /// Metadata for one image in a capture. Pixel hashes belong to the rendering
@@ -16,6 +18,8 @@ pub struct ViewMetadata {
     pub selection_world_aabb: Aabb,
     pub camera: Camera,
     pub pixel_hash: String,
+    /// Per-view geometry and shadow draw counts for this rendered view.
+    pub render_stats: ViewRenderStats,
 }
 
 /// Images and metadata share sample-major, then view-major order.
@@ -64,11 +68,18 @@ impl MultiviewCapture {
                 self.cfg.width, self.cfg.height, r.width, r.height
             )));
         }
-        self.capture(frame, |prepared, instances, cameras| {
-            renderer.render_views_prepared(prepared, instances, cameras)
+        self.capture_with_stats(frame, |prepared, instances, cameras| {
+            let images = renderer.render_views_prepared(prepared, instances, cameras)?;
+            let stats = renderer
+                .last_render_stats()
+                .ok_or_else(|| render_err("renderer did not record render stats"))?
+                .per_view
+                .clone();
+            Ok((images, stats))
         })
     }
 
+    #[cfg(test)]
     fn capture(
         &mut self,
         frame: &Frame,
@@ -77,6 +88,22 @@ impl MultiviewCapture {
             &[Instance],
             &[Camera],
         ) -> Result<Vec<RenderedImage>, Error>,
+    ) -> Result<(), Error> {
+        self.capture_with_stats(frame, |prepared, instances, cameras| {
+            let images = draw(prepared, instances, cameras)?;
+            let stats = vec![ViewRenderStats::default(); images.len()];
+            Ok((images, stats))
+        })
+    }
+
+    fn capture_with_stats(
+        &mut self,
+        frame: &Frame,
+        draw: impl FnOnce(
+            &PreparedFrame<'_>,
+            &[Instance],
+            &[Camera],
+        ) -> Result<(Vec<RenderedImage>, Vec<ViewRenderStats>), Error>,
     ) -> Result<(), Error> {
         if self.images.len() / self.cfg.views.len() >= self.cfg.max_ticks {
             return Err(render_err(format!(
@@ -112,7 +139,7 @@ impl MultiviewCapture {
                 .collect::<Vec<_>>()
         });
         let instances = filtered.as_deref().unwrap_or(&frame.instances);
-        let images = draw(&prepared, instances, &selection.cameras)
+        let (images, per_view_stats) = draw(&prepared, instances, &selection.cameras)
             .map_err(|e| render_err(format!("multiview tick {}: {}", frame.tick, e.message)))?;
         if images.len() != selection.cameras.len() {
             return Err(render_err(format!(
@@ -122,7 +149,22 @@ impl MultiviewCapture {
                 images.len()
             )));
         }
-        for ((view, camera), image) in self.cfg.views.iter().zip(selection.cameras).zip(images) {
+        if per_view_stats.len() != selection.cameras.len() {
+            return Err(render_err(format!(
+                "expected {} camera render stats at tick {}, received {}",
+                selection.cameras.len(),
+                frame.tick,
+                per_view_stats.len()
+            )));
+        }
+        for (((view, camera), image), render_stats) in self
+            .cfg
+            .views
+            .iter()
+            .zip(selection.cameras)
+            .zip(images)
+            .zip(per_view_stats)
+        {
             let view_ir_hash = frame.ir_hash_with(&camera, instances);
             let meta = ViewMetadata {
                 tick: frame.tick,
@@ -134,6 +176,7 @@ impl MultiviewCapture {
                 selection_world_aabb: selection.selection_world_aabb,
                 camera,
                 pixel_hash: image.metrics().pixel_hash,
+                render_stats,
             };
             self.images.push(image);
             self.metadata.push(meta);

@@ -855,6 +855,11 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
         let img = renderer.render_prepared(&prepared)?;
         let metrics = img.metrics();
         let rendering = renderer.frame_rendering_telemetry(&frame);
+        let render_stats = renderer
+            .last_render_stats()
+            .and_then(|s| s.per_view.first())
+            .cloned()
+            .unwrap_or_default();
 
         let mut summary = json!({
             "index": frame_idx,
@@ -868,6 +873,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
             "is_blank": metrics.is_blank,
             "instance_count": frame.instances.len(),
             "rendering": rendering,
+            "render_stats": render_stats,
         });
 
         if let Some(dir) = &frames_dir {
@@ -1987,6 +1993,12 @@ mod tests {
         assert_eq!(r0["dither"], false);
         assert_eq!(r0["sss_lut"], false);
         assert_eq!(r0["shadows"], true);
+        let s0 = &frames[0]["render_stats"];
+        assert_eq!(s0["instance_count"], 0);
+        assert_eq!(s0["main_draws"], 0);
+        assert_eq!(s0["opaque_draws"], 0);
+        assert_eq!(s0["translucent_draws"], 0);
+        assert_eq!(s0["shadow_draws"], 0);
 
         // Frame 1 (HDR + all post-FX + sss_lut=true + shadows=false)
         let r1 = &frames[1]["rendering"];
@@ -2000,6 +2012,12 @@ mod tests {
         assert_eq!(r1["dither"], true);
         assert_eq!(r1["sss_lut"], true);
         assert_eq!(r1["shadows"], false);
+        let s1 = &frames[1]["render_stats"];
+        assert_eq!(s1["instance_count"], 1);
+        assert_eq!(s1["main_draws"], 1);
+        assert_eq!(s1["opaque_draws"], 1);
+        assert_eq!(s1["translucent_draws"], 0);
+        assert_eq!(s1["shadow_draws"], 0);
 
         // Frame 2 (HDR active, zero-strength sub-passes reported false)
         let r2 = &frames[2]["rendering"];
@@ -2012,5 +2030,88 @@ mod tests {
         assert_eq!(r2["dither"], false);
         assert_eq!(r2["sss_lut"], false);
         assert_eq!(r2["shadows"], true);
+        let s2 = &frames[2]["render_stats"];
+        assert_eq!(s2["instance_count"], 0);
+        assert_eq!(s2["main_draws"], 0);
+        assert_eq!(s2["shadow_draws"], 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn clip_surfaces_fragmented_vs_grouped_render_stats() {
+        use crate::ir::{Instance, Material, Primitive};
+        use scrim_math::glam::Vec3;
+
+        fn batch_extract(sim: &scrim_core::Sim) -> Result<Frame, Error> {
+            let mut f = dummy_extract(sim)?;
+            f.sun.casts_shadow = true;
+            let cube = Primitive::Cube {
+                half_extents: Vec3::splat(0.2),
+            };
+            let sphere = Primitive::Sphere {
+                radius: 0.2,
+                segments: 8,
+                rings: 6,
+            };
+            let mat = Material::matte_srgb(0.6, 0.5, 0.4, 0.5);
+            let mut items = vec![
+                Instance::new(1, "c0", cube.clone(), Vec3::new(-1.0, 0.0, 0.0), mat),
+                Instance::new(2, "s0", sphere.clone(), Vec3::new(-0.3, 0.0, 0.0), mat),
+                Instance::new(3, "c1", cube, Vec3::new(0.3, 0.0, 0.0), mat),
+                Instance::new(4, "s1", sphere, Vec3::new(1.0, 0.0, 0.0), mat),
+            ];
+            if sim.tick() == 1 {
+                items.swap(1, 2);
+            }
+            f.instances = items;
+            Ok(f)
+        }
+
+        let dir = TempDir::new("clip-render-stats");
+        let sc_path = dir.path().join("s.toml");
+        std::fs::write(&sc_path, "[sim]\nseed = 1\nticks = 3\n").unwrap();
+
+        let mut host = Host::new(&TEST_GAME);
+        let backend_flag = if cfg!(target_os = "macos") {
+            "auto"
+        } else {
+            "software"
+        };
+        let rep = run_clip(
+            &mut host,
+            &s(&[
+                sc_path.to_str().unwrap(),
+                "--at",
+                "0,1",
+                "--width",
+                "64",
+                "--height",
+                "64",
+                "--backend",
+                backend_flag,
+            ]),
+            batch_extract,
+        )
+        .unwrap();
+        assert_eq!(rep["ok"], true, "{rep}");
+        let frames = rep["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+
+        // Tick 0: alternating cube/sphere -> 4 main draws, 4 shadow draws.
+        let s0 = &frames[0]["render_stats"];
+        assert_eq!(s0["instance_count"], 4);
+        assert_eq!(s0["main_draws"], 4);
+        assert_eq!(s0["opaque_draws"], 4);
+        assert_eq!(s0["translucent_draws"], 0);
+        assert_eq!(s0["shadow_draws"], 4);
+
+        // Tick 1: grouped cubes then spheres -> 2 main draws, 2 shadow draws, identical pixels.
+        let s1 = &frames[1]["render_stats"];
+        assert_eq!(s1["instance_count"], 4);
+        assert_eq!(s1["main_draws"], 2);
+        assert_eq!(s1["opaque_draws"], 2);
+        assert_eq!(s1["translucent_draws"], 0);
+        assert_eq!(s1["shadow_draws"], 2);
+        assert_eq!(frames[0]["pixel_hash"], frames[1]["pixel_hash"]);
     }
 }

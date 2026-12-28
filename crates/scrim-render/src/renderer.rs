@@ -144,6 +144,68 @@ pub struct FrameRenderingTelemetry {
     pub shadows: bool,
 }
 
+/// Per-view draw and instance counts recorded for the most recent completed render.
+///
+/// `main_draws` equals `opaque_draws + translucent_draws` and counts only 3D geometry
+/// draw calls (excluding the fullscreen sky backdrop). Because `scrim-render` coalesces
+/// contiguous identical `(mesh, material_textures, skin_palette)` runs without reordering
+/// the caller's instance slice (differing scalar material parameters already coalesce
+/// when texture bindings match), grouping disjoint opaque instances by
+/// `(mesh, material, skin_palette)` collapses fragmented batches (`main_draws` and
+/// `shadow_draws`) with identical pixels. Preserve caller order for overlapping
+/// alpha-cutout geometry and translucent geometry (the renderer already sorts
+/// translucent instances back-to-front per view).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ViewRenderStats {
+    /// Number of scene instances supplied for this view.
+    pub instance_count: usize,
+    /// Total 3D geometry draw calls in the main pass (`opaque_draws + translucent_draws`,
+    /// excluding the fullscreen sky backdrop).
+    pub main_draws: usize,
+    /// Opaque 3D geometry draw calls in the main pass.
+    pub opaque_draws: usize,
+    /// Translucent 3D geometry draw calls in the main pass.
+    pub translucent_draws: usize,
+    /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
+    /// views that reuse view 0's directional shadow map, or when `sun.casts_shadow == false`).
+    pub shadow_draws: usize,
+}
+
+/// Aggregate and per-view draw and upload counts for the most recent completed
+/// [`Renderer::render`], [`Renderer::render_to_view`], or [`crate::MultiviewCapture::capture_frame`].
+///
+/// Counts reset on every successful render and remain unchanged when a frame is rejected
+/// before completion. These diagnostics never affect IR hashes or simulation determinism.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FrameRenderStats {
+    /// Number of camera views rendered in this submission (`1` for `render` / `render_to_view`).
+    pub views: usize,
+    /// Number of scene instances rendered per view in this submission.
+    pub instance_count: usize,
+    /// Total 3D geometry draw calls across all views (`opaque_draws + translucent_draws`,
+    /// excluding the fullscreen sky backdrop).
+    pub main_draws: usize,
+    /// Total opaque 3D geometry draw calls across all views.
+    pub opaque_draws: usize,
+    /// Total translucent 3D geometry draw calls across all views.
+    pub translucent_draws: usize,
+    /// Total shadow-map geometry draw calls across all views.
+    pub shadow_draws: usize,
+    /// Number of shadow depth passes executed (`1` per frame submission, shared across
+    /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
+    pub shadow_passes: usize,
+    /// Number of custom meshes uploaded to GPU buffers for this submission.
+    pub mesh_uploads: usize,
+    /// Number of instance storage buffer uploads for this submission (`1`).
+    pub instance_uploads: usize,
+    /// Number of skin palette buffer uploads for this submission (`0` or `1`).
+    pub skin_uploads: usize,
+    /// Per-view draw breakdown in camera order (`per_view.len() == views`).
+    pub per_view: Vec<ViewRenderStats>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PointLightGpu {
@@ -346,6 +408,7 @@ pub struct Renderer {
     hdr: Option<post_fx::HdrState>,
     skin: Option<skin::SkinState>,
     highlight: Option<highlight::Highlight>,
+    last_stats: Option<FrameRenderStats>,
 }
 
 #[cfg(test)]
@@ -952,6 +1015,7 @@ impl Renderer {
             hdr: None,
             skin: None,
             highlight: None,
+            last_stats: None,
         })
     }
 
@@ -989,6 +1053,16 @@ impl Renderer {
     /// Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
     pub fn frame_rendering_telemetry(&self, frame: &Frame) -> FrameRenderingTelemetry {
         compute_frame_rendering_telemetry(&self.adapter_summary.backend, self.hdr_caps, frame)
+    }
+
+    /// Returns the per-view and aggregate draw/upload counts for the most recent completed
+    /// [`Renderer::render`], [`Renderer::render_to_view`], or [`crate::MultiviewCapture::capture_frame`] call.
+    ///
+    /// Returns `None` before the first completed render. Counts reset on every successful
+    /// render and remain unchanged if a subsequent frame is rejected before completion.
+    #[inline]
+    pub fn last_render_stats(&self) -> Option<&FrameRenderStats> {
+        self.last_stats.as_ref()
     }
 
     /// Returns the number of cached procedural GPU meshes currently retained.
@@ -1479,6 +1553,15 @@ impl Renderer {
 
         // Each camera gets its own submit before the next uniform write. Meshes,
         // instances, materials, skin palettes, and the light-space shadow texture are shared.
+        let mut frame_stats = FrameRenderStats {
+            views: cameras.len(),
+            instance_count: instances.len(),
+            mesh_uploads: custom_gpu.len(),
+            instance_uploads: 1,
+            skin_uploads: usize::from(skin_upload.is_some()),
+            per_view: Vec::with_capacity(cameras.len()),
+            ..FrameRenderStats::default()
+        };
         let mut images = Vec::new();
         for (view, camera) in cameras.iter().enumerate() {
             #[cfg(test)]
@@ -1496,10 +1579,12 @@ impl Renderer {
                 });
 
             let mut view_shadow_draws = 0usize;
-            let mut view_main_draws = 0usize;
+            let mut view_opaque_draws = 0usize;
+            let mut view_translucent_draws = 0usize;
 
             // Pass 0: Shadow depth map (opaque + alpha-cutout shadow casters)
             if view == 0 {
+                frame_stats.shadow_passes += 1;
                 #[cfg(test)]
                 {
                     self.passes.shadows += 1;
@@ -1725,7 +1810,7 @@ impl Renderer {
                     }
                     i = j;
                 }
-                view_main_draws += opaque.draws;
+                view_opaque_draws += opaque.draws;
 
                 // Translucent 3D geometry (depth write off, sorted back-to-front deterministically)
                 if !translucent_order.is_empty() {
@@ -1773,17 +1858,16 @@ impl Renderer {
                         }
                         i = j;
                     }
-                    view_main_draws += translucent.draws;
+                    view_translucent_draws += translucent.draws;
                 }
             }
 
+            let view_main_draws = view_opaque_draws + view_translucent_draws;
             #[cfg(test)]
             {
                 self.passes.shadow_draws += view_shadow_draws;
                 self.passes.main_draws += view_main_draws;
             }
-            #[cfg(not(test))]
-            let _ = (view_shadow_draws, view_main_draws);
 
             // Pass 2 (optional bloom pyramid) + Pass 3 (composite + tonemap + sRGB encode)
             if let Some(hdr) = hdr_state {
@@ -1851,7 +1935,20 @@ impl Renderer {
                     render_err(format!("camera index {view} (zero-based): {}", e.message))
                 })?);
             }
+
+            frame_stats.main_draws += view_main_draws;
+            frame_stats.opaque_draws += view_opaque_draws;
+            frame_stats.translucent_draws += view_translucent_draws;
+            frame_stats.shadow_draws += view_shadow_draws;
+            frame_stats.per_view.push(ViewRenderStats {
+                instance_count: instances.len(),
+                main_draws: view_main_draws,
+                opaque_draws: view_opaque_draws,
+                translucent_draws: view_translucent_draws,
+                shadow_draws: view_shadow_draws,
+            });
         }
+        self.last_stats = Some(frame_stats);
         Ok(images)
     }
 
@@ -2463,5 +2560,250 @@ mod tests {
         assert!(active.dither);
         assert!(active.sss_lut);
         assert!(active.shadows);
+    }
+
+    #[test]
+    fn last_render_stats_surfaces_fragmented_batches_resets_and_preserves_on_error() {
+        let cfg = RenderConfig {
+            width: 128,
+            height: 80,
+            shadow_size: MIN_SHADOW_SIZE,
+            backend: if cfg!(target_os = "macos") {
+                BackendPref::Auto
+            } else {
+                BackendPref::Software
+            },
+        };
+        let mut renderer = Renderer::new(cfg).unwrap();
+        assert_eq!(renderer.last_render_stats(), None);
+
+        let cube = Primitive::Cube {
+            half_extents: Vec3::splat(0.11),
+        };
+        let sphere = Primitive::Sphere {
+            radius: 0.11,
+            segments: 8,
+            rings: 6,
+        };
+        let mat = crate::ir::Material::matte_srgb(0.75, 0.55, 0.35, 0.6);
+
+        let build_grid = |grouped: bool| -> Frame {
+            let mut f = Frame::default();
+            f.camera.eye = Vec3::new(0.0, 12.0, 9.0);
+            f.camera.target = Vec3::ZERO;
+            f.sun.casts_shadow = true;
+            let mut instances = Vec::with_capacity(1024);
+            for row in 0..32usize {
+                for col in 0..32usize {
+                    let i = row * 32 + col;
+                    let pos =
+                        Vec3::new((col as f32 - 15.5) * 0.25, 0.0, (row as f32 - 15.5) * 0.25);
+                    let mesh = if i % 2 == 0 {
+                        cube.clone()
+                    } else {
+                        sphere.clone()
+                    };
+                    instances.push(Instance::new(
+                        (i + 1) as u64,
+                        format!("cell_{i}"),
+                        mesh,
+                        pos,
+                        mat,
+                    ));
+                }
+            }
+            if grouped {
+                let mut evens = Vec::with_capacity(512);
+                let mut odds = Vec::with_capacity(512);
+                for (i, inst) in instances.into_iter().enumerate() {
+                    if i % 2 == 0 {
+                        evens.push(inst);
+                    } else {
+                        odds.push(inst);
+                    }
+                }
+                evens.extend(odds);
+                f.instances = evens;
+            } else {
+                f.instances = instances;
+            }
+            f
+        };
+
+        let alternating = build_grid(false);
+        let grouped = build_grid(true);
+
+        // Headless render(): alternating 1024 draws -> grouped 2 draws with 0 changed pixels.
+        let img_alt = renderer.render(&alternating).unwrap();
+        let st_alt = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(st_alt.views, 1);
+        assert_eq!(st_alt.instance_count, 1024);
+        assert_eq!(st_alt.main_draws, 1024);
+        assert_eq!(st_alt.opaque_draws, 1024);
+        assert_eq!(st_alt.translucent_draws, 0);
+        assert_eq!(st_alt.shadow_draws, 1024);
+        assert_eq!(st_alt.shadow_passes, 1);
+        assert_eq!(st_alt.mesh_uploads, 0);
+        assert_eq!(st_alt.instance_uploads, 1);
+        assert_eq!(st_alt.skin_uploads, 0);
+        assert_eq!(st_alt.per_view.len(), 1);
+        assert_eq!(st_alt.per_view[0].main_draws, 1024);
+        assert_eq!(st_alt.per_view[0].shadow_draws, 1024);
+
+        let img_grp = renderer.render(&grouped).unwrap();
+        let st_grp = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(st_grp.instance_count, 1024);
+        assert_eq!(st_grp.main_draws, 2);
+        assert_eq!(st_grp.opaque_draws, 2);
+        assert_eq!(st_grp.translucent_draws, 0);
+        assert_eq!(st_grp.shadow_draws, 2);
+        assert_eq!(st_grp.shadow_passes, 1);
+        assert_eq!(img_alt.rgba(), img_grp.rgba());
+
+        // Host render_to_view(): same 1024 -> 2 collapse and 0 changed pixels.
+        let target_tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stats-host-target"),
+            size: wgpu::Extent3d {
+                width: cfg.width,
+                height: cfg.height,
+                depth_or_array_layers: 1,
+            },
+            dimension: wgpu::TextureDimension::D2,
+            mip_level_count: 1,
+            sample_count: 1,
+            format: renderer.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target_view = target_tex.create_view(&Default::default());
+
+        renderer
+            .render_to_view(&alternating, &target_view, cfg.width, cfg.height)
+            .unwrap();
+        let host_st_alt = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(host_st_alt, st_alt);
+        let enc_alt = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let host_img_alt = renderer.readback(enc_alt, &target_tex).unwrap();
+
+        renderer
+            .render_to_view(&grouped, &target_view, cfg.width, cfg.height)
+            .unwrap();
+        let host_st_grp = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(host_st_grp, st_grp);
+        let enc_grp = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let host_img_grp = renderer.readback(enc_grp, &target_tex).unwrap();
+        assert_eq!(host_img_alt.rgba(), host_img_grp.rgba());
+
+        // Mixed opaque + translucent + shadows off resets cleanly (never accumulates).
+        let mut mixed = Frame::default();
+        mixed.sun.casts_shadow = false;
+        mixed.instances.push(Instance::new(
+            1,
+            "op",
+            cube.clone(),
+            Vec3::new(-0.5, 0.0, 0.0),
+            mat,
+        ));
+        let glass = crate::ir::Material {
+            albedo: [0.2, 0.6, 0.9, 0.4],
+            ..Default::default()
+        };
+        mixed.instances.push(Instance::new(
+            2,
+            "tr1",
+            sphere.clone(),
+            Vec3::new(0.4, 0.0, 0.2),
+            glass,
+        ));
+        mixed.instances.push(Instance::new(
+            3,
+            "tr2",
+            cube,
+            Vec3::new(0.8, 0.0, -0.3),
+            glass,
+        ));
+        renderer.render(&mixed).unwrap();
+        let st_mixed = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(st_mixed.instance_count, 3);
+        assert_eq!(st_mixed.opaque_draws, 1);
+        assert_eq!(st_mixed.translucent_draws, 2);
+        assert_eq!(st_mixed.main_draws, 3);
+        assert_eq!(st_mixed.shadow_draws, 0);
+        assert_eq!(st_mixed.shadow_passes, 1);
+
+        // Rejected frames (invalid IR or mismatched host target) must preserve prior stats.
+        let mut invalid = mixed.clone();
+        invalid.camera.fov_y_deg = 0.0;
+        assert!(renderer.render(&invalid).is_err());
+        assert_eq!(renderer.last_render_stats(), Some(&st_mixed));
+
+        assert!(
+            renderer
+                .render_to_view(&mixed, &target_view, cfg.width + 1, cfg.height)
+                .is_err()
+        );
+        assert_eq!(renderer.last_render_stats(), Some(&st_mixed));
+
+        // Empty scene resets draw counts to 0 while keeping shadow_passes=1, instance_uploads=1.
+        let empty = Frame::default();
+        renderer.render(&empty).unwrap();
+        let st_empty = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(st_empty.instance_count, 0);
+        assert_eq!(st_empty.main_draws, 0);
+        assert_eq!(st_empty.opaque_draws, 0);
+        assert_eq!(st_empty.translucent_draws, 0);
+        assert_eq!(st_empty.shadow_draws, 0);
+        assert_eq!(st_empty.shadow_passes, 1);
+        assert_eq!(st_empty.mesh_uploads, 0);
+        assert_eq!(st_empty.instance_uploads, 1);
+        assert_eq!(st_empty.skin_uploads, 0);
+
+        // Custom skinned + alpha-cutout shadow caster covers mesh_uploads, skin_uploads, and masked shadow draws.
+        let mut skinned = Frame::default();
+        skinned.sun.casts_shadow = true;
+        let mesh = crate::build_cube(Vec3::splat(0.3));
+        let vert_count = mesh.vertices.len();
+        skinned.custom_meshes.insert("rig_box".into(), mesh);
+        skinned.skin_influences.insert(
+            "rig_box".into(),
+            crate::SkinInfluenceData::new(vec![
+                SkinInfluence {
+                    joints: [0, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+                vert_count
+            ])
+            .unwrap(),
+        );
+        skinned.skin_palettes.insert(
+            7,
+            crate::SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+        );
+        let mut cutout_mat = mat;
+        cutout_mat.alpha_cutoff = Some(0.5);
+        let mut skinned_inst = Instance::new(
+            10,
+            "skinned_cutout",
+            Primitive::Custom("rig_box".into()),
+            Vec3::ZERO,
+            cutout_mat,
+        );
+        skinned_inst.skin_palette = Some(7);
+        skinned.instances.push(skinned_inst);
+        renderer.render(&skinned).unwrap();
+        let st_skin = renderer.last_render_stats().unwrap().clone();
+        assert_eq!(st_skin.instance_count, 1);
+        assert_eq!(st_skin.main_draws, 1);
+        assert_eq!(st_skin.opaque_draws, 1);
+        assert_eq!(st_skin.translucent_draws, 0);
+        assert_eq!(st_skin.shadow_draws, 1);
+        assert_eq!(st_skin.mesh_uploads, 1);
+        assert_eq!(st_skin.instance_uploads, 1);
+        assert_eq!(st_skin.skin_uploads, 1);
     }
 }
