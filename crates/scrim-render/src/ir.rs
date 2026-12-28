@@ -28,6 +28,8 @@ use std::f32::consts::PI;
 pub const MAX_POINT_LIGHTS: usize = 8;
 /// Maximum shadow-casting point lights supported per frame (`6 × 4` cube atlas).
 pub const MAX_SHADOWED_POINT_LIGHTS: usize = 4;
+/// Maximum rectangular LTC area lights supported per frame.
+pub const MAX_AREA_LIGHTS: usize = 8;
 /// Maximum analytical local fog volumes supported per HDR frame.
 pub const MAX_LOCAL_FOG_VOLUMES: usize = 8;
 /// Maximum shadow-map raymarch steps allowed for directional sun shafts.
@@ -383,6 +385,163 @@ impl PointLight {
         }
         Ok(())
     }
+}
+
+/// Opt-in rectangular area light evaluated via Linearly Transformed Cosines (LTC).
+///
+/// Emits uniform linear radiance `color * intensity` from a rectangle centered at
+/// `position`, spanning `[-half_extents[0], +half_extents[0]]` along its local `+X`
+/// axis and `[-half_extents[1], +half_extents[1]]` along its local `+Y` axis, with
+/// emitting face oriented along local `+Z` rotated by `rotation`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AreaLight {
+    /// World-space rectangle center `[x, y, z]`.
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub position: Vec3,
+    /// Orientation quaternion `[x, y, z, w]` rotating local `+X` (width), `+Y` (height),
+    /// and `+Z` (emitting normal) into world space (default identity: emitting toward `+Z`).
+    ///
+    /// Note: like [`Instance::rotation`], [`Frame::ir_hash`] hashes the raw quaternion
+    /// components directly (with `-0.0` canonicalized), while shading normalizes the
+    /// quaternion deterministically before computing world axes.
+    #[serde(with = "crate::mesh::serde_quat")]
+    pub rotation: Quat,
+    /// Positive rectangle half-extents `[half_width, half_height]` in meters (`[1e-4, 10_000.0]`).
+    pub half_extents: [f32; 2],
+    /// Linear RGB light color (finite `>= 0.0`, default white `[1.0, 1.0, 1.0]`).
+    pub color: [f32; 3],
+    /// Uniform radiance multiplier (finite `>= 0.0`, default `1.0`).
+    pub intensity: f32,
+    /// When `true`, both sides of the rectangle emit light; when `false` (default),
+    /// only the rotated `+Z` front side emits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub two_sided: bool,
+}
+
+impl Default for AreaLight {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            half_extents: [1.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            two_sided: false,
+        }
+    }
+}
+
+impl AreaLight {
+    /// Constructs a single-sided rectangular area light at `position` with `[half_width, half_height]`,
+    /// linear `color`, and radiance `intensity`, initially emitting along `+Z`.
+    #[must_use]
+    pub fn new(position: Vec3, half_extents: [f32; 2], color: [f32; 3], intensity: f32) -> Self {
+        Self {
+            position,
+            rotation: Quat::IDENTITY,
+            half_extents,
+            color,
+            intensity,
+            two_sided: false,
+        }
+    }
+
+    /// Builder helper to orient the area light rectangle via a quaternion.
+    #[must_use]
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Builder helper to enable or disable two-sided emission.
+    #[must_use]
+    pub fn with_two_sided(mut self, two_sided: bool) -> Self {
+        self.two_sided = two_sided;
+        self
+    }
+
+    pub fn validate(&self, idx: usize) -> Result<(), Error> {
+        if !vec3_finite(self.position) {
+            return Err(render_err(format!(
+                "area_lights[{idx}].position contains non-finite component"
+            )));
+        }
+        if !self.position.abs().cmple(Vec3::splat(1.0e18)).all() {
+            return Err(render_err(format!(
+                "area_lights[{idx}].position exceeds finite world coordinate bound (1e18)"
+            )));
+        }
+        let q_len_sq = spatial::length_squared4(self.rotation);
+        if !quat_finite(self.rotation) || !q_len_sq.is_finite() || q_len_sq <= 1e-12 {
+            return Err(render_err(format!(
+                "area_lights[{idx}].rotation is non-finite, zero-length, or overflowing"
+            )));
+        }
+        for (axis, val) in ["half_width", "half_height"]
+            .into_iter()
+            .zip(self.half_extents)
+        {
+            if !val.is_finite() || !(1e-4..=10_000.0).contains(&val) {
+                return Err(render_err(format!(
+                    "area_lights[{idx}].half_extents.{axis} = {val} must be finite in [1e-4, 10000.0]"
+                )));
+            }
+        }
+        // Defense-in-depth finiteness check on expanded world corners.
+        let q = spatial::normalize4(self.rotation);
+        let rx = (q * Vec3::X) * self.half_extents[0];
+        let uy = (q * Vec3::Y) * self.half_extents[1];
+        for corner in [
+            self.position - rx - uy,
+            self.position - rx + uy,
+            self.position + rx + uy,
+            self.position + rx - uy,
+        ] {
+            if !vec3_finite(corner) {
+                return Err(render_err(format!(
+                    "area_lights[{idx}] corner coordinates overflow to non-finite values"
+                )));
+            }
+        }
+        validate_rgb(&format!("area_lights[{idx}].color"), self.color)?;
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(render_err(format!(
+                "area_lights[{idx}].intensity = {} must be finite and >= 0.0",
+                self.intensity
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn bounded_area_lights<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AreaLight>, D::Error> {
+    struct Lights;
+    impl<'de> serde::de::Visitor<'de> for Lights {
+        type Value = Vec<AreaLight>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of area lights")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < MAX_AREA_LIGHTS {
+                match seq.next_element::<AreaLight>()? {
+                    Some(v) => out.push(v),
+                    None => return Ok(out),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "area_lights exceed MAX_AREA_LIGHTS ({MAX_AREA_LIGHTS})"
+                )));
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Lights)
 }
 
 /// Per-image limits for tightly packed RGBA8 data (`Srgb` or `Linear`).
@@ -2011,7 +2170,15 @@ pub enum TonemapMode {
     AgX,
 }
 
-/// Multi-level bilinear bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
+const fn default_bloom_spread() -> f32 {
+    1.0
+}
+
+fn is_default_bloom_spread(v: &f32) -> bool {
+    *v == default_bloom_spread()
+}
+
+/// Multi-level Jimenez (2014) 13-tap / 3×3 tent bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BloomConfig {
@@ -2024,6 +2191,12 @@ pub struct BloomConfig {
     pub intensity: f32,
     /// Pyramid depth in `1..=5` (default `4`).
     pub mip_levels: u8,
+    /// Upsample 3×3 tent filter radius scale in source texels across `[0.25, 4.0]` (default `1.0`).
+    #[serde(
+        default = "default_bloom_spread",
+        skip_serializing_if = "is_default_bloom_spread"
+    )]
+    pub spread: f32,
 }
 
 impl Default for BloomConfig {
@@ -2034,6 +2207,7 @@ impl Default for BloomConfig {
             soft_knee: 0.5,
             intensity: 0.25,
             mip_levels: 4,
+            spread: default_bloom_spread(),
         }
     }
 }
@@ -2418,10 +2592,15 @@ impl PostFxConfig {
     /// Returns `true` when the PR #47 base HDR/post-FX fields equal their defaults.
     #[must_use]
     pub fn is_v2_default(&self) -> bool {
+        let b = BloomConfig::default();
         !self.hdr_pipeline
             && self.tonemap == TonemapMode::Aces
             && self.exposure == 1.0
-            && self.bloom == BloomConfig::default()
+            && self.bloom.enabled == b.enabled
+            && self.bloom.threshold == b.threshold
+            && self.bloom.soft_knee == b.soft_knee
+            && self.bloom.intensity == b.intensity
+            && self.bloom.mip_levels == b.mip_levels
             && self.outline == OutlineConfig::default()
             && !self.depth_fog
     }
@@ -2446,7 +2625,10 @@ impl PostFxConfig {
     /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.is_v2_default() && self.is_quality_default() && self.is_atmosphere_default()
+        self.is_v2_default()
+            && is_default_bloom_spread(&self.bloom.spread)
+            && self.is_quality_default()
+            && self.is_atmosphere_default()
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -2478,6 +2660,12 @@ impl PostFxConfig {
             return Err(render_err(format!(
                 "post_fx.bloom.mip_levels = {} must be in 1..=5",
                 self.bloom.mip_levels
+            )));
+        }
+        if !self.bloom.spread.is_finite() || !(0.25..=4.0).contains(&self.bloom.spread) {
+            return Err(render_err(format!(
+                "post_fx.bloom.spread = {} must be finite in [0.25, 4.0]",
+                self.bloom.spread
             )));
         }
         validate_rgb("post_fx.outline.color", self.outline.color)?;
@@ -2863,6 +3051,13 @@ pub struct Frame {
         deserialize_with = "bounded_local_fog_volumes"
     )]
     pub local_fog_volumes: Vec<LocalFogVolume>,
+    /// Opt-in rectangular LTC area lights (capped at [`MAX_AREA_LIGHTS`]).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded_area_lights"
+    )]
+    pub area_lights: Vec<AreaLight>,
 }
 
 impl Default for Frame {
@@ -2883,6 +3078,7 @@ impl Default for Frame {
             occluded_highlight: None,
             planar_reflection: None,
             local_fog_volumes: Vec::new(),
+            area_lights: Vec::new(),
         }
     }
 }
@@ -3084,6 +3280,15 @@ impl Frame {
         }
         for (i, vol) in self.local_fog_volumes.iter().enumerate() {
             vol.validate(i)?;
+        }
+        if self.area_lights.len() > MAX_AREA_LIGHTS {
+            return Err(render_err(format!(
+                "frame has {} area lights (maximum is {MAX_AREA_LIGHTS})",
+                self.area_lights.len()
+            )));
+        }
+        for (i, al) in self.area_lights.iter().enumerate() {
+            al.validate(i)?;
         }
         if self.point_lights.len() > MAX_POINT_LIGHTS {
             return Err(render_err(format!(
@@ -3972,6 +4177,29 @@ impl Frame {
                 h.write_f32(vol.falloff);
             }
         }
+
+        // Gated Issue #112 bloom spread block (preserves all 29 prior golden digests when spread == 1.0).
+        if !is_default_bloom_spread(&self.post_fx.bloom.spread) {
+            h.write_str("scrim-render-ir-bloom-spread-v1");
+            h.write_f32(self.post_fx.bloom.spread);
+        }
+
+        // Gated Issue #114 rectangular LTC area lights block (preserves all 29 prior golden digests when empty).
+        if !self.area_lights.is_empty() {
+            h.write_str("scrim-render-ir-area-lights-v1");
+            h.write_u64(self.area_lights.len() as u64);
+            for al in &self.area_lights {
+                hash_vec3(&mut h, al.position);
+                h.write_f32(al.rotation.x);
+                h.write_f32(al.rotation.y);
+                h.write_f32(al.rotation.z);
+                h.write_f32(al.rotation.w);
+                hash_f32_slice(&mut h, &al.half_extents);
+                hash_f32_slice(&mut h, &al.color);
+                h.write_f32(al.intensity);
+                h.write_bool(al.two_sided);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -4110,6 +4338,8 @@ impl Frame {
             "post_fx": self.post_fx,
             "planar_reflection": self.planar_reflection,
             "local_fog_volumes": self.local_fog_volumes,
+            "area_light_count": self.area_lights.len(),
+            "area_lights": self.area_lights,
             "point_light_count": self.point_lights.len(),
             "custom_mesh_count": self.custom_meshes.len(),
             "skin_palette_count": self.skin_palettes.len(),

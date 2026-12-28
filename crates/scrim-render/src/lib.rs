@@ -95,7 +95,7 @@
 //! allocates a linear `Rgba16Float` scene color target and sampleable `Depth32Float`
 //! depth target shared identically across `render()`, `render_to_view()`, and
 //! `MultiviewCapture` (with zero raised WebGPU `required_limits`), unlocking:
-//! - Multi-level bilinear bloom (`BloomConfig`: `threshold`, `soft_knee`, `intensity`, `mip_levels 1..=5`),
+//! - Multi-level Jimenez 13-tap / 3×3 tent bloom (`BloomConfig`: `threshold`, `soft_knee`, `intensity`, `mip_levels 1..=5`, `spread`),
 //! - Post-pass reconstructed Euclidean `depth_fog` (excluding the sky dome),
 //! - Depth-discontinuity silhouette outlines (`OutlineConfig`), and
 //! - `exposure` + selectable tone mapping (`TonemapMode::{Aces, Reinhard, AgX}`) with single sRGB encoding.
@@ -108,6 +108,7 @@ pub mod cli;
 pub mod image;
 pub mod invariants;
 pub mod ir;
+pub mod ltc_lut;
 pub mod mesh;
 pub mod multiview;
 #[cfg(feature = "gpu")]
@@ -132,16 +133,21 @@ pub use invariants::{
     evaluate_frame_checks,
 };
 pub use ir::{
-    BloomConfig, Camera, ContactAoConfig, ContactShadingConfig, DirectionalLight, DofConfig,
-    Environment, ExtractFn, Frame, Instance, LocalFogVolume, MAX_CUSTOM_MESHES,
-    MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES,
-    MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES, MAX_POINT_LIGHTS,
-    MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS,
-    MAX_SKIN_PALETTES, MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES,
-    MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig, OutlineConfig, PlanarReflectionConfig,
-    PointLight, PostFxConfig, PreparedFrame, Primitive, ProjectedInstance, SceneExtractor,
-    SkinInfluenceData, SkinPaletteData, SpatialAaConfig, SsgiConfig, SunShaftsConfig,
-    TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
+    AreaLight, BloomConfig, Camera, ContactAoConfig, ContactShadingConfig, DirectionalLight,
+    DofConfig, Environment, ExtractFn, Frame, Instance, LocalFogVolume, MAX_AREA_LIGHTS,
+    MAX_CUSTOM_MESHES, MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES,
+    MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES,
+    MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES,
+    MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES,
+    MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig,
+    OutlineConfig, PlanarReflectionConfig, PointLight, PostFxConfig, PreparedFrame, Primitive,
+    ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig,
+    SsgiConfig, SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode, render_err,
+    srgb_to_linear_channel,
+};
+pub use ltc_lut::{
+    LTC_LUT_BAND_HEIGHT, LTC_LUT_BYTES, LTC_LUT_HEIGHT, LTC_LUT_WIDTH, build_ltc_lut_rgba16f,
+    eval_ltc_params, eval_ltc_uv, ltc_lut_hash,
 };
 pub use mesh::{
     Aabb, CapsuleCreasePair, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole,

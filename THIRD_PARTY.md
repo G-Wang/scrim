@@ -178,6 +178,55 @@ a PR is merged.
   `c28623ab58b2402c139b2c2873ba525537c9f0d1`), Copyright (c) 2026 georgevibing and
   contributors, MIT License. Zero third-party code was copied.
 
+- **Cubic $C^2$ Polynomial Smooth Minimum (`smin_cubic_f64`, `SdfNode::SmoothUnion`, `SdfNode::SmoothSubtract`)** (`crates/scrim-math/src/sdf.rs`):
+  Clean-room deterministic `f64` implementation with analytic gradient and Hessian of
+  Inigo Quilez's cubic polynomial smooth minimum (<https://iquilezles.org/articles/smin/>,
+  MIT License), surfaced during architectural evaluation of `EddizEge/nobody`
+  (`src/yontu/sdf.ts`, <https://github.com/EddizEge/nobody>, Copyright (c) 2026 Ediz Ege
+  Mercan, MIT License). Zero third-party code or measured portrait tables were copied.
+
+- **Jimenez 13-Tap Checkerboard Bloom Downsample, 3×3 Tent Upsample & Variance-Matched Small-CoC DoF Fallback** (`crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room WGSL implementation of Jorge Jimenez, "Next Generation Post Processing in Call of Duty:
+  Advanced Warfare" (*ACM SIGGRAPH Advances in Real-Time Rendering*, 2014), with shader structure
+  and variance-matched `3×3` sub-pixel Circle-of-Confusion fallback identified during architectural
+  audit of `EddizEge/nobody` (`src/cizici/parla.wgsl` and `src/cizici/odak.wgsl`,
+  <https://github.com/EddizEge/nobody>), Copyright (c) 2026 EddizEge, MIT License. Zero third-party
+  code or measured tables were copied.
+
+- **Linearly Transformed Cosines (LTC) Rectangular Area Lights, Rational Edge Integral, Duff Orthonormal Basis & Unrolled Horizon Clipping** (`crates/scrim-render/src/ltc_lut.rs`, `crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/renderer/area_light.rs`):
+  Clean-room Rust/WGSL implementation of Eric Heitz, Jonathan Dupuy, Stephen Hill, and David Neubelt,
+  "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" (*ACM SIGGRAPH*, 2016)
+  and the cubic rational edge-integral fit from `selfshadow/ltc_code`
+  (<https://github.com/selfshadow/ltc_code>, BSD-3-Clause License; full notice below);
+  branchless orthonormal basis from T. Duff et al., "Building an Orthonormal Basis, Revisited"
+  (*Journal of Computer Graphics Techniques*, 2017); and unrolled array-free 16-case horizon-clip
+  structure noted during architectural audit of `EddizEge/nobody` (`src/cizici/{temel.wgsl,ltc.ts}`,
+  <https://github.com/EddizEge/nobody>, Copyright (c) 2026 EddizEge, MIT License). The `64×128`
+  GGX LTC lookup table is generated deterministically at startup from a clean-room 9×9 bivariate
+  Chebyshev basis fitted directly to the published isotropic GGX BRDF; zero external LUT binaries
+  or portrait tables were copied.
+
+  > **BSD-3-Clause Notice (`selfshadow/ltc_code`)**:
+  > Copyright (c) 2017, Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+  > All rights reserved.
+  > Redistribution and use in source and binary forms, with or without modification, are permitted
+  > provided that the following conditions are met: (1) Redistributions of source code must retain
+  > the above copyright notice, this list of conditions and the following disclaimer.
+  > (2) Redistributions in binary form must reproduce the above copyright notice, this list of
+  > conditions and the following disclaimer in the documentation and/or other materials provided
+  > with the distribution. (3) Neither the name of the copyright holder nor the names of its
+  > contributors may be used to endorse or promote products derived from this software without
+  > specific prior written permission.
+  > THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+  > IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+  > FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+  > CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  > CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+  > LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+  > LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  > ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+  > DAMAGE.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

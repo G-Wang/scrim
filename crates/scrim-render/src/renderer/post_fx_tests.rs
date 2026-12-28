@@ -286,6 +286,7 @@ fn hdr_bloom_preserves_emissive_energy_and_respects_threshold_and_zero_intensity
         soft_knee: 0.0,
         intensity: 1.0,
         mip_levels: 4,
+        ..BloomConfig::default()
     };
     let sub_img = r.render(&make_scene(0.9, sub_bloom)).unwrap();
     let bright_img = r.render(&make_scene(8.0, sub_bloom)).unwrap();
@@ -702,6 +703,7 @@ fn hdr_render_to_view_and_multiview_match_across_unorm_and_srgb_targets() {
                 soft_knee: 0.5,
                 intensity: 0.45,
                 mip_levels: 4,
+                ..BloomConfig::default()
             },
             outline: OutlineConfig {
                 enabled: true,
@@ -813,6 +815,7 @@ fn hdr_odd_resizes_tiny_targets_and_extreme_emissive_stay_finite() {
             soft_knee: 0.5,
             intensity: 4.0,
             mip_levels: 5,
+            ..BloomConfig::default()
         },
         outline: OutlineConfig {
             enabled: true,
@@ -892,6 +895,7 @@ fn hdr_nonfiltering_fallback_alternating_sizes_and_rejected_frame_preserve_live_
             soft_knee: 0.5,
             intensity: 0.9,
             mip_levels: 4,
+            ..BloomConfig::default()
         },
         ..Default::default()
     };
@@ -989,6 +993,7 @@ fn hdr_translucent_instances_preserve_inline_fog_emissive_bloom_and_opaque_alpha
                 soft_knee: 0.5,
                 intensity: 0.8,
                 mip_levels: 4,
+                ..BloomConfig::default()
             },
             ..Default::default()
         },
@@ -1029,6 +1034,277 @@ fn hdr_translucent_instances_preserve_inline_fog_emissive_bloom_and_opaque_alpha
     assert!(
         center_inline[1] > center_depth[1] + 40,
         "depth_fog=false must preserve inline fog on translucent glass vs depth_fog=true: inline={center_inline:?}, depth={center_depth:?}"
+    );
+}
+
+#[test]
+fn hdr_jimenez_bloom_impulse_spread_smoothness_and_determinism() {
+    let mut r = test_renderer(64, 64);
+
+    // Tiny ~1-2 px HDR specular impulse at screen center on a black studio backdrop.
+    // Camera at z=5, fov_y=45 deg => full height ~4.14 m => 1 px ~0.065 m => cube(0.045) is ~1-2 px.
+    let mut glint = Material::matte(0.0, 0.0, 0.0, 1.0);
+    glint.emissive = [48.0, 32.0, 16.0];
+    let make_impulse_frame = |spread: f32| {
+        let mut frame = dark_studio_frame(vec![Instance::new(
+            1,
+            "impulse_glint",
+            Primitive::cube(0.045, 0.045, 0.045),
+            Vec3::ZERO,
+            glint,
+        )]);
+        frame.post_fx = PostFxConfig {
+            hdr_pipeline: true,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 1.0,
+                soft_knee: 0.5,
+                intensity: 1.2,
+                mip_levels: 4,
+                spread,
+            },
+            ..PostFxConfig::default()
+        };
+        frame
+    };
+
+    // Confirm the unbloomed impulse covers only a tiny 1-2 px core around center (32, 32).
+    let mut raw_frame = make_impulse_frame(1.0);
+    raw_frame.post_fx.bloom.enabled = false;
+    let raw_img = r.render(&raw_frame).unwrap();
+    let lit_raw_pixels = raw_img
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 0)
+        .count();
+    assert!(
+        (1..=4).contains(&lit_raw_pixels),
+        "impulse emitter must span 1..=4 raw pixels, got {lit_raw_pixels}"
+    );
+
+    // Default spread=1.0: bit-exact deterministic across repeated renders.
+    let f_default = make_impulse_frame(1.0);
+    let img_a = r.render(&f_default).unwrap();
+    let img_b = r.render(&f_default).unwrap();
+    assert_eq!(
+        max_channel_diff(&img_a, &img_b),
+        0,
+        "Jimenez 13-tap + 3x3 tent bloom must be bit-exact deterministic"
+    );
+
+    // Smooth monotonic radial falloff along +X from the impulse core (no stair-step inversions).
+    let ring_radii = [3u32, 6, 10, 15, 22];
+    let ring_r: Vec<u8> = ring_radii
+        .iter()
+        .map(|&dx| pixel(&img_a, 32 + dx, 32)[0])
+        .collect();
+    assert!(
+        ring_r[0] >= 40 && ring_r[2] >= 10,
+        "1-2 px HDR impulse must produce a smooth multi-ring Jimenez halo, got ring_r={ring_r:?}"
+    );
+    for w in ring_r.windows(2) {
+        assert!(
+            w[0] >= w[1],
+            "radial halo profile must decay monotonically without aliasing spikes: ring_r={ring_r:?}"
+        );
+    }
+
+    // 4-way radial symmetry around the exact 64x64 viewport center (31.5, 31.5) at r ~= 7.5 px.
+    let sym = [
+        pixel(&img_a, 24, 31)[0],
+        pixel(&img_a, 39, 31)[0],
+        pixel(&img_a, 31, 24)[0],
+        pixel(&img_a, 31, 39)[0],
+    ];
+    let sym_min = *sym.iter().min().unwrap();
+    let sym_max = *sym.iter().max().unwrap();
+    assert!(
+        sym_max - sym_min <= 2 && sym_min >= 12,
+        "Jimenez bloom halo must be radially symmetric around center: sym={sym:?}"
+    );
+
+    // Tunable coarse-mip spread: wider spread=2.5 pushes visibly more energy into the outer ring
+    // than tight spread=0.5 while staying strictly finite and opaque.
+    let img_tight = r.render(&make_impulse_frame(0.5)).unwrap();
+    let img_wide = r.render(&make_impulse_frame(2.5)).unwrap();
+    let outer_tight: u32 = [(14, 31), (49, 31), (31, 14), (31, 49)]
+        .into_iter()
+        .map(|(x, y)| u32::from(pixel(&img_tight, x, y)[0]))
+        .sum();
+    let outer_wide: u32 = [(14, 31), (49, 31), (31, 14), (31, 49)]
+        .into_iter()
+        .map(|(x, y)| u32::from(pixel(&img_wide, x, y)[0]))
+        .sum();
+    assert!(
+        outer_wide > outer_tight + 16,
+        "wider bloom.spread=2.5 must expand outer halo vs spread=0.5: tight={outer_tight} wide={outer_wide}"
+    );
+}
+
+#[test]
+fn hdr_dof_small_coc_3x3_fallback_monotonic_and_bleed_guarded() {
+    use crate::ir::{DofConfig, SpatialAaConfig};
+
+    let (w, h) = (96, 72);
+    let mut r = test_renderer(w, h);
+
+    // High-contrast dark backdrop at z = 0 with bright white vertical bars at the same depth
+    // (view_z = 10.0 from camera at z = 10.0, ~240 LSB step contrast so 0.5 px smoothing stays
+    // well above 8-bit quantization), plus an in-focus bright green foreground cube at z = 6.0
+    // (view_z = 4.0) to test the near-field bleed guard inside the small-CoC 3x3 regime.
+    let mut instances = vec![
+        Instance::new(
+            1,
+            "dark_bg",
+            Primitive::cube(12.0, 12.0, 0.1),
+            Vec3::new(0.0, 0.0, -0.1),
+            Material::emissive(0.2, 0.2, 0.2, 1.0),
+        ),
+        Instance::new(
+            2,
+            "fg_green_sharp",
+            Primitive::cube(1.1, 1.1, 0.2),
+            Vec3::new(-1.1, 0.0, 6.0),
+            Material::emissive(0.0, 1.0, 0.0, 3.0),
+        ),
+    ];
+    for (idx, x_pos) in [0.9_f32, 1.9, 2.9, 3.9].into_iter().enumerate() {
+        instances.push(Instance::new(
+            10 + idx as u64,
+            format!("bar_{idx}"),
+            Primitive::cube(0.22, 6.0, 0.05),
+            Vec3::new(x_pos, 0.0, 0.0),
+            Material::emissive(0.85, 0.85, 0.85, 1.0),
+        ));
+    }
+    let base_frame = |max_blur_px: f32, dof_enabled: bool, aa_enabled: bool| Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 40.0,
+        },
+        environment: Environment {
+            sky_top: [0.02, 0.02, 0.02],
+            sky_horizon: [0.02, 0.02, 0.02],
+            ground_color: [0.02, 0.02, 0.02],
+            ambient_intensity: 0.1,
+            fog_color: [0.0; 3],
+            fog_density: 0.0,
+            transparent_background: false,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(0.0, -0.2, -1.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.5,
+            casts_shadow: false,
+            shadow_bounds: None,
+        },
+        instances: instances.clone(),
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            dof: DofConfig {
+                enabled: dof_enabled,
+                // fg_green_sharp sits at view_z=4.0 (sharp: coc=0.0);
+                // background bars sit at view_z=10.0 (coc = (10-4)/6 = 1.0 => blur_r == max_blur_px).
+                focus_dist: 4.0,
+                focus_range: 6.0,
+                max_blur_px,
+            },
+            spatial_aa: SpatialAaConfig {
+                enabled: aa_enabled,
+                strength: 1.0,
+                edge_threshold: 0.05,
+            },
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+
+    // Measure L2 horizontal edge energy on the right half of the checkerboard (away from fg cube):
+    // L1 total variation is invariant to gentle step smoothing, whereas L2 edge energy decays
+    // strictly monotonically for every positive smoothing radius.
+    let right_grad_l2 = |img: &RenderedImage| -> f64 {
+        let mut s = 0.0;
+        for y in 12..60u32 {
+            for x in 56..86u32 {
+                let a = pixel(img, x, y);
+                let b = pixel(img, x + 1, y);
+                let d = f64::from(a[0]) - f64::from(b[0]);
+                s += d * d;
+            }
+        }
+        s
+    };
+
+    let img_sharp = r.render(&base_frame(0.0, false, false)).unwrap();
+    // At blur_r = 0.10 <= 0.15 px, DoF stays exact sharp.
+    let img_sub_thresh = r.render(&base_frame(0.10, true, false)).unwrap();
+    assert_eq!(
+        max_channel_diff(&img_sharp, &img_sub_thresh),
+        0,
+        "blur_r <= 0.15 px must remain bit-identically sharp"
+    );
+
+    // Smooth monotonic softening across the small-CoC 3x3 band (0.5 -> 0.9 -> 1.4 px)
+    // and into the 12-tap Vogel disk (>= 1.6 -> 2.4 px).
+    let g0 = right_grad_l2(&img_sharp);
+    let img_05 = r.render(&base_frame(0.5, true, false)).unwrap();
+    let img_09 = r.render(&base_frame(0.9, true, false)).unwrap();
+    let img_14 = r.render(&base_frame(1.4, true, false)).unwrap();
+    let img_24 = r.render(&base_frame(2.4, true, false)).unwrap();
+    let (g05, g09, g14, g24) = (
+        right_grad_l2(&img_05),
+        right_grad_l2(&img_09),
+        right_grad_l2(&img_14),
+        right_grad_l2(&img_24),
+    );
+    assert!(
+        g0 > g05 && g05 > g09 && g09 > g14 && g14 > g24,
+        "DoF edge contrast must decay monotonically across small-CoC 3x3 and Vogel handoff: \
+         g0={g0:.1} g05={g05:.1} g09={g09:.1} g14={g14:.1} g24={g24:.1}"
+    );
+
+    // Near-field bleed guard inside small-CoC 3x3 band (blur_r = 0.9 px):
+    // pixels on the background immediately outside the sharp bright green cube must not gain green halo.
+    let mut green_bleed_max = 0i32;
+    for y in 20..52u32 {
+        for x in 10..52u32 {
+            let p_sharp = pixel(&img_sharp, x, y);
+            let p_blur = pixel(&img_09, x, y);
+            // Identify pure neutral background pixels (not inside the green foreground cube).
+            if i32::from(p_sharp[1]) - i32::from(p_sharp[0]) < 15 {
+                let shift = (i32::from(p_blur[1]) - i32::from(p_blur[0]))
+                    - (i32::from(p_sharp[1]) - i32::from(p_sharp[0]));
+                green_bleed_max = green_bleed_max.max(shift);
+            }
+        }
+    }
+    assert!(
+        green_bleed_max <= 4,
+        "small-CoC 3x3 DoF must block sharp green foreground bleed into background, got max_shift={green_bleed_max}"
+    );
+
+    // spatial_aa must skip pixels already blurred by small-CoC 3x3 DoF (blur_r = 0.4 px > 0.15 px).
+    let img_04_no_aa = r.render(&base_frame(0.4, true, false)).unwrap();
+    let img_04_with_aa = r.render(&base_frame(0.4, true, true)).unwrap();
+    let mut bg_aa_diff = 0u8;
+    for y in 12..60u32 {
+        for x in 56..86u32 {
+            let a = pixel(&img_04_no_aa, x, y);
+            let b = pixel(&img_04_with_aa, x, y);
+            for c in 0..3 {
+                bg_aa_diff = bg_aa_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+    }
+    assert_eq!(
+        bg_aa_diff, 0,
+        "spatial_aa must skip pixels softened by small-CoC 3x3 DoF (blur_r=0.4 px)"
     );
 }
 
