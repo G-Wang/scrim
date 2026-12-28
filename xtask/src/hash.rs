@@ -1825,6 +1825,7 @@ fn case_m4_render_ir_projection_and_hash() -> u64 {
                 color: [0.3, 0.85, 1.0],
                 intensity: 5.0,
                 range: 10.0,
+                casts_shadow: false,
             }],
             custom_meshes: custom_meshes.clone(),
             textures: Default::default(),

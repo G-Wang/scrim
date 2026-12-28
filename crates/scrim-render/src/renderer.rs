@@ -30,6 +30,9 @@ mod mesh_cache;
 mod mesh_cache_tests;
 #[cfg(test)]
 mod pbr_material_tests;
+mod point_shadow;
+#[cfg(test)]
+mod point_shadow_tests;
 mod post_fx;
 #[cfg(test)]
 mod post_fx_tests;
@@ -151,6 +154,12 @@ pub struct FrameRenderingTelemetry {
     pub shadows: bool,
     /// `true` when the sky dome pass was skipped and the target cleared to transparent `(0, 0, 0, 0)`.
     pub transparent_background: bool,
+    /// Number of point lights with `casts_shadow == true` (`0..=MAX_SHADOWED_POINT_LIGHTS`).
+    #[serde(default)]
+    pub point_shadow_lights: usize,
+    /// Per-face resolution of the 6-face point-light shadow atlas (`0` when `point_shadow_lights == 0`).
+    #[serde(default)]
+    pub point_shadow_face_size: u32,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -209,9 +218,13 @@ pub struct FrameRenderStats {
     pub translucent_draws: usize,
     /// Total shadow-map geometry draw calls across all views.
     pub shadow_draws: usize,
-    /// Number of shadow depth passes executed (`1` per frame submission, shared across
+    /// Number of directional shadow depth passes executed (`1` per frame submission, shared across
     /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
     pub shadow_passes: usize,
+    /// Number of point-light cube-atlas depth passes executed (`0` when no point light casts
+    /// shadows, shared across multiview cameras on view 0).
+    #[serde(default)]
+    pub point_shadow_passes: usize,
     /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
     pub mesh_uploads: usize,
     /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
@@ -393,6 +406,8 @@ struct FrameUniformsGpu {
     fog_color: [f32; 4],
     point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
 }
+const LIGHT_VIEW_PROJ_OFFSET: u64 = std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
+const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -567,6 +582,11 @@ pub struct Renderer {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    sss_lut_view: wgpu::TextureView,
+    point_shadow_uniform_buf: wgpu::Buffer,
+    point_shadow_atlas: Option<point_shadow::PointShadowAtlas>,
+    point_shadow_active_last_frame: bool,
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,
@@ -599,9 +619,10 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and material sampler use seven sampled textures
-    // total (shadow + sss_lut in group 1; base_color, normal, metallic_roughness,
-    // emissive, micro_detail in group 2). Neither requires a storage texture.
+    // The comparison sampler and material sampler use eight sampled textures
+    // total (shadow + sss_lut + point_shadow_atlas in group 1; base_color, normal,
+    // metallic_roughness, emissive, micro_detail in group 2) and two fragment UBOs
+    // (frame in group 0; point_shadows in group 1). Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -776,6 +797,13 @@ impl Renderer {
             ],
         });
 
+        // @group(1) ABI (shared across static, skinned, SDR, and HDR main passes):
+        //   0: directional shadow map (`texture_depth_2d`)
+        //   1: comparison sampler (`sampler_comparison`, shared with point-light atlas)
+        //   2: pre-integrated skin SSS LUT (`texture_2d<f32>`, non-filterable)
+        //   3: point-light 6-face cube shadow atlas (`texture_depth_2d`, Issue #64)
+        //   4: point-light shadow uniforms (`PointShadowUniformsGpu`, Issue #64)
+        //   5: RESERVED for planar reflection color texture (Issue #66)
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scrim-shadow-bgl"),
             entries: &[
@@ -802,6 +830,28 @@ impl Renderer {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<
+                            point_shadow::PointShadowUniformsGpu,
+                        >() as u64),
                     },
                     count: None,
                 },
@@ -1076,24 +1126,28 @@ impl Renderer {
         );
         let sss_lut_view = sss_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scrim-shadow-bg"),
-            layout: &shadow_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&sss_lut_view),
-                },
-            ],
+        let point_shadow_fallback_view = point_shadow::make_fallback_depth_view(&device);
+        let point_shadow_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scrim-point-shadow-uniforms"),
+            size: size_of::<point_shadow::PointShadowUniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        queue.write_buffer(
+            &point_shadow_uniform_buf,
+            0,
+            bytemuck::bytes_of(&point_shadow::PointShadowUniformsGpu::zeroed()),
+        );
+
+        let shadow_bind_group = create_shadow_bind_group(
+            &device,
+            &shadow_bgl,
+            &shadow_view,
+            &shadow_sampler,
+            &sss_lut_view,
+            &point_shadow_fallback_view,
+            &point_shadow_uniform_buf,
+        );
 
         let unpadded = cfg.width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1142,6 +1196,11 @@ impl Renderer {
             color_view,
             depth_view,
             shadow_view,
+            shadow_sampler,
+            sss_lut_view,
+            point_shadow_uniform_buf,
+            point_shadow_atlas: None,
+            point_shadow_active_last_frame: false,
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
@@ -1190,7 +1249,12 @@ impl Renderer {
     /// `georgevibing/raysynapse` (`docs/agent-json.md`, MIT License,
     /// Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
     pub fn frame_rendering_telemetry(&self, frame: &Frame) -> FrameRenderingTelemetry {
-        compute_frame_rendering_telemetry(&self.adapter_summary.backend, self.hdr_caps, frame)
+        compute_frame_rendering_telemetry(
+            &self.adapter_summary.backend,
+            self.hdr_caps,
+            self.device.limits().max_texture_dimension_2d,
+            frame,
+        )
     }
 
     /// Returns the per-view and aggregate draw/upload counts for the most recent completed
@@ -1470,6 +1534,11 @@ impl Renderer {
         let light_vp = build_light_view_proj(frame.sun.direction, shadow_aabb)?;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let limits = self.device.limits();
+        let point_shadow_plan = point_shadow::PointShadowPlan::prepare(
+            frame,
+            light_vp,
+            limits.max_texture_dimension_2d,
+        )?;
         let max_storage = limits.max_storage_buffer_binding_size;
         let max_buf = limits.max_buffer_size;
         if storage_bytes as u64 > max_storage {
@@ -1507,16 +1576,6 @@ impl Renderer {
         // frame's resources, resize its depth attachment or submit uniform writes.
         let mut pending = BTreeMap::new();
         let mut instance_gpu: Vec<InstanceGpu> = Vec::with_capacity(instances.len().max(1));
-        struct DrawItem {
-            idx: u32,
-            key: String,
-            is_custom: bool,
-            skin_palette: Option<u64>,
-            mat_key: texture::MaterialTextureKey,
-            cast_shadow: bool,
-            alpha_masked: bool,
-            translucent: bool,
-        }
         let mut draw_items: Vec<DrawItem> = Vec::with_capacity(instances.len());
 
         for (idx, inst) in instances.iter().enumerate() {
@@ -1808,6 +1867,47 @@ impl Renderer {
                 (0usize, 0usize)
             };
 
+        if point_shadow_plan.active_count > 0 {
+            let need_atlas = self
+                .point_shadow_atlas
+                .as_ref()
+                .is_none_or(|a| a.face_size != point_shadow_plan.face_size);
+            if need_atlas {
+                let atlas =
+                    point_shadow::PointShadowAtlas::new(&self.device, point_shadow_plan.face_size);
+                self.shadow_bind_group = create_shadow_bind_group(
+                    &self.device,
+                    &self.shadow_bgl,
+                    &self.shadow_view,
+                    &self.shadow_sampler,
+                    &self.sss_lut_view,
+                    &atlas.view,
+                    &self.point_shadow_uniform_buf,
+                );
+                self.point_shadow_atlas = Some(atlas);
+            }
+            if let Some(atlas) = self.point_shadow_atlas.as_ref() {
+                self.queue.write_buffer(
+                    &self.point_shadow_uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&point_shadow_plan.uniforms),
+                );
+                self.queue.write_buffer(
+                    &atlas.vp_staging_buf,
+                    0,
+                    bytemuck::cast_slice(&point_shadow_plan.vp_staging),
+                );
+            }
+            self.point_shadow_active_last_frame = true;
+        } else if self.point_shadow_active_last_frame {
+            self.queue.write_buffer(
+                &self.point_shadow_uniform_buf,
+                0,
+                bytemuck::cast_slice(&[0.0f32; 4]),
+            );
+            self.point_shadow_active_last_frame = false;
+        }
+
         #[cfg(test)]
         {
             self.passes.mesh_uploads += custom_misses;
@@ -1816,7 +1916,7 @@ impl Renderer {
         let highlight = self.highlight.as_ref().zip(cue);
 
         // Each camera gets its own submit before the next uniform write. Meshes,
-        // instances, materials, skin palettes, and the light-space shadow texture are shared.
+        // instances, materials, skin palettes, and the light-space shadow textures are shared.
         let mut frame_stats = FrameRenderStats {
             views: cameras.len(),
             instance_count: instances.len(),
@@ -1867,137 +1967,124 @@ impl Renderer {
             let mut view_opaque_draws = 0usize;
             let mut view_translucent_draws = 0usize;
 
-            // Pass 0: Shadow depth map (opaque + alpha-cutout shadow casters)
+            // Pass 0a: Directional shadow depth map (opaque + alpha-cutout shadow casters)
             if view == 0 {
                 frame_stats.shadow_passes += 1;
                 #[cfg(test)]
                 {
                     self.passes.shadows += 1;
                 }
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: self.label_passes.then_some("scrim-shadow-pass"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.shadow_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: self.label_passes.then_some("scrim-shadow-pass"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
                         }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if frame.sun.casts_shadow {
-                    let mut has_masked_casters = false;
-                    let mut solid = RunEmitter::new(
-                        &self.shadow_pipeline,
-                        self.skin.as_ref().map(|s| &s.shadow_pipeline),
-                        &self.frame_bg,
-                        None,
-                        &self.textures,
-                        skin_upload.as_ref(),
-                        None,
-                        1,
-                    );
-                    let mut i = 0usize;
-                    while i < draw_items.len() {
-                        let item = &draw_items[i];
-                        if !item.cast_shadow {
-                            i += 1;
-                            continue;
-                        }
-                        if item.alpha_masked {
-                            has_masked_casters = true;
-                            i += 1;
-                            continue;
-                        }
-                        let start = item.idx;
-                        let mut end = start + 1;
-                        let mut j = i + 1;
-                        while j < draw_items.len() {
-                            let next = &draw_items[j];
-                            if !next.cast_shadow
-                                || next.alpha_masked
-                                || next.idx != end
-                                || next.is_custom != item.is_custom
-                                || next.key != item.key
-                                || next.skin_palette != item.skin_palette
-                            {
-                                break;
-                            }
-                            end += 1;
-                            j += 1;
-                        }
-                        if let Some(m) = if item.is_custom {
-                            self.custom_mesh_cache.get(&item.key)
-                        } else {
-                            self.primitive_cache
-                                .get(&item.key)
-                                .or_else(|| pending.get(&item.key))
-                        } {
-                            solid.emit(&mut pass, m, item.skin_palette, item.mat_key, start, end);
-                        }
-                        i = j;
-                    }
-                    view_shadow_draws += solid.draws;
-
-                    if has_masked_casters {
-                        let mut masked = RunEmitter::new(
-                            &self.shadow_mask_pipeline,
-                            self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
-                            &self.frame_bg,
-                            None,
-                            &self.textures,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    if frame.sun.casts_shadow {
+                        view_shadow_draws += self.encode_shadow_draws(
+                            &mut pass,
+                            &draw_items,
+                            &pending,
                             skin_upload.as_ref(),
-                            Some(1),
-                            2,
                         );
-                        let mut i = 0usize;
-                        while i < draw_items.len() {
-                            let item = &draw_items[i];
-                            if !item.cast_shadow || !item.alpha_masked {
-                                i += 1;
-                                continue;
-                            }
-                            let start = item.idx;
-                            let mut end = start + 1;
-                            let mut j = i + 1;
-                            while j < draw_items.len() {
-                                let next = &draw_items[j];
-                                if !next.cast_shadow
-                                    || !next.alpha_masked
-                                    || next.idx != end
-                                    || next.is_custom != item.is_custom
-                                    || next.key != item.key
-                                    || next.skin_palette != item.skin_palette
-                                    || next.mat_key != item.mat_key
-                                {
-                                    break;
-                                }
-                                end += 1;
-                                j += 1;
-                            }
-                            if let Some(m) = if item.is_custom {
-                                self.custom_mesh_cache.get(&item.key)
-                            } else {
-                                self.primitive_cache
-                                    .get(&item.key)
-                                    .or_else(|| pending.get(&item.key))
-                            } {
-                                masked.emit(
-                                    &mut pass,
-                                    m,
-                                    item.skin_palette,
-                                    item.mat_key,
-                                    start,
-                                    end,
+                    }
+                }
+
+                // Pass 0b: Selected point-light 6-face rectilinear cube atlas (unculled against main camera)
+                if point_shadow_plan.active_count > 0
+                    && let Some(atlas) = self.point_shadow_atlas.as_ref()
+                {
+                    let has_casters = draw_items.iter().any(|d| d.cast_shadow);
+                    if !has_casters {
+                        // Still clear the atlas so no stale depth survives from a prior frame.
+                        let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: self.label_passes.then_some("scrim-point-shadow-clear"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: &atlas.view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Store,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        frame_stats.point_shadow_passes += 1;
+                    } else {
+                        let mat_bytes = size_of::<[[f32; 4]; 4]>() as u64;
+                        for slot in 0..point_shadow_plan.active_count {
+                            for face in 0..6usize {
+                                let vp_slot = slot * 6 + face;
+                                encoder.copy_buffer_to_buffer(
+                                    &atlas.vp_staging_buf,
+                                    (vp_slot as u64) * mat_bytes,
+                                    &self.uniform_buf,
+                                    LIGHT_VIEW_PROJ_OFFSET,
+                                    mat_bytes,
                                 );
+                                let (tx, ty, tw, th) =
+                                    point_shadow::tile_rect(slot, face, atlas.face_size);
+                                let mut pass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: self
+                                            .label_passes
+                                            .then_some("scrim-point-shadow-pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: &atlas.view,
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: if vp_slot == 0 {
+                                                        wgpu::LoadOp::Clear(1.0)
+                                                    } else {
+                                                        wgpu::LoadOp::Load
+                                                    },
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                        multiview_mask: None,
+                                    });
+                                pass.set_viewport(
+                                    tx as f32, ty as f32, tw as f32, th as f32, 0.0, 1.0,
+                                );
+                                pass.set_scissor_rect(tx, ty, tw, th);
+                                view_shadow_draws += self.encode_shadow_draws(
+                                    &mut pass,
+                                    &draw_items,
+                                    &pending,
+                                    skin_upload.as_ref(),
+                                );
+                                frame_stats.point_shadow_passes += 1;
                             }
-                            i = j;
                         }
-                        view_shadow_draws += masked.draws;
+                        // Restore directional sun `light_view_proj` in `uniform_buf` before Pass 1.
+                        let sun_slot = point_shadow_plan.active_count * 6;
+                        encoder.copy_buffer_to_buffer(
+                            &atlas.vp_staging_buf,
+                            (sun_slot as u64) * mat_bytes,
+                            &self.uniform_buf,
+                            LIGHT_VIEW_PROJ_OFFSET,
+                            mat_bytes,
+                        );
                     }
                 }
             }
@@ -2409,6 +2496,167 @@ impl Renderer {
 
         RenderedImage::new(self.cfg.width, self.cfg.height, rgba)
     }
+
+    fn encode_shadow_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw_items: &[DrawItem],
+        pending: &BTreeMap<String, GpuMesh>,
+        skin_upload: Option<&skin::SkinFrameUpload>,
+    ) -> usize {
+        let mut draws = 0usize;
+        let mut has_masked_casters = false;
+        let mut solid = RunEmitter::new(
+            &self.shadow_pipeline,
+            self.skin.as_ref().map(|s| &s.shadow_pipeline),
+            &self.frame_bg,
+            None,
+            &self.textures,
+            skin_upload,
+            None,
+            1,
+        );
+        let mut i = 0usize;
+        while i < draw_items.len() {
+            let item = &draw_items[i];
+            if !item.cast_shadow {
+                i += 1;
+                continue;
+            }
+            if item.alpha_masked {
+                has_masked_casters = true;
+                i += 1;
+                continue;
+            }
+            let start = item.idx;
+            let mut end = start + 1;
+            let mut j = i + 1;
+            while j < draw_items.len() {
+                let next = &draw_items[j];
+                if !next.cast_shadow
+                    || next.alpha_masked
+                    || next.idx != end
+                    || next.is_custom != item.is_custom
+                    || next.key != item.key
+                    || next.skin_palette != item.skin_palette
+                {
+                    break;
+                }
+                end += 1;
+                j += 1;
+            }
+            if let Some(m) = if item.is_custom {
+                self.custom_mesh_cache.get(&item.key)
+            } else {
+                self.primitive_cache
+                    .get(&item.key)
+                    .or_else(|| pending.get(&item.key))
+            } {
+                solid.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+            }
+            i = j;
+        }
+        draws += solid.draws;
+
+        if has_masked_casters {
+            let mut masked = RunEmitter::new(
+                &self.shadow_mask_pipeline,
+                self.skin.as_ref().map(|s| &s.shadow_mask_pipeline),
+                &self.frame_bg,
+                None,
+                &self.textures,
+                skin_upload,
+                Some(1),
+                2,
+            );
+            let mut i = 0usize;
+            while i < draw_items.len() {
+                let item = &draw_items[i];
+                if !item.cast_shadow || !item.alpha_masked {
+                    i += 1;
+                    continue;
+                }
+                let start = item.idx;
+                let mut end = start + 1;
+                let mut j = i + 1;
+                while j < draw_items.len() {
+                    let next = &draw_items[j];
+                    if !next.cast_shadow
+                        || !next.alpha_masked
+                        || next.idx != end
+                        || next.is_custom != item.is_custom
+                        || next.key != item.key
+                        || next.skin_palette != item.skin_palette
+                        || next.mat_key != item.mat_key
+                    {
+                        break;
+                    }
+                    end += 1;
+                    j += 1;
+                }
+                if let Some(m) = if item.is_custom {
+                    self.custom_mesh_cache.get(&item.key)
+                } else {
+                    self.primitive_cache
+                        .get(&item.key)
+                        .or_else(|| pending.get(&item.key))
+                } {
+                    masked.emit(pass, m, item.skin_palette, item.mat_key, start, end);
+                }
+                i = j;
+            }
+            draws += masked.draws;
+        }
+        draws
+    }
+}
+
+struct DrawItem {
+    idx: u32,
+    key: String,
+    is_custom: bool,
+    skin_palette: Option<u64>,
+    mat_key: texture::MaterialTextureKey,
+    cast_shadow: bool,
+    alpha_masked: bool,
+    translucent: bool,
+}
+
+fn create_shadow_bind_group(
+    device: &wgpu::Device,
+    shadow_bgl: &wgpu::BindGroupLayout,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    sss_lut_view: &wgpu::TextureView,
+    point_shadow_view: &wgpu::TextureView,
+    point_shadow_uniform_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scrim-shadow-bg"),
+        layout: shadow_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(sss_lut_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(point_shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: point_shadow_uniform_buf.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn make_depth(device: &wgpu::Device, cfg: RenderConfig) -> wgpu::TextureView {
@@ -2868,10 +3116,21 @@ fn create_translucent_pipeline(
 fn compute_frame_rendering_telemetry(
     backend: &str,
     hdr_caps: post_fx::HdrCaps,
+    max_texture_dimension_2d: u32,
     frame: &Frame,
 ) -> FrameRenderingTelemetry {
     let p = &frame.post_fx;
     let hdr_active = hdr_caps.supported && p.hdr_pipeline;
+    let point_shadow_lights = frame
+        .point_lights
+        .iter()
+        .filter(|pl| pl.casts_shadow)
+        .count();
+    let point_shadow_face_size = if point_shadow_lights > 0 {
+        point_shadow::choose_face_size(max_texture_dimension_2d).unwrap_or(0)
+    } else {
+        0
+    };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -2888,6 +3147,8 @@ fn compute_frame_rendering_telemetry(
             .any(|inst| inst.material.sss_strength > 0.0),
         shadows: frame.sun.casts_shadow,
         transparent_background: frame.environment.transparent_background && !p.hdr_pipeline,
+        point_shadow_lights,
+        point_shadow_face_size,
     }
 }
 
@@ -2950,9 +3211,9 @@ mod tests {
                 wgpu::TextureFormat::Rgba8Unorm.target_pixel_byte_cost(),
                 Some(8)
             );
-            assert!(required.max_bind_groups >= 3);
-            assert!(required.max_uniform_buffers_per_shader_stage >= 1);
-            assert!(required.max_sampled_textures_per_shader_stage >= 7);
+            assert!(required.max_bind_groups >= 4);
+            assert!(required.max_uniform_buffers_per_shader_stage >= 2);
+            assert!(required.max_sampled_textures_per_shader_stage >= 8);
             assert!(required.max_samplers_per_shader_stage >= 2);
             assert!(required.max_vertex_buffers >= 1);
             assert!(required.max_vertex_attributes >= 3);
@@ -3022,7 +3283,7 @@ mod tests {
             filterable_hdr: false,
             reason: "Rgba16Float render attachment is unsupported on this adapter",
         };
-        let fallback = compute_frame_rendering_telemetry("Gl", unsupported, &frame);
+        let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, &frame);
         assert_eq!(fallback.backend, "Gl");
         assert!(!fallback.hdr_active);
         assert_eq!(
@@ -3037,13 +3298,15 @@ mod tests {
         assert!(!fallback.dither);
         assert!(fallback.sss_lut);
         assert!(fallback.shadows);
+        assert_eq!(fallback.point_shadow_lights, 0);
+        assert_eq!(fallback.point_shadow_face_size, 0);
 
         let supported = post_fx::HdrCaps {
             supported: true,
             filterable_hdr: true,
             reason: "",
         };
-        let active = compute_frame_rendering_telemetry("Vulkan", supported, &frame);
+        let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, &frame);
         assert_eq!(active.backend, "Vulkan");
         assert!(active.hdr_active);
         assert_eq!(active.hdr_fallback_reason, None);

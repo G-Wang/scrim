@@ -43,6 +43,17 @@ var<uniform> frame: FrameUniforms;
 @group(0) @binding(1)
 var<storage, read> instances: array<InstanceGpu>;
 
+struct PointShadowLight {
+    face_vp: array<mat4x4<f32>, 6>,
+    block_uv: vec4<f32>, // xy = block origin in atlas UV, zw = single-face tile size in atlas UV
+    params: vec4<f32>,   // x = point_light_index, y = range, z = shadow_weight, w = near_clip
+}
+
+struct PointShadowUniforms {
+    atlas_params: vec4<f32>,     // x = active_count (0..=4), y = 1 / atlas_w, z = 1 / atlas_h, w = normal_bias_world
+    lights: array<PointShadowLight, 4>,
+}
+
 @group(1) @binding(0)
 var shadow_map: texture_depth_2d;
 
@@ -51,6 +62,13 @@ var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(2)
 var sss_lut_tex: texture_2d<f32>;
+
+@group(1) @binding(3)
+var point_shadow_atlas: texture_depth_2d;
+
+@group(1) @binding(4)
+var<uniform> point_shadows: PointShadowUniforms;
+// @group(1) @binding(5) reserved for Issue #66 planar reflection color texture.
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -477,6 +495,68 @@ fn fs_selected_depth(in: MainOut) {
     }
 }
 
+fn sample_point_shadow_pcf(
+    ps_slot: u32,
+    world_pos: vec3<f32>,
+    world_n: vec3<f32>,
+    light_pos: vec3<f32>,
+    dist: f32,
+) -> f32 {
+    // World-space normal offset scales gently with distance; perspective depth stays near-exact
+    // without reusing the sun's large orthographic NDC bias.
+    let bias_scale = point_shadows.atlas_params.w + 0.005 * dist;
+    let biased_pos = world_pos + world_n * bias_scale;
+    let d = biased_pos - light_pos;
+    let ad = abs(d);
+    var face: u32 = 4u;
+    if ad.x >= ad.y && ad.x >= ad.z {
+        face = select(1u, 0u, d.x >= 0.0);
+    } else if ad.y >= ad.z {
+        face = select(3u, 2u, d.y >= 0.0);
+    } else {
+        face = select(5u, 4u, d.z >= 0.0);
+    }
+
+    let clip = point_shadows.lights[ps_slot].face_vp[face] * vec4<f32>(biased_pos, 1.0);
+    if clip.w <= 1e-6 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if ndc.z < 0.0 || ndc.z > 1.0 || local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
+        return 1.0;
+    }
+
+    let local_col = f32(face % 3u);
+    let local_row = f32(face / 3u);
+    let block_uv = point_shadows.lights[ps_slot].block_uv;
+    let tile_size = block_uv.zw;
+    let tile_origin = block_uv.xy + vec2<f32>(local_col, local_row) * tile_size;
+    let texel = point_shadows.atlas_params.yz;
+    let half_tex = texel * 0.5;
+    let tile_min = tile_origin + half_tex;
+    let tile_max = tile_origin + tile_size - half_tex;
+    let base_uv = tile_origin + local_uv * tile_size;
+    let safe_z = clamp(ndc.z - 0.0001, 0.0, 1.0);
+
+    // `textureSampleCompareLevel` is legal inside non-uniform per-light control flow.
+    var sum = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let sample_uv = clamp(base_uv + vec2<f32>(f32(dx), f32(dy)) * texel, tile_min, tile_max);
+            sum = sum + textureSampleCompareLevel(
+                point_shadow_atlas,
+                shadow_sampler,
+                sample_uv,
+                safe_z,
+            );
+        }
+    }
+    let vis = sum / 9.0;
+    let weight = clamp(point_shadows.lights[ps_slot].params.z, 0.0, 1.0);
+    return mix(1.0, vis, weight);
+}
+
 @fragment
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
@@ -666,8 +746,9 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         sss_curvature,
     ) * shadow;
 
-    // Local point lights
+    // Local point lights (+ optional cube-atlas shadows when active_count > 0)
     let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 8.0));
+    let ps_count = u32(clamp(point_shadows.atlas_params.x + 0.5, 0.0, 4.0));
     for (var i: u32 = 0u; i < pl_count; i = i + 1u) {
         let pl = frame.point_lights[i];
         let to_light = pl.pos_range.xyz - in.world_pos;
@@ -680,7 +761,23 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let ratio2 = ratio * ratio;
             let window = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
             let atten = (window * window) / max(dist_sq + 0.25, 0.25);
-            let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
+            var pl_shadow = 1.0;
+            if ps_count > 0u {
+                for (var s: u32 = 0u; s < ps_count; s = s + 1u) {
+                    let target_idx = u32(point_shadows.lights[s].params.x + 0.5);
+                    if target_idx == i {
+                        pl_shadow = sample_point_shadow_pcf(
+                            s,
+                            in.world_pos,
+                            geo_n,
+                            pl.pos_range.xyz,
+                            dist,
+                        );
+                        break;
+                    }
+                }
+            }
+            let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten * pl_shadow;
             lo = lo + eval_light_with_sss(
                 n,
                 v,
