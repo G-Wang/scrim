@@ -794,3 +794,406 @@ fn planar_reflection_underwater_plane_point_shadow_order_and_sdr_fog() {
         "geometry strictly above plane_y must be cleanly culled when camera is below plane_y"
     );
 }
+
+fn count_changed_pixels(a: &RenderedImage, b: &RenderedImage) -> usize {
+    assert_eq!(a.width(), b.width());
+    assert_eq!(a.height(), b.height());
+    a.rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba().as_chunks::<4>().0.iter())
+        .filter(|(pa, pb)| pa != pb)
+        .count()
+}
+
+fn issue_162_repro_frame(
+    camera: Camera,
+    planar_reflection: Option<PlanarReflectionConfig>,
+) -> Frame {
+    let env = Environment {
+        fog_density: 0.0,
+        ambient_intensity: 0.45,
+        ..Environment::default()
+    };
+    let metallic_mat = Material {
+        albedo: [0.88, 0.88, 0.88, 1.0],
+        metallic: 1.0,
+        roughness: 0.065,
+        ..Material::default()
+    };
+    let receiver_mat = metallic_mat.with_reflection_strength(1.0);
+    let panel_mat = Material {
+        emissive: [6.0, 0.38, 0.05],
+        ..Material::default()
+    };
+
+    Frame {
+        camera,
+        environment: env,
+        sun: DirectionalLight {
+            direction: Vec3::new(-0.3, -1.0, -0.2).normalize(),
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.0,
+            casts_shadow: false,
+            shadow_bounds: None,
+            shadow_bias: None,
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: crate::ir::TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        planar_reflection,
+        instances: vec![
+            // Only reflective receiver in the scene: 7 x 0.05 x 6 box centered at (0, -0.05, 18),
+            // behind the default camera at z = 4 looking toward z = 0.
+            Instance::new(
+                1,
+                "receiver_behind_cam",
+                Primitive::cube(3.5, 0.025, 3.0),
+                Vec3::new(0.0, -0.05, 18.0),
+                receiver_mat,
+            ),
+            Instance::new(
+                2,
+                "metallic_sphere",
+                Primitive::sphere(0.8),
+                Vec3::new(0.0, 0.8, 0.0),
+                metallic_mat,
+            ),
+            Instance::new(
+                3,
+                "emissive_panel_near",
+                Primitive::cube(0.315, 0.26, 0.0125),
+                Vec3::new(1.95, 0.96, -0.25),
+                panel_mat,
+            ),
+            Instance::new(
+                4,
+                "emissive_panel_far",
+                Primitive::cube(0.315, 0.26, 0.0125),
+                Vec3::new(1.95, 0.96, 17.75),
+                panel_mat,
+            ),
+        ],
+        ..Frame::default()
+    }
+}
+
+#[test]
+fn planar_reflection_skips_pass_when_receiver_culled_and_preserves_multiview_isolation() {
+    let cfg = RenderConfig {
+        width: 160,
+        height: 90,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    };
+    let mut renderer = Renderer::new_with_gpu_timestamps(cfg).unwrap();
+    renderer.set_timing_enabled(true);
+
+    let refl_cfg = PlanarReflectionConfig::new(0.0)
+        .with_resolution_scale(1.0)
+        .with_clip_bias(0.01)
+        .with_distortion_scale(0.0);
+
+    let cam_behind = Camera {
+        eye: Vec3::new(0.0, 1.6, 4.0),
+        target: Vec3::new(0.0, 0.8, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 51.0,
+        near: 0.02,
+        far: 100.0,
+    };
+    let cam_in_view = Camera {
+        eye: Vec3::new(0.0, 1.6, 22.0),
+        target: Vec3::new(0.0, 0.8, 18.0),
+        up: Vec3::Y,
+        fov_y_deg: 51.0,
+        near: 0.02,
+        far: 100.0,
+    };
+
+    // 1. Receiver behind camera: Pass 0r is skipped completely and output matches `None` byte-for-byte.
+    let behind_off = issue_162_repro_frame(cam_behind.clone(), None);
+    let behind_on = issue_162_repro_frame(cam_behind.clone(), Some(refl_cfg));
+    let img_behind_off = renderer.render(&behind_off).unwrap();
+    let img_behind_on = renderer.render(&behind_on).unwrap();
+    let stats_behind = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(stats_behind.per_view[0].culled_instances, 2);
+    assert_eq!(stats_behind.per_view[0].visible_instances, 2);
+    assert_eq!(stats_behind.reflection_passes, 0);
+    assert_eq!(stats_behind.reflection_draws, 0);
+    assert_eq!(stats_behind.per_view[0].reflection_draws, 0);
+    assert_eq!(
+        count_changed_pixels(&img_behind_off, &img_behind_on),
+        0,
+        "behind-camera receiver must match planar_reflection=None with zero changed pixels"
+    );
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        assert!(
+            !timing
+                .gpu
+                .passes
+                .iter()
+                .any(|p| p.pass_name == "planar_reflection"),
+            "skipped planar pass must not record a planar_reflection GPU timestamp span: {:?}",
+            timing.gpu.passes
+        );
+    }
+
+    // 2. Receiver in view: Pass 0r runs, draws reflected casters, and visibly reflects them.
+    let in_view_off = issue_162_repro_frame(cam_in_view.clone(), None);
+    let in_view_on = issue_162_repro_frame(cam_in_view.clone(), Some(refl_cfg));
+    let img_in_view_off = renderer.render(&in_view_off).unwrap();
+    let img_in_view_on = renderer.render(&in_view_on).unwrap();
+    let stats_in_view = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(stats_in_view.per_view[0].culled_instances, 0);
+    assert_eq!(stats_in_view.reflection_passes, 1);
+    assert!(
+        stats_in_view.reflection_draws >= 2,
+        "expected reflected casters when receiver is visible, got {}",
+        stats_in_view.reflection_draws
+    );
+    assert_eq!(
+        stats_in_view.per_view[0].reflection_draws,
+        stats_in_view.reflection_draws
+    );
+    let changed_in_view = count_changed_pixels(&img_in_view_off, &img_in_view_on);
+    assert!(
+        changed_in_view > 500,
+        "visible reflective receiver must reflect casters, changed={changed_in_view}"
+    );
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        assert!(
+            timing
+                .gpu
+                .passes
+                .iter()
+                .any(|p| p.pass_name == "planar_reflection" && p.view_index == 0),
+            "visible receiver view must record a planar_reflection GPU timestamp span: {:?}",
+            timing.gpu.passes
+        );
+    }
+
+    // 3. Re-render behind-camera right after in-view to confirm zero stale texture bleed across frames.
+    let img_behind_after = renderer.render(&behind_on).unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().reflection_passes, 0);
+    assert_eq!(
+        img_behind_after.rgba(),
+        img_behind_off.rgba(),
+        "skipped view after an active planar pass must not bleed stale reflection data"
+    );
+
+    // 4. MultiviewCapture `[in_view, behind_camera]`: exactly 1 reflection pass, zero bleed on view 1.
+    let mut mv_a = MultiviewCapture::new(MultiviewConfig {
+        selection: InstanceSelection::Ids(vec![1, 2, 3, 4]),
+        isolate: false,
+        views: vec![
+            ViewSpec {
+                name: "in_view".to_string(),
+                camera: ViewCamera::Absolute(cam_in_view.clone()),
+            },
+            ViewSpec {
+                name: "behind_camera".to_string(),
+                camera: ViewCamera::Absolute(cam_behind.clone()),
+            },
+        ],
+        width: 160,
+        height: 90,
+        max_ticks: 1,
+        cols: 2,
+        pad: 0,
+    })
+    .unwrap();
+    mv_a.capture_frame(&mut renderer, &behind_on).unwrap();
+    let mv_a_stats = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(mv_a_stats.views, 2);
+    assert_eq!(mv_a_stats.reflection_passes, 1);
+    assert_eq!(
+        mv_a_stats.per_view[0].reflection_draws,
+        stats_in_view.reflection_draws
+    );
+    assert_eq!(mv_a_stats.per_view[1].reflection_draws, 0);
+    assert_eq!(mv_a_stats.reflection_draws, stats_in_view.reflection_draws);
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        assert_eq!(timing.gpu.view_index, Some(1));
+        assert!(
+            !timing
+                .gpu
+                .passes
+                .iter()
+                .any(|p| p.pass_name == "planar_reflection"),
+            "trailing skipped multiview view must not record planar_reflection GPU span: {:?}",
+            timing.gpu.passes
+        );
+    }
+    let mv_a_out = mv_a.finish().unwrap();
+    assert_eq!(mv_a_out.images[0].rgba(), img_in_view_on.rgba());
+    assert_eq!(mv_a_out.images[1].rgba(), img_behind_off.rgba());
+
+    // 5. MultiviewCapture reversed `[behind_camera, in_view]`: view 0 skips, view 1 executes Pass 0r.
+    let mut mv_b = MultiviewCapture::new(MultiviewConfig {
+        selection: InstanceSelection::Ids(vec![1, 2, 3, 4]),
+        isolate: false,
+        views: vec![
+            ViewSpec {
+                name: "behind_camera".to_string(),
+                camera: ViewCamera::Absolute(cam_behind),
+            },
+            ViewSpec {
+                name: "in_view".to_string(),
+                camera: ViewCamera::Absolute(cam_in_view),
+            },
+        ],
+        width: 160,
+        height: 90,
+        max_ticks: 1,
+        cols: 2,
+        pad: 0,
+    })
+    .unwrap();
+    mv_b.capture_frame(&mut renderer, &behind_on).unwrap();
+    let mv_b_stats = renderer.last_render_stats().unwrap().clone();
+    assert_eq!(mv_b_stats.views, 2);
+    assert_eq!(mv_b_stats.reflection_passes, 1);
+    assert_eq!(mv_b_stats.per_view[0].reflection_draws, 0);
+    assert_eq!(
+        mv_b_stats.per_view[1].reflection_draws,
+        stats_in_view.reflection_draws
+    );
+    assert_eq!(mv_b_stats.reflection_draws, stats_in_view.reflection_draws);
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        assert_eq!(timing.gpu.view_index, Some(1));
+        assert!(
+            timing
+                .gpu
+                .passes
+                .iter()
+                .any(|p| p.pass_name == "planar_reflection" && p.view_index == 1),
+            "trailing visible multiview view must record planar_reflection GPU span: {:?}",
+            timing.gpu.passes
+        );
+    }
+    let mv_b_out = mv_b.finish().unwrap();
+    assert_eq!(mv_b_out.images[0].rgba(), img_behind_off.rgba());
+    assert_eq!(mv_b_out.images[1].rgba(), img_in_view_on.rgba());
+}
+
+#[test]
+fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
+    let make_item = |idx: u32, reflective_receiver: bool| DrawItem {
+        idx,
+        key: String::new(),
+        is_custom: false,
+        skin_palette: None,
+        surface_shader: None,
+        mat_key: texture::MaterialTextureKey::default(),
+        cast_shadow: false,
+        alpha_masked: false,
+        translucent: false,
+        reflective_receiver,
+    };
+
+    let cam = Camera {
+        eye: Vec3::new(0.0, 1.6, 4.0),
+        target: Vec3::new(0.0, 0.8, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 51.0,
+        near: 0.02,
+        far: 100.0,
+    };
+    let frustum = frustum::Frustum::from_view_proj(cam.view_projection(160, 90));
+    assert!(frustum.is_some());
+
+    let behind_aabb = Aabb {
+        min: Vec3::new(-3.5, -0.075, 15.0),
+        max: Vec3::new(3.5, -0.025, 21.0),
+    };
+    let mut mask = Vec::new();
+
+    // Known-bounds receiver behind camera -> culled, no reflection needed.
+    let items = [make_item(0, true), make_item(1, false)];
+    let (vis, has_recv) =
+        cull_view_instances(frustum, &items, &[Some(behind_aabb), None], &mut mask);
+    assert_eq!(vis, 1);
+    assert_eq!(mask, vec![false, true]);
+    assert!(
+        !has_recv,
+        "unknown bounds on a non-receiver must not force planar reflection"
+    );
+
+    // Unknown-bounds receiver (`None`) -> stays conservative (`visible = true`, `has_recv = true`).
+    let (vis, has_recv) =
+        cull_view_instances(frustum, &items, &[None, Some(behind_aabb)], &mut mask);
+    assert_eq!(vis, 1);
+    assert_eq!(mask, vec![true, false]);
+    assert!(
+        has_recv,
+        "unknown bounds on a reflective receiver must stay conservative"
+    );
+
+    // Degenerate frustum (`None`) -> stays conservative even when receiver AABB is behind camera.
+    let (vis, has_recv) = cull_view_instances(
+        None,
+        &items,
+        &[Some(behind_aabb), Some(behind_aabb)],
+        &mut mask,
+    );
+    assert_eq!(vis, 2);
+    assert_eq!(mask, vec![true, true]);
+    assert!(
+        has_recv,
+        "degenerate frustum must stay conservative for reflective receivers"
+    );
+
+    // End-to-end GPU check: non-shadow-casting receiver whose world AABB overflows to `None`
+    // in `world_aabbs` still conservatively executes Pass 0r.
+    let mut renderer = test_renderer(128, 96);
+    let mut frame = Frame {
+        camera: cam,
+        environment: dark_environment(),
+        planar_reflection: Some(PlanarReflectionConfig::new(0.0)),
+        instances: vec![
+            // Normal shadow caster supplies valid `caster_bounds` for Pass 0a.
+            Instance::new(
+                1,
+                "caster",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::new(0.0, 1.0, 0.0),
+                Material::default(),
+            ),
+            // Non-shadow-casting receiver with finite TRS whose world AABB overflows -> `world_aabbs[1] == None`.
+            Instance::new(
+                2,
+                "overflow_receiver",
+                Primitive::cube(1.0e38, 1.0, 1.0e38),
+                Vec3::new(0.0, 0.0, 3.0e38),
+                Material::default().with_reflection_strength(1.0),
+            )
+            .with_cast_shadow(false),
+        ],
+        ..Frame::default()
+    };
+    frame.sun.casts_shadow = true;
+    let _ = renderer.render(&frame).unwrap();
+    let stats = renderer.last_render_stats().unwrap();
+    assert_eq!(stats.per_view[0].visible_instances, 2);
+    assert_eq!(stats.per_view[0].culled_instances, 0);
+    assert_eq!(
+        stats.reflection_passes, 1,
+        "receiver with unknown world bounds must conservatively run Pass 0r"
+    );
+}
