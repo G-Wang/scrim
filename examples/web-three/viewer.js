@@ -20,6 +20,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { decodeTypedFrameEnvelope } from './instance_stream.js';
 
 const WASM_URL = './scrim_web_three_wasm.wasm';
 const MAX_POINT_LIGHTS = 8;
@@ -187,6 +188,43 @@ class WasmBridge {
       throw new Error(this.readError('wasm_frame_json failed'));
     }
     return JSON.parse(this.readOut());
+  }
+
+  supportsTypedStream() {
+    return (
+      typeof this.exports.wasm_frame_typed_json === 'function' &&
+      typeof this.exports.wasm_instances_bin_ptr === 'function' &&
+      typeof this.exports.wasm_instances_bin_len === 'function'
+    );
+  }
+
+  /**
+   * Opt-in typed instance path (`scrim-frame-typed-v1`): returns the compact metadata JSON
+   * envelope (without per-instance JSON) alongside an immediately copied `Uint8Array` of the
+   * `"SCRI"` v1 little-endian binary instance stream.
+   *
+   * The `.slice()` copy detaches from WASM linear memory before any subsequent WASM call
+   * can grow memory and invalidate views over `this.memory.buffer`, and yields an 8-byte
+   * aligned ArrayBuffer safe for `DataView` / `BigUint64Array` / `Float32Array` consumers.
+   */
+  frameTypedRaw() {
+    const len = this.exports.wasm_frame_typed_json(this.handle) >>> 0;
+    if (len === 0) {
+      throw new Error(this.readError('wasm_frame_typed_json failed'));
+    }
+    const envelope = JSON.parse(this.readOut());
+    const binPtr = this.exports.wasm_instances_bin_ptr(this.handle) >>> 0;
+    const binLen = this.exports.wasm_instances_bin_len(this.handle) >>> 0;
+    if (!binPtr || !binLen) {
+      throw new Error('wasm_instances_bin buffer unavailable after wasm_frame_typed_json');
+    }
+    const binBytes = new Uint8Array(this.memory.buffer, binPtr, binLen).slice();
+    return { envelope, binBytes };
+  }
+
+  frameEnvelopeTyped() {
+    const { envelope, binBytes } = this.frameTypedRaw();
+    return decodeTypedFrameEnvelope(envelope, binBytes);
   }
 
   entityJson(entityIndex) {
@@ -688,6 +726,7 @@ class ThreeFrameView {
     // Instances
     const instances = frame.instances || [];
     const liveIds = new Set();
+    const idCounts = new Map();
     const usedGeoKeys = new Set();
     const translucentList = [];
     const camPos = this.camera.position;
@@ -698,7 +737,10 @@ class ThreeFrameView {
 
     for (let idx = 0; idx < instances.length; idx += 1) {
       const inst = instances[idx];
-      const idStr = String(inst.id);
+      const baseId = String(inst.id);
+      const occ = idCounts.get(baseId) || 0;
+      idCounts.set(baseId, occ + 1);
+      const idStr = occ === 0 ? baseId : `${baseId}#${occ}`;
       liveIds.add(idStr);
 
       let entry = this.instanceNodes.get(idStr);
@@ -1094,12 +1136,18 @@ const state = {
   offlineFrames: null,
   offlineIdx: 0,
   playing: true,
+  useTypedStream: new URLSearchParams(window.location.search).get('stream') === 'typed',
   lastEnvelope: null,
   selectedInstance: null,
   lastTickMs: 0,
   accumMs: 0,
   heldKeys: new Set(),
 };
+
+function wasmModeLabel(kind) {
+  const typed = state.useTypedStream && state.bridge && state.bridge.supportsTypedStream();
+  return typed ? `wasm32 ${kind} (typed)` : `wasm32 ${kind}`;
+}
 
 const activeHoldReleases = [];
 
@@ -1164,7 +1212,10 @@ function renderCurrent(snapCamera = false) {
     view.applyFrame(frame, null, snapCamera);
     updateHud(env);
   } else if (state.bridge && state.bridge.handle !== 0) {
-    const env = state.bridge.frameEnvelope();
+    const env =
+      state.useTypedStream && state.bridge.supportsTypedStream()
+        ? state.bridge.frameEnvelopeTyped()
+        : state.bridge.frameEnvelope();
     view.applyFrame(env.frame, state.bridge, snapCamera);
     updateHud(env);
   }
@@ -1331,7 +1382,7 @@ dom.btnResetSim.addEventListener('click', () => {
     state.selectedInstance = null;
     state.accumMs = 0;
     dom.scrubber.max = '600';
-    dom.modeVal.textContent = 'wasm32 live';
+    dom.modeVal.textContent = wasmModeLabel('live');
     view.clearSceneCaches();
     showBanner('');
     renderCurrent(true);
@@ -1412,7 +1463,7 @@ dom.fileRecord.addEventListener('change', async () => {
     state.selectedInstance = null;
     state.accumMs = 0;
     dom.scrubber.max = '600';
-    dom.modeVal.textContent = 'wasm32 replay';
+    dom.modeVal.textContent = wasmModeLabel('replay');
     view.clearSceneCaches();
     showBanner(`Loaded InputRecord: ${file.name}`);
     renderCurrent(true);
@@ -1498,7 +1549,7 @@ async function boot() {
     const seed = parseU64Decimal(dom.seedInput.value || '7');
     bridge.create(seed, 60);
     state.bridge = bridge;
-    dom.modeVal.textContent = 'wasm32 live';
+    dom.modeVal.textContent = wasmModeLabel('live');
     showBanner('');
     renderCurrent(true);
   } catch (e) {

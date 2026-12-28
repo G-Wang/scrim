@@ -229,6 +229,7 @@ jobs:
         run: diff -u clippy.toml examples/web-three/wasm/clippy.toml
       - name: Check JS module syntax and Rust formatting
         run: |
+          node --input-type=module --check < examples/web-three/instance_stream.js
           node --input-type=module --check < examples/web-three/viewer.js
           cargo fmt --manifest-path examples/web-three/wasm/Cargo.toml -- --check
       - name: Lint and test examples/web-three/wasm natively
@@ -243,8 +244,12 @@ jobs:
         run: |
           node -e '
             const fs = require("fs");
+            const { pathToFileURL } = require("url");
             const bytes = fs.readFileSync("examples/web-three/wasm/target/wasm32-unknown-unknown/release/scrim_web_three_wasm.wasm");
             (async () => {
+              const { decodeTypedFrameEnvelope, readInstanceHeader } = await import(
+                pathToFileURL("examples/web-three/instance_stream.js").href
+              );
               const { instance } = await WebAssembly.instantiate(bytes, {});
               const ex = instance.exports;
               const dec = new TextDecoder();
@@ -253,6 +258,50 @@ jobs:
               const readLastErr = () => dec.decode(new Uint8Array(ex.memory.buffer, ex.wasm_last_err_ptr() >>> 0, ex.wasm_last_err_len() >>> 0).slice());
               const writeIn = (s) => { const b = enc.encode(s); const p = ex.wasm_in_prepare(b.length) >>> 0; new Uint8Array(ex.memory.buffer, p, b.length).set(b); return [p, b.length]; };
               const assertErrJson = (txt, ctx) => { const o = JSON.parse(txt); if (o.ok !== false || !o.code) throw new Error(ctx + ": bad error json " + txt); };
+              const assertF32Eq = (typedVal, jsonVal, ctx) => {
+                if (!Object.is(typedVal, Math.fround(jsonVal))) {
+                  throw new Error(`${ctx}: f32 mismatch typed=${typedVal} vs fround(json)=${Math.fround(jsonVal)}`);
+                }
+              };
+              const assertF32ArrEq = (a, b, ctx) => {
+                if (a.length !== b.length) throw new Error(`${ctx}: length mismatch ${a.length} != ${b.length}`);
+                for (let i = 0; i < a.length; i += 1) assertF32Eq(a[i], b[i], `${ctx}[${i}]`);
+              };
+              const assertTypedMatchesJson = (typedEnv, jsonEnv, ctx) => {
+                for (const k of ["seed", "tick_hz", "tick", "elapsed_s", "sim_hash", "ir_hash", "entries_count"]) {
+                  if (typedEnv[k] !== jsonEnv[k]) throw new Error(`${ctx}.${k} mismatch`);
+                }
+                for (const k of ["tick", "elapsed_s", "camera", "environment", "sun", "point_lights", "custom_mesh_names", "textures"]) {
+                  if (JSON.stringify(typedEnv.frame[k]) !== JSON.stringify(jsonEnv.frame[k])) {
+                    throw new Error(`${ctx}.frame.${k} mismatch`);
+                  }
+                }
+                const ta = typedEnv.frame.instances;
+                const ja = jsonEnv.frame.instances;
+                if (ta.length !== ja.length) throw new Error(`${ctx}: instance count mismatch ${ta.length} != ${ja.length}`);
+                for (let i = 0; i < ta.length; i += 1) {
+                  const t = ta[i], j = ja[i];
+                  if (t.id !== j.id || t.entity_index !== j.entity_index || t.label !== j.label || t.cast_shadow !== j.cast_shadow) {
+                    throw new Error(`${ctx}.instances[${i}]: header field mismatch`);
+                  }
+                  if (JSON.stringify(t.mesh) !== JSON.stringify(j.mesh)) {
+                    throw new Error(`${ctx}.instances[${i}].mesh mismatch`);
+                  }
+                  assertF32ArrEq(t.position, j.position, `${ctx}.instances[${i}].position`);
+                  assertF32ArrEq(t.rotation, j.rotation, `${ctx}.instances[${i}].rotation`);
+                  assertF32ArrEq(t.scale, j.scale, `${ctx}.instances[${i}].scale`);
+                  assertF32ArrEq(t.material.albedo, j.material.albedo, `${ctx}.instances[${i}].albedo`);
+                  assertF32Eq(t.material.metallic, j.material.metallic, `${ctx}.instances[${i}].metallic`);
+                  assertF32Eq(t.material.roughness, j.material.roughness, `${ctx}.instances[${i}].roughness`);
+                  assertF32ArrEq(t.material.emissive, j.material.emissive, `${ctx}.instances[${i}].emissive`);
+                  assertF32Eq(t.material.checker_scale, j.material.checker_scale, `${ctx}.instances[${i}].checker_scale`);
+                  if (t.material.base_color_texture !== j.material.base_color_texture) {
+                    throw new Error(`${ctx}.instances[${i}].base_color_texture mismatch`);
+                  }
+                  assertF32ArrEq(t.material.uv_scale, j.material.uv_scale, `${ctx}.instances[${i}].uv_scale`);
+                  assertF32ArrEq(t.material.uv_offset, j.material.uv_offset, `${ctx}.instances[${i}].uv_offset`);
+                }
+              };
 
               // Verify tick_hz == 0 is rejected (not silently coerced) and records LAST_ERR.
               if ((ex.wasm_create(7, 0, 0) >>> 0) !== 0) throw new Error("expected tick_hz=0 to fail");
@@ -268,7 +317,7 @@ jobs:
               const h1 = ex.wasm_create(7, 0, 60) >>> 0;
               if (!h1) throw new Error("wasm_create failed: " + readLastErr());
 
-              // Out-of-bounds / null pointer ABI safety checks (must return 0 with JSON error, never trap or UB).
+              // Out-of-bounds / null pointer / invalid handle ABI safety checks (must return 0 with JSON error, never trap or UB).
               if (ex.wasm_input(h1, 0xfffffff0, 32, 1.0) !== 0) throw new Error("expected OOB wasm_input to fail");
               assertErrJson(readOut(h1), "oob wasm_input");
               if (ex.wasm_input(h1, 0, 4, 1.0) !== 0) throw new Error("expected null wasm_input to fail");
@@ -277,8 +326,13 @@ jobs:
               assertErrJson(readOut(h1), "oob wasm_command");
               if (ex.wasm_input(999, 0, 0, 1.0) !== 0) throw new Error("expected invalid handle to fail");
               assertErrJson(readLastErr(), "invalid handle");
+              if (ex.wasm_frame_typed_json(999) !== 0) throw new Error("expected invalid handle wasm_frame_typed_json to fail");
+              assertErrJson(readLastErr(), "invalid handle typed");
+              if ((ex.wasm_instances_bin_ptr(999) >>> 0) !== 0 || (ex.wasm_instances_bin_len(999) >>> 0) !== 0) {
+                throw new Error("expected invalid handle instances_bin ptr/len to be 0");
+              }
 
-              // Drive inputs + command + step + inspect + custom mesh + seek + replay parity.
+              // Drive inputs + command + step + inspect + custom mesh + typed stream + seek + replay parity.
               const [ap, al] = writeIn("forward");
               if (!ex.wasm_input(h1, ap, al, 1.0)) throw new Error(readOut(h1));
               const nameB = enc.encode("pulse_cmd");
@@ -290,10 +344,37 @@ jobs:
               if (!ex.wasm_command(h1, cp, nameB.length, cp + nameB.length, dataB.length)) throw new Error(readOut(h1));
               if (!ex.wasm_step(h1, 60)) throw new Error(readOut(h1));
               if (!ex.wasm_frame_json(h1)) throw new Error(readOut(h1));
-              const env1 = JSON.parse(readOut(h1));
+              const env1Raw = readOut(h1);
+              const env1 = JSON.parse(env1Raw);
               if (env1.tick !== 60 || env1.sim_hash.length !== 16 || env1.ir_hash.length !== 16) throw new Error("bad envelope");
+              if ((ex.wasm_instances_bin_len(h1) >>> 0) !== 0) throw new Error("expected empty instances_bin after wasm_frame_json");
               if ((ex.wasm_texture_rgba_len(h1, 101, 0) >>> 0) !== 32 * 32 * 4) throw new Error("bad tex 101 len");
               if ((ex.wasm_texture_rgba_len(h1, 202, 0) >>> 0) !== 32 * 32 * 4) throw new Error("bad tex 202 len");
+
+              // Opt-in typed instance stream parity & wire-size verification via shared instance_stream.js decoder.
+              if (!ex.wasm_frame_typed_json(h1)) throw new Error(readOut(h1));
+              const typedMetaRaw = readOut(h1);
+              const typedMeta = JSON.parse(typedMetaRaw);
+              const binPtr = ex.wasm_instances_bin_ptr(h1) >>> 0;
+              const binLen = ex.wasm_instances_bin_len(h1) >>> 0;
+              if (!binPtr || !binLen) throw new Error("missing typed instance binary buffer");
+              const binCopy1 = new Uint8Array(ex.memory.buffer, binPtr, binLen).slice();
+              const hdr1 = readInstanceHeader(binCopy1);
+              if (hdr1.instanceCount !== env1.frame.instances.length) throw new Error("typed header count mismatch");
+              const jsonUtf8Bytes = Buffer.byteLength(env1Raw, "utf8");
+              const typedMetaUtf8Bytes = Buffer.byteLength(typedMetaRaw, "utf8");
+              if (typedMetaUtf8Bytes + binCopy1.byteLength >= jsonUtf8Bytes) {
+                throw new Error(`expected typed payload (${typedMetaUtf8Bytes + binCopy1.byteLength} B) < JSON (${jsonUtf8Bytes} B)`);
+              }
+              const env1Typed = decodeTypedFrameEnvelope(typedMeta, binCopy1);
+              assertTypedMatchesJson(env1Typed, env1, "tick60");
+
+              // Negative JS decoder sanity check (tampered magic must throw).
+              const badBin = binCopy1.slice();
+              badBin[0] = 0x58;
+              let threwBadMagic = false;
+              try { decodeTypedFrameEnvelope(typedMeta, badBin); } catch { threwBadMagic = true; }
+              if (!threwBadMagic) throw new Error("expected JS decoder to reject tampered magic");
 
               // Entity JSON & custom mesh binary buffers.
               if (!ex.wasm_entity_json(h1, 0)) throw new Error(readOut(h1));
@@ -305,11 +386,22 @@ jobs:
                 throw new Error("bad custom mesh byte sizes");
               }
 
-              // Seek back and forward -> exact hash parity.
+              // Seek back and forward -> exact hash & bit-identical binary stream parity.
               if (!ex.wasm_seek(h1, 15, 0) || !ex.wasm_seek(h1, 60, 0)) throw new Error(readOut(h1));
               if (!ex.wasm_frame_json(h1)) throw new Error(readOut(h1));
               const envAfterSeek = JSON.parse(readOut(h1));
               if (envAfterSeek.sim_hash !== env1.sim_hash || envAfterSeek.ir_hash !== env1.ir_hash) throw new Error("seek hash mismatch");
+              if (!ex.wasm_frame_typed_json(h1)) throw new Error(readOut(h1));
+              const typedMetaAfterSeek = JSON.parse(readOut(h1));
+              const binCopyAfterSeek = new Uint8Array(
+                ex.memory.buffer,
+                ex.wasm_instances_bin_ptr(h1) >>> 0,
+                ex.wasm_instances_bin_len(h1) >>> 0,
+              ).slice();
+              if (Buffer.compare(Buffer.from(binCopy1), Buffer.from(binCopyAfterSeek)) !== 0) {
+                throw new Error("typed binary stream bytes drifted across seek");
+              }
+              assertTypedMatchesJson(decodeTypedFrameEnvelope(typedMetaAfterSeek, binCopyAfterSeek), envAfterSeek, "after_seek");
 
               // Export InputRecord and replay in fresh session -> exact hash parity.
               if (!ex.wasm_record_json(h1)) throw new Error(readOut(h1));
@@ -321,7 +413,13 @@ jobs:
               if (env2.sim_hash !== env1.sim_hash || env2.ir_hash !== env1.ir_hash) throw new Error("replay hash mismatch");
               ex.wasm_destroy(h1);
               ex.wasm_destroy(h2);
-              console.log("WASM ABI & parity OK:", { sim_hash: env1.sim_hash, ir_hash: env1.ir_hash });
+              console.log("WASM ABI & typed-stream parity OK:", {
+                sim_hash: env1.sim_hash,
+                ir_hash: env1.ir_hash,
+                json_bytes: env1Raw.length,
+                typed_meta_bytes: typedMetaRaw.length,
+                typed_bin_bytes: binCopy1.byteLength,
+              });
             })().catch((e) => { console.error(e); process.exit(1); });
           '
 
