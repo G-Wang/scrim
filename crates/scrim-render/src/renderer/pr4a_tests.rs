@@ -1,6 +1,6 @@
 //! Lavapipe / hardware GPU pixel-QA tests for M7c PR 4a visual fidelity & post-FX:
 //! pre-integrated skin SSS LUT, grazing fuzz, footprint-fading triplanar micro-detail,
-//! 15-tap contact AO, 10-tap SSGI indirect bounce, 12-tap DoF with near-field bleed guard,
+//! 15-tap contact AO, depth-bilateral trimmed SSGI indirect bounce, 12-tap DoF with near-field bleed guard,
 //! luminance-preserving `tint_key`, edge-aware `spatial_aa`, opt-in deterministic TPDF
 //! `dither`, and `render()` / `render_to_view()` / `MultiviewCapture` parity.
 
@@ -1237,4 +1237,154 @@ fn ssgi_suppresses_isolated_hdr_glint_echoes_across_hues_and_widths() {
         w_high.saturating_sub(w_low) <= 4,
         "wide glint annulus must stay smooth without echo ring (wide={w_low}..{w_high})"
     );
+}
+
+#[test]
+fn ssgi_closeup_broad_contour_has_smooth_monotonic_penumbra_across_radii() {
+    // Issue #137 minimal repro: broad foreground card in close-up over a dark background card
+    // must cast a smooth, monotonic indirect-bounce penumbra across radii without a detached
+    // ghost-silhouette cliff or dark-halo dip, while preserving lazy allocation & disabled parity.
+    let mut r = test_renderer(640, 360);
+    let mut frame = Frame {
+        camera: Camera {
+            eye: Vec3::Z * 0.55,
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 40.0,
+            near: 0.01,
+            far: 100.0,
+        },
+        sun: DirectionalLight {
+            intensity: 0.0,
+            ..DirectionalLight::default()
+        },
+        environment: Environment {
+            fog_density: 0.0,
+            ambient_intensity: 0.0,
+            ..Environment::default()
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    for (id, x, z, half_x, rgb) in [
+        (1u64, -0.06f32, 0.0f32, 1.0f32, [0.025, 0.025, 0.025]),
+        (2u64, -0.11f32, 0.08f32, 0.11f32, [0.76, 0.31, 0.12]),
+    ] {
+        frame.instances.push(
+            Instance::new(
+                id,
+                format!("card_{id}"),
+                Primitive::cube(half_x, 1.0, 0.001),
+                Vec3::new(x, 0.0, z),
+                Material {
+                    emissive: rgb,
+                    ..Material::default()
+                },
+            )
+            .with_cast_shadow(false),
+        );
+    }
+
+    // Disabled baseline: flat background, zero SSGI target allocation.
+    let off = r.render(&frame).unwrap();
+    assert!(
+        !r.hdr.as_ref().expect("hdr state").has_ssgi_target(),
+        "ssgi_view must remain lazily unallocated when SSGI is disabled"
+    );
+    let off_red: Vec<u8> = (320..352).map(|x| off.pixel(x, 180).unwrap()[0]).collect();
+    assert!(
+        off_red.iter().all(|&v| v == off_red[0]),
+        "SSGI-off background row must stay uniform, got {off_red:?}"
+    );
+    let off_base = off_red[0];
+
+    for (radius, falloff, max_allowed_step) in [
+        (28.0_f32, 1.9_f32, 14_u8),
+        (28.0_f32, 0.06_f32, 12_u8),
+        (20.0_f32, 1.5_f32, 18_u8),
+        (12.0_f32, 1.5_f32, 20_u8),
+        (8.0_f32, 1.5_f32, 24_u8),
+    ] {
+        frame.post_fx.ssgi = SsgiConfig {
+            enabled: true,
+            radius_px: radius,
+            intensity: 0.73,
+            depth_falloff: falloff,
+        };
+        let a = r.render(&frame).unwrap();
+        let b = r.render(&frame).unwrap();
+        assert_eq!(
+            a.metrics().pixel_hash,
+            b.metrics().pixel_hash,
+            "SSGI close-up render must be bit-exact repeatable (r={radius}, f={falloff})"
+        );
+        assert!(
+            r.hdr.as_ref().expect("hdr state").has_ssgi_target(),
+            "ssgi_view must be allocated while SSGI is active"
+        );
+        let red: Vec<u8> = (320..352).map(|x| a.pixel(x, 180).unwrap()[0]).collect();
+        assert!(
+            red[0] >= off_base + 50,
+            "expected visible warm close-up bounce next to foreground card (r={radius}, f={falloff}): off={off_base} row={red:?}"
+        );
+        let max_step = red
+            .windows(2)
+            .map(|w| w[0].abs_diff(w[1]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_step <= max_allowed_step,
+            "interior background step must stay smooth without ghost silhouette cliff (r={radius}, f={falloff}): max_step={max_step} > {max_allowed_step}, row={red:?}"
+        );
+        // Verify monotonic falloff with zero oscillatory ringing and zero dark-halo dip below tail.
+        let max_rise = red
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rise <= 2,
+            "penumbra must decay monotonically without dark-halo inversion or noise (r={radius}, f={falloff}): max_rise={max_rise}, row={red:?}"
+        );
+        let far_bg = a.pixel(420, 180).unwrap()[0];
+        let min_row = *red.iter().min().unwrap();
+        assert!(
+            min_row + 2 >= far_bg,
+            "penumbra must not dip below far background radiance (r={radius}, f={falloff}): min_row={min_row} far_bg={far_bg} row={red:?}"
+        );
+    }
+
+    // Disabling SSGI again must release the lazy target and match the initial baseline bit-for-bit.
+    frame.post_fx.ssgi.enabled = false;
+    let off_after = r.render(&frame).unwrap();
+    assert!(
+        !r.hdr.as_ref().expect("hdr state").has_ssgi_target(),
+        "disabling SSGI must release the lazy ssgi_view target"
+    );
+    assert_eq!(
+        off.rgba(),
+        off_after.rgba(),
+        "disabling SSGI must restore bit-identical output"
+    );
+
+    // Non-filtering HDR (`filterable_hdr == false`) + target resize must work identically via textureLoad.
+    let (dev, _q, mut nf) = host_device(wgpu::TextureFormat::Rgba8Unorm, 160, 90);
+    nf.hdr_caps.filterable_hdr = false;
+    frame.post_fx.ssgi = SsgiConfig {
+        enabled: true,
+        radius_px: 12.0,
+        intensity: 0.73,
+        depth_falloff: 1.5,
+    };
+    let nf_img = nf.render(&frame).unwrap();
+    assert!(nf.hdr.as_ref().expect("hdr state").has_ssgi_target());
+    assert!(nf_img.pixel(80, 45).unwrap()[0] >= off_base + 40);
+    let (_tex, view) = make_target(&dev, wgpu::TextureFormat::Rgba8Unorm, 96, 64);
+    nf.render_to_view(&frame, &view, 96, 64).unwrap();
+    assert_eq!(nf.hdr.as_ref().expect("hdr state").target_size(), (96, 64));
+    assert!(nf.hdr.as_ref().expect("hdr state").has_ssgi_target());
 }

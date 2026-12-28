@@ -46,7 +46,7 @@ impl HdrCaps {
             };
         }
         if limits.max_bind_groups < 3
-            || limits.max_sampled_textures_per_shader_stage < 4
+            || limits.max_sampled_textures_per_shader_stage < 5
             || limits.max_samplers_per_shader_stage < 2
         {
             return Self {
@@ -137,11 +137,13 @@ pub(super) struct HdrState {
     pub(super) hdr_opaque_pipeline: wgpu::RenderPipeline,
     pub(super) hdr_translucent_pipeline: wgpu::RenderPipeline,
     bloom_bgl: wgpu::BindGroupLayout,
+    ssgi_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
     sun_shadow_bg: wgpu::BindGroup,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
     bloom_upsample_pipeline: wgpu::RenderPipeline,
+    ssgi_gather_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
@@ -152,6 +154,7 @@ pub(super) struct HdrState {
     pub(super) scene_depth_view: wgpu::TextureView,
     bloom_mips: Vec<wgpu::TextureView>,
     bloom_requested_levels: u8,
+    ssgi_view: Option<wgpu::TextureView>,
 }
 
 impl HdrState {
@@ -374,6 +377,33 @@ impl HdrState {
             ],
         });
 
+        let ssgi_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scrim-ssgi-bgl"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scrim-composite-bgl"),
             entries: &[
@@ -409,6 +439,16 @@ impl HdrState {
                     count: None,
                 },
                 sampler_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -452,6 +492,11 @@ impl HdrState {
         let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-bloom-layout"),
             bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
+        let ssgi_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-ssgi-layout"),
+            bind_group_layouts: &[Some(&ssgi_bgl)],
             immediate_size: 0,
         });
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -531,6 +576,13 @@ impl HdrState {
             hdr_format,
             additive_blend,
         );
+        let ssgi_gather_pipeline = make_fullscreen_pipeline(
+            "scrim-ssgi-gather",
+            &ssgi_pl,
+            "fs_ssgi_gather",
+            hdr_format,
+            wgpu::BlendState::REPLACE,
+        );
         let composite_pipeline = make_fullscreen_pipeline(
             "scrim-post-composite",
             &composite_pl,
@@ -595,11 +647,13 @@ impl HdrState {
             hdr_opaque_pipeline,
             hdr_translucent_pipeline,
             bloom_bgl,
+            ssgi_bgl,
             composite_bgl,
             sun_shadow_bg,
             bloom_extract_pipeline,
             bloom_downsample_pipeline,
             bloom_upsample_pipeline,
+            ssgi_gather_pipeline,
             composite_pipeline,
             sampler,
             uniform_buf,
@@ -610,6 +664,7 @@ impl HdrState {
             scene_depth_view,
             bloom_mips: Vec::new(),
             bloom_requested_levels: 0,
+            ssgi_view: None,
         }
     }
 
@@ -628,6 +683,7 @@ impl HdrState {
             self.scene_depth_view = make_sampleable_depth(device, width, height);
             self.bloom_mips.clear();
             self.bloom_requested_levels = 0;
+            self.ssgi_view = None;
         }
         let need_bloom = post_fx.bloom.enabled && post_fx.bloom.intensity > 0.0;
         if need_bloom {
@@ -639,6 +695,14 @@ impl HdrState {
         } else if !self.bloom_mips.is_empty() {
             self.bloom_mips.clear();
             self.bloom_requested_levels = 0;
+        }
+        let need_ssgi = post_fx.ssgi.enabled && post_fx.ssgi.intensity > 0.0;
+        if need_ssgi {
+            if self.ssgi_view.is_none() {
+                self.ssgi_view = Some(make_hdr_target(device, width, height, "scrim-ssgi-gather"));
+            }
+        } else if self.ssgi_view.is_some() {
+            self.ssgi_view = None;
         }
     }
 
@@ -660,6 +724,7 @@ impl HdrState {
         let p = &frame.post_fx;
         let bloom_active =
             p.bloom.enabled && p.bloom.intensity > 0.0 && !self.bloom_mips.is_empty();
+        let ssgi_active = p.ssgi.enabled && p.ssgi.intensity > 0.0 && self.ssgi_view.is_some();
         let tonemap_id = match p.tonemap {
             TonemapMode::Aces => 0.0,
             TonemapMode::Reinhard => 1.0,
@@ -724,7 +789,7 @@ impl HdrState {
                 p.ssgi.radius_px,
                 p.ssgi.intensity,
                 p.ssgi.depth_falloff,
-                f32::from(p.ssgi.enabled),
+                f32::from(ssgi_active),
             ],
             dof_params: [
                 p.dof.focus_dist,
@@ -857,12 +922,61 @@ impl HdrState {
             }
         }
 
+        // Optional Pass 2d: 16-tap IGN-rotated upper-20% trimmed SSGI gather.
+        if let Some(ssgi_dst) = self.ssgi_view.as_ref().filter(|_| ssgi_active) {
+            let ssgi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scrim-ssgi-bg"),
+                layout: &self.ssgi_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.scene_hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.scene_depth_view),
+                    },
+                ],
+            });
+            let timestamp_writes = gpu_timing
+                .as_deref_mut()
+                .and_then(|t| t.next_pass_writes("ssgi_gather", view_index));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: label_passes.then_some("scrim-ssgi-gather-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ssgi_dst,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssgi_gather_pipeline);
+            pass.set_bind_group(0, &ssgi_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
         // Pass 3: Final composite into destination color target (capture or host surface).
         let bloom_view = if bloom_active {
             &self.bloom_mips[0]
         } else {
             &self.black_fallback
         };
+        let ssgi_view = self
+            .ssgi_view
+            .as_ref()
+            .filter(|_| ssgi_active)
+            .unwrap_or(&self.black_fallback);
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scrim-composite-bg"),
             layout: &self.composite_bgl,
@@ -886,6 +1000,10 @@ impl HdrState {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(ssgi_view),
                 },
             ],
         });
@@ -952,6 +1070,11 @@ impl HdrState {
                 (tex.width(), tex.height())
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_ssgi_target(&self) -> bool {
+        self.ssgi_view.is_some()
     }
 }
 

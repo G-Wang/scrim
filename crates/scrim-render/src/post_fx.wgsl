@@ -2,8 +2,9 @@
 // - Pass 2a: Soft-knee bloom bright-pass extract + Jimenez (2014) 13-tap half-res downsample
 // - Pass 2b: Progressive Jimenez (2014) 13-tap checkerboard bloom downsample
 // - Pass 2c: Additive 3x3 bilinear tent bloom upsample with tunable coarse-mip spread
-// - Pass 3:  Composite (linear HDR + DoF with small-CoC 3x3 fallback + AO + SSGI + bloom
-//            + atmosphere fog/shafts + depth outline + exposure + ACES/Reinhard/AgX + sRGB)
+// - Pass 2d: Optional 16-tap IGN-rotated upper-20% bisection-trimmed SSGI gather
+// - Pass 3:  Composite (linear HDR + DoF with small-CoC 3x3 fallback + AO + 5x5 depth-bilateral SSGI
+//            + bloom + atmosphere fog/shafts + depth outline + exposure + ACES/Reinhard/AgX + sRGB)
 
 struct LocalFogVolumeGpu {
     center_density: vec4<f32>, // xyz = world center, w = extinction density (1/m)
@@ -38,10 +39,10 @@ struct PostFxUniforms {
 var<uniform> post: PostFxUniforms;
 
 // Bloom passes bind (src_tex, linear_sampler) at bindings 1 and 4 on `bloom_bgl`.
-// Composite pass binds (scene_hdr, scene_depth, bloom_tex, linear_sampler) at bindings 1..4 on `composite_bgl`,
-// plus directional sun shadow map + comparison sampler at @group(1) bindings 0..1 on `sun_shadow_read_bgl`.
-// Sharing binding 1 (float 2D texture) and binding 4 (sampler) across both layouts lets all
-// entry points live in one WGSL module with zero conflicting resource declarations.
+// SSGI gather binds (scene_hdr, scene_depth) at bindings 1 and 2 on `ssgi_bgl` (pure textureLoad).
+// Composite pass binds (scene_hdr, scene_depth, bloom_tex, linear_sampler, ssgi_tex) at bindings 1..5
+// on `composite_bgl`, plus directional sun shadow map + comparison sampler at @group(1) bindings 0..1.
+// Sharing non-overlapping bindings lets all entry points live in one WGSL module cleanly.
 
 @group(0) @binding(1)
 var hdr_or_src_tex: texture_2d<f32>;
@@ -54,6 +55,9 @@ var bloom_tex: texture_2d<f32>;
 
 @group(0) @binding(4)
 var linear_sampler: sampler;
+
+@group(0) @binding(5)
+var ssgi_tex: texture_2d<f32>;
 
 @group(1) @binding(0)
 var sun_shadow_map: texture_depth_2d;
@@ -591,6 +595,140 @@ fn eval_aa_neighbor_ldr(
     return apply_tint_and_tonemap(nh, mode);
 }
 
+// Pass 2d: Optional 16-tap IGN-rotated golden-angle SSGI gather with continuous upper-20%
+// bisection-trimmed mean (replaces discontinuous 3rd-order Winsorization so broad close-up
+// foreground contours produce a smooth monotonic penumbra with zero ghost-silhouette cliff
+// while preserving Issue #105 isolated HDR glint suppression and broad diffuse bounce).
+@fragment
+fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
+    let dims_f = vec2<f32>(dims);
+    let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
+    let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), max_coord);
+
+    let d_center = textureLoad(scene_depth_tex, coord, 0);
+    if d_center >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+
+    const SSGI_RADIANCE_CEIL: f32 = 4.0;
+    const SSGI_TRIM_ALPHA: f32 = 0.20;
+    const TWO_PI: f32 = 6.2831853;
+
+    let near = post.params0.y;
+    let far = post.params0.z;
+    let radius_px = post.ssgi_params.x;
+    let intensity = post.ssgi_params.y;
+    let falloff = max(post.ssgi_params.z, 1e-4);
+
+    let center_pos = view_pos_at(coord, dims_f, near, far);
+    let n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
+
+    // Deterministic stateless interleaved gradient noise rotation per pixel (zero flicker).
+    let rot = fract(52.9829189 * fract(dot(vec2<f32>(coord), vec2<f32>(0.06711056, 0.00583715)))) * TWO_PI;
+
+    var ws: array<f32, 16>;
+    var mags: array<f32, 16>;
+    var cols: array<vec3<f32>, 16>;
+    var w_sum = 0.0;
+    var hi = 0.0;
+
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let fi = f32(i);
+        let r = sqrt((fi + 0.5) / 16.0) * radius_px;
+        let ang = fi * GOLDEN_ANGLE + rot;
+        let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
+        if off.x == 0 && off.y == 0 {
+            continue;
+        }
+        let sc = coord + off;
+        if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+            continue;
+        }
+        let ds = textureLoad(scene_depth_tex, sc, 0);
+        if ds >= 1.0 {
+            continue;
+        }
+        let sp = view_pos_at(sc, dims_f, near, far);
+        let dz = abs(sp.w - center_pos.w);
+        let depth_w = exp(max(-dz / falloff, -40.0));
+        let diff = sp.xyz - center_pos.xyz;
+        let diff_dir = safe_normalize(diff, n_est);
+        let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
+        let w = depth_w * facing;
+
+        let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+        let raw_peak = max(raw.r, max(raw.g, raw.b));
+        let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
+        let mag = max(compressed.r, max(compressed.g, compressed.b));
+
+        ws[i] = w;
+        mags[i] = mag;
+        cols[i] = compressed;
+        w_sum = w_sum + w;
+        hi = max(hi, mag);
+    }
+
+    if w_sum <= 1e-4 || hi <= 1e-6 {
+        return vec4<f32>(0.0);
+    }
+
+    // Continuous upper-alpha weighted quantile via 14-step branchless bisection
+    // (`hi <= SSGI_RADIANCE_CEIL = 4.0`, so final bracket width <= 4 / 16384 = 0.00024).
+    let trim_budget = SSGI_TRIM_ALPHA * w_sum;
+    var lo = 0.0;
+    for (var step_idx: i32 = 0; step_idx < 14; step_idx = step_idx + 1) {
+        let mid = 0.5 * (lo + hi);
+        var above_w = 0.0;
+        for (var i: i32 = 0; i < 16; i = i + 1) {
+            above_w = above_w + select(0.0, ws[i], mags[i] > mid);
+        }
+        if above_w > trim_budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    let tau = 0.5 * (lo + hi);
+    let band = max((hi - lo) * 2.0, 1e-6);
+    var drop_w = 0.0;
+    var tie_w = 0.0;
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let w = ws[i];
+        if w > 0.0 {
+            let m = mags[i];
+            if m > tau + band {
+                drop_w = drop_w + w;
+            } else if m >= tau - band {
+                tie_w = tie_w + w;
+            }
+        }
+    }
+    let tie_drop_frac = clamp((trim_budget - drop_w) / max(tie_w, 1e-6), 0.0, 1.0);
+
+    var bounce = vec3<f32>(0.0);
+    var keep_w = 0.0;
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let w = ws[i];
+        if w > 0.0 {
+            let m = mags[i];
+            var kw = w;
+            if m > tau + band {
+                kw = 0.0;
+            } else if m >= tau - band {
+                kw = w * (1.0 - tie_drop_frac);
+            }
+            bounce = bounce + cols[i] * kw;
+            keep_w = keep_w + kw;
+        }
+    }
+
+    let denom = select(keep_w, max(keep_w, 1.0 - SSGI_TRIM_ALPHA), w_sum < 1.0);
+    let ssgi_rgb = sanitize_hdr((bounce / max(denom, 1e-4)) * intensity);
+    return vec4<f32>(ssgi_rgb, 1.0);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
@@ -613,7 +751,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
 
     var center_pos = vec4<f32>(0.0);
     var n_est = -post.cam_fwd.xyz;
-    if want_ao || want_ssgi {
+    if want_ao {
         center_pos = view_pos_at(coord, dims_f, near, far);
         n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
     }
@@ -742,85 +880,36 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         hdr = sanitize_hdr(hdr * ao_factor);
     }
 
-    // Optional 10-tap golden-angle depth-buffer indirect bounce (SSGI; adapted from azakhary/humanoit, MIT).
-    // Uses hue-preserving soft HDR peak compression plus deterministic weight-ranked Winsorization
-    // so isolated specular/emissive glints do not echo at the 10 sample offsets while broad diffuse
-    // indirect bounce remains intact with the exact same 10-tap budget.
+    // Optional 5x5 depth-bilateral tent reconstruction of Pass 2d SSGI gather (`textureLoad`-only,
+    // preserving foreground/background silhouettes without sky bleed or non-filtering HDR hazards).
     var ssgi_add = vec3<f32>(0.0);
     if want_ssgi {
-        const SSGI_RADIANCE_CEIL: f32 = 4.0;
-        let radius_px = post.ssgi_params.x;
-        let intensity = post.ssgi_params.y;
-        let falloff = max(post.ssgi_params.z, 1e-4);
-        var bounce = vec3<f32>(0.0);
+        var acc = vec3<f32>(0.0);
         var w_sum = 0.0;
-        var valid_taps: i32 = 0;
-        var m1 = 0.0;
-        var e1 = vec3<f32>(0.0);
-        var m2 = 0.0;
-        var e2 = vec3<f32>(0.0);
-        var m3 = 0.0;
-        for (var i: i32 = 0; i < 10; i = i + 1) {
-            let fi = f32(i);
-            let r = sqrt((fi + 0.5) / 10.0) * radius_px;
-            let ang = fi * GOLDEN_ANGLE;
-            let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
-            if off.x == 0 && off.y == 0 {
-                continue;
+        for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
+            let wy = f32(3 - abs(dy));
+            for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
+                let sc = coord + vec2<i32>(dx, dy);
+                if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+                    continue;
+                }
+                let ds = textureLoad(scene_depth_tex, sc, 0);
+                if ds >= 1.0 {
+                    continue;
+                }
+                let zs = linear_depth(ds, near, far);
+                let rel_dz = abs(zs - view_z) / max(min(zs, view_z), near);
+                let dw = 1.0 - smoothstep(0.02, 0.15, rel_dz);
+                let w = f32(3 - abs(dx)) * wy * dw;
+                if w > 0.0 {
+                    let s = sanitize_hdr(textureLoad(ssgi_tex, sc, 0).rgb);
+                    acc = acc + s * w;
+                    w_sum = w_sum + w;
+                }
             }
-            let sc = coord + off;
-            if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
-                continue;
-            }
-            let ds = textureLoad(scene_depth_tex, sc, 0);
-            if ds >= 1.0 {
-                continue;
-            }
-            let sp = view_pos_at(sc, dims_f, near, far);
-            let dz = abs(sp.w - center_pos.w);
-            let depth_w = exp(max(-dz / falloff, -40.0));
-            let diff = sp.xyz - center_pos.xyz;
-            let diff_dir = safe_normalize(diff, n_est);
-            let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
-            let w = depth_w * facing;
-            let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
-            let raw_peak = max(raw.r, max(raw.g, raw.b));
-            let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
-            let contrib = compressed * w;
-            let mag = max(contrib.r, max(contrib.g, contrib.b));
-            if mag >= m1 {
-                m3 = m2;
-                m2 = m1;
-                e2 = e1;
-                m1 = mag;
-                e1 = contrib;
-            } else if mag >= m2 {
-                m3 = m2;
-                m2 = mag;
-                e2 = contrib;
-            } else if mag > m3 {
-                m3 = mag;
-            }
-            bounce = bounce + contrib;
-            w_sum = w_sum + w;
-            valid_taps = valid_taps + 1;
-        }
-        if valid_taps >= 5 {
-            if m1 > m3 && m1 > 1e-6 {
-                bounce = bounce - e1 * (1.0 - m3 / m1);
-            }
-            if m2 > m3 && m2 > 1e-6 {
-                bounce = bounce - e2 * (1.0 - m3 / m2);
-            }
-            bounce = max(bounce, vec3<f32>(0.0));
-        } else if valid_taps >= 3 {
-            if m1 > m2 && m1 > 1e-6 {
-                bounce = bounce - e1 * (1.0 - m2 / m1);
-            }
-            bounce = max(bounce, vec3<f32>(0.0));
         }
         if w_sum > 1e-4 {
-            ssgi_add = sanitize_hdr((bounce / max(w_sum, 1.0)) * intensity);
+            ssgi_add = sanitize_hdr(acc / w_sum);
             hdr = sanitize_hdr(hdr + ssgi_add);
         }
     }
