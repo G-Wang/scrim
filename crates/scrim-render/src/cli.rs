@@ -888,7 +888,7 @@ pub fn run_clip(host: &mut Host<'_>, args: &[String], extract: ExtractFn) -> Cmd
             "render_stats": render_stats,
         });
         if timings
-            && let Some(timing) = renderer.last_frame_timing()
+            && let Some(timing) = renderer.clip_timing()?
             && let Some(obj) = summary.as_object_mut()
         {
             obj.insert("timing".into(), json!(timing));
@@ -2196,7 +2196,17 @@ mod tests {
             assert_eq!(timing["frame_seq"], (i + 1) as u64);
             assert_eq!(timing["target_size"], serde_json::json!([64, 64]));
             assert!(timing["cpu"]["total_wall_ms"].as_f64().unwrap() >= 0.0);
-            assert!(timing["gpu"]["status"].is_string());
+            let gpu = &timing["gpu"];
+            if gpu["frame_seq"].is_null() {
+                // Devices without a timestamp feature or a valid counter period.
+                assert_eq!(gpu["status"], "unavailable", "{gpu}");
+                assert!(gpu["unavailable_reason"].is_string());
+            } else {
+                assert_eq!(gpu["status"], "ready", "{gpu}");
+                assert_eq!(gpu["frame_seq"], timing["frame_seq"]);
+                assert_eq!(gpu["view_index"], 0);
+                assert!(!gpu["passes"].as_array().unwrap().is_empty());
+            }
         }
     }
 }

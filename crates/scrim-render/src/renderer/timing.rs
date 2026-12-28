@@ -305,6 +305,10 @@ pub(super) fn decode_timestamp_ticks(
 
 enum SlotState {
     Idle,
+    Waiting {
+        submitted: SubmittedSlot,
+        drawn: mpsc::Receiver<()>,
+    },
     Mapping {
         frame_seq: u64,
         view_index: usize,
@@ -354,8 +358,6 @@ impl QuerySlot {
 pub(super) struct ActiveSubmitTiming {
     slot_idx: usize,
     query_set: wgpu::QuerySet,
-    resolve_buf: wgpu::Buffer,
-    readback_buf: wgpu::Buffer,
     frame_seq: u64,
     view_index: usize,
     pass_tags: Vec<(String, usize)>,
@@ -384,10 +386,11 @@ impl ActiveSubmitTiming {
             end_of_pass_write_index: Some(begin + 1),
         })
     }
+}
 
-    /// Encodes `resolve_query_set` + `copy_buffer_to_buffer` into `encoder` before submission.
-    pub(super) fn encode_resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        let query_count = (self.pass_tags.len() as u32) * 2;
+impl QuerySlot {
+    fn resolve(&self, encoder: &mut wgpu::CommandEncoder, passes: usize) {
+        let query_count = (passes as u32) * 2;
         if query_count == 0 {
             return;
         }
@@ -395,8 +398,10 @@ impl ActiveSubmitTiming {
         encoder.resolve_query_set(&self.query_set, 0..query_count, &self.resolve_buf, 0);
         encoder.copy_buffer_to_buffer(&self.resolve_buf, 0, &self.readback_buf, 0, byte_len);
     }
+}
 
-    /// Consumes this recorder and returns metadata to kick off non-blocking `map_async` after submit.
+impl ActiveSubmitTiming {
+    /// Metadata to collect the completed submission without blocking.
     pub(super) fn into_submitted(self) -> SubmittedSlot {
         SubmittedSlot {
             slot_idx: self.slot_idx,
@@ -416,6 +421,17 @@ pub(super) struct SubmittedSlot {
     truncated: bool,
 }
 
+impl SubmittedSlot {
+    fn unavailable(&self, reason: &str) -> GpuTimingReport {
+        GpuTimingReport {
+            frame_seq: Some(self.frame_seq),
+            view_index: Some(self.view_index),
+            truncated: self.truncated,
+            ..GpuTimingReport::unavailable(reason)
+        }
+    }
+}
+
 /// Bounded non-blocking GPU timestamp query ring + capability/context state owned by [`super::Renderer`].
 pub(super) struct TimingState {
     pub(super) enabled: bool,
@@ -429,6 +445,7 @@ pub(super) struct TimingState {
     pub(super) last_report: Option<FrameTimingReport>,
     pub(super) latest_gpu_report: Option<GpuTimingReport>,
     slots: Vec<QuerySlot>,
+    resolve_queue: Option<wgpu::Queue>,
 }
 
 impl TimingState {
@@ -465,6 +482,8 @@ impl TimingState {
             last_report: None,
             latest_gpu_report: None,
             slots: Vec::new(),
+            resolve_queue: (gpu_supported && device.adapter_info().backend == wgpu::Backend::Metal)
+                .then(|| queue.clone()),
         }
     }
 
@@ -500,8 +519,6 @@ impl TimingState {
         Some(ActiveSubmitTiming {
             slot_idx,
             query_set: slot.query_set.clone(),
-            resolve_buf: slot.resolve_buf.clone(),
-            readback_buf: slot.readback_buf.clone(),
             frame_seq,
             view_index,
             pass_tags: Vec::new(),
@@ -509,12 +526,36 @@ impl TimingState {
         })
     }
 
-    /// Starts non-blocking `map_async` on the slot right after `queue.submit` completes.
+    pub(super) fn encode_resolve(
+        &self,
+        rec: &ActiveSubmitTiming,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.resolve_queue.is_none() {
+            self.slots[rec.slot_idx].resolve(encoder, rec.pass_tags.len());
+        }
+    }
+
     pub(super) fn finish_submit(&mut self, submitted: SubmittedSlot) {
         if submitted.pass_tags.is_empty() {
             return;
         }
         let slot = &mut self.slots[submitted.slot_idx];
+        // A Metal counter resolve can race the fragment stage, even when
+        // recorded in a second encoder. Keep the slot reserved until the
+        // producer completes. The callback only signals, never submits.
+        if let Some(queue) = &self.resolve_queue {
+            let (tx, drawn) = mpsc::channel();
+            queue.on_submitted_work_done(move || {
+                let _ = tx.send(());
+            });
+            slot.state = SlotState::Waiting { submitted, drawn };
+        } else {
+            Self::map(slot, submitted);
+        }
+    }
+
+    fn map(slot: &mut QuerySlot, submitted: SubmittedSlot) {
         let byte_len = ((submitted.pass_tags.len() as u64) * 2) * 8;
         let (tx, rx) = mpsc::channel();
         slot.readback_buf
@@ -541,6 +582,38 @@ impl TimingState {
         for slot in &mut self.slots {
             let poll_res = match &slot.state {
                 SlotState::Idle => continue,
+                SlotState::Waiting { drawn, .. } => {
+                    let done = drawn.try_recv();
+                    if matches!(done, Err(mpsc::TryRecvError::Empty)) {
+                        continue;
+                    }
+                    let SlotState::Waiting { submitted, .. } =
+                        std::mem::replace(&mut slot.state, SlotState::Idle)
+                    else {
+                        unreachable!()
+                    };
+                    if done.is_err() {
+                        ready.push(
+                            submitted.unavailable("GPU timestamp completion signal was dropped"),
+                        );
+                        continue;
+                    }
+                    let queue = self.resolve_queue.as_ref().expect("deferred resolve queue");
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("scrim-timing-resolve"),
+                        });
+                    slot.resolve(&mut encoder, submitted.pass_tags.len());
+                    let _index = queue.submit([encoder.finish()]);
+                    #[cfg(not(target_family = "wasm"))]
+                    if _index.is_none() && device.as_core().is_some() {
+                        ready
+                            .push(submitted.unavailable("GPU timestamp resolve submission failed"));
+                        continue;
+                    }
+                    Self::map(slot, submitted);
+                    continue;
+                }
                 SlotState::Mapping { rx, .. } => match rx.try_recv() {
                     Ok(res) => Some(res),
                     Err(mpsc::TryRecvError::Empty) => None,
@@ -727,8 +800,7 @@ mod tests {
         assert_eq!(latest.as_ref().unwrap().view_index, Some(1));
     }
 
-    #[test]
-    fn active_submit_timing_caps_passes_and_marks_truncated_cleanly() {
+    fn timing_renderer() -> super::super::Renderer {
         let cfg = super::super::RenderConfig {
             width: 32,
             height: 32,
@@ -739,7 +811,46 @@ mod tests {
                 super::super::BackendPref::Software
             },
         };
-        let mut renderer = super::super::Renderer::new_with_gpu_timestamps(cfg).unwrap();
+        super::super::Renderer::new_with_gpu_timestamps(cfg).unwrap()
+    }
+
+    #[test]
+    fn waiting_slots_apply_backpressure_and_release_on_dropped_signal() {
+        let mut r = timing_renderer();
+        if !r.gpu_timestamps_supported() {
+            return;
+        }
+        r.set_timing_enabled(true);
+        // Simulate a slow producer without depending on callback scheduling.
+        let mut pending = Vec::new();
+        for i in 0..RING_SLOTS {
+            let mut rec = r.timing.begin_submit(&r.device, i as u64 + 1, 3).unwrap();
+            rec.truncated = true;
+            let (send, drawn) = mpsc::channel();
+            pending.push(send);
+            let slot_idx = rec.slot_idx;
+            r.timing.slots[slot_idx].state = SlotState::Waiting {
+                submitted: rec.into_submitted(),
+                drawn,
+            };
+        }
+        assert!(r.timing.begin_submit(&r.device, 100, 3).is_none());
+        drop(pending.remove(1));
+        let reports = r.poll_gpu_timings();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, GpuTimingStatus::Unavailable);
+        assert_eq!(reports[0].frame_seq, Some(2));
+        assert_eq!(reports[0].view_index, Some(3));
+        assert!(reports[0].truncated);
+        assert_eq!(
+            r.timing.begin_submit(&r.device, 101, 3).unwrap().slot_idx,
+            1
+        );
+    }
+
+    #[test]
+    fn active_submit_timing_caps_passes_and_marks_truncated_cleanly() {
+        let mut renderer = timing_renderer();
         if !renderer.gpu_timestamps_supported() {
             return;
         }
