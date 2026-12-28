@@ -668,3 +668,67 @@ fn render_to_view_paced_bounds_in_flight_and_never_leaks_on_error() {
     let recovered_img = renderer.readback(enc2, &fresh_tex).unwrap();
     assert_eq!(recovered_img.rgba(), ref_img.rgba());
 }
+
+// Keep the buffer from a successful read so a failed second submit could
+// otherwise look like a valid image of the previous frame.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn readback_rejects_failed_submission_without_reusing_pixels_or_advancing_stats() {
+    let mut r = Renderer::new_with_gpu_timestamps(RenderConfig {
+        width: 64,
+        height: 48,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    })
+    .unwrap();
+    r.set_timing_enabled(true);
+    let mut frame = Frame::default();
+    let previous = r.render(&frame).unwrap();
+    let stats = r.last_render_stats().unwrap().clone();
+    let timing = r.last_frame_timing().unwrap().clone();
+
+    // A destroyed attachment with a live view is rejected on submission.
+    // The validation scope lets the caller observe the normal Result path.
+    let scope = r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    r.color_tex.destroy();
+    frame.tick += 1;
+    frame.instances.push(Instance::new(
+        1,
+        "second frame",
+        Primitive::Cube {
+            half_extents: Vec3::splat(2.0),
+        },
+        Vec3::Y,
+        Material::matte_srgb(0.94, 0.24, 0.1, 0.8),
+    ));
+    let attempt = r.render(&frame);
+    let validation = pollster::block_on(scope.pop());
+    assert!(
+        matches!(validation, Some(wgpu::Error::Validation { .. })),
+        "{validation:?}"
+    );
+    match attempt {
+        Ok(img) => panic!(
+            "failed readback returned pixels (same as previous = {})",
+            img.rgba() == previous.rgba()
+        ),
+        Err(e) => {
+            assert_eq!(e.code, "E-RENDER");
+            assert!(e.message.contains("submission"), "{}", e.message);
+        }
+    }
+    assert_eq!(r.last_render_stats(), Some(&stats));
+    assert_eq!(r.last_frame_timing(), Some(&timing));
+    // A rejected frame must not surface later as a completed GPU sample.
+    // A previously submitted frame may still complete during either poll.
+    for _ in 0..2 {
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        for report in r.poll_gpu_timings() {
+            assert_eq!(report.frame_seq, Some(timing.frame_seq));
+        }
+    }
+}
