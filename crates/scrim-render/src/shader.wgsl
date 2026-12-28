@@ -721,19 +721,23 @@ fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
-// Exact z-component of the spherical-polygon edge integral (Heitz et al., SIGGRAPH 2016).
-// Uses the half-angle cross product `0.5 * (v1 - v2) x (v1 + v2) == v1 x v2` to eliminate
-// f32 cancellation near both parallel and antiparallel edges, and `atan2(||c||, dot(v1, v2))`
-// instead of `1 / sqrt(1 - dot^2)` so grazing low-roughness panels stay noise-free.
+// Exact z-component of the spherical-polygon edge integral (Heitz et al., SIGGRAPH 2016;
+// Hill & Heitz cubic rational fit, BSD-3-Clause), hardened against f32 cancellation on
+// grazing antiparallel edges without transcendental `atan2` or branch overhead (#163, #170).
+// Using `u = (v1 - v2) x (v1 + v2) == 2 * (v1 x v2)` keeps both `u.z` and `||u||^2 = 4 * sin^2(theta)`
+// well-conditioned near `dot(v1, v2) = ±1`, while `0.5 * u.z * (inverseSqrt(dot(u, u)) - v)`
+// replaces the unstable `1 - dot^2` term with a single branchless `inverseSqrt`.
 fn ltc_integrate_edge_z(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
-    let c = 0.5 * cross(v1 - v2, v1 + v2);
-    let s = length(c);
-    if !(s > 1e-7) {
-        return 0.0;
-    }
-    let d = dot(v1, v2);
-    let theta = atan2(s, d);
-    return (c.z / s) * (theta * (0.5 / SCRIM_PI));
+    let u = cross(v1 - v2, v1 + v2);
+    let x = clamp(dot(v1, v2), -1.0, 1.0);
+    let y = abs(x);
+    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let b = 3.4175940 + (4.1616724 + y) * y;
+    let v = a / b;
+    let u2 = dot(u, u);
+    let neg_term = select(0.0, inverseSqrt(max(u2, 4e-14)) - v, u2 > 4e-14);
+    let theta_sintheta = select(neg_term, v, x > 0.0);
+    return (0.5 * u.z) * theta_sintheta;
 }
 
 fn ltc_clip_horizon_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {

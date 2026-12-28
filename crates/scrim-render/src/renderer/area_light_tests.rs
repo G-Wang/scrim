@@ -1137,3 +1137,181 @@ fn ltc_grazing_polished_metal_subdivision_invariance_and_row_smoothness() {
         }
     }
 }
+
+#[test]
+fn ltc_branchless_half_angle_edge_matches_exact_f64_across_full_angle_range() {
+    use scrim_math::dmath;
+    use scrim_math::glam::DVec3;
+
+    // Exact f32 mirror of `ltc_integrate_edge_z` in `shader.wgsl`.
+    let approx_edge_z = |v1: Vec3, v2: Vec3| -> f32 {
+        let u = (v1 - v2).cross(v1 + v2);
+        let x = dmath::clamp(v1.dot(v2), -1.0, 1.0);
+        let y = x.abs();
+        let a = 0.854_398_5_f32 + (0.496_515_5_f32 + 0.014_520_6_f32 * y) * y;
+        let b = 3.417_594_f32 + (4.161_672_4_f32 + y) * y;
+        let v = a / b;
+        let u2 = u.dot(u);
+        let neg_term = if u2 > 4e-14 {
+            1.0_f32 / dmath::max(u2, 4e-14).sqrt() - v
+        } else {
+            0.0
+        };
+        let theta_sintheta = if x > 0.0 { v } else { neg_term };
+        (0.5 * u.z) * theta_sintheta
+    };
+
+    let exact_edge_z = |v1: Vec3, v2: Vec3| -> f64 {
+        let a = DVec3::new(f64::from(v1.x), f64::from(v1.y), f64::from(v1.z));
+        let b = DVec3::new(f64::from(v2.x), f64::from(v2.y), f64::from(v2.z));
+        let c = a.cross(b);
+        let s = c.length();
+        if !s.is_finite() || s <= 1e-7 {
+            return 0.0;
+        }
+        let theta = f64::from(dmath::atan2(s as f32, a.dot(b) as f32));
+        (c.z / s) * (theta / core::f64::consts::TAU)
+    };
+
+    // Sweep parallel (0), mid, near-antiparallel (pi - 1e-6 .. pi - 1e-2), and exact antiparallel (pi)
+    // across both positive and negative `sin_t` (`u.z >= 0` and `u.z < 0`) so even `eps = 1e-6`
+    // stays exact in f32 without f32 PI cancellation.
+    let mut cos_sin_pairs: Vec<(f64, f64)> = vec![(0.0, 1.0), (0.0, -1.0)];
+    for i in 0..=360 {
+        let theta = core::f32::consts::PI * (i as f32) / 360.0;
+        let (s, c) = dmath::sin_cos(theta);
+        cos_sin_pairs.push((f64::from(c), f64::from(s)));
+        cos_sin_pairs.push((f64::from(c), -f64::from(s)));
+    }
+    for eps in [1e-6_f64, 5e-6, 1e-5, 5e-5, 1e-4, 1e-3, 1e-2] {
+        let inv = 1.0 / (1.0 + eps * eps).sqrt();
+        cos_sin_pairs.push((inv, eps * inv));
+        cos_sin_pairs.push((inv, -eps * inv));
+        cos_sin_pairs.push((-inv, eps * inv));
+        cos_sin_pairs.push((-inv, -eps * inv));
+    }
+
+    let mut worst_err = 0.0_f64;
+    for &(cos_t, sin_t) in &cos_sin_pairs {
+        // Test tilted plane (non-trivial z normal) and XY-plane (maximal |n_z| = 1).
+        for tilt in [0.0_f32, 0.35, 1.1] {
+            let (st_f32, ct_f32) = dmath::sin_cos(tilt);
+            let ct = f64::from(ct_f32);
+            let st = f64::from(st_f32);
+            let v1 = Vec3::new(ct as f32, 0.0, st as f32).normalize();
+            let v2 = Vec3::new((cos_t * ct) as f32, sin_t as f32, (cos_t * st) as f32).normalize();
+            let got = approx_edge_z(v1, v2);
+            assert!(
+                got.is_finite(),
+                "non-finite edge integral at cos={cos_t}, sin={sin_t}"
+            );
+            let expected = exact_edge_z(v1, v2);
+            let err = (f64::from(got) - expected).abs();
+            if err > worst_err {
+                worst_err = err;
+            }
+        }
+    }
+    assert!(
+        worst_err < 2e-4,
+        "half-angle rational LTC edge max error too large: {worst_err:.6}"
+    );
+
+    // Explicit x == 0.0 continuity and exact parallel/antiparallel degenerate inputs.
+    let v = Vec3::new(0.6, 0.0, 0.8);
+    assert_eq!(approx_edge_z(v, v), 0.0);
+    assert_eq!(approx_edge_z(v, -v), 0.0);
+    let ortho_pos = approx_edge_z(Vec3::X, Vec3::Y);
+    let ortho_neg = approx_edge_z(Vec3::X, -Vec3::Y);
+    assert!(
+        (ortho_pos - 0.25).abs() < 1e-6 && (ortho_neg + 0.25).abs() < 1e-6,
+        "orthogonal x == 0.0 edge integral must be ±0.25: pos={ortho_pos}, neg={ortho_neg}"
+    );
+}
+
+#[test]
+fn ltc_zero_one_six_panel_timing_fixture_stays_deterministic_and_bounded() {
+    // Astro's Issue #170 0/1/6-panel timing fixture (scaled to fast CI resolution 160x90).
+    let make_panels = |count: usize| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 2.0, 4.0),
+                target: Vec3::ZERO,
+                fov_y_deg: 28.0,
+                ..Camera::default()
+            },
+            instances: vec![Instance::new(
+                1,
+                "receiver",
+                Primitive::plane(24.0, 24.0),
+                Vec3::ZERO,
+                Material::matte(0.65, 0.65, 0.65, 0.29),
+            )],
+            ..Frame::default()
+        };
+        f.sun.intensity = 0.0;
+        f.sun.casts_shadow = false;
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f.post_fx.hdr_pipeline = true;
+        f.post_fx.tonemap = crate::ir::TonemapMode::AgX;
+        for i in 0..count {
+            let x = (i as f32 - 0.5 * (count as f32 - 1.0)) * 0.35;
+            f.area_lights.push(AreaLight::new(
+                Vec3::new(x, 0.625, -1.75),
+                [0.84, 0.5625],
+                [1.0; 3],
+                1.0,
+            ));
+        }
+        f
+    };
+
+    let f0 = make_panels(0);
+    let f1 = make_panels(1);
+    let f6 = make_panels(6);
+    assert_eq!(f6.ir_hash().unwrap(), f6.ir_hash().unwrap());
+    assert_ne!(f0.ir_hash().unwrap(), f1.ir_hash().unwrap());
+    assert_ne!(f1.ir_hash().unwrap(), f6.ir_hash().unwrap());
+
+    let mut r = Renderer::new(RenderConfig {
+        width: 160,
+        height: 90,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    })
+    .unwrap();
+    r.set_timing_enabled(true);
+
+    let img0 = r.render(&f0).unwrap();
+    let t0 = r.last_frame_timing().cloned().unwrap();
+    let img1 = r.render(&f1).unwrap();
+    let t1 = r.last_frame_timing().cloned().unwrap();
+    let img6 = r.render(&f6).unwrap();
+    let t6 = r.last_frame_timing().cloned().unwrap();
+    let img6_repeat = r.render(&f6).unwrap();
+
+    for (label, t) in [("0", &t0), ("1", &t1), ("6", &t6)] {
+        assert!(
+            t.cpu.total_wall_ms.is_finite() && t.cpu.total_wall_ms >= 0.0,
+            "panels({label}) CPU wall timing must be finite and non-negative"
+        );
+    }
+    assert_eq!(
+        max_channel_diff(&img6, &img6_repeat),
+        0,
+        "6-panel LTC render must be bit-exact repeatable"
+    );
+
+    let l0 = mean_luma_rect(&img0, 40, 30, 120, 70);
+    let l1 = mean_luma_rect(&img1, 40, 30, 120, 70);
+    let l6 = mean_luma_rect(&img6, 40, 30, 120, 70);
+    assert!(
+        l1 > l0 + 10.0 && l6 > l1 + 10.0,
+        "0/1/6 panels must increase receiver illumination monotonically: l0={l0:.1}, l1={l1:.1}, l6={l6:.1}"
+    );
+}
