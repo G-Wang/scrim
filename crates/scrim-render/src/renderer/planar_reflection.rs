@@ -31,6 +31,20 @@ pub(super) fn reflection_target_dims(
     (w.clamp(1, cap), h.clamp(1, cap))
 }
 
+/// Computes effective mip level count (`1..=1 + MAX_PLANAR_REFLECTION_FILTER_MIPS`) clamped
+/// to the WebGPU mip chain length (`floor(log2(max(width, height))) + 1`) so tiny targets
+/// never exceed valid texture mip bounds.
+pub(super) fn effective_mip_levels(width: u32, height: u32, filter_mips: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    let max_levels = (u32::BITS - max_dim.leading_zeros()).max(1);
+    (1 + filter_mips.min(crate::ir::MAX_PLANAR_REFLECTION_FILTER_MIPS)).min(max_levels)
+}
+
+/// Computes the effective number of generated filter mips below mip 0 (`0..=5`).
+pub(super) fn effective_filter_mips(width: u32, height: u32, filter_mips: u32) -> u32 {
+    effective_mip_levels(width, height, filter_mips).saturating_sub(1)
+}
+
 /// Reflection matrix across the horizontal plane `y = plane_y` (`det = -1`).
 pub(super) fn reflection_matrix(plane_y: f32) -> Mat4 {
     Mat4::from_cols(
@@ -172,16 +186,24 @@ pub(super) fn make_fallback_color_view(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+struct ReflectionTargets {
+    color_tex: wgpu::Texture,
+    /// Full mip-chain view (`0..mip_levels`) bound to `@group(1) @binding(5)` in Pass 1.
+    color_view: wgpu::TextureView,
+    /// Single-mip views (`color_mip_views[m]` covers mip `m` only) used as render attachments
+    /// and mip-chain downsample sources.
+    color_mip_views: Vec<wgpu::TextureView>,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
 fn create_reflection_targets(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-) -> (
-    wgpu::Texture,
-    wgpu::TextureView,
-    wgpu::Texture,
-    wgpu::TextureView,
-) {
+    mip_levels: u32,
+) -> ReflectionTargets {
+    let mip_levels = mip_levels.max(1);
     let size = wgpu::Extent3d {
         width,
         height,
@@ -190,7 +212,7 @@ fn create_reflection_targets(
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scrim-planar-reflection-color"),
         size,
-        mip_level_count: 1,
+        mip_level_count: mip_levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -198,7 +220,22 @@ fn create_reflection_targets(
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("scrim-planar-reflection-color-all-mips"),
+        base_mip_level: 0,
+        mip_level_count: Some(mip_levels),
+        ..wgpu::TextureViewDescriptor::default()
+    });
+    let color_mip_views = (0..mip_levels)
+        .map(|mip| {
+            color_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("scrim-planar-reflection-color-mip"),
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                ..wgpu::TextureViewDescriptor::default()
+            })
+        })
+        .collect();
     let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scrim-planar-reflection-depth"),
         size,
@@ -211,16 +248,170 @@ fn create_reflection_targets(
         texture_binding_view_dimension: None,
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (color_tex, color_view, depth_tex, depth_view)
+    ReflectionTargets {
+        color_tex,
+        color_view,
+        color_mip_views,
+        depth_tex,
+        depth_view,
+    }
 }
 
-/// Lazily initialized GPU targets, mirrored `FrontFace::Cw` pipelines, and staging buffer
-/// for horizontal planar reflections (`Issue #66`).
+/// Lazily initialized 13-tap Jimenez downsample pipeline for opt-in planar reflection filter mips.
+struct PlanarBlurResources {
+    bgl: wgpu::BindGroupLayout,
+    sampler: Option<wgpu::Sampler>,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl PlanarBlurResources {
+    fn new(device: &wgpu::Device, filterable_hdr: bool) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scrim-planar-blur-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../planar_blur.wgsl").into()),
+        });
+        let (bgl, sampler, entry_point) = if filterable_hdr {
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("scrim-planar-blur-linear-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("scrim-planar-blur-linear-sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..wgpu::SamplerDescriptor::default()
+            });
+            (bgl, Some(sampler), "fs_planar_downsample_linear")
+        } else {
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("scrim-planar-blur-load-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+            (bgl, None, "fs_planar_downsample_load")
+        };
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-planar-blur-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scrim-planar-blur-pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_planar_blur"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            bgl,
+            sampler,
+            pipeline,
+        }
+    }
+
+    fn build_mip_bind_groups(
+        &self,
+        device: &wgpu::Device,
+        color_mip_views: &[wgpu::TextureView],
+    ) -> Vec<wgpu::BindGroup> {
+        let mut bgs = Vec::with_capacity(color_mip_views.len().saturating_sub(1));
+        for src_view in color_mip_views
+            .iter()
+            .take(color_mip_views.len().saturating_sub(1))
+        {
+            let bg = if let Some(sampler) = self.sampler.as_ref() {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scrim-planar-blur-src-bg"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                })
+            } else {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scrim-planar-blur-src-bg"),
+                    layout: &self.bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    }],
+                })
+            };
+            bgs.push(bg);
+        }
+        bgs
+    }
+}
+
+/// Lazily initialized GPU targets, mirrored `FrontFace::Cw` pipelines, staging buffer,
+/// and optional roughness-filter mip chain for horizontal planar reflections (`Issue #66`, `#159`).
 pub(super) struct PlanarReflectionState {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) mip_levels: u32,
     _color_tex: wgpu::Texture,
     pub(super) color_view: wgpu::TextureView,
+    pub(super) color_mip_views: Vec<wgpu::TextureView>,
     _depth_tex: wgpu::Texture,
     pub(super) depth_view: wgpu::TextureView,
     /// Two-slot uniform staging buffer (`slot 0 = mirrored camera`, `slot 1 = main camera`).
@@ -229,8 +420,12 @@ pub(super) struct PlanarReflectionState {
     pub(super) opaque_pipeline: wgpu::RenderPipeline,
     pub(super) translucent_pipeline: wgpu::RenderPipeline,
     /// `@group(1)` bind group used during Pass 0r whose `@binding(5)` always points to the
-    /// `1×1` fallback texture to prevent read/write texture hazards while rendering into `color_view`.
+    /// `1×1` fallback texture to prevent read/write texture hazards while rendering into mip 0.
     pub(super) reflection_pass_shadow_bg: wgpu::BindGroup,
+    /// Lazily created blur pipeline when `mip_levels > 1` (`None` when `filter_mips == 0`).
+    blur: Option<PlanarBlurResources>,
+    /// Per-source-mip bind groups (`mip_src_bgs[m]` binds mip `m` to downsample into mip `m + 1`).
+    mip_src_bgs: Vec<wgpu::BindGroup>,
 }
 
 impl PlanarReflectionState {
@@ -244,9 +439,18 @@ impl PlanarReflectionState {
         reflection_pass_shadow_bg: wgpu::BindGroup,
         width: u32,
         height: u32,
+        mip_levels: u32,
+        filterable_hdr: bool,
     ) -> Self {
-        let (_color_tex, color_view, _depth_tex, depth_view) =
-            create_reflection_targets(device, width, height);
+        let mip_levels = mip_levels.max(1);
+        let targets = create_reflection_targets(device, width, height, mip_levels);
+        let (blur, mip_src_bgs) = if mip_levels > 1 {
+            let blur = PlanarBlurResources::new(device, filterable_hdr);
+            let bgs = blur.build_mip_bind_groups(device, &targets.color_mip_views);
+            (Some(blur), bgs)
+        } else {
+            (None, Vec::new())
+        };
 
         let uniform_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-planar-reflection-uniform-staging"),
@@ -408,32 +612,95 @@ impl PlanarReflectionState {
         Self {
             width,
             height,
-            _color_tex,
-            color_view,
-            _depth_tex,
-            depth_view,
+            mip_levels,
+            _color_tex: targets.color_tex,
+            color_view: targets.color_view,
+            color_mip_views: targets.color_mip_views,
+            _depth_tex: targets.depth_tex,
+            depth_view: targets.depth_view,
             uniform_staging_buf,
             sky_pipeline,
             opaque_pipeline,
             translucent_pipeline,
             reflection_pass_shadow_bg,
+            blur,
+            mip_src_bgs,
         }
     }
 
-    /// Resizes reflection color/depth attachments if `(width, height)` changed.
-    /// Returns `true` when targets were recreated (requiring shadow bind group refresh).
-    pub(super) fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
-        if self.width == width && self.height == height {
+    /// Resizes reflection color/depth attachments or rebuilds the mip chain if
+    /// `(width, height, mip_levels)` changed. Returns `true` when targets were
+    /// recreated (requiring shadow bind group refresh).
+    pub(super) fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        filterable_hdr: bool,
+    ) -> bool {
+        let mip_levels = mip_levels.max(1);
+        if self.width == width && self.height == height && self.mip_levels == mip_levels {
             return false;
         }
-        let (color_tex, color_view, depth_tex, depth_view) =
-            create_reflection_targets(device, width, height);
+        let targets = create_reflection_targets(device, width, height, mip_levels);
         self.width = width;
         self.height = height;
-        self._color_tex = color_tex;
-        self.color_view = color_view;
-        self._depth_tex = depth_tex;
-        self.depth_view = depth_view;
+        self.mip_levels = mip_levels;
+        self._color_tex = targets.color_tex;
+        self.color_view = targets.color_view;
+        self.color_mip_views = targets.color_mip_views;
+        self._depth_tex = targets.depth_tex;
+        self.depth_view = targets.depth_view;
+        if mip_levels > 1 {
+            let blur = self
+                .blur
+                .get_or_insert_with(|| PlanarBlurResources::new(device, filterable_hdr));
+            self.mip_src_bgs = blur.build_mip_bind_groups(device, &self.color_mip_views);
+        } else {
+            self.mip_src_bgs.clear();
+        }
         true
+    }
+
+    /// Encodes progressive 13-tap Jimenez downsample passes for mips `1..mip_levels`
+    /// immediately after Pass 0r finishes rendering mip 0. No-op when `mip_levels <= 1`.
+    pub(super) fn encode_filter_mips(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
+        view: usize,
+        label_passes: bool,
+    ) {
+        if self.mip_levels <= 1 {
+            return;
+        }
+        let Some(blur) = self.blur.as_ref() else {
+            return;
+        };
+        for mip in 1..self.mip_levels as usize {
+            let timestamp_writes = gpu_rec
+                .as_mut()
+                .and_then(|t| t.next_pass_writes(format!("planar_reflection_mip_{mip}"), view));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: label_passes.then_some("scrim-planar-reflection-mip-blur"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_mip_views[mip],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&blur.pipeline);
+            pass.set_bind_group(0, &self.mip_src_bgs[mip - 1], &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }

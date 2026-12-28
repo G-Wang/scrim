@@ -663,8 +663,8 @@ fn sample_point_shadow_pcf(
 
 // Manual 4-tap bilinear fetch on non-filterable Rgba16Float planar reflection target
 // (zero extra samplers, WebGPU downlevel_defaults compatible without FLOAT32_FILTERABLE).
-fn sample_planar_reflection(uv: vec2<f32>) -> vec3<f32> {
-    let dims = textureDimensions(planar_reflection_tex, 0);
+fn sample_planar_reflection_mip(uv: vec2<f32>, mip: i32) -> vec3<f32> {
+    let dims = textureDimensions(planar_reflection_tex, mip);
     let max_coord = vec2<i32>(max(i32(dims.x) - 1, 0), max(i32(dims.y) - 1, 0));
     let fcoord = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims) - vec2<f32>(0.5);
     let c0 = vec2<i32>(floor(fcoord));
@@ -673,11 +673,29 @@ fn sample_planar_reflection(uv: vec2<f32>) -> vec3<f32> {
     let p10 = clamp(c0 + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
     let p01 = clamp(c0 + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
     let p11 = clamp(c0 + vec2<i32>(1, 1), vec2<i32>(0), max_coord);
-    let s00 = textureLoad(planar_reflection_tex, p00, 0).rgb;
-    let s10 = textureLoad(planar_reflection_tex, p10, 0).rgb;
-    let s01 = textureLoad(planar_reflection_tex, p01, 0).rgb;
-    let s11 = textureLoad(planar_reflection_tex, p11, 0).rgb;
+    let s00 = textureLoad(planar_reflection_tex, p00, mip).rgb;
+    let s10 = textureLoad(planar_reflection_tex, p10, mip).rgb;
+    let s01 = textureLoad(planar_reflection_tex, p01, mip).rgb;
+    let s11 = textureLoad(planar_reflection_tex, p11, mip).rgb;
     return mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+}
+
+fn sample_planar_reflection(uv: vec2<f32>, roughness: f32) -> vec3<f32> {
+    let levels = textureNumLevels(planar_reflection_tex);
+    if levels <= 1u {
+        return sample_planar_reflection_mip(uv, 0);
+    }
+    let max_mip = i32(levels - 1u);
+    let r_norm = clamp((roughness - 0.04) / 0.96, 0.0, 1.0);
+    let lod = r_norm * sqrt(r_norm) * f32(max_mip);
+    let mip0 = clamp(i32(floor(lod)), 0, max_mip);
+    let t = clamp(lod - f32(mip0), 0.0, 1.0);
+    let c0 = sample_planar_reflection_mip(uv, mip0);
+    if t <= 1e-4 || mip0 >= max_mip {
+        return c0;
+    }
+    let c1 = sample_planar_reflection_mip(uv, mip0 + 1);
+    return mix(c0, c1, t);
 }
 
 // ---------- Opt-in Unrolled Horizon-Clipped LTC Rectangular Area Lights (Issue #114) ----------
@@ -1373,7 +1391,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let dn = n - vec3<f32>(0.0, plane_side, 0.0);
             let uv_perturb = vec2<f32>(dot(dn, cam_r), -dot(dn, cam_u)) * frame.refl_params.w;
             let refl_uv = clamp(base_uv + uv_perturb, vec2<f32>(0.0), vec2<f32>(1.0));
-            let planar_rgb = sanitize_hdr(sample_planar_reflection(refl_uv));
+            let planar_rgb = sanitize_hdr(sample_planar_reflection(refl_uv, roughness));
 
             let refl_tint = mix(vec3<f32>(1.0), albedo, metallic);
             let g1 = clamp(1.0 - n_dot_v, 0.0, 1.0);

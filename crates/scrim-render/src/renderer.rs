@@ -191,6 +191,9 @@ pub struct FrameRenderingTelemetry {
     /// Height in pixels of the planar reflection target (`0` when inactive).
     #[serde(default)]
     pub planar_reflection_height: u32,
+    /// Number of roughness-filtered downsample mip levels generated below mip 0 (`0` when disabled or inactive).
+    #[serde(default)]
+    pub planar_reflection_filter_mips: u32,
     /// Human-readable reason planar reflections fell back to inactive, or `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planar_reflection_fallback_reason: Option<String>,
@@ -2329,8 +2332,16 @@ impl Renderer {
                 refl_cfg.resolution_scale,
                 max_tex,
             );
+            let refl_mip_levels =
+                planar_reflection::effective_mip_levels(refl_w, refl_h, refl_cfg.filter_mips);
             if let Some(refl) = self.planar_reflection.as_mut() {
-                if refl.ensure_size(&self.device, refl_w, refl_h) {
+                if refl.ensure_size(
+                    &self.device,
+                    refl_w,
+                    refl_h,
+                    refl_mip_levels,
+                    self.hdr_caps.filterable_hdr,
+                ) {
                     need_shadow_bg_rebuild = true;
                 }
             } else {
@@ -2359,6 +2370,8 @@ impl Renderer {
                     refl_shadow_bg,
                     refl_w,
                     refl_h,
+                    refl_mip_levels,
+                    self.hdr_caps.filterable_hdr,
                 ));
                 need_shadow_bg_rebuild = true;
             }
@@ -2726,7 +2739,7 @@ impl Renderer {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: self.label_passes.then_some("scrim-planar-reflection-pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &refl.color_view,
+                            view: &refl.color_mip_views[0],
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -2770,6 +2783,7 @@ impl Renderer {
                     );
                     view_refl_draws += ro + rt;
                 }
+                refl.encode_filter_mips(&mut encoder, &mut gpu_rec, view, self.label_passes);
                 // Restore main camera uniforms before Pass 1.
                 encoder.copy_buffer_to_buffer(
                     &refl.uniform_staging_buf,
@@ -4514,11 +4528,12 @@ fn compute_frame_rendering_telemetry(
         planar_reflection_active,
         planar_reflection_width,
         planar_reflection_height,
+        planar_reflection_filter_mips,
         planar_reflection_fallback_reason,
     ) = match frame.planar_reflection {
-        None => (false, 0, 0, None),
-        Some(_) if !hdr_caps.supported => (false, 0, 0, Some(hdr_caps.reason.to_string())),
-        Some(_) if !has_refl_receiver => (false, 0, 0, None),
+        None => (false, 0, 0, 0, None),
+        Some(_) if !hdr_caps.supported => (false, 0, 0, 0, Some(hdr_caps.reason.to_string())),
+        Some(_) if !has_refl_receiver => (false, 0, 0, 0, None),
         Some(refl_cfg) => {
             let main_vp = frame.camera.view_projection(view_width, view_height);
             match planar_reflection::validate_mirrored_camera(
@@ -4526,7 +4541,7 @@ fn compute_frame_rendering_telemetry(
                 refl_cfg.plane_y,
                 main_vp,
             ) {
-                Err(reason) => (false, 0, 0, Some(reason.to_string())),
+                Err(reason) => (false, 0, 0, 0, Some(reason.to_string())),
                 Ok(_) => {
                     let (rw, rh) = planar_reflection::reflection_target_dims(
                         view_width,
@@ -4534,7 +4549,9 @@ fn compute_frame_rendering_telemetry(
                         refl_cfg.resolution_scale,
                         max_texture_dimension_2d,
                     );
-                    (true, rw, rh, None)
+                    let mips =
+                        planar_reflection::effective_filter_mips(rw, rh, refl_cfg.filter_mips);
+                    (true, rw, rh, mips, None)
                 }
             }
         }
@@ -4587,6 +4604,7 @@ fn compute_frame_rendering_telemetry(
         planar_reflection_active,
         planar_reflection_width,
         planar_reflection_height,
+        planar_reflection_filter_mips,
         planar_reflection_fallback_reason,
         local_fog_volumes,
         sun_shaft_steps,

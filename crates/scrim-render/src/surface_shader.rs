@@ -634,6 +634,7 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "perturb_normal",
     "sample_shadow_pcf",
     "sample_point_shadow_pcf",
+    "sample_planar_reflection_mip",
     "sample_planar_reflection",
     "duff_tangent_x",
     "ltc_safe_unit",

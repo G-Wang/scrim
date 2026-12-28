@@ -3096,6 +3096,10 @@ impl OccludedHighlightConfig {
     }
 }
 
+/// Maximum number of roughness-filtered downsample mip levels generated below mip 0
+/// for opt-in horizontal planar reflections (`Issue #159`).
+pub const MAX_PLANAR_REFLECTION_FILTER_MIPS: u32 = 5;
+
 const fn default_planar_reflection_resolution_scale() -> f32 {
     0.5
 }
@@ -3108,6 +3112,10 @@ const fn default_planar_reflection_distortion_scale() -> f32 {
     0.04
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Opt-in horizontal planar reflection configuration (`y = plane_y`) rendered
 /// through the shared renderer across `render()`, `render_to_view()`, and
 /// `MultiviewCapture`.
@@ -3115,7 +3123,10 @@ const fn default_planar_reflection_distortion_scale() -> f32 {
 /// Reflects true off-camera geometry above (or below) the plane using a lazily
 /// allocated `Rgba16Float` reflection buffer without MRT or raised WebGPU limits.
 /// Surface ripples and wetness contrast remain caller-authored via existing PBR
-/// `normal_texture`, `roughness`, and `elapsed_s`-driven `uv_offset`.
+/// `normal_texture`, `roughness`, `SurfaceShader`, and `elapsed_s`-driven `uv_offset`.
+/// Setting `filter_mips > 0` generates an opt-in roughness-filtered mip chain (`1..=5`
+/// downsample levels) so smooth puddles remain sharp while rougher damp stone softens
+/// continuously across a single receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanarReflectionConfig {
@@ -3132,6 +3143,11 @@ pub struct PlanarReflectionConfig {
     /// (default `0.04`).
     #[serde(default = "default_planar_reflection_distortion_scale")]
     pub distortion_scale: f32,
+    /// Opt-in number of filtered downsample mip levels generated below mip 0 in
+    /// `0..=MAX_PLANAR_REFLECTION_FILTER_MIPS` (`0..=5`; default `0` preserves single-mip sharp sampling
+    /// with zero extra memory or blur passes).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub filter_mips: u32,
 }
 
 impl Default for PlanarReflectionConfig {
@@ -3142,7 +3158,7 @@ impl Default for PlanarReflectionConfig {
 
 impl PlanarReflectionConfig {
     /// Creates a horizontal planar reflection plane at `y = plane_y` with default settings
-    /// (`resolution_scale = 0.5`, `clip_bias = 0.02`, `distortion_scale = 0.04`).
+    /// (`resolution_scale = 0.5`, `clip_bias = 0.02`, `distortion_scale = 0.04`, `filter_mips = 0`).
     #[must_use]
     pub const fn new(plane_y: f32) -> Self {
         Self {
@@ -3150,6 +3166,7 @@ impl PlanarReflectionConfig {
             resolution_scale: default_planar_reflection_resolution_scale(),
             clip_bias: default_planar_reflection_clip_bias(),
             distortion_scale: default_planar_reflection_distortion_scale(),
+            filter_mips: 0,
         }
     }
 
@@ -3171,6 +3188,14 @@ impl PlanarReflectionConfig {
     #[must_use]
     pub const fn with_distortion_scale(mut self, scale: f32) -> Self {
         self.distortion_scale = scale;
+        self
+    }
+
+    /// Sets the number of opt-in roughness-filtered downsample mip levels
+    /// (`0..=MAX_PLANAR_REFLECTION_FILTER_MIPS`, default `0`).
+    #[must_use]
+    pub const fn with_filter_mips(mut self, mips: u32) -> Self {
+        self.filter_mips = mips;
         self
     }
 
@@ -3198,6 +3223,12 @@ impl PlanarReflectionConfig {
             return Err(render_err(format!(
                 "frame.planar_reflection.distortion_scale = {} must be finite in [0.0, 0.5]",
                 self.distortion_scale
+            )));
+        }
+        if self.filter_mips > MAX_PLANAR_REFLECTION_FILTER_MIPS {
+            return Err(render_err(format!(
+                "frame.planar_reflection.filter_mips = {} exceeds MAX_PLANAR_REFLECTION_FILTER_MIPS ({MAX_PLANAR_REFLECTION_FILTER_MIPS})",
+                self.filter_mips
             )));
         }
         Ok(())
@@ -4722,6 +4753,12 @@ impl Frame {
             for inst in instances {
                 h.write_f32(inst.material.reflection_strength);
             }
+        }
+        if let Some(refl) = self.planar_reflection
+            && refl.filter_mips > 0
+        {
+            h.write_str("scrim-render-ir-planar-reflection-filter-v1");
+            h.write_u32(refl.filter_mips);
         }
 
         // Gated Issue #67 HDR local fog volumes + sun shafts block (preserves all 29 prior golden digests).

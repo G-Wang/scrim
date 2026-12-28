@@ -1197,3 +1197,370 @@ fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
         "receiver with unknown world bounds must conservatively run Pass 0r"
     );
 }
+
+/// Computes the median 10%-to-90% horizontal transition width (in pixels) across rows `y0..=y1`
+/// over columns `x0..=x1`, matching Issue #159's contrast-span metric.
+fn median_row_edge_width_10_90(img: &RenderedImage, x0: u32, x1: u32, y0: u32, y1: u32) -> u32 {
+    let mut widths = Vec::new();
+    for y in y0..=y1 {
+        let mut row = Vec::with_capacity((x1 - x0 + 1) as usize);
+        for x in x0..=x1 {
+            row.push(img.pixel(x, y).unwrap()[0]);
+        }
+        let min_v = *row.iter().min().unwrap_or(&0);
+        let max_v = *row.iter().max().unwrap_or(&0);
+        let contrast = f64::from(max_v.saturating_sub(min_v));
+        if contrast < 16.0 {
+            continue;
+        }
+        let lo = f64::from(min_v) + 0.10 * contrast;
+        let hi = f64::from(min_v) + 0.90 * contrast;
+        let first_lo = row.iter().position(|&v| f64::from(v) >= lo);
+        let first_hi = row.iter().position(|&v| f64::from(v) >= hi);
+        if let (Some(a), Some(b)) = (first_lo, first_hi) {
+            widths.push(b.abs_diff(a) as u32);
+        }
+    }
+    assert!(
+        !widths.is_empty(),
+        "expected visible reflection edge contrast across rows {y0}..={y1}"
+    );
+    widths.sort_unstable();
+    widths[widths.len() / 2]
+}
+
+fn issue_159_floor_frame(
+    floor_roughness: f32,
+    filter_mips: u32,
+    surface_shader_key: Option<u64>,
+) -> Frame {
+    let mut floor_mat = Material {
+        albedo: [0.88, 0.88, 0.88, 1.0],
+        metallic: 1.0,
+        roughness: floor_roughness,
+        reflection_strength: 1.0,
+        ..Material::default()
+    };
+    floor_mat.surface_shader = surface_shader_key;
+
+    let panel_mat = Material {
+        emissive: [2.0, 2.0, 2.0],
+        ..Material::default()
+    };
+
+    Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 1.6, 4.0),
+            target: Vec3::new(0.0, 0.8, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 51.0,
+            near: 0.02,
+            far: 100.0,
+        },
+        environment: Environment {
+            sky_top: [0.0; 3],
+            sky_horizon: [0.0; 3],
+            ground_color: [0.0; 3],
+            ambient_intensity: 0.0,
+            fog_density: 0.0,
+            ..Environment::default()
+        },
+        sun: DirectionalLight {
+            intensity: 0.0,
+            casts_shadow: false,
+            ..DirectionalLight::default()
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: crate::ir::TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        planar_reflection: Some(
+            PlanarReflectionConfig::new(0.0)
+                .with_resolution_scale(1.0)
+                .with_clip_bias(0.01)
+                .with_distortion_scale(0.0)
+                .with_filter_mips(filter_mips),
+        ),
+        instances: vec![
+            Instance::new(
+                1,
+                "floor",
+                Primitive::cube(7.0, 0.05, 6.0),
+                Vec3::new(0.0, -0.05, 0.0),
+                floor_mat,
+            ),
+            Instance::new(
+                2,
+                "window",
+                Primitive::cube(0.63, 0.52, 0.025),
+                Vec3::new(0.85, 0.96, -0.25),
+                panel_mat,
+            ),
+        ],
+        ..Frame::default()
+    }
+}
+
+#[test]
+fn planar_reflection_filter_mips_ir_validation_hash_and_mip_clamping() {
+    let default_cfg = PlanarReflectionConfig::default();
+    assert_eq!(default_cfg.filter_mips, 0);
+    // Default `filter_mips = 0` must be omitted from JSON for wire backward compatibility.
+    let json_default = serde_json::to_string(&default_cfg).unwrap();
+    assert!(
+        !json_default.contains("filter_mips"),
+        "filter_mips=0 should be omitted from JSON: {json_default}"
+    );
+    for mips in 0..=crate::ir::MAX_PLANAR_REFLECTION_FILTER_MIPS {
+        let cfg = PlanarReflectionConfig::new(0.0).with_filter_mips(mips);
+        cfg.validate().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: PlanarReflectionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cfg);
+    }
+    let bad = PlanarReflectionConfig::new(0.0)
+        .with_filter_mips(crate::ir::MAX_PLANAR_REFLECTION_FILTER_MIPS + 1);
+    assert_eq!(bad.validate().unwrap_err().code, "E-RENDER");
+
+    // Gated ir_hash: filter_mips == 0 matches legacy hash; filter_mips > 0 perturbs distinctly.
+    let mut base = Frame::default();
+    base.instances.push(Instance::new(
+        1,
+        "floor",
+        Primitive::plane(4.0, 4.0),
+        Vec3::ZERO,
+        Material::default().with_reflection_strength(1.0),
+    ));
+    base.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+    let h0 = base.ir_hash().unwrap();
+    let mut with_3 = base.clone();
+    with_3.planar_reflection = Some(PlanarReflectionConfig::new(0.0).with_filter_mips(3));
+    let h3 = with_3.ir_hash().unwrap();
+    let mut with_5 = base.clone();
+    with_5.planar_reflection = Some(PlanarReflectionConfig::new(0.0).with_filter_mips(5));
+    let h5 = with_5.ir_hash().unwrap();
+    assert_ne!(h0, h3);
+    assert_ne!(h3, h5);
+    assert_ne!(h0, h5);
+
+    // Mip clamping for tiny targets prevents WebGPU mip_level_count overflow.
+    assert_eq!(planar_reflection::effective_mip_levels(640, 360, 0), 1);
+    assert_eq!(planar_reflection::effective_mip_levels(640, 360, 5), 6);
+    assert_eq!(planar_reflection::effective_mip_levels(4, 4, 5), 3);
+    assert_eq!(planar_reflection::effective_mip_levels(1, 1, 5), 1);
+    assert_eq!(planar_reflection::effective_filter_mips(4, 4, 5), 2);
+}
+
+#[test]
+fn planar_reflection_roughness_filter_mips_soften_edges_preserve_uniform_and_surface_shader() {
+    let cfg = RenderConfig {
+        width: 320,
+        height: 180,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    };
+    let mut renderer = Renderer::new_with_gpu_timestamps(cfg).unwrap();
+    renderer.set_timing_enabled(true);
+
+    // 1. Default `filter_mips = 0` preserves sharp single-mip behavior and records zero mip passes.
+    let sharp_legacy_frame = issue_159_floor_frame(0.83, 0, None);
+    let sharp_legacy_img = renderer.render(&sharp_legacy_frame).unwrap();
+    let tele_off = renderer.frame_rendering_telemetry(&sharp_legacy_frame);
+    assert!(tele_off.planar_reflection_active);
+    assert_eq!(tele_off.planar_reflection_filter_mips, 0);
+    let legacy_width = median_row_edge_width_10_90(&sharp_legacy_img, 150, 247, 143, 164);
+    assert!(
+        legacy_width <= 1,
+        "filter_mips=0 must preserve legacy sharp edge, got width={legacy_width}"
+    );
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        assert!(
+            !timing
+                .gpu
+                .passes
+                .iter()
+                .any(|p| p.pass_name.starts_with("planar_reflection_mip_")),
+            "filter_mips=0 must not execute mip blur passes: {:?}",
+            timing.gpu.passes
+        );
+    }
+
+    // 2. Sharp endpoint (`roughness = 0.04`) with `filter_mips = 5` matches `filter_mips = 0` bit-for-bit.
+    let endpoint_0 = renderer
+        .render(&issue_159_floor_frame(0.04, 0, None))
+        .unwrap();
+    let endpoint_5 = renderer
+        .render(&issue_159_floor_frame(0.04, 5, None))
+        .unwrap();
+    assert_eq!(
+        endpoint_0.rgba(),
+        endpoint_5.rgba(),
+        "roughness=0.04 sharp endpoint must sample exact mip 0 with zero softening"
+    );
+
+    // 3. Monotonic edge softening across Astro's roughness ladder with `filter_mips = 5`.
+    let r_0065_frame = issue_159_floor_frame(0.065, 5, None);
+    let tele_on = renderer.frame_rendering_telemetry(&r_0065_frame);
+    assert_eq!(tele_on.planar_reflection_filter_mips, 5);
+    let img_0065 = renderer.render(&r_0065_frame).unwrap();
+    if renderer.gpu_timestamps_supported() {
+        let timing = renderer.last_frame_timing().unwrap();
+        let mip_passes: Vec<&str> = timing
+            .gpu
+            .passes
+            .iter()
+            .filter(|p| p.pass_name.starts_with("planar_reflection_mip_"))
+            .map(|p| p.pass_name.as_str())
+            .collect();
+        assert_eq!(
+            mip_passes,
+            vec![
+                "planar_reflection_mip_1",
+                "planar_reflection_mip_2",
+                "planar_reflection_mip_3",
+                "planar_reflection_mip_4",
+                "planar_reflection_mip_5",
+            ],
+            "filter_mips=5 must report per-mip GPU timestamp spans"
+        );
+    }
+    let img_0325 = renderer
+        .render(&issue_159_floor_frame(0.325, 5, None))
+        .unwrap();
+    let img_065 = renderer
+        .render(&issue_159_floor_frame(0.65, 5, None))
+        .unwrap();
+    let img_083 = renderer
+        .render(&issue_159_floor_frame(0.83, 5, None))
+        .unwrap();
+
+    let w_0065 = median_row_edge_width_10_90(&img_0065, 150, 247, 143, 164);
+    let w_0325 = median_row_edge_width_10_90(&img_0325, 150, 247, 143, 164);
+    let w_065 = median_row_edge_width_10_90(&img_065, 150, 247, 143, 164);
+    let w_083 = median_row_edge_width_10_90(&img_083, 150, 247, 143, 164);
+    assert!(
+        w_0065 <= 1,
+        "wet puddle roughness=0.065 should remain sharp, got width={w_0065}"
+    );
+    assert!(
+        w_0325 >= w_0065 && w_065 > w_0065 + 2 && w_083 > w_065 && w_083 >= 6,
+        "expected monotonic roughness softening across 0.065/0.325/0.65/0.83: widths=({w_0065}, {w_0325}, {w_065}, {w_083})"
+    );
+
+    // 4. Spatially varying SurfaceShader (`eval_surface`) on ONE receiver:
+    //    the reflected window spans floor world_pos.z in ~[0.67, 1.79], so splitting at z = 1.25
+    //    puts the upper half in a smooth wet puddle (roughness 0.05) and the lower half on
+    //    rough damp flagstone (roughness 0.82).
+    let mut split_frame = issue_159_floor_frame(0.5, 5, Some(77));
+    split_frame.surface_shaders.insert(
+        77,
+        crate::SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+             var out = surface_output_from_input(in);\n\
+             out.roughness = select(0.05, 0.82, in.world_pos.z >= 1.25);\n\
+             return out;\n\
+             }",
+        )
+        .unwrap(),
+    );
+    let split_img = renderer.render(&split_frame).unwrap();
+    let wet_edge = median_row_edge_width_10_90(&split_img, 150, 247, 134, 142);
+    let rough_edge = median_row_edge_width_10_90(&split_img, 150, 247, 158, 166);
+    assert!(
+        wet_edge <= 1 && rough_edge >= wet_edge + 5,
+        "single SurfaceShader receiver must stay crisp on wet side and soften on rough side: wet={wet_edge}, rough={rough_edge}"
+    );
+
+    // 5. Uniform-patch brightness conservation & zero viewport-edge color bleed:
+    //    Uniform bright sky above the mirror plane must produce identical brightness across
+    //    interior and viewport border pixels between filter_mips=0 and filter_mips=5.
+    let mut uniform_base = issue_159_floor_frame(0.80, 0, None);
+    uniform_base.instances.retain(|i| i.id == 1);
+    uniform_base.environment.sky_top = [1.2, 0.9, 0.6];
+    uniform_base.environment.sky_horizon = [1.2, 0.9, 0.6];
+    uniform_base.environment.ground_color = [1.2, 0.9, 0.6];
+    let uniform_0 = renderer.render(&uniform_base).unwrap();
+    let mut uniform_filtered = uniform_base.clone();
+    uniform_filtered.planar_reflection =
+        Some(uniform_base.planar_reflection.unwrap().with_filter_mips(5));
+    let uniform_5 = renderer.render(&uniform_filtered).unwrap();
+    let center_0 = mean_rgb(&uniform_0, 120, 130, 200, 170);
+    let center_5 = mean_rgb(&uniform_5, 120, 130, 200, 170);
+    let edge_0 = mean_rgb(&uniform_0, 0, 130, 12, 170);
+    let edge_5 = mean_rgb(&uniform_5, 0, 130, 12, 170);
+    for ch in 0..3 {
+        assert!(
+            (center_0[ch] - center_5[ch]).abs() <= 2.0,
+            "uniform interior brightness drifted on ch {ch}: off={center_0:?}, on={center_5:?}"
+        );
+        assert!(
+            (edge_0[ch] - edge_5[ch]).abs() <= 2.0,
+            "viewport-edge brightness bled on ch {ch}: off={edge_0:?}, on={edge_5:?}"
+        );
+    }
+
+    // 6. Reused-renderer resize at constant `filter_mips = 5` (`320x180 -> 160x90`) rebuilds
+    //    per-mip bind groups cleanly, and switching `filter_mips` 5 -> 0 restores legacy output.
+    let mut half_res_frame = issue_159_floor_frame(0.83, 5, None);
+    half_res_frame.planar_reflection = Some(
+        half_res_frame
+            .planar_reflection
+            .unwrap()
+            .with_resolution_scale(0.5),
+    );
+    let half_res_img = renderer.render(&half_res_frame).unwrap();
+    let half_res_width = median_row_edge_width_10_90(&half_res_img, 150, 247, 143, 164);
+    assert!(
+        half_res_width >= 6,
+        "resized filter_mips=5 target must keep rough reflection softened, got width={half_res_width}"
+    );
+    let back_to_0 = renderer.render(&sharp_legacy_frame).unwrap();
+    assert_eq!(
+        back_to_0.rgba(),
+        sharp_legacy_img.rgba(),
+        "switching filter_mips 5 -> 0 on a reused renderer must restore bit-exact single-mip output"
+    );
+
+    // 7. Tiny target mip clamping (`4x4` reflection target with `filter_mips=5`) renders cleanly
+    //    without WebGPU mip_level_count panic, and non-filterable `textureLoad` blur path
+    //    (`filterable_hdr = false`) executes identically on the GPU device.
+    let mut tiny_renderer = test_renderer(16, 16);
+    let mut tiny_frame = issue_159_floor_frame(0.75, 5, None);
+    tiny_frame.planar_reflection = Some(
+        PlanarReflectionConfig::new(0.0)
+            .with_resolution_scale(0.25)
+            .with_filter_mips(5),
+    );
+    let _ = tiny_renderer.render(&tiny_frame).unwrap();
+    assert_eq!(
+        tiny_renderer
+            .frame_rendering_telemetry(&tiny_frame)
+            .planar_reflection_filter_mips,
+        2
+    );
+
+    // Directly exercise the non-filterable `fs_planar_downsample_load` pipeline on the same GPU
+    // device so strict downlevel WebGPU coverage is verified in CI.
+    let mut load_renderer = test_renderer(320, 180);
+    load_renderer.hdr_caps.filterable_hdr = false;
+    let img_load_083 = load_renderer
+        .render(&issue_159_floor_frame(0.83, 5, None))
+        .unwrap();
+    let max_diff_load = img_083
+        .rgba()
+        .iter()
+        .zip(img_load_083.rgba().iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_load <= 2,
+        "non-filterable textureLoad mip blur must match hardware linear mip blur within 2 levels, got {max_diff_load}"
+    );
+}
