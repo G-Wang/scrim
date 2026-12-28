@@ -13,6 +13,23 @@
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
+## Showcase
+
+**Dexterity** · Watch the thumb return the coin beneath the fingers. The two views show the same roll. The pen pass uses the same five-finger rig.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/knuckle-roll.jpg">
+    <img src="docs/showcase/knuckle-roll.gif" width="480" alt="Synchronized views of a coin rolling across four knuckles and returning on the thumb beneath the palm">
+  </picture>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/pen-pass.jpg">
+    <img src="docs/showcase/pen-pass.gif" width="288" alt="A teal pen passes between adjacent fingers and back again">
+  </picture>
+</p>
+
+Scrim poses, skins and renders the hand. The external study supplies the hand model, motion and prop physics. [How it works and what you can run](docs/SHOWCASE.md#dexterity)
+
 ## Why Scrim?
 
 Most game engines optimize for GUI editors, visual node graphs, and manual playtesting. Coding agents work best with the opposite:
