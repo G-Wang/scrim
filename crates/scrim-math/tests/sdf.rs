@@ -705,3 +705,295 @@ fn offset_query_follows_rotations_and_validates_both_operands() {
     assert!(sdf.query_with_offset(p, [f64::INFINITY; 3]).is_err());
     assert!(sdf.query_with_offset([f64::MAX; 3], [f64::MAX; 3]).is_err());
 }
+
+fn check_fd_differential(node: &SdfNode, p: [f64; 3], label: &str) {
+    let diff = node
+        .query_differential(p)
+        .unwrap_or_else(|e| panic!("{label}: query_differential failed: {e}"));
+    let (q_h, h_from_q) = node
+        .query_with_hessian(p)
+        .unwrap_or_else(|e| panic!("{label}: query_with_hessian failed: {e}"));
+    assert_eq!(diff.value, q_h.signed_distance, "{label}: value parity");
+    assert_eq!(diff.hessian, h_from_q, "{label}: hessian parity");
+
+    let eps = 1e-6_f64;
+    for axis in 0..3 {
+        let mut p_plus = p;
+        let mut p_minus = p;
+        p_plus[axis] += eps;
+        p_minus[axis] -= eps;
+        let dp = node.query_differential(p_plus).unwrap();
+        let dm = node.query_differential(p_minus).unwrap();
+
+        let fd_g = (dp.value - dm.value) / (2.0 * eps);
+        assert!(
+            (diff.gradient[axis] - fd_g).abs() < 1e-7,
+            "{label}: grad[{axis}] analytic={} vs fd={}",
+            diff.gradient[axis],
+            fd_g
+        );
+
+        for row in 0..3 {
+            let fd_h = (dp.gradient[row] - dm.gradient[row]) / (2.0 * eps);
+            assert!(
+                (diff.hessian[row][axis] - fd_h).abs() < 1e-5,
+                "{label}: H[{row}][{axis}] analytic={} vs fd={}",
+                diff.hessian[row][axis],
+                fd_h
+            );
+        }
+    }
+    // Symmetry check.
+    for r in 0..3 {
+        for c in (r + 1)..3 {
+            assert_eq!(
+                diff.hessian[r][c], diff.hessian[c][r],
+                "{label}: Hessian asymmetry at ({r}, {c})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cubic_smin_scalar_properties_continuity_and_validation() {
+    use scrim_math::sdf::{smin_cubic_f64, smin_cubic_with_derivs_f64};
+
+    let k = 0.4_f64;
+    // Symmetry & exact center value at a == b.
+    let (v0, a0, d20) = smin_cubic_with_derivs_f64(1.0, 1.0, k).unwrap();
+    assert!((v0 - (1.0 - k / 6.0)).abs() < 1e-15);
+    assert_eq!(a0, 0.5);
+    assert!((d20 - (-1.0 / k)).abs() < 1e-15);
+    assert_eq!(smin_cubic_f64(1.0, 1.0, k).unwrap(), v0);
+
+    for &(a, b) in &[
+        (0.5, 0.7),
+        (1.2, 0.9),
+        (-0.3, -0.3 + 0.399),
+        (0.0, 0.4),
+        (0.0, 0.8),
+    ] {
+        let (v_ab, al_ab, d2_ab) = smin_cubic_with_derivs_f64(a, b, k).unwrap();
+        let (v_ba, al_ba, d2_ba) = smin_cubic_with_derivs_f64(b, a, k).unwrap();
+        assert!((v_ab - v_ba).abs() < 1e-15, "symmetry ({a}, {b})");
+        assert!((al_ab + al_ba - 1.0).abs() < 1e-15, "partition of unity");
+        assert!((d2_ab - d2_ba).abs() < 1e-15, "second deriv symmetry");
+    }
+
+    // C^2 continuity across BOTH a == b and |a - b| == k.
+    let eps = 1e-7_f64;
+    let (_, al_l, d2_l) = smin_cubic_with_derivs_f64(1.0 - eps, 1.0, k).unwrap();
+    let (_, al_r, d2_r) = smin_cubic_with_derivs_f64(1.0 + eps, 1.0, k).unwrap();
+    assert!((al_l - al_r).abs() < 1e-6);
+    assert!((d2_l - d2_r).abs() < 1e-5);
+
+    let (v_in, al_in, d2_in) = smin_cubic_with_derivs_f64(0.0, k - eps, k).unwrap();
+    let (v_out, al_out, d2_out) = smin_cubic_with_derivs_f64(0.0, k + eps, k).unwrap();
+    assert!((v_in - v_out).abs() < 1e-12);
+    assert!((al_in - al_out).abs() < 1e-10);
+    assert!((d2_in - d2_out).abs() < 1e-5);
+
+    // Extreme values & overflow safety.
+    assert_eq!(smin_cubic_f64(1e308, -1e308, 1.0).unwrap(), -1e308);
+    assert_eq!(smin_cubic_f64(-1e308, 1e308, 1.0).unwrap(), -1e308);
+    assert!(smin_cubic_f64(0.0, 0.0, 1e300).unwrap().is_finite());
+
+    // Invalid parameters fail loudly.
+    assert!(smin_cubic_f64(0.0, 0.0, 0.0).is_err());
+    assert!(smin_cubic_f64(0.0, 0.0, -0.1).is_err());
+    assert!(smin_cubic_f64(0.0, 0.0, f64::NAN).is_err());
+    assert!(smin_cubic_f64(0.0, 0.0, f64::INFINITY).is_err());
+    assert!(smin_cubic_f64(f64::NAN, 0.0, 0.1).is_err());
+    assert!(smin_cubic_f64(0.0, f64::NEG_INFINITY, 0.1).is_err());
+}
+
+#[test]
+fn smooth_union_and_subtract_match_central_fd_gradient_hessian_and_c2_continuity() {
+    let s1 = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.5 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [-0.45, 0.0, 0.0],
+    };
+    let s2 = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.45 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.45, 0.1, -0.05],
+    };
+    let s3 = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Capsule {
+            a: [0.0, -0.3, 0.0],
+            b: [0.0, 0.3, 0.0],
+            radius: 0.25,
+        })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.0, 0.55, 0.15],
+    };
+
+    // 1. Pairwise SmoothUnion across inside-band, seam (a ≈ b), boundary (|a - b| ≈ k), and outside-band.
+    let smooth_u2 = SdfNode::SmoothUnion {
+        k: 0.35,
+        children: vec![s1.clone(), s2.clone()],
+    };
+    for &(pt, lbl) in &[
+        ([0.0, 0.45, 0.2], "u2 blend band"),
+        ([-0.02, 0.35, 0.15], "u2 near equal seam"),
+        ([0.15, 0.25, -0.2], "u2 asymmetric blend"),
+        ([-1.5, 0.2, 0.1], "u2 outside band left"),
+        ([1.6, -0.1, 0.05], "u2 outside band right"),
+    ] {
+        check_fd_differential(&smooth_u2, pt, lbl);
+    }
+
+    // 2. 3-child SmoothUnion + SmoothSubtract + outer rotated Transform (tests nested unnormalized grad chain rule!).
+    let smooth_u3 = SdfNode::SmoothUnion {
+        k: 0.30,
+        children: vec![s1.clone(), s2.clone(), s3.clone()],
+    };
+    let cutter = SdfNode::Transform {
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.32 })),
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.1, 0.25, 0.35],
+    };
+    let carved = SdfNode::SmoothSubtract {
+        k: 0.25,
+        base: Box::new(smooth_u3),
+        subtract: Box::new(cutter),
+    };
+    let inv_s2 = core::f64::consts::FRAC_1_SQRT_2;
+    let transformed = SdfNode::Transform {
+        child: Box::new(carved),
+        rotation_xyzw: [0.0, inv_s2, 0.0, inv_s2],
+        translation: [2.0, -1.0, 3.0],
+    };
+
+    for &(pt, lbl) in &[
+        ([2.48, -0.70, 2.82], "nested smooth subtract blend"),
+        ([2.15, -0.55, 3.10], "nested smooth triple blend"),
+        ([2.65, -0.60, 2.65], "nested smooth outside band"),
+        ([2.38, -0.82, 3.05], "nested smooth cavity interior"),
+    ] {
+        check_fd_differential(&transformed, pt, lbl);
+    }
+
+    // 3. C^2 continuity across blend boundary on two symmetric spheres.
+    let sym = SdfNode::SmoothUnion {
+        k: 0.4,
+        children: vec![
+            SdfNode::Transform {
+                child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.5 })),
+                rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                translation: [-0.5, 0.0, 0.0],
+            },
+            SdfNode::Transform {
+                child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.5 })),
+                rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                translation: [0.5, 0.0, 0.0],
+            },
+        ],
+    };
+    // Exact symmetric saddle point at origin: a == b, g_a == -g_b -> grad == 0,
+    // while plain query() still yields a finite unit fallback normal.
+    let d_saddle = sym.query_differential([0.0, 0.0, 0.0]).unwrap();
+    assert_vec3_close(d_saddle.gradient, [0.0, 0.0, 0.0], 1e-14, "saddle grad");
+    assert!(d_saddle.hessian[0][0] < -1.0, "saddle concave along X");
+    let q_saddle = sym.query([0.0, 0.0, 0.0]).unwrap();
+    let n_len = (q_saddle.normal[0] * q_saddle.normal[0]
+        + q_saddle.normal[1] * q_saddle.normal[1]
+        + q_saddle.normal[2] * q_saddle.normal[2])
+        .sqrt();
+    assert!(
+        (n_len - 1.0).abs() < 1e-12,
+        "unit fallback normal at saddle"
+    );
+
+    // 4. query_with_offset matches query on transformed SmoothSubtract.
+    let prep = transformed.prepare().unwrap();
+    let q_off = prep
+        .query_with_offset([2.0, -1.0, 3.0], [0.35, 0.25, -0.1])
+        .unwrap();
+    let q_dir = prep.query([2.35, -0.75, 2.9]).unwrap();
+    assert!((q_off.signed_distance - q_dir.signed_distance).abs() < 1e-13);
+    assert_vec3_close(q_off.normal, q_dir.normal, 1e-13, "offset normal");
+
+    // 5. Validation errors for malformed SmoothUnion & SmoothSubtract.
+    assert!(
+        SdfNode::SmoothUnion {
+            k: 0.0,
+            children: vec![s1.clone()]
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SdfNode::SmoothUnion {
+            k: -0.2,
+            children: vec![s1.clone()]
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SdfNode::SmoothUnion {
+            k: f64::NAN,
+            children: vec![s1.clone()]
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SdfNode::SmoothUnion {
+            k: 0.2,
+            children: vec![]
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SdfNode::SmoothUnion {
+            k: 0.2,
+            children: vec![
+                SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.1 });
+                scrim_math::sdf::MAX_SDF_UNION_CHILDREN + 1
+            ],
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SdfNode::SmoothSubtract {
+            k: 0.0,
+            base: Box::new(s1.clone()),
+            subtract: Box::new(s2.clone()),
+        }
+        .validate()
+        .is_err()
+    );
+
+    // 5b. SmoothSubtract deep inside `subtract` cavity (strictly outside blend band):
+    // `-base` is far positive while `subtract` is negative, so `-subtract` wins cleanly.
+    let deep_carve = SdfNode::SmoothSubtract {
+        k: 0.1,
+        base: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 2.0 })),
+        subtract: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.5 })),
+    };
+    check_fd_differential(&deep_carve, [0.3, 0.0, 0.0], "deep subtract cavity");
+    let q_deep = deep_carve.query([0.3, 0.0, 0.0]).unwrap();
+    assert!((q_deep.signed_distance - 0.2).abs() < 1e-12);
+    assert_vec3_close(
+        q_deep.normal,
+        [-1.0, 0.0, 0.0],
+        1e-12,
+        "deep cavity outward normal",
+    );
+
+    // 6. Subnormal k succeeds on plain query() and fails cleanly on Hessian overflow.
+    let sub_k = SdfNode::SmoothUnion {
+        k: 1e-309,
+        children: vec![
+            SdfNode::Primitive(SdfPrimitive::Sphere { radius: 1.0 }),
+            SdfNode::Primitive(SdfPrimitive::Sphere { radius: 1.0 }),
+        ],
+    };
+    assert!(sub_k.query([1.5, 0.0, 0.0]).is_ok());
+    assert!(sub_k.query_with_hessian([1.5, 0.0, 0.0]).is_err());
+}

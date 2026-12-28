@@ -178,6 +178,13 @@ a PR is merged.
   `c28623ab58b2402c139b2c2873ba525537c9f0d1`), Copyright (c) 2026 georgevibing and
   contributors, MIT License. Zero third-party code was copied.
 
+- **Cubic $C^2$ Polynomial Smooth Minimum (`smin_cubic_f64`, `SdfNode::SmoothUnion`, `SdfNode::SmoothSubtract`)** (`crates/scrim-math/src/sdf.rs`):
+  Clean-room deterministic `f64` implementation with analytic gradient and Hessian of
+  Inigo Quilez's cubic polynomial smooth minimum (<https://iquilezles.org/articles/smin/>,
+  MIT License), surfaced during architectural evaluation of `EddizEge/nobody`
+  (`src/yontu/sdf.ts`, <https://github.com/EddizEge/nobody>, Copyright (c) 2026 Ediz Ege
+  Mercan, MIT License). Zero third-party code or measured portrait tables were copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

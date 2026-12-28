@@ -64,6 +64,10 @@ fn in_pose_domain(node: &SdfNode) -> bool {
             child, translation, ..
         } => xyz(*translation) && in_pose_domain(child),
         SdfNode::Union(children) => children.iter().all(in_pose_domain),
+        SdfNode::SmoothUnion { k, children } => bounded(*k) && children.iter().all(in_pose_domain),
+        SdfNode::SmoothSubtract { k, base, subtract } => {
+            bounded(*k) && in_pose_domain(base) && in_pose_domain(subtract)
+        }
         SdfNode::Primitive(shape) => match *shape {
             Sphere { radius } => bounded(radius),
             Capsule { a, b, radius } => xyz(a) && xyz(b) && bounded(radius),

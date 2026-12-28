@@ -16,12 +16,12 @@ use core::fmt;
 use glam::Vec3;
 
 use crate::bits::{canonical_f32, canonical_f64};
-use crate::dmath::{clamp_f64, max_f64};
+use crate::dmath::{clamp_f64, max_f64, min_f64};
 
 /// Maximum recursive nesting depth for [`SdfNode`] trees.
 pub const MAX_SDF_DEPTH: usize = 32;
 
-/// Maximum number of direct children in a single [`SdfNode::Union`].
+/// Maximum number of direct children in a single [`SdfNode::Union`] or [`SdfNode::SmoothUnion`].
 pub const MAX_SDF_UNION_CHILDREN: usize = 256;
 
 /// Maximum total number of nodes across an entire [`SdfNode`] tree (DoS bound).
@@ -82,6 +82,24 @@ pub struct SdfQuery {
     pub min_curvature_radius: f64,
 }
 
+/// Exact differential evaluation `(φ(p), ∇φ(p), ∇²φ(p))` of an [`SdfNode`] at point `p`.
+///
+/// For exact Euclidean primitives, rigid transforms, and hard [`SdfNode::Union`],
+/// `gradient` is unit-length and equals [`SdfQuery::normal`]. For cubic $C^2$ smooth
+/// blends ([`SdfNode::SmoothUnion`], [`SdfNode::SmoothSubtract`]), the blended field
+/// is a smooth pseudo-SDF with `||gradient|| <= 1` inside the blend band; this struct
+/// preserves the exact unnormalized `gradient` and exact symmetric `hessian` for
+/// finite-difference-consistent Newton and L-BFGS solvers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfDifferential {
+    /// Field value `φ(p)` (`> 0` outside, `0` on surface, `< 0` inside).
+    pub value: f64,
+    /// Exact unnormalized spatial gradient `∇φ(p)`.
+    pub gradient: [f64; 3],
+    /// Exact symmetric 3×3 spatial Hessian `∇²φ(p)`.
+    pub hessian: [[f64; 3]; 3],
+}
+
 /// Prop-agnostic analytical primitive centered at the origin in its local frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SdfPrimitive {
@@ -104,7 +122,8 @@ pub enum SdfPrimitive {
     Plane { normal: [f64; 3], offset: f64 },
 }
 
-/// Composable rigid-transform analytical SDF tree (exact Euclidean distance everywhere).
+/// Composable analytical SDF tree supporting exact Euclidean primitives, rigid SE(3)
+/// transforms, hard set-union, and cubic $C^2$ smooth union/subtraction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SdfNode {
     /// Leaf analytical primitive.
@@ -117,6 +136,19 @@ pub enum SdfNode {
     },
     /// Exact set-union (`min` signed distance; ties break deterministically by lowest child index).
     Union(Vec<SdfNode>),
+    /// Cubic $C^2$-continuous polynomial smooth union (`smin_3`, Quilez) with smoothing radius
+    /// `k > 0`, folded deterministically in child index order (`children[0]`, `children[1]`, ...).
+    ///
+    /// Produces a $C^2$ smooth pseudo-SDF (`||∇φ|| <= 1` in the blend band) with exact analytic
+    /// gradient and Hessian via [`SdfNode::query_differential`] and [`SdfNode::query_with_hessian`].
+    SmoothUnion { k: f64, children: Vec<SdfNode> },
+    /// Cubic $C^2$-continuous smooth subtraction (`base \ subtract`, i.e. `-smin_3(-base, subtract, k)`)
+    /// with smoothing radius `k > 0`.
+    SmoothSubtract {
+        k: f64,
+        base: Box<SdfNode>,
+        subtract: Box<SdfNode>,
+    },
 }
 
 #[inline]
@@ -944,6 +976,211 @@ fn finalize_query(q: SdfQuery) -> Result<SdfQuery, SdfError> {
     })
 }
 
+/// Internal core for cubic $C^2$ smooth minimum. When `want_d2` is `false`, avoids
+/// computing `-h / k` so plain `query()` succeeds even at subnormal `k`, while
+/// `want_d2 == true` validates finiteness of `d2_dd2 = -h / k`.
+fn smin_cubic_core(
+    a: f64,
+    b: f64,
+    k: f64,
+    want_d2: bool,
+) -> Result<(f64, f64, f64, bool), SdfError> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err(SdfError::new(
+            "smin_cubic_f64: inputs a and b must be finite",
+        ));
+    }
+    if !k.is_finite() || k <= 0.0 {
+        return Err(SdfError::new(format!(
+            "smin_cubic_f64: smoothing radius k={k} must be finite and > 0"
+        )));
+    }
+    let diff = a - b;
+    if !diff.is_finite() {
+        // |a - b| overflowed f64, so |a - b| > k unambiguously.
+        return if a <= b {
+            Ok((canonical_f64(a), 1.0, 0.0, false))
+        } else {
+            Ok((canonical_f64(b), 0.0, 0.0, false))
+        };
+    }
+    let u = diff.abs();
+    if u >= k {
+        return if a <= b {
+            Ok((canonical_f64(a), 1.0, 0.0, false))
+        } else {
+            Ok((canonical_f64(b), 0.0, 0.0, false))
+        };
+    }
+    let h = (k - u) / k;
+    let h2 = h * h;
+    let base_min = if a <= b { a } else { b };
+    // Multiply h^3 ∈ [0, 1] by (k / 6.0) to avoid intermediate overflow at large k.
+    let phi = base_min - (h2 * h) * (k / 6.0);
+    let half_h2 = 0.5 * h2;
+    let alpha = if a <= b { 1.0 - half_h2 } else { half_h2 };
+    let d2_dd2 = if want_d2 { -h / k } else { 0.0 };
+    if !phi.is_finite() || !alpha.is_finite() || !d2_dd2.is_finite() {
+        return Err(SdfError::new(
+            "smin_cubic_f64: smooth minimum evaluation overflowed f64",
+        ));
+    }
+    Ok((
+        canonical_f64(phi),
+        canonical_f64(alpha),
+        canonical_f64(d2_dd2),
+        true,
+    ))
+}
+
+/// Evaluates Inigo Quilez's cubic $C^2$-continuous polynomial smooth minimum
+/// `smin_3(a, b, k) = min(a, b) - k * h^3 / 6` where `h = max(k - |a - b|, 0) / k`.
+///
+/// Returns `E-MATH` if `a` or `b` is non-finite, or if `k` is non-finite or `<= 0.0`.
+#[inline]
+pub fn smin_cubic_f64(a: f64, b: f64, k: f64) -> Result<f64, SdfError> {
+    Ok(smin_cubic_core(a, b, k, false)?.0)
+}
+
+/// Evaluates cubic $C^2$ smooth minimum and its exact first and second scalar derivatives:
+/// returns `(phi, alpha, d2_dd2)` where:
+/// - `phi = smin_3(a, b, k)`
+/// - `alpha = ∂phi / ∂a ∈ [0.0, 1.0]` and `∂phi / ∂b = 1.0 - alpha`
+/// - `d2_dd2 = ∂²phi / ∂(a - b)² = -h / k <= 0.0`
+///
+/// The spatial gradient and symmetric Hessian of `phi(x) = smin_3(a(x), b(x), k)` are:
+/// - `∇phi = alpha * ∇a + (1 - alpha) * ∇b`
+/// - `∇²phi = alpha * ∇²a + (1 - alpha) * ∇²b + d2_dd2 * (∇a - ∇b)(∇a - ∇b)^T`
+pub fn smin_cubic_with_derivs_f64(a: f64, b: f64, k: f64) -> Result<(f64, f64, f64), SdfError> {
+    let (phi, alpha, d2_dd2, _) = smin_cubic_core(a, b, k, true)?;
+    Ok((phi, alpha, d2_dd2))
+}
+
+#[derive(Clone, Copy)]
+struct RawEval {
+    value: f64,
+    grad: [f64; 3],
+    fallback_normal: [f64; 3],
+    closest_point: [f64; 3],
+    min_curvature_radius: f64,
+    hessian: [[f64; 3]; 3],
+    is_smooth: bool,
+}
+
+#[inline]
+fn negate_mat3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [-m[0][0], -m[0][1], -m[0][2]],
+        [-m[1][0], -m[1][1], -m[1][2]],
+        [-m[2][0], -m[2][1], -m[2][2]],
+    ]
+}
+
+#[inline]
+fn negate_raw_eval(e: RawEval) -> RawEval {
+    RawEval {
+        value: -e.value,
+        grad: scale3(e.grad, -1.0),
+        fallback_normal: scale3(e.fallback_normal, -1.0),
+        closest_point: e.closest_point,
+        min_curvature_radius: e.min_curvature_radius,
+        hessian: negate_mat3(e.hessian),
+        is_smooth: e.is_smooth,
+    }
+}
+
+fn combine_smooth_min(
+    a: RawEval,
+    b: RawEval,
+    k: f64,
+    want_hessian: bool,
+) -> Result<RawEval, SdfError> {
+    let (phi, alpha, d2_dd2, in_band) = smin_cubic_core(a.value, b.value, k, want_hessian)?;
+    if !in_band {
+        // Strictly outside blend band: preserve exact winning child untouched.
+        return if alpha == 1.0 { Ok(a) } else { Ok(b) };
+    }
+    let beta = 1.0 - alpha;
+    let grad = add3(scale3(a.grad, alpha), scale3(b.grad, beta));
+    if !is_finite3(grad) {
+        return Err(SdfError::new("SmoothUnion gradient overflowed f64"));
+    }
+    let fallback_normal = if a.value <= b.value {
+        a.fallback_normal
+    } else {
+        b.fallback_normal
+    };
+    let min_curvature_radius = min_f64(min_f64(a.min_curvature_radius, b.min_curvature_radius), k);
+    let mut hessian = [[0.0; 3]; 3];
+    if want_hessian {
+        let dg = sub3(a.grad, b.grad);
+        if !is_finite3(dg) {
+            return Err(SdfError::new(
+                "SmoothUnion gradient difference overflowed f64",
+            ));
+        }
+        for r in 0..3 {
+            for c in 0..3 {
+                hessian[r][c] =
+                    (alpha * a.hessian[r][c] + beta * b.hessian[r][c]) + d2_dd2 * (dg[r] * dg[c]);
+            }
+        }
+        // Symmetrize exactly to avoid 1-ULP off-diagonal drift.
+        for r in 0..3 {
+            for c in (r + 1)..3 {
+                let avg = 0.5 * (hessian[r][c] + hessian[c][r]);
+                hessian[r][c] = avg;
+                hessian[c][r] = avg;
+            }
+        }
+    }
+    Ok(RawEval {
+        value: phi,
+        grad,
+        fallback_normal,
+        closest_point: if a.value <= b.value {
+            a.closest_point
+        } else {
+            b.closest_point
+        },
+        min_curvature_radius,
+        hessian,
+        is_smooth: true,
+    })
+}
+
+fn raw_to_query(raw: RawEval, p_full: [f64; 3]) -> Result<SdfQuery, SdfError> {
+    if !raw.is_smooth {
+        return finalize_query(SdfQuery {
+            signed_distance: raw.value,
+            normal: raw.grad,
+            closest_point: raw.closest_point,
+            min_curvature_radius: raw.min_curvature_radius,
+        });
+    }
+    let normal = normalize3_checked(raw.grad).unwrap_or(raw.fallback_normal);
+    let closest_point = sub3(p_full, scale3(normal, raw.value));
+    finalize_query(SdfQuery {
+        signed_distance: raw.value,
+        normal,
+        closest_point,
+        min_curvature_radius: raw.min_curvature_radius,
+    })
+}
+
+fn finalize_differential(raw: RawEval) -> Result<SdfDifferential, SdfError> {
+    if !raw.value.is_finite() || !is_finite3(raw.grad) {
+        return Err(SdfError::new(
+            "SDF differential evaluation overflowed to non-finite result",
+        ));
+    }
+    Ok(SdfDifferential {
+        value: canonical_f64(raw.value),
+        gradient: canon3(raw.grad),
+        hessian: finalize_hessian(raw.hessian)?,
+    })
+}
+
 /// Borrowed handle to an [`SdfNode`] tree that has already passed [`SdfNode::validate`].
 ///
 /// Inner solver loops should construct this once via [`SdfNode::prepare`] to avoid
@@ -967,7 +1204,8 @@ impl<'a> ValidatedSdf<'a> {
         if !is_finite3(p) {
             return Err(SdfError::new("ValidatedSdf::query: point must be finite"));
         }
-        self.node.query_validated(p, None, 0)
+        let raw = self.node.eval_raw_validated(p, None, false, 0)?;
+        raw_to_query(raw, p)
     }
 
     /// Query at `origin + offset`, keeping the displacement separate across
@@ -980,12 +1218,16 @@ impl<'a> ValidatedSdf<'a> {
         origin: [f64; 3],
         offset: [f64; 3],
     ) -> Result<SdfQuery, SdfError> {
-        if !is_finite3(origin) || !is_finite3(offset) || !is_finite3(add3(origin, offset)) {
+        let p_full = add3(origin, offset);
+        if !is_finite3(origin) || !is_finite3(offset) || !is_finite3(p_full) {
             return Err(SdfError::new(
                 "ValidatedSdf::query_with_offset: origin, offset and sum must be finite",
             ));
         }
-        self.node.query_validated(origin, Some(offset), 0)
+        let raw = self
+            .node
+            .eval_raw_validated(origin, Some(offset), false, 0)?;
+        raw_to_query(raw, p_full)
     }
 
     /// Evaluates both [`SdfQuery`] and the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))`
@@ -997,7 +1239,21 @@ impl<'a> ValidatedSdf<'a> {
                 "ValidatedSdf::query_with_hessian: point must be finite",
             ));
         }
-        self.node.query_with_hessian_validated(p, 0)
+        let raw = self.node.eval_raw_validated(p, None, true, 0)?;
+        Ok((raw_to_query(raw, p)?, finalize_hessian(raw.hessian)?))
+    }
+
+    /// Evaluates the exact value, unnormalized gradient `∇φ(p)`, and symmetric 3×3 Hessian
+    /// `∇²φ(p)` in a single traversal without re-validating tree structure.
+    #[inline]
+    pub fn query_differential(&self, p: [f64; 3]) -> Result<SdfDifferential, SdfError> {
+        if !is_finite3(p) {
+            return Err(SdfError::new(
+                "ValidatedSdf::query_differential: point must be finite",
+            ));
+        }
+        let raw = self.node.eval_raw_validated(p, None, true, 0)?;
+        finalize_differential(raw)
     }
 
     /// Evaluates the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))` on a pre-validated tree.
@@ -1015,8 +1271,8 @@ impl<'a> ValidatedSdf<'a> {
 
 impl SdfNode {
     /// Recursively validates the entire SDF tree (primitives, unit rotations,
-    /// finite translations, non-empty unions, nesting depth, child fan-out, and
-    /// total node budget [`MAX_SDF_NODES`]).
+    /// finite translations, non-empty unions, positive smoothing radii `k > 0`,
+    /// nesting depth, child fan-out, and total node budget [`MAX_SDF_NODES`]).
     pub fn validate(&self) -> Result<(), SdfError> {
         let mut total_nodes = 0usize;
         self.validate_depth(0, &mut total_nodes)
@@ -1073,6 +1329,37 @@ impl SdfNode {
                 }
                 Ok(())
             }
+            Self::SmoothUnion { k, children } => {
+                if !k.is_finite() || *k <= 0.0 {
+                    return Err(SdfError::new(format!(
+                        "SdfNode::SmoothUnion smoothing radius k={k} must be finite and > 0"
+                    )));
+                }
+                if children.is_empty() {
+                    return Err(SdfError::new(
+                        "SdfNode::SmoothUnion must contain at least one child",
+                    ));
+                }
+                if children.len() > MAX_SDF_UNION_CHILDREN {
+                    return Err(SdfError::new(format!(
+                        "SdfNode::SmoothUnion child count {} exceeds MAX_SDF_UNION_CHILDREN={MAX_SDF_UNION_CHILDREN}",
+                        children.len()
+                    )));
+                }
+                for child in children {
+                    child.validate_depth(depth + 1, total_nodes)?;
+                }
+                Ok(())
+            }
+            Self::SmoothSubtract { k, base, subtract } => {
+                if !k.is_finite() || *k <= 0.0 {
+                    return Err(SdfError::new(format!(
+                        "SdfNode::SmoothSubtract smoothing radius k={k} must be finite and > 0"
+                    )));
+                }
+                base.validate_depth(depth + 1, total_nodes)?;
+                subtract.validate_depth(depth + 1, total_nodes)
+            }
         }
     }
 
@@ -1088,6 +1375,12 @@ impl SdfNode {
         self.prepare()?.query_with_hessian(p)
     }
 
+    /// Evaluates the exact value, unnormalized gradient `∇φ(p)`, and symmetric 3×3 Hessian
+    /// `∇²φ(p)` in a single traversal.
+    pub fn query_differential(&self, p: [f64; 3]) -> Result<SdfDifferential, SdfError> {
+        self.prepare()?.query_differential(p)
+    }
+
     /// Evaluates the exact symmetric 3×3 Hessian `H_phi = ∇(∇φ(p))` at `p`.
     pub fn hessian(&self, p: [f64; 3]) -> Result<[[f64; 3]; 3], SdfError> {
         Ok(self.query_with_hessian(p)?.1)
@@ -1098,19 +1391,32 @@ impl SdfNode {
         Ok(self.query(p)?.signed_distance)
     }
 
-    fn query_validated(
+    fn eval_raw_validated(
         &self,
         p: [f64; 3],
         offset: Option<[f64; 3]>,
+        want_hessian: bool,
         depth: usize,
-    ) -> Result<SdfQuery, SdfError> {
+    ) -> Result<RawEval, SdfError> {
         if depth > MAX_SDF_DEPTH {
             return Err(SdfError::new(format!(
                 "SdfNode nesting depth exceeds MAX_SDF_DEPTH={MAX_SDF_DEPTH}"
             )));
         }
         match self {
-            Self::Primitive(prim) => prim.query_validated(offset.map_or(p, |v| add3(p, v))),
+            Self::Primitive(prim) => {
+                let pt = offset.map_or(p, |v| add3(p, v));
+                let (q, h) = prim.eval_validated(pt, want_hessian)?;
+                Ok(RawEval {
+                    value: q.signed_distance,
+                    grad: q.normal,
+                    fallback_normal: q.normal,
+                    closest_point: q.closest_point,
+                    min_curvature_radius: q.min_curvature_radius,
+                    hessian: h,
+                    is_smooth: false,
+                })
+            }
             Self::Transform {
                 child,
                 rotation_xyzw,
@@ -1125,77 +1431,80 @@ impl SdfNode {
                 }
                 let p_local = quat_rotate_inv_f64(q, shifted);
                 let local_offset = offset.map(|v| quat_rotate_inv_f64(q, v));
-                let local = child.query_validated(p_local, local_offset, depth + 1)?;
-                let normal_world = quat_rotate_f64(q, local.normal);
+                let local =
+                    child.eval_raw_validated(p_local, local_offset, want_hessian, depth + 1)?;
+                let grad_world = quat_rotate_f64(q, local.grad);
+                let fallback_world = quat_rotate_f64(q, local.fallback_normal);
                 let cp_world = add3(quat_rotate_f64(q, local.closest_point), *translation);
-                finalize_query(SdfQuery {
-                    signed_distance: local.signed_distance,
-                    normal: normal_world,
-                    closest_point: cp_world,
-                    min_curvature_radius: local.min_curvature_radius,
-                })
-            }
-            Self::Union(children) => {
-                let mut best = children[0].query_validated(p, offset, depth + 1)?;
-                for child in &children[1..] {
-                    let cand = child.query_validated(p, offset, depth + 1)?;
-                    if cand.signed_distance < best.signed_distance {
-                        best = cand;
-                    }
-                }
-                Ok(best)
-            }
-        }
-    }
-
-    fn query_with_hessian_validated(
-        &self,
-        p: [f64; 3],
-        depth: usize,
-    ) -> Result<(SdfQuery, [[f64; 3]; 3]), SdfError> {
-        if depth > MAX_SDF_DEPTH {
-            return Err(SdfError::new(format!(
-                "SdfNode nesting depth exceeds MAX_SDF_DEPTH={MAX_SDF_DEPTH}"
-            )));
-        }
-        match self {
-            Self::Primitive(prim) => prim.query_with_hessian_validated(p),
-            Self::Transform {
-                child,
-                rotation_xyzw,
-                translation,
-            } => {
-                let q = normalize_quat_f64(*rotation_xyzw)?;
-                let shifted = sub3(p, *translation);
-                if !is_finite3(shifted) {
-                    return Err(SdfError::new(
-                        "SdfNode::Transform query point subtraction overflowed f64",
-                    ));
-                }
-                let p_local = quat_rotate_inv_f64(q, shifted);
-                let (local, h_local) = child.query_with_hessian_validated(p_local, depth + 1)?;
-                let normal_world = quat_rotate_f64(q, local.normal);
-                let cp_world = add3(quat_rotate_f64(q, local.closest_point), *translation);
-                let h_world = rotate_hessian_f64(q, h_local);
-                Ok((
-                    finalize_query(SdfQuery {
-                        signed_distance: local.signed_distance,
-                        normal: normal_world,
+                let h_world = if want_hessian {
+                    rotate_hessian_f64(q, local.hessian)
+                } else {
+                    [[0.0; 3]; 3]
+                };
+                if !local.is_smooth {
+                    let q_fin = finalize_query(SdfQuery {
+                        signed_distance: local.value,
+                        normal: grad_world,
                         closest_point: cp_world,
                         min_curvature_radius: local.min_curvature_radius,
-                    })?,
-                    finalize_hessian(h_world)?,
-                ))
+                    })?;
+                    let h_fin = if want_hessian {
+                        finalize_hessian(h_world)?
+                    } else {
+                        [[0.0; 3]; 3]
+                    };
+                    Ok(RawEval {
+                        value: q_fin.signed_distance,
+                        grad: q_fin.normal,
+                        fallback_normal: q_fin.normal,
+                        closest_point: q_fin.closest_point,
+                        min_curvature_radius: q_fin.min_curvature_radius,
+                        hessian: h_fin,
+                        is_smooth: false,
+                    })
+                } else {
+                    if !is_finite3(grad_world) || !is_finite3(fallback_world) {
+                        return Err(SdfError::new("SdfNode::Transform gradient overflowed f64"));
+                    }
+                    Ok(RawEval {
+                        value: local.value,
+                        grad: grad_world,
+                        fallback_normal: fallback_world,
+                        closest_point: cp_world,
+                        min_curvature_radius: local.min_curvature_radius,
+                        hessian: h_world,
+                        is_smooth: true,
+                    })
+                }
             }
             Self::Union(children) => {
-                let mut best = children[0].query_with_hessian_validated(p, depth + 1)?;
+                let mut best =
+                    children[0].eval_raw_validated(p, offset, want_hessian, depth + 1)?;
                 for child in &children[1..] {
-                    let cand = child.query_with_hessian_validated(p, depth + 1)?;
-                    if cand.0.signed_distance < best.0.signed_distance {
+                    let cand = child.eval_raw_validated(p, offset, want_hessian, depth + 1)?;
+                    if cand.value < best.value {
                         best = cand;
                     }
                 }
                 Ok(best)
+            }
+            Self::SmoothUnion { k, children } => {
+                let mut acc = children[0].eval_raw_validated(p, offset, want_hessian, depth + 1)?;
+                for child in &children[1..] {
+                    let cand = child.eval_raw_validated(p, offset, want_hessian, depth + 1)?;
+                    acc = combine_smooth_min(acc, cand, *k, want_hessian)?;
+                }
+                Ok(acc)
+            }
+            Self::SmoothSubtract { k, base, subtract } => {
+                let a = base.eval_raw_validated(p, offset, want_hessian, depth + 1)?;
+                let b = subtract.eval_raw_validated(p, offset, want_hessian, depth + 1)?;
+                let comb = combine_smooth_min(negate_raw_eval(a), b, *k, want_hessian)?;
+                let mut out = negate_raw_eval(comb);
+                // Smooth subtraction flips the sign of `subtract` even outside the blend band;
+                // mark `is_smooth` so `closest_point` projects along the subtracted outward normal.
+                out.is_smooth = true;
+                Ok(out)
             }
         }
     }
