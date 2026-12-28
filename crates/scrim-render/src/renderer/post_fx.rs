@@ -46,13 +46,13 @@ impl HdrCaps {
             };
         }
         if limits.max_bind_groups < 3
-            || limits.max_sampled_textures_per_shader_stage < 3
-            || limits.max_samplers_per_shader_stage < 1
+            || limits.max_sampled_textures_per_shader_stage < 4
+            || limits.max_samplers_per_shader_stage < 2
         {
             return Self {
                 supported: false,
                 filterable_hdr: false,
-                reason: "device bind-group or texture limits are insufficient for HDR composite",
+                reason: "device bind-group, texture, or sampler limits are insufficient for HDR composite",
             };
         }
         let features = device.features();
@@ -98,6 +98,15 @@ impl HdrCaps {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct LocalFogVolumeGpu {
+    center_density: [f32; 4],
+    radii_falloff: [f32; 4],
+    color_pad: [f32; 4],
+}
+const _: () = assert!(size_of::<LocalFogVolumeGpu>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct PostFxUniformsGpu {
     cam_right: [f32; 4],
     cam_up: [f32; 4],
@@ -112,7 +121,15 @@ pub(super) struct PostFxUniformsGpu {
     dof_params: [f32; 4],
     aa_params: [f32; 4],
     tint_key: [f32; 4],
+    camera_pos_fog_max: [f32; 4],
+    light_view_proj: [[f32; 4]; 4],
+    sun_dir_shafts: [f32; 4],
+    sun_color_intensity: [f32; 4],
+    shaft_params: [f32; 4],
+    vol_meta: [f32; 4],
+    fog_volumes: [LocalFogVolumeGpu; crate::ir::MAX_LOCAL_FOG_VOLUMES],
 }
+const _: () = assert!(size_of::<PostFxUniformsGpu>() == 736);
 
 /// Lazily initialized HDR render targets, bloom pyramid, and post-FX pipelines.
 pub(super) struct HdrState {
@@ -121,6 +138,7 @@ pub(super) struct HdrState {
     pub(super) hdr_translucent_pipeline: wgpu::RenderPipeline,
     bloom_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
+    sun_shadow_bg: wgpu::BindGroup,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
     bloom_upsample_pipeline: wgpu::RenderPipeline,
@@ -145,6 +163,8 @@ impl HdrState {
         frame_bgl: &wgpu::BindGroupLayout,
         shadow_bgl: &wgpu::BindGroupLayout,
         material_bgl: &wgpu::BindGroupLayout,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
         target_format: wgpu::TextureFormat,
         filterable_hdr: bool,
         width: u32,
@@ -392,6 +412,43 @@ impl HdrState {
             ],
         });
 
+        let sun_shadow_read_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("scrim-post-sun-shadow-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                ],
+            });
+        let sun_shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-post-sun-shadow-bg"),
+            layout: &sun_shadow_read_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+            ],
+        });
+
         let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-bloom-layout"),
             bind_group_layouts: &[Some(&bloom_bgl)],
@@ -399,7 +456,7 @@ impl HdrState {
         });
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-composite-layout"),
-            bind_group_layouts: &[Some(&composite_bgl)],
+            bind_group_layouts: &[Some(&composite_bgl), Some(&sun_shadow_read_bgl)],
             immediate_size: 0,
         });
 
@@ -539,6 +596,7 @@ impl HdrState {
             hdr_translucent_pipeline,
             bloom_bgl,
             composite_bgl,
+            sun_shadow_bg,
             bloom_extract_pipeline,
             bloom_downsample_pipeline,
             bloom_upsample_pipeline,
@@ -605,6 +663,26 @@ impl HdrState {
             TonemapMode::Reinhard => 1.0,
             TonemapMode::AgX => 2.0,
         };
+        let mut fog_volumes = [LocalFogVolumeGpu::zeroed(); crate::ir::MAX_LOCAL_FOG_VOLUMES];
+        let mut active_fog_count = 0usize;
+        for vol in &frame.local_fog_volumes {
+            if vol.density > 0.0 && active_fog_count < crate::ir::MAX_LOCAL_FOG_VOLUMES {
+                fog_volumes[active_fog_count] = LocalFogVolumeGpu {
+                    center_density: [vol.center.x, vol.center.y, vol.center.z, vol.density],
+                    radii_falloff: [vol.radii.x, vol.radii.y, vol.radii.z, vol.falloff],
+                    color_pad: [vol.color[0], vol.color[1], vol.color[2], 0.0],
+                };
+                active_fog_count += 1;
+            }
+        }
+        let shafts_active = p.sun_shafts.enabled
+            && p.sun_shafts.intensity > 0.0
+            && p.sun_shafts.density > 0.0
+            && frame.sun.casts_shadow
+            && frame.sun.intensity > 0.0;
+        // 0.0 sentinel indicates no explicit `fog_max_distance` cap (preserves pre-#67 unclamped
+        // Euclidean `depth_fog` at wide-FOV screen corners while bounding sky local fog at `camera.far`).
+        let fog_max = p.fog_max_distance.unwrap_or(0.0);
         let uniforms = PostFxUniformsGpu {
             cam_right: frame_uniforms.cam_right,
             cam_up: frame_uniforms.cam_up,
@@ -664,6 +742,32 @@ impl HdrState {
                 p.tint_key[2],
                 f32::from(p.contact_ao.enabled),
             ],
+            camera_pos_fog_max: [camera.eye.x, camera.eye.y, camera.eye.z, fog_max],
+            light_view_proj: frame_uniforms.light_view_proj,
+            sun_dir_shafts: [
+                frame_uniforms.sun_dir[0],
+                frame_uniforms.sun_dir[1],
+                frame_uniforms.sun_dir[2],
+                f32::from(shafts_active),
+            ],
+            sun_color_intensity: frame_uniforms.sun_color,
+            shaft_params: [
+                p.sun_shafts.intensity,
+                p.sun_shafts.density,
+                p.sun_shafts.anisotropy,
+                p.sun_shafts.max_distance,
+            ],
+            vol_meta: [
+                active_fog_count as f32,
+                if shafts_active {
+                    p.sun_shafts.steps as f32
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
+            ],
+            fog_volumes,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -793,6 +897,7 @@ impl HdrState {
         });
         pass.set_pipeline(&self.composite_pipeline);
         pass.set_bind_group(0, &composite_bg, &[]);
+        pass.set_bind_group(1, &self.sun_shadow_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 

@@ -1055,6 +1055,7 @@ fn pr4a_full_stack_matches_across_render_render_to_view_and_multiview() {
             },
             tint_key: [1.08, 1.0, 0.92],
             dither: true,
+            ..PostFxConfig::default()
         },
         ..Frame::default()
     };
