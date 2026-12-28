@@ -29,6 +29,7 @@ impl Renderer {
         } else {
             "vs_main"
         };
+        buffers.push(Some(skin::vertex_layout_lightmap_uv()));
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

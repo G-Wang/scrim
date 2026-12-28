@@ -598,10 +598,14 @@ fn create_surface_pipeline_checked(
     } else {
         wgpu::FrontFace::Ccw
     };
-    let static_buffers = [Some(skin::vertex_layout_base())];
+    let static_buffers = [
+        Some(skin::vertex_layout_base()),
+        Some(skin::vertex_layout_lightmap_uv()),
+    ];
     let skin_buffers = [
         Some(skin::vertex_layout_base()),
         Some(skin::vertex_layout_skin()),
+        Some(skin::vertex_layout_lightmap_uv()),
     ];
     let (vs_entry, buffers): (&str, &[Option<wgpu::VertexBufferLayout<'_>>]) = if key.skinned {
         ("vs_main_skin", &skin_buffers)

@@ -39,6 +39,8 @@ struct InstanceGpu {
     contact_shading_ext: vec4<f32>, // x = contact_ao_weight, y = tension_norm, z = subcutaneous_contrast, w = fold_frequency
     billboard: vec4<f32>,           // x = mode (0 = mesh, 1 = upright billboard), y = half_x, z = half_y, w = is_translucent
     surface_params: array<vec4<f32>, 4>,
+    lightmap_uv_transform: vec4<f32>, // xy = scale, zw = offset
+    lightmap_params: vec4<f32>,       // x = effective_intensity (0 if none), y = has_lm_uv1 (0/1), zw = 0
 }
 
 @group(0) @binding(0)
@@ -113,6 +115,12 @@ var emissive_tex: texture_2d<f32>;
 @group(2) @binding(5)
 var micro_detail_tex: texture_2d<f32>;
 
+@group(2) @binding(6)
+var lightmap_tex: texture_2d<f32>;
+
+@group(2) @binding(7)
+var lightmap_sampler: sampler;
+
 @group(3) @binding(0)
 var<uniform> skin_mats: array<mat4x4<f32>, 256>;
 
@@ -125,6 +133,10 @@ struct VertexIn {
 struct SkinIn {
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
+}
+
+struct LightmapUvIn {
+    @location(5) lightmap_uv: vec2<f32>,
 }
 
 struct BillboardBasis {
@@ -293,6 +305,7 @@ struct MainOut {
     @location(2) uv: vec2<f32>,
     @location(3) @interpolate(flat) inst_idx: u32,
     @location(4) local_pos: vec3<f32>,
+    @location(5) lightmap_uv: vec2<f32>,
 }
 
 fn safe_normalize_normal(n_raw: vec3<f32>) -> vec3<f32> {
@@ -307,7 +320,11 @@ fn safe_normalize_normal(n_raw: vec3<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
+fn vs_main(
+    v: VertexIn,
+    lm: LightmapUvIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> MainOut {
     let inst = instances[inst_idx];
     var world_pos: vec3<f32>;
     var world_n: vec3<f32>;
@@ -339,6 +356,12 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
     out.local_pos = local_pos;
+    let raw_lm_uv = select(v.uv, lm.lightmap_uv, inst.lightmap_params.y > 0.5);
+    out.lightmap_uv = select(
+        vec2<f32>(0.0),
+        raw_lm_uv * inst.lightmap_uv_transform.xy + inst.lightmap_uv_transform.zw,
+        inst.lightmap_params.x > 0.0,
+    );
     return out;
 }
 
@@ -346,6 +369,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> MainOut {
 fn vs_main_skin(
     v: VertexIn,
     skin: SkinIn,
+    lm: LightmapUvIn,
     @builtin(instance_index) inst_idx: u32,
 ) -> MainOut {
     let inst = instances[inst_idx];
@@ -373,6 +397,12 @@ fn vs_main_skin(
     out.uv = select(vec2<f32>(0.0), v.uv, inst.pbr_ext.w > 0.5);
     out.inst_idx = inst_idx;
     out.local_pos = v.position;
+    let raw_lm_uv = select(v.uv, lm.lightmap_uv, inst.lightmap_params.y > 0.5);
+    out.lightmap_uv = select(
+        vec2<f32>(0.0),
+        raw_lm_uv * inst.lightmap_uv_transform.xy + inst.lightmap_uv_transform.zw,
+        inst.lightmap_params.x > 0.0,
+    );
     return out;
 }
 
@@ -1348,6 +1378,18 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let kd_env = clamp(vec3<f32>(1.0) - spec_env_fresnel, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
     let diffuse_ibl = ambient_color * albedo * kd_env * frame.sky_top.w;
 
+    // Opt-in baked static diffuse lightmap irradiance (Issue #149): gated strictly on
+    // lightmap_params.x > 0.0 so unlightmapped surfaces remain bit-identical. Sampled in linear
+    // space with ClampToEdge at mip 0 (uniform-flow-safe inside per-instance branch) after
+    // SurfaceShader evaluation, leaving specular, planar reflections, direct lights, and emission intact.
+    var lightmap_diffuse = vec3<f32>(0.0);
+    if inst.lightmap_params.x > 0.0 {
+        let lm_uv = clamp(in.lightmap_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+        let lm_rgb = sanitize_hdr(textureSampleLevel(lightmap_tex, lightmap_sampler, lm_uv, 0.0).rgb);
+        lightmap_diffuse = lm_rgb * albedo * kd_env * inst.lightmap_params.x;
+    }
+    let total_diffuse_ibl = diffuse_ibl + lightmap_diffuse;
+
     let refl_dir = reflect(-v, n);
     let env_raw = mix(refl_dir, n, roughness * roughness);
     let env_len = length(env_raw);
@@ -1373,7 +1415,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         * frame.sky_top.w;
     let specular_ibl = env_sky * spec_env_fresnel * frame.sky_top.w
         + sun_ibl * spec_env_fresnel * smoothness2;
-    var ambient = diffuse_ibl + specular_ibl;
+    var ambient = total_diffuse_ibl + specular_ibl;
 
     // Optional horizontal planar reflection (Issue #66): strictly gated off when inactive
     // or reflection_strength == 0 so non-reflective surfaces remain bit-identical.
@@ -1399,7 +1441,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let base_refl = mix(0.25, 0.95, g3) * smoothness;
             let refl_f = max(spec_env_fresnel, vec3<f32>(base_refl)) * refl_strength * smoothness;
             let kd_planar = clamp(vec3<f32>(1.0) - refl_f, vec3<f32>(0.0), vec3<f32>(1.0));
-            ambient = diffuse_ibl * kd_planar
+            ambient = total_diffuse_ibl * kd_planar
                 + env_sky * spec_env_fresnel * frame.sky_top.w * kd_planar
                 + sun_ibl * spec_env_fresnel * smoothness2
                 + planar_rgb * refl_tint * refl_f;

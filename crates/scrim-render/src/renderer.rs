@@ -209,6 +209,9 @@ pub struct FrameRenderingTelemetry {
     /// Number of distinct opt-in `SurfaceShader` (`eval_surface`) hooks referenced by instances in this frame.
     #[serde(default)]
     pub surface_shaders: usize,
+    /// Number of distinct active baked diffuse lightmap textures referenced by instances in this frame.
+    #[serde(default)]
+    pub lightmaps: usize,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -495,12 +498,15 @@ struct InstanceGpu {
     contact_shading_ext: [f32; 4],
     billboard: [f32; 4],
     surface_params: [[f32; 4]; 4],
+    lightmap_uv_transform: [f32; 4],
+    lightmap_params: [f32; 4],
 }
-const _: () = assert!(size_of::<InstanceGpu>() == 352);
+const _: () = assert!(size_of::<InstanceGpu>() == 384);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
     skin_vb: Option<wgpu::Buffer>,
+    lm_vb: Option<wgpu::Buffer>,
     ib: wgpu::Buffer,
     index_count: u32,
 }
@@ -541,6 +547,7 @@ struct RunEmitter<'a> {
     skin_upload: Option<&'a skin::SkinFrameUpload>,
     mat_slot: Option<u32>,
     skin_slot: u32,
+    bind_lightmap_vb: bool,
     bound_pipeline: Option<(bool, Option<[u64; 2]>)>,
     bound_mat: Option<texture::MaterialTextureKey>,
     bound_skin_off: Option<u32>,
@@ -559,6 +566,7 @@ impl<'a> RunEmitter<'a> {
         skin_upload: Option<&'a skin::SkinFrameUpload>,
         mat_slot: Option<u32>,
         skin_slot: u32,
+        bind_lightmap_vb: bool,
     ) -> Self {
         Self {
             static_pipe,
@@ -570,6 +578,7 @@ impl<'a> RunEmitter<'a> {
             skin_upload,
             mat_slot,
             skin_slot,
+            bind_lightmap_vb,
             bound_pipeline: None,
             bound_mat: None,
             bound_skin_off: None,
@@ -632,6 +641,9 @@ impl<'a> RunEmitter<'a> {
             }
             pass.set_vertex_buffer(0, mesh.vb.slice(..));
             pass.set_vertex_buffer(1, skin_vb.slice(..));
+            if self.bind_lightmap_vb {
+                pass.set_vertex_buffer(2, mesh.lm_vb.as_ref().unwrap_or(&mesh.vb).slice(..));
+            }
             pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, start..end);
             self.draws += 1;
@@ -670,6 +682,9 @@ impl<'a> RunEmitter<'a> {
                 self.bound_mat = Some(mat_key);
             }
             pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            if self.bind_lightmap_vb {
+                pass.set_vertex_buffer(1, mesh.lm_vb.as_ref().unwrap_or(&mesh.vb).slice(..));
+            }
             pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, start..end);
             self.draws += 1;
@@ -753,11 +768,12 @@ pub(crate) struct PassCounts {
 fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
-    // The comparison sampler and material sampler use ten sampled textures
-    // total (shadow + sss_lut + point_shadow_atlas + planar_reflection_tex +
-    // ltc_lut_tex in group 1; base_color, normal, metallic_roughness, emissive,
-    // micro_detail in group 2) and three fragment UBOs (frame in group 0;
-    // point_shadows + area_lights in group 1). Neither requires a storage texture.
+    // Three samplers (comparison, repeating material, and ClampToEdge lightmap)
+    // and eleven sampled textures total (shadow + sss_lut + point_shadow_atlas +
+    // planar_reflection_tex + ltc_lut_tex in group 1; base_color, normal,
+    // metallic_roughness, emissive, micro_detail, lightmap in group 2) plus three
+    // fragment UBOs (frame in group 0; point_shadows + area_lights in group 1).
+    // Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -854,7 +870,7 @@ impl Renderer {
     /// governs [`render`](Self::render) only. The shadow size applies to both draw paths.
     /// The backend preference is ignored. Only native core exposes cross-device queue checks.
     /// Use downlevel limits with one storage binding in both shader stages (at least 4 bind
-    /// groups, 10 sampled textures, 3 fragment UBOs, and 2 samplers — all within
+    /// groups, 11 sampled textures, 3 fragment UBOs, and 3 samplers — all within
     /// `wgpu::Limits::downlevel_defaults()`). Smaller instance buffers are allowed. Frames must
     /// fit the device's storage binding size.
     /// Supply `AdapterSummary::from(device.adapter_info())` for the selected device.
@@ -1199,7 +1215,10 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(vertex_layout.clone())],
+                buffers: &[
+                    Some(vertex_layout.clone()),
+                    Some(skin::vertex_layout_lightmap_uv()),
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1902,15 +1921,22 @@ impl Renderer {
         }
         let skin_plan = skin::SkinUploadPlan::build(&self.device, frame, instances)?;
 
-        // Stage ONLY referenced custom mesh misses (or skin-influence-only upgrades)
+        // Stage ONLY referenced custom mesh misses (or skin-influence / lightmap-UV1 upgrades)
         // against the immutable cache, enforcing per-buffer device limits and total byte budget.
         let mut referenced_custom: BTreeSet<&str> = BTreeSet::new();
         let mut referenced_skinned_custom: BTreeSet<&str> = BTreeSet::new();
+        let mut referenced_lightmap_custom: BTreeSet<&str> = BTreeSet::new();
         for inst in instances {
             if let Primitive::Custom(name) = &inst.mesh {
                 referenced_custom.insert(name.as_str());
                 if inst.skin_palette.is_some() {
                     referenced_skinned_custom.insert(name.as_str());
+                }
+                if inst.material.lightmap_texture.is_some()
+                    && inst.material.lightmap_intensity > 0.0
+                    && frame.lightmap_uvs.contains_key(name.as_str())
+                {
+                    referenced_lightmap_custom.insert(name.as_str());
                 }
             }
         }
@@ -1919,6 +1945,7 @@ impl Renderer {
             prepared,
             &referenced_custom,
             &referenced_skinned_custom,
+            &referenced_lightmap_custom,
         )?;
 
         // Stage misses locally. A rejected draw must not evict the previous
@@ -1933,7 +1960,7 @@ impl Renderer {
             if !is_custom && !self.primitive_cache.contains_key(&key) && !pending.contains_key(&key)
             {
                 let mesh = generate_primitive(&inst.mesh)?;
-                let gpu = upload_mesh(&self.device, &key, &mesh, None)?;
+                let gpu = upload_mesh(&self.device, &key, &mesh, None, None)?;
                 pending.insert(key.clone(), gpu);
             }
             let translucent = texture::translucent(frame, &inst.material);
@@ -1945,6 +1972,16 @@ impl Renderer {
                 .and_then(|key| frame.surface_shaders.get(&key))
                 .map(crate::surface_shader::SurfaceShaderData::content_hash);
             let translucent_flag = if translucent { 1.0 } else { 0.0 };
+            let lightmap_intensity = if inst.material.lightmap_texture.is_some() {
+                inst.material.lightmap_intensity
+            } else {
+                0.0
+            };
+            let has_lightmap_uv1 = lightmap_intensity > 0.0
+                && matches!(
+                    &inst.mesh,
+                    Primitive::Custom(name) if frame.lightmap_uvs.contains_key(name.as_str())
+                );
             instance_gpu.push(InstanceGpu {
                 model: inst.model_matrix().to_cols_array_2d(),
                 normal_mat: inst.normal_matrix().to_cols_array_2d(),
@@ -2019,6 +2056,18 @@ impl Renderer {
                     _ => [0.0, 0.0, 0.0, translucent_flag],
                 },
                 surface_params: inst.material.surface_params,
+                lightmap_uv_transform: [
+                    inst.material.lightmap_uv_scale[0],
+                    inst.material.lightmap_uv_scale[1],
+                    inst.material.lightmap_uv_offset[0],
+                    inst.material.lightmap_uv_offset[1],
+                ],
+                lightmap_params: [
+                    lightmap_intensity,
+                    if has_lightmap_uv1 { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
             });
             draw_items.push(DrawItem {
                 idx: idx as u32,
@@ -2972,6 +3021,7 @@ impl Renderer {
                     skin_upload.as_ref(),
                     Some(2),
                     3,
+                    true,
                 );
                 for &(idx, end) in &selected {
                     let d = &draw_items[idx];
@@ -3321,6 +3371,7 @@ impl Renderer {
             skin_upload,
             None,
             1,
+            false,
         );
         let mut i = 0usize;
         while i < draw_items.len() {
@@ -3365,6 +3416,7 @@ impl Renderer {
                 skin_upload,
                 Some(1),
                 2,
+                false,
             );
             let mut i = 0usize;
             while i < draw_items.len() {
@@ -3418,6 +3470,7 @@ impl Renderer {
                 skin_upload,
                 None,
                 1,
+                false,
             );
             for r in solid_ranges {
                 let item = &draw_items[r.first_item];
@@ -3453,6 +3506,7 @@ impl Renderer {
                 skin_upload,
                 Some(1),
                 2,
+                false,
             );
             for r in masked_ranges {
                 let item = &draw_items[r.first_item];
@@ -3559,6 +3613,7 @@ impl Renderer {
             skin_upload,
             Some(2),
             3,
+            true,
         );
         let mut translucent_order = Vec::new();
         let mut i = 0usize;
@@ -3634,6 +3689,7 @@ impl Renderer {
                 skin_upload,
                 Some(2),
                 3,
+                true,
             );
             let mut i = 0usize;
             while i < translucent_order.len() {
@@ -4131,11 +4187,46 @@ fn upload_skin_vb(
     Ok(buf)
 }
 
+fn upload_lightmap_uv_vb(
+    device: &wgpu::Device,
+    label: &str,
+    vertex_count: usize,
+    uvs: &[[f32; 2]],
+) -> Result<wgpu::Buffer, Error> {
+    if uvs.len() != vertex_count {
+        return Err(render_err(format!(
+            "lightmap UV count {} does not match vertex count {vertex_count} for `{label}`",
+            uvs.len()
+        )));
+    }
+    let bytes = bytemuck::cast_slice(uvs);
+    let max_buf = device.limits().max_buffer_size;
+    if (bytes.len() as u64) > max_buf {
+        return Err(render_err(format!(
+            "lightmap UV buffer for `{label}` ({} bytes) exceeds adapter max_buffer_size={max_buf}",
+            bytes.len()
+        )));
+    }
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("lm_vb:{label}")),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    buf.slice(..)
+        .get_mapped_range_mut()
+        .map_err(|e| render_err(format!("lightmap UV buffer map failed for `{label}`: {e}")))?
+        .copy_from_slice(bytes);
+    buf.unmap();
+    Ok(buf)
+}
+
 fn upload_mesh(
     device: &wgpu::Device,
     label: &str,
     mesh: &MeshData,
     influences: Option<&[SkinInfluence]>,
+    lightmap_uvs: Option<&[[f32; 2]]>,
 ) -> Result<GpuMesh, Error> {
     let max_buf = device.limits().max_buffer_size;
     let v_bytes = bytemuck::cast_slice(&mesh.vertices);
@@ -4154,6 +4245,16 @@ fn upload_mesh(
     }
     let skin_vb = if let Some(inf) = influences {
         Some(upload_skin_vb(device, label, mesh.vertices.len(), inf)?)
+    } else {
+        None
+    };
+    let lm_vb = if let Some(uvs) = lightmap_uvs {
+        Some(upload_lightmap_uv_vb(
+            device,
+            label,
+            mesh.vertices.len(),
+            uvs,
+        )?)
     } else {
         None
     };
@@ -4185,6 +4286,7 @@ fn upload_mesh(
     Ok(GpuMesh {
         vb,
         skin_vb,
+        lm_vb,
         ib,
         index_count: mesh.indices.len() as u32,
     })
@@ -4459,7 +4561,7 @@ fn create_translucent_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(vertex_layout)],
+            buffers: &[Some(vertex_layout), Some(skin::vertex_layout_lightmap_uv())],
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -4583,6 +4685,13 @@ fn compute_frame_rendering_telemetry(
         .filter_map(|inst| inst.material.surface_shader)
         .filter(|key| frame.surface_shaders.contains_key(key))
         .collect();
+    let active_lightmaps: BTreeSet<u64> = frame
+        .instances
+        .iter()
+        .filter(|inst| inst.material.lightmap_intensity > 0.0)
+        .filter_map(|inst| inst.material.lightmap_texture)
+        .filter(|key| frame.textures.contains_key(key))
+        .collect();
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -4610,9 +4719,12 @@ fn compute_frame_rendering_telemetry(
         sun_shaft_steps,
         area_lights: area_light::active_area_light_count(&frame.area_lights),
         surface_shaders: active_surface_shaders.len(),
+        lightmaps: active_lightmaps.len(),
     }
 }
 
+#[cfg(test)]
+mod lightmap_tests;
 #[cfg(test)]
 mod presentation_tests;
 #[cfg(test)]

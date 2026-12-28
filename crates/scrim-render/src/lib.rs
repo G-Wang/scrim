@@ -175,16 +175,17 @@ pub use invariants::{
 };
 pub use ir::{
     AreaLight, BloomConfig, Camera, ContactAoConfig, ContactShadingConfig, DirectionalLight,
-    DirectionalShadowBias, DofConfig, Environment, ExtractFn, Frame, Instance, LocalFogVolume,
-    MAX_AREA_LIGHTS, MAX_CUSTOM_MESHES, MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES,
-    MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES,
-    MAX_PLANAR_REFLECTION_FILTER_MIPS, MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL,
-    MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES,
-    MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE,
-    Material, OccludedHighlightConfig, OutlineConfig, PlanarReflectionConfig, PointLight,
-    PostFxConfig, PreparedFrame, PreparedMesh, Primitive, ProjectedInstance, SceneExtractor,
-    SkinInfluenceData, SkinPaletteData, SpatialAaConfig, SsgiConfig, SunShaftsConfig,
-    TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
+    DirectionalShadowBias, DofConfig, Environment, ExtractFn, Frame, Instance, LightmapUvData,
+    LocalFogVolume, MAX_AREA_LIGHTS, MAX_CUSTOM_MESHES, MAX_FRAME_LIGHTMAP_UV_BYTES,
+    MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES,
+    MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES, MAX_PLANAR_REFLECTION_FILTER_MIPS,
+    MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES,
+    MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES,
+    MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig,
+    OutlineConfig, PlanarReflectionConfig, PointLight, PostFxConfig, PreparedFrame, PreparedMesh,
+    Primitive, ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData,
+    SpatialAaConfig, SsgiConfig, SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode,
+    render_err, srgb_to_linear_channel,
 };
 pub use ltc_lut::{
     LTC_LUT_BAND_HEIGHT, LTC_LUT_BYTES, LTC_LUT_HEIGHT, LTC_LUT_WIDTH, build_ltc_lut_rgba16f,

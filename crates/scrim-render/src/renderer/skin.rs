@@ -27,6 +27,10 @@ const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     4 => Float32x4,
 ];
 
+const LIGHTMAP_UV_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+    5 => Float32x2,
+];
+
 pub(super) fn vertex_layout_base() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
@@ -40,6 +44,14 @@ pub(super) fn vertex_layout_skin() -> wgpu::VertexBufferLayout<'static> {
         array_stride: size_of::<SkinInfluence>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &SKIN_ATTRS,
+    }
+}
+
+pub(super) fn vertex_layout_lightmap_uv() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<[f32; 2]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &LIGHTMAP_UV_ATTRS,
     }
 }
 
@@ -301,7 +313,11 @@ fn create_main_skin_pipelines(
     front_face: wgpu::FrontFace,
     prefix: &str,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-    let buffers = [Some(vertex_layout_base()), Some(vertex_layout_skin())];
+    let buffers = [
+        Some(vertex_layout_base()),
+        Some(vertex_layout_skin()),
+        Some(vertex_layout_lightmap_uv()),
+    ];
     let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(&format!("{prefix}-main-layout")),
         bind_group_layouts: &[
@@ -375,7 +391,11 @@ fn create_skin_translucent_pipeline(
     prefix: &str,
     transparent_background: bool,
 ) -> wgpu::RenderPipeline {
-    let buffers = [Some(vertex_layout_base()), Some(vertex_layout_skin())];
+    let buffers = [
+        Some(vertex_layout_base()),
+        Some(vertex_layout_skin()),
+        Some(vertex_layout_lightmap_uv()),
+    ];
     let alpha_blend = if transparent_background {
         wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,

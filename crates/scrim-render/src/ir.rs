@@ -49,6 +49,8 @@ pub const MAX_SKIN_PALETTES: usize = 256;
 pub const MAX_FRAME_SKIN_MATRICES: usize = 16_384;
 /// Maximum total skin influence stream bytes registered across all custom meshes in a frame (64 MiB).
 pub const MAX_FRAME_SKIN_INFLUENCE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total independent lightmap UV stream bytes registered across all custom meshes in a frame (32 MiB).
+pub const MAX_FRAME_LIGHTMAP_UV_BYTES: usize = 32 * 1024 * 1024;
 
 /// Constructs a prescriptive `E-RENDER` error.
 #[inline]
@@ -1243,8 +1245,201 @@ fn bounded_skin_influences<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(Registry)
 }
 
+/// Immutable, validated per-vertex independent lightmap UV stream (`UV1`) paired with a custom mesh key.
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the UVs once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightmapUvData {
+    uvs: std::sync::Arc<[[f32; 2]]>,
+    content_hash: [u64; 2],
+}
+
+impl LightmapUvData {
+    /// Validates and stores a per-vertex lightmap UV stream (non-empty, `<= MAX_VERTICES_PER_MESH`,
+    /// byte size `<= MAX_FRAME_LIGHTMAP_UV_BYTES`, finite coordinates with `|u|, |v| <= MAX_UV_MAGNITUDE`).
+    /// Canonicalizes `-0.0 -> +0.0` for bit-exact hashing and GPU uploads.
+    pub fn new(uvs: impl AsRef<[[f32; 2]]>) -> Result<Self, Error> {
+        let slice = uvs.as_ref();
+        if slice.is_empty() {
+            return Err(render_err("lightmap UV stream must not be empty"));
+        }
+        if slice.len() > MAX_VERTICES_PER_MESH {
+            return Err(render_err(format!(
+                "lightmap UV stream length {} exceeds MAX_VERTICES_PER_MESH ({MAX_VERTICES_PER_MESH})",
+                slice.len()
+            )));
+        }
+        let byte_size = slice
+            .len()
+            .checked_mul(std::mem::size_of::<[f32; 2]>())
+            .ok_or_else(|| render_err("lightmap UV stream byte size overflow"))?;
+        if byte_size > MAX_FRAME_LIGHTMAP_UV_BYTES {
+            return Err(render_err(format!(
+                "lightmap UV stream ({byte_size} bytes) exceeds {MAX_FRAME_LIGHTMAP_UV_BYTES}"
+            )));
+        }
+        let mut canonical = Vec::with_capacity(slice.len());
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x9e37_79b9_7f4a_7c15);
+        a.write_u64(slice.len() as u64);
+        b.write_u64(slice.len() as u64);
+        for (i, &[u, v]) in slice.iter().enumerate() {
+            if !u.is_finite()
+                || !v.is_finite()
+                || u.abs() > MAX_UV_MAGNITUDE
+                || v.abs() > MAX_UV_MAGNITUDE
+            {
+                return Err(render_err(format!(
+                    "lightmap_uvs[{i}] = [{u}, {v}] must be finite with magnitude <= {MAX_UV_MAGNITUDE}"
+                )));
+            }
+            let cu = if u == 0.0 { 0.0 } else { u };
+            let cv = if v == 0.0 { 0.0 } else { v };
+            canonical.push([cu, cv]);
+            a.write_f32(cu);
+            a.write_f32(cv);
+            b.write_f32(cu);
+            b.write_f32(cv);
+        }
+        Ok(Self {
+            uvs: std::sync::Arc::from(canonical),
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    #[inline]
+    pub fn uvs(&self) -> &[[f32; 2]] {
+        &self.uvs
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.uvs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.uvs.is_empty()
+    }
+
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.uvs.len() * std::mem::size_of::<[f32; 2]>()
+    }
+
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for LightmapUvData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("LightmapUvData", 1)?;
+        fields.serialize_field("uvs", self.uvs())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LightmapUvData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "LightmapUvData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_lightmap_uv_vec")]
+            uvs: Vec<[f32; 2]>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.uvs).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_lightmap_uv_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<[f32; 2]>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<[f32; 2]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of per-vertex lightmap UV pairs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(uv) = seq.next_element::<[f32; 2]>()? {
+                if out.len() == MAX_VERTICES_PER_MESH {
+                    return Err(serde::de::Error::custom(
+                        "lightmap UV stream exceeds MAX_VERTICES_PER_MESH",
+                    ));
+                }
+                out.push(uv);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+fn bounded_lightmap_uvs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, LightmapUvData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<String, LightmapUvData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique custom mesh lightmap UV streams")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut streams = BTreeMap::new();
+            let mut remaining = MAX_FRAME_LIGHTMAP_UV_BYTES;
+            while let Some(key) = map.next_key::<String>()? {
+                if streams.len() == MAX_CUSTOM_MESHES {
+                    return Err(serde::de::Error::custom(
+                        "lightmap_uvs exceed MAX_CUSTOM_MESHES",
+                    ));
+                }
+                if streams.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate lightmap_uvs key {key:?}"
+                    )));
+                }
+                let data = map.next_value::<LightmapUvData>()?;
+                remaining = remaining.checked_sub(data.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom("lightmap_uvs exceed MAX_FRAME_LIGHTMAP_UV_BYTES")
+                })?;
+                streams.insert(key, data);
+            }
+            Ok(streams)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
 const fn default_uv_scale() -> [f32; 2] {
     [1.; 2]
+}
+
+fn is_default_uv_scale(v: &[f32; 2]) -> bool {
+    *v == default_uv_scale()
+}
+
+fn is_zero_uv_offset(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
+}
+
+const fn default_lightmap_intensity() -> f32 {
+    1.0
+}
+
+fn is_default_lightmap_intensity(v: &f32) -> bool {
+    *v == default_lightmap_intensity()
 }
 
 const fn default_normal_scale() -> f32 {
@@ -1364,6 +1559,29 @@ pub struct Material {
     /// to `SurfaceInput.params` when `surface_shader` is set (default all zero).
     #[serde(default, skip_serializing_if = "is_zero_surface_params")]
     pub surface_params: [[f32; 4]; 4],
+    /// Optional numeric key into [`Frame::textures`] (`TextureColorSpace::Linear`) providing
+    /// baked static diffuse lightmap irradiance (default `None`).
+    ///
+    /// Samples with `ClampToEdge` using [`Frame::lightmap_uvs`] for custom meshes when
+    /// registered, or falls back to vertex UV0 transformed independently by
+    /// `lightmap_uv_scale` and `lightmap_uv_offset` (decoupled from `uv_scale` / `uv_offset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightmap_texture: Option<u64>,
+    /// Independent UV scale applied to lightmap coordinates (default `[1.0, 1.0]`).
+    #[serde(
+        default = "default_uv_scale",
+        skip_serializing_if = "is_default_uv_scale"
+    )]
+    pub lightmap_uv_scale: [f32; 2],
+    /// Independent UV offset applied to lightmap coordinates (default `[0.0, 0.0]`).
+    #[serde(default, skip_serializing_if = "is_zero_uv_offset")]
+    pub lightmap_uv_offset: [f32; 2],
+    /// Linear multiplier on sampled lightmap irradiance (finite, `>= 0.0`, default `1.0`).
+    #[serde(
+        default = "default_lightmap_intensity",
+        skip_serializing_if = "is_default_lightmap_intensity"
+    )]
+    pub lightmap_intensity: f32,
 }
 
 fn is_zero_surface_params(v: &[[f32; 4]; 4]) -> bool {
@@ -1502,6 +1720,10 @@ impl Default for Material {
             reflection_strength: 0.0,
             surface_shader: None,
             surface_params: [[0.0; 4]; 4],
+            lightmap_texture: None,
+            lightmap_uv_scale: default_uv_scale(),
+            lightmap_uv_offset: [0.0; 2],
+            lightmap_intensity: default_lightmap_intensity(),
         }
     }
 }
@@ -1637,6 +1859,40 @@ impl Material {
         self
     }
 
+    /// Binds a linear baked static diffuse lightmap texture (`TextureColorSpace::Linear`)
+    /// and sets its independent UV scale and offset.
+    #[must_use]
+    pub const fn with_lightmap_texture(
+        mut self,
+        key: u64,
+        uv_scale: [f32; 2],
+        uv_offset: [f32; 2],
+    ) -> Self {
+        self.lightmap_texture = Some(key);
+        self.lightmap_uv_scale = uv_scale;
+        self.lightmap_uv_offset = uv_offset;
+        self
+    }
+
+    /// Sets the independent lightmap UV scale and offset (decoupled from `uv_scale` / `uv_offset`).
+    #[must_use]
+    pub const fn with_lightmap_uv_transform(
+        mut self,
+        uv_scale: [f32; 2],
+        uv_offset: [f32; 2],
+    ) -> Self {
+        self.lightmap_uv_scale = uv_scale;
+        self.lightmap_uv_offset = uv_offset;
+        self
+    }
+
+    /// Sets the linear multiplier applied to sampled lightmap irradiance (`>= 0.0`, default `1.0`).
+    #[must_use]
+    pub const fn with_lightmap_intensity(mut self, intensity: f32) -> Self {
+        self.lightmap_intensity = intensity;
+        self
+    }
+
     /// Returns `true` if any UV-sampled texture channel is bound on this material.
     #[must_use]
     pub const fn has_uv_texture(&self) -> bool {
@@ -1646,10 +1902,21 @@ impl Material {
             || self.emissive_texture.is_some()
     }
 
-    /// Returns `true` if any texture channel (UV or triplanar micro-detail) is bound on this material.
+    /// Returns `true` if any texture channel (base UV, triplanar micro-detail, or lightmap) is bound on this material.
     #[must_use]
     pub const fn has_any_texture(&self) -> bool {
-        self.has_uv_texture() || self.micro_detail_texture.is_some()
+        self.has_uv_texture()
+            || self.micro_detail_texture.is_some()
+            || self.lightmap_texture.is_some()
+    }
+
+    /// Returns `true` if any lightmap field differs from its default (`None`, `[1, 1]`, `[0, 0]`, `1.0`).
+    #[must_use]
+    pub fn has_lightmap_config(&self) -> bool {
+        self.lightmap_texture.is_some()
+            || self.lightmap_uv_scale != default_uv_scale()
+            || self.lightmap_uv_offset != [0.0; 2]
+            || self.lightmap_intensity != default_lightmap_intensity()
     }
 
     /// Returns `true` if any PR 4a surface fidelity extension differs from its default.
@@ -1703,6 +1970,10 @@ impl Material {
             reflection_strength: 0.0,
             surface_shader: None,
             surface_params: [[0.0; 4]; 4],
+            lightmap_texture: None,
+            lightmap_uv_scale: default_uv_scale(),
+            lightmap_uv_offset: [0.0; 2],
+            lightmap_intensity: default_lightmap_intensity(),
         }
     }
 
@@ -1744,6 +2015,10 @@ impl Material {
             reflection_strength: 0.0,
             surface_shader: None,
             surface_params: [[0.0; 4]; 4],
+            lightmap_texture: None,
+            lightmap_uv_scale: default_uv_scale(),
+            lightmap_uv_offset: [0.0; 2],
+            lightmap_intensity: default_lightmap_intensity(),
         }
     }
 
@@ -1785,6 +2060,10 @@ impl Material {
             reflection_strength: 0.0,
             surface_shader: None,
             surface_params: [[0.0; 4]; 4],
+            lightmap_texture: None,
+            lightmap_uv_scale: default_uv_scale(),
+            lightmap_uv_offset: [0.0; 2],
+            lightmap_intensity: default_lightmap_intensity(),
         }
     }
 
@@ -1809,7 +2088,12 @@ impl Material {
             )));
         }
         validate_rgb(&format!("{ctx}.emissive"), self.emissive)?;
-        for (name, values) in [("uv_scale", self.uv_scale), ("uv_offset", self.uv_offset)] {
+        for (name, values) in [
+            ("uv_scale", self.uv_scale),
+            ("uv_offset", self.uv_offset),
+            ("lightmap_uv_scale", self.lightmap_uv_scale),
+            ("lightmap_uv_offset", self.lightmap_uv_offset),
+        ] {
             if !values
                 .iter()
                 .all(|v| v.is_finite() && v.abs() <= MAX_UV_MAGNITUDE)
@@ -1818,6 +2102,12 @@ impl Material {
                     "{ctx}.{name} must be finite with magnitude <= {MAX_UV_MAGNITUDE}"
                 )));
             }
+        }
+        if !self.lightmap_intensity.is_finite() || self.lightmap_intensity < 0.0 {
+            return Err(render_err(format!(
+                "{ctx}.lightmap_intensity = {} must be finite and >= 0.0",
+                self.lightmap_intensity
+            )));
         }
         if !self.checker_scale.is_finite() || self.checker_scale < 0.0 {
             return Err(render_err(format!(
@@ -3472,6 +3762,17 @@ pub struct Frame {
         deserialize_with = "bounded_skin_influences"
     )]
     pub skin_influences: BTreeMap<String, SkinInfluenceData>,
+    /// Optional per-vertex UV1 lightmap coordinate streams keyed by custom mesh name.
+    ///
+    /// When present for a `Primitive::Custom(name)` mesh whose material binds
+    /// `lightmap_texture`, lightmap sampling reads UV1 instead of vertex UV0 before
+    /// applying `Material::lightmap_uv_scale` and `Material::lightmap_uv_offset`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_lightmap_uvs"
+    )]
+    pub lightmap_uvs: BTreeMap<String, LightmapUvData>,
     /// Optional validated column-major joint matrix palettes keyed by stable numeric ID.
     #[serde(
         default,
@@ -3562,6 +3863,7 @@ impl Default for Frame {
             custom_meshes: BTreeMap::new(),
             prepared_meshes: BTreeMap::new(),
             skin_influences: BTreeMap::new(),
+            lightmap_uvs: BTreeMap::new(),
             skin_palettes: BTreeMap::new(),
             textures: BTreeMap::new(),
             instances: Vec::new(),
@@ -3918,6 +4220,34 @@ impl Frame {
                     ))
                 })?;
         }
+        if self.lightmap_uvs.len() > MAX_CUSTOM_MESHES {
+            return Err(render_err(format!(
+                "frame has {} lightmap UV streams (maximum is {MAX_CUSTOM_MESHES})",
+                self.lightmap_uvs.len()
+            )));
+        }
+        let mut remaining_lightmap_bytes = MAX_FRAME_LIGHTMAP_UV_BYTES;
+        for (name, lm) in &self.lightmap_uvs {
+            let mesh = self.custom_mesh(name).ok_or_else(|| {
+                render_err(format!(
+                    "lightmap_uvs[{name:?}] has no matching custom_meshes or prepared_meshes entry"
+                ))
+            })?;
+            if lm.len() != mesh.vertices.len() {
+                return Err(render_err(format!(
+                    "lightmap_uvs[{name:?}] length {} does not match custom mesh {name:?} vertex count {}",
+                    lm.len(),
+                    mesh.vertices.len()
+                )));
+            }
+            remaining_lightmap_bytes = remaining_lightmap_bytes
+                .checked_sub(lm.byte_size())
+                .ok_or_else(|| {
+                    render_err(format!(
+                        "registered lightmap_uvs exceed {MAX_FRAME_LIGHTMAP_UV_BYTES} bytes"
+                    ))
+                })?;
+        }
         if self.instances.len() > MAX_INSTANCES {
             return Err(render_err(format!(
                 "frame has {} instances (maximum is {MAX_INSTANCES})",
@@ -4003,9 +4333,12 @@ impl Frame {
                     "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
                 )));
             }
-            // Check UV-sampled custom meshes (textured or surface-shader), once per mesh regardless of key reuse.
-            if (inst.material.has_uv_texture() || inst.material.surface_shader.is_some())
-                && let Primitive::Custom(name) = &inst.mesh
+            // Check UV0-sampled custom meshes (base UV textures, surface-shader, or lightmap fallback without UV1), once per mesh.
+            if let Primitive::Custom(name) = &inst.mesh
+                && (inst.material.has_uv_texture()
+                    || inst.material.surface_shader.is_some()
+                    || (inst.material.lightmap_texture.is_some()
+                        && !self.lightmap_uvs.contains_key(name.as_str())))
                 && sampled_meshes.insert(name)
             {
                 let uv_out_of_bounds = if let Some(pm) = self.prepared_meshes.get(name) {
@@ -4049,6 +4382,11 @@ impl Frame {
                 (
                     "micro_detail_texture",
                     inst.material.micro_detail_texture,
+                    TextureColorSpace::Linear,
+                ),
+                (
+                    "lightmap_texture",
+                    inst.material.lightmap_texture,
                     TextureColorSpace::Linear,
                 ),
             ];
@@ -4848,6 +5186,31 @@ impl Frame {
                 }
             }
         }
+
+        // Gated Issue #149 static diffuse lightmap block (preserves all 30 prior golden digests when unused).
+        if !self.lightmap_uvs.is_empty()
+            || instances.iter().any(|i| i.material.has_lightmap_config())
+        {
+            h.write_str("scrim-render-ir-lightmap-v1");
+            h.write_u64(self.lightmap_uvs.len() as u64);
+            for (name, lm) in &self.lightmap_uvs {
+                h.write_str(name);
+                h.write_u64(lm.len() as u64);
+                for word in lm.content_hash() {
+                    h.write_u64(word);
+                }
+            }
+            for inst in instances {
+                let m = &inst.material;
+                h.write_bool(m.lightmap_texture.is_some());
+                if let Some(key) = m.lightmap_texture {
+                    h.write_u64(key);
+                }
+                hash_f32_slice(&mut h, &m.lightmap_uv_scale);
+                hash_f32_slice(&mut h, &m.lightmap_uv_offset);
+                h.write_f32(m.lightmap_intensity);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -4910,6 +5273,22 @@ impl Frame {
                 m.insert(
                     "micro_detail_strength".into(),
                     json!(inst.material.micro_detail_strength),
+                );
+                m.insert(
+                    "lightmap_texture".into(),
+                    json!(inst.material.lightmap_texture),
+                );
+                m.insert(
+                    "lightmap_uv_scale".into(),
+                    json!(inst.material.lightmap_uv_scale),
+                );
+                m.insert(
+                    "lightmap_uv_offset".into(),
+                    json!(inst.material.lightmap_uv_offset),
+                );
+                m.insert(
+                    "lightmap_intensity".into(),
+                    json!(inst.material.lightmap_intensity),
                 );
                 m.insert("sss_strength".into(), json!(inst.material.sss_strength));
                 m.insert("sss_curvature".into(), json!(inst.material.sss_curvature));
@@ -4994,6 +5373,7 @@ impl Frame {
             "skin_palette_count": self.skin_palettes.len(),
             "skin_palettes": skin_palettes_json,
             "skin_influence_count": self.skin_influences.len(),
+            "lightmap_uv_count": self.lightmap_uvs.len(),
             "texture_count": self.textures.len(),
             "textures": self.textures.iter().map(|(key, tex)| json!({
                 "key": key,
