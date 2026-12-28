@@ -51,8 +51,14 @@ mod skin_tests;
 mod texture;
 #[cfg(test)]
 mod texture_tests;
+mod timing;
+#[cfg(test)]
+mod timing_tests;
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
+pub use timing::{
+    CpuTimingBreakdown, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
+};
 
 /// Maximum offscreen viewport width or height.
 pub const MAX_DIMENSION: u32 = 4096;
@@ -639,6 +645,7 @@ pub struct Renderer {
     skin: Option<skin::SkinState>,
     highlight: Option<highlight::Highlight>,
     last_stats: Option<FrameRenderStats>,
+    timing: timing::TimingState,
 }
 
 #[cfg(test)]
@@ -698,8 +705,22 @@ impl From<wgpu::AdapterInfo> for AdapterSummary {
 }
 
 impl Renderer {
-    /// Initializes a headless `wgpu` device, pipelines, and offscreen targets.
+    /// Initializes a headless `wgpu` device (`Features::empty()` on `downlevel_defaults()`),
+    /// pipelines, and offscreen targets.
     pub fn new(cfg: RenderConfig) -> Result<Self, Error> {
+        Self::new_with_features(cfg, false)
+    }
+
+    /// Initializes a headless `wgpu` device, additionally requesting
+    /// `wgpu::Features::TIMESTAMP_QUERY` when supported by the selected adapter
+    /// so opt-in GPU pass timings ([`Self::set_timing_enabled`]) can record pass
+    /// intervals without blocking. Succeeds cleanly with GPU timing reported as
+    /// [`GpuTimingStatus::Unavailable`] if the adapter lacks timestamp queries.
+    pub fn new_with_gpu_timestamps(cfg: RenderConfig) -> Result<Self, Error> {
+        Self::new_with_features(cfg, true)
+    }
+
+    fn new_with_features(cfg: RenderConfig, opt_in_gpu_timestamps: bool) -> Result<Self, Error> {
         cfg.validate()?;
 
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -708,10 +729,17 @@ impl Renderer {
 
         let adapter = request_adapter(&instance, cfg.backend)?;
         let adapter_summary = AdapterSummary::from(adapter.get_info());
+        let required_features = if opt_in_gpu_timestamps
+            && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("scrim-render-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: required_limits(&adapter.limits()),
             ..wgpu::DeviceDescriptor::default()
         }))
@@ -1221,6 +1249,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let frame_bg = create_frame_bind_group(&device, &frame_bgl, &uniform_buf, &inst_buf);
+        let timing = timing::TimingState::new(&device, &queue);
 
         Ok(Self {
             cfg,
@@ -1270,6 +1299,7 @@ impl Renderer {
             skin: None,
             highlight: None,
             last_stats: None,
+            timing,
         })
     }
 
@@ -1328,6 +1358,52 @@ impl Renderer {
     #[inline]
     pub fn last_render_stats(&self) -> Option<&FrameRenderStats> {
         self.last_stats.as_ref()
+    }
+
+    /// Enables or disables opt-in CPU preparation and optional GPU pass timing collection.
+    ///
+    /// Disabled by default (`false`), performing zero clock syscalls and zero GPU timestamp
+    /// query allocations when off. Timing data is strictly isolated from [`FrameRenderStats`],
+    /// [`Frame::ir_hash`], and simulation hashes.
+    #[inline]
+    pub fn set_timing_enabled(&mut self, enabled: bool) {
+        self.timing.set_enabled(enabled);
+    }
+
+    /// Returns `true` when opt-in CPU/GPU frame timing collection is active.
+    #[inline]
+    pub fn timing_enabled(&self) -> bool {
+        self.timing.enabled
+    }
+
+    /// Sets optional host benchmark context metadata (`warmup_frames`, `frames_in_flight_policy`)
+    /// stamped into subsequent [`FrameTimingReport`] snapshots.
+    #[inline]
+    pub fn set_timing_context(&mut self, warmup_frames: u32, frames_in_flight_policy: Option<u32>) {
+        self.timing
+            .set_context(warmup_frames, frames_in_flight_policy);
+    }
+
+    /// Returns `true` when this device exposes valid `wgpu::Features::TIMESTAMP_QUERY` support.
+    #[inline]
+    pub fn gpu_timestamps_supported(&self) -> bool {
+        self.timing.gpu_supported
+    }
+
+    /// Returns the CPU preparation breakdown and latest GPU pass timing report for the most
+    /// recent completed timed render, or `None` if no timed frame has completed yet.
+    ///
+    /// Preserves the prior report if a subsequent frame fails validation or rendering,
+    /// or after calling [`Self::set_timing_enabled`]`(false)`.
+    #[inline]
+    pub fn last_frame_timing(&self) -> Option<&FrameTimingReport> {
+        self.timing.last_report.as_ref()
+    }
+
+    /// Non-blockingly harvests any completed GPU pass timestamp reports from prior submissions
+    /// (`device.poll(PollType::Poll)`). Never blocks or waits synchronously for the GPU.
+    pub fn poll_gpu_timings(&mut self) -> Vec<GpuTimingReport> {
+        self.timing.poll_harvest(&self.device)
     }
 
     /// Returns the number of cached procedural GPU meshes currently retained.
@@ -1421,8 +1497,12 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
+        let outer_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
         let cfg = self.target_config(target, width, height)?;
-        self.draw_host(&PreparedFrame::prepare(frame)?, target, cfg)
+        let val_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
+        let prepared = PreparedFrame::prepare(frame)?;
+        let validate_ms = val_sw.map_or(0.0, |sw| sw.elapsed_ms());
+        self.draw_host(&prepared, target, cfg, outer_sw, validate_ms)
     }
 
     /// Like [`Self::render_to_view_paced`], reusing a [`PreparedFrame`]'s
@@ -1434,8 +1514,9 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
+        let outer_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
         let cfg = self.target_config(target, width, height)?;
-        self.draw_host(prepared, target, cfg)
+        self.draw_host(prepared, target, cfg, outer_sw, 0.0)
     }
 
     fn target_config(
@@ -1496,6 +1577,8 @@ impl Renderer {
         prepared: &PreparedFrame<'_>,
         target: &wgpu::TextureView,
         cfg: RenderConfig,
+        outer_sw: Option<scrim_core::time::StopWatch>,
+        validate_ms: f64,
     ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
         let frame = prepared.frame();
         let (_, submission) = self.draw_views(
@@ -1504,6 +1587,8 @@ impl Renderer {
             std::slice::from_ref(&frame.camera),
             Some(target),
             cfg,
+            outer_sw,
+            validate_ms,
         )?;
         Ok(submission)
     }
@@ -1516,10 +1601,13 @@ impl Renderer {
         instances: &[Instance],
         cameras: &[Camera],
     ) -> Result<Vec<RenderedImage>, Error> {
-        let (images, _) = self.draw_views(prepared, instances, cameras, None, self.cfg)?;
+        let outer_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
+        let (images, _) =
+            self.draw_views(prepared, instances, cameras, None, self.cfg, outer_sw, 0.0)?;
         Ok(images)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_views(
         &mut self,
         prepared: &PreparedFrame<'_>,
@@ -1527,7 +1615,14 @@ impl Renderer {
         cameras: &[Camera],
         target: Option<&wgpu::TextureView>,
         cfg: RenderConfig,
+        outer_sw: Option<scrim_core::time::StopWatch>,
+        validate_ms: f64,
     ) -> Result<(Vec<RenderedImage>, Option<wgpu::SubmissionIndex>), Error> {
+        let timing_on = outer_sw.is_some();
+        let mut cpu_timing = CpuTimingBreakdown {
+            validate_ms,
+            ..CpuTimingBreakdown::default()
+        };
         let frame = prepared.frame();
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
         let transparent_bg = frame.environment.transparent_background;
@@ -1545,6 +1640,7 @@ impl Renderer {
         }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
 
+        let bounds_sw = timing_on.then(scrim_core::time::StopWatch::start);
         // Compute world AABBs once via PreparedFrame (reusing cached posed local bounds).
         // Non-shadow-casting instances whose world AABB overflows fail open in culling
         // (stay visible) so callers like `scrim clip` still save diagnostic sheets before
@@ -1602,6 +1698,10 @@ impl Renderer {
             light_vp,
             limits.max_texture_dimension_2d,
         )?;
+        if let Some(sw) = bounds_sw {
+            cpu_timing.bounds_and_cull_ms += sw.elapsed_ms();
+        }
+        let upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
         let max_storage = limits.max_storage_buffer_binding_size;
         let max_buf = limits.max_buffer_size;
         if storage_bytes as u64 > max_storage {
@@ -2029,16 +2129,19 @@ impl Renderer {
         if need_shadow_bg_rebuild {
             self.rebuild_shadow_bind_groups();
         }
+        if let Some(sw) = upload_sw {
+            cpu_timing.upload_prep_ms += sw.elapsed_ms();
+        }
 
         #[cfg(test)]
         {
             self.passes.mesh_uploads += custom_misses;
             self.passes.instance_uploads += instance_uploads;
         }
-        let highlight = self.highlight.as_ref().zip(cue);
 
         // Each camera gets its own submit before the next uniform write. Meshes,
         // instances, materials, skin palettes, and the light-space shadow textures are shared.
+        let next_frame_seq = self.timing.frame_seq.saturating_add(1);
         let mut frame_stats = FrameRenderStats {
             views: cameras.len(),
             instance_count: instances.len(),
@@ -2061,6 +2164,7 @@ impl Renderer {
             {
                 self.passes.views += 1;
             }
+            let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
             let mut uniforms = build_frame_uniforms(frame, camera, cfg, light_vp);
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
             let main_view_proj = Mat4::from_cols_array_2d(&uniforms.view_proj);
@@ -2091,7 +2195,11 @@ impl Renderer {
             }
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            if let Some(sw) = view_upload_sw {
+                cpu_timing.upload_prep_ms += sw.elapsed_ms();
+            }
 
+            let cull_sw = timing_on.then(scrim_core::time::StopWatch::start);
             let frustum = frustum::Frustum::from_view_proj(main_view_proj);
             visible_mask.clear();
             let mut view_visible = 0usize;
@@ -2104,7 +2212,16 @@ impl Renderer {
                 view_visible += usize::from(vis);
             }
             let view_culled = instances.len() - view_visible;
+            if let Some(sw) = cull_sw {
+                cpu_timing.bounds_and_cull_ms += sw.elapsed_ms();
+            }
 
+            let mut gpu_rec = if timing_on {
+                self.timing.begin_submit(&self.device, next_frame_seq, view)
+            } else {
+                None
+            };
+            let encode_sw = timing_on.then(scrim_core::time::StopWatch::start);
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2122,6 +2239,9 @@ impl Renderer {
                     self.passes.shadows += 1;
                 }
                 {
+                    let timestamp_writes = gpu_rec
+                        .as_mut()
+                        .and_then(|t| t.next_pass_writes("sun_shadow", view));
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: self.label_passes.then_some("scrim-shadow-pass"),
                         color_attachments: &[],
@@ -2133,7 +2253,7 @@ impl Renderer {
                             }),
                             stencil_ops: None,
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes,
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -2154,6 +2274,9 @@ impl Renderer {
                     let has_casters = draw_items.iter().any(|d| d.cast_shadow);
                     if !has_casters {
                         // Still clear the atlas so no stale depth survives from a prior frame.
+                        let timestamp_writes = gpu_rec
+                            .as_mut()
+                            .and_then(|t| t.next_pass_writes("point_shadow_clear", view));
                         let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: self.label_passes.then_some("scrim-point-shadow-clear"),
                             color_attachments: &[],
@@ -2167,7 +2290,7 @@ impl Renderer {
                                     stencil_ops: None,
                                 },
                             ),
-                            timestamp_writes: None,
+                            timestamp_writes,
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -2186,6 +2309,12 @@ impl Renderer {
                                 );
                                 let (tx, ty, tw, th) =
                                     point_shadow::tile_rect(slot, face, atlas.face_size);
+                                let timestamp_writes = gpu_rec.as_mut().and_then(|t| {
+                                    t.next_pass_writes(
+                                        format!("point_shadow_s{slot}_f{face}"),
+                                        view,
+                                    )
+                                });
                                 let mut pass =
                                     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                         label: self
@@ -2206,7 +2335,7 @@ impl Renderer {
                                                 stencil_ops: None,
                                             },
                                         ),
-                                        timestamp_writes: None,
+                                        timestamp_writes,
                                         occlusion_query_set: None,
                                         multiview_mask: None,
                                     });
@@ -2284,6 +2413,9 @@ impl Renderer {
                     None => (None, None),
                 };
                 {
+                    let timestamp_writes = gpu_rec
+                        .as_mut()
+                        .and_then(|t| t.next_pass_writes("planar_reflection", view));
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: self.label_passes.then_some("scrim-planar-reflection-pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2303,7 +2435,7 @@ impl Renderer {
                             }),
                             stencil_ops: None,
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes,
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -2400,6 +2532,9 @@ impl Renderer {
 
             // Pass 1: Sky backdrop (when opaque) -> Opaque PBR -> Back-to-front Translucent PBR
             let (view_opaque_draws, view_translucent_draws) = {
+                let timestamp_writes = gpu_rec
+                    .as_mut()
+                    .and_then(|t| t.next_pass_writes("main", view));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-main-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2419,7 +2554,7 @@ impl Renderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -2466,10 +2601,12 @@ impl Renderer {
                     &uniforms,
                     self.target_format,
                     final_color_view,
+                    gpu_rec.as_mut(),
+                    view,
                 );
             }
 
-            if let Some((h, cue)) = highlight {
+            if let Some((h, cue)) = self.highlight.as_ref().zip(cue) {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-highlight-depth"),
                     color_attachments: &[],
@@ -2481,6 +2618,9 @@ impl Renderer {
                         }),
                         stencil_ops: None,
                     }),
+                    timestamp_writes: gpu_rec
+                        .as_mut()
+                        .and_then(|r| r.next_pass_writes("highlight_depth", view)),
                     ..Default::default()
                 });
                 let mut silhouette = RunEmitter::new(
@@ -2510,6 +2650,9 @@ impl Renderer {
                 {
                     self.passes.highlight_passes += 2;
                 }
+                let comp_ts = gpu_rec
+                    .as_mut()
+                    .and_then(|r| r.next_pass_writes("highlight_composite", view));
                 h.composite(
                     self,
                     &mut encoder,
@@ -2517,9 +2660,18 @@ impl Renderer {
                     final_color_view,
                     camera,
                     cue,
+                    comp_ts,
                 );
             }
+            if let Some(rec) = gpu_rec.as_ref() {
+                rec.encode_resolve(&mut encoder);
+            }
+            if let Some(sw) = encode_sw {
+                cpu_timing.encode_ms += sw.elapsed_ms();
+            }
+
             if target.is_some() {
+                let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
                 let submitted = self.queue.submit([encoder.finish()]);
                 #[cfg(not(target_family = "wasm"))]
                 if submitted.is_none() && self.device.as_core().is_some() {
@@ -2527,11 +2679,23 @@ impl Renderer {
                         "wgpu queue submission failed without returning a submission index",
                     ));
                 }
+                if let Some(sw) = submit_sw {
+                    cpu_timing.submit_ms += sw.elapsed_ms();
+                }
+                if let Some(rec) = gpu_rec {
+                    self.timing.finish_submit(rec.into_submitted());
+                }
+                if timing_on {
+                    let _ = self.timing.poll_harvest(&self.device);
+                }
                 submission = submitted;
             } else {
-                images.push(self.readback(encoder, &self.color_tex).map_err(|e| {
-                    render_err(format!("camera index {view} (zero-based): {}", e.message))
-                })?);
+                images.push(
+                    self.readback_timed(encoder, gpu_rec, timing_on, &mut cpu_timing)
+                        .map_err(|e| {
+                            render_err(format!("camera index {view} (zero-based): {}", e.message))
+                        })?,
+                );
             }
 
             frame_stats.main_draws += view_main_draws;
@@ -2551,13 +2715,48 @@ impl Renderer {
             });
         }
         self.last_stats = Some(frame_stats);
+        if let Some(sw) = outer_sw {
+            cpu_timing.total_wall_ms = sw.elapsed_ms();
+            self.timing.frame_seq = next_frame_seq;
+            self.timing.sample_count = self.timing.sample_count.saturating_add(1);
+            let gpu = self
+                .timing
+                .snapshot_gpu_report(next_frame_seq, cameras.len().saturating_sub(1));
+            self.timing.last_report = Some(FrameTimingReport {
+                frame_seq: next_frame_seq,
+                backend: self.adapter_summary.backend.clone(),
+                target_size: [cfg.width, cfg.height],
+                cpu_clock_available: scrim_core::time::HAS_CLOCK,
+                warmup_frames: self.timing.warmup_frames,
+                sample_count: self.timing.sample_count,
+                frames_in_flight_policy: self.timing.frames_in_flight_policy,
+                cpu: cpu_timing,
+                gpu,
+            });
+        }
         Ok((images, submission))
     }
 
     /// Render at the configured capture size and read back tightly-packed 8-bit
     /// sRGB RGBA pixels, even when presenting to a BGRA surface at another size.
     pub fn render(&mut self, frame: &Frame) -> Result<RenderedImage, Error> {
-        self.render_prepared(&PreparedFrame::prepare(frame)?)
+        let outer_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
+        let val_sw = self.timing.enabled.then(scrim_core::time::StopWatch::start);
+        let prepared = PreparedFrame::prepare(frame)?;
+        let validate_ms = val_sw.map_or(0.0, |sw| sw.elapsed_ms());
+        let frame = prepared.frame();
+        self.draw_views(
+            &prepared,
+            &frame.instances,
+            std::slice::from_ref(&frame.camera),
+            None,
+            self.cfg,
+            outer_sw,
+            validate_ms,
+        )?
+        .0
+        .pop()
+        .ok_or_else(|| render_err("expected one rendered image"))
     }
 
     /// Capture using a prepared frame, sharing its validation and pose bounds
@@ -2576,6 +2775,101 @@ impl Renderer {
         .ok_or_else(|| render_err("expected one rendered image"))
     }
 
+    fn readback_timed(
+        &mut self,
+        mut encoder: wgpu::CommandEncoder,
+        gpu_rec: Option<timing::ActiveSubmitTiming>,
+        timing_on: bool,
+        cpu_timing: &mut CpuTimingBreakdown,
+    ) -> Result<RenderedImage, Error> {
+        let rb_sw = timing_on.then(scrim_core::time::StopWatch::start);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_bytes_per_row),
+                    rows_per_image: Some(self.cfg.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.cfg.width,
+                height: self.cfg.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(sw) = submit_sw {
+            cpu_timing.submit_ms += sw.elapsed_ms();
+        }
+        if let Some(rec) = gpu_rec {
+            self.timing.finish_submit(rec.into_submitted());
+        }
+
+        // RAII guard ensures `readback_buf` is always unmapped even on error/early return.
+        struct UnmapGuard<'a>(&'a wgpu::Buffer);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
+            }
+        }
+
+        let slice = self.readback_buf.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _unmap_guard = UnmapGuard(&self.readback_buf);
+
+        let wait_sw = timing_on.then(scrim_core::time::StopWatch::start);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| render_err(format!("wgpu device poll failed during readback: {e}")))?;
+        rx.recv()
+            .map_err(|_| render_err("readback channel closed before GPU map completed"))?
+            .map_err(|e| render_err(format!("GPU readback map_async failed: {e}")))?;
+        if let Some(sw) = wait_sw {
+            cpu_timing.wait_ms += sw.elapsed_ms();
+        }
+
+        let rgba = {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| render_err(format!("GPU readback get_mapped_range failed: {e}")))?;
+            let unpadded = (self.cfg.width * 4) as usize;
+            let padded = self.padded_bytes_per_row as usize;
+            let mut rgba = Vec::with_capacity(unpadded * self.cfg.height as usize);
+            for row in 0..self.cfg.height as usize {
+                let start = row * padded;
+                rgba.extend_from_slice(&mapped[start..start + unpadded]);
+            }
+            if self.target_format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            rgba
+        };
+        drop(_unmap_guard);
+        if let Some(sw) = rb_sw {
+            cpu_timing.readback_ms += sw.elapsed_ms();
+        }
+        if timing_on {
+            let _ = self.timing.poll_harvest(&self.device);
+        }
+
+        RenderedImage::new(self.cfg.width, self.cfg.height, rgba)
+    }
+
+    #[cfg(test)]
     fn readback(
         &self,
         mut encoder: wgpu::CommandEncoder,
