@@ -1028,6 +1028,7 @@ fn pr4a_full_stack_matches_across_render_render_to_view_and_multiview() {
                 soft_knee: 0.4,
                 intensity: 0.25,
                 mip_levels: 3,
+                ..crate::ir::BloomConfig::default()
             },
             outline: crate::ir::OutlineConfig {
                 enabled: true,

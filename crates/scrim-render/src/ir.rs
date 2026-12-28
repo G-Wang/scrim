@@ -2011,7 +2011,15 @@ pub enum TonemapMode {
     AgX,
 }
 
-/// Multi-level bilinear bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
+const fn default_bloom_spread() -> f32 {
+    1.0
+}
+
+fn is_default_bloom_spread(v: &f32) -> bool {
+    *v == default_bloom_spread()
+}
+
+/// Multi-level Jimenez (2014) 13-tap / 3×3 tent bloom configuration (active only when `PostFxConfig::hdr_pipeline` is `true`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BloomConfig {
@@ -2024,6 +2032,12 @@ pub struct BloomConfig {
     pub intensity: f32,
     /// Pyramid depth in `1..=5` (default `4`).
     pub mip_levels: u8,
+    /// Upsample 3×3 tent filter radius scale in source texels across `[0.25, 4.0]` (default `1.0`).
+    #[serde(
+        default = "default_bloom_spread",
+        skip_serializing_if = "is_default_bloom_spread"
+    )]
+    pub spread: f32,
 }
 
 impl Default for BloomConfig {
@@ -2034,6 +2048,7 @@ impl Default for BloomConfig {
             soft_knee: 0.5,
             intensity: 0.25,
             mip_levels: 4,
+            spread: default_bloom_spread(),
         }
     }
 }
@@ -2418,10 +2433,15 @@ impl PostFxConfig {
     /// Returns `true` when the PR #47 base HDR/post-FX fields equal their defaults.
     #[must_use]
     pub fn is_v2_default(&self) -> bool {
+        let b = BloomConfig::default();
         !self.hdr_pipeline
             && self.tonemap == TonemapMode::Aces
             && self.exposure == 1.0
-            && self.bloom == BloomConfig::default()
+            && self.bloom.enabled == b.enabled
+            && self.bloom.threshold == b.threshold
+            && self.bloom.soft_knee == b.soft_knee
+            && self.bloom.intensity == b.intensity
+            && self.bloom.mip_levels == b.mip_levels
             && self.outline == OutlineConfig::default()
             && !self.depth_fog
     }
@@ -2446,7 +2466,10 @@ impl PostFxConfig {
     /// Returns `true` when every field equals [`PostFxConfig::default()`] (with `-0.0 == +0.0`).
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.is_v2_default() && self.is_quality_default() && self.is_atmosphere_default()
+        self.is_v2_default()
+            && is_default_bloom_spread(&self.bloom.spread)
+            && self.is_quality_default()
+            && self.is_atmosphere_default()
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -2478,6 +2501,12 @@ impl PostFxConfig {
             return Err(render_err(format!(
                 "post_fx.bloom.mip_levels = {} must be in 1..=5",
                 self.bloom.mip_levels
+            )));
+        }
+        if !self.bloom.spread.is_finite() || !(0.25..=4.0).contains(&self.bloom.spread) {
+            return Err(render_err(format!(
+                "post_fx.bloom.spread = {} must be finite in [0.25, 4.0]",
+                self.bloom.spread
             )));
         }
         validate_rgb("post_fx.outline.color", self.outline.color)?;
@@ -3971,6 +4000,12 @@ impl Frame {
                 h.write_f32(vol.density);
                 h.write_f32(vol.falloff);
             }
+        }
+
+        // Gated Issue #112 bloom spread block (preserves all 29 prior golden digests when spread == 1.0).
+        if !is_default_bloom_spread(&self.post_fx.bloom.spread) {
+            h.write_str("scrim-render-ir-bloom-spread-v1");
+            h.write_f32(self.post_fx.bloom.spread);
         }
         format!("{:016x}", h.finish())
     }

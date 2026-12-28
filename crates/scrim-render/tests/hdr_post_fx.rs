@@ -75,7 +75,7 @@ fn post_fx_ir_hash_is_sensitive_to_every_field_and_canonicalizes_neg_zero() {
 
     // Every individual PostFxConfig field must alter ir_hash.
     type PostFxMutator = fn(&mut PostFxConfig);
-    let mutations: [(&str, PostFxMutator); 13] = [
+    let mutations: [(&str, PostFxMutator); 14] = [
         ("tonemap_reinhard", |p| p.tonemap = TonemapMode::Reinhard),
         ("tonemap_agx", |p| p.tonemap = TonemapMode::AgX),
         ("exposure", |p| p.exposure = 1.5),
@@ -85,6 +85,7 @@ fn post_fx_ir_hash_is_sensitive_to_every_field_and_canonicalizes_neg_zero() {
         ("bloom_soft_knee", |p| p.bloom.soft_knee = 0.2),
         ("bloom_intensity", |p| p.bloom.intensity = 0.8),
         ("bloom_mip_levels", |p| p.bloom.mip_levels = 3),
+        ("bloom_spread", |p| p.bloom.spread = 2.0),
         ("outline_enabled", |p| p.outline.enabled = true),
         ("outline_color", |p| p.outline.color = [0.2, 0.1, 0.05]),
         ("outline_strength", |p| p.outline.strength = 0.4),
@@ -93,7 +94,7 @@ fn post_fx_ir_hash_is_sensitive_to_every_field_and_canonicalizes_neg_zero() {
         }),
     ];
     let mut seen = std::collections::BTreeSet::new();
-    seen.insert(base_hash);
+    seen.insert(base_hash.clone());
     seen.insert(hdr_hash.clone());
     for (name, mutate) in mutations {
         let mut f = hdr.clone();
@@ -105,6 +106,32 @@ fn post_fx_ir_hash_is_sensitive_to_every_field_and_canonicalizes_neg_zero() {
             "{name} collided with another PostFxConfig hash"
         );
     }
+
+    // Mutating only bloom.spread on an otherwise default Frame must mark post_fx non-default
+    // and perturb ir_hash, while default spread=1.0 is omitted on the wire and round-trips cleanly.
+    let mut spread_only = base.clone();
+    spread_only.post_fx.bloom.spread = 1.75;
+    assert!(!spread_only.post_fx.is_default());
+    assert!(spread_only.post_fx.is_v2_default());
+    assert_ne!(spread_only.ir_hash().unwrap(), base_hash);
+    let spread_json = serde_json::to_value(&spread_only).unwrap();
+    assert_eq!(spread_json["post_fx"]["bloom"]["spread"], 1.75);
+    let spread_round: Frame = serde_json::from_value(spread_json).unwrap();
+    assert_eq!(spread_round, spread_only);
+
+    let legacy_bloom: BloomConfig = serde_json::from_str(
+        r#"{"enabled":true,"threshold":1.0,"soft_knee":0.5,"intensity":0.4,"mip_levels":4}"#,
+    )
+    .expect("legacy BloomConfig JSON without spread deserializes");
+    assert_eq!(legacy_bloom.spread, 1.0);
+    let legacy_bloom_json = serde_json::to_value(legacy_bloom).unwrap();
+    assert!(
+        !legacy_bloom_json
+            .as_object()
+            .unwrap()
+            .contains_key("spread"),
+        "default bloom.spread=1.0 must be omitted on serialization"
+    );
 
     // Negative zero in active post_fx fields must canonicalize identically to +0.0.
     let mut pos_zero = hdr.clone();
@@ -346,6 +373,66 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
             },
         ),
         (
+            "bloom_spread_zero",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: 0.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "bloom_spread_below_min",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: 0.24,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "bloom_spread_above_max",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: 4.01,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "bloom_spread_nan",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: f32::NAN,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "bloom_spread_inf",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: f32::INFINITY,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "bloom_spread_neg_inf",
+            PostFxConfig {
+                bloom: BloomConfig {
+                    spread: f32::NEG_INFINITY,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
             "outline_color_neg",
             PostFxConfig {
                 outline: OutlineConfig {
@@ -511,6 +598,7 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
                 soft_knee: 0.0,
                 intensity: 0.0,
                 mip_levels: 1,
+                spread: 0.25,
             },
             outline: OutlineConfig {
                 enabled: true,
@@ -536,6 +624,7 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
                 soft_knee: 1.0,
                 intensity: 4.0,
                 mip_levels: 5,
+                spread: 4.0,
             },
             outline: OutlineConfig {
                 enabled: true,

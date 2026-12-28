@@ -1,9 +1,9 @@
 // Clean-room Scrim HDR Post-FX shader (WGSL):
-// - Pass 2a: Soft-knee bloom bright-pass extract + half-res downsample
-// - Pass 2b: Progressive 4-tap box bloom downsample
-// - Pass 2c: Additive 4-tap tent bloom upsample
-// - Pass 3:  Composite (linear HDR + bloom + reconstructed depth fog + depth outline
-//            + exposure + ACES / Reinhard / AgX tonemapping + single sRGB encode)
+// - Pass 2a: Soft-knee bloom bright-pass extract + Jimenez (2014) 13-tap half-res downsample
+// - Pass 2b: Progressive Jimenez (2014) 13-tap checkerboard bloom downsample
+// - Pass 2c: Additive 3x3 bilinear tent bloom upsample with tunable coarse-mip spread
+// - Pass 3:  Composite (linear HDR + DoF with small-CoC 3x3 fallback + AO + SSGI + bloom
+//            + atmosphere fog/shafts + depth outline + exposure + ACES/Reinhard/AgX + sRGB)
 
 struct LocalFogVolumeGpu {
     center_density: vec4<f32>, // xyz = world center, w = extinction density (1/m)
@@ -30,7 +30,7 @@ struct PostFxUniforms {
     sun_dir_shafts: vec4<f32>,        // xyz = unit vector TOWARD sun, w = sun_shafts_active (0/1)
     sun_color_intensity: vec4<f32>,   // xyz = linear sun rgb, w = sun intensity
     shaft_params: vec4<f32>,          // x = intensity, y = density, z = anisotropy g, w = max_distance
-    vol_meta: vec4<f32>,              // x = local_fog_count (0..=8), y = shaft_steps (0..=32), zw = 0
+    vol_meta: vec4<f32>,              // x = local_fog_count (0..=8), y = shaft_steps (0..=32), z = bloom_spread ([0.25..=4.0]), w = 0
     fog_volumes: array<LocalFogVolumeGpu, 8>,
 }
 
@@ -88,41 +88,112 @@ fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
     return clamp(clean, vec3<f32>(0.0), vec3<f32>(65504.0));
 }
 
-fn sample_box4(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, radius: f32) -> vec3<f32> {
-    let dims = vec2<f32>(textureDimensions(tex, 0));
-    let off = vec2<f32>(radius) / max(dims, vec2<f32>(1.0));
-    let c0 = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-off.x, -off.y), 0.0).rgb);
-    let c1 = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(off.x, -off.y), 0.0).rgb);
-    let c2 = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-off.x, off.y), 0.0).rgb);
-    let c3 = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(off.x, off.y), 0.0).rgb);
-    return (c0 + c1 + c2 + c3) * 0.25;
-}
-
-@fragment
-fn fs_bloom_extract(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let c = sample_box4(hdr_or_src_tex, linear_sampler, in.uv, 0.5);
-    let threshold = post.params1.x;
-    let soft_knee = post.params1.y;
+fn extract_bloom_bright(c: vec3<f32>, threshold: f32, soft_knee: f32) -> vec3<f32> {
     let luma = max(c.r, max(c.g, c.b));
     let knee = threshold * soft_knee + 1e-5;
     let soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
     let soft_c = (soft * soft) / (4.0 * knee);
     let contrib = max(soft_c, luma - threshold) / max(luma, 1e-5);
     // Cap extract output at 1024.0 so up to 5 additive upsamples cannot overflow f16 (65504.0).
-    let extracted = clamp(c * max(contrib, 0.0), vec3<f32>(0.0), vec3<f32>(1024.0));
-    return vec4<f32>(extracted, 1.0);
+    return clamp(c * max(contrib, 0.0), vec3<f32>(0.0), vec3<f32>(1024.0));
+}
+
+fn sample_jimenez13_extract(
+    tex: texture_2d<f32>,
+    samp: sampler,
+    uv: vec2<f32>,
+    threshold: f32,
+    soft_knee: f32,
+) -> vec3<f32> {
+    // Jorge Jimenez (SIGGRAPH 2014) 13-tap checkerboard downsample with per-tap soft-knee
+    // threshold extraction so single-pixel HDR glints survive downsampling smoothly without
+    // pre-threshold dilution or blocky 2x2 hot-square aliasing on mip 0.
+    let dims = vec2<f32>(textureDimensions(tex, 0));
+    let t = vec2<f32>(1.0) / max(dims, vec2<f32>(1.0));
+    let a = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x, -2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let b = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0,       -2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let c = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x, -2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let d = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x,  0.0      ), 0.0).rgb), threshold, soft_knee);
+    let e = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv,                                    0.0).rgb), threshold, soft_knee);
+    let f = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x,  0.0      ), 0.0).rgb), threshold, soft_knee);
+    let g = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x,  2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let h = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0,        2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let i = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x,  2.0 * t.y), 0.0).rgb), threshold, soft_knee);
+    let j = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x, -t.y), 0.0).rgb), threshold, soft_knee);
+    let k = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x, -t.y), 0.0).rgb), threshold, soft_knee);
+    let l = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x,  t.y), 0.0).rgb), threshold, soft_knee);
+    let m = extract_bloom_bright(sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x,  t.y), 0.0).rgb), threshold, soft_knee);
+    return (e + j + k + l + m) * 0.125
+        + (b + d + f + h) * 0.0625
+        + (a + c + g + i) * 0.03125;
+}
+
+fn sample_jimenez13(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>) -> vec3<f32> {
+    // Jorge Jimenez (SIGGRAPH 2014) 13-tap checkerboard-weighted downsample:
+    //   center + 4 inner (+/-1 texel): 0.125 each (5 * 0.125 = 0.625)
+    //   4 axis midpoints (+/-2 texel): 0.0625 each (4 * 0.0625 = 0.250)
+    //   4 outer corners (+/-2 texel):  0.03125 each (4 * 0.03125 = 0.125)
+    // Exact power-of-two weights summing to 1.000.
+    let dims = vec2<f32>(textureDimensions(tex, 0));
+    let t = vec2<f32>(1.0) / max(dims, vec2<f32>(1.0));
+    let a = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x, -2.0 * t.y), 0.0).rgb);
+    let b = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0,       -2.0 * t.y), 0.0).rgb);
+    let c = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x, -2.0 * t.y), 0.0).rgb);
+    let d = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x,  0.0      ), 0.0).rgb);
+    let e = sanitize_hdr(textureSampleLevel(tex, samp, uv,                                    0.0).rgb);
+    let f = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x,  0.0      ), 0.0).rgb);
+    let g = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-2.0 * t.x,  2.0 * t.y), 0.0).rgb);
+    let h = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0,        2.0 * t.y), 0.0).rgb);
+    let i = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 2.0 * t.x,  2.0 * t.y), 0.0).rgb);
+    let j = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x, -t.y), 0.0).rgb);
+    let k = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x, -t.y), 0.0).rgb);
+    let l = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x,  t.y), 0.0).rgb);
+    let m = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x,  t.y), 0.0).rgb);
+    return (e + j + k + l + m) * 0.125
+        + (b + d + f + h) * 0.0625
+        + (a + c + g + i) * 0.03125;
+}
+
+fn sample_tent9(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, spread: f32) -> vec3<f32> {
+    // Jorge Jimenez (SIGGRAPH 2014) 3x3 bilinear tent ([1,2,1; 2,4,2; 1,2,1] / 16).
+    let dims = vec2<f32>(textureDimensions(tex, 0));
+    let t = vec2<f32>(spread) / max(dims, vec2<f32>(1.0));
+    let tl = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x, -t.y), 0.0).rgb);
+    let tc = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0, -t.y), 0.0).rgb);
+    let tr = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x, -t.y), 0.0).rgb);
+    let ml = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x,  0.0), 0.0).rgb);
+    let mc = sanitize_hdr(textureSampleLevel(tex, samp, uv,                         0.0).rgb);
+    let mr = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x,  0.0), 0.0).rgb);
+    let bl = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>(-t.x,  t.y), 0.0).rgb);
+    let bc = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( 0.0,  t.y), 0.0).rgb);
+    let br = sanitize_hdr(textureSampleLevel(tex, samp, uv + vec2<f32>( t.x,  t.y), 0.0).rgb);
+    return (mc * 4.0 + (tc + ml + mr + bc) * 2.0 + (tl + tr + bl + br)) * 0.0625;
+}
+
+@fragment
+fn fs_bloom_extract(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let extracted = sample_jimenez13_extract(
+        hdr_or_src_tex,
+        linear_sampler,
+        in.uv,
+        post.params1.x,
+        post.params1.y,
+    );
+    return vec4<f32>(clamp(extracted, vec3<f32>(0.0), vec3<f32>(1024.0)), 1.0);
 }
 
 @fragment
 fn fs_bloom_downsample(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let c = sample_box4(hdr_or_src_tex, linear_sampler, in.uv, 0.5);
+    let c = sample_jimenez13(hdr_or_src_tex, linear_sampler, in.uv);
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1024.0)), 1.0);
 }
 
 @fragment
 fn fs_bloom_upsample(in: FullscreenOut) -> @location(0) vec4<f32> {
-    // 4-tap bilinear tent with gentle scatter falloff (additive blended onto target mip).
-    let c = sample_box4(hdr_or_src_tex, linear_sampler, in.uv, 0.5) * 0.85;
+    // 3x3 bilinear tent with tunable coarse-mip spread and gentle scatter falloff
+    // (additive blended onto target mip).
+    let spread = clamp(post.vol_meta.z, 0.25, 4.0);
+    let c = sample_tent9(hdr_or_src_tex, linear_sampler, in.uv, spread) * 0.85;
     return vec4<f32>(sanitize_hdr(c), 1.0);
 }
 
@@ -547,8 +618,11 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
     }
 
-    // Optional Depth-of-Field bokeh blur in linear HDR (12-tap Vogel disk with near-field
-    // bleed guard; adapted from azakhary/humanoit, MIT).
+    // Optional Depth-of-Field bokeh blur in linear HDR:
+    // - 0.15 < blur_r < 1.6 px: variance-matched 3x3 separable filter (avoids integer-rounding
+    //   pops in the focus transition zone while preserving the near-field bleed guard).
+    // - blur_r >= 1.6 px: 12-tap Vogel disk with near-field bleed guard (adapted from
+    //   azakhary/humanoit, MIT).
     var center_coc = 0.0;
     var blur_r = 0.0;
     if post.dof_params.w > 0.5 && post.dof_params.z > 0.0 {
@@ -557,7 +631,41 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         let max_blur_px = post.dof_params.z;
         center_coc = clamp((view_z - focus_dist) / focus_range, -1.0, 1.0);
         blur_r = abs(center_coc) * max_blur_px;
-        if blur_r > 0.25 {
+        if blur_r > 0.15 && blur_r < 1.6 {
+            // 1D kernel [a, 1 - 2a, a] has variance 2a; matching uniform disk variance blur_r^2 / 4
+            // yields a = blur_r^2 / 8, saturating at the uniform 3x3 ceiling a = 1/3 near sqrt(8/3) ~= 1.633 px.
+            // Scaling by smoothstep(0.15, 0.30, blur_r) makes entry from sharp C1 continuous at 0.15 px.
+            let a = clamp(blur_r * blur_r * 0.125, 0.0, 1.0 / 3.0) * smoothstep(0.15, 0.30, blur_r);
+            let c_w = 1.0 - 2.0 * a;
+            let w_center = c_w * c_w;
+            let w_card = a * c_w;
+            let w_diag = a * a;
+            var acc = hdr * w_center;
+            var w_sum = w_center;
+            for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+                for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let sc = coord + vec2<i32>(dx, dy);
+                    if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+                        continue;
+                    }
+                    let ds = textureLoad(scene_depth_tex, sc, 0);
+                    let zs = linear_depth(ds, near, far);
+                    let coc_s = clamp((zs - focus_dist) / focus_range, -1.0, 1.0);
+                    // Near-field bleed guard: reject sharp foreground taps bleeding into blurred background.
+                    if zs < view_z - 0.1 && abs(coc_s) < abs(center_coc) * 0.5 {
+                        continue;
+                    }
+                    let w = select(w_diag, w_card, dx == 0 || dy == 0);
+                    let sample_c = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+                    acc = acc + sample_c * w;
+                    w_sum = w_sum + w;
+                }
+            }
+            hdr = sanitize_hdr(acc / w_sum);
+        } else if blur_r >= 1.6 {
             var acc = hdr;
             var w_sum = 1.0;
             for (var i: i32 = 0; i < 12; i = i + 1) {
@@ -772,7 +880,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
 
     // Optional single-pass edge-aware spatial AA (skipped when pixel is DoF-blurred
     // or touched by a silhouette outline; adapted from azakhary/humanoit, MIT).
-    if post.aa_params.z > 0.5 && post.aa_params.x > 0.0 && blur_r <= 0.5 && outline_blend < 0.01 {
+    if post.aa_params.z > 0.5 && post.aa_params.x > 0.0 && blur_r <= 0.15 && outline_blend < 0.01 {
         let cl = clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0), max_coord);
         let cr = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
         let cu = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), max_coord);
