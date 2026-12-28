@@ -13,9 +13,13 @@ fn headless_renderer(width: u32, height: u32) -> Renderer {
         width,
         height,
         shadow_size: 256,
-        backend: BackendPref::Software,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
     })
-    .expect("software Vulkan renderer should initialize")
+    .expect("headless renderer should initialize")
 }
 
 fn flat_scene_frame() -> Frame {
