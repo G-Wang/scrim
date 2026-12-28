@@ -1,7 +1,8 @@
 //! Built-in `scrim` CLI subcommands (`help`, `describe`, `run`, `ctl`, `attach`,
 //! `test`, `replay`, `diff`, `fuzz`, `plot`) and public API catalog.
 //!
-//! Every command validates all flags strictly (rejecting unknown flags with
+//! An explicit help request takes precedence over command arguments. Otherwise
+//! every command validates all flags strictly (rejecting unknown flags with
 //! `E-USAGE`), emits deterministic JSON (or NDJSON on live streaming commands),
 //! and operates solely through an explicit `&mut Host<'_>` with zero process-wide
 //! mutable globals.
@@ -38,8 +39,8 @@ use std::path::{Component, Path, PathBuf};
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "help",
-        "scrim help [--game <game.toml>]",
-        "List built-in commands and game verbs as JSON",
+        "scrim help [command] [--game <game.toml>]",
+        "List commands or describe one command without running it (also <command> --help or -h)",
     ),
     (
         "describe",
@@ -213,8 +214,18 @@ pub(crate) fn dispatch_io(host: &mut Host<'_>, args: &[String]) -> Result<Dispat
     let Some((cmd, rest)) = args.split_first() else {
         return cmd_help(host, &[]).map(DispatchOutcome::Json);
     };
+    if matches!(cmd.as_str(), "help" | "--help" | "-h") {
+        return cmd_help(host, rest).map(DispatchOutcome::Json);
+    }
+    if let Some(help) = command_help_args(cmd, rest) {
+        // A host may register an option-shaped name. Never execute such a
+        // verb on a help request or interpret it as an option to help itself.
+        if cmd.starts_with('-') {
+            return Err(usage(format!("invalid help topic `{cmd}`")));
+        }
+        return cmd_help(host, &help).map(DispatchOutcome::Json);
+    }
     match cmd.as_str() {
-        "help" | "--help" | "-h" => cmd_help(host, rest).map(DispatchOutcome::Json),
         "describe" => cmd_describe(host, rest).map(DispatchOutcome::Json),
         "run" => cmd_run_io(host, rest),
         "ctl" => cmd_ctl(rest).map(DispatchOutcome::Json),
@@ -507,13 +518,46 @@ fn parse_set_arg(raw: &str, flag: &str) -> Result<(String, Value), Error> {
     Ok((path.to_string(), parse_cli_value(val_str)?))
 }
 
+/// Recognize help before dispatch, including before invoking a host verb.
+/// Only the command name and explicit game selection belong to the help
+/// request. Never forward scenario arguments or side-effect flags to a runner.
+fn command_help_args(cmd: &str, rest: &[String]) -> Option<Vec<String>> {
+    let is_help = |s: &str| matches!(s, "--help" | "-h");
+    if !rest.iter().any(|arg| is_help(arg)) {
+        return None;
+    }
+    let mut args = vec![cmd.to_string()];
+    let mut found = false;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--" => break,
+            a if is_help(a) => found = true,
+            "--game" => {
+                args.push(arg.clone());
+                args.extend(iter.next().cloned());
+            }
+            a if a.starts_with("--game=") => args.push(arg.clone()),
+            flag if is_known_value_flag(flag) => {
+                iter.next();
+            }
+            _ => {}
+        }
+    }
+    found.then_some(args)
+}
+
+fn command_usage(bin: &str, usage: &str) -> String {
+    usage
+        .strip_prefix("scrim ")
+        .map_or_else(|| usage.to_string(), |rest| format!("{bin} {rest}"))
+}
+
 fn commands_json(bin_name: &str) -> Vec<Value> {
     COMMANDS
         .iter()
         .map(|(name, usage, doc)| {
-            let rendered = usage
-                .strip_prefix("scrim ")
-                .map_or_else(|| (*usage).to_string(), |rest| format!("{bin_name} {rest}"));
+            let rendered = command_usage(bin_name, usage);
             json!({ "name": name, "usage": rendered, "doc": doc })
         })
         .collect()
@@ -521,6 +565,7 @@ fn commands_json(bin_name: &str) -> Vec<Value> {
 
 fn cmd_help(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut game_path: Option<PathBuf> = None;
+    let mut topic = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -544,29 +589,61 @@ fn cmd_help(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                 }
                 game_path = Some(PathBuf::from(val));
             }
+            "-h" | "--help" if topic.is_none() => topic = Some("help"),
+            name if !name.starts_with('-') && !name.is_empty() && topic.is_none() => {
+                topic = Some(name);
+            }
             other => {
                 return Err(usage(format!(
-                    "`help` accepts only optional `--game <game.toml>`, got `{other}`"
+                    "expected `help [command] [--game <game.toml>]`, got unexpected argument `{other}`"
                 )));
             }
         }
         i += 1;
     }
 
+    let bare = host.game().plugins.is_empty() && host.game().verbs.is_empty();
     if let Some(gp) = &game_path {
         let gf = load_game(gp)?;
-        if host.game().plugins.is_empty() && host.game().verbs.is_empty() {
+        if bare {
             let Some(runner) = &gf.runner else {
                 return Err(crate::errors::runner_err(format!(
                     "{}: no `runner` declared in `game.toml`; cannot delegate `help`",
                     gp.display()
                 )));
             };
-            return host.delegate(gp, runner, &["help".to_string()]);
+            let mut forwarded = vec!["help".to_string()];
+            forwarded.extend(topic.map(str::to_string));
+            return host.delegate(gp, runner, &forwarded);
         }
     }
 
     let bin = host.game().name;
+    let game = json!({ "name": bin, "doc": host.game().doc, "root": host.game().root });
+    if let Some(name) = topic {
+        let command = if let Some((_, synopsis, doc)) = COMMANDS.iter().find(|(n, _, _)| *n == name)
+        {
+            json!({
+                "name": name, "kind": "builtin",
+                "usage": command_usage(bin, synopsis), "doc": doc,
+            })
+        } else if let Some(verb) = host.game().verb(name) {
+            json!({
+                "name": name, "kind": "verb",
+                "usage": verb.usage, "doc": verb.doc,
+            })
+        } else {
+            let hint = if bare {
+                " or pass `--game <game.toml>` for game verbs"
+            } else {
+                ""
+            };
+            return Err(usage(format!(
+                "unknown command `{name}` (try `{bin} help`{hint})"
+            )));
+        };
+        return Ok(json!({ "ok": true, "game": game, "command": command }));
+    }
     let commands = commands_json(bin);
     let verbs: Vec<Value> = host
         .game()
@@ -576,11 +653,7 @@ fn cmd_help(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         .collect();
     Ok(json!({
         "ok": true,
-        "game": {
-            "name": bin,
-            "doc": host.game().doc,
-            "root": host.game().root,
-        },
+        "game": game,
         "commands": commands,
         "verbs": verbs,
         "hint": format!(

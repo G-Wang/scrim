@@ -681,3 +681,27 @@ fn subnormal_primitives_preserve_plain_query_and_fail_cleanly_on_hessian_overflo
     assert!(sub_box.query([2e-309, 2e-309, 0.0]).is_ok());
     assert!(sub_box.hessian([2e-309, 2e-309, 0.0]).is_err());
 }
+
+#[test]
+fn offset_query_follows_rotations_and_validates_both_operands() {
+    let root = SdfNode::Transform {
+        translation: [0.25, 0.5, 1.0],
+        rotation_xyzw: [0., 0., 1., 0.],
+        child: Box::new(SdfNode::Transform {
+            translation: [0.125, 0.25, 0.],
+            rotation_xyzw: [0., 1., 0., 0.],
+            child: Box::new(SdfNode::Primitive(SdfPrimitive::Box {
+                half_extents: [0.25, 0.125, 0.25],
+            })),
+        }),
+    };
+    let sdf = root.prepare().unwrap();
+    let p = [0.25, 0.5, 1.0];
+    assert_eq!(
+        sdf.query_with_offset(p, [0.5, -0.25, 0.0]).unwrap(),
+        sdf.query([0.75, 0.25, 1.0]).unwrap()
+    );
+    assert!(sdf.query_with_offset([f64::NAN; 3], p).is_err());
+    assert!(sdf.query_with_offset(p, [f64::INFINITY; 3]).is_err());
+    assert!(sdf.query_with_offset([f64::MAX; 3], [f64::MAX; 3]).is_err());
+}

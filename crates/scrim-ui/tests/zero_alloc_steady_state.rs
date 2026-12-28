@@ -9,19 +9,28 @@ use scrim_ui::{
     rasterize_rgba8,
 };
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn record_alloc_if_counting() {
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = ALLOC_COUNT.try_with(|n| n.set(n.get().saturating_add(1)));
+        }
+    });
+}
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_counting();
         unsafe { System.alloc(layout) }
     }
 
@@ -30,9 +39,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_counting();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -44,17 +51,17 @@ struct CountGuard;
 
 impl Drop for CountGuard {
     fn drop(&mut self) {
-        COUNTING.store(false, Ordering::SeqCst);
+        COUNTING.with(|c| c.set(false));
     }
 }
 
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|n| n.set(0));
+    COUNTING.with(|c| c.set(true));
     let guard = CountGuard;
     let res = f();
     drop(guard);
-    (res, ALLOC_COUNT.load(Ordering::SeqCst))
+    (res, ALLOC_COUNT.with(Cell::get))
 }
 
 #[test]

@@ -155,13 +155,17 @@ struct Plant {
     onset_normal: DVec3,
 }
 
+fn attachment_offset(bone: Trs, point: Vec3) -> DVec3 {
+    bone.rotation.as_dquat().normalize() * (bone.scale.as_dvec3() * point.as_dvec3())
+}
+
 impl Plant {
     fn point(&self, p: Vec3) -> SupportPoint {
         let basis = self.support.rotation.as_dquat().normalize().conjugate();
         let scale = self.support.scale.as_dvec3();
         let body = self.body.rotation.as_dquat().normalize();
         let bone = self.bone;
-        let local = bone.rotation.as_dquat().normalize() * (bone.scale.as_dvec3() * p.as_dvec3());
+        let local = attachment_offset(bone, p);
         let offset = self.body.translation.as_dvec3() - self.support.translation.as_dvec3();
         SupportPoint {
             root: (basis * offset) / scale,
@@ -397,5 +401,219 @@ impl MotionAnalyzer {
             motion: Self::analyze(frames, feet, skeleton, bind_eps),
             contacts: report,
         })
+    }
+}
+
+/// One oriented plane in the support's own coordinates. The positive side
+/// of the plane is free space. Points on the plane have zero clearance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SupportPlane {
+    /// Stable across samples, even when the support moves.
+    pub support_id: u64,
+    pub support_kind: SupportKind,
+    /// Local to world. Use identity to author a plane in world coordinates.
+    pub support_transform: Trs,
+    pub plane_point_local: Vec3,
+    /// Unit normal before applying the support transform.
+    pub support_normal_local: Vec3,
+}
+
+mod sdf;
+pub use sdf::{AttachmentSampleSphere, SdfClearanceReport, WorstSdfClearanceEvent};
+
+// Plane and SDF measurements accept exactly the same pose domain, even
+// when the current frame has no surface or the list of samples is empty.
+fn attachment_bone_count(frames: &[MotionFrame], label: &str) -> Result<usize, Error> {
+    let count = frames
+        .first()
+        .map_or(MAX_SKELETON_BONES, |frame| frame.model_bones.len());
+    if count > MAX_SKELETON_BONES {
+        return Err(anim_err(format!(
+            "{label}: {count} bones exceed {MAX_SKELETON_BONES}"
+        )));
+    }
+    Ok(count)
+}
+
+fn attachment_transforms(
+    frame: &MotionFrame,
+    count: usize,
+    bones: &mut Vec<Trs>,
+    error: &dyn Fn(&str) -> Error,
+) -> Result<Trs, Error> {
+    let body = checked(Trs::from_tr(frame.body_pos, frame.body_rot), "body")
+        .map_err(|e| error(&e.message))?;
+    if frame.model_bones.len() != count {
+        return Err(error(&format!(
+            "expected {count} model bones, found {}",
+            frame.model_bones.len()
+        )));
+    }
+    bones.clear();
+    for (i, b) in frame.model_bones.iter().enumerate() {
+        bones.push(checked(*b, "model").map_err(|e| error(&format!("bone {i}: {}", e.message)))?);
+    }
+    Ok(body)
+}
+
+/// A rigid attachment sample, such as the end of a boot or a sword tip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachmentSamplePoint {
+    pub bone_index: usize,
+    /// Position relative to this bone, before the bone's scale and rotation.
+    pub local_point: Vec3,
+}
+
+/// First occurrence of the minimum signed distance across all point-plane pairs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorstClearanceEvent {
+    pub frame_index: usize,
+    pub point_index: usize,
+    /// Index within this frame's plane slice. A support can have several planes.
+    pub plane_index: usize,
+    pub bone_index: usize,
+    pub support_id: u64,
+    pub support_kind: SupportKind,
+    pub signed_clearance_m: f32,
+}
+
+/// Plane clearance of sampled geometry, independent of plant phase and slip.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttachmentClearanceReport {
+    /// Number of point-plane pairs measured across all frames.
+    pub evaluated_samples: usize,
+    /// Negative means penetration. None means no pair was evaluated.
+    pub min_signed_clearance_m: Option<f32>,
+    pub penetration_count: usize,
+    /// Present even when the minimum is positive. Equal values keep the
+    /// first sample in frame, point, then support order. Ranking uses f64
+    /// before rounding the reported distance to f32.
+    pub worst: Option<WorstClearanceEvent>,
+}
+
+impl MotionAnalyzer {
+    /// Measure each attached point against the planes supplied for its frame.
+    /// Use one slice of planes per frame, including an empty slice where a
+    /// support is absent. Planes are infinite. Supply only surfaces relevant
+    /// to this attachment, e.g. the tread under this foot.
+    ///
+    /// This is an offline geometric query over body and model transforms.
+    /// It does not use velocities, local bone poses or stance annotations.
+    /// Sampling a deformed mesh requires providing its updated points in
+    /// bone coordinates for each frame (call with one frame at a time).
+    pub fn attachment_clearance(
+        frames: &[MotionFrame],
+        points: &[AttachmentSamplePoint],
+        supports: &[&[SupportPlane]],
+    ) -> Result<AttachmentClearanceReport, Error> {
+        if frames.len() != supports.len() {
+            return Err(anim_err(format!(
+                "attachment_clearance: {} frames but {} support slices",
+                frames.len(),
+                supports.len()
+            )));
+        }
+        let count = attachment_bone_count(frames, "attachment_clearance")?;
+        for (i, p) in points.iter().enumerate() {
+            if p.bone_index >= count {
+                return Err(anim_err(format!(
+                    "attachment_clearance point {i}: bone {} outside 0..{count}",
+                    p.bone_index
+                )));
+            }
+            if !vec3_in_range(p.local_point, -MAX_POSE_COORD, MAX_POSE_COORD) {
+                return Err(anim_err(format!(
+                    "attachment_clearance point {i}: local_point must be finite within ±{MAX_POSE_COORD}"
+                )));
+            }
+        }
+        let mut report = AttachmentClearanceReport::default();
+        let mut minimum = f64::INFINITY;
+        let mut kinds = BTreeMap::new();
+        let mut bones = Vec::with_capacity(count);
+        let mut planes = Vec::new();
+        for (frame_index, (frame, &surfaces)) in frames.iter().zip(supports).enumerate() {
+            let error =
+                |why: &str| anim_err(format!("attachment_clearance frame {frame_index}: {why}"));
+            let body = attachment_transforms(frame, count, &mut bones, &error)?;
+            planes.clear();
+            for (i, plane) in surfaces.iter().enumerate() {
+                let invalid =
+                    |why: &str| error(&format!("plane {i} (support {}): {why}", plane.support_id));
+                if *kinds.entry(plane.support_id).or_insert(plane.support_kind)
+                    != plane.support_kind
+                {
+                    return Err(invalid("support kind changed"));
+                }
+                if !vec3_in_range(plane.plane_point_local, -MAX_POSE_COORD, MAX_POSE_COORD) {
+                    return Err(invalid("plane_point_local is not a finite in-range point"));
+                }
+                let n = plane.support_normal_local.as_dvec3();
+                if !n.is_finite() || (n.length() - 1.).abs() > 1e-3 {
+                    return Err(invalid("support_normal_local must be a finite unit vector"));
+                }
+                let trs = checked(plane.support_transform, "support_transform")
+                    .map_err(|e| invalid(&e.message))?;
+                // Project each plane once into the body's axes. This is the
+                // same inverse-transpose normal as Plant::measure. Keep
+                // distances in metres: dividing and multiplying a point by
+                // the support scale can turn exact contact into penetration.
+                // Multiply the plane equation by det(S) > 0. This is
+                // (n / scale) * det(S) without any rounded reciprocals.
+                // Normalize once at the end, after cancellation.
+                let s = trs.scale.as_dvec3();
+                let determinant = s.x * s.y * s.z;
+                let normal = n * DVec3::new(s.y * s.z, s.x * s.z, s.x * s.y);
+                let length = normal.length();
+                let rotation = trs.rotation.as_dquat().normalize();
+                let offset = body.translation.as_dvec3() - trs.translation.as_dvec3();
+                let origin = plane.plane_point_local.as_dvec3().dot(n) * determinant;
+                let height = (rotation.conjugate() * offset).dot(normal) - origin;
+                let body_normal = if body.rotation == trs.rotation {
+                    normal
+                } else {
+                    (body.rotation.as_dquat().normalize().conjugate() * rotation) * normal
+                };
+                planes.push((plane, height, body_normal, length));
+            }
+            if planes.is_empty() {
+                continue;
+            }
+            let pairs = points
+                .len()
+                .checked_mul(planes.len())
+                .and_then(|n| report.evaluated_samples.checked_add(n))
+                .ok_or_else(|| error("sample count overflow"))?;
+            report.evaluated_samples = pairs;
+            for (point_index, p) in points.iter().enumerate() {
+                let bone = bones[p.bone_index];
+                let point = attachment_offset(bone, p.local_point);
+                for (plane_index, &(plane, height, normal, length)) in planes.iter().enumerate() {
+                    // Keep the small sole offset separate from both origins.
+                    let distance =
+                        (height + bone.translation.as_dvec3().dot(normal) + point.dot(normal))
+                            / length;
+                    let d = canon_f32(distance as f32);
+                    if !d.is_finite() {
+                        return Err(error(&format!("point {point_index}: non-finite clearance")));
+                    }
+                    report.penetration_count += usize::from(distance < 0.);
+                    if distance < minimum {
+                        minimum = distance;
+                        report.min_signed_clearance_m = Some(d);
+                        report.worst = Some(WorstClearanceEvent {
+                            frame_index,
+                            point_index,
+                            plane_index,
+                            bone_index: p.bone_index,
+                            support_id: plane.support_id,
+                            support_kind: plane.support_kind,
+                            signed_clearance_m: d,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(report)
     }
 }

@@ -4,8 +4,10 @@
 
 mod contact;
 pub use contact::{
-    AnnotatedMotionSummary, ContactPhase, ContactSlipReport, FootContactAnnotation, FootSide,
-    FrameFootContacts, SlipSource, SupportKind, WorstContactEvent,
+    AnnotatedMotionSummary, AttachmentClearanceReport, AttachmentSamplePoint,
+    AttachmentSampleSphere, ContactPhase, ContactSlipReport, FootContactAnnotation, FootSide,
+    FrameFootContacts, SdfClearanceReport, SlipSource, SupportKind, SupportPlane,
+    WorstClearanceEvent, WorstContactEvent, WorstSdfClearanceEvent,
 };
 
 use std::collections::BTreeMap;

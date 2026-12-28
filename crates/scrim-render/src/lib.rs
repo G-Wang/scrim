@@ -102,6 +102,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod image;
@@ -117,6 +118,7 @@ pub mod sss_lut;
 #[doc(hidden)]
 pub use scrim as __scrim;
 
+pub use backend::{FrameRenderer, RendererBackendKind};
 #[cfg(all(feature = "cli", feature = "gpu"))]
 pub use cli::run_clip;
 #[cfg(feature = "cli")]
