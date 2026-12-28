@@ -183,6 +183,43 @@ fn timing_is_opt_in_bit_exact_and_unavailable_on_default_features_empty_device()
     assert_eq!(renderer.last_frame_timing(), Some(&t3));
 }
 
+// Exhaust pending work in the test only. A valid report must actually
+// arrive, including when resolve and map take separate polls.
+fn check_completed_passes(r: &mut Renderer, seq: u64) {
+    let mut gpu = r.last_frame_timing().unwrap().gpu.clone();
+    if !r.gpu_timestamps_supported() {
+        assert_eq!(gpu.status, GpuTimingStatus::Unavailable);
+        assert_eq!(gpu.total_gpu_busy_ms, None);
+        assert!(gpu.unavailable_reason.is_some());
+        return;
+    }
+    for _ in 0..2 {
+        if gpu.frame_seq == Some(seq) && gpu.status != GpuTimingStatus::Pending {
+            break;
+        }
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if let Some(done) = r
+            .poll_gpu_timings()
+            .into_iter()
+            .find(|g| g.frame_seq == Some(seq))
+        {
+            gpu = done;
+        }
+    }
+    assert_eq!(gpu.frame_seq, Some(seq));
+    assert_eq!(gpu.status, GpuTimingStatus::Ready, "{gpu:?}");
+    assert_eq!(gpu.unavailable_reason, None);
+    assert!(!gpu.truncated);
+    let names: Vec<_> = gpu.passes.iter().map(|p| p.pass_name.as_str()).collect();
+    for expected in ["sun_shadow", "main", "composite"] {
+        assert!(names.contains(&expected), "missing {expected} in {gpu:?}");
+    }
+    let busy = gpu.total_gpu_busy_ms.unwrap();
+    let sum: f64 = gpu.passes.iter().map(|p| p.duration_ms).sum();
+    assert!(busy >= 0.0 && busy.is_finite());
+    assert!(busy <= sum + 1e-6, "merged duration {busy} exceeds {sum}");
+}
+
 #[test]
 fn opt_in_gpu_timestamps_constructor_records_valid_intervals_or_unavailable_cleanly() {
     let mut r_default = Renderer::new(test_cfg(96, 64)).unwrap();
@@ -199,44 +236,7 @@ fn opt_in_gpu_timestamps_constructor_records_valid_intervals_or_unavailable_clea
     );
 
     let rep = r_ts.last_frame_timing().unwrap().clone();
-    if r_ts.gpu_timestamps_supported() {
-        // After synchronous readback inside `render()`, poll_harvest already ran.
-        // Accept Ready (typical on Lavapipe/Vulkan/Metal) or Pending if driver defers map.
-        match rep.gpu.status {
-            GpuTimingStatus::Ready => {
-                assert_eq!(rep.gpu.frame_seq, Some(1));
-                assert_eq!(rep.gpu.unavailable_reason, None);
-                assert!(!rep.gpu.passes.is_empty(), "expected timed GPU passes");
-                let pass_names: Vec<&str> = rep
-                    .gpu
-                    .passes
-                    .iter()
-                    .map(|p| p.pass_name.as_str())
-                    .collect();
-                assert!(pass_names.contains(&"sun_shadow"), "{pass_names:?}");
-                assert!(pass_names.contains(&"main"), "{pass_names:?}");
-                assert!(pass_names.contains(&"composite"), "{pass_names:?}");
-                let busy = rep
-                    .gpu
-                    .total_gpu_busy_ms
-                    .expect("Ready report must have total_gpu_busy_ms");
-                let sum: f64 = rep.gpu.passes.iter().map(|p| p.duration_ms).sum();
-                assert!(busy >= 0.0 && busy.is_finite());
-                assert!(
-                    busy <= sum + 1e-6,
-                    "merged union ({busy}) must never exceed naive sum ({sum})"
-                );
-            }
-            GpuTimingStatus::Pending => {
-                assert_eq!(rep.gpu.total_gpu_busy_ms, None);
-            }
-            other => panic!("unexpected GPU timing status on supported device: {other:?}"),
-        }
-    } else {
-        assert_eq!(rep.gpu.status, GpuTimingStatus::Unavailable);
-        assert_eq!(rep.gpu.total_gpu_busy_ms, None);
-        assert!(rep.gpu.unavailable_reason.is_some());
-    }
+    check_completed_passes(&mut r_ts, 1);
 
     // Host `render_to_view_prepared` submits non-blockingly and exposes `poll_gpu_timings()`.
     let prepared = PreparedFrame::prepare(&frame).unwrap();
@@ -244,12 +244,7 @@ fn opt_in_gpu_timestamps_constructor_records_valid_intervals_or_unavailable_clea
         post_fx_tests::make_target(&r_ts.device, r_ts.target_format, 96, 64);
     r_ts.render_to_view_prepared(&prepared, &target_view, 96, 64)
         .unwrap();
-    let harvested = r_ts.poll_gpu_timings();
-    for h in &harvested {
-        if h.status == GpuTimingStatus::Ready {
-            assert!(h.total_gpu_busy_ms.is_some());
-        }
-    }
+    check_completed_passes(&mut r_ts, 2);
     let host_rep = r_ts.last_frame_timing().unwrap();
     assert_eq!(host_rep.frame_seq, 2);
     assert_eq!(host_rep.cpu.wait_ms, 0.0);

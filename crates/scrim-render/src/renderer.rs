@@ -1401,9 +1401,47 @@ impl Renderer {
     }
 
     /// Non-blockingly harvests any completed GPU pass timestamp reports from prior submissions
-    /// (`device.poll(PollType::Poll)`). Never blocks or waits synchronously for the GPU.
+    /// (`device.poll(PollType::Poll)`). On Metal an initial poll may submit a
+    /// deferred counter resolve. Continue polling to collect its mapped result.
+    /// Never blocks or waits synchronously for the GPU.
     pub fn poll_gpu_timings(&mut self) -> Vec<GpuTimingReport> {
         self.timing.poll_harvest(&self.device)
+    }
+
+    /// Only the single-view offline clip exporter needs to drain each sample.
+    /// This runs after synchronous pixel readback, outside the measured frame.
+    #[cfg(feature = "cli")]
+    pub(crate) fn clip_timing(&mut self) -> Result<Option<FrameTimingReport>, Error> {
+        let Some(mut report) = self.last_frame_timing().cloned() else {
+            return Ok(None);
+        };
+        let seq = report.frame_seq;
+        let matches = |gpu: &GpuTimingReport| {
+            gpu.frame_seq == Some(seq)
+                && gpu.view_index == Some(0)
+                && gpu.status != GpuTimingStatus::Pending
+        };
+        if !self.gpu_timestamps_supported() || matches(&report.gpu) {
+            return Ok(Some(report));
+        }
+        // Metal can require two polls, one for the draw and one for its resolve.
+        for _ in 0..2 {
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| {
+                    render_err(format!("wgpu device poll failed during clip timing: {e}"))
+                })?;
+            if let Some(gpu) = self.poll_gpu_timings().into_iter().find(matches) {
+                report.gpu = gpu;
+                return Ok(Some(report));
+            }
+        }
+        report.gpu = GpuTimingReport {
+            frame_seq: Some(seq),
+            view_index: Some(0),
+            ..GpuTimingReport::unavailable("no matching GPU sample after clip readback")
+        };
+        Ok(Some(report))
     }
 
     /// Returns the number of cached procedural GPU meshes currently retained.
@@ -2664,7 +2702,7 @@ impl Renderer {
                 );
             }
             if let Some(rec) = gpu_rec.as_ref() {
-                rec.encode_resolve(&mut encoder);
+                self.timing.encode_resolve(rec, &mut encoder);
             }
             if let Some(sw) = encode_sw {
                 cpu_timing.encode_ms += sw.elapsed_ms();
