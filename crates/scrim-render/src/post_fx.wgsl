@@ -2,8 +2,8 @@
 // - Pass 2a: Soft-knee bloom bright-pass extract + Jimenez (2014) 13-tap half-res downsample
 // - Pass 2b: Progressive Jimenez (2014) 13-tap checkerboard bloom downsample
 // - Pass 2c: Additive 3x3 bilinear tent bloom upsample with tunable coarse-mip spread
-// - Pass 2d: Optional 16-tap IGN-rotated upper-20% bisection-trimmed SSGI gather
-// - Pass 3:  Composite (linear HDR + DoF with small-CoC 3x3 fallback + AO + 5x5 depth-bilateral SSGI
+// - Pass 2d: Optional half-res 12-tap IGN-rotated zero-spill SSA trimmed SSGI gather
+// - Pass 3:  Composite (linear HDR + DoF with small-CoC 3x3 fallback + AO + continuous R=2 half-res depth-bilateral SSGI
 //            + bloom + atmosphere fog/shafts + depth outline + exposure + ACES/Reinhard/AgX + sRGB)
 
 struct LocalFogVolumeGpu {
@@ -208,13 +208,17 @@ fn linear_depth(d: f32, near: f32, far: f32) -> f32 {
     return clamp(near / denom, near, far);
 }
 
-fn view_pos_at(c: vec2<i32>, dims_f: vec2<f32>, near: f32, far: f32) -> vec4<f32> {
-    let d = textureLoad(scene_depth_tex, c, 0);
+fn view_pos_from_depth(c: vec2<i32>, d: f32, dims_f: vec2<f32>, near: f32, far: f32) -> vec4<f32> {
     let z = linear_depth(d, near, far);
     let uv = (vec2<f32>(c) + vec2<f32>(0.5)) / max(dims_f, vec2<f32>(1.0));
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ray = post.cam_fwd.xyz + ndc.x * post.cam_right.xyz + ndc.y * post.cam_up.xyz;
     return vec4<f32>(ray * z, z);
+}
+
+fn view_pos_at(c: vec2<i32>, dims_f: vec2<f32>, near: f32, far: f32) -> vec4<f32> {
+    let d = textureLoad(scene_depth_tex, c, 0);
+    return view_pos_from_depth(c, d, dims_f, near, far);
 }
 
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -595,94 +599,215 @@ fn eval_aa_neighbor_ldr(
     return apply_tint_and_tonemap(nh, mode);
 }
 
-// Pass 2d: Optional 16-tap IGN-rotated golden-angle SSGI gather with continuous upper-20%
-// bisection-trimmed mean (replaces discontinuous 3rd-order Winsorization so broad close-up
-// foreground contours produce a smooth monotonic penumbra with zero ghost-silhouette cliff
-// while preserving Issue #105 isolated HDR glint suppression and broad diffuse bounce).
+// Precomputed 12-tap golden-angle Vogel disk offsets (unit radius) so `fs_ssgi_gather`
+// computes `cos(rot)` / `sin(rot)` only once per half-res pixel instead of 12 times.
+const SSGI_RADIANCE_CEIL: f32 = 4.0;
+const SSGI_TRIM_ALPHA: f32 = 0.20;
+const SSGI_TAP_00: vec2<f32> = vec2<f32>(0.20412415, 0.00000000);
+const SSGI_TAP_01: vec2<f32> = vec2<f32>(-0.26069927, 0.23882188);
+const SSGI_TAP_02: vec2<f32> = vec2<f32>(0.03990420, -0.45468779);
+const SSGI_TAP_03: vec2<f32> = vec2<f32>(0.32859454, 0.42859339);
+const SSGI_TAP_04: vec2<f32> = vec2<f32>(-0.60301140, -0.10666423);
+const SSGI_TAP_05: vec2<f32> = vec2<f32>(0.57122503, -0.36336661);
+const SSGI_TAP_06: vec2<f32> = vec2<f32>(-0.19106360, 0.71074705);
+const SSGI_TAP_07: vec2<f32> = vec2<f32>(-0.36437900, -0.70158959);
+const SSGI_TAP_08: vec2<f32> = vec2<f32>(0.79055667, 0.28871003);
+const SSGI_TAP_09: vec2<f32> = vec2<f32>(-0.82244249, 0.33949230);
+const SSGI_TAP_10: vec2<f32> = vec2<f32>(0.39647162, -0.84723683);
+const SSGI_TAP_11: vec2<f32> = vec2<f32>(0.29298245, 0.93407420);
+
+fn ssgi_tap_offset(cs: vec2<f32>, tap: vec2<f32>, radius_px: f32) -> vec2<i32> {
+    let rot_dir = vec2<f32>(tap.x * cs.x - tap.y * cs.y, tap.x * cs.y + tap.y * cs.x);
+    return vec2<i32>(round(rot_dir * radius_px));
+}
+
+fn ssgi_eval_tap(
+    coord: vec2<i32>,
+    max_coord: vec2<i32>,
+    dims_f: vec2<f32>,
+    center_pos: vec4<f32>,
+    n_est: vec3<f32>,
+    near: f32,
+    far: f32,
+    inv_falloff: f32,
+    radius_px: f32,
+    cs: vec2<f32>,
+    tap: vec2<f32>,
+) -> vec4<f32> {
+    let off = ssgi_tap_offset(cs, tap, radius_px);
+    if off.x == 0 && off.y == 0 {
+        return vec4<f32>(0.0);
+    }
+    let sc = coord + off;
+    if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+        return vec4<f32>(0.0);
+    }
+    let ds = textureLoad(scene_depth_tex, sc, 0);
+    if ds >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let sp = view_pos_from_depth(sc, ds, dims_f, near, far);
+    let dz = abs(sp.w - center_pos.w);
+    let depth_w = exp(max(-dz * inv_falloff, -40.0));
+    let diff = sp.xyz - center_pos.xyz;
+    let diff_dir = safe_normalize(diff, n_est);
+    let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
+    let w = depth_w * facing;
+
+    let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+    let raw_peak = max(raw.r, max(raw.g, raw.b));
+    let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
+    return vec4<f32>(compressed, w);
+}
+
+fn ssgi_accum_kept_tap(
+    coord: vec2<i32>,
+    max_coord: vec2<i32>,
+    radius_px: f32,
+    cs: vec2<f32>,
+    tap: vec2<f32>,
+    kw: f32,
+) -> vec3<f32> {
+    if kw <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let sc = clamp(coord + ssgi_tap_offset(cs, tap, radius_px), vec2<i32>(0), max_coord);
+    let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
+    let raw_peak = max(raw.r, max(raw.g, raw.b));
+    let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
+    return compressed * kw;
+}
+
+// Pass 2d: Optional half-resolution 12-tap IGN-rotated golden-angle SSGI gather with
+// zero-spill SSA upper-20% continuous trimming and an exact flat-surface fast path.
+// Preserves Issue #137 smooth monotonic close-up penumbras and Issue #105 isolated HDR
+// glint suppression while eliminating thread-local array spills and 3/4 of gather pixels.
 @fragment
 fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(hdr_or_src_tex, 0));
     let dims_f = vec2<f32>(dims);
     let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
-    let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), max_coord);
+    // Map each half-res output texel to its representative full-res pixel `hcoord * 2`.
+    let hcoord = max(vec2<i32>(in.clip_pos.xy), vec2<i32>(0));
+    let coord = min(hcoord * 2, max_coord);
 
     let d_center = textureLoad(scene_depth_tex, coord, 0);
     if d_center >= 1.0 {
         return vec4<f32>(0.0);
     }
 
-    const SSGI_RADIANCE_CEIL: f32 = 4.0;
-    const SSGI_TRIM_ALPHA: f32 = 0.20;
     const TWO_PI: f32 = 6.2831853;
 
     let near = post.params0.y;
     let far = post.params0.z;
     let radius_px = post.ssgi_params.x;
     let intensity = post.ssgi_params.y;
-    let falloff = max(post.ssgi_params.z, 1e-4);
+    let inv_falloff = 1.0 / max(post.ssgi_params.z, 1e-4);
 
-    let center_pos = view_pos_at(coord, dims_f, near, far);
+    let center_pos = view_pos_from_depth(coord, d_center, dims_f, near, far);
     let n_est = estimate_normal(coord, max_coord, dims_f, center_pos, near, far);
 
-    // Deterministic stateless interleaved gradient noise rotation per pixel (zero flicker).
-    let rot = fract(52.9829189 * fract(dot(vec2<f32>(coord), vec2<f32>(0.06711056, 0.00583715)))) * TWO_PI;
+    // Deterministic stateless interleaved gradient noise rotation per half-res pixel (zero flicker).
+    let rot = fract(52.9829189 * fract(dot(vec2<f32>(hcoord), vec2<f32>(0.06711056, 0.00583715)))) * TWO_PI;
+    let cs = vec2<f32>(cos(rot), sin(rot));
 
-    var ws: array<f32, 16>;
-    var mags: array<f32, 16>;
-    var cols: array<vec3<f32>, 16>;
-    var w_sum = 0.0;
+    // Unrolled 12-tap gather storing weights and peak magnitudes strictly in 6 SSA vec4 registers
+    // (0 bytes of local arrays / zero thread-local memory spills).
+    var flat_bounce = vec3<f32>(0.0);
+    var lo_mag = SSGI_RADIANCE_CEIL;
     var hi = 0.0;
 
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let fi = f32(i);
-        let r = sqrt((fi + 0.5) / 16.0) * radius_px;
-        let ang = fi * GOLDEN_ANGLE + rot;
-        let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
-        if off.x == 0 && off.y == 0 {
-            continue;
-        }
-        let sc = coord + off;
-        if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
-            continue;
-        }
-        let ds = textureLoad(scene_depth_tex, sc, 0);
-        if ds >= 1.0 {
-            continue;
-        }
-        let sp = view_pos_at(sc, dims_f, near, far);
-        let dz = abs(sp.w - center_pos.w);
-        let depth_w = exp(max(-dz / falloff, -40.0));
-        let diff = sp.xyz - center_pos.xyz;
-        let diff_dir = safe_normalize(diff, n_est);
-        let facing = clamp(dot(diff_dir, n_est) * 0.5 + 0.5, 0.1, 1.0);
-        let w = depth_w * facing;
+    let t00 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_00);
+    let mg00 = max(t00.r, max(t00.g, t00.b));
+    flat_bounce = flat_bounce + t00.rgb * t00.w;
+    if t00.w > 0.0 { lo_mag = min(lo_mag, mg00); hi = max(hi, mg00); }
 
-        let raw = sanitize_hdr(textureLoad(hdr_or_src_tex, sc, 0).rgb);
-        let raw_peak = max(raw.r, max(raw.g, raw.b));
-        let compressed = raw / (1.0 + raw_peak / SSGI_RADIANCE_CEIL);
-        let mag = max(compressed.r, max(compressed.g, compressed.b));
+    let t01 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_01);
+    let mg01 = max(t01.r, max(t01.g, t01.b));
+    flat_bounce = flat_bounce + t01.rgb * t01.w;
+    if t01.w > 0.0 { lo_mag = min(lo_mag, mg01); hi = max(hi, mg01); }
 
-        ws[i] = w;
-        mags[i] = mag;
-        cols[i] = compressed;
-        w_sum = w_sum + w;
-        hi = max(hi, mag);
-    }
+    let t02 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_02);
+    let mg02 = max(t02.r, max(t02.g, t02.b));
+    flat_bounce = flat_bounce + t02.rgb * t02.w;
+    if t02.w > 0.0 { lo_mag = min(lo_mag, mg02); hi = max(hi, mg02); }
 
+    let t03 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_03);
+    let mg03 = max(t03.r, max(t03.g, t03.b));
+    flat_bounce = flat_bounce + t03.rgb * t03.w;
+    if t03.w > 0.0 { lo_mag = min(lo_mag, mg03); hi = max(hi, mg03); }
+
+    let t04 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_04);
+    let mg04 = max(t04.r, max(t04.g, t04.b));
+    flat_bounce = flat_bounce + t04.rgb * t04.w;
+    if t04.w > 0.0 { lo_mag = min(lo_mag, mg04); hi = max(hi, mg04); }
+
+    let t05 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_05);
+    let mg05 = max(t05.r, max(t05.g, t05.b));
+    flat_bounce = flat_bounce + t05.rgb * t05.w;
+    if t05.w > 0.0 { lo_mag = min(lo_mag, mg05); hi = max(hi, mg05); }
+
+    let t06 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_06);
+    let mg06 = max(t06.r, max(t06.g, t06.b));
+    flat_bounce = flat_bounce + t06.rgb * t06.w;
+    if t06.w > 0.0 { lo_mag = min(lo_mag, mg06); hi = max(hi, mg06); }
+
+    let t07 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_07);
+    let mg07 = max(t07.r, max(t07.g, t07.b));
+    flat_bounce = flat_bounce + t07.rgb * t07.w;
+    if t07.w > 0.0 { lo_mag = min(lo_mag, mg07); hi = max(hi, mg07); }
+
+    let t08 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_08);
+    let mg08 = max(t08.r, max(t08.g, t08.b));
+    flat_bounce = flat_bounce + t08.rgb * t08.w;
+    if t08.w > 0.0 { lo_mag = min(lo_mag, mg08); hi = max(hi, mg08); }
+
+    let t09 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_09);
+    let mg09 = max(t09.r, max(t09.g, t09.b));
+    flat_bounce = flat_bounce + t09.rgb * t09.w;
+    if t09.w > 0.0 { lo_mag = min(lo_mag, mg09); hi = max(hi, mg09); }
+
+    let t10 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_10);
+    let mg10 = max(t10.r, max(t10.g, t10.b));
+    flat_bounce = flat_bounce + t10.rgb * t10.w;
+    if t10.w > 0.0 { lo_mag = min(lo_mag, mg10); hi = max(hi, mg10); }
+
+    let t11 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_11);
+    let mg11 = max(t11.r, max(t11.g, t11.b));
+    flat_bounce = flat_bounce + t11.rgb * t11.w;
+    if t11.w > 0.0 { lo_mag = min(lo_mag, mg11); hi = max(hi, mg11); }
+
+    let ws0 = vec4<f32>(t00.w, t01.w, t02.w, t03.w);
+    let ws1 = vec4<f32>(t04.w, t05.w, t06.w, t07.w);
+    let ws2 = vec4<f32>(t08.w, t09.w, t10.w, t11.w);
+    let m0 = vec4<f32>(mg00, mg01, mg02, mg03);
+    let m1 = vec4<f32>(mg04, mg05, mg06, mg07);
+    let m2 = vec4<f32>(mg08, mg09, mg10, mg11);
+
+    let ones4 = vec4<f32>(1.0);
+    let w_sum = dot(ws0, ones4) + dot(ws1, ones4) + dot(ws2, ones4);
     if w_sum <= 1e-4 || hi <= 1e-6 {
         return vec4<f32>(0.0);
     }
 
-    // Continuous upper-alpha weighted quantile via 14-step branchless bisection
-    // (`hi <= SSGI_RADIANCE_CEIL = 4.0`, so final bracket width <= 4 / 16384 = 0.00024).
+    // Exact uniform-neighborhood fast path: when all valid taps share nearly identical
+    // magnitude, trimming 20% leaves the weighted mean unchanged, skipping bisection & re-fetch.
+    if (hi - lo_mag) <= max(hi * 0.02, 1e-4) {
+        let ssgi_flat = sanitize_hdr((flat_bounce / max(w_sum, 1.0)) * intensity);
+        return vec4<f32>(ssgi_flat, 1.0);
+    }
+
+    // Non-uniform contour / glint neighborhood: 8-step branchless vec4 SSA bisection
+    // over `[lo_mag, hi]` (bracket width <= (hi - lo_mag) / 256) in pure registers.
+    let z4 = vec4<f32>(0.0);
     let trim_budget = SSGI_TRIM_ALPHA * w_sum;
-    var lo = 0.0;
-    for (var step_idx: i32 = 0; step_idx < 14; step_idx = step_idx + 1) {
+    var lo = lo_mag;
+    for (var step_idx: i32 = 0; step_idx < 8; step_idx = step_idx + 1) {
         let mid = 0.5 * (lo + hi);
-        var above_w = 0.0;
-        for (var i: i32 = 0; i < 16; i = i + 1) {
-            above_w = above_w + select(0.0, ws[i], mags[i] > mid);
-        }
+        let v_mid = vec4<f32>(mid);
+        let above_w = dot(select(z4, ws0, m0 > v_mid), ones4)
+            + dot(select(z4, ws1, m1 > v_mid), ones4)
+            + dot(select(z4, ws2, m2 > v_mid), ones4);
         if above_w > trim_budget {
             lo = mid;
         } else {
@@ -692,37 +817,36 @@ fn fs_ssgi_gather(in: FullscreenOut) -> @location(0) vec4<f32> {
 
     let tau = 0.5 * (lo + hi);
     let band = max((hi - lo) * 2.0, 1e-6);
-    var drop_w = 0.0;
-    var tie_w = 0.0;
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let w = ws[i];
-        if w > 0.0 {
-            let m = mags[i];
-            if m > tau + band {
-                drop_w = drop_w + w;
-            } else if m >= tau - band {
-                tie_w = tie_w + w;
-            }
-        }
-    }
-    let tie_drop_frac = clamp((trim_budget - drop_w) / max(tie_w, 1e-6), 0.0, 1.0);
+    let v_hi = vec4<f32>(tau + band);
+    let v_lo = vec4<f32>(tau - band);
 
+    let drop_w = dot(select(z4, ws0, m0 > v_hi), ones4)
+        + dot(select(z4, ws1, m1 > v_hi), ones4)
+        + dot(select(z4, ws2, m2 > v_hi), ones4);
+    let tie_w = dot(select(z4, ws0, (m0 <= v_hi) & (m0 >= v_lo)), ones4)
+        + dot(select(z4, ws1, (m1 <= v_hi) & (m1 >= v_lo)), ones4)
+        + dot(select(z4, ws2, (m2 <= v_hi) & (m2 >= v_lo)), ones4);
+    let keep_scale = 1.0 - clamp((trim_budget - drop_w) / max(tie_w, 1e-6), 0.0, 1.0);
+
+    let kw0 = select(ws0, select(ws0 * keep_scale, z4, m0 > v_hi), m0 >= v_lo);
+    let kw1 = select(ws1, select(ws1 * keep_scale, z4, m1 > v_hi), m1 >= v_lo);
+    let kw2 = select(ws2, select(ws2 * keep_scale, z4, m2 > v_hi), m2 >= v_lo);
+    let keep_w = dot(kw0, ones4) + dot(kw1, ones4) + dot(kw2, ones4);
+
+    // Re-fetch already L1-cached HDR radiance only for kept taps (`kw > 0.0`).
     var bounce = vec3<f32>(0.0);
-    var keep_w = 0.0;
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let w = ws[i];
-        if w > 0.0 {
-            let m = mags[i];
-            var kw = w;
-            if m > tau + band {
-                kw = 0.0;
-            } else if m >= tau - band {
-                kw = w * (1.0 - tie_drop_frac);
-            }
-            bounce = bounce + cols[i] * kw;
-            keep_w = keep_w + kw;
-        }
-    }
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_00, kw0.x);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_01, kw0.y);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_02, kw0.z);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_03, kw0.w);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_04, kw1.x);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_05, kw1.y);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_06, kw1.z);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_07, kw1.w);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_08, kw2.x);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_09, kw2.y);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_10, kw2.z);
+    bounce = bounce + ssgi_accum_kept_tap(coord, max_coord, radius_px, cs, SSGI_TAP_11, kw2.w);
 
     let denom = select(keep_w, max(keep_w, 1.0 - SSGI_TRIM_ALPHA), w_sum < 1.0);
     let ssgi_rgb = sanitize_hdr((bounce / max(denom, 1e-4)) * intensity);
@@ -880,29 +1004,48 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         hdr = sanitize_hdr(hdr * ao_factor);
     }
 
-    // Optional 5x5 depth-bilateral tent reconstruction of Pass 2d SSGI gather (`textureLoad`-only,
-    // preserving foreground/background silhouettes without sky bleed or non-filtering HDR hazards).
+    // Optional continuous subpixel R=2.0 depth-bilateral tent upsample of half-res Pass 2d SSGI
+    // gather (`textureLoad`-only; aligns exactly to Pass 2d's representative pixel `hcoord * 2`
+    // so even/odd pixels have zero staircase and zero spatial shift while preserving silhouettes).
     var ssgi_add = vec3<f32>(0.0);
     if want_ssgi {
+        let half_dims = vec2<i32>(textureDimensions(ssgi_tex, 0));
+        let fx = 0.5 * f32(coord.x);
+        let fy = 0.5 * f32(coord.y);
+        let cx0 = coord.x >> 1u;
+        let cy0 = coord.y >> 1u;
         var acc = vec3<f32>(0.0);
         var w_sum = 0.0;
-        for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
-            let wy = f32(3 - abs(dy));
-            for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-                let sc = coord + vec2<i32>(dx, dy);
-                if sc.x < 0 || sc.y < 0 || sc.x > max_coord.x || sc.y > max_coord.y {
+        for (var dy: i32 = -1; dy <= 2; dy = dy + 1) {
+            let hy = cy0 + dy;
+            if hy < 0 || hy >= half_dims.y {
+                continue;
+            }
+            let wy = max(0.0, 2.0 - abs(fy - f32(hy)));
+            if wy <= 0.0 {
+                continue;
+            }
+            let rep_y = min(hy * 2, max_coord.y);
+            for (var dx: i32 = -1; dx <= 2; dx = dx + 1) {
+                let hx = cx0 + dx;
+                if hx < 0 || hx >= half_dims.x {
                     continue;
                 }
-                let ds = textureLoad(scene_depth_tex, sc, 0);
+                let wx = max(0.0, 2.0 - abs(fx - f32(hx)));
+                if wx <= 0.0 {
+                    continue;
+                }
+                let d_coord = vec2<i32>(min(hx * 2, max_coord.x), rep_y);
+                let ds = textureLoad(scene_depth_tex, d_coord, 0);
                 if ds >= 1.0 {
                     continue;
                 }
                 let zs = linear_depth(ds, near, far);
                 let rel_dz = abs(zs - view_z) / max(min(zs, view_z), near);
                 let dw = 1.0 - smoothstep(0.02, 0.15, rel_dz);
-                let w = f32(3 - abs(dx)) * wy * dw;
+                let w = wx * wy * dw;
                 if w > 0.0 {
-                    let s = sanitize_hdr(textureLoad(ssgi_tex, sc, 0).rgb);
+                    let s = sanitize_hdr(textureLoad(ssgi_tex, vec2<i32>(hx, hy), 0).rgb);
                     acc = acc + s * w;
                     w_sum = w_sum + w;
                 }
