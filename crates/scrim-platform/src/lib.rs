@@ -19,7 +19,12 @@
 //!   `scrim_render::Renderer::from_device`, renders directly to the swapchain
 //!   via `Renderer::render_to_view`, handles all `wgpu::CurrentSurfaceTexture`
 //!   states cleanly, and returns the session's [`scrim_core::InputRecord`] on
-//!   close.
+//!   close. [`run_desktop_with_overlay`] adds an opt-in post-tonemap presentation
+//!   callback ([`OverlayContext`]) invoked between `Renderer::render_to_view` and
+//!   swapchain presentation without depending on `scrim-ui`. Desktop overlays are
+//!   strictly presentation-only: they never affect `Sim::hash` or
+//!   `Frame::ir_hash`, and ordinary offline `Renderer::render` / `scrim clip`
+//!   captures do not execute desktop overlays.
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +39,11 @@ pub use session::{
 };
 
 #[cfg(feature = "window")]
+pub use wgpu;
+
+#[cfg(feature = "window")]
 pub use window::{
-    clamp_surface_size, pick_surface_format, required_limits, run_desktop, translate_mouse_button,
-    translate_physical_key, translate_scroll_delta,
+    OverlayContext, clamp_surface_size, pick_surface_format, required_limits, run_desktop,
+    run_desktop_with_overlay, translate_mouse_button, translate_physical_key,
+    translate_scroll_delta,
 };

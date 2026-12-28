@@ -182,6 +182,14 @@ jobs:
           cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --locked -- -D warnings
           cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --all-features --locked -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --all-features --no-deps --locked
+      - name: Install Mesa Lavapipe software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.json' -o -name 'lvp_icd.*.json' \) | sort | head -n 1)"
+          test -n "$ICD"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Test crates/scrim-platform display-free (default and --all-features)
         run: |
           cargo test --manifest-path crates/scrim-platform/Cargo.toml --locked
