@@ -95,7 +95,7 @@
 //! allocates a linear `Rgba16Float` scene color target and sampleable `Depth32Float`
 //! depth target shared identically across `render()`, `render_to_view()`, and
 //! `MultiviewCapture` (with zero raised WebGPU `required_limits`), unlocking:
-//! - Multi-level bilinear bloom (`BloomConfig`: `threshold`, `soft_knee`, `intensity`, `mip_levels 1..=5`),
+//! - Multi-level Jimenez 13-tap / 3×3 tent bloom (`BloomConfig`: `threshold`, `soft_knee`, `intensity`, `mip_levels 1..=5`, `spread`),
 //! - Post-pass reconstructed Euclidean `depth_fog` (excluding the sky dome),
 //! - Depth-discontinuity silhouette outlines (`OutlineConfig`), and
 //! - `exposure` + selectable tone mapping (`TonemapMode::{Aces, Reinhard, AgX}`) with single sRGB encoding.

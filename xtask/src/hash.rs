@@ -2107,6 +2107,7 @@ fn case_m7_post_fx_ir_hash() -> u64 {
                 soft_knee: 0.5,
                 intensity: 0.35,
                 mip_levels: (3 + idx) as u8,
+                ..BloomConfig::default()
             },
             outline: OutlineConfig {
                 enabled: idx != 1,

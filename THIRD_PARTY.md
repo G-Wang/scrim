@@ -185,6 +185,14 @@ a PR is merged.
   (`src/yontu/sdf.ts`, <https://github.com/EddizEge/nobody>, Copyright (c) 2026 Ediz Ege
   Mercan, MIT License). Zero third-party code or measured portrait tables were copied.
 
+- **Jimenez 13-Tap Checkerboard Bloom Downsample, 3×3 Tent Upsample & Variance-Matched Small-CoC DoF Fallback** (`crates/scrim-render/src/post_fx.wgsl`):
+  Clean-room WGSL implementation of Jorge Jimenez, "Next Generation Post Processing in Call of Duty:
+  Advanced Warfare" (*ACM SIGGRAPH Advances in Real-Time Rendering*, 2014), with shader structure
+  and variance-matched `3×3` sub-pixel Circle-of-Confusion fallback identified during architectural
+  audit of `EddizEge/nobody` (`src/cizici/parla.wgsl` and `src/cizici/odak.wgsl`,
+  <https://github.com/EddizEge/nobody>), Copyright (c) 2026 EddizEge, MIT License. Zero third-party
+  code or measured tables were copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

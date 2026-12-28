@@ -766,7 +766,7 @@ impl HdrState {
                 } else {
                     0.0
                 },
-                0.0,
+                p.bloom.spread,
                 0.0,
             ],
             fog_volumes,
