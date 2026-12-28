@@ -2672,13 +2672,7 @@ impl Renderer {
 
             if target.is_some() {
                 let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
-                let submitted = self.queue.submit([encoder.finish()]);
-                #[cfg(not(target_family = "wasm"))]
-                if submitted.is_none() && self.device.as_core().is_some() {
-                    return Err(render_err(
-                        "wgpu queue submission failed without returning a submission index",
-                    ));
-                }
+                let submitted = self.submit_encoder(encoder)?;
                 if let Some(sw) = submit_sw {
                     cpu_timing.submit_ms += sw.elapsed_ms();
                 }
@@ -2775,6 +2769,22 @@ impl Renderer {
         .ok_or_else(|| render_err("expected one rendered image"))
     }
 
+    // Native wgpu-core can reject a submit under a validation error scope.
+    // Check before queuing timestamps or mapping a previous frame's bytes.
+    fn submit_encoder(
+        &self,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
+        let submitted = self.queue.submit([encoder.finish()]);
+        #[cfg(not(target_family = "wasm"))]
+        if submitted.is_none() && self.device.as_core().is_some() {
+            return Err(render_err(
+                "wgpu queue submission failed without returning a submission index",
+            ));
+        }
+        Ok(submitted)
+    }
+
     fn readback_timed(
         &mut self,
         mut encoder: wgpu::CommandEncoder,
@@ -2806,7 +2816,7 @@ impl Renderer {
         );
 
         let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.submit_encoder(encoder)?;
         if let Some(sw) = submit_sw {
             cpu_timing.submit_ms += sw.elapsed_ms();
         }
@@ -2897,7 +2907,7 @@ impl Renderer {
             },
         );
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.submit_encoder(encoder)?;
 
         // RAII guard ensures `readback_buf` is always unmapped even on error/early return.
         struct UnmapGuard<'a>(&'a wgpu::Buffer);
