@@ -130,7 +130,7 @@ pub(crate) fn quat_mul_f64(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 /// Returns the 3 orthonormal world-space basis columns `[u0, u1, u2]` of unit quaternion `q`.
 #[inline]
-fn quat_basis_columns(q: [f64; 4]) -> [[f64; 3]; 3] {
+pub(crate) fn quat_basis_columns(q: [f64; 4]) -> [[f64; 3]; 3] {
     let [x, y, z, w] = q;
     let xx = x * x;
     let yy = y * y;
@@ -146,6 +146,24 @@ fn quat_basis_columns(q: [f64; 4]) -> [[f64; 3]; 3] {
     let u1 = [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)];
     let u2 = [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)];
     [u0, u1, u2]
+}
+
+/// Rotates `v` by unit quaternion `q` in `f64` (`R * v`).
+#[inline]
+pub(crate) fn quat_rotate_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let [u0, u1, u2] = quat_basis_columns(q);
+    [
+        u0[0] * v[0] + u1[0] * v[1] + u2[0] * v[2],
+        u0[1] * v[0] + u1[1] * v[1] + u2[1] * v[2],
+        u0[2] * v[0] + u1[2] * v[1] + u2[2] * v[2],
+    ]
+}
+
+/// Rotates `v` by the inverse (conjugate) of unit quaternion `q` in `f64` (`R^T * v`).
+#[inline]
+pub(crate) fn quat_inv_rotate_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let [u0, u1, u2] = quat_basis_columns(q);
+    [dot3(u0, v), dot3(u1, v), dot3(u2, v)]
 }
 
 /// Computes `R * diag(diag) * R^T` in `f64`, where `R` is the world orientation of the

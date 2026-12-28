@@ -32,6 +32,8 @@ reflect_enum! {
         Box,
         /// Capsule centered at `offset` with `radius` and segment `half_height` along local `+Y`.
         Capsule,
+        /// Flat-ended circular cylinder (or thin disk) centered at `offset` with `radius` and `half_height` along local `+Y`.
+        Cylinder,
     }
 }
 
@@ -509,6 +511,18 @@ impl Collider {
         }
     }
 
+    /// Creates a flat-ended circular cylinder (or thin disk) collider along local `+Y`
+    /// with circular `radius` (`[0.001, 10_000.0]` m) and axial `half_height`
+    /// (`[MIN_CYLINDER_HALF_HEIGHT, 10_000.0]` m; total height is `2.0 * half_height`).
+    pub fn cylinder(radius: f32, half_height: f32) -> Self {
+        Self {
+            shape: ShapeKind::Cylinder,
+            radius,
+            half_height,
+            ..Self::default()
+        }
+    }
+
     /// Sets the local offset from [`Transform::translation`].
     pub fn with_offset(mut self, offset: Vec3) -> Self {
         self.offset = offset;
@@ -542,6 +556,7 @@ impl Collider {
                 self.half_extents.x,
                 dmath::min(self.half_extents.y, self.half_extents.z),
             ),
+            ShapeKind::Cylinder => dmath::min(self.radius, self.half_height),
         }
     }
 
@@ -569,6 +584,16 @@ impl Collider {
             return Err(physics_err(format!(
                 "entity {:?} Collider half_height={} must be finite and in [0.0, 10000.0]",
                 entity, self.half_height
+            )));
+        }
+        if self.shape == ShapeKind::Cylinder
+            && self.half_height < crate::cylinder::MIN_CYLINDER_HALF_HEIGHT
+        {
+            return Err(physics_err(format!(
+                "entity {:?} Cylinder Collider half_height={} must be >= {} m",
+                entity,
+                self.half_height,
+                crate::cylinder::MIN_CYLINDER_HALF_HEIGHT
             )));
         }
         Ok(())
@@ -621,6 +646,9 @@ impl Collider {
                         dmath::max(p0.z, p1.z),
                     ) + r,
                 }
+            }
+            ShapeKind::Cylinder => {
+                crate::cylinder::cylinder_aabb(center, self.half_height, self.radius, rot)
             }
         }
     }
