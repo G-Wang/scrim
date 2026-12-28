@@ -775,8 +775,10 @@ impl Renderer {
     /// Choose RGBA8 or BGRA8 Unorm, either linear or sRGB. The configuration's size
     /// governs [`render`](Self::render) only. The shadow size applies to both draw paths.
     /// The backend preference is ignored. Only native core exposes cross-device queue checks.
-    /// Use downlevel limits with one storage binding in both shader stages. Smaller instance
-    /// buffers are allowed. Frames must fit the device's storage binding size.
+    /// Use downlevel limits with one storage binding in both shader stages (at least 4 bind
+    /// groups, 10 sampled textures, 3 fragment UBOs, and 2 samplers — all within
+    /// `wgpu::Limits::downlevel_defaults()`). Smaller instance buffers are allowed. Frames must
+    /// fit the device's storage binding size.
     /// Supply `AdapterSummary::from(device.adapter_info())` for the selected device.
     /// Opaque colors use a single sRGB conversion. Translucency blends in linear light
     /// on sRGB targets and in encoded space on Unorm, as in existing captures.

@@ -530,6 +530,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         case_m7_instancing_and_skinning_ir_hash(),
     );
     cases.insert(
+        "m7::ltc_area_lights_hash".to_string(),
+        case_m7_ltc_area_lights_hash(),
+    );
+    cases.insert(
         "m8::anim_retarget_adapter_hash".to_string(),
         case_m8_anim_retarget_adapter_hash(),
     );
@@ -2417,6 +2421,83 @@ fn case_m7_instancing_and_skinning_ir_hash() -> u64 {
             }
         }
     }
+    h.write_str(&ir_hex);
+    h.write_u64(wire.len() as u64);
+    h.finish()
+}
+
+/// Exercises Issue #114 deterministic GGX LTC LUT baking (`build_ltc_lut_rgba16f`,
+/// `eval_ltc_params`, `ltc_lut_hash`) and `AreaLight` IR serde round-trip, gated
+/// `scrim-render-ir-area-lights-v1` `ir_hash()`, and `to_inspect_json` across all
+/// CI architectures and `dev == release` profiles.
+fn case_m7_ltc_area_lights_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_math::spatial::quat_from_rotation_x;
+    use scrim_render::{
+        AreaLight, Frame, Instance, Material, Primitive, build_ltc_lut_rgba16f, eval_ltc_params,
+        ltc_lut_hash,
+    };
+    use std::f32::consts::FRAC_PI_2;
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Cross-architecture bit-exact 64x128 Rgba16Float GGX LTC LUT bake.
+    let lut_bytes = build_ltc_lut_rgba16f();
+    let lut_digest = ltc_lut_hash();
+    h.write_u64(lut_bytes.len() as u64);
+    h.write_str(&lut_digest);
+    for r in [0.04_f32, 0.15, 0.35, 0.65, 1.0] {
+        for ndv in [0.02_f32, 0.2, 0.5, 0.85, 1.0] {
+            let (m_inv, mag) = eval_ltc_params(r, ndv);
+            for v in m_inv {
+                h.write_f32(v);
+            }
+            for v in mag {
+                h.write_f32(v);
+            }
+        }
+    }
+
+    // 2. AreaLight IR round-trip, gated ir_hash, and projected inspection.
+    let frame = Frame {
+        tick: 19,
+        elapsed_s: 0.3125,
+        instances: vec![Instance::new(
+            1,
+            "floor",
+            Primitive::plane(10.0, 10.0),
+            Vec3::ZERO,
+            Material::matte(0.7, 0.7, 0.72, 0.25),
+        )],
+        area_lights: vec![
+            AreaLight::new(
+                Vec3::new(0.0, 2.2, -1.8),
+                [2.0, 0.35],
+                [1.0, 0.94, 0.86],
+                7.5,
+            )
+            .with_rotation(quat_from_rotation_x(FRAC_PI_2)),
+            AreaLight::new(
+                Vec3::new(-1.5, 0.8, -2.5),
+                [0.6, 1.2],
+                [0.35, 0.75, 1.0],
+                4.0,
+            )
+            .with_two_sided(true),
+        ],
+        ..Frame::default()
+    };
+    frame.validate().expect("valid area light frame");
+    let ir_hex = frame.ir_hash().expect("area light ir_hash");
+    let wire = serde_json::to_vec(&frame).expect("area light serde");
+    let rt: Frame = serde_json::from_slice(&wire).expect("area light round-trip");
+    assert_eq!(frame, rt);
+    assert_eq!(rt.ir_hash().expect("rt ir_hash"), ir_hex);
+
+    let inspect = frame.to_inspect_json(160, 90).expect("area light inspect");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(ir_hex.as_str()));
+    assert_eq!(inspect["area_light_count"], 2);
+
     h.write_str(&ir_hex);
     h.write_u64(wire.len() as u64);
     h.finish()
@@ -6462,6 +6543,10 @@ mod tests {
             Some(&0x66eb_7075_a57e_f36b)
         );
         assert_eq!(
+            report.cases.get("m7::ltc_area_lights_hash"),
+            Some(&0xf487_a664_1238_c73e)
+        );
+        assert_eq!(
             report.cases.get("m8::anim_retarget_adapter_hash"),
             Some(&0x2fa6_5867_b97b_2c74)
         );
@@ -6491,7 +6576,7 @@ mod tests {
             report.cases.get("m8::gltf_importer_hash"),
             Some(&0xb2d6_9a31_c41c_34f7)
         );
-        assert_eq!(report.aggregate_hash, 0xe1d0_7976_476d_f54a);
+        assert_eq!(report.aggregate_hash, 0xb3dc_c221_15ec_c6af);
     }
 
     #[test]

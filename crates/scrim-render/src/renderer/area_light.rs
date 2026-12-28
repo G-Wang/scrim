@@ -12,9 +12,9 @@ use std::mem::size_of;
 pub(super) struct AreaLightGpu {
     /// `xyz = world center`, `w = 1.0` if two-sided else `0.0`.
     pub(super) center_two_sided: [f32; 4],
-    /// `xyz = unit_right * half_width`, `w = half_width`.
+    /// `xyz = unit_right * half_width`, `w = half_width` (reserved metadata).
     pub(super) right_hx: [f32; 4],
-    /// `xyz = unit_up * half_height`, `w = half_height`.
+    /// `xyz = unit_up * half_height`, `w = half_height` (reserved metadata).
     pub(super) up_hy: [f32; 4],
     /// `xyz = unit emitting normal (+Z rotated by orientation)`, `w = 0.0`.
     pub(super) normal_pad: [f32; 4],

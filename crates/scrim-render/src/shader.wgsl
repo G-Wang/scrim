@@ -76,8 +76,8 @@ var planar_reflection_tex: texture_2d<f32>;
 
 struct AreaLightGpu {
     center_two_sided: vec4<f32>, // xyz = world center, w = 1.0 if two_sided else 0.0
-    right_hx: vec4<f32>,         // xyz = unit right * half_width, w = half_width
-    up_hy: vec4<f32>,            // xyz = unit up * half_height, w = half_height
+    right_hx: vec4<f32>,         // xyz = unit right * half_width, w = half_width (reserved metadata)
+    up_hy: vec4<f32>,            // xyz = unit up * half_height, w = half_height (reserved metadata)
     normal_pad: vec4<f32>,       // xyz = unit emitting normal (+Z rotated), w = 0.0
     color_intensity: vec4<f32>,  // xyz = linear rgb, w = intensity
 }
@@ -738,21 +738,36 @@ fn ltc_clip_horizon_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(p.x, p.y, 0.0);
 }
 
-// Unrolled, array-free 16-case bitmask horizon clipper + 5-edge spherical polygon integrator
+struct LtcClippedPentagon {
+    v0: vec3<f32>,
+    v1: vec3<f32>,
+    v2: vec3<f32>,
+    v3: vec3<f32>,
+    v4: vec3<f32>,
+    valid: u32,
+}
+
+// Unrolled, array-free 16-case bitmask horizon clipper for a planar quad against z > 0
 // (avoids dynamic indexable arrays that trigger DXC/Naga register spills).
-fn eval_ltc_quad_unrolled(
+fn clip_quad_horizon_unrolled(
     q0: vec3<f32>,
     q1: vec3<f32>,
     q2: vec3<f32>,
     q3: vec3<f32>,
-    two_sided: bool,
-) -> f32 {
+) -> LtcClippedPentagon {
     let mask = select(0u, 1u, q0.z > 0.0)
         | select(0u, 2u, q1.z > 0.0)
         | select(0u, 4u, q2.z > 0.0)
         | select(0u, 8u, q3.z > 0.0);
     if mask == 0u || mask == 5u || mask == 10u {
-        return 0.0;
+        return LtcClippedPentagon(
+            vec3<f32>(0.0),
+            vec3<f32>(0.0),
+            vec3<f32>(0.0),
+            vec3<f32>(0.0),
+            vec3<f32>(0.0),
+            0u,
+        );
     }
 
     var v0 = q0;
@@ -856,6 +871,17 @@ fn eval_ltc_quad_unrolled(
         }
     }
 
+    return LtcClippedPentagon(v0, v1, v2, v3, v4, 1u);
+}
+
+fn eval_ltc_pentagon_unclipped(
+    v0: vec3<f32>,
+    v1: vec3<f32>,
+    v2: vec3<f32>,
+    v3: vec3<f32>,
+    v4: vec3<f32>,
+    two_sided: bool,
+) -> f32 {
     let u0 = ltc_safe_unit(v0);
     let u1 = ltc_safe_unit(v1);
     let u2 = ltc_safe_unit(v2);
@@ -867,6 +893,70 @@ fn eval_ltc_quad_unrolled(
         + ltc_integrate_edge_z(u2, u3)
         + ltc_integrate_edge_z(u3, u4)
         + ltc_integrate_edge_z(u4, u0);
+    let form = select(max(sum, 0.0), abs(sum), two_sided);
+    return clamp(form, 0.0, 1.0);
+}
+
+struct LtcClipAccum {
+    first_u: vec3<f32>,
+    prev_u: vec3<f32>,
+    sum: f32,
+    count: u32,
+}
+
+fn ltc_accum_push(acc: LtcClipAccum, p: vec3<f32>) -> LtcClipAccum {
+    let u = ltc_safe_unit(p);
+    var out = acc;
+    if out.count == 0u {
+        out.first_u = u;
+    } else {
+        out.sum = out.sum + ltc_integrate_edge_z(out.prev_u, u);
+    }
+    out.prev_u = u;
+    out.count = out.count + 1u;
+    return out;
+}
+
+fn ltc_accum_clip_edge(acc: LtcClipAccum, a: vec3<f32>, b: vec3<f32>) -> LtcClipAccum {
+    let in_a = a.z > 0.0;
+    let in_b = b.z > 0.0;
+    var out = acc;
+    if in_a {
+        if in_b {
+            out = ltc_accum_push(out, b);
+        } else {
+            out = ltc_accum_push(out, ltc_clip_horizon_edge(a, b));
+        }
+    } else if in_b {
+        out = ltc_accum_push(out, ltc_clip_horizon_edge(a, b));
+        out = ltc_accum_push(out, b);
+    }
+    return out;
+}
+
+// Streaming, array-free Sutherland-Hodgman clipper for a 3..5 vertex convex polygon against q.z > 0
+// (handles up to 6 clipped vertices in M^-1-warped cosine space with zero dynamic arrays).
+fn eval_ltc_pentagon_clipped(
+    q0: vec3<f32>,
+    q1: vec3<f32>,
+    q2: vec3<f32>,
+    q3: vec3<f32>,
+    q4: vec3<f32>,
+    two_sided: bool,
+) -> f32 {
+    if max(max(max(q0.z, q1.z), max(q2.z, q3.z)), q4.z) <= 0.0 {
+        return 0.0;
+    }
+    var acc = LtcClipAccum(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0u);
+    acc = ltc_accum_clip_edge(acc, q0, q1);
+    acc = ltc_accum_clip_edge(acc, q1, q2);
+    acc = ltc_accum_clip_edge(acc, q2, q3);
+    acc = ltc_accum_clip_edge(acc, q3, q4);
+    acc = ltc_accum_clip_edge(acc, q4, q0);
+    if acc.count < 3u {
+        return 0.0;
+    }
+    let sum = acc.sum + ltc_integrate_edge_z(acc.prev_u, acc.first_u);
     let form = select(max(sum, 0.0), abs(sum), two_sided);
     return clamp(form, 0.0, 1.0);
 }
@@ -889,7 +979,7 @@ fn eval_ltc_area_light(
 
     let rx = al.right_hx.xyz;
     let uy = al.up_hy.xyz;
-    // Corners in CCW order when viewed from the emitting (+Z) side of the light.
+    // Corners in CCW order when viewed from the shading point looking toward the emitting (+Z) face.
     let d0 = (center - rx - uy) - world_pos;
     let d1 = (center - rx + uy) - world_pos;
     let d2 = (center + rx + uy) - world_pos;
@@ -901,21 +991,38 @@ fn eval_ltc_area_light(
     let l2 = vec3<f32>(dot(d2, t1), dot(d2, t2), dot(d2, n));
     let l3 = vec3<f32>(dot(d3, t1), dot(d3, t2), dot(d3, n));
 
-    // Reject lights lying completely on or below the surface plane before LTC transform.
-    if max(max(l0.z, l1.z), max(l2.z, l3.z)) <= 0.0 {
+    // Clip to the physical surface upper hemisphere (l.z >= 0) BEFORE applying M^-1 so
+    // underground light geometry can never leak into specular when m20 < 0.
+    let clipped = clip_quad_horizon_unrolled(l0, l1, l2, l3);
+    if clipped.valid == 0u {
         return vec3<f32>(0.0);
     }
 
-    let diff_form = eval_ltc_quad_unrolled(l0, l1, l2, l3, two_sided);
+    let diff_form = eval_ltc_pentagon_unclipped(
+        clipped.v0,
+        clipped.v1,
+        clipped.v2,
+        clipped.v3,
+        clipped.v4,
+        two_sided,
+    );
 
-    // Apply sparse inverse LTC matrix M^-1 = [[m00, 0, m02], [0, 1, 0], [m20, 0, m22]].
-    let q0 = vec3<f32>(m_inv.x * l0.x + m_inv.y * l0.z, l0.y, m_inv.z * l0.x + m_inv.w * l0.z);
-    let q1 = vec3<f32>(m_inv.x * l1.x + m_inv.y * l1.z, l1.y, m_inv.z * l1.x + m_inv.w * l1.z);
-    let q2 = vec3<f32>(m_inv.x * l2.x + m_inv.y * l2.z, l2.y, m_inv.z * l2.x + m_inv.w * l2.z);
-    let q3 = vec3<f32>(m_inv.x * l3.x + m_inv.y * l3.z, l3.y, m_inv.z * l3.x + m_inv.w * l3.z);
-    let spec_form = eval_ltc_quad_unrolled(q0, q1, q2, q3, two_sided);
+    // Apply sparse inverse LTC matrix M^-1 = [[m00, 0, m02], [0, 1, 0], [m20, 0, m22]]
+    // to the surface-clipped polygon, then clip against the warped cosine horizon (q.z >= 0).
+    let p0 = clipped.v0;
+    let p1 = clipped.v1;
+    let p2 = clipped.v2;
+    let p3 = clipped.v3;
+    let p4 = clipped.v4;
+    let q0 = vec3<f32>(m_inv.x * p0.x + m_inv.y * p0.z, p0.y, m_inv.z * p0.x + m_inv.w * p0.z);
+    let q1 = vec3<f32>(m_inv.x * p1.x + m_inv.y * p1.z, p1.y, m_inv.z * p1.x + m_inv.w * p1.z);
+    let q2 = vec3<f32>(m_inv.x * p2.x + m_inv.y * p2.z, p2.y, m_inv.z * p2.x + m_inv.w * p2.z);
+    let q3 = vec3<f32>(m_inv.x * p3.x + m_inv.y * p3.z, p3.y, m_inv.z * p3.x + m_inv.w * p3.z);
+    let q4 = vec3<f32>(m_inv.x * p4.x + m_inv.y * p4.z, p4.y, m_inv.z * p4.x + m_inv.w * p4.z);
+    let spec_form = eval_ltc_pentagon_clipped(q0, q1, q2, q3, q4, two_sided);
 
-    let rad = al.color_intensity.xyz * al.color_intensity.w;
+    // Sanitize radiance before multiplying by possibly-zero diffuse/specular channels (prevents Inf * 0 = NaN).
+    let rad = sanitize_hdr(al.color_intensity.xyz * al.color_intensity.w);
     return rad * (kd_albedo * diff_form + spec_scale * spec_form);
 }
 

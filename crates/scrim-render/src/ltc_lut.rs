@@ -846,10 +846,10 @@ mod tests {
             "grazing Fresnel must rise sharply: norm={norm_graze} fres={fres_graze}"
         );
 
-        // Byte layout and bit-exact determinism.
+        // Byte layout and bit-exact cross-architecture canonical digest pin.
         let bytes = build_ltc_lut_rgba16f();
         assert_eq!(bytes.len(), LTC_LUT_BYTES);
         assert_eq!(bytes.len(), 65_536);
-        assert_eq!(ltc_lut_hash(), ltc_lut_hash());
+        assert_eq!(ltc_lut_hash(), "a64d4bb61a14df8a");
     }
 }

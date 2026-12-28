@@ -401,6 +401,10 @@ pub struct AreaLight {
     pub position: Vec3,
     /// Orientation quaternion `[x, y, z, w]` rotating local `+X` (width), `+Y` (height),
     /// and `+Z` (emitting normal) into world space (default identity: emitting toward `+Z`).
+    ///
+    /// Note: like [`Instance::rotation`], [`Frame::ir_hash`] hashes the raw quaternion
+    /// components directly (with `-0.0` canonicalized), while shading normalizes the
+    /// quaternion deterministically before computing world axes.
     #[serde(with = "crate::mesh::serde_quat")]
     pub rotation: Quat,
     /// Positive rectangle half-extents `[half_width, half_height]` in meters (`[1e-4, 10_000.0]`).
@@ -484,6 +488,7 @@ impl AreaLight {
                 )));
             }
         }
+        // Defense-in-depth finiteness check on expanded world corners.
         let q = spatial::normalize4(self.rotation);
         let rx = (q * Vec3::X) * self.half_extents[0];
         let uy = (q * Vec3::Y) * self.half_extents[1];
@@ -522,13 +527,16 @@ fn bounded_area_lights<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Are
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut out = Vec::new();
-            while let Some(v) = seq.next_element::<AreaLight>()? {
-                if out.len() == MAX_AREA_LIGHTS {
-                    return Err(serde::de::Error::custom(
-                        "area_lights exceed MAX_AREA_LIGHTS",
-                    ));
+            while out.len() < MAX_AREA_LIGHTS {
+                match seq.next_element::<AreaLight>()? {
+                    Some(v) => out.push(v),
+                    None => return Ok(out),
                 }
-                out.push(v);
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "area_lights exceed MAX_AREA_LIGHTS ({MAX_AREA_LIGHTS})"
+                )));
             }
             Ok(out)
         }

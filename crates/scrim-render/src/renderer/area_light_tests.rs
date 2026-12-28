@@ -1,14 +1,15 @@
 use super::*;
 use crate::ir::{
     AreaLight, Camera, DirectionalLight, Environment, Frame, Instance, MAX_AREA_LIGHTS, Material,
-    PostFxConfig, Primitive,
+    PlanarReflectionConfig, PostFxConfig, Primitive, SkinInfluenceData, SkinPaletteData,
+    TextureData,
 };
 use crate::multiview::{
     InstanceSelection, MultiviewCapture, MultiviewConfig, ViewCamera, ViewSpec,
 };
-use scrim_core::glam::{Quat, Vec3};
-use scrim_math::spatial::quat_from_rotation_x;
-use std::f32::consts::FRAC_PI_2;
+use scrim_core::glam::{Mat4, Quat, Vec3};
+use scrim_math::spatial::{quat_from_rotation_x, quat_from_rotation_y};
+use std::f32::consts::{FRAC_PI_2, PI};
 
 fn dark_area_scene(instances: Vec<Instance>, area_lights: Vec<AreaLight>) -> Frame {
     Frame {
@@ -153,17 +154,35 @@ fn area_light_ir_validation_serde_bounded_deser_and_gated_hash() {
 
     // Bounded serde deserializer must reject > MAX_AREA_LIGHTS directly during JSON parsing.
     let too_many = vec![AreaLight::default(); MAX_AREA_LIGHTS + 1];
-    let bad_json = serde_json::json!({ "area_lights": too_many });
+    let mut bad_json = serde_json::to_value(&base).unwrap();
+    bad_json["area_lights"] = serde_json::json!(too_many);
+    let deser_err = serde_json::from_value::<Frame>(bad_json)
+        .expect_err("bounded_area_lights must reject > MAX_AREA_LIGHTS during deserialization");
     assert!(
-        serde_json::from_value::<Frame>(bad_json).is_err(),
-        "bounded_area_lights must reject > MAX_AREA_LIGHTS during deserialization"
+        deser_err.to_string().contains("MAX_AREA_LIGHTS"),
+        "expected MAX_AREA_LIGHTS cap error, got: {deser_err}"
+    );
+
+    // Must abort at the 9th element without trying to parse an invalid trailing element.
+    let mut raw_obj = serde_json::to_value(&base).unwrap();
+    let mut nine_with_bad_tail: Vec<serde_json::Value> = (0..MAX_AREA_LIGHTS)
+        .map(|_| serde_json::to_value(AreaLight::default()).unwrap())
+        .collect();
+    nine_with_bad_tail.push(serde_json::json!("not_an_area_light"));
+    raw_obj["area_lights"] = serde_json::Value::Array(nine_with_bad_tail);
+    let raw_str = serde_json::to_string(&raw_obj).unwrap();
+    let tail_err = serde_json::from_str::<Frame>(&raw_str)
+        .expect_err("bounded_area_lights must reject 9th element before parsing it");
+    assert!(
+        tail_err.to_string().contains("MAX_AREA_LIGHTS"),
+        "expected early MAX_AREA_LIGHTS rejection, got: {tail_err}"
     );
 
     // deny_unknown_fields on AreaLight.
     assert!(serde_json::from_str::<AreaLight>(r#"{"width": 2.0}"#).is_err());
 
     // Validation rejection matrix.
-    let invalid_lights: [(&str, AreaLight); 11] = [
+    let invalid_lights: [(&str, AreaLight); 18] = [
         (
             "pos_nan",
             AreaLight {
@@ -172,9 +191,38 @@ fn area_light_ir_validation_serde_bounded_deser_and_gated_hash() {
             },
         ),
         (
+            "pos_bound_exceeded",
+            AreaLight {
+                position: Vec3::new(1.01e18, 0.0, 0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "pos_max",
+            AreaLight {
+                position: Vec3::new(f32::MAX, 0.0, 0.0),
+                half_extents: [100.0, 100.0],
+                ..Default::default()
+            },
+        ),
+        (
             "rot_zero",
             AreaLight {
                 rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "rot_underflow",
+            AreaLight {
+                rotation: Quat::from_xyzw(1e-7, 0.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "rot_overflow",
+            AreaLight {
+                rotation: Quat::from_xyzw(f32::MAX, 0.0, 0.0, 0.0),
                 ..Default::default()
             },
         ),
@@ -189,6 +237,13 @@ fn area_light_ir_validation_serde_bounded_deser_and_gated_hash() {
             "hx_zero",
             AreaLight {
                 half_extents: [0.0, 1.0],
+                ..Default::default()
+            },
+        ),
+        (
+            "hy_neg",
+            AreaLight {
+                half_extents: [1.0, -1.0],
                 ..Default::default()
             },
         ),
@@ -221,6 +276,20 @@ fn area_light_ir_validation_serde_bounded_deser_and_gated_hash() {
             },
         ),
         (
+            "color_nan",
+            AreaLight {
+                color: [f32::NAN, 1.0, 1.0],
+                ..Default::default()
+            },
+        ),
+        (
+            "color_inf",
+            AreaLight {
+                color: [1.0, f32::INFINITY, 1.0],
+                ..Default::default()
+            },
+        ),
+        (
             "intensity_neg",
             AreaLight {
                 intensity: -1.0,
@@ -228,17 +297,16 @@ fn area_light_ir_validation_serde_bounded_deser_and_gated_hash() {
             },
         ),
         (
-            "intensity_inf",
+            "intensity_nan",
             AreaLight {
-                intensity: f32::INFINITY,
+                intensity: f32::NAN,
                 ..Default::default()
             },
         ),
         (
-            "corner_overflow",
+            "intensity_inf",
             AreaLight {
-                position: Vec3::new(f32::MAX, 0.0, 0.0),
-                half_extents: [100.0, 100.0],
+                intensity: f32::INFINITY,
                 ..Default::default()
             },
         ),
@@ -516,5 +584,361 @@ fn ltc_works_across_normal_incidence_hdr_and_multiview() {
         max_channel_diff(&standalone, &out.images[0]),
         0,
         "MultiviewCapture must match standalone LTC render bit-identically"
+    );
+}
+
+#[test]
+fn ltc_glossy_horizon_crossing_blocks_underground_leak_and_stays_continuous() {
+    let mut r = Renderer::new(RenderConfig {
+        width: 64,
+        height: 48,
+        shadow_size: 256,
+        ..Default::default()
+    })
+    .expect("headless Lavapipe renderer");
+
+    // Exact P0-1 counterexample: glossy metallic floor (roughness = 0.5, n.v ~ 0.45 -> m20 < 0).
+    // A vertical window at z = -4.0 mostly underground (y = -1.0 .. +0.01) must clip against
+    // l.z >= 0 BEFORE applying M^-1, preventing bright underground specular leaks and pops.
+    let mut metal = Material::matte(0.9, 0.9, 0.9, 0.5);
+    metal.metallic = 1.0;
+    let floor = vec![Instance::new(
+        1,
+        "metal_floor",
+        Primitive::plane(14.0, 14.0),
+        Vec3::ZERO,
+        metal,
+    )];
+
+    let make_window_frame = |y_min: f32, y_max: f32| {
+        let mut f = dark_area_scene(
+            floor.clone(),
+            vec![AreaLight::new(
+                Vec3::new(0.0, 0.5 * (y_min + y_max), -4.0),
+                [3.0, 0.5 * (y_max - y_min)],
+                [1.0, 0.95, 0.88],
+                20.0,
+            )],
+        );
+        f.camera = Camera {
+            eye: Vec3::new(0.0, 1.6, 3.2),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 45.0,
+            near: 0.1,
+            far: 60.0,
+        };
+        f
+    };
+
+    let below_img = r.render(&make_window_frame(-1.0, -0.01)).unwrap();
+    let barely_above_img = r.render(&make_window_frame(-1.0, 0.01)).unwrap();
+    let sliver_only_img = r.render(&make_window_frame(0.0, 0.01)).unwrap();
+    let tall_above_img = r.render(&make_window_frame(0.0, 2.0)).unwrap();
+
+    let max_rgb = |img: &RenderedImage| -> u8 {
+        img.rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .max()
+            .unwrap_or(0)
+    };
+    let below_peak = max_rgb(&below_img);
+    let tall_peak = max_rgb(&tall_above_img);
+    let underground_diff = max_channel_diff(&barely_above_img, &sliver_only_img);
+    let center_barely = pixel(&barely_above_img, 32, 24);
+    let center_peak = center_barely[0].max(center_barely[1]).max(center_barely[2]);
+
+    assert_eq!(
+        below_peak, 0,
+        "window strictly below floor must emit exact 0 on glossy metal"
+    );
+    assert!(
+        underground_diff <= 1,
+        "extending window 1 m underground must not change glossy specular anywhere on the floor: max_diff={underground_diff}"
+    );
+    assert!(
+        center_peak <= 12,
+        "at 4 m distance (origin), 1 cm sliver must remain near-zero (continuous across horizon): center={center_barely:?}"
+    );
+    assert!(
+        tall_peak >= 120,
+        "above-floor window must reflect brightly on the same glossy floor: tall_peak={tall_peak}"
+    );
+}
+
+#[test]
+fn ltc_overflow_radiance_never_poisons_other_lights_with_nan() {
+    let mut r = Renderer::new(RenderConfig {
+        width: 64,
+        height: 48,
+        shadow_size: 256,
+        ..Default::default()
+    })
+    .expect("headless Lavapipe renderer");
+
+    // On a pure metallic floor (kd_albedo == 0), color * intensity overflowing to +Inf would
+    // produce Inf * 0.0 = NaN and black out the entire pixel unless rad is sanitized first.
+    let mut metal = Material::matte(0.85, 0.85, 0.85, 0.35);
+    metal.metallic = 1.0;
+    let floor = vec![Instance::new(
+        1,
+        "metal_floor",
+        Primitive::plane(14.0, 14.0),
+        Vec3::ZERO,
+        metal,
+    )];
+
+    let overflow_light = AreaLight::new(
+        Vec3::new(0.0, 2.0, -2.0),
+        [1.0, 1.0],
+        [2.0, 2.0, 2.0],
+        f32::MAX,
+    )
+    .with_rotation(quat_from_rotation_x(FRAC_PI_2));
+    let normal_light = AreaLight::new(Vec3::new(0.0, 1.8, -1.8), [1.6, 0.6], [0.2, 0.9, 0.3], 6.0)
+        .with_rotation(quat_from_rotation_x(FRAC_PI_2));
+
+    let mut frame = dark_area_scene(floor, vec![overflow_light, normal_light]);
+    frame.sun = DirectionalLight {
+        direction: Vec3::new(-0.3, -0.9, -0.3),
+        color: [1.0, 0.95, 0.9],
+        intensity: 1.5,
+        casts_shadow: false,
+        shadow_bounds: None,
+    };
+    let img = r.render(&frame).unwrap();
+
+    // Every floor pixel in the central patch must remain finite and non-black (no NaN poisoning).
+    let mut min_luma = 255u8;
+    for y in 26..44u32 {
+        for x in 14..50u32 {
+            let p = pixel(&img, x, y);
+            min_luma = min_luma.min(p[0].max(p[1]).max(p[2]));
+        }
+    }
+    assert!(
+        min_luma >= 40,
+        "overflowing area-light radiance must never NaN-poison other lights or sun: min_luma={min_luma}"
+    );
+}
+
+#[test]
+fn ltc_hemisphere_normalization_and_off_axis_orientation() {
+    let mut r = Renderer::new(RenderConfig {
+        width: 64,
+        height: 48,
+        shadow_size: 256,
+        ..Default::default()
+    })
+    .expect("headless Lavapipe renderer");
+
+    // 1. Hemisphere normalization: giant overhead quad of unit radiance (color=[1,1,1], intensity=1)
+    //    over a diffuse dielectric floor (albedo=0.25, roughness=1.0) must match ~0.25 linear
+    //    (ACES -> sRGB byte ~164), pinning the 1/(2*pi) factor against pi or 1/pi errors.
+    let giant_sky = AreaLight::new(Vec3::new(0.0, 1.0, 0.0), [80.0, 80.0], [1.0, 1.0, 1.0], 1.0)
+        .with_rotation(quat_from_rotation_x(FRAC_PI_2));
+    let mut hemi_frame = dark_area_scene(
+        vec![Instance::new(
+            1,
+            "diffuse_floor",
+            Primitive::plane(12.0, 12.0),
+            Vec3::ZERO,
+            Material::matte(0.25, 0.25, 0.25, 1.0),
+        )],
+        vec![giant_sky],
+    );
+    hemi_frame.camera = Camera {
+        eye: Vec3::new(0.0, 3.0, 0.0),
+        target: Vec3::ZERO,
+        up: Vec3::NEG_Z,
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let hemi_img = r.render(&hemi_frame).unwrap();
+    let center = pixel(&hemi_img, 32, 24);
+    assert!(
+        (145..=182).contains(&center[0]) && center[0].abs_diff(center[1]) <= 1,
+        "unit-radiance hemisphere over albedo=0.25 floor must land near ACES(0.25)~164, got {center:?}"
+    );
+
+    // 2. Off-axis X orientation + forward (-T1) vs backward (+T1) specular reflection pinning m02 > 0.
+    let mut glossy = Material::matte(0.85, 0.85, 0.85, 0.18);
+    glossy.metallic = 1.0;
+    let glossy_floor = vec![Instance::new(
+        1,
+        "glossy_floor",
+        Primitive::plane(14.0, 14.0),
+        Vec3::ZERO,
+        glossy,
+    )];
+
+    let left_light = AreaLight::new(
+        Vec3::new(-2.0, 1.4, -2.0),
+        [0.5, 0.6],
+        [1.0, 1.0, 1.0],
+        10.0,
+    );
+    let right_light = AreaLight::new(Vec3::new(2.0, 1.4, -2.0), [0.5, 0.6], [1.0, 1.0, 1.0], 10.0);
+    let left_img = r
+        .render(&dark_area_scene(glossy_floor.clone(), vec![left_light]))
+        .unwrap();
+    let right_img = r
+        .render(&dark_area_scene(glossy_floor.clone(), vec![right_light]))
+        .unwrap();
+    let left_on_left = mean_luma_rect(&left_img, 8, 22, 30, 44);
+    let left_on_right = mean_luma_rect(&left_img, 34, 22, 56, 44);
+    let right_on_right = mean_luma_rect(&right_img, 34, 22, 56, 44);
+    let right_on_left = mean_luma_rect(&right_img, 8, 22, 30, 44);
+    assert!(
+        left_on_left > left_on_right + 12.0 && right_on_right > right_on_left + 12.0,
+        "off-axis area lights must place glossy highlights on their own side: L=({left_on_left:.1},{left_on_right:.1}) R=({right_on_left:.1},{right_on_right:.1})"
+    );
+
+    // Grazing mirror direction (-T1, ahead at z=-3.0) vs opposite side (+T1, behind camera at z=+3.0)
+    // directly verifies m02 >= 0 / m20 <= 0 alignment with T1 = +V_tan.
+    let mirror_side = AreaLight::new(Vec3::new(0.0, 1.4, -3.0), [0.8, 0.6], [1.0, 1.0, 1.0], 10.0);
+    let behind_side = AreaLight::new(Vec3::new(0.0, 1.4, 3.0), [0.8, 0.6], [1.0, 1.0, 1.0], 10.0)
+        .with_rotation(quat_from_rotation_y(PI));
+    let make_grazing = |al: AreaLight| {
+        let mut f = dark_area_scene(glossy_floor.clone(), vec![al]);
+        f.camera = Camera {
+            eye: Vec3::new(0.0, 1.4, 3.6),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_deg: 40.0,
+            near: 0.1,
+            far: 60.0,
+        };
+        f
+    };
+    let ahead_img = r.render(&make_grazing(mirror_side)).unwrap();
+    let behind_img = r.render(&make_grazing(behind_side)).unwrap();
+    let ahead_luma = mean_luma_rect(&ahead_img, 20, 22, 44, 36);
+    let behind_luma = mean_luma_rect(&behind_img, 20, 22, 44, 36);
+    assert!(
+        ahead_luma > behind_luma + 35.0,
+        "mirror-side (-T1) glossy specular must strongly dominate opposite (+T1) side (pins m02 > 0): ahead={ahead_luma:.1} behind={behind_luma:.1}"
+    );
+}
+
+#[test]
+fn ltc_multi_light_compaction_planar_reflection_skinning_and_normal_map() {
+    let mut r = Renderer::new(RenderConfig {
+        width: 64,
+        height: 48,
+        shadow_size: 256,
+        ..Default::default()
+    })
+    .expect("headless Lavapipe renderer");
+
+    let floor = Instance::new(
+        1,
+        "floor",
+        Primitive::plane(12.0, 12.0),
+        Vec3::ZERO,
+        Material::matte(0.65, 0.65, 0.7, 0.25).with_reflection_strength(0.65),
+    );
+
+    // 1. Inactive/black compaction: [zero_intensity, black_color, active] must render
+    //    bit-identically to [active] alone and report area_lights == 1 in telemetry.
+    let active_one = AreaLight::new(Vec3::new(0.0, 2.0, -1.5), [1.2, 0.6], [0.9, 0.7, 0.4], 5.0)
+        .with_rotation(quat_from_rotation_x(FRAC_PI_2));
+    let zero_intensity = AreaLight::new(Vec3::new(0.0, 2.0, 0.0), [1.0, 1.0], [1.0, 1.0, 1.0], 0.0);
+    let black_color = AreaLight::new(Vec3::new(0.0, 2.0, 0.0), [1.0, 1.0], [0.0, 0.0, 0.0], 10.0);
+
+    let f_single = dark_area_scene(vec![floor.clone()], vec![active_one]);
+    let f_compacted = dark_area_scene(
+        vec![floor.clone()],
+        vec![zero_intensity, black_color, active_one],
+    );
+    assert_eq!(r.frame_rendering_telemetry(&f_single).area_lights, 1);
+    assert_eq!(r.frame_rendering_telemetry(&f_compacted).area_lights, 1);
+    let img_single = r.render(&f_single).unwrap();
+    let img_compacted = r.render(&f_compacted).unwrap();
+    assert_eq!(
+        max_channel_diff(&img_single, &img_compacted),
+        0,
+        "inactive/black area lights must compact out bit-identically"
+    );
+
+    // 2. Full MAX_AREA_LIGHTS (8 active) + planar reflection (Pass 0r) + skinned custom mesh +
+    //    normal-mapped mesh must share @group(1) shadow_bgl cleanly and render deterministically.
+    let mut lights = Vec::with_capacity(MAX_AREA_LIGHTS);
+    for i in 0..MAX_AREA_LIGHTS {
+        let x = (i as f32 - 3.5) * 0.9;
+        lights.push(
+            AreaLight::new(
+                Vec3::new(x, 2.2, -1.6),
+                [0.35, 0.35],
+                [0.4 + 0.07 * i as f32, 0.6, 1.0 - 0.08 * i as f32],
+                2.5,
+            )
+            .with_rotation(quat_from_rotation_x(FRAC_PI_2)),
+        );
+    }
+
+    let rig_mesh = crate::build_cube(Vec3::splat(0.45));
+    let vert_count = rig_mesh.vertices.len();
+    let mut skinned_inst = Instance::new(
+        2,
+        "skinned_prop",
+        Primitive::Custom("ltc_rig_box".into()),
+        Vec3::new(-0.9, 0.6, -0.5),
+        Material::matte(0.8, 0.75, 0.7, 0.35),
+    );
+    skinned_inst.skin_palette = Some(1);
+
+    let normal_tex = TextureData::from_rgba_linear(2, 2, [156u8, 128, 240, 255].repeat(4)).unwrap();
+    let mut normal_mat = Material::matte(0.75, 0.78, 0.82, 0.3);
+    normal_mat.normal_texture = Some(10);
+    normal_mat.normal_scale = 0.8;
+    let normal_inst = Instance::new(
+        3,
+        "normal_cube",
+        Primitive::Cube {
+            half_extents: Vec3::splat(0.45),
+        },
+        Vec3::new(0.9, 0.6, -0.5),
+        normal_mat,
+    );
+
+    let mut full = dark_area_scene(vec![floor, skinned_inst, normal_inst], lights);
+    full.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+    full.custom_meshes.insert("ltc_rig_box".into(), rig_mesh);
+    full.skin_influences.insert(
+        "ltc_rig_box".into(),
+        SkinInfluenceData::new(vec![
+            SkinInfluence {
+                joints: [0, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            vert_count
+        ])
+        .unwrap(),
+    );
+    full.skin_palettes.insert(
+        1,
+        SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+    );
+    full.textures.insert(10, normal_tex);
+
+    let tele = r.frame_rendering_telemetry(&full);
+    assert_eq!(tele.area_lights, MAX_AREA_LIGHTS);
+    assert!(tele.planar_reflection_active);
+
+    let full_a = r.render(&full).unwrap();
+    let full_b = r.render(&full).unwrap();
+    assert_eq!(
+        max_channel_diff(&full_a, &full_b),
+        0,
+        "8 area lights + planar reflection + skinning + normal map must be bit-exact deterministic"
+    );
+    assert!(
+        mean_luma_rect(&full_a, 10, 12, 54, 42) > 40.0,
+        "combined 8-light LTC scene must be visibly illuminated"
     );
 }
