@@ -148,6 +148,8 @@ fn check_device(backend: BackendPref) {
     assert!(capture.capture_frame(&mut renderer, f).is_err());
     assert_eq!(renderer.cached_texture_count(), 1);
     let passes = renderer.passes;
+    // Frame 0 uploads custom mesh "piece" + 3 instances; paused frame 1 reuses both (0 uploads);
+    // frame 2 reuses "piece" and uploads only the moved instance slice.
     assert_eq!(
         (
             passes.mesh_uploads,
@@ -155,7 +157,7 @@ fn check_device(backend: BackendPref) {
             passes.shadows,
             passes.views
         ),
-        (3, 3, 3, 9)
+        (1, 2, 3, 9)
     );
     let out = capture.finish().unwrap();
     assert_eq!(out.images.len(), 9);
