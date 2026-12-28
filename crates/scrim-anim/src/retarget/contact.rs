@@ -1548,6 +1548,38 @@ pub fn solve_friction_cone_forces(
 /// smoothing, analytical Jacobians, unpivoted `f64` `LDL^T`, and Coulomb friction-cone
 /// post-pass.
 ///
+/// # Keeping a pad on the intended face of a thin prop
+///
+/// A coin can have two equally good seats. [`ContactSolveReport::max_seat_error`]
+/// is the worst absolute deviation from target depth on the fitting field
+/// over enabled seating pads. It does not identify the face.
+///
+/// 1. Seed the pad on the approach side. Near the mid-plane, use a fitting
+///    shape that extends only the opposite face. For a cylinder of half-height
+///    `h` and desired outward cap normal `n`, increase half-height to `h + d`
+///    and shift the centre by `-d * n`. Choose `d` large enough to keep the
+///    opposite cap away from the approach. The desired cap stays in place.
+///    Near the rim the nearest surface can still be the curved wall.
+///    The example uses zero target depth. Keep any indent shallower than
+///    `h` with room for error to avoid crossing the original mid-plane.
+/// 2. Each call takes one model-space field. Fit opposite sides in turn,
+///    seeding from the previous result. Disable pads for the other side
+///    with `contact_enabled = false`. Zero seating weight alone still
+///    permits other terms, including penetration penalties. Keep the
+///    self-collision capsules and pairs active. As the prop turns, ramp
+///    down the outgoing grip, release it and ramp up the receiving grip.
+/// 3. After **all** fits, blending and smoothing, sample each engaged point
+///    on the original shape with [`crate::MotionAnalyzer::attachment_sdf_clearance`].
+///    Use the prop's world-space field and one zero-radius probe per
+///    intended contact per frame to get each witness separately. Check
+///    signed clearance against the expected depth. Query the original
+///    field at the probe centre and compare the outward normal to the
+///    intended face normal in the same space. During an edge transfer use
+///    the expected rim normal or wait for the next cap contact.
+///
+/// See `tests/thin_prop_contact.rs` for a single-hinge example with both seeds
+/// and both faces. Run `cargo test -p scrim-anim --test thin_prop_contact`.
+///
 /// Purely stateless across timeline seeking and atomic on error (no mutation of
 /// `local_pose` or `q` if validation fails). Bone translations and scales are never modified.
 #[allow(clippy::too_many_arguments)]
