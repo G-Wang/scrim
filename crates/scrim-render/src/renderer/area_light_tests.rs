@@ -942,3 +942,196 @@ fn ltc_multi_light_compaction_planar_reflection_skinning_and_normal_map() {
         "combined 8-light LTC scene must be visibly illuminated"
     );
 }
+
+fn grazing_ltc_frame(material: Material, area_lights: Vec<AreaLight>) -> Frame {
+    Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 0.18, 4.0),
+            target: Vec3::ZERO,
+            fov_y_deg: 28.0,
+            ..Camera::default()
+        },
+        sun: DirectionalLight {
+            intensity: 0.0,
+            casts_shadow: false,
+            ..DirectionalLight::default()
+        },
+        environment: Environment {
+            sky_top: [0.0; 3],
+            sky_horizon: [0.0; 3],
+            ground_color: [0.0; 3],
+            ambient_intensity: 0.0,
+            fog_density: 0.0,
+            ..Environment::default()
+        },
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: crate::ir::TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        instances: vec![Instance::new(
+            1,
+            "receiver",
+            Primitive::plane(24.0, 24.0),
+            Vec3::ZERO,
+            material,
+        )],
+        area_lights,
+        ..Frame::default()
+    }
+}
+
+fn split_area_light_quad(panel: AreaLight) -> Vec<AreaLight> {
+    let hx = panel.half_extents[0] * 0.5;
+    let hy = panel.half_extents[1] * 0.5;
+    [(hx, hy), (hx, -hy), (-hx, hy), (-hx, -hy)]
+        .into_iter()
+        .map(|(dx, dy)| AreaLight {
+            position: panel.position + Vec3::new(dx, dy, 0.0),
+            half_extents: [hx, hy],
+            ..panel
+        })
+        .collect()
+}
+
+fn max_interior_row_speckle_dip(img: &RenderedImage) -> u8 {
+    let w = img.width();
+    let h = img.height();
+    let mut worst_dip = 0u8;
+    for y in 0..h {
+        for x in 1..w.saturating_sub(1) {
+            let l = pixel(img, x - 1, y)[0];
+            let c = pixel(img, x, y)[0];
+            let r = pixel(img, x + 1, y)[0];
+            // A true single-pixel dark speckle sits strictly below BOTH horizontal neighbors.
+            let min_neighbor = l.min(r);
+            if min_neighbor > c {
+                worst_dip = worst_dip.max(min_neighbor - c);
+            }
+        }
+    }
+    worst_dip
+}
+
+#[test]
+fn ltc_grazing_polished_metal_subdivision_invariance_and_row_smoothness() {
+    let mut r = Renderer::new(RenderConfig {
+        width: 161,
+        height: 97,
+        shadow_size: MIN_SHADOW_SIZE,
+        backend: if cfg!(target_os = "macos") {
+            BackendPref::Auto
+        } else {
+            BackendPref::Software
+        },
+    })
+    .unwrap();
+
+    let polished_metal = Material {
+        metallic: 1.0,
+        ..Material::matte(0.65, 0.65, 0.65, 0.04)
+    };
+    let brushed_metal = Material {
+        metallic: 1.0,
+        ..Material::matte(0.65, 0.65, 0.65, 0.29)
+    };
+    let wet_dielectric = Material {
+        metallic: 0.0,
+        ..Material::matte(0.65, 0.65, 0.65, 0.049)
+    };
+
+    // 1. Exact Issue #163 repro (161x97 CI resolution) + shifted position-independent check.
+    for (label, pos) in [
+        ("issue_163_center", Vec3::new(0.0, 0.625, -1.75)),
+        ("shifted_grazing", Vec3::new(0.27, 0.58, -1.95)),
+    ] {
+        let panel = AreaLight::new(pos, [0.84, 0.5625], [1.0; 3], 10.0);
+        let whole = r
+            .render(&grazing_ltc_frame(polished_metal, vec![panel]))
+            .unwrap();
+        let split = r
+            .render(&grazing_ltc_frame(
+                polished_metal,
+                split_area_light_quad(panel),
+            ))
+            .unwrap();
+
+        let max_red = whole
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_red >= 120,
+            "{label}: expected bright specular highlight on polished metal, got max_red={max_red}"
+        );
+
+        let diff = max_channel_diff(&whole, &split);
+        assert!(
+            diff <= 2,
+            "{label}: whole vs 4-subpanel grazing metal highlight diverged by {diff} levels (expected <= 2)"
+        );
+
+        let whole_dip = max_interior_row_speckle_dip(&whole);
+        let split_dip = max_interior_row_speckle_dip(&split);
+        assert!(
+            whole_dip <= 3 && whole_dip <= split_dip.saturating_add(2),
+            "{label}: single-panel highlight row has dark speckle dip={whole_dip} (split dip={split_dip})"
+        );
+    }
+
+    // 2. Brushed metal and wet dielectric controls remain within <= 2 levels under subdivision.
+    let base_panel = AreaLight::new(Vec3::new(0.0, 0.625, -1.75), [0.84, 0.5625], [1.0; 3], 10.0);
+    for (label, mat) in [
+        ("brushed_control", brushed_metal),
+        ("wet_control", wet_dielectric),
+    ] {
+        let whole = r.render(&grazing_ltc_frame(mat, vec![base_panel])).unwrap();
+        let split = r
+            .render(&grazing_ltc_frame(mat, split_area_light_quad(base_panel)))
+            .unwrap();
+        let diff = max_channel_diff(&whole, &split);
+        assert!(
+            diff <= 2,
+            "{label}: whole vs 4-subpanel diverged by {diff} levels"
+        );
+    }
+
+    // 3. Horizon sweep (y = -1.0 ..= 1.0): zero below-ground leakage and smooth subdivision above.
+    for y in [-1.0f32, -0.6, 0.0, 0.25, 0.5, 0.625, 1.0] {
+        let panel = AreaLight::new(Vec3::new(0.0, y, -1.75), [0.84, 0.5625], [1.0; 3], 10.0);
+        let whole = r
+            .render(&grazing_ltc_frame(polished_metal, vec![panel]))
+            .unwrap();
+        let max_rgb = whole
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .max()
+            .unwrap_or(0);
+        if y + panel.half_extents[1] <= 0.0 {
+            assert_eq!(
+                max_rgb, 0,
+                "panel strictly below ground at y={y} must produce zero leakage, got max_rgb={max_rgb}"
+            );
+        } else {
+            let split = r
+                .render(&grazing_ltc_frame(
+                    polished_metal,
+                    split_area_light_quad(panel),
+                ))
+                .unwrap();
+            let diff = max_channel_diff(&whole, &split);
+            let dip = max_interior_row_speckle_dip(&whole);
+            assert!(
+                diff <= 2 && dip <= 3,
+                "horizon sweep y={y}: expected smooth highlight (diff={diff}, dip={dip})"
+            );
+        }
+    }
+}

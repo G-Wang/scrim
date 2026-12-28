@@ -193,11 +193,12 @@ a PR is merged.
   <https://github.com/EddizEge/nobody>), Copyright (c) 2026 EddizEge, MIT License. Zero third-party
   code or measured tables were copied.
 
-- **Linearly Transformed Cosines (LTC) Rectangular Area Lights, Rational Edge Integral, Duff Orthonormal Basis & Unrolled Horizon Clipping** (`crates/scrim-render/src/ltc_lut.rs`, `crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/renderer/area_light.rs`):
+- **Linearly Transformed Cosines (LTC) Rectangular Area Lights, Spherical-Polygon Edge Integral, Duff Orthonormal Basis & Unrolled Horizon Clipping** (`crates/scrim-render/src/ltc_lut.rs`, `crates/scrim-render/src/shader.wgsl`, `crates/scrim-render/src/renderer/area_light.rs`):
   Clean-room Rust/WGSL implementation of Eric Heitz, Jonathan Dupuy, Stephen Hill, and David Neubelt,
   "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" (*ACM SIGGRAPH*, 2016)
-  and the cubic rational edge-integral fit from `selfshadow/ltc_code`
-  (<https://github.com/selfshadow/ltc_code>, BSD-3-Clause License; full notice below);
+  and `selfshadow/ltc_code` (<https://github.com/selfshadow/ltc_code>, BSD-3-Clause License;
+  full notice below), evaluating the exact spherical-polygon edge integral via a half-angle cross
+  product and `atan2`;
   branchless orthonormal basis from T. Duff et al., "Building an Orthonormal Basis, Revisited"
   (*Journal of Computer Graphics Techniques*, 2017); and unrolled array-free 16-case horizon-clip
   structure noted during architectural audit of `EddizEge/nobody` (`src/cizici/{temel.wgsl,ltc.ts}`,
