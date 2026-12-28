@@ -37,12 +37,17 @@
 #![forbid(unsafe_code)]
 
 mod angular;
+mod cylinder;
 pub mod geometry;
 pub mod query;
 pub mod soft_tissue;
 pub mod solver;
 pub mod types;
 
+pub use cylinder::{
+    MIN_CYLINDER_HALF_HEIGHT, collide_capsule_cylinder, collide_cylinder_box,
+    collide_cylinder_cylinder, collide_sphere_cylinder, ray_cylinder,
+};
 pub use geometry::{
     Aabb3, ContactManifold, WorldShape, closest_point_on_segment, closest_points_segment_segment,
     collide_box_box, collide_capsule_box, collide_capsule_capsule, collide_capsule_sphere,

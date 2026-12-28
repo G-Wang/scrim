@@ -88,6 +88,12 @@ pub enum WorldShape {
         b: Vec3,
         radius: f32,
     },
+    Cylinder {
+        center: Vec3,
+        half_height: f32,
+        radius: f32,
+        rotation: Quat,
+    },
 }
 
 impl WorldShape {
@@ -112,6 +118,12 @@ impl WorldShape {
                     radius: collider.radius,
                 }
             }
+            ShapeKind::Cylinder => Self::Cylinder {
+                center,
+                half_height: collider.half_height,
+                radius: collider.radius,
+                rotation: rot,
+            },
         }
     }
 
@@ -137,12 +149,23 @@ impl WorldShape {
                 b: b + delta,
                 radius,
             },
+            Self::Cylinder {
+                center,
+                half_height,
+                radius,
+                rotation,
+            } => Self::Cylinder {
+                center: center + delta,
+                half_height,
+                radius,
+                rotation,
+            },
         }
     }
 
     /// Computes the tight world-space [`Aabb3`] enclosing this shape.
     ///
-    /// Precondition: any `WorldShape::Box::rotation` is a unit quaternion.
+    /// Precondition: any `WorldShape::Box::rotation` or `WorldShape::Cylinder::rotation` is a unit quaternion.
     pub fn aabb(&self) -> Aabb3 {
         match *self {
             Self::Sphere { center, radius } => Aabb3 {
@@ -174,12 +197,18 @@ impl WorldShape {
                     max: vec3_max(a, b) + r,
                 }
             }
+            Self::Cylinder {
+                center,
+                half_height,
+                radius,
+                rotation,
+            } => crate::cylinder::cylinder_aabb(center, half_height, radius, rotation),
         }
     }
 
     /// Returns the lowest Y coordinate of the shape and its representative bottom contact point.
     ///
-    /// Precondition: any `WorldShape::Box::rotation` is a unit quaternion.
+    /// Precondition: any `WorldShape::Box::rotation` or `WorldShape::Cylinder::rotation` is a unit quaternion.
     pub fn lowest_point(&self) -> Vec3 {
         match *self {
             Self::Sphere { center, radius } => Vec3::new(center.x, center.y - radius, center.z),
@@ -200,6 +229,12 @@ impl WorldShape {
                 let lo = if a.y <= b.y { a } else { b };
                 Vec3::new(lo.x, lo.y - radius, lo.z)
             }
+            Self::Cylinder {
+                center,
+                half_height,
+                radius,
+                rotation,
+            } => crate::cylinder::cylinder_lowest_point(center, half_height, radius, rotation),
         }
     }
 }
@@ -400,6 +435,92 @@ pub fn collide_shapes(shape_a: WorldShape, shape_b: WorldShape) -> Option<Contac
             },
             WorldShape::Capsule { a, b, radius },
         ) => collide_capsule_box(a, b, radius, bc, bh, br).map(ContactManifold::flipped),
+
+        (
+            WorldShape::Sphere { center, radius },
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+        ) => crate::cylinder::collide_sphere_cylinder(center, radius, cc, cr, chh, crot),
+
+        (
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+            WorldShape::Sphere { center, radius },
+        ) => crate::cylinder::collide_sphere_cylinder(center, radius, cc, cr, chh, crot)
+            .map(ContactManifold::flipped),
+
+        (
+            WorldShape::Capsule { a, b, radius },
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+        ) => crate::cylinder::collide_capsule_cylinder(a, b, radius, cc, cr, chh, crot),
+
+        (
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+            WorldShape::Capsule { a, b, radius },
+        ) => crate::cylinder::collide_capsule_cylinder(a, b, radius, cc, cr, chh, crot)
+            .map(ContactManifold::flipped),
+
+        (
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+            WorldShape::Box {
+                center: bc,
+                half_extents: bh,
+                rotation: br,
+            },
+        ) => crate::cylinder::collide_cylinder_box(cc, cr, chh, crot, bc, bh, br),
+
+        (
+            WorldShape::Box {
+                center: bc,
+                half_extents: bh,
+                rotation: br,
+            },
+            WorldShape::Cylinder {
+                center: cc,
+                half_height: chh,
+                radius: cr,
+                rotation: crot,
+            },
+        ) => crate::cylinder::collide_cylinder_box(cc, cr, chh, crot, bc, bh, br)
+            .map(ContactManifold::flipped),
+
+        (
+            WorldShape::Cylinder {
+                center: ca,
+                half_height: hha,
+                radius: ra,
+                rotation: qa,
+            },
+            WorldShape::Cylinder {
+                center: cb,
+                half_height: hhb,
+                radius: rb,
+                rotation: qb,
+            },
+        ) => crate::cylinder::collide_cylinder_cylinder(ca, ra, hha, qa, cb, rb, hhb, qb),
     }
 }
 
@@ -1085,7 +1206,8 @@ fn canonical_toi(t: f32) -> f32 {
 
 /// Intersects ray `origin + dir * t` (`dir` unit, `t ∈ [0, max_dist]`) with `shape`.
 ///
-/// Precondition: `dir` is a unit vector and any `WorldShape::Box::rotation` is a unit quaternion.
+/// Precondition: `dir` is a unit vector and any `WorldShape::Box::rotation` or
+/// `WorldShape::Cylinder::rotation` is a unit quaternion.
 pub fn raycast_shape(
     origin: Vec3,
     dir: Vec3,
@@ -1100,6 +1222,20 @@ pub fn raycast_shape(
             rotation,
         } => ray_box(origin, dir, max_dist, center, half_extents, rotation),
         WorldShape::Capsule { a, b, radius } => ray_capsule(origin, dir, max_dist, a, b, radius),
+        WorldShape::Cylinder {
+            center,
+            half_height,
+            radius,
+            rotation,
+        } => crate::cylinder::ray_cylinder(
+            origin,
+            dir,
+            max_dist,
+            center,
+            radius,
+            half_height,
+            rotation,
+        ),
     }
 }
 
