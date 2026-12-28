@@ -21,6 +21,8 @@ use wgpu::wgc::resource::ParentDevice;
 
 #[cfg(test)]
 mod atmosphere_tests;
+#[cfg(test)]
+mod billboard_tests;
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
@@ -457,8 +459,9 @@ struct InstanceGpu {
     surface_fuzz: [f32; 4],
     contact_shading: [f32; 4],
     contact_shading_ext: [f32; 4],
+    billboard: [f32; 4],
 }
-const _: () = assert!(size_of::<InstanceGpu>() == 272);
+const _: () = assert!(size_of::<InstanceGpu>() == 288);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -1714,6 +1717,12 @@ impl Renderer {
                     inst.material.contact_shading.subcutaneous_contrast,
                     inst.material.contact_shading.fold_frequency,
                 ],
+                billboard: match inst.mesh {
+                    Primitive::Billboard { half_extents: h } => {
+                        [1.0, h.x * inst.scale.x.abs(), h.y * inst.scale.y.abs(), 0.0]
+                    }
+                    _ => [0.0; 4],
+                },
             });
             draw_items.push(DrawItem {
                 idx: idx as u32,

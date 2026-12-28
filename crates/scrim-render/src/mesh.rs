@@ -289,6 +289,7 @@ pub fn generate_primitive(prim: &Primitive) -> Result<MeshData, Error> {
             half_extents,
             subdivisions,
         } => Ok(build_plane(*half_extents, *subdivisions)),
+        Primitive::Billboard { .. } => Ok(build_billboard_quad()),
         Primitive::Custom(name) => Err(render_err(format!(
             "cannot procedurally generate Primitive::Custom({name:?}); look up in Frame::custom_meshes"
         ))),
@@ -325,6 +326,10 @@ pub fn primitive_local_aabb(prim: &Primitive) -> Option<Aabb> {
             min: Vec3::new(-h.x, 0.0, -h.y),
             max: Vec3::new(h.x, 0.0, h.y),
         }),
+        Primitive::Billboard { half_extents: h } => Some(Aabb {
+            min: Vec3::new(-h.x, -h.y, -h.x),
+            max: Vec3::new(h.x, h.y, h.x),
+        }),
         Primitive::Custom(_) => None,
     }
 }
@@ -344,6 +349,29 @@ fn push_quad(
     verts.push(Vertex::new(p2, n, [1.0, 1.0]));
     verts.push(Vertex::new(p3, n, [0.0, 1.0]));
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Shared unit XY quad (`[-1, +1] x [-1, +1]`, `+Z` normal, CCW) used by all
+/// [`Primitive::Billboard`] instances so different card sizes batch into one draw call.
+///
+/// Follows the same UV convention as [`build_cube`] side faces (`V = 0` bottom, `V = 1` top;
+/// use `uv_scale = [1.0, -1.0], uv_offset = [0.0, 1.0]` for upright top-down PNG textures).
+pub fn build_billboard_quad() -> MeshData {
+    let mut verts = Vec::with_capacity(4);
+    let mut indices = Vec::with_capacity(6);
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    MeshData {
+        vertices: verts,
+        indices,
+    }
 }
 
 /// Watertight 24-vertex box centered at origin with extents `[-h, +h]`.
