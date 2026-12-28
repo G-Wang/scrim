@@ -137,10 +137,10 @@ pub use ir::{
     MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
     MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES,
     MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION,
-    MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig, OutlineConfig, PointLight,
-    PostFxConfig, PreparedFrame, Primitive, ProjectedInstance, SceneExtractor, SkinInfluenceData,
-    SkinPaletteData, SpatialAaConfig, SsgiConfig, TextureColorSpace, TextureData, TonemapMode,
-    render_err, srgb_to_linear_channel,
+    MAX_TEXTURES, MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig, OutlineConfig,
+    PlanarReflectionConfig, PointLight, PostFxConfig, PreparedFrame, Primitive, ProjectedInstance,
+    SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig, SsgiConfig,
+    TextureColorSpace, TextureData, TonemapMode, render_err, srgb_to_linear_channel,
 };
 pub use mesh::{
     Aabb, CapsuleCreasePair, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole,

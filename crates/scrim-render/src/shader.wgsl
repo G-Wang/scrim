@@ -12,8 +12,8 @@ struct FrameUniforms {
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,   // xyz = world eye, w = fog_density
     cam_right: vec4<f32>,    // xyz = right * aspect * tan(fov/2), w = skip_inline_fog (1 when hdr_pipeline && depth_fog)
-    cam_up: vec4<f32>,       // xyz = up * tan(fov/2), w = 0
-    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = hdr_linear_output (1 when hdr_pipeline)
+    cam_up: vec4<f32>,       // xyz = up * tan(fov/2), w = planar_reflection_active (1 when Pass 1 samples @group(1) @binding(5))
+    cam_fwd: vec4<f32>,      // xyz = forward (unit), w = hdr_linear_output (1 when hdr_pipeline or planar reflection pass)
     sun_dir: vec4<f32>,      // xyz = unit vector TOWARD sun, w = casts_shadow (0 or 1)
     sun_color: vec4<f32>,    // xyz = linear rgb, w = intensity
     sky_top: vec4<f32>,      // xyz = linear rgb, w = ambient_intensity
@@ -21,6 +21,7 @@ struct FrameUniforms {
     ground_color: vec4<f32>, // xyz = linear rgb, w = hardware sRGB conversion
     fog_color: vec4<f32>,    // xyz = linear rgb, w = point_light_count
     point_lights: array<PointLightGpu, 8>,
+    refl_params: vec4<f32>,  // x = plane_y, y = clip_bias, z = clip_side (+1/-1 in Pass 0r, 0 in Pass 1), w = distortion_scale
 }
 
 struct InstanceGpu {
@@ -28,7 +29,7 @@ struct InstanceGpu {
     normal_mat: mat4x4<f32>,
     albedo: vec4<f32>,   // linear rgba
     pbr: vec4<f32>,      // x = metallic, y = roughness, z = checker_scale, w = has_micro_detail_tex
-    emissive: vec4<f32>, // xyz = linear emissive rgb, w = 0
+    emissive: vec4<f32>, // xyz = linear emissive rgb, w = reflection_strength (0..=1)
     uv_transform: vec4<f32>, // xy = scale, zw = offset
     pbr_ext: vec4<f32>,  // x = normal_scale, y = alpha_cutoff (-1 if None), z = has_normal_tex, w = has_uv_tex
     surface_sss: vec4<f32>,  // x = sss_strength, y = sss_curvature, z = micro_detail_scale, w = micro_detail_strength
@@ -68,7 +69,9 @@ var point_shadow_atlas: texture_depth_2d;
 
 @group(1) @binding(4)
 var<uniform> point_shadows: PointShadowUniforms;
-// @group(1) @binding(5) reserved for Issue #66 planar reflection color texture.
+
+@group(1) @binding(5)
+var planar_reflection_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -557,6 +560,25 @@ fn sample_point_shadow_pcf(
     return mix(1.0, vis, weight);
 }
 
+// Manual 4-tap bilinear fetch on non-filterable Rgba16Float planar reflection target
+// (zero extra samplers, WebGPU downlevel_defaults compatible without FLOAT32_FILTERABLE).
+fn sample_planar_reflection(uv: vec2<f32>) -> vec3<f32> {
+    let dims = textureDimensions(planar_reflection_tex, 0);
+    let max_coord = vec2<i32>(max(i32(dims.x) - 1, 0), max(i32(dims.y) - 1, 0));
+    let fcoord = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims) - vec2<f32>(0.5);
+    let c0 = vec2<i32>(floor(fcoord));
+    let frac = clamp(fcoord - vec2<f32>(c0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let p00 = clamp(c0, vec2<i32>(0), max_coord);
+    let p10 = clamp(c0 + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
+    let p01 = clamp(c0 + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
+    let p11 = clamp(c0 + vec2<i32>(1, 1), vec2<i32>(0), max_coord);
+    let s00 = textureLoad(planar_reflection_tex, p00, 0).rgb;
+    let s10 = textureLoad(planar_reflection_tex, p10, 0).rgb;
+    let s01 = textureLoad(planar_reflection_tex, p01, 0).rgb;
+    let s11 = textureLoad(planar_reflection_tex, p11, 0).rgb;
+    return mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+}
+
 @fragment
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
@@ -567,7 +589,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(cam_len, 1e-6), cam_len > 1e-6);
 
     // Evaluate all implicit-derivative operations (textureSample, textureSampleCompare,
-    // dpdx/dpdy/fwidth) unconditionally BEFORE any alpha-cutoff discard for strict WGSL uniformity.
+    // dpdx/dpdy/fwidth) unconditionally BEFORE any discard for strict WGSL uniformity.
     let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
     let base_texel = textureSample(base_color_tex, material_sampler, tex_uv);
     let normal_texel = textureSample(normal_tex, material_sampler, tex_uv);
@@ -580,6 +602,14 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let footprint = length(fwidth(in.world_pos));
     // Use geometric normal for shadow receiver bias to avoid acne on steep normal-map ridges.
     let shadow = sample_shadow_pcf(in.world_pos, geo_n);
+
+    // Planar reflection clip-plane discard (strictly after all implicit-derivative ops).
+    if abs(frame.refl_params.z) > 0.5 {
+        let signed_dist = (in.world_pos.y - frame.refl_params.x) * frame.refl_params.z;
+        if signed_dist + frame.refl_params.y < 0.0 {
+            discard;
+        }
+    }
 
     let alpha = inst.albedo.w * base_texel.a;
     if inst.pbr_ext.y >= 0.0 && alpha < inst.pbr_ext.y {
@@ -828,7 +858,38 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         * frame.sky_top.w;
     let specular_ibl = env_sky * spec_env_fresnel * frame.sky_top.w
         + sun_ibl * spec_env_fresnel * smoothness2;
-    let ambient = diffuse_ibl + specular_ibl;
+    var ambient = diffuse_ibl + specular_ibl;
+
+    // Optional horizontal planar reflection (Issue #66): strictly gated off when inactive
+    // or reflection_strength == 0 so non-reflective surfaces remain bit-identical.
+    let refl_strength = clamp(inst.emissive.w, 0.0, 1.0);
+    if frame.cam_up.w > 0.5 && refl_strength > 0.0 {
+        let clip_pos = frame.view_proj * vec4<f32>(in.world_pos, 1.0);
+        if clip_pos.w > 1e-6 {
+            let ndc = clip_pos.xy / clip_pos.w;
+            let base_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let cam_r_len = max(length(frame.cam_right.xyz), 1e-6);
+            let cam_u_len = max(length(frame.cam_up.xyz), 1e-6);
+            let cam_r = frame.cam_right.xyz / cam_r_len;
+            let cam_u = frame.cam_up.xyz / cam_u_len;
+            let plane_side = select(-1.0, 1.0, frame.camera_pos.y >= frame.refl_params.x);
+            let dn = n - vec3<f32>(0.0, plane_side, 0.0);
+            let uv_perturb = vec2<f32>(dot(dn, cam_r), -dot(dn, cam_u)) * frame.refl_params.w;
+            let refl_uv = clamp(base_uv + uv_perturb, vec2<f32>(0.0), vec2<f32>(1.0));
+            let planar_rgb = sanitize_hdr(sample_planar_reflection(refl_uv));
+
+            let refl_tint = mix(vec3<f32>(1.0), albedo, metallic);
+            let g1 = clamp(1.0 - n_dot_v, 0.0, 1.0);
+            let g3 = g1 * g1 * g1;
+            let base_refl = mix(0.25, 0.95, g3) * smoothness;
+            let refl_f = max(spec_env_fresnel, vec3<f32>(base_refl)) * refl_strength * smoothness;
+            let kd_planar = clamp(vec3<f32>(1.0) - refl_f, vec3<f32>(0.0), vec3<f32>(1.0));
+            ambient = diffuse_ibl * kd_planar
+                + env_sky * spec_env_fresnel * frame.sky_top.w * kd_planar
+                + sun_ibl * spec_env_fresnel * smoothness2
+                + planar_rgb * refl_tint * refl_f;
+        }
+    }
 
     // Optional grazing-angle fuzz / velvet sheen (adapted from azakhary/humanoit, MIT).
     var fuzz = vec3<f32>(0.0);

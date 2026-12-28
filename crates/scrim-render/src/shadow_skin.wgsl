@@ -21,6 +21,7 @@ struct FrameUniforms {
     ground_color: vec4<f32>,
     fog_color: vec4<f32>,
     point_lights: array<PointLightGpu, 8>,
+    refl_params: vec4<f32>,
 }
 
 struct InstanceGpu {
