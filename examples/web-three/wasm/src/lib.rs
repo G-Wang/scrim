@@ -1097,6 +1097,7 @@ enum MeshDictKey<'a> {
     Cylinder(u32, u32, u16),
     Capsule(u32, u32, u16, u16),
     Plane([u32; 2], u16),
+    Billboard([u32; 2]),
     Custom(&'a str),
 }
 
@@ -1130,6 +1131,9 @@ fn mesh_dict_key(mesh: &Primitive) -> MeshDictKey<'_> {
             [half_extents.x.to_bits(), half_extents.y.to_bits()],
             *subdivisions,
         ),
+        Primitive::Billboard { half_extents } => {
+            MeshDictKey::Billboard([half_extents.x.to_bits(), half_extents.y.to_bits()])
+        }
         Primitive::Custom(name) => MeshDictKey::Custom(name.as_str()),
     }
 }
@@ -2468,12 +2472,52 @@ mod tests {
                 None,
                 true,
             ),
+            // Upright billboard cards (duplicate half_extents to verify mesh_dict dedup + exact parity)
+            make_inst(
+                9_001,
+                "foliage_card",
+                Primitive::billboard(0.75, 1.25),
+                Vec3::new(-2.5, 1.25, 3.0),
+                scrim_core::glam::Quat::IDENTITY,
+                Vec3::ONE,
+                Some(TEX_DECAL_KEY),
+                true,
+            ),
+            make_inst(
+                9_002,
+                "foliage_card",
+                Primitive::billboard(0.75, 1.25),
+                Vec3::new(2.5, 1.25, 3.0),
+                scrim_core::glam::Quat::IDENTITY,
+                Vec3::new(1.5, 1.2, 1.0),
+                Some(TEX_DECAL_KEY),
+                false,
+            ),
+            make_inst(
+                9_003,
+                "foliage_card_tall",
+                Primitive::billboard(0.75, 1.5),
+                Vec3::new(4.0, 1.5, 3.0),
+                scrim_core::glam::Quat::IDENTITY,
+                Vec3::ONE,
+                Some(TEX_DECAL_KEY),
+                true,
+            ),
         ];
 
         let dicts = pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
         let unpacked = unpack_frame_instances_stream(&dicts, &reusable_buf).unwrap();
         let expected = pack_frame_instances_json(&frame, &live_indices);
         assert_eq!(unpacked, expected);
+        assert_eq!(
+            dicts
+                .mesh_dict
+                .iter()
+                .filter(|m| matches!(m, Primitive::Billboard { .. }))
+                .count(),
+            2,
+            "identical Primitive::Billboard cards must deduplicate without aliasing distinct extents"
+        );
         // Spot-check exact 64-bit decimal IDs and preserved duplicate ordering.
         assert_eq!(unpacked[0]["id"], u64::MAX.to_string());
         assert_eq!(unpacked[1]["id"], (u64::MAX - 7).to_string());
@@ -2483,6 +2527,9 @@ mod tests {
         assert!(unpacked[5]["entity_index"].is_null());
         assert_eq!(unpacked[6]["id"], (u64::MAX - 7).to_string());
         assert_eq!(unpacked[6]["position"][0], 9.0);
+        assert_eq!(unpacked[7]["mesh"]["Billboard"]["half_extents"][0], 0.75);
+        assert_eq!(unpacked[8]["mesh"]["Billboard"]["half_extents"][1], 1.25);
+        assert_eq!(unpacked[9]["mesh"]["Billboard"]["half_extents"][1], 1.5);
         // Directly verify -0.0 sign bit is preserved verbatim in the packed binary record.
         let uv0_off = INSTANCE_STREAM_HEADER_BYTES + 120;
         assert_eq!(
@@ -2505,20 +2552,20 @@ mod tests {
             pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
         assert_eq!(
             reusable_buf.len(),
-            INSTANCE_STREAM_HEADER_BYTES + 8 * INSTANCE_STREAM_RECORD_STRIDE
+            INSTANCE_STREAM_HEADER_BYTES + 11 * INSTANCE_STREAM_RECORD_STRIDE
         );
         assert_eq!(
             unpack_frame_instances_stream(&dicts_ins, &reusable_buf).unwrap(),
             pack_frame_instances_json(&frame, &live_indices)
         );
 
-        // Remove 5 instances (leaving 3) and ensure reusable buffer trims cleanly with zero residue.
+        // Remove 5 instances (leaving 6) and ensure reusable buffer trims cleanly with zero residue.
         frame.instances.drain(1..6);
         let dicts_rem =
             pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
         assert_eq!(
             reusable_buf.len(),
-            INSTANCE_STREAM_HEADER_BYTES + 3 * INSTANCE_STREAM_RECORD_STRIDE
+            INSTANCE_STREAM_HEADER_BYTES + 6 * INSTANCE_STREAM_RECORD_STRIDE
         );
         assert_eq!(
             unpack_frame_instances_stream(&dicts_rem, &reusable_buf).unwrap(),
