@@ -586,3 +586,361 @@ fn irregular_live_frames_and_stall_replay_bit_exact() {
         assert_eq!(session.clock().accumulator_s(), acc_before);
     }
 }
+
+#[test]
+fn post_tick_observer_sees_every_committed_tick_once_across_six_display_rates() {
+    // 7-second (420 fixed ticks at 60 Hz) timed sequence with 10 discrete 1-tick edge triggers
+    // (Space taps) plus focus-loss and focus-restore transitions. Every display rate
+    // (30 / 40 / 45 / 60 / 120 / 144 Hz) must observe ticks 1..=420 strictly once, detect all
+    // 10 single-tick cut starts identically, and match the unobserved run bit-for-bit in
+    // InputRecord, snapshot bytes, and Sim::hash.
+    let app = build_test_app();
+    let cfg = PlatformConfig::default();
+
+    let timeline = || -> Vec<(f64, PlatformEvent)> {
+        let mut events = vec![(
+            0.25 / 60.0,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyD,
+                down: true,
+            },
+        )];
+        // 10 discrete single-tick Space taps spread across 7 seconds (avoiding the focus-loss window 180..=210).
+        let cut_ticks: [u32; 10] = [15, 42, 77, 111, 150, 225, 263, 305, 349, 398];
+        for t in cut_ticks {
+            let t_f = f64::from(t);
+            events.push((
+                (t_f + 0.1) / 60.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::Space,
+                    down: true,
+                },
+            ));
+            events.push((
+                (t_f + 0.4) / 60.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::Space,
+                    down: false,
+                },
+            ));
+        }
+        // Focus loss & restore mid-sequence (clears held KeyD; ignores unfocused tap at tick 195).
+        events.push((180.0 / 60.0, PlatformEvent::Focused(false)));
+        events.push((
+            195.1 / 60.0,
+            PlatformEvent::Key {
+                key: PlatformKey::Space,
+                down: true,
+            },
+        ));
+        events.push((
+            195.4 / 60.0,
+            PlatformEvent::Key {
+                key: PlatformKey::Space,
+                down: false,
+            },
+        ));
+        events.push((210.0 / 60.0, PlatformEvent::Focused(true)));
+        events.push((
+            215.0 / 60.0,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        ));
+        events
+    };
+
+    let expected_ticks: Vec<u64> = (1..=420).collect();
+    let mut baseline: Option<(String, String, Vec<u8>, Vec<u64>)> = None;
+
+    for display_hz in [30u32, 40, 45, 60, 120, 144] {
+        // Observed run.
+        let mut session =
+            LiveSession::new(new_sim(&app, 189), build_test_bindings(), &cfg).unwrap();
+        let mut pending = timeline();
+        let frame_dt = 1.0 / f64::from(display_hz);
+        let total_frames = display_hz * 7;
+
+        let mut observed_ticks = Vec::with_capacity(420);
+        let mut cut_start_ticks = Vec::new();
+        let mut prev_edges = 0u32;
+
+        let mut stepped = 0u32;
+        for _ in 0..total_frames {
+            stepped += session
+                .step_with_timed_events_observing(frame_dt, &mut pending, |sim| {
+                    observed_ticks.push(sim.tick());
+                    let edges = read_state(sim).jump_edges;
+                    if edges > prev_edges {
+                        cut_start_ticks.push(sim.tick());
+                        prev_edges = edges;
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            stepped, 420,
+            "7.0s at {display_hz} Hz must execute exactly 420 fixed ticks"
+        );
+        assert!(
+            pending.is_empty(),
+            "all timed events drained at {display_hz} Hz"
+        );
+        assert_eq!(
+            observed_ticks, expected_ticks,
+            "{display_hz} Hz must observe ticks 1..=420 strictly once"
+        );
+        assert_eq!(
+            cut_start_ticks,
+            vec![16, 43, 78, 112, 151, 226, 264, 306, 350, 399],
+            "{display_hz} Hz must observe exact 10 cut-start ticks (excluding unfocused tap at 196)"
+        );
+        let final_state = read_state(session.sim());
+        // KeyD held ticks 0..180 (~3.0s) and released on Focused(false), KeyW held ticks 215..420 (~3.42s).
+        assert!(
+            (final_state.x - 3.0).abs() < 0.05 && (final_state.y - (205.0 / 60.0)).abs() < 0.05,
+            "focus loss must release KeyD and focus restore must accept KeyW: {final_state:?}"
+        );
+
+        let hash_obs = session.sim().hash().unwrap();
+        let record_obs = serde_json::to_string(&session.record()).unwrap();
+        let snap_obs = session.sim().snapshot();
+
+        // Matching unobserved run at the exact same display rate.
+        let mut ref_session =
+            LiveSession::new(new_sim(&app, 189), build_test_bindings(), &cfg).unwrap();
+        let mut ref_pending = timeline();
+        for _ in 0..total_frames {
+            ref_session
+                .step_with_timed_events(frame_dt, &mut ref_pending)
+                .unwrap();
+        }
+        assert_eq!(ref_session.sim().hash().unwrap(), hash_obs);
+        assert_eq!(
+            serde_json::to_string(&ref_session.record()).unwrap(),
+            record_obs
+        );
+        assert_eq!(ref_session.sim().snapshot(), snap_obs);
+
+        match &baseline {
+            None => baseline = Some((hash_obs, record_obs, snap_obs, cut_start_ticks)),
+            Some((base_hash, base_rec, base_snap, base_cuts)) => {
+                assert_eq!(hash_obs, *base_hash, "hash mismatch at {display_hz} Hz");
+                assert_eq!(record_obs, *base_rec, "record mismatch at {display_hz} Hz");
+                assert_eq!(snap_obs, *base_snap, "snapshot mismatch at {display_hz} Hz");
+                assert_eq!(
+                    cut_start_ticks, *base_cuts,
+                    "observed cut-start ticks differed at {display_hz} Hz"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn post_tick_observer_skips_zero_step_clamped_time_and_failed_ticks() {
+    // 1) Zero-step frames, extra draws, non-finite/negative dt, and clamped-away stall time
+    //    must emit zero spurious callbacks in BOTH step_frame_observing and
+    //    step_with_timed_events_observing.
+    let app = build_test_app();
+    let cfg = PlatformConfig {
+        max_frame_dt_s: 0.1,
+        max_substeps: 4,
+        ..PlatformConfig::default()
+    };
+    let mut session = LiveSession::new(new_sim(&app, 77), build_test_bindings(), &cfg).unwrap();
+    let mut seen = Vec::new();
+
+    for dt in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.005] {
+        assert_eq!(
+            session
+                .step_frame_observing(dt, |sim| seen.push(sim.tick()))
+                .unwrap(),
+            0
+        );
+    }
+    assert!(
+        seen.is_empty(),
+        "zero-step/extra-draw deltas must emit nothing"
+    );
+
+    // 10.0s stall clamps to 0.1s (6 ticks) and caps at max_substeps=4, shedding the remaining 2 ticks.
+    assert_eq!(
+        session
+            .step_frame_observing(10.0, |sim| seen.push(sim.tick()))
+            .unwrap(),
+        4
+    );
+    assert_eq!(seen, vec![1, 2, 3, 4]);
+    // Shed remainder must not emit anything on a tiny follow-up frame.
+    assert_eq!(
+        session
+            .step_frame_observing(0.001, |sim| seen.push(sim.tick()))
+            .unwrap(),
+        0
+    );
+    assert_eq!(seen, vec![1, 2, 3, 4]);
+
+    // Repeat zero-step and clamped-stall checks on step_with_timed_events_observing.
+    let mut timed_session =
+        LiveSession::new(new_sim(&app, 78), build_test_bindings(), &cfg).unwrap();
+    let mut timed_pending = Vec::new();
+    let mut timed_seen = Vec::new();
+    for dt in [0.0, -0.5, f64::NAN, f64::INFINITY, 0.005] {
+        assert_eq!(
+            timed_session
+                .step_with_timed_events_observing(dt, &mut timed_pending, |sim| {
+                    timed_seen.push(sim.tick());
+                })
+                .unwrap(),
+            0
+        );
+    }
+    assert!(timed_seen.is_empty());
+    assert_eq!(
+        timed_session
+            .step_with_timed_events_observing(10.0, &mut timed_pending, |sim| {
+                timed_seen.push(sim.tick());
+            })
+            .unwrap(),
+        4
+    );
+    assert_eq!(timed_seen, vec![1, 2, 3, 4]);
+
+    // 2) Failed tick must NEVER be reported as completed in either step path.
+    fn fail_on_tick_3(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        if ctx.tick() == 2 {
+            // Tick index 2 is advancing from tick 2 -> tick 3.
+            return Err(Error::new("E-SYNTHETIC", "intentional failure on tick 3"));
+        }
+        Ok(())
+    }
+    let mut fail_app = App::new();
+    fail_app.tick_hz = 60;
+    fail_app.system("fail_third", fail_on_tick_3);
+    fail_app
+        .schedule("[[tick]]\nname = \"fail_third\"\n")
+        .unwrap();
+
+    // 2a) step_frame_observing: 4-tick catchup fails on tick 3 -> only ticks [1, 2] observed.
+    let mut s_frame = LiveSession::new(
+        fail_app.build(&Config::default()).unwrap(),
+        Bindings::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut seen_frame = Vec::new();
+    let err = s_frame
+        .step_frame_observing(4.0 / 60.0, |sim| seen_frame.push(sim.tick()))
+        .unwrap_err();
+    assert_eq!(err.code, "E-SYNTHETIC");
+    assert_eq!(seen_frame, vec![1, 2]);
+    assert_eq!(s_frame.sim().tick(), 2);
+
+    // 2b) step_with_timed_events_observing: same 4-tick catchup -> only ticks [1, 2] observed.
+    let mut s_timed = LiveSession::new(
+        fail_app.build(&Config::default()).unwrap(),
+        Bindings::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut pending = vec![(0.5 / 60.0, PlatformEvent::Focused(true))];
+    let mut seen_timed = Vec::new();
+    let err = s_timed
+        .step_with_timed_events_observing(4.0 / 60.0, &mut pending, |sim| {
+            seen_timed.push(sim.tick());
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "E-SYNTHETIC");
+    assert_eq!(seen_timed, vec![1, 2]);
+    assert_eq!(s_timed.sim().tick(), 2);
+
+    // 2c) Bad timed timestamp fails before advancing or calling observer.
+    let mut bad_pending = vec![(-0.1, PlatformEvent::Focused(false))];
+    let mut seen_bad = Vec::new();
+    let err = session
+        .step_with_timed_events_observing(1.0 / 60.0, &mut bad_pending, |sim| {
+            seen_bad.push(sim.tick());
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "E-PATH");
+    assert!(seen_bad.is_empty());
+
+    // 2d) Mid-catchup handle_event failure (non-finite MouseMove on tick 2 of 4)
+    //     reports only already-committed tick [1] and never the aborted tick.
+    let mut s_ev_fail = LiveSession::new(new_sim(&app, 79), build_test_bindings(), &cfg).unwrap();
+    let mut ev_pending = vec![(
+        1.25 / 60.0,
+        PlatformEvent::MouseMove {
+            pos: (f32::NAN, 0.0),
+            delta: (0.0, 0.0),
+        },
+    )];
+    let mut seen_ev_fail = Vec::new();
+    assert!(
+        s_ev_fail
+            .step_with_timed_events_observing(4.0 / 60.0, &mut ev_pending, |sim| {
+                seen_ev_fail.push(sim.tick());
+            })
+            .is_err()
+    );
+    assert_eq!(seen_ev_fail, vec![1]);
+    assert_eq!(s_ev_fail.sim().tick(), 1);
+
+    // 2e) Bindings::advance failure (rate-based binding targeting unregistered action)
+    //     never reports the failed tick.
+    let bad_bindings = Bindings::parse(
+        r#"
+[action.nonexistent_delta]
+positive = ["KeyD"]
+rate = 1.0
+"#,
+    )
+    .unwrap();
+    let mut s_adv_fail = LiveSession::new(new_sim(&app, 80), bad_bindings, &cfg).unwrap();
+    s_adv_fail
+        .handle_event(PlatformEvent::Key {
+            key: PlatformKey::KeyD,
+            down: true,
+        })
+        .unwrap();
+    let mut seen_adv_fail = Vec::new();
+    assert!(
+        s_adv_fail
+            .step_frame_observing(2.0 / 60.0, |sim| seen_adv_fail.push(sim.tick()))
+            .is_err()
+    );
+    assert!(seen_adv_fail.is_empty());
+
+    // 3) Paused committed ticks still fire on_tick once per tick while elapsed time stays frozen.
+    let mut s_paused = LiveSession::new(new_sim(&app, 81), build_test_bindings(), &cfg).unwrap();
+    s_paused.step_frame(1.0 / 60.0).unwrap();
+    let elapsed_before_pause = s_paused.sim().try_elapsed().unwrap();
+    s_paused
+        .sim_mut()
+        .world
+        .try_resource_mut::<scrim_core::Time>()
+        .unwrap()
+        .paused = true;
+    let mut paused_ticks = Vec::new();
+    let mut paused_elapsed = Vec::new();
+    assert_eq!(
+        s_paused
+            .step_frame_observing(3.0 / 60.0, |sim| {
+                paused_ticks.push(sim.tick());
+                paused_elapsed.push(sim.try_elapsed().unwrap());
+            })
+            .unwrap(),
+        3
+    );
+    assert_eq!(paused_ticks, vec![2, 3, 4]);
+    assert_eq!(
+        paused_elapsed,
+        vec![
+            elapsed_before_pause,
+            elapsed_before_pause,
+            elapsed_before_pause
+        ]
+    );
+}

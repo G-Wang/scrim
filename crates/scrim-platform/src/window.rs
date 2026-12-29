@@ -661,11 +661,31 @@ fn request_compatible_adapter(
     })
 }
 
-struct DesktopApp<F, O> {
+/// Executes the fixed-step, post-tick observation, and optional `Frame` extraction
+/// phase of one `RedrawRequested` cycle.
+fn drive_redraw_step<F, T>(
+    session: &mut LiveSession,
+    dt_s: f64,
+    on_tick: &mut T,
+    extract: &mut F,
+) -> Result<Option<Frame>, Error>
+where
+    F: FnMut(&Sim) -> Result<Frame, Error>,
+    T: FnMut(&Sim),
+{
+    session.step_frame_observing(dt_s, on_tick)?;
+    if !session.should_render() {
+        return Ok(None);
+    }
+    extract(session.sim()).map(Some)
+}
+
+struct DesktopApp<F, O, T> {
     cfg: PlatformConfig,
     session: LiveSession,
     extract: F,
     overlay: O,
+    on_tick: T,
     gpu: Option<GpuState>,
     last_frame: Instant,
     last_cursor: Option<(f64, f64)>,
@@ -673,10 +693,11 @@ struct DesktopApp<F, O> {
     error: Option<Error>,
 }
 
-impl<F, O> DesktopApp<F, O>
+impl<F, O, T> DesktopApp<F, O, T>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+    T: FnMut(&Sim) + 'static,
 {
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: Error) {
         if self.error.is_none() {
@@ -692,10 +713,11 @@ where
     }
 }
 
-impl<F, O> ApplicationHandler for DesktopApp<F, O>
+impl<F, O, T> ApplicationHandler for DesktopApp<F, O, T>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+    T: FnMut(&Sim) + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
@@ -840,15 +862,14 @@ where
                 let dt_s = now.saturating_duration_since(self.last_frame).as_secs_f64();
                 self.last_frame = now;
 
-                if let Err(err) = self.session.step_frame(dt_s) {
-                    self.fail(event_loop, err);
-                    return;
-                }
-                if !self.session.should_render() {
-                    return;
-                }
-                let frame = match (self.extract)(self.session.sim()) {
-                    Ok(frame) => frame,
+                let frame = match drive_redraw_step(
+                    &mut self.session,
+                    dt_s,
+                    &mut self.on_tick,
+                    &mut self.extract,
+                ) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => return,
                     Err(err) => {
                         self.fail(event_loop, err);
                         return;
@@ -907,16 +928,24 @@ where
     }
 }
 
-fn run_desktop_inner<F, O>(
+fn noop_overlay(_: &OverlayContext<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+fn noop_tick_observer(_: &Sim) {}
+
+fn run_desktop_inner<F, O, T>(
     sim: Sim,
     bindings: Bindings,
     cfg: PlatformConfig,
     extract: F,
     overlay: O,
+    on_tick: T,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+    T: FnMut(&Sim) + 'static,
 {
     let session = LiveSession::new(sim, bindings, &cfg)?;
     let event_loop = EventLoop::new()
@@ -927,6 +956,7 @@ where
         session,
         extract,
         overlay,
+        on_tick,
         gpu: None,
         last_frame: Instant::now(),
         last_cursor: None,
@@ -943,6 +973,107 @@ where
     Ok(app.session.record())
 }
 
+/// Composable builder for an interactive desktop window session with optional
+/// post-tonemap presentation overlays ([`Self::with_overlay`]) and read-only
+/// post-tick observers ([`Self::with_tick_observer`]).
+///
+/// Use [`DesktopRunner`] when combining hooks (such as HUD overlay blitting plus
+/// per-tick audio/telemetry/haptics observation) without duplicating the window
+/// event loop or adding audio/UI crate dependencies to `scrim-platform`.
+#[must_use = "call `.run()` to launch the desktop window"]
+pub struct DesktopRunner<F, O = fn(&OverlayContext<'_>) -> Result<(), Error>, T = fn(&Sim)> {
+    sim: Sim,
+    bindings: Bindings,
+    cfg: PlatformConfig,
+    extract: F,
+    overlay: O,
+    on_tick: T,
+}
+
+impl<F> DesktopRunner<F>
+where
+    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+{
+    /// Creates a new desktop runner with default no-op overlay and tick observer.
+    pub fn new(sim: Sim, bindings: Bindings, cfg: PlatformConfig, extract: F) -> Self {
+        Self {
+            sim,
+            bindings,
+            cfg,
+            extract,
+            overlay: noop_overlay,
+            on_tick: noop_tick_observer,
+        }
+    }
+}
+
+impl<F, O, T> DesktopRunner<F, O, T>
+where
+    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+    T: FnMut(&Sim) + 'static,
+{
+    /// Attaches an opt-in post-tonemap presentation `overlay` callback invoked
+    /// between `Renderer::render_to_view` and swapchain presentation.
+    ///
+    /// Follows the same presentation-only contract documented on
+    /// [`run_desktop_with_overlay`].
+    pub fn with_overlay<O2>(self, overlay: O2) -> DesktopRunner<F, O2, T>
+    where
+        O2: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
+    {
+        DesktopRunner {
+            sim: self.sim,
+            bindings: self.bindings,
+            cfg: self.cfg,
+            extract: self.extract,
+            overlay,
+            on_tick: self.on_tick,
+        }
+    }
+
+    /// Attaches an opt-in caller-owned read-only observer invoked once immediately
+    /// after each committed fixed simulation tick (`Sim::step` returning `Ok`).
+    ///
+    /// - Multi-tick catchup frames invoke `on_tick` once per committed tick in
+    ///   strict chronological order before `extract` runs.
+    /// - Extra redraws, zero-step frames, clamped-away excess time, and failed
+    ///   ticks emit zero callbacks.
+    /// - Callers that need the initial tick-0 state can inspect `&Sim` before
+    ///   launching [`Self::run`].
+    /// - Read-only contract: `on_tick` receives `&Sim` and must not mutate
+    ///   reflected `Sim::world` state (draining hash-invisible `World` host
+    ///   observers via `observer_mut` is safe); under this contract, observation
+    ///   never alters `Sim::hash`, snapshots, `Frame::ir_hash`, or the returned
+    ///   [`InputRecord`].
+    pub fn with_tick_observer<T2>(self, on_tick: T2) -> DesktopRunner<F, O, T2>
+    where
+        T2: FnMut(&Sim) + 'static,
+    {
+        DesktopRunner {
+            sim: self.sim,
+            bindings: self.bindings,
+            cfg: self.cfg,
+            extract: self.extract,
+            overlay: self.overlay,
+            on_tick,
+        }
+    }
+
+    /// Launches the interactive desktop window and returns the session's lossless
+    /// [`InputRecord`] when the user closes the window.
+    pub fn run(self) -> Result<InputRecord, Error> {
+        run_desktop_inner(
+            self.sim,
+            self.bindings,
+            self.cfg,
+            self.extract,
+            self.overlay,
+            self.on_tick,
+        )
+    }
+}
+
 /// Runs an interactive desktop window for `sim` and returns the session's
 /// lossless [`InputRecord`] when the user closes the window.
 ///
@@ -957,7 +1088,7 @@ pub fn run_desktop<F>(
 where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
 {
-    run_desktop_inner(sim, bindings, cfg, extract, |_: &OverlayContext<'_>| Ok(()))
+    DesktopRunner::new(sim, bindings, cfg, extract).run()
 }
 
 /// Runs an interactive desktop window for `sim` with an opt-in post-tonemap
@@ -989,7 +1120,9 @@ where
     F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
 {
-    run_desktop_inner(sim, bindings, cfg, extract, overlay)
+    DesktopRunner::new(sim, bindings, cfg, extract)
+        .with_overlay(overlay)
+        .run()
 }
 
 #[cfg(test)]
@@ -2064,5 +2197,158 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         ref_sim.step().unwrap();
         assert_eq!(ref_sim.hash().unwrap(), sim_hash_before);
         assert_eq!(frame.ir_hash().unwrap(), ir_hash_before);
+    }
+
+    #[test]
+    fn redraw_step_observes_each_committed_tick_and_desktop_runner_composes_hooks() {
+        use scrim_core::{App, Config, Ctx};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let sim = app.build(&Config::default()).unwrap();
+        let cfg = PlatformConfig {
+            max_frame_dt_s: 0.1,
+            max_substeps: 4,
+            ..PlatformConfig::default()
+        };
+        let mut session = LiveSession::new(sim, Bindings::default(), &cfg).unwrap();
+
+        let mut observed = Vec::new();
+        let mut extracted_ticks = Vec::new();
+
+        // 1) Catchup frame (1/30s = 2 ticks at 60 Hz): observer sees [1, 2], extractor sees [2].
+        let f1 = drive_redraw_step(
+            &mut session,
+            1.0 / 30.0,
+            &mut |s: &Sim| observed.push(s.tick()),
+            &mut |s: &Sim| {
+                extracted_ticks.push(s.tick());
+                Frame::from_sim(s)
+            },
+        )
+        .unwrap();
+        assert!(f1.is_some());
+        assert_eq!(observed, vec![1, 2]);
+        assert_eq!(extracted_ticks, vec![2]);
+
+        // 2) Extra redraw (0.0s) and sub-tick delta (0.002s): redraws frame at tick 2, ZERO new tick observations.
+        for dt in [0.0, 0.002] {
+            let f = drive_redraw_step(
+                &mut session,
+                dt,
+                &mut |s: &Sim| observed.push(s.tick()),
+                &mut |s: &Sim| {
+                    extracted_ticks.push(s.tick());
+                    Frame::from_sim(s)
+                },
+            )
+            .unwrap();
+            assert!(f.is_some());
+        }
+        assert_eq!(observed, vec![1, 2]);
+        assert_eq!(extracted_ticks, vec![2, 2, 2]);
+
+        // 3) Clamped-away stall (10.0s -> max_substeps=4): only committed ticks [3, 4, 5, 6] observed.
+        let f_stall = drive_redraw_step(
+            &mut session,
+            10.0,
+            &mut |s: &Sim| observed.push(s.tick()),
+            &mut |s: &Sim| {
+                extracted_ticks.push(s.tick());
+                Frame::from_sim(s)
+            },
+        )
+        .unwrap();
+        assert!(f_stall.is_some());
+        assert_eq!(observed, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(extracted_ticks, vec![2, 2, 2, 6]);
+
+        // 4) Minimized (0x0) suppresses extract while still honoring per-tick stepping cleanly.
+        session
+            .handle_event(PlatformEvent::Resized {
+                width: 0,
+                height: 0,
+            })
+            .unwrap();
+        let f_min = drive_redraw_step(
+            &mut session,
+            1.0 / 60.0,
+            &mut |s: &Sim| observed.push(s.tick()),
+            &mut |s: &Sim| {
+                extracted_ticks.push(s.tick());
+                Frame::from_sim(s)
+            },
+        )
+        .unwrap();
+        assert!(f_min.is_none());
+        assert_eq!(observed, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(extracted_ticks, vec![2, 2, 2, 6]);
+
+        // 5) Failed tick returns Err, never reports the failed tick, and skips extract.
+        fn fail_tick_2(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+            if ctx.tick() == 1 {
+                return Err(Error::new("E-STEP-FAIL", "synthetic step failure"));
+            }
+            Ok(())
+        }
+        let mut fail_app = App::new();
+        fail_app.tick_hz = 60;
+        fail_app.system("fail_tick_2", fail_tick_2);
+        fail_app
+            .schedule("[[tick]]\nname = \"fail_tick_2\"\n")
+            .unwrap();
+        let mut fail_session = LiveSession::new(
+            fail_app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            &cfg,
+        )
+        .unwrap();
+        let mut fail_obs = Vec::new();
+        let mut fail_ext = 0usize;
+        let err = drive_redraw_step(
+            &mut fail_session,
+            3.0 / 60.0,
+            &mut |s: &Sim| fail_obs.push(s.tick()),
+            &mut |s: &Sim| {
+                fail_ext += 1;
+                Frame::from_sim(s)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-STEP-FAIL");
+        assert_eq!(fail_obs, vec![1]);
+        assert_eq!(fail_ext, 0);
+
+        // 6) Verify DesktopRunner composes capturing FnMut overlays and tick observers in either
+        //    builder order and supports replacing hooks cleanly without a display server.
+        let mut obs_log = Vec::<u64>::new();
+        let mut ov_log = Vec::<u32>::new();
+        let r1 = DesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            Frame::from_sim,
+        )
+        .with_tick_observer(|_s: &Sim| {})
+        .with_tick_observer(move |s: &Sim| {
+            obs_log.push(s.tick());
+        })
+        .with_overlay(|_ctx: &OverlayContext<'_>| Ok(()))
+        .with_overlay(move |ctx: &OverlayContext<'_>| {
+            ov_log.push(ctx.width);
+            Ok(())
+        });
+        let mut obs_log2 = Vec::<u64>::new();
+        let r2 = DesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg,
+            Frame::from_sim,
+        )
+        .with_overlay(|_ctx: &OverlayContext<'_>| Ok(()))
+        .with_tick_observer(move |s: &Sim| {
+            obs_log2.push(s.tick());
+        });
+        drop((r1, r2));
     }
 }
