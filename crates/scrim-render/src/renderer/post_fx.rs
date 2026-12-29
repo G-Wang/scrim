@@ -141,6 +141,7 @@ pub(super) struct HdrState {
     bloom_bgl: wgpu::BindGroupLayout,
     ssgi_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
+    sun_shadow_read_bgl: wgpu::BindGroupLayout,
     sun_shadow_bg: wgpu::BindGroup,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
@@ -662,6 +663,7 @@ impl HdrState {
             bloom_bgl,
             ssgi_bgl,
             composite_bgl,
+            sun_shadow_read_bgl,
             sun_shadow_bg,
             bloom_extract_pipeline,
             bloom_downsample_pipeline,
@@ -680,6 +682,28 @@ impl HdrState {
             bloom_requested_levels: 0,
             ssgi_view: None,
         }
+    }
+
+    pub(super) fn rebuild_sun_shadow_bg(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+    ) {
+        self.sun_shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scrim-post-sun-shadow-bg"),
+            layout: &self.sun_shadow_read_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+            ],
+        });
     }
 
     pub(super) fn ensure_targets(
@@ -848,7 +872,11 @@ impl HdrState {
                     0.0
                 },
                 p.bloom.spread,
-                0.0,
+                if frame_uniforms.cascade_atlas[1] < 0.75 {
+                    frame_uniforms.cascade_atlas[2]
+                } else {
+                    0.0
+                },
             ],
             fog_volumes,
         };

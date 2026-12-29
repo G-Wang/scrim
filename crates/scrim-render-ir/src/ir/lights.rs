@@ -104,6 +104,83 @@ impl DirectionalShadowBias {
     }
 }
 
+const fn default_cascade_blend_fraction() -> f32 {
+    0.15
+}
+
+/// Opt-in 2-split Cascaded Shadow Map (CSM) configuration for [`DirectionalLight`].
+///
+/// Packs a camera-fitted, texel-snapped near detail split (Split 0) alongside the
+/// whole-room / scene split (Split 1) inside the existing `shadow_map` depth atlas
+/// (`+0` fragment sampled textures, `+0` samplers, `+0` bind groups).
+///
+/// `None` on [`DirectionalLight::shadow_cascade`] preserves the single-map path,
+/// shadow dimensions, and golden IR hashes bit-identically.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionalShadowCascadeConfig {
+    /// Camera view-space distance (meters) where Split 0 (near detail) ends and Split 1
+    /// (whole-room / far) takes over (`0.05..=200.0`).
+    pub near_split_distance_m: f32,
+    /// Fraction of the active Split 0 view-depth span
+    /// (`camera.near..=min(near_split_distance_m, camera.far)`) reserved at the far end of
+    /// Split 0 for linear blending into Split 1 (`0.0..=0.5`, default `0.15`).
+    #[serde(default = "default_cascade_blend_fraction")]
+    pub blend_fraction: f32,
+}
+
+impl DirectionalShadowCascadeConfig {
+    /// Minimum allowed `near_split_distance_m` (meters).
+    pub const MIN_NEAR_SPLIT_DISTANCE_M: f32 = 0.05;
+    /// Maximum allowed `near_split_distance_m` (meters).
+    pub const MAX_NEAR_SPLIT_DISTANCE_M: f32 = 200.0;
+    /// Maximum allowed `blend_fraction`.
+    pub const MAX_BLEND_FRACTION: f32 = 0.5;
+
+    /// Constructs a 2-split cascade config with the given near-split distance and default
+    /// `0.15` blend band.
+    #[must_use]
+    pub const fn new(near_split_distance_m: f32) -> Self {
+        Self {
+            near_split_distance_m,
+            blend_fraction: default_cascade_blend_fraction(),
+        }
+    }
+
+    /// Sets the fraction (`0.0..=0.5`) of `near_split_distance_m` used to blend linearly
+    /// from Split 0 into Split 1.
+    #[must_use]
+    pub const fn with_blend_fraction(mut self, blend_fraction: f32) -> Self {
+        self.blend_fraction = blend_fraction;
+        self
+    }
+
+    /// Validates that cascade parameters are finite and within safe bounds.
+    pub fn validate(self) -> Result<(), Error> {
+        if !self.near_split_distance_m.is_finite()
+            || !(Self::MIN_NEAR_SPLIT_DISTANCE_M..=Self::MAX_NEAR_SPLIT_DISTANCE_M)
+                .contains(&self.near_split_distance_m)
+        {
+            return Err(render_err(format!(
+                "sun.shadow_cascade.near_split_distance_m = {} must be finite in [{}, {}]",
+                self.near_split_distance_m,
+                Self::MIN_NEAR_SPLIT_DISTANCE_M,
+                Self::MAX_NEAR_SPLIT_DISTANCE_M,
+            )));
+        }
+        if !self.blend_fraction.is_finite()
+            || !(0.0..=Self::MAX_BLEND_FRACTION).contains(&self.blend_fraction)
+        {
+            return Err(render_err(format!(
+                "sun.shadow_cascade.blend_fraction = {} must be finite in [0.0, {}]",
+                self.blend_fraction,
+                Self::MAX_BLEND_FRACTION,
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Primary directional sun light (with optional PCF shadow map).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DirectionalLight {
@@ -123,6 +200,10 @@ pub struct DirectionalLight {
     /// depth bias, and `4.0` world-unit radius floor bit-identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_bias: Option<DirectionalShadowBias>,
+    /// Opt-in 2-split Cascaded Shadow Map packed into the existing `shadow_map` atlas
+    /// (`+0` fragment sampled textures). `None` preserves the single-map path bit-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_cascade: Option<DirectionalShadowCascadeConfig>,
 }
 
 impl Default for DirectionalLight {
@@ -134,6 +215,7 @@ impl Default for DirectionalLight {
             casts_shadow: true,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         }
     }
 }
@@ -163,6 +245,14 @@ impl DirectionalLight {
         self
     }
 
+    /// Enables an opt-in 2-split Cascaded Shadow Map packed side-by-side in the existing
+    /// directional shadow atlas (texel-snapped near split + whole-room far split).
+    #[must_use]
+    pub fn with_shadow_cascade(mut self, cascade: DirectionalShadowCascadeConfig) -> Self {
+        self.shadow_cascade = Some(cascade);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         let len = self.direction.length();
         if !vec3_finite(self.direction) || !len.is_finite() || len <= 1e-6 {
@@ -184,6 +274,9 @@ impl DirectionalLight {
         }
         if let Some(bias) = self.shadow_bias {
             bias.validate()?;
+        }
+        if let Some(cascade) = self.shadow_cascade {
+            cascade.validate()?;
         }
         validate_rgb("sun.color", self.color)?;
         if !self.intensity.is_finite() || self.intensity < 0.0 {

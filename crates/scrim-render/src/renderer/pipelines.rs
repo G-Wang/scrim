@@ -121,6 +121,25 @@ pub(super) fn make_depth(device: &wgpu::Device, cfg: RenderConfig) -> wgpu::Text
     depth_tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+pub(super) fn make_shadow_atlas_view(device: &wgpu::Device, dims: [u32; 2]) -> wgpu::TextureView {
+    let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scrim-shadow-map"),
+        size: wgpu::Extent3d {
+            width: dims[0],
+            height: dims[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    shadow_tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 pub(super) fn request_adapter(
     instance: &wgpu::Instance,
     pref: BackendPref,
@@ -762,22 +781,8 @@ impl Renderer {
 
         let depth_view = make_depth(&device, cfg);
 
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scrim-shadow-map"),
-            size: wgpu::Extent3d {
-                width: cfg.shadow_size,
-                height: cfg.shadow_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_atlas_dims = [cfg.shadow_size, cfg.shadow_size];
+        let shadow_view = make_shadow_atlas_view(&device, shadow_atlas_dims);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("scrim-shadow-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -906,6 +911,8 @@ impl Renderer {
             color_view,
             depth_view,
             shadow_view,
+            shadow_atlas_dims,
+            sun_cascade_vp_staging_buf: None,
             shadow_sampler,
             sss_lut_view,
             ltc_lut_view,
@@ -931,8 +938,18 @@ impl Renderer {
             surface_shaders: surface_shader::SurfaceShaderCache::new(),
             highlight: None,
             last_stats: None,
+            last_shadow_diagnostics: Vec::new(),
             timing,
         })
+    }
+
+    pub(super) fn ensure_shadow_atlas(&mut self, desired_dims: [u32; 2]) -> bool {
+        if self.shadow_atlas_dims == desired_dims {
+            return false;
+        }
+        self.shadow_view = make_shadow_atlas_view(&self.device, desired_dims);
+        self.shadow_atlas_dims = desired_dims;
+        true
     }
 
     pub(super) fn rebuild_shadow_bind_groups(&mut self) {
@@ -970,6 +987,9 @@ impl Renderer {
                 &self.ltc_lut_view,
                 &self.area_light_uniform_buf,
             );
+        }
+        if let Some(hdr) = self.hdr.as_mut() {
+            hdr.rebuild_sun_shadow_bg(&self.device, &self.shadow_view, &self.shadow_sampler);
         }
     }
 }

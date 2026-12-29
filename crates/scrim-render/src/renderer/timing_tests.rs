@@ -40,6 +40,7 @@ fn sample_scene() -> Frame {
             casts_shadow: true,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

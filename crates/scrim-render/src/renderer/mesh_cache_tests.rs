@@ -46,6 +46,7 @@ fn cache_base_frame() -> Frame {
             casts_shadow: true,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         },
         ..Frame::default()
     }

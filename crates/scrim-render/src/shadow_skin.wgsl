@@ -23,6 +23,9 @@ struct FrameUniforms {
     point_lights: array<PointLightGpu, 32>,
     refl_params: vec4<f32>,
     time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
+    cascade_light_view_proj: mat4x4<f32>,
+    cascade_params: vec4<f32>,
+    cascade_atlas: vec4<f32>,
 }
 
 struct InstanceGpu {

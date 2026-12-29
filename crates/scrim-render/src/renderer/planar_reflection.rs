@@ -126,6 +126,9 @@ pub(super) fn build_mirrored_camera_plan(
         1.0,
     ];
     uniforms.refl_params = [cfg.plane_y, cfg.clip_bias, clip_side, 0.0];
+    // Sample Split 1 (whole-room shadow map) in Pass 0r while keeping `cascade_atlas` intact,
+    // so reflected surfaces outside the main camera's near frustum stay uniformly shadowed.
+    uniforms.cascade_params = [0.0; 4];
 
     Some(MirroredCameraPlan {
         uniforms,

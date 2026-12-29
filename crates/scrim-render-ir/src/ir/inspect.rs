@@ -189,6 +189,9 @@ impl Frame {
             },
             "instances": instances_json,
         });
+        if let Some(cascade) = self.sun.shadow_cascade {
+            report["sun"]["shadow_cascade"] = json!(cascade);
+        }
         if let Some(cue) = &self.occluded_highlight {
             report["occluded_highlight"] = json!(cue);
         }

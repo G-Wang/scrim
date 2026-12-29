@@ -50,6 +50,7 @@ fn transparent_base_frame() -> Frame {
             casts_shadow: false,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         },
         ..Frame::default()
     }

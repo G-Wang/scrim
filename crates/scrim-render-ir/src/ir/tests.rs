@@ -547,4 +547,112 @@ mod highlight_ir_tests {
         );
         assert_eq!(pf.custom_mesh_hash("sk"), Some((cube.content_hash(), 0)));
     }
+
+    #[test]
+    fn directional_shadow_cascade_ir_validation_serde_and_gated_hash() {
+        let base = Frame::default();
+        assert_eq!(base.sun.shadow_cascade, None);
+        let base_hash = base.ir_hash().unwrap();
+        let base_inspect = base.to_inspect_json(640, 360).unwrap();
+        assert!(
+            base_inspect["sun"].get("shadow_cascade").is_none(),
+            "shadow_cascade must be omitted from inspect JSON when None"
+        );
+
+        // Serde defaults & unknown-field rejection.
+        let parsed_default: DirectionalShadowCascadeConfig =
+            serde_json::from_str(r#"{"near_split_distance_m": 1.25}"#).unwrap();
+        assert_eq!(parsed_default, DirectionalShadowCascadeConfig::new(1.25));
+        assert!((parsed_default.blend_fraction - 0.15).abs() < 1e-6);
+        assert!(
+            serde_json::from_str::<DirectionalShadowCascadeConfig>(
+                r#"{"near_split_distance_m": 1.25, "extra": 1}"#
+            )
+            .is_err(),
+            "unknown field must be rejected by deny_unknown_fields"
+        );
+
+        // Valid inclusive boundaries.
+        for cfg in [
+            DirectionalShadowCascadeConfig::new(
+                DirectionalShadowCascadeConfig::MIN_NEAR_SPLIT_DISTANCE_M,
+            )
+            .with_blend_fraction(0.0),
+            DirectionalShadowCascadeConfig::new(
+                DirectionalShadowCascadeConfig::MAX_NEAR_SPLIT_DISTANCE_M,
+            )
+            .with_blend_fraction(DirectionalShadowCascadeConfig::MAX_BLEND_FRACTION),
+        ] {
+            cfg.validate().unwrap();
+            let mut f = Frame::default();
+            f.sun = f.sun.with_shadow_cascade(cfg);
+            f.validate().unwrap();
+        }
+
+        // Invalid boundary & non-finite rejections.
+        for bad in [
+            DirectionalShadowCascadeConfig::new(0.0),
+            DirectionalShadowCascadeConfig::new(0.049),
+            DirectionalShadowCascadeConfig::new(200.01),
+            DirectionalShadowCascadeConfig::new(-1.0),
+            DirectionalShadowCascadeConfig::new(f32::NAN),
+            DirectionalShadowCascadeConfig::new(f32::INFINITY),
+            DirectionalShadowCascadeConfig::new(f32::NEG_INFINITY),
+            DirectionalShadowCascadeConfig::new(1.0).with_blend_fraction(-0.001),
+            DirectionalShadowCascadeConfig::new(1.0).with_blend_fraction(0.501),
+            DirectionalShadowCascadeConfig::new(1.0).with_blend_fraction(f32::NAN),
+            DirectionalShadowCascadeConfig::new(1.0).with_blend_fraction(f32::INFINITY),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            let mut f = Frame::default();
+            f.sun.shadow_cascade = Some(bad);
+            assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+        }
+
+        // Gated ir_hash, sensitivity, -0.0 canonicalization, serde round-trip, and inspect JSON.
+        let mut f_pos = Frame::default();
+        f_pos.sun = f_pos
+            .sun
+            .with_shadow_cascade(DirectionalShadowCascadeConfig::new(0.8).with_blend_fraction(0.0));
+        let mut f_neg = f_pos.clone();
+        f_neg.sun.shadow_cascade =
+            Some(DirectionalShadowCascadeConfig::new(0.8).with_blend_fraction(-0.0));
+        let h_pos = f_pos.ir_hash().unwrap();
+        let h_neg = f_neg.ir_hash().unwrap();
+        assert_eq!(
+            h_pos, h_neg,
+            "-0.0 blend_fraction must canonicalize to +0.0"
+        );
+        assert_ne!(h_pos, base_hash);
+
+        let mut f_blend = f_pos.clone();
+        f_blend.sun.shadow_cascade =
+            Some(DirectionalShadowCascadeConfig::new(0.8).with_blend_fraction(0.2));
+        let h_blend = f_blend.ir_hash().unwrap();
+        assert_ne!(h_blend, h_pos);
+
+        let mut f_dist = f_pos.clone();
+        f_dist.sun.shadow_cascade =
+            Some(DirectionalShadowCascadeConfig::new(1.2).with_blend_fraction(0.0));
+        assert_ne!(f_dist.ir_hash().unwrap(), h_pos);
+
+        let rt: Frame = serde_json::from_str(&serde_json::to_string(&f_blend).unwrap()).unwrap();
+        assert_eq!(rt.ir_hash().unwrap(), h_blend);
+
+        let inspect = f_blend.to_inspect_json(640, 360).unwrap();
+        assert_eq!(
+            inspect["sun"]["shadow_cascade"]["near_split_distance_m"],
+            json!(0.8_f32)
+        );
+        assert_eq!(
+            inspect["sun"]["shadow_cascade"]["blend_fraction"],
+            json!(0.2_f32)
+        );
+
+        // Removing shadow_cascade restores the exact baseline ir_hash.
+        let mut f_off = f_blend.clone();
+        f_off.sun.shadow_cascade = None;
+        assert_eq!(f_off.ir_hash().unwrap(), base_hash);
+    }
 }

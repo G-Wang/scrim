@@ -171,6 +171,50 @@ pub struct FrameRenderingTelemetry {
     /// Number of instances supplying opt-in per-instance L1 directional diffuse irradiance.
     #[serde(default)]
     pub diffuse_irradiance_instances: usize,
+    /// Configured directional sun shadow cascade count for this frame (`0` when
+    /// `sun.casts_shadow == false`, `1` for single-map shadows, `2` when opt-in 2-split CSM is
+    /// configured; per-view runtime fallbacks when `camera.near >= near_split_distance_m` or
+    /// Split 0 would not refine Split 1 are reported by `Renderer::last_shadow_diagnostics()`).
+    #[serde(default)]
+    pub sun_shadow_cascades: u32,
+}
+
+/// Per-split directional shadow projection diagnostics for a single rendered view.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SunShadowSplitDiagnostics {
+    /// Allocated shadow tile resolution in texels (`resolution × resolution`).
+    pub resolution: u32,
+    /// Orthographic half-extent (world meters) covered by this split (`[-radius_m, +radius_m]`).
+    pub radius_m: f32,
+    /// Light-space orthographic depth span (`far - near`, world meters).
+    pub depth_range_m: f32,
+    /// World-space footprint of one shadow-map texel (`(2 * radius_m) / resolution`, meters).
+    pub world_texel_m: f32,
+    /// Effective receiver normal offset applied in world meters.
+    pub normal_bias_m: f32,
+    /// Effective light-clip depth bias applied in normalized `[0, 1]` depth units.
+    pub depth_bias: f32,
+}
+
+/// Per-view directional shadow diagnostics recorded on the most recent completed render.
+///
+/// Exposed via [`Renderer::last_shadow_diagnostics`] as a caller-owned observer strictly
+/// isolated from [`Frame::ir_hash`] and [`FrameRenderStats`] (so `FrameRenderStats` keeps `Eq`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewShadowDiagnostics {
+    /// Active directional shadow cascade count for this view (`0` when `sun.casts_shadow == false`,
+    /// `1` for single-map or when Split 0 fell back to Split 1, `2` when Split 0 + Split 1 ran).
+    pub active_cascades: u32,
+    /// Allocated directional shadow atlas dimensions `[width, height]` in texels.
+    pub atlas_size: [u32; 2],
+    /// Effective Split 0 near cut distance in view meters (`None` when Split 0 did not run).
+    pub near_split_end_m: Option<f32>,
+    /// View-depth distance where Split 0 -> Split 1 linear blending starts (`None` when Split 0 did not run).
+    pub blend_start_m: Option<f32>,
+    /// Split 0 (camera-fitted, texel-snapped near detail) diagnostics (`None` when inactive).
+    pub near_split: Option<SunShadowSplitDiagnostics>,
+    /// Split 1 (whole-room / explicit `shadow_bounds`) diagnostics (`None` when `casts_shadow == false`).
+    pub far_split: Option<SunShadowSplitDiagnostics>,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -233,8 +277,10 @@ pub struct FrameRenderStats {
     pub translucent_draws: usize,
     /// Total shadow-map geometry draw calls across all views.
     pub shadow_draws: usize,
-    /// Number of directional shadow depth passes executed (`1` per frame submission, shared across
-    /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
+    /// Number of directional shadow depth passes executed (`1` per frame submission in
+    /// single-map mode, shared across multiview cameras; under opt-in 2-split CSM, `2` passes
+    /// per view with an active Split 0, while fallback views reuse Split 1; `shadow_draws` is
+    /// `0` when `sun.casts_shadow` is `false`).
     pub shadow_passes: usize,
     /// Number of point-light cube-atlas depth passes executed (`0` when no point light casts
     /// shadows, shared across multiview cameras on view 0; cube faces with zero casters in
@@ -534,5 +580,12 @@ pub(super) fn compute_frame_rendering_telemetry(
             .iter()
             .filter(|inst| inst.diffuse_irradiance.is_some())
             .count(),
+        sun_shadow_cascades: if !frame.sun.casts_shadow {
+            0
+        } else if frame.sun.shadow_cascade.is_some() {
+            2
+        } else {
+            1
+        },
     }
 }

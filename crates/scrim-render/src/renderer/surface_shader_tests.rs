@@ -48,6 +48,7 @@ fn flat_scene_frame() -> Frame {
             casts_shadow: true,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         },
         ..Frame::default()
     }
@@ -487,6 +488,7 @@ fn surface_shader_interoperates_with_hdr_bloom_ltc_planar_reflection_skinning_an
             casts_shadow: true,
             shadow_bounds: None,
             shadow_bias: None,
+            shadow_cascade: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

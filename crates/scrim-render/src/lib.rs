@@ -174,17 +174,17 @@ pub use invariants::{
 };
 pub use ir::{
     AreaLight, BloomConfig, Camera, ContactAoConfig, ContactShadingConfig, DiffuseIrradianceL1,
-    DirectionalLight, DirectionalShadowBias, DofConfig, Environment, ExtractFn, Frame, Instance,
-    LightmapUvData, LocalFogVolume, MAX_AREA_LIGHTS, MAX_CUSTOM_MESHES,
-    MAX_FRAME_LIGHTMAP_UV_BYTES, MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES,
-    MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES,
-    MAX_PLANAR_REFLECTION_FILTER_MIPS, MAX_POINT_LIGHTS, MAX_PRIMITIVE_DETAIL,
-    MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES,
-    MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE,
-    Material, OccludedHighlightConfig, OutlineConfig, PlanarReflectionConfig, PointLight,
-    PostFxConfig, PreparedFrame, PreparedMesh, PreparedSkinStats, Primitive, ProjectedInstance,
-    SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig, SsgiConfig,
-    SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode, render_err,
+    DirectionalLight, DirectionalShadowBias, DirectionalShadowCascadeConfig, DofConfig,
+    Environment, ExtractFn, Frame, Instance, LightmapUvData, LocalFogVolume, MAX_AREA_LIGHTS,
+    MAX_CUSTOM_MESHES, MAX_FRAME_LIGHTMAP_UV_BYTES, MAX_FRAME_SKIN_INFLUENCE_BYTES,
+    MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_INSTANCES,
+    MAX_LOCAL_FOG_VOLUMES, MAX_PLANAR_REFLECTION_FILTER_MIPS, MAX_POINT_LIGHTS,
+    MAX_PRIMITIVE_DETAIL, MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS,
+    MAX_SKIN_PALETTES, MAX_SUN_SHAFT_STEPS, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES,
+    MAX_UV_MAGNITUDE, Material, OccludedHighlightConfig, OutlineConfig, PlanarReflectionConfig,
+    PointLight, PostFxConfig, PreparedFrame, PreparedMesh, PreparedSkinStats, Primitive,
+    ProjectedInstance, SceneExtractor, SkinInfluenceData, SkinPaletteData, SpatialAaConfig,
+    SsgiConfig, SunShaftsConfig, TextureColorSpace, TextureData, TonemapMode, render_err,
     srgb_to_linear_channel,
 };
 pub use ltc_lut::{
@@ -214,7 +214,7 @@ pub use renderer::{
     MAX_CACHED_CUSTOM_MESHES, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
     MAX_CUSTOM_MESH_CACHE_BYTES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
     MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, RenderConfig,
-    Renderer, ViewRenderStats,
+    Renderer, SunShadowSplitDiagnostics, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,

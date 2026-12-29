@@ -77,7 +77,8 @@ mod timing_tests;
 pub use config::{
     AdapterSummary, BackendPref, FramePacer, FrameRenderStats, FrameRenderingTelemetry,
     MAX_CACHED_PRIMITIVES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MIN_SHADOW_SIZE, RenderConfig, ViewRenderStats,
+    MIN_SHADOW_SIZE, RenderConfig, SunShadowSplitDiagnostics, ViewRenderStats,
+    ViewShadowDiagnostics,
 };
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
 pub use surface_shader::MAX_SURFACE_SHADER_CACHE_PIPELINES;
@@ -97,8 +98,9 @@ use gpu::{
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
 use shadow::{
-    DrawItem, ShadowDrawRange, build_sun_shadow_projection, collect_shadow_runs,
-    cull_shadow_runs_into, cull_view_instances, filter_shadow_runs_for_light, same_shadow_run,
+    DrawItem, NearCascadePlan, ShadowDrawRange, build_near_cascade_projection,
+    build_sun_shadow_projection, collect_shadow_runs, cull_shadow_runs_into, cull_view_instances,
+    filter_shadow_runs_for_light, same_shadow_run,
 };
 #[cfg(test)]
 use shadow::{SunShadowProjection, build_light_view_proj, shadow_caster_aabb};
@@ -133,6 +135,8 @@ pub struct Renderer {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     shadow_view: wgpu::TextureView,
+    shadow_atlas_dims: [u32; 2],
+    sun_cascade_vp_staging_buf: Option<wgpu::Buffer>,
     shadow_sampler: wgpu::Sampler,
     sss_lut_view: wgpu::TextureView,
     ltc_lut_view: wgpu::TextureView,
@@ -158,6 +162,7 @@ pub struct Renderer {
     surface_shaders: surface_shader::SurfaceShaderCache,
     highlight: Option<highlight::Highlight>,
     last_stats: Option<FrameRenderStats>,
+    last_shadow_diagnostics: Vec<ViewShadowDiagnostics>,
     timing: timing::TimingState,
 }
 
@@ -245,6 +250,17 @@ impl Renderer {
     #[inline]
     pub fn last_render_stats(&self) -> Option<&FrameRenderStats> {
         self.last_stats.as_ref()
+    }
+
+    /// Returns the per-view directional shadow cascade diagnostics for the most recent completed
+    /// [`Renderer::render`], [`Renderer::render_to_view`], or [`crate::MultiviewCapture::capture_frame`] call.
+    ///
+    /// Returns an empty slice before the first completed render. Diagnostics reset on every
+    /// successful render, remain unchanged if a subsequent frame is rejected before completion,
+    /// and never enter [`Frame::ir_hash`] or simulation hashes.
+    #[inline]
+    pub fn last_shadow_diagnostics(&self) -> &[ViewShadowDiagnostics] {
+        &self.last_shadow_diagnostics
     }
 
     /// Enables or disables opt-in CPU preparation and optional GPU pass timing collection.
