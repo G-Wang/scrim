@@ -1,0 +1,550 @@
+use super::*;
+use crate::mesh::{Aabb, MeshData};
+use scrim_core::Value;
+use scrim_core::glam::Vec3;
+
+#[test]
+fn fixed_sun_bounds_are_optional_inspectable_and_hashed() {
+    let mut f = Frame::default();
+    let automatic = f.ir_hash().unwrap();
+    let legacy = serde_json::to_value(&f).unwrap();
+    assert!(legacy["sun"].get("shadow_bounds").is_none());
+    let old: Frame = serde_json::from_value(legacy).unwrap();
+    assert_eq!(old.sun.shadow_bounds, None);
+    assert_eq!(old.ir_hash().unwrap(), automatic);
+    let bounds = Aabb {
+        min: Vec3::new(-5.0, -1.0, -5.0),
+        max: Vec3::new(11.0, 4.0, 5.0),
+    };
+    f.sun = f.sun.with_shadow_bounds(bounds);
+    let fixed = f.ir_hash().unwrap();
+    assert_ne!(fixed, automatic);
+    let mut signed = f.clone();
+    signed.sun.shadow_bounds.as_mut().unwrap().min.y = -0.;
+    let neg = PreparedFrame::prepare(&signed).unwrap().ir_hash();
+    signed.sun.shadow_bounds.as_mut().unwrap().min.y = 0.;
+    assert_eq!(neg, signed.ir_hash().unwrap());
+    let json = f.to_inspect_json(320, 200).unwrap();
+    assert_eq!(
+        json["sun"]["shadow_bounds"],
+        serde_json::to_value(bounds).unwrap()
+    );
+    let stored: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+    assert_eq!(stored.sun.shadow_bounds, Some(bounds));
+    assert_eq!(stored.ir_hash().unwrap(), fixed);
+    for axis in 0..3 {
+        for min in [false, true] {
+            let mut moved = bounds;
+            if min {
+                moved.min[axis] -= 0.25;
+            } else {
+                moved.max[axis] += 0.25;
+            }
+            f.sun.shadow_bounds = Some(moved);
+            assert_ne!(f.ir_hash().unwrap(), fixed);
+        }
+    }
+    f.sun.shadow_bounds = None;
+    assert_eq!(f.ir_hash().unwrap(), automatic);
+}
+
+#[test]
+fn invalid_fixed_sun_bounds_fail_in_ir_even_if_shadows_are_off() {
+    let mut f = Frame::default();
+    f.sun.casts_shadow = false;
+    for axis in 0..3 {
+        for (lo, hi) in [
+            (f32::NAN, 1.0),
+            (0.0, f32::NAN),
+            (f32::NEG_INFINITY, 1.0),
+            (0.0, f32::INFINITY),
+            (1.0, 0.0),
+            (-0.0, 0.0),
+            (f32::MAX * 0.75, f32::MAX),
+            (-f32::MAX, f32::MAX),
+            (-1.0e20, 1.0e20),
+        ] {
+            let mut bounds = Aabb {
+                min: Vec3::ZERO,
+                max: Vec3::ONE,
+            };
+            bounds.min[axis] = lo;
+            bounds.max[axis] = hi;
+            f.sun.shadow_bounds = Some(bounds);
+            let error = f.validate().unwrap_err();
+            assert_eq!(error.code, "E-RENDER");
+            assert!(error.message.contains("sun.shadow_bounds"));
+            assert!(f.ir_hash().is_err());
+        }
+    }
+}
+
+#[test]
+fn sun_shadow_bias_hash_serde_and_validation_rules() {
+    let mut f = Frame::default();
+    let baseline = f.ir_hash().unwrap();
+    let baseline_json = serde_json::to_string(&f).unwrap();
+    assert!(
+        !baseline_json.contains("shadow_bias"),
+        "default frame JSON must omit shadow_bias"
+    );
+
+    let texel = DirectionalShadowBias::texel_default();
+    f.sun = f.sun.with_shadow_bias(texel);
+    let h_texel = f.ir_hash().unwrap();
+    assert_ne!(h_texel, baseline);
+
+    // Round-trip JSON + inspect JSON exposure.
+    let decoded: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+    assert_eq!(decoded.sun.shadow_bias, Some(texel));
+    assert_eq!(decoded.ir_hash().unwrap(), h_texel);
+    let inspect = f.to_inspect_json(320, 200).unwrap();
+    assert_eq!(
+        inspect["sun"]["shadow_bias"],
+        serde_json::to_value(texel).unwrap()
+    );
+
+    // Fixed mode hashes distinctly from TexelScaled even for identical floats, and -0.0 canonicalizes.
+    let mut a = Frame::default();
+    a.sun.shadow_bias = Some(DirectionalShadowBias::texel_scaled(-0.0, 0.0));
+    let mut b = Frame::default();
+    b.sun.shadow_bias = Some(DirectionalShadowBias::texel_scaled(0.0, -0.0));
+    assert_eq!(a.ir_hash().unwrap(), b.ir_hash().unwrap());
+    let mut c = Frame::default();
+    c.sun.shadow_bias = Some(DirectionalShadowBias::fixed(0.0, 0.0));
+    assert_ne!(a.ir_hash().unwrap(), c.ir_hash().unwrap());
+
+    // Resetting back to None restores exact baseline hash.
+    f.sun.shadow_bias = None;
+    assert_eq!(f.ir_hash().unwrap(), baseline);
+
+    // Reject invalid bias parameters even when casts_shadow == false.
+    let invalid_cases = [
+        DirectionalShadowBias::texel_scaled(-0.1, 1.0),
+        DirectionalShadowBias::texel_scaled(16.1, 1.0),
+        DirectionalShadowBias::texel_scaled(f32::NAN, 1.0),
+        DirectionalShadowBias::texel_scaled(1.0, -0.01),
+        DirectionalShadowBias::texel_scaled(1.0, 16.5),
+        DirectionalShadowBias::texel_scaled(1.0, f32::INFINITY),
+        DirectionalShadowBias::fixed(-0.001, 0.001),
+        DirectionalShadowBias::fixed(10.5, 0.001),
+        DirectionalShadowBias::fixed(f32::NAN, 0.001),
+        DirectionalShadowBias::fixed(0.01, -0.0001),
+        DirectionalShadowBias::fixed(0.01, 0.11),
+        DirectionalShadowBias::fixed(0.01, f32::INFINITY),
+    ];
+    let mut bad = Frame::default();
+    bad.sun.casts_shadow = false;
+    for (idx, bias) in invalid_cases.into_iter().enumerate() {
+        bad.sun.shadow_bias = Some(bias);
+        let err = bad
+            .validate()
+            .expect_err(&format!("invalid shadow_bias case {idx} must fail"));
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("sun.shadow_bias"), "{err}");
+        assert!(bad.ir_hash().is_err());
+    }
+}
+
+#[test]
+fn prepared_bounds_handle_unused_meshes_and_world_overflow() {
+    let mut frame = Frame::default();
+    frame
+        .custom_meshes
+        .insert("box".into(), crate::mesh::build_cube(Vec3::splat(2.)));
+    let empty = PreparedFrame::prepare(&frame).unwrap();
+    assert!(empty.custom_bounds.is_empty());
+    assert_eq!(empty.scene_aabb().unwrap(), frame.scene_aabb().unwrap());
+    assert_eq!(
+        empty.to_inspect_json(100, 100).unwrap()["ir_hash"],
+        empty.ir_hash()
+    );
+    let mut inst = Instance::new(
+        1,
+        "wide",
+        Primitive::Custom("box".into()),
+        Vec3::ZERO,
+        Material::default(),
+    );
+    inst.scale.x = f32::MAX;
+    frame.instances.push(inst);
+    let wide = PreparedFrame::prepare(&frame).unwrap();
+    assert_eq!(wide.custom_bounds.len(), 1);
+    assert!(wide.scene_aabb().is_err());
+    let overflow = frame
+        .instance_world_aabb(&frame.instances[0])
+        .unwrap_err()
+        .message;
+    assert!(overflow.contains("world_aabb overflowed"));
+    assert_eq!(
+        wide.project_instances(100, 100).unwrap_err().message,
+        overflow
+    );
+    assert_eq!(
+        wide.to_inspect_json(100, 100).unwrap_err().message,
+        overflow
+    );
+    assert!(frame.scene_aabb().is_err());
+    // The geometry-only query keeps its original validation surface.
+    frame.instances[0].scale = Vec3::ONE;
+    frame.camera.eye = frame.camera.target;
+    assert!(PreparedFrame::prepare(&frame).is_err());
+    assert!(frame.scene_aabb().is_ok());
+}
+
+#[test]
+fn srgb_to_linear_handles_boundaries_neg_zero_and_invalid_inputs() {
+    assert_eq!(srgb_to_linear_channel(0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(srgb_to_linear_channel(-0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(srgb_to_linear_channel(1.0), 1.0);
+
+    // IEC 61966-2-1 linear/power piecewise continuity around 0.04045.
+    let lo = srgb_to_linear_channel(0.04045);
+    let hi = srgb_to_linear_channel(0.04046);
+    assert!((lo - (0.04045 / 12.92)).abs() < 1e-7);
+    assert!(hi > lo && (hi - lo) < 1e-4, "lo={lo} hi={hi}");
+
+    // Invalid values pass through unchanged so Material::validate rejects them.
+    assert_eq!(srgb_to_linear_channel(-0.01), -0.01);
+    assert_eq!(srgb_to_linear_channel(1.01), 1.01);
+    assert!(srgb_to_linear_channel(f32::NAN).is_nan());
+    assert!(srgb_to_linear_channel(f32::from_bits(0x7f80_0001)).is_nan());
+    assert_eq!(srgb_to_linear_channel(f32::INFINITY), f32::INFINITY);
+    assert_eq!(srgb_to_linear_channel(f32::NEG_INFINITY), f32::NEG_INFINITY);
+
+    // Bit-exact repeatability.
+    assert_eq!(
+        Material::matte_srgb(0.92, 0.34, 0.14, 0.38),
+        Material::matte_srgb(0.92, 0.34, 0.14, 0.38)
+    );
+    assert_eq!(
+        Material::metal_srgb(0.80, 0.85, 0.92, 0.22),
+        Material::metal_srgb(0.80, 0.85, 0.92, 0.22)
+    );
+}
+
+#[test]
+fn transparent_background_ir_serde_hash_inspect_and_hdr_rejection() {
+    let default_env = Environment::default();
+    assert!(!default_env.transparent_background);
+    let json_default = serde_json::to_value(&default_env).unwrap();
+    assert!(json_default.get("transparent_background").is_none());
+
+    let legacy: Environment = serde_json::from_str(
+        r#"{"sky_top":[0.1,0.2,0.3],"sky_horizon":[0.4,0.5,0.6],"ground_color":[0.1,0.1,0.1],"ambient_intensity":0.3,"fog_color":[0.2,0.2,0.2],"fog_density":0.01}"#,
+    )
+    .unwrap();
+    assert!(!legacy.transparent_background);
+
+    let f_opaque = Frame::default();
+    let mut f_trans = Frame::default();
+    f_trans.environment = f_trans.environment.with_transparent_background(true);
+    assert_ne!(f_opaque.ir_hash().unwrap(), f_trans.ir_hash().unwrap());
+    assert_eq!(
+        f_opaque.to_inspect_json(64, 64).unwrap()["environment"]["transparent_background"],
+        false
+    );
+    assert_eq!(
+        f_trans.to_inspect_json(64, 64).unwrap()["environment"]["transparent_background"],
+        true
+    );
+
+    let mut f_invalid = f_trans;
+    f_invalid.post_fx.hdr_pipeline = true;
+    let err = f_invalid.validate().unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(err.message.contains("transparent_background"));
+    assert_eq!(f_invalid.ir_hash().unwrap_err().code, "E-RENDER");
+}
+
+#[cfg(test)]
+mod highlight_ir_tests {
+    use super::*;
+    use crate::mesh::skin::SkinInfluence;
+    use scrim_core::glam::Mat4;
+    use serde_json::json;
+
+    fn cue() -> OccludedHighlightConfig {
+        OccludedHighlightConfig {
+            ids: vec![4, 5],
+            color: [0.1, 0.4, 0.9],
+            opacity: 0.6,
+            depth_threshold: 0.01,
+        }
+    }
+
+    #[test]
+    fn highlight_is_opt_in_inspectable_and_hashed_only_when_present() {
+        let mut frame = Frame::default();
+        let original = frame.ir_hash().unwrap();
+        assert!(
+            frame
+                .to_inspect_json(90, 75)
+                .unwrap()
+                .get("occluded_highlight")
+                .is_none()
+        );
+        let json = serde_json::to_value(&frame).unwrap();
+        assert!(json.get("occluded_highlight").is_none());
+        let old: Frame = serde_json::from_value(json).unwrap();
+        assert_eq!(old.occluded_highlight, None);
+        assert_eq!(old.ir_hash().unwrap(), original);
+        frame.occluded_highlight = Some(cue());
+        let hash = frame.ir_hash().unwrap();
+        assert_ne!(hash, original);
+        let copy: Frame = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(copy, frame);
+        assert_eq!(
+            copy.to_inspect_json(90, 75).unwrap()["occluded_highlight"],
+            serde_json::to_value(cue()).unwrap()
+        );
+        for c in [
+            OccludedHighlightConfig {
+                ids: vec![5],
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                color: [0.1, 0.5, 0.9],
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                opacity: 0.7,
+                ..cue()
+            },
+            OccludedHighlightConfig {
+                depth_threshold: 0.0,
+                ..cue()
+            },
+        ] {
+            frame.occluded_highlight = Some(c);
+            assert_ne!(frame.ir_hash().unwrap(), hash);
+        }
+        let zero = frame.ir_hash().unwrap();
+        frame.occluded_highlight.as_mut().unwrap().depth_threshold = -0.;
+        assert_eq!(frame.ir_hash().unwrap(), zero);
+        frame.occluded_highlight = None;
+        assert_eq!(frame.ir_hash().unwrap(), original);
+    }
+
+    #[test]
+    fn highlight_rejects_invalid_values_even_on_an_empty_frame() {
+        let mut f = Frame {
+            occluded_highlight: Some(OccludedHighlightConfig {
+                ids: (0..64).collect(),
+                ..cue()
+            }),
+            ..Frame::default()
+        };
+        f.validate().unwrap();
+        for ids in [vec![], vec![2, 1, 2], (0..65).collect()] {
+            f.occluded_highlight = Some(OccludedHighlightConfig { ids, ..cue() });
+            assert_eq!(PreparedFrame::prepare(&f).err().unwrap().code, "E-RENDER");
+        }
+        assert!(serde_json::from_slice::<Frame>(&serde_json::to_vec(&f).unwrap()).is_err());
+        for n in [-0.01, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.01] {
+            for c in [
+                OccludedHighlightConfig {
+                    color: [1., n, 0.],
+                    ..cue()
+                },
+                OccludedHighlightConfig {
+                    opacity: n,
+                    ..cue()
+                },
+            ] {
+                f.occluded_highlight = Some(c);
+                assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+            }
+            f.occluded_highlight = Some(OccludedHighlightConfig {
+                depth_threshold: n,
+                ..cue()
+            });
+            assert_eq!(f.ir_hash().is_ok(), n.is_finite() && n >= 0.);
+        }
+    }
+
+    #[test]
+    fn prepared_mesh_and_prepared_frame_hash_caching_contract() {
+        use crate::mesh::build_cube;
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PreparedFrame<'_>>();
+        assert_send_sync::<PreparedMesh>();
+
+        // 1. PreparedMesh::new rejects invalid meshes with E-RENDER.
+        let empty = MeshData {
+            vertices: vec![],
+            indices: vec![],
+        };
+        assert_eq!(PreparedMesh::new(empty).unwrap_err().code, "E-RENDER");
+
+        let mut bad_idx = build_cube(Vec3::splat(0.5));
+        bad_idx.indices[0] = 9999;
+        assert_eq!(PreparedMesh::new(bad_idx).unwrap_err().code, "E-RENDER");
+
+        let mut zero_norm = build_cube(Vec3::splat(0.5));
+        zero_norm.vertices[0].normal = [0.0, 0.0, 0.0];
+        assert_eq!(PreparedMesh::new(zero_norm).unwrap_err().code, "E-RENDER");
+
+        // 2. Accessors, PartialEq (-0.0 vs +0.0), content_hash vs ir_content_hash, and Arc sharing.
+        let cube = build_cube(Vec3::splat(0.5));
+        let pm1 = PreparedMesh::new(cube.clone()).unwrap();
+        let pm2 = PreparedMesh::new(cube.clone()).unwrap();
+        assert_eq!(pm1, pm1.clone());
+        assert_eq!(pm1, pm2);
+        assert_eq!(pm1.vertex_count(), cube.vertices.len());
+        assert_eq!(pm1.index_count(), cube.indices.len());
+        assert_eq!(pm1.byte_size(), cube.raw_byte_size());
+        assert_eq!(pm1.local_aabb(), cube.local_aabb().unwrap());
+        assert_eq!(pm1.content_hash(), cube.content_hash());
+
+        let mut neg_zero_cube = cube.clone();
+        neg_zero_cube.vertices[0].position[0] = -0.0;
+        let mut pos_zero_cube = cube.clone();
+        pos_zero_cube.vertices[0].position[0] = 0.0;
+        let pm_neg = PreparedMesh::new(neg_zero_cube).unwrap();
+        let pm_pos = PreparedMesh::new(pos_zero_cube).unwrap();
+        // PartialEq and ir_content_hash follow canonical IEEE-754 equality (-0.0 == +0.0),
+        // while raw GPU content_hash distinguishes exact vertex bytes.
+        assert_eq!(pm_neg, pm_pos);
+        assert_eq!(pm_neg.ir_content_hash(), pm_pos.ir_content_hash());
+        assert_ne!(pm_neg.content_hash(), pm_pos.content_hash());
+
+        // 3. Serde round-trip omits hashes/bounds, rejects forged fields and invalid meshes.
+        let pm_json = serde_json::to_string(&pm1).unwrap();
+        assert!(!pm_json.contains("content_hash"));
+        assert!(!pm_json.contains("local_aabb"));
+        let pm_rt: PreparedMesh = serde_json::from_str(&pm_json).unwrap();
+        assert_eq!(pm_rt, pm1);
+        assert_eq!(pm_rt.content_hash(), pm1.content_hash());
+
+        let forged = format!(r#"{{"content_hash":[0,0],{}"#, &pm_json[1..]);
+        assert!(serde_json::from_str::<PreparedMesh>(&forged).is_err());
+
+        // Duplicate JSON keys in Frame::prepared_meshes are rejected at deserialize time.
+        let dup_json = format!(r#"{{"a":{pm_json},"a":{pm_json}}}"#);
+        let frame_json: Value = serde_json::to_value(Frame::default()).unwrap();
+        assert!(frame_json.get("prepared_meshes").is_none());
+        let dup_frame_str = format!(
+            r#"{{"prepared_meshes":{dup_json},{}"#,
+            &serde_json::to_string(&frame_json).unwrap()[1..]
+        );
+        assert!(serde_json::from_str::<Frame>(&dup_frame_str).is_err());
+
+        // 4. Frame validation: duplicate key across custom_meshes & prepared_meshes, empty key,
+        //    combined MAX_CUSTOM_MESHES cap, and O(1) UV magnitude check.
+        let mut f = Frame::default();
+        let baseline_hash = f.ir_hash().unwrap();
+        f.custom_meshes.insert("dup".into(), cube.clone());
+        f.prepared_meshes.insert("dup".into(), pm1.clone());
+        assert_eq!(f.validate().unwrap_err().code, "E-RENDER");
+
+        let mut f_empty_key = Frame::default();
+        f_empty_key
+            .prepared_meshes
+            .insert("   ".into(), pm1.clone());
+        assert_eq!(f_empty_key.validate().unwrap_err().code, "E-RENDER");
+
+        let mut f_cap = Frame::default();
+        for i in 0..MAX_CUSTOM_MESHES {
+            f_cap.prepared_meshes.insert(format!("p{i}"), pm1.clone());
+        }
+        f_cap.custom_meshes.insert("overflow".into(), cube.clone());
+        assert_eq!(f_cap.validate().unwrap_err().code, "E-RENDER");
+
+        // O(1) UV bounds rejection on textured PreparedMesh.
+        let mut bad_uv_mesh = cube.clone();
+        bad_uv_mesh.vertices[0].uv[0] = MAX_UV_MAGNITUDE + 1.0;
+        let bad_uv_pm = PreparedMesh::new(bad_uv_mesh).unwrap();
+        let mut f_uv = Frame::default();
+        f_uv.textures.insert(
+            1,
+            TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap(),
+        );
+        f_uv.prepared_meshes.insert("bad_uv".into(), bad_uv_pm);
+        f_uv.instances.push(Instance::new(
+            1,
+            "bad_uv",
+            Primitive::Custom("bad_uv".into()),
+            Vec3::ZERO,
+            Material {
+                base_color_texture: Some(1),
+                ..Material::default()
+            },
+        ));
+        assert_eq!(f_uv.validate().unwrap_err().code, "E-RENDER");
+
+        // 5. Gated ir_hash & combined inspect custom_mesh_count + canonical -0.0 == +0.0.
+        assert_eq!(Frame::default().ir_hash().unwrap(), baseline_hash);
+        let mut f_pm_neg = Frame::default();
+        f_pm_neg.prepared_meshes.insert("room".into(), pm_neg);
+        f_pm_neg.instances.push(Instance::new(
+            1,
+            "room",
+            Primitive::Custom("room".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let mut f_pm_pos = f_pm_neg.clone();
+        f_pm_pos.prepared_meshes.insert("room".into(), pm_pos);
+        let h_neg = f_pm_neg.ir_hash().unwrap();
+        let h_pos = f_pm_pos.ir_hash().unwrap();
+        assert_eq!(h_neg, h_pos);
+        assert_ne!(h_neg, baseline_hash);
+
+        let inspect = f_pm_neg.to_inspect_json(64, 64).unwrap();
+        assert_eq!(inspect["custom_mesh_count"], json!(1));
+        assert_eq!(inspect["ir_hash"], json!(h_neg));
+
+        // 6. PreparedFrame lazy hash caching: first raw lookup hashes exact bytes, repeat hashes 0;
+        //    PreparedMesh lookup hashes 0 on the very first call; skinned raw mesh caches too.
+        let mut f_mix = Frame::default();
+        f_mix.custom_meshes.insert("raw".into(), cube.clone());
+        f_mix.custom_meshes.insert("sk".into(), cube.clone());
+        f_mix.prepared_meshes.insert("prep".into(), pm1.clone());
+        f_mix.skin_influences.insert(
+            "sk".into(),
+            SkinInfluenceData::new(vec![SkinInfluence::rigid(0); cube.vertices.len()]).unwrap(),
+        );
+        f_mix.skin_palettes.insert(
+            1,
+            SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+        );
+        f_mix.instances.push(Instance::new(
+            1,
+            "raw",
+            Primitive::Custom("raw".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        f_mix.instances.push(
+            Instance::new(
+                2,
+                "sk",
+                Primitive::Custom("sk".into()),
+                Vec3::X,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
+        f_mix.instances.push(Instance::new(
+            3,
+            "prep",
+            Primitive::Custom("prep".into()),
+            Vec3::NEG_X,
+            Material::default(),
+        ));
+        let pf = PreparedFrame::prepare(&f_mix).unwrap();
+        assert_eq!(pf.custom_mesh_hash("prep"), Some((pm1.content_hash(), 0)));
+        assert_eq!(
+            pf.custom_mesh_hash("raw"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(pf.custom_mesh_hash("raw"), Some((cube.content_hash(), 0)));
+        assert_eq!(
+            pf.custom_mesh_hash("sk"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(pf.custom_mesh_hash("sk"), Some((cube.content_hash(), 0)));
+    }
+}
