@@ -45,12 +45,16 @@ pub(super) struct FrameUniformsGpu {
     pub(super) probe_box_min_flags: [f32; 4],
     pub(super) probe_box_max_mips: [f32; 4],
     pub(super) refraction_params: [f32; 4],
+    pub(super) sun_filter_u_row: [f32; 4],
+    pub(super) sun_filter_v_row: [f32; 4],
+    pub(super) sun_filter_t_row: [f32; 4],
+    pub(super) sun_filter_params: [f32; 4],
 }
 
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 1504);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1568);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -576,6 +580,20 @@ pub(super) fn build_instance_gpu(
     }
 }
 
+pub(super) fn resolve_sun_light_filter(
+    sun: &crate::ir::DirectionalLight,
+) -> Result<Option<(u64, crate::ir::DirectionalLightFilterProjection)>, &'static str> {
+    let Some(filter) = sun.light_filter else {
+        return Ok(None);
+    };
+    if sun.intensity <= 0.0 {
+        return Ok(None);
+    }
+    filter
+        .projection_rows(sun.direction)
+        .map(|proj| Some((filter.texture, proj)))
+}
+
 pub(super) fn build_frame_uniforms(
     frame: &Frame,
     camera: &Camera,
@@ -649,6 +667,17 @@ pub(super) fn build_frame_uniforms(
         None => ([0.0; 4], [0.0; 4], [0.0; 4]),
     };
 
+    let (sun_filter_u_row, sun_filter_v_row, sun_filter_t_row, sun_filter_params) =
+        match resolve_sun_light_filter(&frame.sun).ok().flatten() {
+            Some((_, proj)) => (
+                proj.u_row,
+                proj.v_row,
+                proj.t_row,
+                [1.0, f32::from(proj.one_sided), 0.0, 0.0],
+            ),
+            None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+        };
+
     FrameUniformsGpu {
         view_proj: view_proj.to_cols_array_2d(),
         light_view_proj: sun_shadow.light_vp.to_cols_array_2d(),
@@ -717,6 +746,10 @@ pub(super) fn build_frame_uniforms(
         probe_box_min_flags,
         probe_box_max_mips,
         refraction_params: [0.0, camera.near, camera.far, 0.0],
+        sun_filter_u_row,
+        sun_filter_v_row,
+        sun_filter_t_row,
+        sun_filter_params,
     }
 }
 

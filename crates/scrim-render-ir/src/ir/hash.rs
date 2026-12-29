@@ -570,6 +570,16 @@ impl Frame {
                 hash_f32_slice(&mut h, &tr.attenuation_color);
             }
         }
+
+        // Gated Issue #222 directional light filter (cookie/gobo) block (preserves all 43 prior golden digests when None).
+        if let Some(filter) = self.sun.light_filter {
+            h.write_str("scrim-render-ir-sun-light-filter-v1");
+            h.write_u64(filter.texture);
+            hash_vec3(&mut h, filter.center);
+            hash_vec3(&mut h, filter.u_axis);
+            hash_vec3(&mut h, filter.v_axis);
+            h.write_bool(filter.one_sided);
+        }
         format!("{:016x}", h.finish())
     }
 }

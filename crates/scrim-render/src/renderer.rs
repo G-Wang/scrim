@@ -41,6 +41,8 @@ mod gpu;
 mod highlight;
 #[cfg(test)]
 mod highlight_tests;
+#[cfg(test)]
+mod light_filter_tests;
 mod mesh_cache;
 #[cfg(test)]
 mod mesh_cache_tests;
@@ -98,8 +100,8 @@ use config::compute_frame_rendering_telemetry;
 use gpu::{
     FrameUniformsGpu, GpuMesh, InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, RunEmitter,
     SurfacePipelineResolver, build_frame_uniforms, build_instance_gpu, diff_instance_span,
-    needs_world_overflow_check, primitive_cache_key, upload_lightmap_uv_vb, upload_mesh,
-    upload_skin_vb,
+    needs_world_overflow_check, primitive_cache_key, resolve_sun_light_filter,
+    upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
 };
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
@@ -157,6 +159,7 @@ pub struct Renderer {
     planar_reflection: Option<planar_reflection::PlanarReflectionState>,
     reflection_probe_fallback_view: wgpu::TextureView,
     reflection_probe_cache: Option<reflection_probe::ReflectionProbeGpuCache>,
+    bound_sun_filter_upload_id: Option<u64>,
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,

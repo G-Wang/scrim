@@ -56,6 +56,7 @@ fn dark_room_frame() -> Frame {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         ..Frame::default()
     }
@@ -543,6 +544,7 @@ fn point_light_shadows_coexist_with_sun_shadows_sparse_indices_and_hdr() {
         }),
         shadow_bias: None,
         shadow_cascade: None,
+        light_filter: None,
     };
     scene.instances.push(Instance::new(
         1,
@@ -1314,6 +1316,7 @@ fn point_shadow_culling_matches_unculled_and_cuts_out_of_range_and_back_face_dra
         }),
         shadow_bias: None,
         shadow_cascade: None,
+        light_filter: None,
     };
     let mut sun_floor = Instance::new(
         1,

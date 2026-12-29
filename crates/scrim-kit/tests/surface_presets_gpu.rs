@@ -173,6 +173,7 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         ..Frame::default()
     };
@@ -256,6 +257,7 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
                 shadow_bounds: None,
                 shadow_bias: None,
                 shadow_cascade: None,
+                light_filter: None,
             },
             ..Frame::default()
         };
@@ -328,6 +330,7 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
                 shadow_bounds: None,
                 shadow_bias: None,
                 shadow_cascade: None,
+                light_filter: None,
             },
             ..Frame::default()
         };
@@ -419,6 +422,7 @@ fn wet_stone_grazing_light_and_planar_reflection_pass_delta() {
                 shadow_bounds: None,
                 shadow_bias: None,
                 shadow_cascade: None,
+                light_filter: None,
             },
             planar_reflection: if enable_reflection {
                 Some(
@@ -587,6 +591,7 @@ fn forge_glow_hot_core_remains_legible_under_agx_bloom_and_planar_reflection() {
                 shadow_bounds: None,
                 shadow_bias: None,
                 shadow_cascade: None,
+                light_filter: None,
             },
             post_fx: PostFxConfig {
                 hdr_pipeline: true,

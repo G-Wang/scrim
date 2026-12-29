@@ -30,6 +30,10 @@ struct FrameUniforms {
     probe_box_min_flags: vec4<f32>, // xyz = box min, w = 1.0 if box projection enabled else 0.0
     probe_box_max_mips: vec4<f32>,  // xyz = box max, w = max mip index (mip_levels - 1)
     refraction_params: vec4<f32>,   // x = active (1 in Pass 1b when HDR refraction snapshots are bound), y = near, z = far, w = 0
+    sun_filter_u_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_u_row) -> aperture u in [0, 1]
+    sun_filter_v_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_v_row) -> aperture v in [0, 1]
+    sun_filter_t_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_t_row) -> ray distance t toward sun
+    sun_filter_params: vec4<f32>,   // x = active (0/1), y = one_sided (0/1), zw = 0
 }
 
 struct InstanceGpu {
@@ -117,6 +121,9 @@ var opaque_color_tex: texture_2d<f32>;
 
 @group(1) @binding(10)
 var opaque_depth_tex: texture_depth_2d;
+
+@group(1) @binding(11)
+var sun_light_filter_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -661,6 +668,28 @@ fn eval_shadow_tile_pcf(
         }
     }
     return ShadowTileEval(sum / 9.0, in_bounds);
+}
+
+// Opt-in world-space projected RGB filter ("cookie" / "gobo", Issue #222).
+// Returns (1, 1, 1) outside the bounded aperture, sunward of one-sided apertures,
+// on non-finite coordinates, or when inactive (`sun_filter_params.x < 0.5`).
+fn sample_sun_light_filter(world_pos: vec3<f32>) -> vec3<f32> {
+    if frame.sun_filter_params.x < 0.5 {
+        return vec3<f32>(1.0);
+    }
+    let p = vec4<f32>(world_pos, 1.0);
+    let u = dot(p, frame.sun_filter_u_row);
+    let v = dot(p, frame.sun_filter_v_row);
+    let t = dot(p, frame.sun_filter_t_row);
+    let in_side = frame.sun_filter_params.y <= 0.5 || t >= 0.0;
+    if !(in_side && u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
+        return vec3<f32>(1.0);
+    }
+    return clamp(
+        textureSampleLevel(sun_light_filter_tex, lightmap_sampler, vec2<f32>(u, v), 0.0).rgb,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
@@ -1615,8 +1644,9 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
     let f0 = mix(f0_base, albedo, metallic);
 
-    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS)
-    let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;
+    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS + optional light filter)
+    let sun_filter = sample_sun_light_filter(in.world_pos);
+    let sun_radiance = frame.sun_color.xyz * frame.sun_color.w * sun_filter;
     var lo = eval_light_with_sss(
         n,
         v,
@@ -1784,6 +1814,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let r8 = r4 * r4;
     let r16 = r8 * r8;
     let sun_ibl = frame.sun_color.xyz
+        * sun_filter
         * (r16 * 0.35 * smoothness)
         * min(frame.sun_color.w, 3.0)
         * shadow

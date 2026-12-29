@@ -24,11 +24,12 @@ pub(super) fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
     // Three samplers (comparison, repeating material, and ClampToEdge lightmap)
-    // and fourteen sampled textures total (shadow + sss_lut + point_shadow_atlas +
+    // and fifteen sampled textures total (shadow + sss_lut + point_shadow_atlas +
     // planar_reflection_tex + ltc_lut_tex + reflection_probe_tex + opaque_color_tex +
-    // opaque_depth_tex in group 1; base_color, normal, metallic_roughness, emissive,
-    // micro_detail, lightmap in group 2) plus three fragment UBOs (frame in group 0;
-    // point_shadows + area_lights in group 1). Neither requires a storage texture.
+    // opaque_depth_tex + sun_light_filter_tex in group 1; base_color, normal,
+    // metallic_roughness, emissive, micro_detail, lightmap in group 2) plus three
+    // fragment UBOs (frame in group 0; point_shadows + area_lights in group 1).
+    // Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -65,6 +66,7 @@ pub(super) fn create_shadow_bind_group(
     reflection_probe_view: &wgpu::TextureView,
     opaque_color_view: &wgpu::TextureView,
     opaque_depth_view: &wgpu::TextureView,
+    sun_light_filter_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scrim-shadow-bg"),
@@ -113,6 +115,10 @@ pub(super) fn create_shadow_bind_group(
             wgpu::BindGroupEntry {
                 binding: 10,
                 resource: wgpu::BindingResource::TextureView(opaque_depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(sun_light_filter_view),
             },
         ],
     })
@@ -386,7 +392,7 @@ impl Renderer {
     /// governs [`render`](Self::render) only. The shadow size applies to both draw paths.
     /// The backend preference is ignored. Only native core exposes cross-device queue checks.
     /// Use downlevel limits with one storage binding in both shader stages (at least 4 bind
-    /// groups, 14 sampled textures, 3 fragment UBOs, and 3 samplers — all within
+    /// groups, 15 sampled textures, 3 fragment UBOs, and 3 samplers — all within
     /// `wgpu::Limits::downlevel_defaults()`). Smaller instance buffers are allowed. Frames must
     /// fit the device's storage binding size.
     /// Supply `AdapterSummary::from(device.adapter_info())` for the selected device.
@@ -499,6 +505,7 @@ impl Renderer {
         //   8: baked 2D octahedral HDR reflection probe (`texture_2d<f32>`, non-filterable, Issue #146)
         //   9: opaque-scene linear HDR color snapshot (`texture_2d<f32>`, non-filterable, Issue #168)
         //  10: opaque-scene depth snapshot (`texture_depth_2d`, Issue #168)
+        //  11: directional sun light filter ("cookie"/"gobo", `texture_2d<f32>`, filterable, Issue #222)
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scrim-shadow-bgl"),
             entries: &[
@@ -607,6 +614,16 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -915,6 +932,7 @@ impl Renderer {
             &reflection_probe_fallback_view,
             &planar_refl_fallback_view,
             &point_shadow_fallback_view,
+            textures.white_srgb_view(),
         );
 
         let unpadded = cfg.width * 4;
@@ -981,6 +999,7 @@ impl Renderer {
             planar_reflection: None,
             reflection_probe_fallback_view,
             reflection_probe_cache: None,
+            bound_sun_filter_upload_id: None,
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
@@ -1009,7 +1028,7 @@ impl Renderer {
         true
     }
 
-    pub(super) fn rebuild_shadow_bind_groups(&mut self) {
+    pub(super) fn rebuild_shadow_bind_groups(&mut self, sun_filter_tex: Option<u64>) {
         let point_view = self
             .point_shadow_atlas
             .as_ref()
@@ -1022,6 +1041,7 @@ impl Renderer {
             .reflection_probe_cache
             .as_ref()
             .map_or(&self.reflection_probe_fallback_view, |c| &c.view);
+        let (sun_filter_view, sun_filter_upload_id) = self.textures.view_and_id(sun_filter_tex);
         self.shadow_bind_group = create_shadow_bind_group(
             &self.device,
             &self.shadow_bgl,
@@ -1036,6 +1056,7 @@ impl Renderer {
             probe_view,
             &self.planar_refl_fallback_view,
             &self.point_shadow_fallback_view,
+            sun_filter_view,
         );
         self.refraction_shadow_bind_group = self.hdr.as_ref().and_then(|hdr| {
             let (Some(refr_color), Some(refr_depth)) = (
@@ -1058,11 +1079,13 @@ impl Renderer {
                 probe_view,
                 refr_color,
                 refr_depth,
+                sun_filter_view,
             ))
         });
         if let Some(refl) = self.planar_reflection.as_mut() {
             // Pass 0r ALWAYS binds @binding(5) and @binding(9..10) to 1x1 fallback textures to
-            // prevent read/write hazards, while binding the read-only reflection probe at @binding(8).
+            // prevent read/write hazards, while binding the read-only reflection probe at @binding(8)
+            // and the read-only directional sun light filter at @binding(11).
             refl.reflection_pass_shadow_bg = create_shadow_bind_group(
                 &self.device,
                 &self.shadow_bgl,
@@ -1077,8 +1100,10 @@ impl Renderer {
                 probe_view,
                 &self.planar_refl_fallback_view,
                 &self.point_shadow_fallback_view,
+                sun_filter_view,
             );
         }
+        self.bound_sun_filter_upload_id = sun_filter_upload_id;
         if let Some(hdr) = self.hdr.as_mut() {
             hdr.rebuild_sun_shadow_bg(&self.device, &self.shadow_view, &self.shadow_sampler);
         }

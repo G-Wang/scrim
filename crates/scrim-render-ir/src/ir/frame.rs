@@ -808,6 +808,23 @@ impl Frame {
         let mut skin_stats = PreparedSkinStats::default();
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
+        if let Some(filter) = self.sun.light_filter {
+            let tex = self.textures.get(&filter.texture).ok_or_else(|| {
+                render_err(format!(
+                    "sun.light_filter references missing texture key {}",
+                    filter.texture
+                ))
+            })?;
+            if used.insert(filter.texture) {
+                bytes += tex.byte_size();
+                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                    return Err(render_err(format!(
+                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                        used.len()
+                    )));
+                }
+            }
+        }
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate_with_lookup(i, |name| self.has_custom_mesh(name))?;
             if let Some(pkey) = inst.skin_palette {
