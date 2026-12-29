@@ -210,6 +210,24 @@ impl Renderer {
         self.cfg
     }
 
+    /// Returns the `wgpu::Device` owned by this renderer.
+    #[inline]
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Returns the `wgpu::Queue` paired with [`Self::device`].
+    #[inline]
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Returns the target `wgpu::TextureFormat` this renderer's pipelines are compiled for.
+    #[inline]
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
     /// Returns metadata describing the selected GPU or software adapter.
     #[inline]
     pub fn adapter_summary(&self) -> &AdapterSummary {

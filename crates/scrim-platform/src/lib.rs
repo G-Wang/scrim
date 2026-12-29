@@ -41,13 +41,28 @@
 //!   `GlyphAtlas`) renders from identical display-list pixels across CPU
 //!   reference images, offscreen `Renderer::render` / `Renderer::render_to_view`
 //!   recordings, and (when combined with `window`) live desktop `OverlayContext`
-//!   passes—matching linear-light compositing on sRGB targets (`*UnormSrgb`)
-//!   and encoded-space compositing on non-sRGB `*Unorm` targets—without adding
-//!   `wgpu` or `winit` to `scrim-ui` and without adding `scrim-ui` to default
-//!   or `window`-only builds.
+//!   or `SnapshotOverlayContext` passes—matching linear-light compositing on
+//!   sRGB targets (`*UnormSrgb`) and encoded-space compositing on non-sRGB
+//!   `*Unorm` targets—without adding `wgpu` or `winit` to `scrim-ui` and without
+//!   adding `scrim-ui` to default or `window`-only builds.
+//! - **Opt-in bounded 2-slot overlapped pipeline (`window` or `ui` feature):**
+//!   `pipeline` exposes `OverlappedRenderPipeline`, `OverlapConfig`,
+//!   `OverlapPacingPolicy`, `OverlappedFrameMetrics`, `SnapshotOverlayContext`,
+//!   `OverlappedTarget`, and `OffscreenTarget` (and under `window`,
+//!   `OverlappedDesktopRunner`) for CPU-bound scenes where preparing Frame `N + 1`
+//!   (`Frame::reset_from_sim`, extraction, and `OwnedPreparedFrame::prepare`)
+//!   overlaps with GPU encoding/submission of Frame `N` on a single render
+//!   worker thread. Serial `DesktopRunner` remains the default; `OverlappedDesktopRunner`
+//!   keeps `EventLoop`, `Window`, `Surface`, `Sim`, `get_current_texture()`,
+//!   `pre_present_notify()`, `queue.present()`, and swapchain reconfiguration
+//!   strictly on the main thread while pairing every rendered `Frame` with its
+//!   own immutable `Send` overlay snapshot `H` so HUD overlays never desync
+//!   1 frame ahead.
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "window", feature = "ui"))]
+pub mod pipeline;
 pub mod session;
 #[cfg(feature = "ui")]
 pub mod ui_overlay;
@@ -83,6 +98,13 @@ pub fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     }
 }
 
+#[cfg(any(feature = "window", feature = "ui"))]
+pub use pipeline::{
+    MAX_OVERLAP_WAIT_MS, OVERLAP_FRAME_SLOTS, OffscreenTarget, OverlapConfig, OverlapPacingPolicy,
+    OverlappedFrameMetrics, OverlappedRenderPipeline, OverlappedTarget, SnapshotOverlayContext,
+    compute_pre_sample_wait_ms,
+};
+
 #[cfg(feature = "ui")]
 pub use ui_overlay::{
     UiOverlayBlendSpace, UiOverlayConfig, UiOverlayFilter, UiOverlayRenderer, UiOverlaySizing,
@@ -93,7 +115,7 @@ pub use ui_overlay::{
 
 #[cfg(feature = "window")]
 pub use window::{
-    DesktopRunner, OverlayContext, clamp_surface_size, pick_surface_format, run_desktop,
-    run_desktop_with_overlay, translate_mouse_button, translate_physical_key,
-    translate_scroll_delta,
+    DesktopRunner, OverlappedDesktopRunner, OverlayContext, clamp_surface_size,
+    pick_surface_format, run_desktop, run_desktop_with_overlay, translate_mouse_button,
+    translate_physical_key, translate_scroll_delta,
 };

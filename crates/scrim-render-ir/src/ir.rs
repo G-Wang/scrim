@@ -83,7 +83,9 @@ pub use self::assets::{
     SkinPaletteData, TextureColorSpace, TextureData,
 };
 pub use self::camera::{Camera, Environment};
-pub use self::frame::{Frame, PreparedFrame, PreparedSkinStats, ProjectedInstance};
+pub use self::frame::{
+    Frame, OwnedPreparedFrame, PreparedFrame, PreparedSkinStats, ProjectedInstance,
+};
 pub use self::lights::{
     AreaLight, DirectionalLight, DirectionalShadowBias, DirectionalShadowCascadeConfig, PointLight,
 };
