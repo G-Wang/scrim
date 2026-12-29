@@ -935,16 +935,13 @@ fn planar_reflection_skips_pass_when_receiver_culled_and_preserves_multiview_iso
         "behind-camera receiver must match planar_reflection=None with zero changed pixels"
     );
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
-        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        let gpu = timing_tests::completed_gpu(&mut renderer, 0);
         assert!(
-            !timing
-                .gpu
-                .passes
+            !gpu.passes
                 .iter()
                 .any(|p| p.pass_name == "planar_reflection"),
             "skipped planar pass must not record a planar_reflection GPU timestamp span: {:?}",
-            timing.gpu.passes
+            gpu.passes
         );
     }
 
@@ -971,16 +968,13 @@ fn planar_reflection_skips_pass_when_receiver_culled_and_preserves_multiview_iso
         "visible reflective receiver must reflect casters, changed={changed_in_view}"
     );
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
-        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
+        let gpu = timing_tests::completed_gpu(&mut renderer, 0);
         assert!(
-            timing
-                .gpu
-                .passes
+            gpu.passes
                 .iter()
                 .any(|p| p.pass_name == "planar_reflection" && p.view_index == 0),
             "visible receiver view must record a planar_reflection GPU timestamp span: {:?}",
-            timing.gpu.passes
+            gpu.passes
         );
     }
 
@@ -1025,17 +1019,13 @@ fn planar_reflection_skips_pass_when_receiver_culled_and_preserves_multiview_iso
     assert_eq!(mv_a_stats.per_view[1].reflection_draws, 0);
     assert_eq!(mv_a_stats.reflection_draws, stats_in_view.reflection_draws);
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
-        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
-        assert_eq!(timing.gpu.view_index, Some(1));
+        let gpu = timing_tests::completed_gpu(&mut renderer, 1);
         assert!(
-            !timing
-                .gpu
-                .passes
+            !gpu.passes
                 .iter()
                 .any(|p| p.pass_name == "planar_reflection"),
             "trailing skipped multiview view must not record planar_reflection GPU span: {:?}",
-            timing.gpu.passes
+            gpu.passes
         );
     }
     let mv_a_out = mv_a.finish().unwrap();
@@ -1074,17 +1064,13 @@ fn planar_reflection_skips_pass_when_receiver_culled_and_preserves_multiview_iso
     );
     assert_eq!(mv_b_stats.reflection_draws, stats_in_view.reflection_draws);
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
-        assert_eq!(timing.gpu.status, timing::GpuTimingStatus::Ready);
-        assert_eq!(timing.gpu.view_index, Some(1));
+        let gpu = timing_tests::completed_gpu(&mut renderer, 1);
         assert!(
-            timing
-                .gpu
-                .passes
+            gpu.passes
                 .iter()
                 .any(|p| p.pass_name == "planar_reflection" && p.view_index == 1),
             "trailing visible multiview view must record planar_reflection GPU span: {:?}",
-            timing.gpu.passes
+            gpu.passes
         );
     }
     let mv_b_out = mv_b.finish().unwrap();
@@ -1379,15 +1365,13 @@ fn planar_reflection_roughness_filter_mips_soften_edges_preserve_uniform_and_sur
         "filter_mips=0 must preserve legacy sharp edge, got width={legacy_width}"
     );
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
+        let gpu = timing_tests::completed_gpu(&mut renderer, 0);
         assert!(
-            !timing
-                .gpu
-                .passes
+            !gpu.passes
                 .iter()
                 .any(|p| p.pass_name.starts_with("planar_reflection_mip_")),
             "filter_mips=0 must not execute mip blur passes: {:?}",
-            timing.gpu.passes
+            gpu.passes
         );
     }
 
@@ -1410,9 +1394,8 @@ fn planar_reflection_roughness_filter_mips_soften_edges_preserve_uniform_and_sur
     assert_eq!(tele_on.planar_reflection_filter_mips, 5);
     let img_0065 = renderer.render(&r_0065_frame).unwrap();
     if renderer.gpu_timestamps_supported() {
-        let timing = renderer.last_frame_timing().unwrap();
-        let mip_passes: Vec<&str> = timing
-            .gpu
+        let gpu = timing_tests::completed_gpu(&mut renderer, 0);
+        let mip_passes: Vec<&str> = gpu
             .passes
             .iter()
             .filter(|p| p.pass_name.starts_with("planar_reflection_mip_"))

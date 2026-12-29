@@ -184,33 +184,42 @@ fn timing_is_opt_in_bit_exact_and_unavailable_on_default_features_empty_device()
     assert_eq!(renderer.last_frame_timing(), Some(&t3));
 }
 
-// Exhaust pending work in the test only. A valid report must actually
-// arrive, including when resolve and map take separate polls.
-fn check_completed_passes(r: &mut Renderer, seq: u64) {
-    let mut gpu = r.last_frame_timing().unwrap().gpu.clone();
-    if !r.gpu_timestamps_supported() {
-        assert_eq!(gpu.status, GpuTimingStatus::Unavailable);
-        assert_eq!(gpu.total_gpu_busy_ms, None);
-        assert!(gpu.unavailable_reason.is_some());
-        return;
-    }
+// Only block in tests. The last CPU frame can carry an older GPU result,
+// including a different camera from the same multiview submission.
+pub(super) fn completed_gpu(r: &mut Renderer, view: usize) -> super::GpuTimingReport {
+    let frame = r.last_frame_timing().unwrap();
+    let seq = frame.frame_seq;
+    let mut gpu = frame.gpu.clone();
+    let matches =
+        |g: &super::GpuTimingReport| g.frame_seq == Some(seq) && g.view_index == Some(view);
+    // On Metal a first poll can submit the resolve. The next one maps it.
     for _ in 0..2 {
-        if gpu.frame_seq == Some(seq) && gpu.status != GpuTimingStatus::Pending {
+        if matches(&gpu) && gpu.status != GpuTimingStatus::Pending {
             break;
         }
         r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if let Some(done) = r
-            .poll_gpu_timings()
-            .into_iter()
-            .find(|g| g.frame_seq == Some(seq))
-        {
+        if let Some(done) = r.poll_gpu_timings().into_iter().find(matches) {
             gpu = done;
         }
     }
-    assert_eq!(gpu.frame_seq, Some(seq));
+    assert_eq!(gpu.frame_seq, Some(seq), "{gpu:?}");
+    assert_eq!(gpu.view_index, Some(view), "{gpu:?}");
     assert_eq!(gpu.status, GpuTimingStatus::Ready, "{gpu:?}");
     assert_eq!(gpu.unavailable_reason, None);
     assert!(!gpu.truncated);
+    gpu
+}
+
+fn check_completed_passes(r: &mut Renderer, seq: u64) {
+    let frame = r.last_frame_timing().unwrap();
+    assert_eq!(frame.frame_seq, seq);
+    if !r.gpu_timestamps_supported() {
+        assert_eq!(frame.gpu.status, GpuTimingStatus::Unavailable);
+        assert_eq!(frame.gpu.total_gpu_busy_ms, None);
+        assert!(frame.gpu.unavailable_reason.is_some());
+        return;
+    }
+    let gpu = completed_gpu(r, 0);
     let names: Vec<_> = gpu.passes.iter().map(|p| p.pass_name.as_str()).collect();
     for expected in ["sun_shadow", "main", "composite"] {
         assert!(names.contains(&expected), "missing {expected} in {gpu:?}");
