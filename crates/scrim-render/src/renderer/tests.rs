@@ -262,6 +262,14 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                     rb.group,
                     rb.binding
                 );
+                if module.types[gv.ty].name.as_deref() == Some("FrameUniforms") {
+                    assert_eq!(
+                        ubo_bytes,
+                        size_of::<FrameUniformsGpu>() as u64,
+                        "{name}: WGSL FrameUniforms size ({ubo_bytes} B) drifted from Rust FrameUniformsGpu ({} B)",
+                        size_of::<FrameUniformsGpu>()
+                    );
+                }
             }
         }
 

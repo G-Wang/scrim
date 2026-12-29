@@ -365,6 +365,19 @@ fn render_ir_validation_rejects_degenerate_and_overflowing_inputs() {
     bad.sun.direction = Vec3::new(1e20, 0.0, 0.0);
     assert_eq!(bad.validate().unwrap_err().code, "E-RENDER");
 
+    let mut max_ok = base.clone();
+    max_ok.point_lights = vec![
+        PointLight {
+            position: Vec3::Y,
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 5.0,
+            casts_shadow: false,
+        };
+        scrim_render::MAX_POINT_LIGHTS
+    ];
+    max_ok.validate().unwrap();
+
     let mut bad = base.clone();
     bad.point_lights = vec![
         PointLight {
@@ -374,9 +387,15 @@ fn render_ir_validation_rejects_degenerate_and_overflowing_inputs() {
             range: 5.0,
             casts_shadow: false,
         };
-        9
+        scrim_render::MAX_POINT_LIGHTS + 1
     ];
-    assert_eq!(bad.validate().unwrap_err().code, "E-RENDER");
+    let err = bad.validate().unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message.contains("maximum is 32"),
+        "expected explicit 32-light cap diagnostic, got: {}",
+        err.message
+    );
 
     let mut bad = base.clone();
     bad.instances[0].mesh = Primitive::Custom("missing_mesh".to_string());

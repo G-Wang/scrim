@@ -43,7 +43,7 @@ pub(super) struct FrameUniformsGpu {
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 576);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1344);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -1440,3 +1440,200 @@ fn shadow_run_culling_fails_open_when_member_lacks_world_aabb_or_face_frustum() 
     assert_eq!(ranges[0].start_idx, 1);
     assert_eq!(ranges[0].end_idx, 4);
 }
+
+#[test]
+fn point_lights_32_support_transient_flashes_sparse_high_index_shadows_and_bounds() {
+    use crate::ir::MAX_POINT_LIGHTS;
+
+    assert_eq!(MAX_POINT_LIGHTS, 32);
+    assert_eq!(MAX_SHADOWED_POINT_LIGHTS, 4);
+
+    // 1. Validation boundaries: 9 (Astra's #154 impact frame) and 32 pass;
+    //    33 fails with explicit E-RENDER; 5 shadowed among 32 fails with explicit E-RENDER.
+    let mut nine_ok = dark_room_frame();
+    for i in 0..9usize {
+        nine_ok.point_lights.push(PointLight {
+            position: Vec3::new(i as f32, 1.0, 0.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 1.2,
+            casts_shadow: i < 2,
+        });
+    }
+    nine_ok.validate().unwrap();
+    assert_eq!(nine_ok.ir_hash().unwrap(), nine_ok.ir_hash().unwrap());
+
+    let mut thirty_two_ok = dark_room_frame();
+    for i in 0..MAX_POINT_LIGHTS {
+        thirty_two_ok.point_lights.push(PointLight {
+            position: Vec3::new((i as f32) * 0.25, 1.0, 0.0),
+            color: [1.0, 0.9, 0.8],
+            intensity: 1.0,
+            range: 2.0,
+            casts_shadow: matches!(i, 0 | 11 | 23 | 31),
+        });
+    }
+    thirty_two_ok.validate().unwrap();
+
+    // Order sensitivity: swapping two distinct lights changes ir_hash().
+    let h32_a = thirty_two_ok.ir_hash().unwrap();
+    let mut thirty_two_swapped = thirty_two_ok.clone();
+    thirty_two_swapped.point_lights.swap(8, 31);
+    assert_ne!(h32_a, thirty_two_swapped.ir_hash().unwrap());
+
+    // 33rd point light rejected cleanly.
+    let mut thirty_three_bad = thirty_two_ok.clone();
+    thirty_three_bad.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        color: [1.0, 1.0, 1.0],
+        intensity: 1.0,
+        range: 2.0,
+        casts_shadow: false,
+    });
+    let err33 = thirty_three_bad.validate().unwrap_err();
+    assert_eq!(err33.code, "E-RENDER");
+    assert!(
+        err33.message.contains("33") && err33.message.contains("32"),
+        "expected explicit 33 vs 32 diagnostic, got: {}",
+        err33.message
+    );
+
+    // 5th shadowed point light among 32 total lights rejected cleanly.
+    let mut five_shadowed_bad = thirty_two_ok.clone();
+    five_shadowed_bad.point_lights[15].casts_shadow = true;
+    let err5 = five_shadowed_bad.validate().unwrap_err();
+    assert_eq!(err5.code, "E-RENDER");
+    assert!(
+        err5.message.contains("5 shadowed point lights") && err5.message.contains("maximum is 4"),
+        "expected explicit shadowed cap diagnostic, got: {}",
+        err5.message
+    );
+
+    // 2. GPU rendering on Lavapipe:
+    //    - Base 8 lights + 9th transient impact flash visibly illuminates center patch.
+    //    - Adding extra zero-intensity / out-of-range lights up to 32 produces bit-identical pixels.
+    //    - Placing a shadowed light at index 31 (far past legacy 8-light ceiling) both
+    //      illuminates the floor AND casts a real shadow behind an occluder when enabled!
+    let mut renderer = point_shadow_renderer(160, 120);
+    let floor_mat = Material::matte(0.75, 0.75, 0.75, 0.85);
+    let mut base = dark_room_frame();
+    base.camera = Camera {
+        eye: Vec3::new(0.0, 4.5, 5.2),
+        target: Vec3::new(0.0, 0.0, 0.0),
+        up: Vec3::Y,
+        fov_y_deg: 48.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    base.instances.push(
+        Instance::new(
+            1,
+            "floor",
+            Primitive::Plane {
+                half_extents: scrim_core::glam::Vec2::new(6.0, 6.0),
+                subdivisions: 2,
+            },
+            Vec3::ZERO,
+            floor_mat,
+        )
+        .with_cast_shadow(false),
+    );
+    // Eight steady distant corner lights (out of center patch range).
+    for i in 0..8usize {
+        let angle = (i as f32) * (std::f32::consts::TAU / 8.0);
+        let (s, c) = scrim_math::dmath::sin_cos(angle);
+        base.point_lights.push(PointLight {
+            position: Vec3::new(c * 4.5, 0.9, s * 4.5),
+            color: [0.25, 0.35, 0.8],
+            intensity: 2.0,
+            range: 2.0,
+            casts_shadow: false,
+        });
+    }
+    let img_8 = renderer.render(&base).unwrap();
+    let center_8 = pixel_luma(&img_8, 80, 60);
+
+    // Zero-cost early-out parity: filling slots 8..32 with zero-intensity or out-of-range lights
+    // must match the 8-light image bit-for-bit.
+    let mut padded_inactive = base.clone();
+    for i in 8..MAX_POINT_LIGHTS {
+        padded_inactive.point_lights.push(if i % 2 == 0 {
+            PointLight {
+                position: Vec3::new(0.0, 0.8, 0.0),
+                color: [1.0, 0.2, 0.1],
+                intensity: 0.0,
+                range: 5.0,
+                casts_shadow: false,
+            }
+        } else {
+            PointLight {
+                position: Vec3::new(20.0 + i as f32, 1.0, 0.0),
+                color: [1.0, 1.0, 1.0],
+                intensity: 10.0,
+                range: 1.0,
+                casts_shadow: false,
+            }
+        });
+    }
+    let img_padded = renderer.render(&padded_inactive).unwrap();
+    assert_eq!(
+        img_8.rgba(),
+        img_padded.rgba(),
+        "zero-intensity and out-of-range lights at indices 8..32 must not perturb pixels"
+    );
+
+    // 9th transient impact flash at center illuminates the floor dramatically.
+    let mut with_9th = base.clone();
+    with_9th.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 0.9, 0.0),
+        color: [1.0, 0.75, 0.3],
+        intensity: 8.0,
+        range: 3.0,
+        casts_shadow: false,
+    });
+    let img_9 = renderer.render(&with_9th).unwrap();
+    let center_9 = pixel_luma(&img_9, 80, 60);
+    assert!(
+        center_9 > center_8 + 0.25,
+        "9th transient point light must strongly illuminate center floor (8={center_8:.4}, 9={center_9:.4})"
+    );
+
+    // Full 32-light frame with an occluder and 4 sparse shadowed lights at indices [0, 11, 23, 31],
+    // where index 31 sits right above an occluding cube over the center patch!
+    let mut sparse_unshadowed = padded_inactive.clone();
+    sparse_unshadowed.instances.push(Instance::new(
+        2,
+        "occluder_pillar",
+        Primitive::cube(0.45, 0.45, 0.45),
+        Vec3::new(0.0, 0.45, -0.9),
+        floor_mat,
+    ));
+    sparse_unshadowed.point_lights[31] = PointLight {
+        position: Vec3::new(0.0, 1.15, -2.1),
+        color: [1.0, 0.95, 0.85],
+        intensity: 16.0,
+        range: 6.0,
+        casts_shadow: false,
+    };
+    let mut sparse_shadowed = sparse_unshadowed.clone();
+    for idx in [0usize, 11, 23, 31] {
+        sparse_shadowed.point_lights[idx].casts_shadow = true;
+    }
+    let tel = renderer.frame_rendering_telemetry(&sparse_shadowed);
+    assert_eq!(tel.point_shadow_lights, 4);
+    assert!(tel.point_shadow_face_size > 0);
+
+    let img_32_lit = renderer.render(&sparse_unshadowed).unwrap();
+    let img_32_sh = renderer.render(&sparse_shadowed).unwrap();
+    // Center floor at (0, 0, 0) lies directly behind the occluder from light #31 at (0, 1.15, -2.1).
+    let luma_lit = pixel_luma(&img_32_lit, 80, 60);
+    let luma_sh = pixel_luma(&img_32_sh, 80, 60);
+    assert!(
+        luma_lit > 0.20,
+        "point_lights[31] must strongly illuminate center floor when unshadowed (luma={luma_lit:.4})"
+    );
+    assert!(
+        luma_lit - luma_sh > 0.15,
+        "sparse shadowed point_lights[31] must cast a clear shadow behind occluder (lit={luma_lit:.4}, shadowed={luma_sh:.4})"
+    );
+}

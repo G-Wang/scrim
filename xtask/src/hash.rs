@@ -581,6 +581,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::scrim_kit_cross_crate_hash".to_string(),
         case_m8_scrim_kit_cross_crate_hash(),
     );
+    cases.insert(
+        "m8::render_ir_point_lights_32_hash".to_string(),
+        case_m8_render_ir_point_lights_32_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -7726,6 +7730,100 @@ fn case_m8_scrim_kit_cross_crate_hash() -> u64 {
     h.finish()
 }
 
+/// M8.5: 32-light transient point-light capacity (`MAX_POINT_LIGHTS = 32`,
+/// `MAX_SHADOWED_POINT_LIGHTS = 4`) — exercises 9-light impact frame, full
+/// 32-light frame with sparse high-index shadowed lights (`0, 11, 23, 31`),
+/// JSON serde round-trip, `to_inspect_json`, `-0.0` canonicalization, order
+/// sensitivity, and boundary rejections (`33` lights / `5` shadowed lights).
+fn case_m8_render_ir_point_lights_32_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{Frame, MAX_POINT_LIGHTS, MAX_SHADOWED_POINT_LIGHTS, PointLight};
+
+    assert_eq!(MAX_POINT_LIGHTS, 32);
+    assert_eq!(MAX_SHADOWED_POINT_LIGHTS, 4);
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-point-lights-32-v1");
+
+    // 1. 9-light frame (8 steady + 1 transient impact flash) validates and hashes cleanly.
+    let mut nine = Frame::default();
+    for i in 0..9usize {
+        nine.point_lights.push(PointLight {
+            position: Vec3::new((i as f32) * 0.5, 1.0, if i == 8 { -0.0 } else { 0.25 }),
+            color: [0.9, 0.7, 0.4],
+            intensity: 1.5,
+            range: 2.5,
+            casts_shadow: i < 2,
+        });
+    }
+    let h_nine = nine.ir_hash().unwrap();
+    h.write_str(&h_nine);
+
+    // -0.0 canonicalization parity on position.
+    let mut nine_pos_zero = nine.clone();
+    nine_pos_zero.point_lights[8].position.z = 0.0;
+    assert_eq!(h_nine, nine_pos_zero.ir_hash().unwrap());
+
+    // 2. Full 32-light frame with 4 sparse shadowed lights spanning high indices.
+    let mut full = Frame::default();
+    for i in 0..MAX_POINT_LIGHTS {
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+        full.point_lights.push(PointLight {
+            position: Vec3::new(sign * (i as f32) * 0.375, 1.25, (i as f32) * 0.125),
+            color: [
+                0.25 + ((i % 4) as f32) * 0.2,
+                0.30 + (((i / 4) % 4) as f32) * 0.15,
+                0.90 - ((i % 3) as f32) * 0.2,
+            ],
+            intensity: if i == 17 {
+                0.0
+            } else {
+                1.0 + (i as f32) * 0.125
+            },
+            range: 1.5 + ((i % 5) as f32) * 0.75,
+            casts_shadow: matches!(i, 0 | 11 | 23 | 31),
+        });
+    }
+    let h_full = full.ir_hash().unwrap();
+    h.write_str(&h_full);
+
+    // JSON round-trip preserves exact ir_hash and inspect count.
+    let raw_json = serde_json::to_string(&full).unwrap();
+    let rt: Frame = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(rt.ir_hash().unwrap(), h_full);
+    let inspect = full.to_inspect_json(640, 360).unwrap();
+    assert_eq!(inspect["point_light_count"], 32);
+    h.write_str(&serde_json::to_string(&inspect).unwrap());
+
+    // Order sensitivity: swapping two lights changes ir_hash.
+    let mut swapped = full.clone();
+    swapped.point_lights.swap(7, 31);
+    let h_swapped = swapped.ir_hash().unwrap();
+    assert_ne!(h_swapped, h_full);
+    h.write_str(&h_swapped);
+
+    // Boundary rejections: 33 lights and 5 shadowed lights fail with E-RENDER.
+    let mut overflow = full.clone();
+    overflow.point_lights.push(PointLight {
+        position: Vec3::Y,
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: 2.0,
+        casts_shadow: false,
+    });
+    let err_overflow = overflow.validate().unwrap_err();
+    assert_eq!(err_overflow.code, "E-RENDER");
+    h.write_str(err_overflow.code);
+
+    let mut too_many_shadowed = full;
+    too_many_shadowed.point_lights[16].casts_shadow = true;
+    let err_shadowed = too_many_shadowed.validate().unwrap_err();
+    assert_eq!(err_shadowed.code, "E-RENDER");
+    h.write_str(err_shadowed.code);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8059,7 +8157,11 @@ mod tests {
             report.cases.get("m8::scrim_kit_cross_crate_hash"),
             Some(&0x9329_852b_42a6_b37e)
         );
-        assert_eq!(report.aggregate_hash, 0x7554_d6d1_dfb7_d41e);
+        assert_eq!(
+            report.cases.get("m8::render_ir_point_lights_32_hash"),
+            Some(&0xb973_7029_16bf_6ded)
+        );
+        assert_eq!(report.aggregate_hash, 0xddf1_8c01_3b62_2228);
     }
 
     #[test]
