@@ -4802,11 +4802,11 @@ mod tests {
             );
             assert!(required.max_bind_groups >= 4);
             assert!(required.max_uniform_buffers_per_shader_stage >= 3);
-            assert!(required.max_sampled_textures_per_shader_stage >= 10);
-            assert!(required.max_samplers_per_shader_stage >= 2);
-            assert!(required.max_vertex_buffers >= 1);
-            assert!(required.max_vertex_attributes >= 3);
-            assert!(required.max_inter_stage_shader_variables >= 4);
+            assert!(required.max_sampled_textures_per_shader_stage >= 11);
+            assert!(required.max_samplers_per_shader_stage >= 3);
+            assert!(required.max_vertex_buffers >= 3);
+            assert!(required.max_vertex_attributes >= 6);
+            assert!(required.max_inter_stage_shader_variables >= 6);
             assert_eq!(failures(&adapter), Vec::<&str>::new());
         }
         macro_rules! reject {
@@ -4823,6 +4823,280 @@ mod tests {
         reject!(max_storage_buffers_per_shader_stage, 0);
         reject!(max_storage_buffers_in_vertex_stage, 0);
         reject!(max_storage_buffers_in_fragment_stage, 0);
+    }
+
+    #[test]
+    fn all_wgsl_shaders_stay_within_downlevel_budget() {
+        use std::collections::BTreeSet;
+        use wgpu::naga::{
+            AddressSpace, ImageClass, ShaderStage, TypeInner,
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        struct StageUsage {
+            sampled_textures: u32,
+            storage_textures: u32,
+            samplers: u32,
+            ubos: u32,
+            storage_buffers: u32,
+        }
+
+        impl StageUsage {
+            fn max_with(self, other: Self) -> Self {
+                Self {
+                    sampled_textures: self.sampled_textures.max(other.sampled_textures),
+                    storage_textures: self.storage_textures.max(other.storage_textures),
+                    samplers: self.samplers.max(other.samplers),
+                    ubos: self.ubos.max(other.ubos),
+                    storage_buffers: self.storage_buffers.max(other.storage_buffers),
+                }
+            }
+        }
+
+        let downlevel = wgpu::Limits::downlevel_defaults();
+        let req = required_limits(&downlevel);
+
+        struct ShaderBudgetSpec {
+            name: &'static str,
+            src: &'static str,
+            groups: usize,
+            group_counts: [u32; 4],
+            vs: StageUsage,
+            fs: StageUsage,
+        }
+
+        // Exact live binding ledger across all 6 WGSL modules (Stewardship Rule 2).
+        // Update intentionally alongside docs/DESIGN.md & required_limits when refactoring passes.
+        let shaders: &[ShaderBudgetSpec] = &[
+            ShaderBudgetSpec {
+                name: "shader.wgsl",
+                src: include_str!("shader.wgsl"),
+                groups: 4,
+                group_counts: [2, 8, 8, 1],
+                vs: StageUsage {
+                    sampled_textures: 0,
+                    storage_textures: 0,
+                    samplers: 0,
+                    ubos: 2,
+                    storage_buffers: 1,
+                },
+                fs: StageUsage {
+                    sampled_textures: 11,
+                    storage_textures: 0,
+                    samplers: 3,
+                    ubos: 3,
+                    storage_buffers: 1,
+                },
+            },
+            ShaderBudgetSpec {
+                name: "post_fx.wgsl",
+                src: include_str!("post_fx.wgsl"),
+                groups: 2,
+                group_counts: [6, 2, 0, 0],
+                vs: StageUsage::default(),
+                fs: StageUsage {
+                    sampled_textures: 5,
+                    storage_textures: 0,
+                    samplers: 2,
+                    ubos: 1,
+                    storage_buffers: 0,
+                },
+            },
+            ShaderBudgetSpec {
+                name: "shadow_mask.wgsl",
+                src: include_str!("shadow_mask.wgsl"),
+                groups: 3,
+                group_counts: [2, 2, 1, 0],
+                vs: StageUsage {
+                    sampled_textures: 0,
+                    storage_textures: 0,
+                    samplers: 0,
+                    ubos: 2,
+                    storage_buffers: 1,
+                },
+                fs: StageUsage {
+                    sampled_textures: 1,
+                    storage_textures: 0,
+                    samplers: 1,
+                    ubos: 0,
+                    storage_buffers: 1,
+                },
+            },
+            ShaderBudgetSpec {
+                name: "shadow_skin.wgsl",
+                src: include_str!("shadow_skin.wgsl"),
+                groups: 2,
+                group_counts: [2, 1, 0, 0],
+                vs: StageUsage {
+                    sampled_textures: 0,
+                    storage_textures: 0,
+                    samplers: 0,
+                    ubos: 2,
+                    storage_buffers: 1,
+                },
+                fs: StageUsage::default(),
+            },
+            ShaderBudgetSpec {
+                name: "planar_blur.wgsl",
+                src: include_str!("planar_blur.wgsl"),
+                groups: 1,
+                group_counts: [2, 0, 0, 0],
+                vs: StageUsage::default(),
+                fs: StageUsage {
+                    sampled_textures: 1,
+                    storage_textures: 0,
+                    samplers: 1,
+                    ubos: 0,
+                    storage_buffers: 0,
+                },
+            },
+            ShaderBudgetSpec {
+                name: "highlight.wgsl",
+                src: include_str!("highlight.wgsl"),
+                groups: 1,
+                group_counts: [3, 0, 0, 0],
+                vs: StageUsage::default(),
+                fs: StageUsage {
+                    sampled_textures: 2,
+                    storage_textures: 0,
+                    samplers: 0,
+                    ubos: 1,
+                    storage_buffers: 0,
+                },
+            },
+        ];
+
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+        for spec in shaders {
+            let name = spec.name;
+            let src = spec.src;
+            let expected_groups = spec.groups;
+            let expected_group_counts = spec.group_counts;
+            let expected_vs = spec.vs;
+            let expected_fs = spec.fs;
+            let module = wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}: WGSL parse failed: {}", e.emit_to_string(src)));
+            let info = validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: Naga validation failed: {e:?}"));
+
+            let mut groups = BTreeSet::new();
+            let mut slots = BTreeSet::new();
+            let mut group_counts = [0u32; 4];
+            let gctx = module.to_ctx();
+
+            for (_, gv) in module.global_variables.iter() {
+                let Some(rb) = gv.binding else {
+                    continue;
+                };
+                assert!(
+                    rb.group < 4,
+                    "{name}: @group({}) exceeds 4 WebGPU bind groups",
+                    rb.group
+                );
+                assert!(
+                    slots.insert((rb.group, rb.binding)),
+                    "{name}: duplicate @group({}) @binding({})",
+                    rb.group,
+                    rb.binding
+                );
+                groups.insert(rb.group);
+                group_counts[rb.group as usize] += 1;
+
+                if matches!(gv.space, AddressSpace::Uniform) {
+                    let ubo_bytes = u64::from(module.types[gv.ty].inner.size(gctx));
+                    assert!(
+                        ubo_bytes <= downlevel.max_uniform_buffer_binding_size
+                            && ubo_bytes <= req.max_uniform_buffer_binding_size,
+                        "{name}: UBO @group({}) @binding({}) is {ubo_bytes} bytes (> 16 KiB downlevel cap)",
+                        rb.group,
+                        rb.binding
+                    );
+                }
+            }
+
+            let mut max_vs = StageUsage::default();
+            let mut max_fs = StageUsage::default();
+            for (ep_idx, ep) in module.entry_points.iter().enumerate() {
+                let ep_info = info.get_entry_point(ep_idx);
+                let mut usage = StageUsage::default();
+                for (handle, gv) in module.global_variables.iter() {
+                    if gv.binding.is_none() || ep_info[handle].is_empty() {
+                        continue;
+                    }
+                    match gv.space {
+                        AddressSpace::Uniform => usage.ubos += 1,
+                        AddressSpace::Storage { .. } => usage.storage_buffers += 1,
+                        AddressSpace::Handle => match module.types[gv.ty].inner {
+                            TypeInner::Image {
+                                class: ImageClass::Storage { .. },
+                                ..
+                            } => usage.storage_textures += 1,
+                            TypeInner::Image { .. } => usage.sampled_textures += 1,
+                            TypeInner::Sampler { .. } => usage.samplers += 1,
+                            ref other => {
+                                panic!("{name}: unexpected handle binding type {other:?}")
+                            }
+                        },
+                        other => panic!("{name}: unexpected binding address space {other:?}"),
+                    }
+                }
+                match ep.stage {
+                    ShaderStage::Vertex => max_vs = max_vs.max_with(usage),
+                    ShaderStage::Fragment => max_fs = max_fs.max_with(usage),
+                    other => panic!("{name}: unexpected shader stage {other:?}"),
+                }
+            }
+
+            assert_eq!(groups.len(), expected_groups, "{name}: bind group count");
+            assert_eq!(
+                group_counts, expected_group_counts,
+                "{name}: per-group counts"
+            );
+            assert_eq!(max_vs, expected_vs, "{name}: vertex stage usage");
+            assert_eq!(max_fs, expected_fs, "{name}: fragment stage usage");
+
+            for (label, lim) in [
+                ("downlevel_defaults", &downlevel),
+                ("required_limits", &req),
+            ] {
+                assert!(
+                    groups.len() as u32 <= lim.max_bind_groups,
+                    "{name} vs {label}"
+                );
+                assert!(
+                    max_vs.sampled_textures <= lim.max_sampled_textures_per_shader_stage
+                        && max_fs.sampled_textures <= lim.max_sampled_textures_per_shader_stage,
+                    "{name}: sampled_textures vs {label}"
+                );
+                assert!(
+                    max_vs.samplers <= lim.max_samplers_per_shader_stage
+                        && max_fs.samplers <= lim.max_samplers_per_shader_stage,
+                    "{name}: samplers vs {label}"
+                );
+                assert!(
+                    max_vs.ubos <= lim.max_uniform_buffers_per_shader_stage
+                        && max_fs.ubos <= lim.max_uniform_buffers_per_shader_stage,
+                    "{name}: ubos vs {label}"
+                );
+                assert!(
+                    max_vs.storage_buffers <= lim.max_storage_buffers_per_shader_stage
+                        && max_vs.storage_buffers <= lim.max_storage_buffers_in_vertex_stage
+                        && max_fs.storage_buffers <= lim.max_storage_buffers_per_shader_stage
+                        && max_fs.storage_buffers <= lim.max_storage_buffers_in_fragment_stage,
+                    "{name}: storage_buffers vs {label}"
+                );
+                assert!(
+                    max_vs.storage_textures <= lim.max_storage_textures_per_shader_stage
+                        && max_vs.storage_textures <= lim.max_storage_textures_in_vertex_stage
+                        && max_fs.storage_textures <= lim.max_storage_textures_per_shader_stage
+                        && max_fs.storage_textures <= lim.max_storage_textures_in_fragment_stage,
+                    "{name}: storage_textures vs {label}"
+                );
+            }
+        }
     }
 
     #[test]
