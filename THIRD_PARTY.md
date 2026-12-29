@@ -163,12 +163,16 @@ a PR is merged.
   (H. W. Kuhn, 1960); and Voronoi point-to-triangle projection (C. Ericson, *Real-Time Collision
   Detection*, 2004, §5.1.5). Zero third-party code was copied.
 
-- **glTF 2.0 / GLB Container, Accessor Decoding, Appendix C Cubic Splines & RFC 4648 Base64** (`crates/scrim-gltf/src/`):
+- **glTF 2.0 / GLB Container, Accessor Decoding, Appendix C Cubic Splines, RFC 4648 Base64 & ITU-T T.81 JPEG Decoding** (`crates/scrim-gltf/src/`):
   Clean-room `#![forbid(unsafe_code)]`, `wasm32`-clean Rust implementation built directly from the
   published Khronos glTF 2.0 Specification (v2.0.1, §3.6.2, §3.11, §4.4, and Appendix C cubic
   Hermite spline equations, <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html>),
-  RFC 4648 Section 4 strict Base64 decoding, and Shepperd's 1978 matrix-to-quaternion extraction.
-  Zero third-party glTF parser code was copied.
+  RFC 4648 Section 4 strict Base64 decoding, Shepperd's 1978 matrix-to-quaternion extraction,
+  and (under the opt-in `jpeg` feature) pure-scalar integer ITU-T Recommendation T.81 / ISO/IEC
+  10918-1 (1992) Huffman, Baseline/Extended Sequential (`SOF0`/`SOF1`), Progressive (`SOF2`), and
+  8×8 separable fixed-point IDCT decoding with ITU-R BT.601 / ITU-T T.871 JFIF full-range YCbCr
+  conversion and centered 3:1/1:3 triangle chroma upsampling. Zero third-party glTF or JPEG parser
+  code was copied.
 
 - **Per-Frame Active-Path Rendering Telemetry & 8-Connected `largest_diff_region` Metric** (`crates/scrim-render/src/renderer.rs`, `crates/scrim-render/src/image.rs`, `crates/scrim-render/src/cli.rs`):
   Clean-room pure-Rust design concepts adapted from `georgevibing/raysynapse`

@@ -7,6 +7,10 @@
 //!   `scrim_render_ir::compress_best_four`), PBR `scrim_render_ir::Material`s, and
 //!   bounded PNG `scrim_render_ir::TextureData` via CPU-only `scrim-render-ir`
 //!   (re-exported identically from `scrim-render`, with zero GPU/window deps).
+//! - `jpeg` (opt-in, implies `render`): adds clean-room, pure-scalar integer ITU-T T.81
+//!   `image/jpeg` decoding (8-bit Baseline `SOF0`, Extended Sequential `SOF1`, and
+//!   Progressive `SOF2`; 1-channel Grayscale and 3-channel YCbCr/Adobe RGB) with pre-allocation
+//!   dimension/byte bounds and bit-exact `x86_64 == arm64 == wasm32` determinism.
 //! - `anim` (enabled by default): imports topologically sorted `scrim_anim::Skeleton`s
 //!   preserving validated glTF `inverseBindMatrices` and converts `LINEAR`, `STEP`, and
 //!   `CUBICSPLINE` animation channels into deterministic `scrim_anim::AnimClip`s.
@@ -29,6 +33,8 @@ mod anim;
 mod container;
 #[cfg(feature = "render")]
 mod geometry;
+#[cfg(feature = "jpeg")]
+mod jpeg;
 mod node_dag;
 mod quantization;
 mod schema;
@@ -73,7 +79,7 @@ pub const MAX_ANIMATIONS: usize = 256;
 pub const MAX_KEYFRAMES: usize = 8_192;
 /// Maximum textures / images per glTF asset (matches `scrim-render`).
 pub const MAX_TEXTURES: usize = 256;
-/// Maximum width or height of any decoded PNG image (matches `scrim-render`).
+/// Maximum width or height of any decoded image (PNG, or JPEG with the `jpeg` feature; matches `scrim-render`).
 pub const MAX_IMAGE_DIM: u32 = 4_096;
 /// Maximum total decompressed RGBA8 image bytes (64 MiB).
 pub const MAX_DECOMPRESSED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -106,7 +112,7 @@ pub struct GltfImportConfig {
     pub cubic_resample_hz: f32,
     /// When `false` (default), rejects materials referencing `texCoord != 0` with `E-ASSET`.
     pub allow_nonzero_texcoord: bool,
-    /// Maximum decoded PNG dimension (`1..=MAX_IMAGE_DIM`).
+    /// Maximum decoded image dimension (`1..=MAX_IMAGE_DIM`).
     pub max_image_dim: u32,
 }
 

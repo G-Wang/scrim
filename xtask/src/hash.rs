@@ -573,6 +573,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::prepared_skin_validation_hash".to_string(),
         case_m8_prepared_skin_validation_hash(),
     );
+    cases.insert(
+        "m8::gltf_jpeg_importer_hash".to_string(),
+        case_m8_gltf_jpeg_importer_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -7139,6 +7143,227 @@ fn case_m8_prepared_skin_validation_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises opt-in `scrim-gltf/jpeg` clean-room pure-scalar integer ITU-T T.81 JPEG decoding
+/// across Baseline 4:4:4 RGB, Progressive 4:2:0 odd-dimension (`17x11`) RGB, and Baseline
+/// Grayscale fixtures mapped to both `TextureColorSpace::Srgb` (`baseColorTexture`) and
+/// `TextureColorSpace::Linear` (`metallicRoughnessTexture` / `normalTexture`), hashing all
+/// decoded RGBA8 bytes and `Frame::ir_hash()` to guarantee bit-exact `x86_64 == arm64` parity.
+fn case_m8_gltf_jpeg_importer_hash() -> u64 {
+    use scrim_gltf::{GltfImportConfig, load_glb_bytes};
+    use scrim_render::{Frame, Instance, Primitive, TextureColorSpace};
+
+    const RGB_4X4_HEX: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504",
+        "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb0043010202",
+        "02020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080004000403011100021101031101ffc4001f0000010501010101010100",
+        "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221",
+        "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a",
+        "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899",
+        "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1",
+        "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100",
+        "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015",
+        "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869",
+        "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4",
+        "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f2",
+        "7f007ecf9f0c2d7c310430e87851d06e1e83dab9389b8e788f29cde786c355b416cb5ff3feb6564925f13c359ee65532",
+        "884a53d4ffd9",
+    );
+    const PROG_420_17X11_HEX: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07",
+        "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304",
+        "0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414",
+        "1414141414141414141414141414ffc2001108000b001103012200021101031101ffc400160001010100000000000000",
+        "000000000000040500ffc400160101010100000000000000000000000000050203ffda000c0301000210031000000154",
+        "f989d2ef67e01cffc4001b10000203000300000000000000000000000405000203011415ffda00080101000105020520",
+        "a0df525558ff004d6456365cd128d94eae53ffc4001e1100010304030000000000000000000000010304210002119114",
+        "3262ffda0008010301013f0170d824ddba2a2971c926303aee26b82d3d6ebfffc4002011000102050500000000000000",
+        "00000000010211000312216114153153a2ffda0008010201013f0129d44f2898b343061850a9f0a6196e2e9b46f92fa3",
+        "d18fffc400201000020202010501000000000000000000010200031112322333415192d2ffda0008010100063f0255be",
+        "eaaa62338b1c2997f5cd96d675d5509db1ebc4ecdff2bfa88fa0d8ce027013ffc4001b10010100030003000000000000",
+        "000000000111001041215161ffda0008010100013f21924e241ee2e4f500d13c51cec636374e9c5d0705f09aff00ffda",
+        "000c0301000200030000001073dfffc400191101010100030000000000000000000000011131004161ffda0008010301",
+        "013f10aaa61d3048895d6983b9e7c7ffc4001a1101010002030000000000000000000000011121610031f0ffda000801",
+        "0201013f10ef368219005b1c0d0d42cad4f1ae7fffc4001c100100030002030000000000000000000001112131005110",
+        "41f1ffda0008010100013f101dbc2b2680128a24f63d55087bd97a28a20d89257c4066796bd840acce4041e3593cf8dc",
+        "ffd9",
+    );
+    const GRAY_4X4_HEX: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504",
+        "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affc0000b080004",
+        "000401011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b51000020103",
+        "03020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f024336272",
+        "82090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475",
+        "767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9",
+        "cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f23f807fb2bfc18f",
+        "f856763ff14d7aff0010f41ed5ffd9",
+    );
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
+                let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
+                (hi << 4) | lo
+            })
+            .collect()
+    }
+
+    fn pad4(v: &mut Vec<u8>) {
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    }
+
+    fn pack_glb(doc: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(0x20);
+        }
+        let mut bin_padded = bin.to_vec();
+        pad4(&mut bin_padded);
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded.len();
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total_len as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&bin_padded);
+        out
+    }
+
+    let img_rgb = decode_hex(RGB_4X4_HEX);
+    let img_prog = decode_hex(PROG_420_17X11_HEX);
+    let img_gray = decode_hex(GRAY_4X4_HEX);
+    let mut tri_pos = Vec::new();
+    for x in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        tri_pos.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut tri_uv = Vec::new();
+    for u in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+        tri_uv.extend_from_slice(&u.to_le_bytes());
+    }
+
+    let mut bin = Vec::new();
+    let mut append = |bytes: &[u8]| -> (usize, usize) {
+        pad4(&mut bin);
+        let off = bin.len();
+        bin.extend_from_slice(bytes);
+        (off, bytes.len())
+    };
+    let (i0_off, i0_len) = append(&img_rgb);
+    let (i1_off, i1_len) = append(&img_prog);
+    let (i2_off, i2_len) = append(&img_gray);
+    let (p_off, p_len) = append(&tri_pos);
+    let (u_off, u_len) = append(&tri_uv);
+
+    let doc = json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": i0_off, "byteLength": i0_len },
+            { "buffer": 0, "byteOffset": i1_off, "byteLength": i1_len },
+            { "buffer": 0, "byteOffset": i2_off, "byteLength": i2_len },
+            { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+            { "buffer": 0, "byteOffset": u_off, "byteLength": u_len }
+        ],
+        "accessors": [
+            { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC2" }
+        ],
+        "images": [
+            { "bufferView": 0, "mimeType": "image/jpeg" },
+            { "bufferView": 1, "mimeType": "image/jpeg" },
+            { "bufferView": 2, "mimeType": "image/jpeg" }
+        ],
+        "textures": [
+            { "source": 0 },
+            { "source": 1 },
+            { "source": 2 }
+        ],
+        "materials": [{
+            "name": "jpeg_pbr",
+            "alphaMode": "OPAQUE",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": { "index": 1 },
+                "metallicRoughnessTexture": { "index": 2 }
+            },
+            "normalTexture": { "index": 0, "scale": 1.0 },
+            "emissiveFactor": [0.2, 0.2, 0.2],
+            "emissiveTexture": { "index": 0 }
+        }],
+        "meshes": [{
+            "name": "jpeg_tri",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                "material": 0
+            }]
+        }]
+    });
+
+    let glb = pack_glb(&doc, &bin);
+    let asset = load_glb_bytes(&glb, &GltfImportConfig::default()).expect("import JPEG GLB");
+    assert_eq!(asset.textures.len(), 4);
+
+    let mat = &asset.materials[0];
+    assert_eq!(
+        asset.textures[&mat.base_color_texture.unwrap()].color_space(),
+        TextureColorSpace::Srgb
+    );
+    assert_eq!(
+        asset.textures[&mat.emissive_texture.unwrap()].color_space(),
+        TextureColorSpace::Srgb
+    );
+    assert_eq!(
+        asset.textures[&mat.metallic_roughness_texture.unwrap()].color_space(),
+        TextureColorSpace::Linear
+    );
+    assert_eq!(
+        asset.textures[&mat.normal_texture.unwrap()].color_space(),
+        TextureColorSpace::Linear
+    );
+
+    let mut h = Fnv1a64::new();
+    h.write_u64(asset.textures.len() as u64);
+    for (&key, tex) in &asset.textures {
+        h.write_u64(key);
+        h.write_u32(tex.width());
+        h.write_u32(tex.height());
+        h.write_u8(match tex.color_space() {
+            TextureColorSpace::Srgb => 1,
+            TextureColorSpace::Linear => 2,
+        });
+        h.write_bytes(tex.rgba());
+    }
+
+    let mut frame = Frame {
+        textures: asset.textures.clone(),
+        ..Frame::default()
+    };
+    let prim = &asset.primitives[0];
+    frame
+        .custom_meshes
+        .insert(prim.name.clone(), prim.mesh.clone());
+    frame.instances.push(Instance::new(
+        1,
+        prim.name.clone(),
+        Primitive::Custom(prim.name.clone()),
+        Vec3::ZERO,
+        prim.material,
+    ));
+    frame.validate().unwrap();
+    h.write_str(&frame.ir_hash().unwrap());
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -7464,7 +7689,11 @@ mod tests {
             report.cases.get("m8::prepared_skin_validation_hash"),
             Some(&0xea11_0206_3034_33c1)
         );
-        assert_eq!(report.aggregate_hash, 0x8758_55c3_30c6_8c10);
+        assert_eq!(
+            report.cases.get("m8::gltf_jpeg_importer_hash"),
+            Some(&0x5040_2537_9c10_6a19)
+        );
+        assert_eq!(report.aggregate_hash, 0xf507_aca7_f7f3_d5b4);
     }
 
     #[test]

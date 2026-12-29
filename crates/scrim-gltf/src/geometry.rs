@@ -27,21 +27,65 @@ const MODE_TRIANGLES: u32 = 4;
 const MAX_UV_MAGNITUDE: f32 = 1_048_576.0;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageFormat {
+    Png,
+    #[cfg(feature = "jpeg")]
+    Jpeg,
+}
+
+#[inline]
+fn has_png_signature(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len() && bytes[..8] == PNG_SIGNATURE
+}
+
+#[inline]
+fn has_jpeg_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+}
+
+fn parse_declared_image_mime(mime: &str, context: &str) -> Result<ImageFormat, Error> {
+    match mime {
+        "image/png" => Ok(ImageFormat::Png),
+        "image/jpeg" => {
+            #[cfg(feature = "jpeg")]
+            {
+                Ok(ImageFormat::Jpeg)
+            }
+            #[cfg(not(feature = "jpeg"))]
+            {
+                Err(asset_err(format!(
+                    "{context} `image/jpeg` requires enabling the opt-in `scrim-gltf/jpeg` Cargo feature"
+                )))
+            }
+        }
+        other => {
+            #[cfg(feature = "jpeg")]
+            let supported = "`image/png` and `image/jpeg`";
+            #[cfg(not(feature = "jpeg"))]
+            let supported = "`image/png` (enable the `jpeg` feature for `image/jpeg`)";
+            Err(asset_err(format!(
+                "{context} `{other}` is unsupported (supported: {supported})"
+            )))
+        }
+    }
+}
+
 #[inline]
 fn c0(x: f32) -> f32 {
     canonical_f32(x)
 }
 
 /// Decodes raw PNG bytes into tightly-packed RGBA8 pixels with strict dimension and
-/// decompression-bomb byte bounds. Rejects non-PNG formats (JPEG/WebP/KTX2) cleanly.
+/// decompression-bomb byte bounds.
 fn decode_png_rgba8(
     bytes: &[u8],
     max_dim: u32,
     max_decompressed_bytes: usize,
 ) -> Result<(u32, u32, Vec<u8>), Error> {
-    if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
+    if !has_png_signature(bytes) {
         return Err(asset_err(
-            "unsupported image payload (only `image/png` with valid PNG signature is supported)",
+            "invalid PNG payload (expected 8-byte PNG signature)",
         ));
     }
     let limits = png::Limits {
@@ -144,6 +188,64 @@ fn decode_png_rgba8(
     Ok((width, height, rgba))
 }
 
+fn decode_image_rgba8(
+    image_index: usize,
+    declared_format: Option<ImageFormat>,
+    bytes: &[u8],
+    max_dim: u32,
+    max_decompressed_bytes: usize,
+) -> Result<(u32, u32, Vec<u8>), Error> {
+    let format = match declared_format {
+        Some(ImageFormat::Png) => {
+            if !has_png_signature(bytes) {
+                return Err(asset_err(format!(
+                    "glTF image[{image_index}] declared `image/png` but payload does not start with PNG signature"
+                )));
+            }
+            ImageFormat::Png
+        }
+        #[cfg(feature = "jpeg")]
+        Some(ImageFormat::Jpeg) => {
+            if !crate::jpeg::has_jpeg_signature(bytes) {
+                return Err(asset_err(format!(
+                    "glTF image[{image_index}] declared `image/jpeg` but payload does not start with JPEG signature (`FF D8 FF`)"
+                )));
+            }
+            ImageFormat::Jpeg
+        }
+        None => {
+            if has_png_signature(bytes) {
+                ImageFormat::Png
+            } else if has_jpeg_magic(bytes) {
+                #[cfg(feature = "jpeg")]
+                {
+                    ImageFormat::Jpeg
+                }
+                #[cfg(not(feature = "jpeg"))]
+                {
+                    return Err(asset_err(format!(
+                        "glTF image[{image_index}] contains a JPEG payload (`FF D8 FF`), which requires enabling the opt-in `scrim-gltf/jpeg` Cargo feature"
+                    )));
+                }
+            } else {
+                #[cfg(feature = "jpeg")]
+                let supported = "PNG or JPEG";
+                #[cfg(not(feature = "jpeg"))]
+                let supported = "PNG (enable the `jpeg` feature for JPEG)";
+                return Err(asset_err(format!(
+                    "glTF image[{image_index}] has unsupported image payload signature (supported: {supported})"
+                )));
+            }
+        }
+    };
+
+    match format {
+        ImageFormat::Png => decode_png_rgba8(bytes, max_dim, max_decompressed_bytes),
+        #[cfg(feature = "jpeg")]
+        ImageFormat::Jpeg => crate::jpeg::decode_jpeg_rgba8(bytes, max_dim, max_decompressed_bytes),
+    }
+}
+
 struct DecodedImage {
     width: u32,
     height: u32,
@@ -162,13 +264,13 @@ fn decode_all_images(
     let mut total_uri_image_bytes = 0u64;
 
     for (ii, img) in doc.images.iter().enumerate() {
-        if let Some(ref mime) = img.mime_type
-            && mime != "image/png"
-        {
-            return Err(asset_err(format!(
-                "glTF image[{ii}] mimeType `{mime}` is unsupported (only `image/png` is supported)"
-            )));
-        }
+        let mut declared_format = match img.mime_type.as_deref() {
+            Some(mime) => Some(parse_declared_image_mime(
+                mime,
+                &format!("glTF image[{ii}] mimeType"),
+            )?),
+            None => None,
+        };
 
         let raw_bytes: Vec<u8> = match (img.buffer_view, img.uri.as_deref()) {
             (Some(bv_idx), None) => {
@@ -207,10 +309,19 @@ fn decode_all_images(
                         config.max_bytes
                     )));
                 }
-                if !meta.is_empty() && meta != "image/png" {
-                    return Err(asset_err(format!(
-                        "glTF image[{ii}] data URI media type `{meta}` is unsupported (only `image/png` is supported)"
-                    )));
+                if !meta.is_empty() {
+                    let uri_format = parse_declared_image_mime(
+                        &meta,
+                        &format!("glTF image[{ii}] data URI media type"),
+                    )?;
+                    if let Some(prev) = declared_format
+                        && prev != uri_format
+                    {
+                        return Err(asset_err(format!(
+                            "glTF image[{ii}] mimeType disagrees with data URI media type `{meta}`"
+                        )));
+                    }
+                    declared_format = Some(uri_format);
                 }
                 bytes
             }
@@ -251,8 +362,13 @@ fn decode_all_images(
                 "total decoded texture bytes exceeds MAX_DECOMPRESSED_IMAGE_BYTES={MAX_DECOMPRESSED_IMAGE_BYTES}"
             )));
         }
-        let (width, height, rgba) =
-            decode_png_rgba8(&raw_bytes, config.max_image_dim, remaining_decompressed)?;
+        let (width, height, rgba) = decode_image_rgba8(
+            ii,
+            declared_format,
+            &raw_bytes,
+            config.max_image_dim,
+            remaining_decompressed,
+        )?;
         total_decoded_bytes = total_decoded_bytes
             .checked_add(rgba.len())
             .ok_or_else(|| asset_err("decoded texture memory overflow"))?;
@@ -868,4 +984,75 @@ pub(crate) fn build_geometry_and_materials(
     }
 
     Ok((materials_out, textures_out, primitives_out))
+}
+
+#[cfg(all(test, not(feature = "jpeg")))]
+mod png_only_tests {
+    use std::collections::BTreeMap;
+
+    use crate::{GltfImportConfig, load_gltf_bytes};
+
+    // Valid 4x4 grayscale baseline JPEG (SOF0, 351 bytes).
+    const VALID_TINY_GRAY_JPEG_HEX: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504",
+        "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affc0000b080004",
+        "000401011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b51000020103",
+        "03020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f024336272",
+        "82090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475",
+        "767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9",
+        "cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f23f807fb2bfc18f",
+        "f856763ff14d7aff0010f41ed5ffd9",
+    );
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
+                let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
+                (hi << 4) | lo
+            })
+            .collect()
+    }
+
+    #[test]
+    fn png_only_build_rejects_valid_jpeg_with_feature_hint() {
+        let jpg = decode_hex(VALID_TINY_GRAY_JPEG_HEX);
+        let cfg = GltfImportConfig::default();
+
+        // 1. Declared mimeType `image/jpeg` via external URI.
+        let mut ext = BTreeMap::new();
+        ext.insert("albedo.jpg".to_string(), jpg.clone());
+        let doc_mime = br#"{"asset":{"version":"2.0"},"images":[{"uri":"albedo.jpg","mimeType":"image/jpeg"}]}"#;
+        let err_mime = load_gltf_bytes(doc_mime, &ext, &cfg).unwrap_err();
+        assert_eq!(err_mime.code, "E-ASSET");
+        assert!(
+            err_mime.message.contains("scrim-gltf/jpeg"),
+            "unexpected message: {}",
+            err_mime.message
+        );
+
+        // 2. Omitted mimeType with raw JPEG payload magic (`FF D8 FF`).
+        let doc_magic = br#"{"asset":{"version":"2.0"},"images":[{"uri":"albedo.jpg"}]}"#;
+        let err_magic = load_gltf_bytes(doc_magic, &ext, &cfg).unwrap_err();
+        assert_eq!(err_magic.code, "E-ASSET");
+        assert!(
+            err_magic.message.contains("scrim-gltf/jpeg"),
+            "unexpected message: {}",
+            err_magic.message
+        );
+
+        // 3. `data:image/jpeg;base64,...` URI.
+        let doc_data =
+            br#"{"asset":{"version":"2.0"},"images":[{"uri":"data:image/jpeg;base64,/9j/"}]}"#;
+        let err_data = load_gltf_bytes(doc_data, &BTreeMap::new(), &cfg).unwrap_err();
+        assert_eq!(err_data.code, "E-ASSET");
+        assert!(
+            err_data.message.contains("scrim-gltf/jpeg"),
+            "unexpected message: {}",
+            err_data.message
+        );
+    }
 }

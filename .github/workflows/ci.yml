@@ -55,6 +55,18 @@ jobs:
           cargo test -p scrim-render --no-default-features --features cli --locked
           cargo clippy -p scrim-render --no-default-features --features gpu --all-targets --locked -- -D warnings
           cargo test -p scrim-render --no-default-features --features gpu --locked
+      - name: Verify scrim-gltf optional feature combinations (PNG-only, jpeg, wasm32)
+        run: |
+          cargo clippy -p scrim-gltf --no-default-features --all-targets --locked -- -D warnings
+          cargo doc -p scrim-gltf --no-default-features --no-deps --locked
+          cargo test -p scrim-gltf --no-default-features --locked
+          cargo clippy -p scrim-gltf --no-default-features --features render --all-targets --locked -- -D warnings
+          cargo test -p scrim-gltf --no-default-features --features render --locked
+          cargo clippy -p scrim-gltf --all-targets --locked -- -D warnings
+          cargo test -p scrim-gltf --locked
+          cargo clippy -p scrim-gltf --features jpeg --all-targets --locked -- -D warnings
+          cargo clippy -p scrim-gltf --features jpeg --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo test -p scrim-gltf --features jpeg --locked
       - name: Run offline helper script unit tests
         run: python3 -B -m unittest discover -s scripts -p "test_*.py" -v
 

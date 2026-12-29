@@ -386,6 +386,37 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
         &[(doc_env_key, doc_env_val.as_str())],
     )?;
     run_cargo(&root, &["test", "--workspace", "--locked"])?;
+    // Because `xtask` enables `scrim-gltf/jpeg` for golden hash parity, workspace feature
+    // unification turns `jpeg` on during `--workspace` runs; verify PNG-only `scrim-gltf`
+    // explicitly so `#[cfg(not(feature = "jpeg"))]` code and tests never regress silently.
+    run_cargo(
+        &root,
+        &[
+            "clippy",
+            "-p",
+            "scrim-gltf",
+            "--no-default-features",
+            "--features",
+            "render",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_cargo(
+        &root,
+        &[
+            "test",
+            "-p",
+            "scrim-gltf",
+            "--no-default-features",
+            "--features",
+            "render",
+            "--locked",
+        ],
+    )?;
 
     let first = hash::run_suite()?;
     let second = hash::run_suite()?;
