@@ -605,6 +605,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_socket_pivot_ik_hash".to_string(),
         case_m8_anim_socket_pivot_ik_hash(),
     );
+    cases.insert(
+        "m8::render_ir_loft_concave_cap_hash".to_string(),
+        case_m8_render_ir_loft_concave_cap_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1782,6 +1786,7 @@ fn case_render_loft() -> u64 {
                 cap_end: true,
                 v_mode,
                 flip_winding: v_mode == LoftVMode::Uniform,
+                ..Default::default()
             },
         )
         .expect("loft");
@@ -8537,6 +8542,130 @@ fn case_m8_anim_socket_pivot_ik_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_render_ir_loft_concave_cap_hash() -> u64 {
+    use scrim_render::{
+        LoftCapMode, LoftOptions, LoftSection, LoftVMode, build_loft, build_loft_with_provenance,
+    };
+
+    let mut h = Fnv1a64::new();
+    let hash_mesh = |h: &mut Fnv1a64, mesh: &scrim_render::MeshData| {
+        h.write_u64(mesh.vertices.len() as u64);
+        for v in &mesh.vertices {
+            for x in v.position.into_iter().chain(v.normal).chain(v.uv) {
+                h.write_f32(x);
+            }
+        }
+        h.write_u64(mesh.indices.len() as u64);
+        for &i in &mesh.indices {
+            h.write_u32(i);
+        }
+    };
+
+    // 1. Issue #153 U-channel (both caps, Uniform & ArcLength, normal & flipped winding, provenance).
+    let u_lo = [
+        (0., 0.),
+        (3., 0.),
+        (3., 3.),
+        (2., 3.),
+        (2., 1.),
+        (1., 1.),
+        (1., 3.),
+        (0., 3.),
+    ]
+    .map(|(x, z)| Vec3::new(x, 0., -z));
+    let u_hi = u_lo.map(|v| v + Vec3::Y);
+    let u_sections = [
+        LoftSection {
+            positions: &u_lo,
+            hard_edge: false,
+        },
+        LoftSection {
+            positions: &u_hi,
+            hard_edge: false,
+        },
+    ];
+    for (v_mode, flip_winding) in [(LoftVMode::Uniform, false), (LoftVMode::ArcLength, true)] {
+        let opts = LoftOptions {
+            cap_start: true,
+            cap_end: true,
+            flip_winding,
+            v_mode,
+            cap_mode: LoftCapMode::EarClip,
+        };
+        let (mesh, prov) = build_loft_with_provenance(&u_sections, opts).expect("u-channel loft");
+        assert_eq!(mesh.vertices.len(), prov.vertices.len());
+        assert_eq!(mesh.indices.len(), 48 + 36);
+        hash_mesh(&mut h, &mesh);
+        for src in &prov.vertices {
+            h.write_u32(src.section);
+            h.write_u32(src.spoke.unwrap_or(u32::MAX));
+            h.write_u8(u8::from(src.seam_copy));
+            h.write_u8(src.role as u8);
+        }
+    }
+
+    // 2. Concave chevron with vertex 0 at centroid + 12-point star.
+    let chev_lo = [(0., 0.), (2., -1.), (0., 2.), (-2., -1.)].map(|(x, z)| Vec3::new(x, 0., -z));
+    let chev_hi = chev_lo.map(|v| v + Vec3::Y);
+    let chev_mesh = build_loft(
+        &[
+            LoftSection {
+                positions: &chev_lo,
+                hard_edge: false,
+            },
+            LoftSection {
+                positions: &chev_hi,
+                hard_edge: false,
+            },
+        ],
+        LoftOptions {
+            cap_start: true,
+            cap_end: true,
+            cap_mode: LoftCapMode::EarClip,
+            ..Default::default()
+        },
+    )
+    .expect("chevron loft");
+    hash_mesh(&mut h, &chev_mesh);
+
+    let star_lo: Vec<Vec3> = (0..12)
+        .map(|k| {
+            let r = if k % 2 == 0 { 2.0_f32 } else { 0.45_f32 };
+            let (s, c) = dmath::sin_cos(k as f32 * std::f32::consts::TAU / 12.0);
+            Vec3::new(r * c, 0., -r * s)
+        })
+        .collect();
+    let star_mid: Vec<Vec3> = star_lo.iter().map(|&p| p * 0.8 + Vec3::Y * 0.5).collect();
+    let star_hi: Vec<Vec3> = star_lo.iter().map(|&p| p + Vec3::Y).collect();
+    let star_mesh = build_loft(
+        &[
+            LoftSection {
+                positions: &star_lo,
+                hard_edge: false,
+            },
+            LoftSection {
+                positions: &star_mid,
+                hard_edge: true,
+            },
+            LoftSection {
+                positions: &star_hi,
+                hard_edge: false,
+            },
+        ],
+        LoftOptions {
+            cap_start: true,
+            cap_end: true,
+            v_mode: LoftVMode::ArcLength,
+            cap_mode: LoftCapMode::EarClip,
+            ..Default::default()
+        },
+    )
+    .expect("star loft");
+    hash_mesh(&mut h, &star_mesh);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8896,7 +9025,11 @@ mod tests {
             report.cases.get("m8::anim_socket_pivot_ik_hash"),
             Some(&0x2dc4_3998_162f_7781)
         );
-        assert_eq!(report.aggregate_hash, 0xca45_7d04_3136_220d);
+        assert_eq!(
+            report.cases.get("m8::render_ir_loft_concave_cap_hash"),
+            Some(&0xa824_9586_37dc_4d8d)
+        );
+        assert_eq!(report.aggregate_hash, 0xd396_6cf2_34ea_806c);
     }
 
     #[test]

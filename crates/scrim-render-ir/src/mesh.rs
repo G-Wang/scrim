@@ -14,8 +14,8 @@ use std::f32::consts::PI;
 
 mod loft;
 pub use loft::{
-    LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole, LoftVertexSource,
-    build_loft, build_loft_with_provenance,
+    LoftCapMode, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole,
+    LoftVertexSource, MAX_EAR_CLIP_RING_POINTS, build_loft, build_loft_with_provenance,
 };
 pub mod skin;
 pub use skin::{

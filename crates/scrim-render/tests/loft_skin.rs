@@ -40,6 +40,7 @@ fn metadata_follows_every_vertex_without_changing_geometry() {
             } else {
                 LoftVMode::Uniform
             },
+            ..Default::default()
         };
         let original = build_loft(&rows, options).unwrap();
         let (mesh, src) = build_loft_with_provenance(&rows, options).unwrap();
