@@ -5,6 +5,13 @@
 //! contact geometry (`point`, `normal`, `depth`, and lever arms `r_a`, `r_b`) without altering
 //! [`Sim::hash`], [`Sim::snapshot`], `PhysicsConfig`, or `ContactEvent` semantics.
 //!
+//! **Tooling-only vs. replay-safe gameplay:** `ContactImpulseTrace` is strictly for host-side
+//! diagnostics, QA, and verification harnesses — it is excluded from snapshots/hashes and is
+//! cleared on `Sim::restore()`. For replay-safe gameplay systems that branch on per-substep
+//! closing/sliding velocities or sensor impacts (breakage, damage, spark bursts, deterministic
+//! audio), opt into the reflected [`crate::SubstepContactEvent`] stream via
+//! [`crate::SUBSTEP_CONTACTS_PLUGIN`] instead.
+//!
 //! # Scope & Sign Conventions
 //! Every [`ContactImpulseSample`] orders its entity pair canonically (`a < b` whenever `b` is
 //! `Some`), matching [`ContactEvent`](crate::ContactEvent):

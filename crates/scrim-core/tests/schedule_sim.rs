@@ -1728,3 +1728,245 @@ fn fallible_sim_accessors_tween_edges_cooldown_and_startup_rng_separation() {
     assert!(app_ns.assertion("ai::nav::reached").is_some());
     assert!(app_ns.assertion("reached").is_some());
 }
+
+#[test]
+fn emits_if_registered_optional_event_contract() {
+    reflect! {
+        pub struct OptPulseEvent {
+            pub seq: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct PulseLog {
+            pub emitter_saw_enabled: bool = false,
+            pub received: u32 = 0,
+            pub last_seq: u32 = 0,
+        }
+    }
+
+    fn opt_emitter(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let enabled = ctx.can_emit::<OptPulseEvent>();
+        ctx.res_mut::<PulseLog>()?.emitter_saw_enabled = enabled;
+        if enabled {
+            ctx.send(OptPulseEvent {
+                seq: ctx.tick() as u32 + 1,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn opt_reader(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let evs = ctx.events::<OptPulseEvent>()?;
+        let mut log = ctx.res_mut::<PulseLog>()?;
+        for ev in evs {
+            log.received += 1;
+            log.last_seq = ev.seq;
+        }
+        Ok(())
+    }
+
+    // 1. Unregistered optional emit leaves stores, describe(), and Sim::hash() untouched.
+    let mut app_base = App::new();
+    app_base.resource(PulseLog::default());
+    app_base
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>();
+    app_base.schedule("[[tick]]\nname = \"opt::emit\"").unwrap();
+
+    let mut app_off = App::new();
+    app_off.resource(PulseLog::default());
+    app_off
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits_if_registered::<OptPulseEvent>();
+    app_off.schedule("[[tick]]\nname = \"opt::emit\"").unwrap();
+
+    assert_eq!(
+        app_base.describe(&Overrides::default()).unwrap(),
+        app_off.describe(&Overrides::default()).unwrap()
+    );
+    let mut sim_base = app_base.build(&Config::default()).unwrap();
+    let mut sim_off = app_off.build(&Config::default()).unwrap();
+    sim_base.step().unwrap();
+    sim_off.step().unwrap();
+    assert_eq!(sim_base.hash().unwrap(), sim_off.hash().unwrap());
+    assert!(!sim_off.world.resource::<PulseLog>().emitter_saw_enabled);
+
+    // 2. When registered as an event, unordered reader fails loudly with E-SCHEDULE conflict.
+    let mut app_conflict = App::new();
+    app_conflict
+        .resource(PulseLog::default())
+        .event::<OptPulseEvent>();
+    app_conflict
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits_if_registered::<OptPulseEvent>();
+    app_conflict
+        .system("opt::read", opt_reader)
+        .reads::<OptPulseEvent>()
+        .writes::<PulseLog>();
+    app_conflict
+        .schedule(
+            r#"
+            [[tick]]
+            name = "opt::emit"
+            [[tick]]
+            name = "opt::read"
+            "#,
+        )
+        .unwrap();
+    let err = app_conflict.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+
+    // 3. Auto-scheduled reader automatically orders after optional emitter and receives events;
+    //    describe() lists `opt_pulse_event` in both system writes and schedule tick writes.
+    let mut app_on = App::new();
+    app_on
+        .resource(PulseLog::default())
+        .event::<OptPulseEvent>();
+    app_on
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits_if_registered::<OptPulseEvent>();
+    app_on
+        .system("opt::read", opt_reader)
+        .reads::<OptPulseEvent>()
+        .writes::<PulseLog>()
+        .auto_schedule();
+    app_on.schedule("[[tick]]\nname = \"opt::emit\"").unwrap();
+
+    let desc = app_on.describe(&Overrides::default()).unwrap();
+    let emit_sys = desc["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "opt::emit")
+        .unwrap();
+    assert!(
+        emit_sys["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "opt_pulse_event")
+    );
+    let mut sim_on = app_on.build(&Config::default()).unwrap();
+    sim_on.step().unwrap();
+    sim_on.step().unwrap();
+    let log = sim_on.world.resource::<PulseLog>();
+    assert!(log.emitter_saw_enabled);
+    assert_eq!(log.received, 2);
+    assert_eq!(log.last_seq, 2);
+
+    // 4. Negative: registering the optional-emit type as a Component or Resource instead of an
+    //    Event fails loudly at build time with E-SCHEDULE.
+    let mut app_bad_comp = App::new();
+    app_bad_comp
+        .resource(PulseLog::default())
+        .component::<OptPulseEvent>();
+    app_bad_comp
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits_if_registered::<OptPulseEvent>();
+    app_bad_comp
+        .schedule("[[tick]]\nname = \"opt::emit\"")
+        .unwrap();
+    let comp_err = app_bad_comp.build(&Config::default()).unwrap_err();
+    assert_eq!(comp_err.code, "E-SCHEDULE");
+    assert!(comp_err.message.contains("not an event"));
+
+    let mut app_bad_res = App::new();
+    app_bad_res
+        .resource(PulseLog::default())
+        .resource(OptPulseEvent::default());
+    app_bad_res
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits_if_registered::<OptPulseEvent>();
+    app_bad_res
+        .schedule("[[tick]]\nname = \"opt::emit\"")
+        .unwrap();
+    let res_err = app_bad_res.build(&Config::default()).unwrap_err();
+    assert_eq!(res_err.code, "E-SCHEDULE");
+    assert!(res_err.message.contains("not an event"));
+
+    // 5. Duplicate `.emits::<T>().emits_if_registered::<T>()` deduplicates in describe() and works;
+    //    reverse auto_schedule (auto-scheduled optional emitter) + startup optional emit work cleanly.
+    fn startup_opt_emitter(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        if ctx.can_emit::<OptPulseEvent>() {
+            ctx.send(OptPulseEvent { seq: 99 })?;
+        }
+        Ok(())
+    }
+    let mut app_dup = App::new();
+    app_dup
+        .resource(PulseLog::default())
+        .event::<OptPulseEvent>();
+    app_dup
+        .system("opt::start", startup_opt_emitter)
+        .emits_if_registered::<OptPulseEvent>();
+    app_dup
+        .system("opt::read", opt_reader)
+        .reads::<OptPulseEvent>()
+        .writes::<PulseLog>();
+    app_dup
+        .system("opt::emit", opt_emitter)
+        .writes::<PulseLog>()
+        .emits::<OptPulseEvent>()
+        .emits_if_registered::<OptPulseEvent>()
+        .auto_schedule();
+    app_dup
+        .schedule(
+            r#"
+            startup = ["opt::start"]
+            [[tick]]
+            name = "opt::read"
+            "#,
+        )
+        .unwrap();
+    let desc_dup = app_dup.describe(&Overrides::default()).unwrap();
+    let dup_writes = desc_dup["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "opt::emit")
+        .unwrap()["writes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        dup_writes
+            .iter()
+            .filter(|v| *v == "opt_pulse_event")
+            .count(),
+        1,
+        "duplicate emits + emits_if_registered must deduplicate in describe()"
+    );
+    let tick_names: Vec<&str> = desc_dup["schedule"]["tick"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tick_names, vec!["opt::read", "opt::emit"]);
+    let mut sim_dup = app_dup.build(&Config::default()).unwrap();
+    // Startup ran opt::start (seq 99) followed by auto-scheduled opt::emit (seq 1).
+    sim_dup.step().unwrap();
+    {
+        let log = sim_dup.world.resource::<PulseLog>();
+        assert_eq!(log.received, 2);
+        assert_eq!(log.last_seq, 1);
+    }
+    // Tick 1: opt::read receives tick-0 opt::emit (seq 1); tick 1 opt::emit sends seq 2.
+    sim_dup.step().unwrap();
+    {
+        let log = sim_dup.world.resource::<PulseLog>();
+        assert_eq!(log.received, 3);
+        assert_eq!(log.last_seq, 1);
+    }
+    // Tick 2: opt::read receives tick-1 opt::emit (seq 2).
+    sim_dup.step().unwrap();
+    {
+        let log = sim_dup.world.resource::<PulseLog>();
+        assert_eq!(log.received, 4);
+        assert_eq!(log.last_seq, 2);
+    }
+}

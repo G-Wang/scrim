@@ -625,6 +625,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_surface_shader_budget_hash".to_string(),
         case_m8_render_ir_surface_shader_budget_hash(),
     );
+    cases.insert(
+        "m8::physics_substep_contact_event_hash".to_string(),
+        case_m8_physics_substep_contact_event_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -9290,6 +9294,351 @@ fn case_m8_render_ir_surface_shader_budget_hash() -> u64 {
     h.finish()
 }
 
+/// 47th golden gate (Issue #233): opt-in replay-safe `SubstepContactEvent` +
+/// `SUBSTEP_CONTACTS_PLUGIN` across both `PLUGIN` (`f32`) and `ANGULAR_PLUGIN` (`f64`),
+/// verifying the two-bounce thin-sensor repro (`-12 m/s` incoming velocity at substeps 1 & 2),
+/// replay-safe gameplay mutation + `Sim::snapshot`/`restore` + `Sim::replay` parity,
+/// moving kinematic & spinning angular strikes, oblique floor tangential speed,
+/// swapped spawn-order bit-exactness, and `ContactImpulseTrace` hash invisibility.
+fn case_m8_physics_substep_contact_event_hash() -> u64 {
+    use scrim_core::Sim;
+    use scrim_physics::{
+        ANGULAR_PLUGIN, AngularBody, Collider, PLUGIN, PhysicsConfig, RigidBody,
+        SUBSTEP_CONTACTS_PLUGIN, SubstepContactEvent, attach_contact_impulse_trace,
+    };
+
+    reflect! {
+        struct SubstepGateHits {
+            pub events: u32 = 0,
+            pub sensor_hits: u32 = 0,
+            pub broken: bool = false,
+            pub max_closing: f32 = 0.0,
+        }
+    }
+
+    fn hash_substep_event(h: &mut Fnv1a64, ev: &SubstepContactEvent) {
+        h.write_u32(ev.substep);
+        h.write_u32(ev.a.index);
+        h.write_u32(ev.a.generation);
+        match ev.b {
+            Some(eb) => {
+                h.write_u8(1);
+                h.write_u32(eb.index);
+                h.write_u32(eb.generation);
+            }
+            None => h.write_u8(0),
+        }
+        for c in [
+            ev.normal.x,
+            ev.normal.y,
+            ev.normal.z,
+            ev.point.x,
+            ev.point.y,
+            ev.point.z,
+            ev.depth,
+            ev.relative_velocity.x,
+            ev.relative_velocity.y,
+            ev.relative_velocity.z,
+            ev.normal_velocity,
+            ev.normal_impulse,
+            ev.closing_speed(),
+            ev.tangent_speed(),
+        ] {
+            h.write_f32(c);
+        }
+        let vt = ev.tangent_velocity();
+        h.write_f32(vt.x);
+        h.write_f32(vt.y);
+        h.write_f32(vt.z);
+        h.write_u8(u8::from(ev.sensor));
+    }
+
+    fn consume_hits(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let evs = ctx.events::<SubstepContactEvent>()?;
+        let mut hits = ctx.res_mut::<SubstepGateHits>()?;
+        for ev in evs {
+            hits.events += 1;
+            let cs = ev.closing_speed();
+            if cs > hits.max_closing {
+                hits.max_closing = cs;
+            }
+            if ev.sensor {
+                hits.sensor_hits += 1;
+            } else if cs >= 10.0 {
+                hits.broken = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn setup_two_bounce<const ANGULAR: bool>(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        *ctx.res_mut::<PhysicsConfig>()? = PhysicsConfig {
+            gravity: Vec3::ZERO,
+            floor_y: None,
+            substeps: 4,
+            baumgarte: 1.0,
+            ..PhysicsConfig::default()
+        };
+        let ball = ctx.spawn()?;
+        ctx.insert(ball, Transform::default())?;
+        ctx.insert(ball, Collider::sphere(0.08))?;
+        if ANGULAR {
+            ctx.insert(ball, AngularBody::solid_sphere(1.0, 0.08))?;
+        }
+        ctx.insert(
+            ball,
+            RigidBody::dynamic(1.0)
+                .with_velocity(Vec3::X * 12.0)
+                .with_damping(0.0)
+                .with_restitution(1.0),
+        )?;
+        let right = ctx.spawn()?;
+        ctx.insert(right, Transform::from_translation(Vec3::X * 0.115))?;
+        ctx.insert(right, Collider::cuboid(0.01, 1.0, 1.0))?;
+        ctx.insert(right, RigidBody::static_body().with_restitution(1.0))?;
+        let left = ctx.spawn()?;
+        ctx.insert(left, Transform::from_translation(Vec3::X * -0.115))?;
+        ctx.insert(left, Collider::cuboid(0.01, 1.0, 1.0))?;
+        ctx.insert(left, RigidBody::static_body().with_restitution(1.0))?;
+        let sensor = ctx.spawn()?;
+        ctx.insert(sensor, Transform::from_translation(Vec3::X * -0.087))?;
+        ctx.insert(sensor, Collider::cuboid(0.005, 1.0, 1.0).as_sensor())?;
+        Ok(())
+    }
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Two-bounce + thin sensor repro across both PLUGIN and ANGULAR_PLUGIN.
+    for angular in [false, true] {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.plugin(if angular { &ANGULAR_PLUGIN } else { &PLUGIN })
+            .plugin(&SUBSTEP_CONTACTS_PLUGIN)
+            .resource(SubstepGateHits::default());
+        let setup_sys = if angular {
+            app.system("gate::setup", setup_two_bounce::<true>)
+                .writes::<AngularBody>()
+        } else {
+            app.system("gate::setup", setup_two_bounce::<false>)
+        };
+        setup_sys
+            .writes::<PhysicsConfig>()
+            .writes::<Transform>()
+            .writes::<Collider>()
+            .writes::<RigidBody>()
+            .spawns();
+        app.system("gate::hits", consume_hits)
+            .reads::<SubstepContactEvent>()
+            .writes::<SubstepGateHits>();
+        app.schedule(
+            r#"
+            startup = ["gate::setup"]
+
+            [[tick]]
+            name = "gate::hits"
+            after = ["physics::step"]
+            "#,
+        )
+        .expect("schedule");
+
+        let mut sim = app.build(&Config::default()).expect("build");
+        let snap0 = sim.snapshot();
+        let mut cur = sim
+            .event_cursor::<SubstepContactEvent>(Tail::Seconds(1.0))
+            .expect("cursor");
+        sim.step().expect("step");
+        let evs: Vec<_> = sim
+            .events_since(&mut cur)
+            .expect("drain")
+            .into_iter()
+            .map(|s| s.event)
+            .collect();
+        assert_eq!(evs.len(), 4);
+        assert!(evs[1].sensor && (evs[1].closing_speed() - 12.0).abs() < 1e-4);
+        assert!(evs[3].sensor && (evs[3].closing_speed() - 12.0).abs() < 1e-4);
+        assert_eq!(evs[1].normal_impulse, 0.0);
+        assert_eq!(evs[3].normal_impulse, 0.0);
+
+        let hits = sim.world.resource::<SubstepGateHits>().clone();
+        assert_eq!((hits.events, hits.sensor_hits, hits.broken), (4, 2, true));
+
+        let hash1 = sim.hash().expect("hash");
+        let rec = sim.record();
+
+        // Restore parity.
+        sim.restore(&snap0).expect("restore");
+        sim.step().expect("re-step");
+        assert_eq!(sim.hash().expect("re-hash"), hash1);
+
+        // Full Sim::replay parity (no host trace attached).
+        let replayed = Sim::replay(&app, &rec, Vec::new(), 1).expect("replay");
+        assert_eq!(replayed.hash().expect("replay hash"), hash1);
+
+        // Tooling-only ContactImpulseTrace stays strictly hash-invisible.
+        let mut traced = app.build(&Config::default()).expect("build traced");
+        attach_contact_impulse_trace(&mut traced);
+        traced.step().expect("traced step");
+        assert_eq!(traced.hash().expect("traced hash"), hash1);
+
+        h.write_u8(u8::from(angular));
+        h.write_str(&hash1);
+        for ev in &evs {
+            hash_substep_event(&mut h, ev);
+        }
+    }
+
+    // 2. Spinning angular bar tip strike + oblique floor tangential speed + swapped spawn invariance.
+    {
+        let mut app = App::new();
+        app.tick_hz = 120;
+        app.plugin(&ANGULAR_PLUGIN).plugin(&SUBSTEP_CONTACTS_PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build angular");
+        *sim.world
+            .try_resource_mut::<PhysicsConfig>()
+            .expect("config") = PhysicsConfig {
+            gravity: Vec3::ZERO,
+            floor_y: Some(0.0),
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+
+        let bar = sim.world.spawn();
+        sim.world
+            .insert(bar, Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)));
+        sim.world.insert(bar, Collider::cuboid(0.02, 0.3, 0.02));
+        sim.world
+            .insert(bar, RigidBody::dynamic(1.0).with_damping(0.0));
+        sim.world.insert(
+            bar,
+            AngularBody::solid_box(1.0, Vec3::new(0.02, 0.3, 0.02))
+                .with_angular_velocity(Vec3::new(0.0, 0.0, -20.0))
+                .with_angular_damping(0.0),
+        );
+        let sensor = sim.world.spawn();
+        sim.world.insert(
+            sensor,
+            Transform::from_translation(Vec3::new(0.035, 2.29, 0.0)),
+        );
+        sim.world
+            .insert(sensor, Collider::cuboid(0.01, 0.02, 0.1).as_sensor());
+
+        let puck = sim.world.spawn();
+        sim.world
+            .insert(puck, Transform::from_translation(Vec3::new(4.0, 0.09, 0.0)));
+        sim.world.insert(puck, Collider::sphere(0.1));
+        sim.world.insert(
+            puck,
+            RigidBody::dynamic(1.0)
+                .with_velocity(Vec3::new(5.0, -3.0, 4.0))
+                .with_damping(0.0)
+                .with_friction(0.5),
+        );
+
+        let mut cur = sim
+            .event_cursor::<SubstepContactEvent>(Tail::Seconds(1.0))
+            .expect("cursor");
+        sim.step().expect("step");
+        let evs: Vec<_> = sim
+            .events_since(&mut cur)
+            .expect("drain")
+            .into_iter()
+            .map(|s| s.event)
+            .collect();
+        let bar_hit = evs
+            .iter()
+            .find(|e| e.involves(bar) && e.sensor)
+            .expect("bar tip sensor hit");
+        assert!((bar_hit.closing_speed() - 6.0).abs() < 0.4);
+        assert_eq!(bar_hit.normal_impulse, 0.0);
+
+        let floor_hit = evs
+            .iter()
+            .find(|e| e.a == puck && e.b.is_none())
+            .expect("puck floor hit");
+        assert!((floor_hit.closing_speed() - 3.0).abs() < 1e-4);
+        assert!((floor_hit.tangent_speed() - (41.0_f64).sqrt() as f32).abs() < 1e-4);
+
+        h.write_str(&sim.hash().expect("hash"));
+        for ev in &evs {
+            hash_substep_event(&mut h, ev);
+        }
+    }
+
+    // 3. Swapped spawn-order bit-exactness on kinematic sensor vs dynamic ball.
+    {
+        let run_order = |ball_first: bool| {
+            let mut app = App::new();
+            app.tick_hz = 60;
+            app.plugin(&ANGULAR_PLUGIN).plugin(&SUBSTEP_CONTACTS_PLUGIN);
+            let mut sim = app.build(&Config::default()).expect("build");
+            *sim.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+                gravity: Vec3::ZERO,
+                floor_y: None,
+                substeps: 2,
+                ..PhysicsConfig::default()
+            };
+            let spawn_b = |s: &mut Sim| {
+                let b = s.world.spawn();
+                s.world
+                    .insert(b, Transform::from_translation(Vec3::new(-0.08, 0.0, 0.0)));
+                s.world.insert(b, Collider::sphere(0.1));
+                s.world.insert(b, AngularBody::solid_sphere(1.0, 0.1));
+                s.world.insert(
+                    b,
+                    RigidBody::dynamic(1.0)
+                        .with_velocity(Vec3::new(7.0, 3.0, 2.0))
+                        .with_damping(0.0),
+                );
+                b
+            };
+            let spawn_s = |s: &mut Sim| {
+                let sen = s.world.spawn();
+                s.world
+                    .insert(sen, Transform::from_translation(Vec3::new(0.08, 0.0, 0.0)));
+                s.world.insert(sen, Collider::sphere(0.1).as_sensor());
+                s.world.insert(
+                    sen,
+                    RigidBody::kinematic().with_velocity(Vec3::new(-2.0, -1.0, 0.0)),
+                );
+                sen
+            };
+            let ball = if ball_first {
+                let b = spawn_b(&mut sim);
+                let _ = spawn_s(&mut sim);
+                b
+            } else {
+                let _ = spawn_s(&mut sim);
+                spawn_b(&mut sim)
+            };
+            let mut cur = sim
+                .event_cursor::<SubstepContactEvent>(Tail::Seconds(1.0))
+                .expect("cur");
+            sim.step().expect("step");
+            let evs: Vec<_> = sim
+                .events_since(&mut cur)
+                .expect("drain")
+                .into_iter()
+                .map(|s| s.event)
+                .collect();
+            (ball, evs)
+        };
+        let (b1, evs1) = run_order(true);
+        let (b2, evs2) = run_order(false);
+        assert!(!evs1.is_empty());
+        assert_eq!(evs1.len(), evs2.len());
+        for (e1, e2) in evs1.iter().zip(&evs2) {
+            assert_eq!(e1.normal_velocity.to_bits(), e2.normal_velocity.to_bits());
+            assert_eq!(e1.closing_speed().to_bits(), e2.closing_speed().to_bits());
+            assert_eq!(e1.tangent_speed().to_bits(), e2.tangent_speed().to_bits());
+            assert_eq!(e1.normal_impulse.to_bits(), e2.normal_impulse.to_bits());
+            assert_eq!(e1.relative_velocity_of(b1), e2.relative_velocity_of(b2));
+            hash_substep_event(&mut h, e1);
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -9669,7 +10018,11 @@ mod tests {
             report.cases.get("m8::render_ir_surface_shader_budget_hash"),
             Some(&0xc1b8_12c8_55b9_33f4)
         );
-        assert_eq!(report.aggregate_hash, 0x7e26_e617_1189_f595);
+        assert_eq!(
+            report.cases.get("m8::physics_substep_contact_event_hash"),
+            Some(&0x9627_db7d_3bb1_e702)
+        );
+        assert_eq!(report.aggregate_hash, 0xa701_8ed4_dbca_0d98);
     }
 
     #[test]

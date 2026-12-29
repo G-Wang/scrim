@@ -23,7 +23,8 @@
 //!     must not be combined with [`RigidBody`] (`E-PHYSICS`).
 //! - **Reflected ECS types ([`types`]):** [`RigidBody`], [`BodyKind`],
 //!   [`AngularBody`], [`Collider`], [`ShapeKind`], [`CharacterController`],
-//!   [`PhysicsConfig`], [`PhysicsTelemetry`], and [`ContactEvent`] — all
+//!   [`PhysicsConfig`], [`PhysicsTelemetry`], [`ContactEvent`], and opt-in
+//!   [`SubstepContactEvent`] (via [`SUBSTEP_CONTACTS_PLUGIN`]) — all
 //!   inspectable via `scrim describe`, overridable via `[sim.set]`, and
 //!   snapshot/diff safe.
 //! - **Exact narrowphase ([`geometry`], [`collide_cylinder_cylinder`]):** All 10 Sphere /
@@ -206,7 +207,7 @@ pub use trace::{
 };
 pub use types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, MAX_INERTIA_MOMENT,
-    MIN_INERTIA_MOMENT, PhysicsConfig, PhysicsTelemetry, RigidBody, ShapeKind,
+    MIN_INERTIA_MOMENT, PhysicsConfig, PhysicsTelemetry, RigidBody, ShapeKind, SubstepContactEvent,
     apply_force_at_point, apply_impulse_at_point, validate_transform, velocity_at_point,
 };
 
@@ -335,7 +336,8 @@ fn build_plugin(app: &mut App) {
         .writes::<RigidBody>()
         .writes::<CharacterController>()
         .writes::<PhysicsTelemetry>()
-        .emits::<ContactEvent>();
+        .emits::<ContactEvent>()
+        .emits_if_registered::<SubstepContactEvent>();
 
     app.schedule(
         r#"
@@ -364,7 +366,8 @@ fn build_angular_plugin(app: &mut App) {
         .writes::<AngularBody>()
         .writes::<CharacterController>()
         .writes::<PhysicsTelemetry>()
-        .emits::<ContactEvent>();
+        .emits::<ContactEvent>()
+        .emits_if_registered::<SubstepContactEvent>();
 
     app.schedule(
         r#"
@@ -373,6 +376,10 @@ fn build_angular_plugin(app: &mut App) {
         "#,
     )
     .expect("valid scrim-physics 6-DOF schedule");
+}
+
+fn build_substep_contacts_plugin(app: &mut App) {
+    app.event::<SubstepContactEvent>();
 }
 
 /// Core `physics` simulation plugin registering reflected linear-only physics types,
@@ -404,4 +411,117 @@ pub static ANGULAR_PLUGIN: Plugin = Plugin {
     build: build_angular_plugin,
     methods: &[],
     assertions: ASSERTIONS,
+};
+
+/// Opt-in companion plugin (`"physics_substep_contacts"`) registering the reflected,
+/// replay-safe [`SubstepContactEvent`] stream alongside either [`PLUGIN`] or
+/// [`ANGULAR_PLUGIN`] (composable in any registration order).
+///
+/// Unlike host-only [`ContactImpulseTrace`] (which is hash-invisible and excluded from
+/// snapshots/replays for diagnostic tooling only), [`SubstepContactEvent`] is hashed into
+/// `Sim::hash()`, persisted across `Sim::snapshot()`/`Sim::restore()`, and safe for
+/// deterministic gameplay systems (`after = ["physics::step"]`,
+/// `.reads::<SubstepContactEvent>()`) that scale break thresholds, sensor hits, sparks,
+/// or deterministic audio by pre-impulse substep closing and sliding speeds.
+///
+/// Worlds that do not register `SUBSTEP_CONTACTS_PLUGIN` (or `App::event::<SubstepContactEvent>()`)
+/// incur zero extra event allocations and preserve existing `Sim::hash()` and snapshot bytes
+/// bit-for-bit. Simulation systems reading `ctx.events::<SubstepContactEvent>()` within the
+/// 2-tick event window never drop events; live presentation `EventCursor` tails retain up to
+/// `65_536` events per store (`KEPT_MAX`).
+///
+/// # Replay-Safe Gameplay Example
+///
+/// ```
+/// use scrim_core::glam::Vec3;
+/// use scrim_core::{App, Config, Ctx, Error, Transform, reflect};
+/// use scrim_physics::{
+///     ANGULAR_PLUGIN, AngularBody, Collider, PhysicsConfig, RigidBody,
+///     SUBSTEP_CONTACTS_PLUGIN, SubstepContactEvent,
+/// };
+///
+/// reflect! {
+///     pub struct HitLog {
+///         pub max_sensor_closing_speed: f32 = 0.0,
+///         pub sensor_hits: u32 = 0,
+///     }
+/// }
+///
+/// fn record_sensor_hits(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+///     let events = ctx.events::<SubstepContactEvent>()?;
+///     let mut log = ctx.res_mut::<HitLog>()?;
+///     for ev in events {
+///         if ev.sensor {
+///             let speed = ev.closing_speed();
+///             if speed > log.max_sensor_closing_speed {
+///                 log.max_sensor_closing_speed = speed;
+///             }
+///             log.sensor_hits += 1;
+///         }
+///     }
+///     Ok(())
+/// }
+///
+/// let mut app = App::new();
+/// app.tick_hz = 60;
+/// app.plugin(&ANGULAR_PLUGIN)
+///     .plugin(&SUBSTEP_CONTACTS_PLUGIN)
+///     .resource(HitLog::default());
+/// app.system("game::record_hits", record_sensor_hits)
+///     .reads::<SubstepContactEvent>()
+///     .writes::<HitLog>();
+/// app.schedule(
+///     r#"
+///     [[tick]]
+///     name = "game::record_hits"
+///     after = ["physics::step"]
+///     "#,
+/// )?;
+/// let mut sim = app.build(&Config::default())?;
+/// *sim.world.try_resource_mut::<PhysicsConfig>()? = PhysicsConfig {
+///     gravity: Vec3::ZERO,
+///     floor_y: None,
+///     substeps: 4,
+///     baumgarte: 1.0,
+///     ..PhysicsConfig::default()
+/// };
+/// let ball = sim.world.spawn();
+/// sim.world.insert(ball, Transform::default());
+/// sim.world.insert(ball, Collider::sphere(0.08));
+/// sim.world.insert(ball, AngularBody::solid_sphere(1.0, 0.08));
+/// sim.world.insert(
+///     ball,
+///     RigidBody::dynamic(1.0)
+///         .with_velocity(Vec3::X * 12.0)
+///         .with_damping(0.0)
+///         .with_restitution(1.0),
+/// );
+/// for x in [0.115_f32, -0.115, -0.087] {
+///     let id = sim.world.spawn();
+///     sim.world.insert(id, Transform::from_translation(Vec3::X * x));
+///     if x == -0.087 {
+///         sim.world.insert(id, Collider::cuboid(0.005, 1.0, 1.0).as_sensor());
+///     } else {
+///         sim.world.insert(id, Collider::cuboid(0.01, 1.0, 1.0));
+///         sim.world.insert(id, RigidBody::static_body().with_restitution(1.0));
+///     }
+/// }
+/// let snap = sim.snapshot();
+/// sim.step()?;
+/// let h1 = sim.hash()?;
+/// let log1 = sim.world.try_resource::<HitLog>()?.clone();
+/// assert_eq!(log1.sensor_hits, 2);
+/// assert!((log1.max_sensor_closing_speed - 12.0).abs() < 1e-4);
+/// // Restoring and re-stepping reproduces the exact gameplay state and Sim::hash.
+/// sim.restore(&snap)?;
+/// sim.step()?;
+/// assert_eq!(sim.hash()?, h1);
+/// # Ok::<(), Error>(())
+/// ```
+pub static SUBSTEP_CONTACTS_PLUGIN: Plugin = Plugin {
+    name: "physics_substep_contacts",
+    doc: "Opt-in replay-safe per-substep rigid-body contact event stream (SubstepContactEvent) with pre-impulse contact-point velocities",
+    build: build_substep_contacts_plugin,
+    methods: &[],
+    assertions: &[],
 };

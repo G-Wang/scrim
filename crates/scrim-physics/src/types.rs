@@ -891,6 +891,132 @@ reflect! {
     }
 }
 
+reflect! {
+    /// Opt-in, replay-safe per-substep rigid-body contact event emitted by `physics::step`
+    /// when registered (via [`crate::SUBSTEP_CONTACTS_PLUGIN`] or
+    /// `App::event::<SubstepContactEvent>()`).
+    ///
+    /// Unlike host-only [`crate::ContactImpulseTrace`] (which is hash-invisible and excluded
+    /// from snapshots/replays), `SubstepContactEvent` is a first-class reflected ECS event
+    /// hashed into `Sim::hash()`, persisted across `Sim::snapshot()`/`Sim::restore()`, and
+    /// safe for deterministic gameplay systems (`after = ["physics::step"]`,
+    /// `.reads::<SubstepContactEvent>()`).
+    ///
+    /// Emitted in strict chronological canonical `(substep, a, b)` order (`a < b` whenever
+    /// `b` is `Some`, matching [`ContactEvent`]). Covers every rigid-body substep contact
+    /// evaluated in step 2 (including sensors with `normal_impulse == 0.0`, dynamic bodies
+    /// hitting solid character proxies, and analytic `PhysicsConfig::floor_y` contacts).
+    /// `relative_velocity` and `normal_velocity` are captured after substep forces, damping,
+    /// and external impulses and strictly **before** the first PGS contact impulse in that
+    /// substep.
+    pub struct SubstepContactEvent {
+        /// Zero-based substep index in `0..PhysicsConfig::substeps` per `physics::step` invocation.
+        pub substep: u32 = 0,
+        /// Primary contacting entity (always `a < b` when `b` is `Some(ent)`).
+        pub a: Entity = Entity::default(),
+        /// Counterpart entity (`None` when contacting the analytic `PhysicsConfig::floor_y` plane).
+        pub b: Option<Entity> = None,
+        /// Unit contact normal pointing from `b` toward `a` (separation direction for `a`).
+        pub normal: Vec3 = Vec3::Y,
+        /// World-space contact point (`m`) at which this substep contact occurred.
+        pub point: Vec3 ["m"] = Vec3::ZERO,
+        /// Penetration depth (`>= 0.0`, meters).
+        pub depth: f32 ["m"] [0.0..=10_000.0] = 0.0,
+        /// Pre-impulse world-space relative contact-point velocity
+        /// `(v_a + ω_a × r_a) - (v_b + ω_b × r_b)` (`m/s`), captured after substep forces and
+        /// strictly before the first PGS contact impulse in this substep.
+        pub relative_velocity: Vec3 ["m/s"] = Vec3::ZERO,
+        /// Pre-impulse signed normal component `dot(relative_velocity, normal)` (`m/s`).
+        ///
+        /// Negative values denote closing (approaching) motion; see [`Self::closing_speed`].
+        pub normal_velocity: f32 ["m/s"] = 0.0,
+        /// Converged substep PGS normal impulse magnitude (`>= 0.0`, `N·s`, clamped to
+        /// `1_000_000.0` matching [`ContactEvent`]; `0.0` for sensors).
+        pub normal_impulse: f32 ["N*s"] [0.0..=1_000_000.0] = 0.0,
+        /// `true` when either collider is marked `sensor = true`.
+        pub sensor: bool = false,
+    }
+}
+
+impl SubstepContactEvent {
+    /// Non-negative incoming closing speed along the contact normal (`max(-normal_velocity, 0.0)`, `m/s`).
+    ///
+    /// Invariant under swapping entity spawn order. Returns `0.0` when separating or stationary
+    /// and propagates `NaN` consistently with [`Self::tangent_speed`].
+    #[inline]
+    #[must_use]
+    pub fn closing_speed(&self) -> f32 {
+        if self.normal_velocity.is_nan() {
+            return f32::NAN;
+        }
+        crate::angular::canon_f32(dmath::max(-self.normal_velocity, 0.0))
+    }
+
+    /// Pre-impulse tangential sliding velocity at the contact point (`relative_velocity - normal * normal_velocity`, `m/s`).
+    ///
+    /// Directed as `a` relative to `b` (`v_t,a - v_t,b`); useful for scrape/slide audio scaling.
+    #[inline]
+    #[must_use]
+    pub fn tangent_velocity(&self) -> Vec3 {
+        let rv = crate::angular::v3_to_f64(self.relative_velocity);
+        let n = crate::angular::v3_to_f64(self.normal);
+        let vn = f64::from(self.normal_velocity);
+        crate::trace::canon_vec3_zero(crate::angular::f64_to_v3(crate::angular::sub3(
+            rv,
+            crate::angular::scale3(n, vn),
+        )))
+    }
+
+    /// Non-negative pre-impulse tangential sliding speed at the contact point (`m/s`).
+    ///
+    /// Invariant under swapping entity spawn order.
+    #[inline]
+    #[must_use]
+    pub fn tangent_speed(&self) -> f32 {
+        let vt = self.tangent_velocity();
+        let x = f64::from(vt.x);
+        let y = f64::from(vt.y);
+        let z = f64::from(vt.z);
+        crate::angular::canon_f32((x * x + y * y + z * z).sqrt() as f32)
+    }
+
+    /// Returns `true` iff `entity` is either side (`a` or `b`) of this contact.
+    #[inline]
+    #[must_use]
+    pub fn involves(&self, entity: Entity) -> bool {
+        self.a == entity || self.b == Some(entity)
+    }
+
+    /// Returns `Some(counterpart)` (`Some(None)` for the analytic floor plane) if `entity`
+    /// is part of this contact, or `None` if `entity` is unrelated.
+    #[inline]
+    #[must_use]
+    pub fn other(&self, entity: Entity) -> Option<Option<Entity>> {
+        if self.a == entity {
+            Some(self.b)
+        } else if self.b == Some(entity) {
+            Some(Some(self.a))
+        } else {
+            None
+        }
+    }
+
+    /// Pre-impulse world-space relative contact-point velocity of `entity` minus its
+    /// counterpart (`v_entity - v_other`, flipping sign automatically when `entity == b`),
+    /// or `None` if `entity` is not part of this contact.
+    #[inline]
+    #[must_use]
+    pub fn relative_velocity_of(&self, entity: Entity) -> Option<Vec3> {
+        if self.a == entity {
+            Some(crate::trace::canon_vec3_zero(self.relative_velocity))
+        } else if self.b == Some(entity) {
+            Some(crate::trace::canon_vec3_zero(-self.relative_velocity))
+        } else {
+            None
+        }
+    }
+}
+
 /// Validates that `transform` has finite translation, finite non-zero rotation, and unit scale.
 ///
 /// Physics shapes are sized exclusively by [`Collider`] dimensions (`half_extents`,
