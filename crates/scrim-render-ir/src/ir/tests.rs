@@ -984,4 +984,183 @@ mod highlight_ir_tests {
         cleared.reflection_probe = None;
         assert_eq!(cleared.ir_hash().unwrap(), base_hash);
     }
+
+    #[test]
+    fn transmission_config_validation_serde_inspect_and_gated_hash() {
+        use crate::ir::{MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, TransmissionConfig};
+
+        // 1. Default config is inactive, valid, skipped during serde, and preserves baseline hash.
+        assert!(TransmissionConfig::DEFAULT.is_default());
+        assert!(!TransmissionConfig::DEFAULT.is_active());
+        assert!(TransmissionConfig::DEFAULT.validate("test").is_ok());
+
+        let mut base = Frame::default();
+        base.instances.push(Instance::new(
+            1,
+            "sheet",
+            Primitive::Cube {
+                half_extents: Vec3::new(0.5, 0.5, 0.01),
+            },
+            Vec3::ZERO,
+            Material::matte(0.1, 0.2, 0.3, 0.2),
+        ));
+        let base_hash = base.ir_hash().unwrap();
+        let base_json = serde_json::to_string(&base.instances[0].material).unwrap();
+        assert!(
+            !base_json.contains("transmission"),
+            "default transmission must be omitted from JSON: {base_json}"
+        );
+        let base_inspect = base.to_inspect_json(640, 360).unwrap();
+        assert!(base_inspect.get("transmission_instances").is_none());
+
+        // 2. Active transmission changes hash per parameter, canonicalizes -0.0, round-trips, and inspects.
+        let mut trans_frame = base.clone();
+        let cfg =
+            TransmissionConfig::new(0.85, 1.333, 0.25).with_attenuation_color([0.75, 0.92, 1.0]);
+        assert!(cfg.is_active());
+        assert!(!cfg.is_default());
+        assert!(cfg.validate("test").is_ok());
+        trans_frame.instances[0].material =
+            trans_frame.instances[0].material.with_transmission(cfg);
+        assert!(trans_frame.instances[0].material.has_transmission());
+        let h_trans = trans_frame.ir_hash().unwrap();
+        assert_ne!(h_trans, base_hash);
+
+        let rt: Frame =
+            serde_json::from_str(&serde_json::to_string(&trans_frame).unwrap()).unwrap();
+        assert_eq!(rt.ir_hash().unwrap(), h_trans);
+
+        let inspect = trans_frame.to_inspect_json(640, 360).unwrap();
+        assert_eq!(inspect["transmission_instances"], json!(1));
+
+        // Perturbing each field produces a distinct hash.
+        let mut f_ior = trans_frame.clone();
+        f_ior.instances[0].material.transmission.ior = 1.5;
+        assert_ne!(f_ior.ir_hash().unwrap(), h_trans);
+
+        let mut f_thick = trans_frame.clone();
+        f_thick.instances[0].material.transmission.thickness = 0.0;
+        let h_zero_thick = f_thick.ir_hash().unwrap();
+        assert_ne!(h_zero_thick, h_trans);
+
+        // -0.0 canonicalization across all zeroable fields (`factor`, `thickness`, `attenuation_color`).
+        let mut f_neg_zero = f_thick.clone();
+        f_neg_zero.instances[0].material.transmission.thickness = -0.0;
+        assert_eq!(f_neg_zero.ir_hash().unwrap(), h_zero_thick);
+
+        let mut f_zero_tint = trans_frame.clone();
+        f_zero_tint.instances[0]
+            .material
+            .transmission
+            .attenuation_color = [0.0, 0.0, 0.0];
+        let h_zero_tint = f_zero_tint.ir_hash().unwrap();
+        let mut f_neg_zero_tint = f_zero_tint.clone();
+        f_neg_zero_tint.instances[0]
+            .material
+            .transmission
+            .attenuation_color = [-0.0, -0.0, -0.0];
+        assert_eq!(f_neg_zero_tint.ir_hash().unwrap(), h_zero_tint);
+
+        // Inactive (`factor == 0.0`) with non-default ior/thickness/tint:
+        // !is_active(), !is_default(), has_transmission() == true, distinct ir_hash, omitted in inspect JSON.
+        let inactive_non_default =
+            TransmissionConfig::new(0.0, 1.333, 0.25).with_attenuation_color([0.5, 0.8, 1.0]);
+        assert!(!inactive_non_default.is_active());
+        assert!(!inactive_non_default.is_default());
+        assert!(inactive_non_default.validate("test").is_ok());
+        let mut f_inactive = base.clone();
+        f_inactive.instances[0].material = f_inactive.instances[0]
+            .material
+            .with_transmission(inactive_non_default);
+        assert!(f_inactive.instances[0].material.has_transmission());
+        let h_inactive = f_inactive.ir_hash().unwrap();
+        assert_ne!(h_inactive, base_hash);
+        assert!(
+            f_inactive
+                .to_inspect_json(640, 360)
+                .unwrap()
+                .get("transmission_instances")
+                .is_none(),
+            "factor == 0.0 must not be counted in transmission_instances"
+        );
+        let mut f_inactive_neg = f_inactive.clone();
+        f_inactive_neg.instances[0].material.transmission.factor = -0.0;
+        assert_eq!(f_inactive_neg.ir_hash().unwrap(), h_inactive);
+
+        // All-default with -0.0 still satisfies is_default() and matches base_hash.
+        let mut f_default_neg = base.clone();
+        f_default_neg.instances[0].material.transmission = TransmissionConfig {
+            factor: -0.0,
+            ior: 1.5,
+            thickness: -0.0,
+            attenuation_color: [1.0; 3],
+        };
+        assert!(
+            f_default_neg.instances[0]
+                .material
+                .transmission
+                .is_default()
+        );
+        assert_eq!(f_default_neg.ir_hash().unwrap(), base_hash);
+
+        let mut f_tint = trans_frame.clone();
+        f_tint.instances[0].material.transmission.attenuation_color = [1.0, 0.5, 0.5];
+        assert_ne!(f_tint.ir_hash().unwrap(), h_trans);
+
+        // Clearing back to default restores exact baseline hash.
+        let mut cleared = trans_frame.clone();
+        cleared.instances[0].material.transmission = TransmissionConfig::DEFAULT;
+        assert_eq!(cleared.ir_hash().unwrap(), base_hash);
+
+        // 3. Negative bounds and invariant rejections (including alpha_cutoff + transmission).
+        let bad_configs = [
+            TransmissionConfig::new(-0.01, 1.5, 0.1),
+            TransmissionConfig::new(1.01, 1.5, 0.1),
+            TransmissionConfig::new(f32::NAN, 1.5, 0.1),
+            TransmissionConfig::new(f32::INFINITY, 1.5, 0.1),
+            TransmissionConfig::new(0.5, 0.99, 0.1),
+            TransmissionConfig::new(0.5, MAX_TRANSMISSION_IOR + 0.01, 0.1),
+            TransmissionConfig::new(0.5, f32::NAN, 0.1),
+            TransmissionConfig::new(0.5, 1.5, -0.01),
+            TransmissionConfig::new(0.5, 1.5, MAX_TRANSMISSION_THICKNESS + 0.01),
+            TransmissionConfig::new(0.5, 1.5, f32::INFINITY),
+            TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([-0.01, 1.0, 1.0]),
+            TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([1.0, 1.01, 1.0]),
+            TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([1.0, 1.0, f32::NAN]),
+        ];
+        for bad in bad_configs {
+            assert!(
+                bad.validate("test").is_err(),
+                "expected TransmissionConfig::validate failure for {bad:?}"
+            );
+            let mut f = base.clone();
+            f.instances[0].material.transmission = bad;
+            assert!(f.validate().is_err(), "Frame::validate must reject {bad:?}");
+        }
+
+        // Unknown fields rejected (`deny_unknown_fields`).
+        assert!(
+            serde_json::from_str::<TransmissionConfig>(
+                r#"{"factor":0.5,"ior":1.5,"thickness":0.1,"extra":1}"#
+            )
+            .is_err()
+        );
+
+        // alpha_cutoff + active transmission must be rejected; alpha_cutoff + default transmission is allowed.
+        let cutout_ok = Material {
+            alpha_cutoff: Some(0.5),
+            ..Material::default()
+        };
+        assert!(cutout_ok.validate("test").is_ok());
+
+        let mut cutout_bad = cutout_ok.with_transmission(TransmissionConfig::new(0.5, 1.5, 0.1));
+        let err = cutout_bad.validate("test").unwrap_err();
+        assert!(
+            err.message.contains("alpha_cutoff") && err.message.contains("transmission"),
+            "unexpected error: {}",
+            err.message
+        );
+        cutout_bad.transmission = TransmissionConfig::DEFAULT;
+        assert!(cutout_bad.validate("test").is_ok());
+    }
 }

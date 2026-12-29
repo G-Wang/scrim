@@ -62,6 +62,8 @@ mod pr4a_tests;
 mod reflection_probe;
 #[cfg(test)]
 mod reflection_probe_tests;
+#[cfg(test)]
+mod refraction_tests;
 mod shadow;
 mod skin;
 #[cfg(test)]
@@ -122,6 +124,7 @@ pub struct Renderer {
     frame_bgl: wgpu::BindGroupLayout,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
+    refraction_shadow_bind_group: Option<wgpu::BindGroup>,
     main_pl: wgpu::PipelineLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_mask_pipeline: wgpu::RenderPipeline,

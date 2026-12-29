@@ -341,6 +341,7 @@ impl Renderer {
                 alpha_masked,
                 translucent,
                 reflective_receiver: inst.material.reflection_strength > 0.0,
+                refractive: inst.material.transmission.is_active(),
             });
         }
         if instance_gpu.is_empty() {
@@ -401,7 +402,7 @@ impl Renderer {
                 &self.shadow_view,
                 &self.shadow_sampler,
                 self.target_format,
-                self.hdr_caps.filterable_hdr,
+                self.hdr_caps,
                 self.cfg.width,
                 self.cfg.height,
             ));

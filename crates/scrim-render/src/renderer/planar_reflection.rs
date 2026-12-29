@@ -129,6 +129,9 @@ pub(super) fn build_mirrored_camera_plan(
     // Sample Split 1 (whole-room shadow map) in Pass 0r while keeping `cascade_atlas` intact,
     // so reflected surfaces outside the main camera's near frustum stay uniformly shadowed.
     uniforms.cascade_params = [0.0; 4];
+    // Disable screen-space refraction sampling during Pass 0r (`refraction_params.x = 0.0`)
+    // so mirrored reflections never perform recursive scene snapshot copies or read @binding(9..10).
+    uniforms.refraction_params[0] = 0.0;
 
     Some(MirroredCameraPlan {
         uniforms,

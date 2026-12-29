@@ -385,12 +385,14 @@ pub(super) fn device_sizes(frame: &Frame, limit: u32) -> Result<(), Error> {
 
 // Both pass selection and shadow fitting call this after Frame::validate.
 // Alpha-cutout (`alpha_cutoff.is_some()`) routes through the opaque + cutout-shadow
-// pipelines and never through sorted translucency.
+// pipelines and never through sorted translucency. Transmissive materials always
+// route through sorted translucency (Pass 1b when HDR refraction is active).
 pub(super) fn translucent(frame: &Frame, m: &Material) -> bool {
     if m.alpha_cutoff.is_some() {
         return false;
     }
-    m.albedo[3] < 1.0
+    m.transmission.is_active()
+        || m.albedo[3] < 1.0
         || m.base_color_texture
             .is_some_and(|k| frame.textures[&k].has_alpha())
 }

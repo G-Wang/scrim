@@ -207,6 +207,14 @@ impl Frame {
                 "content_hash": format!("{:016x}{:016x}", hash[0], hash[1]),
             });
         }
+        let transmission_instances = self
+            .instances
+            .iter()
+            .filter(|i| i.material.transmission.is_active())
+            .count();
+        if transmission_instances > 0 {
+            report["transmission_instances"] = json!(transmission_instances);
+        }
         report
     }
 }

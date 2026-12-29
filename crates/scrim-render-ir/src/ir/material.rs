@@ -166,6 +166,23 @@ pub struct Material {
         skip_serializing_if = "is_default_lightmap_intensity"
     )]
     pub lightmap_intensity: f32,
+    /// Opt-in depth-aware screen-space refraction / transmission parameters for translucent
+    /// water and glass (default disabled, omitted on wire).
+    ///
+    /// When [`TransmissionConfig::factor`] `> 0.0` and `post_fx.hdr_pipeline` is enabled, the
+    /// renderer snapshots the resolved opaque linear HDR color and depth before rendering
+    /// translucent geometry and evaluates Snell refraction + view-space depth foreground
+    /// rejection from the final shaded normal (including `SurfaceShader::normal_offset`).
+    /// Only opaque scene geometry enters the refraction snapshot (single-pass approximation:
+    /// at `factor == 1.0` and `alpha >= 0.05`, the refractive surface writes `eff_alpha = 1.0`
+    /// and replaces other translucent surfaces behind it rather than double-refracting). In
+    /// non-refractive passes (SDR mode, planar reflection Pass 0r, and reflection probe bakes),
+    /// active transmission falls back to dielectric Fresnel straight-alpha transparency (matching
+    /// Pass 1b's background transmittance while proportionally attenuating surface specular and
+    /// emission by the reduced straight alpha) so `alpha = 1.0` glass remains see-through. Cannot
+    /// be combined with [`Material::alpha_cutoff`].
+    #[serde(default, skip_serializing_if = "TransmissionConfig::is_default")]
+    pub transmission: TransmissionConfig,
 }
 
 fn is_zero_surface_params(v: &[[f32; 4]; 4]) -> bool {
@@ -178,6 +195,143 @@ const fn default_contact_fold_frequency() -> f32 {
 
 fn is_default_contact_fold_frequency(v: &f32) -> bool {
     *v == default_contact_fold_frequency()
+}
+
+/// Maximum allowed index of refraction on [`TransmissionConfig::ior`].
+pub const MAX_TRANSMISSION_IOR: f32 = 3.0;
+/// Maximum allowed effective optical thickness (world meters) on [`TransmissionConfig::thickness`].
+pub const MAX_TRANSMISSION_THICKNESS: f32 = 16.0;
+
+const fn default_transmission_ior() -> f32 {
+    1.5
+}
+
+fn is_default_transmission_ior(v: &f32) -> bool {
+    *v == default_transmission_ior()
+}
+
+const fn default_transmission_attenuation_color() -> [f32; 3] {
+    [1.0; 3]
+}
+
+fn is_default_transmission_attenuation_color(v: &[f32; 3]) -> bool {
+    *v == default_transmission_attenuation_color()
+}
+
+/// Opt-in glTF-style depth-aware screen-space refraction / transmission parameters on [`Material`].
+///
+/// At [`Self::DEFAULT`] (`factor = 0.0`, `ior = 1.5`, `thickness = 0.0`,
+/// `attenuation_color = [1.0; 3]`), the renderer skips opaque scene copies and split translucent
+/// passes entirely and `Frame::ir_hash` omits the transmission extension block so existing scenes
+/// stay bit-identical.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransmissionConfig {
+    /// Optical transmission weight in `[0.0, 1.0]` (`0.0` = disabled, `1.0` = fully transmissive).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub factor: f32,
+    /// Dielectric index of refraction in `[1.0, MAX_TRANSMISSION_IOR]` (default `1.5`;
+    /// water `1.333`, glass `1.5`, `1.0` = zero angular ray bend).
+    #[serde(
+        default = "default_transmission_ior",
+        skip_serializing_if = "is_default_transmission_ior"
+    )]
+    pub ior: f32,
+    /// Effective optical refraction thickness in world meters in `[0.0, MAX_TRANSMISSION_THICKNESS]`
+    /// (default `0.0`; `0.0` = zero screen-space displacement).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub thickness: f32,
+    /// Linear RGB tint multiplied into transmitted background radiance (`[0.0, 1.0]` per channel,
+    /// default `[1.0, 1.0, 1.0]` clear).
+    #[serde(
+        default = "default_transmission_attenuation_color",
+        skip_serializing_if = "is_default_transmission_attenuation_color"
+    )]
+    pub attenuation_color: [f32; 3],
+}
+
+impl Default for TransmissionConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TransmissionConfig {
+    /// Neutral disabled transmission configuration (zero GPU pass/copy overhead, omitted on wire/hash).
+    pub const DEFAULT: Self = Self {
+        factor: 0.0,
+        ior: default_transmission_ior(),
+        thickness: 0.0,
+        attenuation_color: default_transmission_attenuation_color(),
+    };
+
+    /// Creates a clear transmissive configuration with `factor ∈ [0, 1]`, `ior ∈ [1, 3]`,
+    /// and effective `thickness ∈ [0, 16]` meters.
+    #[must_use]
+    pub const fn new(factor: f32, ior: f32, thickness: f32) -> Self {
+        Self {
+            factor,
+            ior,
+            thickness,
+            attenuation_color: default_transmission_attenuation_color(),
+        }
+    }
+
+    /// Sets the linear RGB tint multiplied into transmitted background radiance (`[0.0, 1.0]` per channel).
+    #[must_use]
+    pub const fn with_attenuation_color(mut self, color: [f32; 3]) -> Self {
+        self.attenuation_color = color;
+        self
+    }
+
+    /// Returns `true` when every field equals [`Self::DEFAULT`].
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.factor == 0.0
+            && self.ior == default_transmission_ior()
+            && self.thickness == 0.0
+            && self.attenuation_color[0] == 1.0
+            && self.attenuation_color[1] == 1.0
+            && self.attenuation_color[2] == 1.0
+    }
+
+    /// Returns `true` when transmission is enabled (`factor > 0.0`).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.factor > 0.0
+    }
+
+    /// Validates all transmission fields, failing with `E-RENDER` on non-finite or out-of-range values.
+    pub fn validate(&self, ctx: &str) -> Result<(), Error> {
+        if !self.factor.is_finite() || !(0.0..=1.0).contains(&self.factor) {
+            return Err(render_err(format!(
+                "{ctx}.transmission.factor = {} must be finite in [0.0, 1.0]",
+                self.factor
+            )));
+        }
+        if !self.ior.is_finite() || !(1.0..=MAX_TRANSMISSION_IOR).contains(&self.ior) {
+            return Err(render_err(format!(
+                "{ctx}.transmission.ior = {} must be finite in [1.0, {MAX_TRANSMISSION_IOR}]",
+                self.ior
+            )));
+        }
+        if !self.thickness.is_finite()
+            || !(0.0..=MAX_TRANSMISSION_THICKNESS).contains(&self.thickness)
+        {
+            return Err(render_err(format!(
+                "{ctx}.transmission.thickness = {} must be finite in [0.0, {MAX_TRANSMISSION_THICKNESS}]",
+                self.thickness
+            )));
+        }
+        for (c, &v) in self.attenuation_color.iter().enumerate() {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(render_err(format!(
+                    "{ctx}.transmission.attenuation_color[{c}] = {v} must be finite in [0.0, 1.0]"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Opt-in Layer 4 contact-driven skin & tissue shading parameters on [`Material`].
@@ -308,6 +462,7 @@ impl Default for Material {
             lightmap_uv_scale: default_uv_scale(),
             lightmap_uv_offset: [0.0; 2],
             lightmap_intensity: default_lightmap_intensity(),
+            transmission: TransmissionConfig::DEFAULT,
         }
     }
 }
@@ -423,6 +578,13 @@ impl Material {
         self
     }
 
+    /// Sets opt-in depth-aware screen-space refraction / transmission parameters.
+    #[must_use]
+    pub const fn with_transmission(mut self, config: TransmissionConfig) -> Self {
+        self.transmission = config;
+        self
+    }
+
     /// Binds an opt-in [`Frame::surface_shaders`](super::Frame::surface_shaders) numeric key (`eval_surface` WGSL hook)
     /// and sets its 4×`vec4<f32>` `surface_params`.
     ///
@@ -521,6 +683,12 @@ impl Material {
         !self.contact_shading.is_default()
     }
 
+    /// Returns `true` if any transmission parameter differs from [`TransmissionConfig::DEFAULT`].
+    #[must_use]
+    pub const fn has_transmission(&self) -> bool {
+        !self.transmission.is_default()
+    }
+
     /// Returns `true` if `surface_shader` is set or any `surface_params` lane is non-zero.
     #[must_use]
     pub fn has_surface_shader_state(&self) -> bool {
@@ -558,6 +726,7 @@ impl Material {
             lightmap_uv_scale: default_uv_scale(),
             lightmap_uv_offset: [0.0; 2],
             lightmap_intensity: default_lightmap_intensity(),
+            transmission: TransmissionConfig::DEFAULT,
         }
     }
 
@@ -603,6 +772,7 @@ impl Material {
             lightmap_uv_scale: default_uv_scale(),
             lightmap_uv_offset: [0.0; 2],
             lightmap_intensity: default_lightmap_intensity(),
+            transmission: TransmissionConfig::DEFAULT,
         }
     }
 
@@ -648,6 +818,7 @@ impl Material {
             lightmap_uv_scale: default_uv_scale(),
             lightmap_uv_offset: [0.0; 2],
             lightmap_intensity: default_lightmap_intensity(),
+            transmission: TransmissionConfig::DEFAULT,
         }
     }
 
@@ -749,6 +920,12 @@ impl Material {
             )));
         }
         self.contact_shading.validate(ctx)?;
+        self.transmission.validate(ctx)?;
+        if self.alpha_cutoff.is_some() && self.transmission.is_active() {
+            return Err(render_err(format!(
+                "{ctx}.transmission.factor > 0.0 cannot be combined with alpha_cutoff"
+            )));
+        }
         if !self.reflection_strength.is_finite() || !(0.0..=1.0).contains(&self.reflection_strength)
         {
             return Err(render_err(format!(

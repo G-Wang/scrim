@@ -429,6 +429,8 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "ltc_lut_tex",
     "area_lights",
     "reflection_probe_tex",
+    "opaque_color_tex",
+    "opaque_depth_tex",
     "base_color_tex",
     "material_sampler",
     "normal_tex",
@@ -476,6 +478,7 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "geometry_schlick_ggx",
     "geometry_smith",
     "fresnel_schlick",
+    "eval_dielectric_fresnel",
     "env_brdf_approx",
     "sample_sss_delta",
     "motion_fold_slope",
@@ -492,6 +495,7 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "box_project_probe_dir",
     "sample_reflection_probe_mip",
     "sample_reflection_probe",
+    "sample_refraction",
     "duff_tangent_x",
     "ltc_safe_unit",
     "sample_ltc_band",
@@ -889,6 +893,22 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             (
                 "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = eval_shadow_tile_pcf; return surface_output_from_input(in); }",
                 "eval_shadow_tile_pcf",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = opaque_color_tex; return surface_output_from_input(in); }",
+                "opaque_color_tex",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = opaque_depth_tex; return surface_output_from_input(in); }",
+                "opaque_depth_tex",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = sample_refraction(in.world_pos, vec4f(0.0), in.world_normal, in.view_dir, 1.5, 0.1); return o; }",
+                "sample_refraction",
+            ),
+            (
+                "fn eval_dielectric_fresnel(c: f32, ior: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "eval_dielectric_fresnel",
             ),
         ];
         for (src, needle) in cases {

@@ -597,6 +597,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::physics_sweep_capsule_sphere_hash".to_string(),
         case_m8_physics_sweep_capsule_sphere_hash(),
     );
+    cases.insert(
+        "m8::render_ir_transmission_refraction_hash".to_string(),
+        case_m8_render_ir_transmission_refraction_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -8216,6 +8220,138 @@ fn case_m8_physics_sweep_capsule_sphere_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic Render IR gate for opt-in depth-aware screen-space refraction (`#168`):
+/// `TransmissionConfig` bounds, `-0.0` canonicalization, gated `ir_hash` (preserving default
+/// frames bit-identical), serde round-trip, conditional `to_inspect_json`, `alpha_cutoff`
+/// rejection, and `SurfaceShader` internal symbol reservation.
+fn case_m8_render_ir_transmission_refraction_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        Frame, Instance, MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, Material, PostFxConfig,
+        Primitive, SurfaceShaderData, TonemapMode, TransmissionConfig,
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-transmission-refraction-v1");
+
+    let mut base = Frame {
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    base.instances.push(Instance::new(
+        1,
+        "bg_card",
+        Primitive::Cube {
+            half_extents: Vec3::new(1.0, 1.0, 0.001),
+        },
+        Vec3::new(0.0, 0.0, 0.0),
+        Material::emissive(1.0, 0.0, 0.0, 1.0),
+    ));
+    let mut sheet = Material::matte(0.0, 0.0, 0.0, 0.1);
+    sheet.albedo[3] = 0.34;
+    base.instances.push(Instance::new(
+        2,
+        "water_sheet",
+        Primitive::Cube {
+            half_extents: Vec3::new(0.175, 0.104, 0.001),
+        },
+        Vec3::new(0.0, 0.0, 0.176),
+        sheet,
+    ));
+
+    let h_base = base.ir_hash().unwrap();
+    let inspect_base = base.to_inspect_json(640, 360).unwrap();
+    assert!(inspect_base.get("transmission_instances").is_none());
+    h.write_str(&h_base);
+
+    // Active water transmission + Issue #168 SurfaceShader normal perturbation.
+    let mut refr = base.clone();
+    refr.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.normal_offset = vec3f(in.params[0].x, 0.0, 0.0); return o; }",
+        )
+        .unwrap(),
+    );
+    refr.instances[1].material = refr.instances[1].material.with_transmission(
+        TransmissionConfig::new(0.95, 1.333, 0.18).with_attenuation_color([0.75, 0.92, 1.0]),
+    );
+    refr.instances[1].material.surface_shader = Some(1);
+    refr.instances[1].material.surface_params[0][0] = 0.8;
+
+    let h_refr = refr.ir_hash().unwrap();
+    assert_ne!(h_refr, h_base);
+    h.write_str(&h_refr);
+
+    // Canonical serde JSON round-trip preserves exact IR digest.
+    let rt: Frame = serde_json::from_str(&serde_json::to_string(&refr).unwrap()).unwrap();
+    assert_eq!(rt.ir_hash().unwrap(), h_refr);
+
+    let inspect_refr = refr.to_inspect_json(640, 360).unwrap();
+    assert_eq!(inspect_refr["transmission_instances"].as_u64(), Some(1));
+    h.write_u64(inspect_refr["transmission_instances"].as_u64().unwrap());
+
+    // -0.0 canonicalization: thickness = -0.0 must match +0.0 bit-exact.
+    let mut f_pos0 = refr.clone();
+    f_pos0.instances[1].material.transmission.thickness = 0.0;
+    let mut f_neg0 = f_pos0.clone();
+    f_neg0.instances[1].material.transmission.thickness = -0.0;
+    let h_zero = f_pos0.ir_hash().unwrap();
+    assert_eq!(f_neg0.ir_hash().unwrap(), h_zero);
+    h.write_str(&h_zero);
+
+    // Clearing transmission and shader restores baseline digest bit-exact.
+    let mut cleared = refr.clone();
+    cleared.instances[1].material.transmission = TransmissionConfig::DEFAULT;
+    cleared.instances[1].material.surface_shader = None;
+    cleared.instances[1].material.surface_params[0][0] = 0.0;
+    cleared.surface_shaders.clear();
+    assert_eq!(cleared.ir_hash().unwrap(), h_base);
+
+    // Deterministic negative validation checks (E-RENDER).
+    let mut rejects = 0u32;
+    let bad_list = [
+        TransmissionConfig::new(-0.01, 1.5, 0.1),
+        TransmissionConfig::new(1.01, 1.5, 0.1),
+        TransmissionConfig::new(0.5, 0.99, 0.1),
+        TransmissionConfig::new(0.5, MAX_TRANSMISSION_IOR + 0.1, 0.1),
+        TransmissionConfig::new(0.5, 1.5, -0.01),
+        TransmissionConfig::new(0.5, 1.5, MAX_TRANSMISSION_THICKNESS + 0.1),
+        TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([-0.1, 1.0, 1.0]),
+        TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([1.0, 1.1, 1.0]),
+    ];
+    for bad in bad_list {
+        let err = bad.validate("gate").unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        rejects += 1;
+    }
+    let mut cutout_trans =
+        Material::default().with_transmission(TransmissionConfig::new(0.5, 1.5, 0.1));
+    cutout_trans.alpha_cutoff = Some(0.5);
+    assert_eq!(cutout_trans.validate("gate").unwrap_err().code, "E-RENDER");
+    rejects += 1;
+    for sym in [
+        "opaque_color_tex",
+        "opaque_depth_tex",
+        "sample_refraction",
+        "eval_dielectric_fresnel",
+    ] {
+        let src = format!(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ let x = {sym}; return surface_output_from_input(in); }}"
+        );
+        assert_eq!(SurfaceShaderData::new(&src).unwrap_err().code, "E-RENDER");
+        rejects += 1;
+    }
+    assert_eq!(rejects, 13);
+    h.write_u32(rejects);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8565,7 +8701,13 @@ mod tests {
             report.cases.get("m8::physics_sweep_capsule_sphere_hash"),
             Some(&0xcb25_ed7d_0745_d4a8)
         );
-        assert_eq!(report.aggregate_hash, 0x51cc_9737_95c1_2a1c);
+        assert_eq!(
+            report
+                .cases
+                .get("m8::render_ir_transmission_refraction_hash"),
+            Some(&0x6ec4_92b1_104f_8255)
+        );
+        assert_eq!(report.aggregate_hash, 0x4f52_59c1_1044_6b47);
     }
 
     #[test]

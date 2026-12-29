@@ -277,6 +277,7 @@ impl Renderer {
                 alpha_masked,
                 translucent,
                 reflective_receiver: inst.material.reflection_strength > 0.0,
+                refractive: inst.material.transmission.is_active(),
             });
         }
         if instance_gpu.is_empty() {
@@ -290,6 +291,9 @@ impl Renderer {
         let refl_enabled = frame
             .planar_reflection
             .filter(|_| self.hdr_caps.supported && has_refl_receiver);
+        let has_refractive_instance = draw_items.iter().any(|d| d.refractive);
+        let refraction_enabled =
+            use_hdr && self.hdr_caps.refraction_supported() && has_refractive_instance;
         let staged_skin_bgl = if skin_plan.is_some() && self.skin_bgl.is_none() {
             Some(skin::create_skin_bgl(&self.device))
         } else {
@@ -372,7 +376,9 @@ impl Renderer {
         }
         if use_hdr {
             if let Some(hdr) = self.hdr.as_mut() {
-                hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
+                if hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx) {
+                    need_shadow_bg_rebuild = true;
+                }
             } else {
                 let mut hdr = post_fx::HdrState::new(
                     &self.device,
@@ -384,11 +390,11 @@ impl Renderer {
                     &self.shadow_view,
                     &self.shadow_sampler,
                     self.target_format,
-                    self.hdr_caps.filterable_hdr,
+                    self.hdr_caps,
                     cfg.width,
                     cfg.height,
                 );
-                hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
+                let _ = hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
                 self.hdr = Some(hdr);
             }
         } else {
@@ -637,6 +643,8 @@ impl Renderer {
                     &self.ltc_lut_view,
                     &self.area_light_uniform_buf,
                     probe_view,
+                    &self.planar_refl_fallback_view,
+                    &self.point_shadow_fallback_view,
                 );
                 self.planar_reflection = Some(planar_reflection::PlanarReflectionState::new(
                     &self.device,
@@ -721,7 +729,7 @@ impl Renderer {
 
             let cull_sw = timing_on.then(scrim_core::time::StopWatch::start);
             let frustum = frustum::Frustum::from_view_proj(main_view_proj);
-            let (view_visible, view_has_refl_receiver) =
+            let (view_visible, view_has_refl_receiver, view_has_refractive) =
                 cull_view_instances(frustum, &draw_items, &world_aabbs, &mut visible_mask);
             let view_culled = instances.len() - view_visible;
             if let Some(sw) = cull_sw {
@@ -729,6 +737,20 @@ impl Renderer {
             }
 
             let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
+            let refraction_active_for_view = if refraction_enabled && view_has_refractive {
+                let mut need_refr_bg = self.refraction_shadow_bind_group.is_none();
+                if let Some(hdr) = self.hdr.as_mut()
+                    && hdr.ensure_refraction_targets(&self.device)
+                {
+                    need_refr_bg = true;
+                }
+                if need_refr_bg {
+                    self.rebuild_shadow_bind_groups();
+                }
+                self.refraction_shadow_bind_group.is_some()
+            } else {
+                false
+            };
             // Skip Pass 0r when this view's conservative main frustum mask contains no
             // reflective receiver. Unknown bounds stay `true` in `visible_mask` so they remain
             // conservative, and Pass 0r still uses the separate mirrored frustum for casters.
@@ -744,6 +766,10 @@ impl Renderer {
             } else {
                 None
             };
+            // Enable Pass 1b screen-space refraction in main uniforms AFTER building the mirrored
+            // camera plan (so Pass 0r always sees `refraction_params.x == 0.0`) and BEFORE staging
+            // `[plan.uniforms, uniforms]` so the post-Pass-0r uniform restore preserves `x == 1.0`.
+            uniforms.refraction_params[0] = f32::from(refraction_active_for_view);
             if let (Some(refl_cfg), Some(plan)) = (refl_enabled, refl_plan.as_ref()) {
                 uniforms.cam_up[3] = 1.0;
                 uniforms.refl_params = [
@@ -855,24 +881,28 @@ impl Renderer {
             let hdr_state = if use_hdr { self.hdr.as_ref() } else { None };
             let main_depth_view = hdr_state.map_or(&self.depth_view, |hdr| &hdr.scene_depth_view);
 
-            // Pass 1: Sky backdrop (when opaque) -> Opaque PBR -> Back-to-front Translucent PBR
-            let (view_opaque_draws, view_translucent_draws) = self.encode_main_scene_pass(
-                &mut encoder,
-                &mut gpu_rec,
-                view,
-                use_hdr,
-                transparent_bg,
-                has_static_translucent,
-                has_skinned_translucent,
-                final_color_view,
-                &ephemeral_surface_pipelines,
-                &draw_items,
-                &pending,
-                skin_upload.as_ref(),
-                instances,
-                camera.eye,
-                &visible_mask,
-            );
+            // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
+            // (split into Pass 1a opaque -> color+depth snapshot -> Pass 1b refraction when active).
+            let (view_opaque_draws, view_translucent_draws, view_refraction_passes) = self
+                .encode_main_scene_pass(
+                    &mut encoder,
+                    &mut gpu_rec,
+                    view,
+                    use_hdr,
+                    transparent_bg,
+                    has_static_translucent,
+                    has_skinned_translucent,
+                    refraction_active_for_view,
+                    final_color_view,
+                    &ephemeral_surface_pipelines,
+                    &draw_items,
+                    &pending,
+                    skin_upload.as_ref(),
+                    instances,
+                    camera.eye,
+                    &visible_mask,
+                );
+            frame_stats.refraction_passes += view_refraction_passes;
 
             let view_main_draws = view_opaque_draws + view_translucent_draws;
             #[cfg(test)]
@@ -1414,6 +1444,7 @@ impl Renderer {
         transparent_bg: bool,
         has_static_translucent: bool,
         has_skinned_translucent: bool,
+        refraction_active_for_view: bool,
         final_color_view: &wgpu::TextureView,
         ephemeral_surface_pipelines: &EphemeralSurfacePipelines,
         draw_items: &[DrawItem],
@@ -1422,7 +1453,7 @@ impl Renderer {
         instances: &[Instance],
         camera_eye: Vec3,
         visible_mask: &[bool],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let hdr_state = if use_hdr { self.hdr.as_ref() } else { None };
         let (main_color_view, main_depth_view, sky_pipe, opaque_pipe, translucent_pipe) =
             if let Some(hdr) = hdr_state {
@@ -1481,6 +1512,142 @@ impl Renderer {
         } else {
             wgpu::Color::BLACK
         };
+        let main_target = if use_hdr {
+            surface_shader::SurfaceTargetFormat::Hdr
+        } else {
+            surface_shader::SurfaceTargetFormat::Sdr
+        };
+        let main_translucent_blend = if !use_hdr && transparent_bg {
+            surface_shader::SurfaceBlendMode::TransparentTranslucent
+        } else {
+            surface_shader::SurfaceBlendMode::Translucent
+        };
+
+        if refraction_active_for_view
+            && let (Some(hdr), Some(refr_shadow_bg)) =
+                (hdr_state, self.refraction_shadow_bind_group.as_ref())
+            && let (Some(refr_color_view), Some(refr_depth_view)) = (
+                hdr.refraction_color_view.as_ref(),
+                hdr.refraction_depth_view.as_ref(),
+            )
+        {
+            // Pass 1a: Sky backdrop + Opaque PBR into linear HDR scene color + depth targets.
+            let (opaque_draws, mut translucent_order) = {
+                let timestamp_writes = gpu_rec
+                    .as_mut()
+                    .and_then(|t| t.next_pass_writes("main", view));
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-main-opaque-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: main_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: main_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                if !transparent_bg {
+                    pass.set_pipeline(sky_pipe);
+                    pass.set_bind_group(0, &self.frame_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+
+                self.encode_opaque_draws(
+                    &mut pass,
+                    opaque_pipe,
+                    skin_opaque_pipe,
+                    ephemeral_surface_pipelines,
+                    main_target,
+                    false,
+                    &self.shadow_bind_group,
+                    draw_items,
+                    pending,
+                    skin_upload,
+                    instances,
+                    camera_eye,
+                    visible_mask,
+                )
+            };
+
+            // Snapshot the completed opaque HDR color & depth targets for read-only sampling in Pass 1b.
+            let color_tex = hdr.scene_hdr_view.texture();
+            let extent = wgpu::Extent3d {
+                width: color_tex.width(),
+                height: color_tex.height(),
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                color_tex.as_image_copy(),
+                refr_color_view.texture().as_image_copy(),
+                extent,
+            );
+            encoder.copy_texture_to_texture(
+                hdr.scene_depth_view.texture().as_image_copy(),
+                refr_depth_view.texture().as_image_copy(),
+                extent,
+            );
+
+            // Pass 1b: Back-to-front Translucent + Refractive PBR with LoadOp::Load and
+            // read-only opaque color/depth snapshots bound at @group(1) @binding(9..10).
+            let translucent_draws = {
+                let timestamp_writes = gpu_rec
+                    .as_mut()
+                    .and_then(|t| t.next_pass_writes("refraction", view));
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-refraction-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: main_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: main_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                self.encode_translucent_draws(
+                    &mut pass,
+                    translucent_pipe,
+                    skin_translucent_pipe,
+                    ephemeral_surface_pipelines,
+                    main_target,
+                    main_translucent_blend,
+                    false,
+                    refr_shadow_bg,
+                    draw_items,
+                    &mut translucent_order,
+                    pending,
+                    skin_upload,
+                )
+            };
+            return (opaque_draws, translucent_draws, 1);
+        }
 
         let timestamp_writes = gpu_rec
             .as_mut()
@@ -1516,17 +1683,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
 
-        let main_target = if use_hdr {
-            surface_shader::SurfaceTargetFormat::Hdr
-        } else {
-            surface_shader::SurfaceTargetFormat::Sdr
-        };
-        let main_translucent_blend = if !use_hdr && transparent_bg {
-            surface_shader::SurfaceBlendMode::TransparentTranslucent
-        } else {
-            surface_shader::SurfaceBlendMode::Translucent
-        };
-        self.encode_scene_draws(
+        let (opaque_draws, translucent_draws) = self.encode_scene_draws(
             &mut pass,
             opaque_pipe,
             translucent_pipe,
@@ -1543,7 +1700,8 @@ impl Renderer {
             instances,
             camera_eye,
             visible_mask,
-        )
+        );
+        (opaque_draws, translucent_draws, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1957,16 +2115,13 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_scene_draws<'a>(
+    fn encode_opaque_draws<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'a>,
         opaque_pipe: &'a wgpu::RenderPipeline,
-        translucent_pipe: &'a wgpu::RenderPipeline,
         skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
-        skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
         ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
         surface_target: surface_shader::SurfaceTargetFormat,
-        translucent_blend: surface_shader::SurfaceBlendMode,
         reflection_cw: bool,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
@@ -1975,7 +2130,7 @@ impl Renderer {
         instances: &[Instance],
         sort_eye: Vec3,
         visible_mask: &[bool],
-    ) -> (usize, usize)
+    ) -> (usize, Vec<(f32, usize)>)
     where
         Self: 'a,
     {
@@ -2007,7 +2162,7 @@ impl Renderer {
             }
             if item.translucent {
                 let d2 = (instances[item.idx as usize].position - sort_eye).length_squared();
-                translucent_order.push((d2, item));
+                translucent_order.push((d2, i));
                 i += 1;
                 continue;
             }
@@ -2043,65 +2198,141 @@ impl Renderer {
             }
             i = j;
         }
-        let opaque_draws = opaque.draws;
+        (opaque.draws, translucent_order)
+    }
 
-        let mut translucent_draws = 0usize;
-        if !translucent_order.is_empty() {
-            translucent_order
-                .sort_by(|(da, a), (db, b)| db.total_cmp(da).then_with(|| a.idx.cmp(&b.idx)));
-            let mut translucent = RunEmitter::new(
-                translucent_pipe,
-                skin_translucent_pipe,
-                Some(SurfacePipelineResolver {
-                    cache: &self.surface_shaders,
-                    ephemeral: ephemeral_surface_pipelines,
-                    target: surface_target,
-                    blend: translucent_blend,
-                    reflection_cw,
-                }),
-                &self.frame_bg,
-                Some(shadow_bg),
-                &self.textures,
-                skin_upload,
-                Some(2),
-                3,
-                true,
-            );
-            let mut i = 0usize;
-            while i < translucent_order.len() {
-                let item = translucent_order[i].1;
-                let start = item.idx;
-                let mut end = start + 1;
-                let mut j = i + 1;
-                while j < translucent_order.len() {
-                    let next = translucent_order[j].1;
-                    if next.idx != end
-                        || next.is_custom != item.is_custom
-                        || next.key != item.key
-                        || next.skin_palette != item.skin_palette
-                        || next.surface_shader != item.surface_shader
-                        || next.mat_key != item.mat_key
-                    {
-                        break;
-                    }
-                    end += 1;
-                    j += 1;
-                }
-                if let Some(m) = self.lookup_mesh(item, pending) {
-                    translucent.emit(
-                        pass,
-                        m,
-                        item.skin_palette,
-                        item.surface_shader,
-                        item.mat_key,
-                        start,
-                        end,
-                    );
-                }
-                i = j;
-            }
-            translucent_draws = translucent.draws;
+    #[allow(clippy::too_many_arguments)]
+    fn encode_translucent_draws<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'a>,
+        translucent_pipe: &'a wgpu::RenderPipeline,
+        skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
+        ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
+        surface_target: surface_shader::SurfaceTargetFormat,
+        translucent_blend: surface_shader::SurfaceBlendMode,
+        reflection_cw: bool,
+        shadow_bg: &'a wgpu::BindGroup,
+        draw_items: &'a [DrawItem],
+        translucent_order: &mut [(f32, usize)],
+        pending: &'a BTreeMap<String, GpuMesh>,
+        skin_upload: Option<&'a skin::SkinFrameUpload>,
+    ) -> usize
+    where
+        Self: 'a,
+    {
+        if translucent_order.is_empty() {
+            return 0;
         }
+        translucent_order.sort_by(|&(da, ia), &(db, ib)| {
+            db.total_cmp(&da)
+                .then_with(|| draw_items[ia].idx.cmp(&draw_items[ib].idx))
+        });
+        let mut translucent = RunEmitter::new(
+            translucent_pipe,
+            skin_translucent_pipe,
+            Some(SurfacePipelineResolver {
+                cache: &self.surface_shaders,
+                ephemeral: ephemeral_surface_pipelines,
+                target: surface_target,
+                blend: translucent_blend,
+                reflection_cw,
+            }),
+            &self.frame_bg,
+            Some(shadow_bg),
+            &self.textures,
+            skin_upload,
+            Some(2),
+            3,
+            true,
+        );
+        let mut i = 0usize;
+        while i < translucent_order.len() {
+            let item = &draw_items[translucent_order[i].1];
+            let start = item.idx;
+            let mut end = start + 1;
+            let mut j = i + 1;
+            while j < translucent_order.len() {
+                let next = &draw_items[translucent_order[j].1];
+                if next.idx != end
+                    || next.is_custom != item.is_custom
+                    || next.key != item.key
+                    || next.skin_palette != item.skin_palette
+                    || next.surface_shader != item.surface_shader
+                    || next.mat_key != item.mat_key
+                {
+                    break;
+                }
+                end += 1;
+                j += 1;
+            }
+            if let Some(m) = self.lookup_mesh(item, pending) {
+                translucent.emit(
+                    pass,
+                    m,
+                    item.skin_palette,
+                    item.surface_shader,
+                    item.mat_key,
+                    start,
+                    end,
+                );
+            }
+            i = j;
+        }
+        translucent.draws
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_scene_draws<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'a>,
+        opaque_pipe: &'a wgpu::RenderPipeline,
+        translucent_pipe: &'a wgpu::RenderPipeline,
+        skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
+        skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
+        ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
+        surface_target: surface_shader::SurfaceTargetFormat,
+        translucent_blend: surface_shader::SurfaceBlendMode,
+        reflection_cw: bool,
+        shadow_bg: &'a wgpu::BindGroup,
+        draw_items: &'a [DrawItem],
+        pending: &'a BTreeMap<String, GpuMesh>,
+        skin_upload: Option<&'a skin::SkinFrameUpload>,
+        instances: &[Instance],
+        sort_eye: Vec3,
+        visible_mask: &[bool],
+    ) -> (usize, usize)
+    where
+        Self: 'a,
+    {
+        let (opaque_draws, mut translucent_order) = self.encode_opaque_draws(
+            pass,
+            opaque_pipe,
+            skin_opaque_pipe,
+            ephemeral_surface_pipelines,
+            surface_target,
+            reflection_cw,
+            shadow_bg,
+            draw_items,
+            pending,
+            skin_upload,
+            instances,
+            sort_eye,
+            visible_mask,
+        );
+        let translucent_draws = self.encode_translucent_draws(
+            pass,
+            translucent_pipe,
+            skin_translucent_pipe,
+            ephemeral_surface_pipelines,
+            surface_target,
+            translucent_blend,
+            reflection_cw,
+            shadow_bg,
+            draw_items,
+            &mut translucent_order,
+            pending,
+            skin_upload,
+        );
         (opaque_draws, translucent_draws)
     }
 }

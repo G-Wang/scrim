@@ -558,6 +558,18 @@ impl Frame {
                 h.write_u64(word);
             }
         }
+
+        // Gated Issue #168 depth-aware transmission/refraction block (preserves all 39 prior golden digests when default).
+        if instances.iter().any(|i| i.material.has_transmission()) {
+            h.write_str("scrim-render-ir-transmission-v1");
+            for inst in instances {
+                let tr = &inst.material.transmission;
+                h.write_f32(tr.factor);
+                h.write_f32(tr.ior);
+                h.write_f32(tr.thickness);
+                hash_f32_slice(&mut h, &tr.attenuation_color);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 }
