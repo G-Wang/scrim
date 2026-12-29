@@ -44,12 +44,13 @@ pub(super) struct FrameUniformsGpu {
     pub(super) probe_pos_intensity: [f32; 4],
     pub(super) probe_box_min_flags: [f32; 4],
     pub(super) probe_box_max_mips: [f32; 4],
+    pub(super) refraction_params: [f32; 4],
 }
 
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 1488);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1504);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -72,8 +73,10 @@ pub(super) struct InstanceGpu {
     pub(super) diffuse_irradiance_r: [f32; 4],
     pub(super) diffuse_irradiance_g: [f32; 4],
     pub(super) diffuse_irradiance_b: [f32; 4],
+    pub(super) transmission_params: [f32; 4],
+    pub(super) transmission_tint: [f32; 4],
 }
-const _: () = assert!(size_of::<InstanceGpu>() == 432);
+const _: () = assert!(size_of::<InstanceGpu>() == 464);
 
 pub(super) struct GpuMesh {
     pub(super) vb: wgpu::Buffer,
@@ -450,7 +453,7 @@ pub(super) fn needs_world_overflow_check(inst: &Instance) -> bool {
         && local.max.cmple(limit).all())
 }
 
-/// Packs one [`Instance`] into its GPU storage-buffer representation (`432 B`), shared by
+/// Packs one [`Instance`] into its GPU storage-buffer representation (`464 B`), shared by
 /// both `Renderer::draw_views` and `Renderer::bake_reflection_probe` so field layouts never drift.
 pub(super) fn build_instance_gpu(
     frame: &Frame,
@@ -558,6 +561,18 @@ pub(super) fn build_instance_gpu(
         diffuse_irradiance_r: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.r),
         diffuse_irradiance_g: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.g),
         diffuse_irradiance_b: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.b),
+        transmission_params: [
+            inst.material.transmission.factor,
+            inst.material.transmission.ior,
+            inst.material.transmission.thickness,
+            0.0,
+        ],
+        transmission_tint: [
+            inst.material.transmission.attenuation_color[0],
+            inst.material.transmission.attenuation_color[1],
+            inst.material.transmission.attenuation_color[2],
+            0.0,
+        ],
     }
 }
 
@@ -701,6 +716,7 @@ pub(super) fn build_frame_uniforms(
         probe_pos_intensity,
         probe_box_min_flags,
         probe_box_max_mips,
+        refraction_params: [0.0, camera.near, camera.far, 0.0],
     }
 }
 

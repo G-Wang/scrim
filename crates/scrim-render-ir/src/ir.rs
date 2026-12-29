@@ -87,7 +87,10 @@ pub use self::frame::{Frame, PreparedFrame, PreparedSkinStats, ProjectedInstance
 pub use self::lights::{
     AreaLight, DirectionalLight, DirectionalShadowBias, DirectionalShadowCascadeConfig, PointLight,
 };
-pub use self::material::{ContactShadingConfig, Material, srgb_to_linear_channel};
+pub use self::material::{
+    ContactShadingConfig, MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, Material,
+    TransmissionConfig, srgb_to_linear_channel,
+};
 pub use self::post_fx::{
     BloomConfig, ContactAoConfig, DofConfig, LocalFogVolume, MAX_PLANAR_REFLECTION_FILTER_MIPS,
     OccludedHighlightConfig, OutlineConfig, PlanarReflectionConfig, PostFxConfig, SpatialAaConfig,

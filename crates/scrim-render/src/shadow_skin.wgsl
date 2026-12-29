@@ -29,6 +29,7 @@ struct FrameUniforms {
     probe_pos_intensity: vec4<f32>,
     probe_box_min_flags: vec4<f32>,
     probe_box_max_mips: vec4<f32>,
+    refraction_params: vec4<f32>,
 }
 
 struct InstanceGpu {
@@ -50,6 +51,8 @@ struct InstanceGpu {
     diffuse_irradiance_r: vec4<f32>,
     diffuse_irradiance_g: vec4<f32>,
     diffuse_irradiance_b: vec4<f32>,
+    transmission_params: vec4<f32>,
+    transmission_tint: vec4<f32>,
 }
 
 @group(0) @binding(0)

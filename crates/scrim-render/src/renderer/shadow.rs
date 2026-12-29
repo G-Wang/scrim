@@ -21,6 +21,7 @@ pub(super) struct DrawItem {
     pub(super) alpha_masked: bool,
     pub(super) translucent: bool,
     pub(super) reflective_receiver: bool,
+    pub(super) refractive: bool,
 }
 
 /// Maximal contiguous run of batchable shadow casters (`draw_items[item_start..item_end]`).
@@ -48,20 +49,22 @@ pub(super) struct ShadowDrawRange {
 }
 
 /// Populates `visible_mask` for a single camera view and returns
-/// `(visible_count, has_visible_reflective_receiver)`.
+/// `(visible_count, has_visible_reflective_receiver, has_visible_refractive)`.
 ///
 /// Missing world bounds (`None`) or a degenerate frustum (`None`) fail open (`true`)
-/// so culling stays conservative for both main-pass visibility and planar-reflection gating.
+/// so culling stays conservative for main-pass visibility, planar-reflection gating,
+/// and opaque refraction snapshot gating.
 pub(super) fn cull_view_instances(
     frustum: Option<frustum::Frustum>,
     draw_items: &[DrawItem],
     world_aabbs: &[Option<Aabb>],
     visible_mask: &mut Vec<bool>,
-) -> (usize, bool) {
+) -> (usize, bool, bool) {
     debug_assert_eq!(draw_items.len(), world_aabbs.len());
     visible_mask.clear();
     let mut visible = 0usize;
     let mut has_refl_receiver = false;
+    let mut has_refractive = false;
     for (item, &aabb) in draw_items.iter().zip(world_aabbs) {
         let vis = match (frustum, aabb) {
             (Some(f), Some(b)) => f.intersects_aabb(b),
@@ -69,11 +72,16 @@ pub(super) fn cull_view_instances(
         };
         visible_mask.push(vis);
         visible += usize::from(vis);
-        if vis && item.reflective_receiver {
-            has_refl_receiver = true;
+        if vis {
+            if item.reflective_receiver {
+                has_refl_receiver = true;
+            }
+            if item.refractive {
+                has_refractive = true;
+            }
         }
     }
-    (visible, has_refl_receiver)
+    (visible, has_refl_receiver, has_refractive)
 }
 
 pub(super) fn same_shadow_run(

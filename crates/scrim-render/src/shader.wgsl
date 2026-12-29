@@ -29,6 +29,7 @@ struct FrameUniforms {
     probe_pos_intensity: vec4<f32>, // xyz = probe world pos, w = intensity (0 = disabled)
     probe_box_min_flags: vec4<f32>, // xyz = box min, w = 1.0 if box projection enabled else 0.0
     probe_box_max_mips: vec4<f32>,  // xyz = box max, w = max mip index (mip_levels - 1)
+    refraction_params: vec4<f32>,   // x = active (1 in Pass 1b when HDR refraction snapshots are bound), y = near, z = far, w = 0
 }
 
 struct InstanceGpu {
@@ -50,6 +51,8 @@ struct InstanceGpu {
     diffuse_irradiance_r: vec4<f32>,  // linear L1 [nx, ny, nz, c] red irradiance
     diffuse_irradiance_g: vec4<f32>,  // linear L1 [nx, ny, nz, c] green irradiance
     diffuse_irradiance_b: vec4<f32>,  // linear L1 [nx, ny, nz, c] blue irradiance
+    transmission_params: vec4<f32>,   // x = factor (0..=1), y = ior (1..=3), z = thickness (0..=16), w = 0
+    transmission_tint: vec4<f32>,     // xyz = linear attenuation_color, w = 0
 }
 
 @group(0) @binding(0)
@@ -108,6 +111,12 @@ var<uniform> area_lights: AreaLightUniforms;
 
 @group(1) @binding(8)
 var reflection_probe_tex: texture_2d<f32>;
+
+@group(1) @binding(9)
+var opaque_color_tex: texture_2d<f32>;
+
+@group(1) @binding(10)
+var opaque_depth_tex: texture_depth_2d;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -1293,6 +1302,112 @@ fn eval_ltc_area_light(
     return rad * (kd_albedo * diff_form + spec_scale * spec_form);
 }
 
+// ---------- Opt-in Depth-Aware Screen-Space Refraction (Issue #168) ----------
+
+// Exact unpolarized dielectric Fresnel reflectance for air (n1 = 1.0) -> medium (n2 = ior >= 1.0).
+// Returns 0.0 across all angles when ior <= 1.0001 and approaches 1.0 at grazing incidence.
+fn eval_dielectric_fresnel(cos_theta: f32, ior: f32) -> f32 {
+    if ior <= 1.0001 {
+        return 0.0;
+    }
+    let c = clamp(cos_theta, 0.0, 1.0);
+    let g2 = ior * ior - 1.0 + c * c;
+    if g2 <= 0.0 {
+        return 1.0;
+    }
+    let g = sqrt(g2);
+    let a = (g - c) / max(g + c, 1e-6);
+    let b = (c * (g + c) - 1.0) / max(c * (g - c) + 1.0, 1e-6);
+    return clamp(0.5 * a * a * (1.0 + b * b), 0.0, 1.0);
+}
+
+// World-space Snell refraction into the Pass 1a linear HDR opaque color snapshot with
+// 4-tap non-filterable textureLoad bilinear filtering and per-tap opaque depth foreground
+// rejection (zero extra samplers, zero foreground bleed, valid in non-uniform control flow).
+fn sample_refraction(
+    world_pos: vec3<f32>,
+    clip_pos: vec4<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    ior: f32,
+    thickness: f32,
+) -> vec3<f32> {
+    let dims_u = textureDimensions(opaque_color_tex, 0);
+    let dims = vec2<f32>(f32(max(dims_u.x, 1u)), f32(max(dims_u.y, 1u)));
+    let max_coord = vec2<i32>(max(i32(dims_u.x) - 1, 0), max(i32(dims_u.y) - 1, 0));
+    let base_coord = clamp(vec2<i32>(floor(clip_pos.xy)), vec2<i32>(0), max_coord);
+
+    if thickness <= 1e-6 || ior <= 1.0001 {
+        return sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+    }
+
+    let half_tex = vec2<f32>(0.5) / dims;
+    let base_uv = clamp(clip_pos.xy / dims, half_tex, vec2<f32>(1.0) - half_tex);
+
+    // Ensure the refracting normal faces the camera without flipping lateral slope sign.
+    let n_push = min(dot(n, v) - 0.05, 0.0);
+    let n_cand = n - v * n_push;
+    let n_cand_len = length(n_cand);
+    let n_refr = select(v, n_cand / max(n_cand_len, 1e-6), n_cand_len > 1e-6);
+
+    let r_raw = refract(-v, n_refr, 1.0 / ior);
+    let r_len = length(r_raw);
+    let refr_dir = select(-v, r_raw / max(r_len, 1e-6), r_len > 1e-4);
+
+    let refr_world = world_pos + refr_dir * thickness;
+    let refr_clip = frame.view_proj * vec4<f32>(refr_world, 1.0);
+    var refr_uv = base_uv;
+    if refr_clip.w > 1e-4 {
+        let refr_ndc = refr_clip.xy / refr_clip.w;
+        let cand_uv = vec2<f32>(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5);
+        if (bitcast<u32>(cand_uv.x) & 0x7F800000u) != 0x7F800000u
+            && (bitcast<u32>(cand_uv.y) & 0x7F800000u) != 0x7F800000u
+        {
+            refr_uv = clamp(cand_uv, half_tex, vec2<f32>(1.0) - half_tex);
+        }
+    }
+
+    let fcoord = refr_uv * dims - vec2<f32>(0.5);
+    let c0 = vec2<i32>(floor(fcoord));
+    let frac = clamp(fcoord - vec2<f32>(c0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let p00 = clamp(c0, vec2<i32>(0), max_coord);
+    let p10 = clamp(c0 + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
+    let p01 = clamp(c0 + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
+    let p11 = clamp(c0 + vec2<i32>(1, 1), vec2<i32>(0), max_coord);
+
+    // Reject foreground opaque texels strictly closer than this refracting fragment in
+    // view-space linear meters (overflow-safe form matching `post_fx.wgsl`) so near
+    // foreground objects never bleed into the sheet even under mid/far clip-depth compression.
+    let near = max(frame.refraction_params.y, 1e-6);
+    let far = max(frame.refraction_params.z, near * 1.001);
+    let ratio = near / far;
+    let frag_z = clamp(near / max((1.0 - clip_pos.z) + clip_pos.z * ratio, 1e-30), near, far);
+    let z_thresh = frag_z - max(frag_z * 1e-4, 1e-4);
+
+    let d00 = textureLoad(opaque_depth_tex, p00, 0);
+    let d10 = textureLoad(opaque_depth_tex, p10, 0);
+    let d01 = textureLoad(opaque_depth_tex, p01, 0);
+    let d11 = textureLoad(opaque_depth_tex, p11, 0);
+    let z00 = clamp(near / max((1.0 - d00) + d00 * ratio, 1e-30), near, far);
+    let z10 = clamp(near / max((1.0 - d10) + d10 * ratio, 1e-30), near, far);
+    let z01 = clamp(near / max((1.0 - d01) + d01 * ratio, 1e-30), near, far);
+    let z11 = clamp(near / max((1.0 - d11) + d11 * ratio, 1e-30), near, far);
+
+    let w00 = select(0.0, (1.0 - frac.x) * (1.0 - frac.y), z00 >= z_thresh);
+    let w10 = select(0.0, frac.x * (1.0 - frac.y), z10 >= z_thresh);
+    let w01 = select(0.0, (1.0 - frac.x) * frac.y, z01 >= z_thresh);
+    let w11 = select(0.0, frac.x * frac.y, z11 >= z_thresh);
+    let w_sum = w00 + w10 + w01 + w11;
+    if w_sum <= 1e-4 {
+        return sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+    }
+    let rgb = textureLoad(opaque_color_tex, p00, 0).rgb * w00
+        + textureLoad(opaque_color_tex, p10, 0).rgb * w10
+        + textureLoad(opaque_color_tex, p01, 0).rgb * w01
+        + textureLoad(opaque_color_tex, p11, 0).rgb * w11;
+    return sanitize_hdr(rgb / w_sum);
+}
+
 // __SCRIM_SURFACE_HOOK_DECL__
 @fragment
 fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
@@ -1479,7 +1594,26 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     var emissive = inst.emissive.xyz * emissive_texel.rgb;
     // __SCRIM_SURFACE_HOOK_CALL__
 
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let t_factor = clamp(inst.transmission_params.x, 0.0, 1.0);
+    let refr_active = t_factor > 0.0 && frame.refraction_params.x > 0.5;
+    let out_alpha_base = select(alpha, 1.0, inst.pbr_ext.y >= 0.0);
+    let refr_cov = smoothstep(0.0, 0.05, out_alpha_base);
+    let refr_w = t_factor * refr_cov;
+    let eff_alpha_trans = clamp(out_alpha_base + (1.0 - out_alpha_base) * refr_w, 0.0, 1.0);
+    let surf_alpha_scale = select(
+        1.0,
+        out_alpha_base / max(eff_alpha_trans, 1e-4),
+        t_factor > 0.0 && out_alpha_base > 1e-4,
+    );
+    var f0_base = vec3<f32>(0.04);
+    var diff_albedo = albedo;
+    if t_factor > 0.0 {
+        let t_ior_f0 = max(inst.transmission_params.y, 1.0);
+        let ior_r = (t_ior_f0 - 1.0) / (t_ior_f0 + 1.0);
+        f0_base = vec3<f32>(mix(0.04, ior_r * ior_r, t_factor));
+        diff_albedo = albedo * ((1.0 - t_factor) * surf_alpha_scale);
+    }
+    let f0 = mix(f0_base, albedo, metallic);
 
     // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS)
     let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;
@@ -1487,7 +1621,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         n,
         v,
         frame.sun_dir.xyz,
-        albedo,
+        diff_albedo,
         metallic,
         roughness,
         f0,
@@ -1535,7 +1669,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
                 n,
                 v,
                 l,
-                albedo,
+                diff_albedo,
                 metallic,
                 roughness,
                 f0,
@@ -1563,7 +1697,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let spec_scale = f0 * ltc2.x + (vec3<f32>(1.0) - f0) * ltc2.y;
         let kd_albedo = clamp(vec3<f32>(1.0) - spec_scale, vec3<f32>(0.0), vec3<f32>(1.0))
             * (1.0 - metallic)
-            * albedo;
+            * diff_albedo;
         for (var ai: u32 = 0u; ai < al_count; ai = ai + 1u) {
             lo = lo + eval_ltc_area_light(
                 area_lights.lights[ai],
@@ -1581,12 +1715,25 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     // Hemisphere ambient lighting + Karis envBRDFApprox analytic sky specular IBL (zero external cubemaps)
     let n_dot_v = max(dot(n, v), 0.0);
     let brdf_env = env_brdf_approx(roughness, n_dot_v);
-    let spec_env_fresnel = f0 * brdf_env.x + vec3<f32>(brdf_env.y);
+    var spec_env_fresnel = f0 * brdf_env.x + vec3<f32>(brdf_env.y);
+    if t_factor > 0.0 {
+        let t_ior_env = max(inst.transmission_params.y, 1.0);
+        let ior_r_env = (t_ior_env - 1.0) / (t_ior_env + 1.0);
+        let ior_f0 = ior_r_env * ior_r_env;
+        // Karis env_brdf_approx assumes f0 >= 0.02; scale brdf_env.y smoothly to 0 as ior -> 1.0
+        // so index-matched clear surfaces never emit a spurious grazing mirror rim, and weight the
+        // opaque (1 - t_factor) dielectric share by surf_alpha_scale for sub-1.0 alpha parity.
+        let dielec_scale = clamp(ior_f0 / 0.04, 0.0, 1.0);
+        let sef_opaque = vec3<f32>(0.04) * brdf_env.x + vec3<f32>(brdf_env.y);
+        let sef_trans = vec3<f32>(ior_f0) * brdf_env.x + vec3<f32>(brdf_env.y * dielec_scale);
+        let sef_dielec = (1.0 - t_factor) * surf_alpha_scale * sef_opaque + t_factor * sef_trans;
+        spec_env_fresnel = mix(sef_dielec, albedo * brdf_env.x + vec3<f32>(brdf_env.y), metallic);
+    }
     let hemi_t = n.y * 0.5 + 0.5;
     let sky_avg = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, 0.45);
     let ambient_color = mix(frame.ground_color.xyz, sky_avg, hemi_t);
     let kd_env = clamp(vec3<f32>(1.0) - spec_env_fresnel, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
-    let diffuse_ibl = ambient_color * albedo * kd_env * frame.sky_top.w;
+    let diffuse_ibl = ambient_color * diff_albedo * kd_env * frame.sky_top.w;
 
     // Opt-in baked static diffuse lightmap irradiance (Issue #149): gated strictly on
     // lightmap_params.x > 0.0 so unlightmapped surfaces remain bit-identical. Sampled in linear
@@ -1596,7 +1743,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     if inst.lightmap_params.x > 0.0 {
         let lm_uv = clamp(in.lightmap_uv, vec2<f32>(0.0), vec2<f32>(1.0));
         let lm_rgb = sanitize_hdr(textureSampleLevel(lightmap_tex, lightmap_sampler, lm_uv, 0.0).rgb);
-        lightmap_diffuse = lm_rgb * albedo * kd_env * inst.lightmap_params.x;
+        lightmap_diffuse = lm_rgb * diff_albedo * kd_env * inst.lightmap_params.x;
     }
 
     // Opt-in per-instance L1 directional diffuse irradiance (Issue #165): evaluated on the
@@ -1611,7 +1758,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         ),
         vec3<f32>(0.0),
     ));
-    let total_diffuse_ibl = diffuse_ibl + lightmap_diffuse + l1_rgb * albedo * kd_env;
+    let total_diffuse_ibl = diffuse_ibl + lightmap_diffuse + l1_rgb * diff_albedo * kd_env;
 
     let refl_dir = reflect(-v, n);
     let env_raw = mix(refl_dir, n, roughness * roughness);
@@ -1648,6 +1795,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
 
     // Optional horizontal planar reflection (Issue #66): strictly gated off when inactive
     // or reflection_strength == 0 so non-reflective surfaces remain bit-identical.
+    var planar_refl_occ = 0.0;
     let refl_strength = clamp(inst.emissive.w, 0.0, 1.0);
     if frame.cam_up.w > 0.5 && refl_strength > 0.0 {
         let clip_pos = frame.view_proj * vec4<f32>(in.world_pos, 1.0);
@@ -1669,6 +1817,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let g3 = g1 * g1 * g1;
             let base_refl = mix(0.25, 0.95, g3) * smoothness;
             let refl_f = max(spec_env_fresnel, vec3<f32>(base_refl)) * refl_strength * smoothness;
+            planar_refl_occ = max(refl_f.r, max(refl_f.g, refl_f.b));
             let kd_planar = clamp(vec3<f32>(1.0) - refl_f, vec3<f32>(0.0), vec3<f32>(1.0));
             ambient = total_diffuse_ibl * kd_planar
                 + spec_env_rgb * spec_env_fresnel * kd_planar
@@ -1686,20 +1835,84 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let fuzz_light = ambient_color * frame.sky_top.w
             + sun_radiance * shadow * max(dot(n, frame.sun_dir.xyz), 0.15);
         fuzz = inst.surface_fuzz.xyz * inst.surface_fuzz.w * rim4 * (1.0 - metallic) * fuzz_light;
+        if t_factor > 0.0 {
+            fuzz = fuzz * ((1.0 - t_factor) * surf_alpha_scale);
+        }
     }
 
-    var hdr = sanitize_hdr(ambient + lo + fuzz + emissive);
+    let emissive_final = select(emissive, emissive * surf_alpha_scale, t_factor > 0.0);
+    var hdr = sanitize_hdr(ambient + lo + fuzz + emissive_final);
 
-    // Exponential distance fog (skipped when HDR post-pass depth_fog owns fog).
+    // Inline exponential distance fog (skipped when HDR post-pass depth_fog owns fog).
     let fog_density = frame.camera_pos.w;
-    if fog_density > 0.0 && frame.cam_right.w < 0.5 {
+    let inline_fog_on = fog_density > 0.0 && frame.cam_right.w < 0.5;
+    var inline_fog_f = 0.0;
+    var inline_fog_rgb = vec3<f32>(0.0);
+    if inline_fog_on {
         let cam_dist = length(frame.camera_pos.xyz - in.world_pos);
-        let fog_factor = 1.0 - exp(max(-cam_dist * fog_density, -80.0));
-        let fog_rgb = sanitize_hdr(frame.fog_color.xyz);
-        hdr = mix(hdr, fog_rgb, clamp(fog_factor, 0.0, 1.0));
+        inline_fog_f = clamp(1.0 - exp(max(-cam_dist * fog_density, -80.0)), 0.0, 1.0);
+        inline_fog_rgb = sanitize_hdr(frame.fog_color.xyz);
     }
 
-    let out_alpha = select(alpha, 1.0, inst.pbr_ext.y >= 0.0);
+    var out_alpha = out_alpha_base;
+    // Opt-in depth-aware screen-space refraction (Issue #168): strictly gated off when
+    // transmission.factor == 0 so non-refractive frames remain bit-identical.
+    if refr_active && out_alpha > 1e-4 {
+        let t_ior = max(inst.transmission_params.y, 1.0);
+        let t_thickness = max(inst.transmission_params.z, 0.0);
+        let refr_rgb = sample_refraction(
+            in.world_pos,
+            in.clip_pos,
+            n,
+            v,
+            t_ior,
+            t_thickness,
+        );
+        let refr_tinted = refr_rgb * inst.transmission_tint.xyz;
+        let fresnel_d = eval_dielectric_fresnel(n_dot_v, t_ior);
+        let spec_occ = max(spec_env_fresnel.r, max(spec_env_fresnel.g, spec_env_fresnel.b));
+        let comb_refl_occ = spec_occ * (1.0 - planar_refl_occ) + planar_refl_occ;
+        let reflect_occ = max(fresnel_d, comb_refl_occ);
+        let trans_atten = clamp(1.0 - reflect_occ, 0.0, 1.0) * (1.0 - metallic);
+        let refr_gain = refr_w / max(eff_alpha_trans, 1e-4);
+        let refr_share = clamp(trans_atten * refr_gain, 0.0, 1.0);
+        if inline_fog_on {
+            // `refr_rgb` already carries Pass 1a inline fog from camera to background; only fog
+            // `hdr` (surface reflection/diffuse/emissive) and add foreground air inscatter for
+            // the non-transmitted or tint-absorbed share `(1 - tint * refr_share)`.
+            let fog_inscatter_w = clamp(
+                vec3<f32>(1.0) - inst.transmission_tint.xyz * refr_share,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            hdr = sanitize_hdr(
+                hdr * (1.0 - inline_fog_f)
+                    + refr_tinted * (trans_atten * refr_gain)
+                    + inline_fog_rgb * (inline_fog_f * fog_inscatter_w),
+            );
+        } else {
+            hdr = sanitize_hdr(hdr + refr_tinted * (trans_atten * refr_gain));
+        }
+        out_alpha = eff_alpha_trans;
+    } else {
+        if inline_fog_on {
+            hdr = mix(hdr, inline_fog_rgb, inline_fog_f);
+        }
+        if t_factor > 0.0 && out_alpha > 1e-4 {
+            // Non-refractive passes (SDR, Pass 0r planar reflections, reflection probe bakes):
+            // match Pass 1b's exact total background transmittance
+            // (`1 - out_alpha == refr_w * trans_atten + (1 - eff_alpha_trans)`) so `alpha == 1.0`
+            // glass stays transparent while `metallic == 1.0` and grazing dielectrics preserve
+            // full coverage even when `alpha < 1.0`.
+            let fresnel_fb = eval_dielectric_fresnel(n_dot_v, max(inst.transmission_params.y, 1.0));
+            let spec_occ_fb = max(spec_env_fresnel.r, max(spec_env_fresnel.g, spec_env_fresnel.b));
+            let comb_refl_occ_fb = spec_occ_fb * (1.0 - planar_refl_occ) + planar_refl_occ;
+            let reflect_occ_fb = max(fresnel_fb, comb_refl_occ_fb);
+            let trans_atten_fb = clamp(1.0 - reflect_occ_fb, 0.0, 1.0) * (1.0 - metallic);
+            out_alpha = clamp(eff_alpha_trans - refr_w * trans_atten_fb, 0.0, 1.0);
+        }
+    }
+
     if frame.cam_fwd.w > 0.5 {
         return vec4<f32>(sanitize_hdr(hdr), out_alpha);
     }

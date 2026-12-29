@@ -13,10 +13,18 @@ pub(super) struct HdrCaps {
     pub(super) supported: bool,
     pub(super) filterable_hdr: bool,
     pub(super) copy_src_hdr: bool,
+    pub(super) copy_src_depth: bool,
     pub(super) reason: &'static str,
 }
 
 impl HdrCaps {
+    /// Returns `true` when both the linear HDR scene color target and `Depth32Float`
+    /// scene depth target support snapshot copies for depth-aware screen-space refraction.
+    #[inline]
+    pub(super) fn refraction_supported(self) -> bool {
+        self.supported && self.copy_src_hdr && self.copy_src_depth
+    }
+
     /// Probes capabilities from both adapter format features and guaranteed WebGPU
     /// features (used by [`Renderer::new`]).
     pub(super) fn from_adapter_and_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
@@ -34,6 +42,7 @@ impl HdrCaps {
             supported: true,
             filterable_hdr: base.filterable_hdr && adapter_caps.filterable_hdr,
             copy_src_hdr: base.copy_src_hdr && adapter_caps.copy_src_hdr,
+            copy_src_depth: base.copy_src_depth && adapter_caps.copy_src_depth,
             reason: "",
         }
     }
@@ -47,6 +56,7 @@ impl HdrCaps {
                 supported: false,
                 filterable_hdr: false,
                 copy_src_hdr: false,
+                copy_src_depth: false,
                 reason: "device color attachment limits cannot host an Rgba16Float (8 B/sample) target",
             };
         }
@@ -58,6 +68,7 @@ impl HdrCaps {
                 supported: false,
                 filterable_hdr: false,
                 copy_src_hdr: false,
+                copy_src_depth: false,
                 reason: "device bind-group, texture, or sampler limits are insufficient for HDR composite",
             };
         }
@@ -82,6 +93,7 @@ impl HdrCaps {
                 supported: false,
                 filterable_hdr: false,
                 copy_src_hdr: false,
+                copy_src_depth: false,
                 reason: "Rgba16Float lacks RENDER_ATTACHMENT, TEXTURE_BINDING, COPY_DST, or BLENDABLE support",
             };
         }
@@ -90,6 +102,7 @@ impl HdrCaps {
                 supported: false,
                 filterable_hdr: false,
                 copy_src_hdr: false,
+                copy_src_depth: false,
                 reason: "Depth32Float lacks RENDER_ATTACHMENT or TEXTURE_BINDING support",
             };
         }
@@ -97,10 +110,14 @@ impl HdrCaps {
             .flags
             .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
         let copy_src_hdr = hdr_f.allowed_usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let copy_src_depth = depth_f
+            .allowed_usages
+            .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
         Self {
             supported: true,
             filterable_hdr,
             copy_src_hdr,
+            copy_src_depth,
             reason: "",
         }
     }
@@ -162,8 +179,12 @@ pub(super) struct HdrState {
     black_fallback: wgpu::TextureView,
     width: u32,
     height: u32,
+    copy_src_hdr: bool,
+    copy_src_depth: bool,
     pub(super) scene_hdr_view: wgpu::TextureView,
     pub(super) scene_depth_view: wgpu::TextureView,
+    pub(super) refraction_color_view: Option<wgpu::TextureView>,
+    pub(super) refraction_depth_view: Option<wgpu::TextureView>,
     bloom_mips: Vec<wgpu::TextureView>,
     bloom_requested_levels: u8,
     ssgi_view: Option<wgpu::TextureView>,
@@ -181,10 +202,11 @@ impl HdrState {
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         target_format: wgpu::TextureFormat,
-        filterable_hdr: bool,
+        caps: HdrCaps,
         width: u32,
         height: u32,
     ) -> Self {
+        let filterable_hdr = caps.filterable_hdr;
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
@@ -661,8 +683,10 @@ impl HdrState {
         );
         let black_fallback = black_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let scene_hdr_view = make_hdr_target(device, width, height, "scrim-scene-hdr");
-        let scene_depth_view = make_sampleable_depth(device, width, height);
+        let scene_hdr_view =
+            make_hdr_target_with_copy(device, width, height, "scrim-scene-hdr", caps.copy_src_hdr);
+        let scene_depth_view =
+            make_sampleable_depth_with_copy(device, width, height, caps.copy_src_depth);
 
         Self {
             hdr_sky_pipeline,
@@ -684,8 +708,12 @@ impl HdrState {
             black_fallback,
             width,
             height,
+            copy_src_hdr: caps.copy_src_hdr,
+            copy_src_depth: caps.copy_src_depth,
             scene_hdr_view,
             scene_depth_view,
+            refraction_color_view: None,
+            refraction_depth_view: None,
             bloom_mips: Vec::new(),
             bloom_requested_levels: 0,
             ssgi_view: None,
@@ -714,19 +742,34 @@ impl HdrState {
         });
     }
 
+    /// Resizes HDR scene/post-FX targets when dimensions or PostFx settings change.
+    /// Returns `true` if previously allocated refraction snapshot targets were cleared
+    /// by a resize so the caller can rebuild `@group(1)` bind groups.
     pub(super) fn ensure_targets(
         &mut self,
         device: &wgpu::Device,
         width: u32,
         height: u32,
         post_fx: &PostFxConfig,
-    ) {
+    ) -> bool {
+        let mut refraction_cleared = false;
         let size_changed = self.width != width || self.height != height;
         if size_changed {
             self.width = width;
             self.height = height;
-            self.scene_hdr_view = make_hdr_target(device, width, height, "scrim-scene-hdr");
-            self.scene_depth_view = make_sampleable_depth(device, width, height);
+            self.scene_hdr_view = make_hdr_target_with_copy(
+                device,
+                width,
+                height,
+                "scrim-scene-hdr",
+                self.copy_src_hdr,
+            );
+            self.scene_depth_view =
+                make_sampleable_depth_with_copy(device, width, height, self.copy_src_depth);
+            refraction_cleared =
+                self.refraction_color_view.is_some() || self.refraction_depth_view.is_some();
+            self.refraction_color_view = None;
+            self.refraction_depth_view = None;
             self.bloom_mips.clear();
             self.bloom_requested_levels = 0;
             self.ssgi_view = None;
@@ -752,6 +795,27 @@ impl HdrState {
         } else if self.ssgi_view.is_some() {
             self.ssgi_view = None;
         }
+        refraction_cleared
+    }
+
+    /// Lazily allocates full-resolution `Rgba16Float` + `Depth32Float` opaque-scene
+    /// snapshot targets for depth-aware screen-space refraction. Returns `true` when
+    /// newly allocated so the caller rebuilds `@group(1)` bind groups.
+    pub(super) fn ensure_refraction_targets(&mut self, device: &wgpu::Device) -> bool {
+        if self.refraction_color_view.is_some() && self.refraction_depth_view.is_some() {
+            return false;
+        }
+        self.refraction_color_view = Some(make_refraction_color_target(
+            device,
+            self.width,
+            self.height,
+        ));
+        self.refraction_depth_view = Some(make_refraction_depth_target(
+            device,
+            self.width,
+            self.height,
+        ));
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1140,6 +1204,19 @@ impl HdrState {
             (tex.width(), tex.height())
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn has_refraction_targets(&self) -> bool {
+        self.refraction_color_view.is_some() && self.refraction_depth_view.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn refraction_target_size(&self) -> Option<(u32, u32)> {
+        self.refraction_color_view.as_ref().map(|view| {
+            let tex = view.texture();
+            (tex.width(), tex.height())
+        })
+    }
 }
 
 fn make_hdr_target(
@@ -1148,6 +1225,20 @@ fn make_hdr_target(
     height: u32,
     label: &str,
 ) -> wgpu::TextureView {
+    make_hdr_target_with_copy(device, width, height, label, false)
+}
+
+fn make_hdr_target_with_copy(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+    copy_src: bool,
+) -> wgpu::TextureView {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    if copy_src {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -1159,7 +1250,7 @@ fn make_hdr_target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -1171,6 +1262,19 @@ pub(super) fn make_sampleable_depth(
     width: u32,
     height: u32,
 ) -> wgpu::TextureView {
+    make_sampleable_depth_with_copy(device, width, height, false)
+}
+
+fn make_sampleable_depth_with_copy(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    copy_src: bool,
+) -> wgpu::TextureView {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    if copy_src {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scrim-hdr-depth-target"),
         size: wgpu::Extent3d {
@@ -1182,7 +1286,53 @@ pub(super) fn make_sampleable_depth(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_refraction_color_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scrim-refraction-opaque-color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_refraction_depth_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scrim-refraction-opaque-depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });

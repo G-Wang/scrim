@@ -50,7 +50,7 @@ fn device_limits_fit_small_adapters_and_preserve_required_bindings() {
         );
         assert!(required.max_bind_groups >= 4);
         assert!(required.max_uniform_buffers_per_shader_stage >= 3);
-        assert!(required.max_sampled_textures_per_shader_stage >= 12);
+        assert!(required.max_sampled_textures_per_shader_stage >= 14);
         assert!(required.max_samplers_per_shader_stage >= 3);
         assert!(required.max_vertex_buffers >= 3);
         assert!(required.max_vertex_attributes >= 6);
@@ -122,7 +122,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             name: "shader.wgsl",
             src: include_str!("../shader.wgsl"),
             groups: 4,
-            group_counts: [2, 9, 8, 1],
+            group_counts: [2, 11, 8, 1],
             vs: StageUsage {
                 sampled_textures: 0,
                 storage_textures: 0,
@@ -131,7 +131,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                 storage_buffers: 1,
             },
             fs: StageUsage {
-                sampled_textures: 12,
+                sampled_textures: 14,
                 storage_textures: 0,
                 samplers: 3,
                 ubos: 3,
@@ -390,6 +390,13 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             missing_reserved.push(format!("const {name}"));
         }
     }
+    for (_, ov) in scene_module.overrides.iter() {
+        if let Some(name) = ov.name.as_deref()
+            && !reserved.contains(name)
+        {
+            missing_reserved.push(format!("override {name}"));
+        }
+    }
     for (_, ty) in scene_module.types.iter() {
         if let Some(name) = ty.name.as_deref()
             && matches!(ty.inner, TypeInner::Struct { .. })
@@ -472,6 +479,7 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
         supported: false,
         filterable_hdr: false,
         copy_src_hdr: false,
+        copy_src_depth: false,
         reason: "Rgba16Float render attachment is unsupported on this adapter",
     };
     let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, 320, 180, &frame);
@@ -506,6 +514,7 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
         supported: true,
         filterable_hdr: true,
         copy_src_hdr: true,
+        copy_src_depth: true,
         reason: "",
     };
     let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &frame);

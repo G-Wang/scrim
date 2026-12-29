@@ -183,6 +183,18 @@ pub struct FrameRenderingTelemetry {
     /// Base mip-0 dimension in texels of the active baked reflection probe (`0` when inactive).
     #[serde(default)]
     pub reflection_probe_size: u32,
+    /// `true` when depth-aware HDR screen-space refraction is configured and supported for this
+    /// frame (individual camera views still skip the Pass 1a -> snapshot -> Pass 1b split when
+    /// no transmissive instance is visible; see [`FrameRenderStats::refraction_passes`]).
+    #[serde(default)]
+    pub refraction_active: bool,
+    /// Number of instances with active transmission (`material.transmission.factor > 0.0`).
+    #[serde(default)]
+    pub refractive_instances: usize,
+    /// Human-readable reason depth-aware screen-space refraction fell back to inactive when
+    /// transmissive instances are present, or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refraction_fallback_reason: Option<String>,
 }
 
 /// Per-split directional shadow projection diagnostics for a single rendered view.
@@ -302,6 +314,10 @@ pub struct FrameRenderStats {
     /// every camera view culls all reflective receivers).
     #[serde(default)]
     pub reflection_draws: usize,
+    /// Number of HDR opaque-snapshot + Pass 1b refraction passes executed across all views
+    /// (`0` when HDR refraction is inactive or every camera view culls all transmissive instances).
+    #[serde(default)]
+    pub refraction_passes: usize,
     /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
     pub mesh_uploads: usize,
     /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
@@ -557,6 +573,34 @@ pub(super) fn compute_frame_rendering_telemetry(
         .reflection_probe
         .as_ref()
         .filter(|p| p.intensity > 0.0);
+    let refractive_instances = frame
+        .instances
+        .iter()
+        .filter(|inst| inst.material.transmission.is_active())
+        .count();
+    let (refraction_active, refraction_fallback_reason) = if refractive_instances == 0 {
+        (false, None)
+    } else if !p.hdr_pipeline {
+        (
+            false,
+            Some(
+                "post_fx.hdr_pipeline must be enabled for depth-aware screen-space refraction"
+                    .to_string(),
+            ),
+        )
+    } else if !hdr_caps.supported {
+        (false, Some(hdr_caps.reason.to_string()))
+    } else if !hdr_caps.copy_src_hdr || !hdr_caps.copy_src_depth {
+        (
+            false,
+            Some(
+                "adapter lacks COPY_SRC/COPY_DST support on Rgba16Float or Depth32Float targets for opaque refraction snapshots"
+                    .to_string(),
+            ),
+        )
+    } else {
+        (true, None)
+    };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -599,5 +643,8 @@ pub(super) fn compute_frame_rendering_telemetry(
         },
         reflection_probe_active: active_probe.is_some(),
         reflection_probe_size: active_probe.map_or(0, |p| p.data.base_size()),
+        refraction_active,
+        refractive_instances,
+        refraction_fallback_reason,
     }
 }

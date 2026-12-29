@@ -650,6 +650,7 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
         supported: true,
         filterable_hdr: true,
         copy_src_hdr: true,
+        copy_src_depth: true,
         reason: "",
     };
     let mut overflow_frame = frame.clone();
@@ -1098,6 +1099,7 @@ fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
         alpha_masked: false,
         translucent: false,
         reflective_receiver,
+        refractive: false,
     };
 
     let cam = Camera {
@@ -1119,7 +1121,7 @@ fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
 
     // Known-bounds receiver behind camera -> culled, no reflection needed.
     let items = [make_item(0, true), make_item(1, false)];
-    let (vis, has_recv) =
+    let (vis, has_recv, _) =
         cull_view_instances(frustum, &items, &[Some(behind_aabb), None], &mut mask);
     assert_eq!(vis, 1);
     assert_eq!(mask, vec![false, true]);
@@ -1129,7 +1131,7 @@ fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
     );
 
     // Unknown-bounds receiver (`None`) -> stays conservative (`visible = true`, `has_recv = true`).
-    let (vis, has_recv) =
+    let (vis, has_recv, _) =
         cull_view_instances(frustum, &items, &[None, Some(behind_aabb)], &mut mask);
     assert_eq!(vis, 1);
     assert_eq!(mask, vec![true, false]);
@@ -1139,7 +1141,7 @@ fn planar_reflection_unknown_bounds_and_degenerate_frustum_stay_conservative() {
     );
 
     // Degenerate frustum (`None`) -> stays conservative even when receiver AABB is behind camera.
-    let (vis, has_recv) = cull_view_instances(
+    let (vis, has_recv, _) = cull_view_instances(
         None,
         &items,
         &[Some(behind_aabb), Some(behind_aabb)],

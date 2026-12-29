@@ -1373,6 +1373,7 @@ fn shadow_run_culling_fails_open_when_member_lacks_world_aabb_or_face_frustum() 
         alpha_masked: false,
         translucent: false,
         reflective_receiver: false,
+        refractive: false,
     };
     let box_at = |c: Vec3, h: f32| Aabb {
         min: c - Vec3::splat(h),
