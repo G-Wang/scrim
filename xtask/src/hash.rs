@@ -561,6 +561,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::gltf_importer_hash".to_string(),
         case_m8_gltf_importer_hash(),
     );
+    cases.insert(
+        "m8::render_ir_v2_extensions_hash".to_string(),
+        case_m8_render_ir_v2_extensions_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -6263,6 +6267,344 @@ fn case_m8_gltf_importer_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises all seven Render IR v2 extension blocks not covered by earlier golden cases
+/// (`planar_reflection` + `filter_mips`, `atmosphere` / `local_fog_volumes` / `sun_shafts`,
+/// `bloom.spread`, `surface_shaders`, `prepared_meshes`, `lightmap_uvs` / `lightmap_texture`,
+/// and `instance.diffuse_irradiance`), verifying `validate()`, JSON round-trip, `ir_hash()`,
+/// `to_inspect_json`, `-0.0 == +0.0` canonicalization, per-block sensitivity, and empty-baseline
+/// invariance across all CI architectures before `scrim-render-ir` extraction (#179).
+fn case_m8_render_ir_v2_extensions_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        BloomConfig, DiffuseIrradianceL1, Frame, Instance, LightmapUvData, LocalFogVolume,
+        Material, PlanarReflectionConfig, PostFxConfig, PreparedMesh, Primitive, SunShaftsConfig,
+        SurfaceShaderData, TextureData, build_cube,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    let mut mesh = build_cube(Vec3::new(1.2, 0.8, 1.0));
+    let pm = PreparedMesh::new(mesh.clone()).expect("prepared cube");
+    let mut lm_uvs: Vec<[f32; 2]> = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let t = (i as f32) / (mesh.vertices.len().max(1) as f32);
+            [v.uv[0] * 0.5 + 0.125, v.uv[1] * 0.5 + 0.25 * t]
+        })
+        .collect();
+    lm_uvs[0] = [0.0, 0.25];
+    let lm_data = LightmapUvData::new(&lm_uvs).expect("valid lightmap uvs");
+    let lm_tex = TextureData::from_rgba_linear(
+        2,
+        2,
+        vec![
+            180, 140, 100, 255, 160, 130, 110, 255, 150, 125, 115, 255, 190, 150, 120, 255,
+        ],
+    )
+    .expect("valid linear lightmap tex");
+    let shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    out.albedo = out.albedo * vec3f(0.95, 0.98, 1.0);\n    return out;\n}",
+    )
+    .expect("valid surface shader");
+    let irr = DiffuseIrradianceL1::new(
+        [0.12, -0.04, 0.08, 0.45],
+        [0.05, 0.09, -0.02, 0.42],
+        [0.0, 0.11, 0.06, 0.50],
+    );
+
+    let mut frame = Frame {
+        tick: 41,
+        elapsed_s: 0.6875,
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            fog_max_distance: Some(32.0),
+            sun_shafts: SunShaftsConfig {
+                enabled: true,
+                intensity: 0.75,
+                density: 0.12,
+                anisotropy: 0.7,
+                max_distance: 28.0,
+                steps: 12,
+            },
+            bloom: BloomConfig {
+                enabled: true,
+                spread: 1.6,
+                ..BloomConfig::default()
+            },
+            ..PostFxConfig::default()
+        },
+        planar_reflection: Some(
+            PlanarReflectionConfig::new(0.0)
+                .with_resolution_scale(0.5)
+                .with_clip_bias(0.03)
+                .with_distortion_scale(0.05)
+                .with_filter_mips(3),
+        ),
+        local_fog_volumes: vec![LocalFogVolume::new(
+            Vec3::new(0.0, 1.2, -1.5),
+            Vec3::new(2.0, 1.0, 2.5),
+            [0.55, 0.68, 0.82],
+            0.35,
+        )],
+        instances: vec![
+            Instance::new(
+                1,
+                "floor_reflective",
+                Primitive::plane(8.0, 8.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Material::matte(0.45, 0.48, 0.52, 0.22).with_reflection_strength(0.75),
+            ),
+            Instance::new(
+                2,
+                "lit_prop",
+                Primitive::Custom("prep_cube".to_string()),
+                Vec3::new(0.0, 1.1, -1.2),
+                Material::matte(0.72, 0.68, 0.64, 0.4)
+                    .with_surface_shader(
+                        17,
+                        [
+                            [0.0, 0.5, 0.25, 1.0],
+                            [0.1, 0.2, 0.3, 0.4],
+                            [0.0; 4],
+                            [1.0, 0.0, 0.0, 0.0],
+                        ],
+                    )
+                    .with_lightmap_texture(42, [0.5, 0.5], [0.25, 0.0])
+                    .with_lightmap_intensity(1.25),
+            )
+            .with_diffuse_irradiance(irr),
+        ],
+        ..Frame::default()
+    };
+    frame.textures.insert(42, lm_tex);
+    frame.surface_shaders.insert(17, shader);
+    frame.prepared_meshes.insert("prep_cube".to_string(), pm);
+    frame.lightmap_uvs.insert("prep_cube".to_string(), lm_data);
+
+    frame.validate().expect("valid v2 extensions frame");
+    let base_ir = frame.ir_hash().expect("v2 extensions ir_hash");
+    let wire = serde_json::to_vec(&frame).expect("v2 extensions serde");
+    let rt: Frame = serde_json::from_slice(&wire).expect("v2 extensions round-trip");
+    assert_eq!(frame, rt);
+    assert_eq!(rt.ir_hash().expect("rt ir_hash"), base_ir);
+
+    let inspect = frame
+        .to_inspect_json(160, 90)
+        .expect("v2 extensions inspect");
+    assert_eq!(inspect["ir_hash"].as_str(), Some(base_ir.as_str()));
+    assert_eq!(inspect["custom_mesh_count"], 1);
+    assert_eq!(inspect["lightmap_uv_count"], 1);
+    assert_eq!(inspect["planar_reflection"]["filter_mips"], 3);
+    assert_eq!(
+        inspect["local_fog_volumes"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(inspect["post_fx"]["sun_shafts"]["steps"], 12);
+    assert!((inspect["post_fx"]["bloom"]["spread"].as_f64().unwrap() - 1.6).abs() < 1e-5);
+    assert!(inspect["instances"][1].get("diffuse_irradiance").is_some());
+
+    // `-0.0 == +0.0` canonicalization across all 7 extension blocks (including PreparedMesh
+    // position/normal/UV components and LightmapUvData streams).
+    let mut neg_mesh = mesh.clone();
+    for v in &mut neg_mesh.vertices {
+        for c in &mut v.position {
+            if *c == 0.0 {
+                *c = -0.0;
+            }
+        }
+        for c in &mut v.normal {
+            if *c == 0.0 {
+                *c = -0.0;
+            }
+        }
+        for c in &mut v.uv {
+            if *c == 0.0 {
+                *c = -0.0;
+            }
+        }
+    }
+    // Verify the fixture actually exercised -0.0 vertex components.
+    assert!(neg_mesh.vertices.iter().any(|v| {
+        v.normal.iter().any(|c| c.to_bits() == (-0.0_f32).to_bits())
+            && v.uv.iter().any(|c| c.to_bits() == (-0.0_f32).to_bits())
+    }));
+    let mut neg_lm_uvs = lm_uvs.clone();
+    neg_lm_uvs[0] = [-0.0, 0.25];
+
+    let mut neg_zero = frame.clone();
+    neg_zero.planar_reflection.as_mut().unwrap().plane_y = -0.0;
+    neg_zero.local_fog_volumes[0].center.x = -0.0;
+    neg_zero.prepared_meshes.insert(
+        "prep_cube".to_string(),
+        PreparedMesh::new(neg_mesh).unwrap(),
+    );
+    neg_zero.lightmap_uvs.insert(
+        "prep_cube".to_string(),
+        LightmapUvData::new(&neg_lm_uvs).unwrap(),
+    );
+    neg_zero.instances[1].material.surface_params[0][0] = -0.0;
+    neg_zero.instances[1].material.lightmap_uv_offset[1] = -0.0;
+    neg_zero.instances[1].diffuse_irradiance = Some(DiffuseIrradianceL1::new(
+        [0.12, -0.04, 0.08, 0.45],
+        [0.05, 0.09, -0.02, 0.42],
+        [-0.0, 0.11, 0.06, 0.50],
+    ));
+    assert_eq!(
+        neg_zero.ir_hash().expect("neg_zero ir_hash"),
+        base_ir,
+        "-0.0 must canonicalize identically across all v2 extension IR blocks"
+    );
+
+    // Also verify -0.0 canonicalization for fields that are non-zero in the primary fixture.
+    let mut zero_aux_pos = frame.clone();
+    zero_aux_pos.planar_reflection.as_mut().unwrap().clip_bias = 0.0;
+    zero_aux_pos
+        .planar_reflection
+        .as_mut()
+        .unwrap()
+        .distortion_scale = 0.0;
+    zero_aux_pos.post_fx.sun_shafts.anisotropy = 0.0;
+    let mut zero_aux_neg = zero_aux_pos.clone();
+    zero_aux_neg.planar_reflection.as_mut().unwrap().clip_bias = -0.0;
+    zero_aux_neg
+        .planar_reflection
+        .as_mut()
+        .unwrap()
+        .distortion_scale = -0.0;
+    zero_aux_neg.post_fx.sun_shafts.anisotropy = -0.0;
+    assert_eq!(
+        zero_aux_neg.ir_hash().unwrap(),
+        zero_aux_pos.ir_hash().unwrap()
+    );
+
+    h.write_str(&base_ir);
+    h.write_u64(wire.len() as u64);
+
+    // Per-block sensitivity: mutating every gated block (and registry contents / sub-fields)
+    // must change `ir_hash()` and contribute to the cross-arch digest.
+    let mut record_variant = |label: &str, mutator: &dyn Fn(&mut Frame)| {
+        let mut f = frame.clone();
+        mutator(&mut f);
+        f.validate().expect(label);
+        let digest = f.ir_hash().expect(label);
+        assert_ne!(
+            digest, base_ir,
+            "mutating `{label}` must change Frame::ir_hash()"
+        );
+        h.write_str(label);
+        h.write_str(&digest);
+    };
+    record_variant("planar_reflection.plane_y", &|f| {
+        f.planar_reflection.as_mut().unwrap().plane_y = 0.35;
+    });
+    record_variant("planar_reflection.reflection_strength", &|f| {
+        f.instances[0].material.reflection_strength = 0.5;
+    });
+    record_variant("planar_reflection.filter_mips", &|f| {
+        f.planar_reflection.as_mut().unwrap().filter_mips = 0;
+    });
+    record_variant("atmosphere.fog_max_distance", &|f| {
+        f.post_fx.fog_max_distance = Some(48.0);
+    });
+    record_variant("atmosphere.sun_shafts_steps", &|f| {
+        f.post_fx.sun_shafts.steps = 8;
+    });
+    record_variant("atmosphere.local_fog_density", &|f| {
+        f.local_fog_volumes[0].density = 0.5;
+    });
+    record_variant("bloom.spread", &|f| {
+        f.post_fx.bloom.spread = 1.0;
+    });
+    record_variant("surface_shader.params", &|f| {
+        f.instances[1].material.surface_params[0][1] = 0.75;
+    });
+    record_variant("surface_shader.source", &|f| {
+        f.surface_shaders.insert(
+            17,
+            SurfaceShaderData::new(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    out.albedo = out.albedo * vec3f(0.85, 0.98, 1.0);\n    return out;\n}",
+            )
+            .unwrap(),
+        );
+    });
+    mesh.vertices[0].position[1] += 0.05;
+    let pm_alt = PreparedMesh::new(mesh).expect("alt prepared cube");
+    record_variant("prepared_meshes.vertex", &|f| {
+        f.prepared_meshes
+            .insert("prep_cube".to_string(), pm_alt.clone());
+    });
+    record_variant("lightmap.intensity", &|f| {
+        f.instances[1].material.lightmap_intensity = 0.8;
+    });
+    record_variant("lightmap.uvs", &|f| {
+        let mut alt_uvs = lm_uvs.clone();
+        alt_uvs[0] = [0.25, 0.25];
+        f.lightmap_uvs.insert(
+            "prep_cube".to_string(),
+            LightmapUvData::new(&alt_uvs).unwrap(),
+        );
+    });
+    record_variant("lightmap.texture_pixels", &|f| {
+        f.textures.insert(
+            42,
+            TextureData::from_rgba_linear(
+                2,
+                2,
+                vec![
+                    200, 140, 100, 255, 160, 130, 110, 255, 150, 125, 115, 255, 190, 150, 120, 255,
+                ],
+            )
+            .unwrap(),
+        );
+    });
+    record_variant("instance.diffuse_irradiance", &|f| {
+        f.instances[1].diffuse_irradiance = Some(DiffuseIrradianceL1::new(
+            [0.20, -0.04, 0.08, 0.45],
+            [0.05, 0.09, -0.02, 0.42],
+            [0.0, 0.11, 0.06, 0.50],
+        ));
+    });
+
+    // Empty-baseline invariance and isolated gate trigger check.
+    let baseline = Frame {
+        tick: 41,
+        elapsed_s: 0.6875,
+        instances: vec![Instance::new(
+            1,
+            "floor_reflective",
+            Primitive::plane(8.0, 8.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Material::matte(0.45, 0.48, 0.52, 0.22),
+        )],
+        ..Frame::default()
+    };
+    let baseline_ir = baseline.ir_hash().expect("baseline ir_hash");
+    let mut stripped = frame.clone();
+    stripped.post_fx = PostFxConfig::default();
+    stripped.planar_reflection = None;
+    stripped.local_fog_volumes.clear();
+    stripped.textures.clear();
+    stripped.surface_shaders.clear();
+    stripped.prepared_meshes.clear();
+    stripped.lightmap_uvs.clear();
+    stripped.instances.truncate(1);
+    stripped.instances[0].material.reflection_strength = 0.0;
+    assert_eq!(
+        stripped.ir_hash().expect("stripped ir_hash"),
+        baseline_ir,
+        "unused v2 extension blocks must preserve baseline ir_hash bit-for-bit"
+    );
+    // Isolated trigger: reflection_strength > 0.0 alone must activate the planar-reflection tag.
+    let mut refl_strength_only = baseline.clone();
+    refl_strength_only.instances[0].material.reflection_strength = 0.25;
+    assert_ne!(refl_strength_only.ir_hash().unwrap(), baseline_ir);
+    h.write_str(&baseline_ir);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -6576,7 +6918,11 @@ mod tests {
             report.cases.get("m8::gltf_importer_hash"),
             Some(&0xb2d6_9a31_c41c_34f7)
         );
-        assert_eq!(report.aggregate_hash, 0xb3dc_c221_15ec_c6af);
+        assert_eq!(
+            report.cases.get("m8::render_ir_v2_extensions_hash"),
+            Some(&0xf360_4ef0_35bb_d08f)
+        );
+        assert_eq!(report.aggregate_hash, 0x8b7b_05e0_da45_84b0);
     }
 
     #[test]
