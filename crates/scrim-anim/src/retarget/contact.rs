@@ -88,6 +88,12 @@ const SIN8: [f64; 8] = [
 ];
 
 /// Rig-agnostic contact pad or dorsal non-penetration guard attached to one bone.
+///
+/// **Authoring note:** The contact solver seats the exact `local_point` supplied here.
+/// Always derive `local_point` and `local_normal` from the same landmark/thickness source
+/// as the rendered mesh (or audit drift via `scrim-kit::rig` and independent
+/// [`crate::MotionAnalyzer::attachment_sdf_clearance`] probes) so pads never go stale when
+/// visible mesh thickness changes at fixed bone length.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactPadSpec {
     /// Index into `Skeleton::bones()`.

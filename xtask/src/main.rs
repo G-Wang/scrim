@@ -417,6 +417,66 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
             "--locked",
         ],
     )?;
+    // Because `xtask` enables `scrim-kit/full` for golden hash parity, workspace feature
+    // unification turns every `scrim-kit` feature on during `--workspace` runs; verify each
+    // isolated feature subset explicitly so independent Tier-3 consumers never pull extra deps
+    // or hit cfg-gate compile/doc regressions.
+    run_cargo(
+        &root,
+        &[
+            "clippy",
+            "-p",
+            "scrim-kit",
+            "--no-default-features",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_cargo_with_env(
+        &root,
+        &[
+            "doc",
+            "-p",
+            "scrim-kit",
+            "--no-default-features",
+            "--no-deps",
+            "--locked",
+        ],
+        &[(doc_env_key, doc_env_val.as_str())],
+    )?;
+    for feat in ["qa", "physics-handoff", "rig-helpers", "surface-presets"] {
+        run_cargo(
+            &root,
+            &[
+                "clippy",
+                "-p",
+                "scrim-kit",
+                "--no-default-features",
+                "--features",
+                feat,
+                "--all-targets",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
+    }
+    run_cargo(
+        &root,
+        &[
+            "test",
+            "-p",
+            "scrim-kit",
+            "--no-default-features",
+            "--features",
+            "surface-presets",
+            "--locked",
+        ],
+    )?;
 
     let first = hash::run_suite()?;
     let second = hash::run_suite()?;

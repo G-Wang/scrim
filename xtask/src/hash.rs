@@ -577,6 +577,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::gltf_jpeg_importer_hash".to_string(),
         case_m8_gltf_jpeg_importer_hash(),
     );
+    cases.insert(
+        "m8::scrim_kit_cross_crate_hash".to_string(),
+        case_m8_scrim_kit_cross_crate_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -7364,6 +7368,364 @@ fn case_m8_gltf_jpeg_importer_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_scrim_kit_cross_crate_hash() -> u64 {
+    use scrim_anim::{Bone, ModelPose, Skeleton, SkinPalette, Trs};
+    use scrim_core::glam::Quat;
+    use scrim_kit::handoff::{
+        HandoffMode, PropHandoffState, ReleaseConfig, WorldPoseSample, bone_world_pose,
+        finite_difference_twist, record_attached_sample, release_attached_body,
+        world_point_velocity,
+    };
+    use scrim_kit::rig::{LandmarkSurfaceSpec, audit_contact_pads_against_landmarks};
+    use scrim_kit::sdf_qa::PointSdfClearanceAccumulator;
+    use scrim_kit::surface_presets::{
+        BrushedMetalParams, ForgeGlowParams, TurbulentWaterParams, WetStoneParams,
+        brushed_metal_shader, forge_glow_shader, turbulent_water_shader, wet_stone_shader,
+    };
+    use scrim_math::sdf::{SdfNode, SdfPrimitive};
+    use scrim_physics::{
+        ANGULAR_PLUGIN, AngularBody, BodyKind, Collider, PhysicsConfig, RigidBody,
+    };
+    use scrim_render::{
+        BloomConfig, Frame, Instance, Material, PlanarReflectionConfig, PostFxConfig, Primitive,
+        SkinInfluence, TierADeformParams, TonemapMode, Vertex, skin_vertices_dqs_into,
+    };
+
+    const DT: f64 = 1.0 / 60.0;
+    const RELEASE_TICK: u64 = 4;
+
+    fn arm_skel() -> Skeleton {
+        Skeleton::new(
+            "kit_arm",
+            vec![
+                Bone::new("shoulder", None, Trs::IDENTITY),
+                Bone::new(
+                    "wrist",
+                    Some(0),
+                    Trs::from_translation(Vec3::new(0.35, 0.0, 0.0)),
+                ),
+            ],
+        )
+        .expect("arm skeleton")
+    }
+
+    fn eval_arm_pose(tick: u64) -> (Vec3, Quat, ModelPose, SkinPalette) {
+        let t = (tick as f64) * DT;
+        let p_pos = Vec3::new(1.0 + 1.2 * (t as f32), 1.1 + 0.2 * (t as f32), -0.4);
+        let p_rot = quat_from_axis_angle(Vec3::Y, (2.0 * t) as f32);
+        let skel = arm_skel();
+        let mut local = skel.bind_local_pose();
+        local.bones[1].rotation = quat_from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2);
+        let mut model = ModelPose::default();
+        let mut palette = SkinPalette::default();
+        skel.eval_model_pose(&local, &mut model);
+        skel.eval_skin_palette(&model, &mut palette);
+        (p_pos, p_rot, model, palette)
+    }
+
+    fn kit_handoff_sys(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let tick = ctx.tick();
+        let (p_pos, p_rot, model, _) = eval_arm_pose(tick);
+        let grip_offset = Vec3::new(0.06, 0.12, -0.04);
+        let grip_rot = quat_from_axis_angle(Vec3::Z, 0.3);
+        let (w_pos, w_rot) = bone_world_pose(p_pos, p_rot, model.bones[1], grip_offset, grip_rot)?;
+
+        let mut states = ctx.write::<PropHandoffState>()?;
+        let mut tfs = ctx.write::<Transform>()?;
+        let mut rbs = ctx.write::<RigidBody>()?;
+        let mut angs = ctx.write::<AngularBody>()?;
+
+        for (e, mut st) in states.iter_mut() {
+            if st.mode == HandoffMode::Attached {
+                record_attached_sample(&mut st, tick, w_pos, w_rot)?;
+                if let Some(mut tf) = tfs.get_mut(e) {
+                    tf.translation = w_pos;
+                    tf.rotation = w_rot;
+                    tf.scale = Vec3::ONE;
+                }
+            }
+            if tick >= RELEASE_TICK
+                && let (Some(mut tf), Some(mut rb), Some(mut ang)) =
+                    (tfs.get_mut(e), rbs.get_mut(e), angs.get_mut(e))
+            {
+                let cfg = ReleaseConfig {
+                    mass: 1.2,
+                    gravity_scale: 1.0,
+                    extra_impulse: Some((
+                        Vec3::new(0.0, 0.4, 0.0),
+                        w_pos + Vec3::new(0.12, 0.0, 0.0),
+                    )),
+                };
+                let _ = release_attached_body(&mut st, tick, DT, &mut tf, &mut rb, &mut ang, &cfg)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Cross-crate animation -> physics handoff + snapshot/rollback parity (#124, #181).
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&ANGULAR_PLUGIN);
+    app.component::<PropHandoffState>();
+    app.system("kit::hash_handoff", kit_handoff_sys)
+        .writes::<PropHandoffState>()
+        .writes::<Transform>()
+        .writes::<RigidBody>()
+        .writes::<AngularBody>();
+    app.schedule(
+        r#"
+        [[tick]]
+        name = "kit::hash_handoff"
+        before = ["physics::step"]
+        "#,
+    )
+    .unwrap();
+    let mut sim = app.build(&Config::default()).unwrap();
+    sim.world
+        .try_resource_mut::<PhysicsConfig>()
+        .unwrap()
+        .floor_y = Some(-5.0);
+
+    let prop = sim.world.spawn();
+    sim.world.insert(prop, Transform::default());
+    sim.world.insert(prop, RigidBody::kinematic());
+    sim.world
+        .insert(prop, AngularBody::solid_cylinder_y(1.2, 0.03, 0.35));
+    sim.world.insert(prop, Collider::cylinder(0.03, 0.35));
+    sim.world.insert(prop, PropHandoffState::default());
+
+    for _ in 0..4 {
+        sim.step().unwrap();
+    }
+    let pre_snap = sim.snapshot();
+    for _ in 0..4 {
+        sim.step().unwrap();
+    }
+    let post_hash = sim.hash().unwrap();
+    sim.restore(&pre_snap).unwrap();
+    for _ in 0..4 {
+        sim.step().unwrap();
+    }
+    assert_eq!(sim.hash().unwrap(), post_hash);
+    let released_rb = sim
+        .world
+        .try_column::<RigidBody>()
+        .unwrap()
+        .get(prop)
+        .unwrap()
+        .clone();
+    assert_eq!(released_rb.kind, BodyKind::Dynamic);
+    h.write_str(&post_hash);
+
+    // Direct finite-difference twist + antipodal parity + off-axis tip velocity.
+    let (p3, r3, m3, _) = eval_arm_pose(3);
+    let (p4, r4, m4, pal4) = eval_arm_pose(4);
+    let grip_offset = Vec3::new(0.06, 0.12, -0.04);
+    let grip_rot = quat_from_axis_angle(Vec3::Z, 0.3);
+    let (w3, q3) = bone_world_pose(p3, r3, m3.bones[1], grip_offset, grip_rot).unwrap();
+    let (w4, q4) = bone_world_pose(p4, r4, m4.bones[1], grip_offset, grip_rot).unwrap();
+    let twist = finite_difference_twist(
+        &WorldPoseSample {
+            tick: 3,
+            translation: w3,
+            rotation: q3,
+        },
+        &WorldPoseSample {
+            tick: 4,
+            translation: w4,
+            rotation: q4,
+        },
+        DT,
+    )
+    .unwrap();
+    let tip_world = w4 + quat_rotate_vec3(q4, Vec3::new(0.0, 0.6, 0.0));
+    let tip_vel = world_point_velocity(twist, w4, tip_world);
+    for c in [
+        twist.linear.x,
+        twist.linear.y,
+        twist.linear.z,
+        twist.angular.x,
+        twist.angular.y,
+        twist.angular.z,
+        tip_vel.x,
+        tip_vel.y,
+        tip_vel.z,
+    ] {
+        h.write_f32(c);
+    }
+
+    // 2. Deformed DQS vertices + TwoSum large-coord point-SDF QA (#143).
+    let bind_verts = vec![
+        Vertex::new([0.35, 0.04, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+        Vertex::new([0.35, 0.04, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0]),
+    ];
+    let infs = vec![
+        SkinInfluence::from_two(0, 0.5, 1, 0.5).unwrap(),
+        SkinInfluence::rigid(1),
+    ];
+    let mut deformed = bind_verts.clone();
+    skin_vertices_dqs_into(
+        &bind_verts,
+        &infs,
+        &pal4.matrices,
+        &TierADeformParams::default(),
+        &mut deformed,
+    )
+    .unwrap();
+    let obs_node = SdfNode::Transform {
+        translation: [0.34, 0.05, 0.0],
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 0.045 })),
+    };
+    let obs_sdf = obs_node.prepare().unwrap();
+    let mut qa = PointSdfClearanceAccumulator::new(0.001).unwrap();
+    qa.push_deformed_vertices(
+        0,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ONE,
+        &deformed,
+        &obs_sdf,
+    )
+    .unwrap();
+    let far_node = SdfNode::Transform {
+        translation: [10_000.0, 0.0, 0.0],
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        child: Box::new(SdfNode::Primitive(SdfPrimitive::Sphere { radius: 1.0 })),
+    };
+    let far_sdf = far_node.prepare().unwrap();
+    let far_vert = [Vertex::new([0.996, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0])];
+    qa.push_deformed_vertices(
+        1,
+        Vec3::new(10_000.0, 0.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::ONE,
+        &far_vert,
+        &far_sdf,
+    )
+    .unwrap();
+    let qa_rep = qa.finish();
+    assert_eq!(qa_rep.evaluated_samples, 3);
+    assert!(qa_rep.violation_count >= 1);
+    h.write_u64(qa_rep.evaluated_samples as u64);
+    h.write_u64(qa_rep.violation_count as u64);
+    let worst = qa_rep.worst.expect("worst sample");
+    h.write_u64(worst.frame_index as u64);
+    h.write_u32(worst.sample_id);
+    h.write_f64(worst.signed_distance_m);
+    for c in worst.world_position {
+        h.write_f64(c);
+    }
+    for c in worst.closest_point {
+        h.write_f64(c);
+    }
+
+    // 3. Rig landmark-to-pad derivation & stale-pad drift audit (#134).
+    let lm_a = LandmarkSurfaceSpec {
+        bone_idx: 1,
+        local_anchor: Vec3::new(0.04, 0.0, 0.0),
+        local_outward_normal: Vec3::new(0.0, -1.0, 0.0),
+        surface_thickness_m: 0.007,
+        target_depth_m: -0.001,
+        seat_weight: 10.0,
+        pen_weight: 20.0,
+        align_weight: 2.0,
+        friction_mu: 0.7,
+        opposition_strength: 1.0,
+        contact_enabled: true,
+    };
+    let pad_a = lm_a.to_contact_pad().unwrap();
+    let lm_b = LandmarkSurfaceSpec {
+        surface_thickness_m: 0.012,
+        ..lm_a
+    };
+    let audit = audit_contact_pads_against_landmarks(&[pad_a], &[lm_b], 0.0005, 2.0).unwrap();
+    assert_eq!(audit.stale_count, 1);
+    h.write_u64(audit.stale_count as u64);
+    h.write_f64(audit.max_drift_m);
+    h.write_f64(audit.max_normal_drift_deg);
+    h.write_f64(audit.diagnostics[0].normal_drift_m);
+    h.write_f64(audit.diagnostics[0].tangential_drift_m);
+
+    // 4. All 4 validated surface-shader presets packed into a Frame IR hash (#181).
+    let mut frame = Frame {
+        elapsed_s: 0.75,
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 1.0,
+                soft_knee: 0.5,
+                intensity: 0.4,
+                mip_levels: 4,
+                spread: 1.0,
+            },
+            ..PostFxConfig::default()
+        },
+        planar_reflection: Some(
+            PlanarReflectionConfig::new(0.0)
+                .with_resolution_scale(0.5)
+                .with_filter_mips(2),
+        ),
+        ..Frame::default()
+    };
+    frame.surface_shaders.insert(1, wet_stone_shader());
+    frame.surface_shaders.insert(2, turbulent_water_shader());
+    frame.surface_shaders.insert(3, brushed_metal_shader());
+    frame.surface_shaders.insert(4, forge_glow_shader());
+
+    let mut wet_mat = WetStoneParams::default()
+        .apply_to_material(Material::matte(0.5, 0.5, 0.48, 0.8), 1)
+        .unwrap();
+    wet_mat.reflection_strength = 1.0;
+    let mut water_mat = TurbulentWaterParams::default()
+        .apply_to_material(Material::matte(0.04, 0.12, 0.18, 0.08), 2)
+        .unwrap();
+    water_mat.reflection_strength = 1.0;
+    let metal_mat = BrushedMetalParams::default()
+        .apply_to_material(Material::metal(0.75, 0.77, 0.80, 0.35), 3)
+        .unwrap();
+    let forge_mat = ForgeGlowParams::default()
+        .apply_to_material(Material::matte(0.2, 0.15, 0.13, 0.85), 4)
+        .unwrap();
+
+    frame.instances.push(Instance::new(
+        1,
+        "wet_stone",
+        Primitive::cube(1.0, 0.1, 1.0),
+        Vec3::new(-1.5, 0.0, 0.0),
+        wet_mat,
+    ));
+    frame.instances.push(Instance::new(
+        2,
+        "water",
+        Primitive::cube(1.0, 0.1, 1.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        water_mat,
+    ));
+    frame.instances.push(Instance::new(
+        3,
+        "metal",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::new(1.5, 0.5, 0.0),
+        metal_mat,
+    ));
+    frame.instances.push(Instance::new(
+        4,
+        "forge",
+        Primitive::cube(0.6, 0.6, 0.2),
+        Vec3::new(0.0, 0.8, -1.2),
+        forge_mat,
+    ));
+    frame.validate().unwrap();
+    h.write_str(&frame.ir_hash().unwrap());
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -7693,7 +8055,11 @@ mod tests {
             report.cases.get("m8::gltf_jpeg_importer_hash"),
             Some(&0x5040_2537_9c10_6a19)
         );
-        assert_eq!(report.aggregate_hash, 0xf507_aca7_f7f3_d5b4);
+        assert_eq!(
+            report.cases.get("m8::scrim_kit_cross_crate_hash"),
+            Some(&0x9329_852b_42a6_b37e)
+        );
+        assert_eq!(report.aggregate_hash, 0x7554_d6d1_dfb7_d41e);
     }
 
     #[test]
