@@ -204,6 +204,257 @@ fn link_stretch(a: f32, lower: Vec3, palm: Vec3, distance: f32, max: f32) -> f32
     hi
 }
 
+#[inline]
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn len64(v: [f64; 3]) -> f64 {
+    dot64(v, v).sqrt()
+}
+
+#[inline]
+fn normalize64(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = len64(v);
+    if !l.is_finite() || l <= 1e-12 {
+        return None;
+    }
+    Some([v[0] / l, v[1] / l, v[2] / l])
+}
+
+// Cancellation-free unit vector strictly perpendicular to unit `axis`, pointing in the same
+// half-plane as `v` via BAC-CAB: `(axis x v) x axis = v - axis * (axis . v)`.
+fn perp_unit64(axis: [f64; 3], v: [f64; 3]) -> Option<[f64; 3]> {
+    let vl = len64(v);
+    if !vl.is_finite() || vl <= 1e-12 {
+        return None;
+    }
+    let c = cross64(axis, v);
+    if len64(c) <= 1e-9 * vl {
+        return None;
+    }
+    normalize64(cross64(c, axis))
+}
+
+#[derive(Clone, Copy)]
+struct PivotResult {
+    /// Full-weight pivoted model-space wrist rotation (`rot_pref` when already feasible).
+    rot_full: Quat,
+    /// `pos_weight`-blended model-space wrist rotation (`rot_pref` at `0.0`, `rot_full` at `1.0`).
+    rot_weighted: Quat,
+    /// True iff `rot_pref` lay outside `[lo, hi]` and a swing projection was computed.
+    did_pivot: bool,
+    /// True iff the contact point lies outside the combined arm `[lo, hi]` + rigid tool span.
+    contact_unreachable: bool,
+}
+
+/// Projects the preferred model-space wrist rotation `rot_pref` by the minimum geodesic swing
+/// needed to place the implied wrist `goal_pos - rot * offset` inside the arm's feasible reach
+/// shell `[lo, hi]` around `shoulder`, smoothly scaled by `pos_weight`.
+///
+/// - If the preferred wrist already lies inside `[lo, hi]`, returns `did_pivot = false` and
+///   `rot_pref` untouched so already-feasible poses stay bit-identical to
+///   [`solve_two_bone_socket_ik`].
+/// - If the contact point itself lies outside the combined arm + tool span (`|D - L| > hi` or
+///   `D + L < lo`), aligns the shaft along `±(goal_pos - shoulder)` to minimize tip residual and
+///   reports `contact_unreachable = true`.
+/// - When `u_pref` is collinear with `goal_pos - shoulder`, chooses a deterministic swing plane
+///   from `pole_model - shoulder`, then `mid_pos - shoulder`, then `+Y` / `+X` / `+Z`.
+#[allow(clippy::too_many_arguments)]
+fn pivot_wrist_rotation_into_reach(
+    shoulder: Vec3,
+    mid_pos: Vec3,
+    pole_model: Vec3,
+    goal_pos: Vec3,
+    offset: Vec3,
+    rot_pref: Quat,
+    lo: f32,
+    hi: f32,
+    pos_weight: f32,
+) -> PivotResult {
+    let unchanged = |contact_unreachable| PivotResult {
+        rot_full: rot_pref,
+        rot_weighted: rot_pref,
+        did_pivot: false,
+        contact_unreachable,
+    };
+
+    let offset_f64 = [
+        f64::from(offset.x),
+        f64::from(offset.y),
+        f64::from(offset.z),
+    ];
+    let l = len64(offset_f64);
+    if l < 1e-6 {
+        let dist = vec3_len(goal_pos - shoulder);
+        return unchanged(dist < lo || dist > hi);
+    }
+
+    let lo64 = f64::from(lo);
+    let hi64 = f64::from(hi);
+    let v = [
+        f64::from(goal_pos.x) - f64::from(shoulder.x),
+        f64::from(goal_pos.y) - f64::from(shoulder.y),
+        f64::from(goal_pos.z) - f64::from(shoulder.z),
+    ];
+    let d = len64(v);
+    let shaft_pref = quat_rotate_vec3(rot_pref, offset);
+    let dist_pref = len64([
+        v[0] - f64::from(shaft_pref.x),
+        v[1] - f64::from(shaft_pref.y),
+        v[2] - f64::from(shaft_pref.z),
+    ]);
+    if dist_pref >= lo64 && dist_pref <= hi64 {
+        return unchanged(false);
+    }
+    // Exact combined arm + tool reachability check:
+    // `|W - S| = sqrt(D^2 + L^2 - 2 D L (u . axis))` spans `[|D - L|, D + L]`.
+    let contact_unreachable = (d - l).abs() > hi64 || (d + l) < lo64;
+    if d <= 1e-9 {
+        // Contact coincides with shoulder: `|W - S| == L` for every shaft direction.
+        return unchanged(contact_unreachable);
+    }
+
+    let axis = [v[0] / d, v[1] / d, v[2] / d];
+    let Some(u_pref) = normalize64([
+        f64::from(shaft_pref.x),
+        f64::from(shaft_pref.y),
+        f64::from(shaft_pref.z),
+    ]) else {
+        return unchanged(contact_unreachable);
+    };
+
+    // Cancellation-free factored law of cosines for `c = u . axis in [c_lo, c_hi]`:
+    //   c_lo = (D^2 + L^2 - hi^2) / (2 D L) = 1 + ((D - L) - hi)((D - L) + hi) / (2 D L)
+    //   c_hi = (D^2 + L^2 - lo^2) / (2 D L) = -1 + ((D + L) - lo)((D + L) + lo) / (2 D L)
+    let denom = 2.0 * d * l;
+    let c_lo = dmath::clamp_f64(1.0 + ((d - l) - hi64) * ((d - l) + hi64) / denom, -1.0, 1.0);
+    let c_hi = dmath::clamp_f64(
+        -1.0 + ((d + l) - lo64) * ((d + l) + lo64) / denom,
+        -1.0,
+        1.0,
+    );
+    let c_hi = dmath::max_f64(c_lo, c_hi);
+
+    let c_pref = dmath::clamp_f64(dot64(u_pref, axis), -1.0, 1.0);
+    let c_target = dmath::clamp_f64(c_pref, c_lo, c_hi);
+    let sin_target = dmath::max_f64(0.0, (1.0 - c_target) * (1.0 + c_target)).sqrt();
+
+    // Orthonormal tangent perpendicular to `axis`: prefer the plane of `(axis, u_pref)` for exact
+    // geodesic minimum-angle swing; fall back deterministically when `u_pref` is collinear.
+    let perp_raw = [
+        u_pref[0] - axis[0] * c_pref,
+        u_pref[1] - axis[1] * c_pref,
+        u_pref[2] - axis[2] * c_pref,
+    ];
+    let perp_len = len64(perp_raw);
+    let (tangent, sin_pref) = if perp_len > 1e-6 {
+        let t = perp_unit64(axis, u_pref).unwrap_or([
+            perp_raw[0] / perp_len,
+            perp_raw[1] / perp_len,
+            perp_raw[2] / perp_len,
+        ]);
+        (t, dmath::max_f64(0.0, dot64(u_pref, t)))
+    } else {
+        let pole_v = [
+            f64::from(pole_model.x) - f64::from(shoulder.x),
+            f64::from(pole_model.y) - f64::from(shoulder.y),
+            f64::from(pole_model.z) - f64::from(shoulder.z),
+        ];
+        let mid_v = [
+            f64::from(mid_pos.x) - f64::from(shoulder.x),
+            f64::from(mid_pos.y) - f64::from(shoulder.y),
+            f64::from(mid_pos.z) - f64::from(shoulder.z),
+        ];
+        let t = perp_unit64(axis, pole_v)
+            .or_else(|| perp_unit64(axis, mid_v))
+            .or_else(|| normalize64(cross64(axis, [0.0, 1.0, 0.0])))
+            .or_else(|| normalize64(cross64(axis, [1.0, 0.0, 0.0])))
+            .unwrap_or([0.0, 0.0, 1.0]);
+        (t, 0.0)
+    };
+
+    // Exact transcendental-free half-angle swing in `span(axis, tangent)` around `axis x tangent`.
+    // Preserves authored axial roll around the tool shaft and handles exact 180-degree flips cleanly.
+    let Some(rot_axis) = normalize64(cross64(axis, tangent)) else {
+        return unchanged(contact_unreachable);
+    };
+    let cos_delta = dmath::clamp_f64(c_pref * c_target + sin_pref * sin_target, -1.0, 1.0);
+    let sin_delta = c_pref * sin_target - sin_pref * c_target;
+    let (sin_half, cos_half) = if cos_delta >= 0.0 {
+        let ch = ((1.0 + cos_delta) * 0.5).sqrt();
+        let sh = if ch > 0.0 {
+            sin_delta / (2.0 * ch)
+        } else {
+            0.0
+        };
+        (sh, ch)
+    } else {
+        let sh_abs = ((1.0 - cos_delta) * 0.5).sqrt();
+        let sh = if sin_delta < 0.0 { -sh_abs } else { sh_abs };
+        let ch = if sh_abs > 0.0 {
+            sin_delta.abs() / (2.0 * sh_abs)
+        } else {
+            0.0
+        };
+        (sh, ch)
+    };
+
+    // Keep `w >= +0.0` before `slerp(IDENTITY, dq_full_raw, pos_weight)` so even an exact
+    // 180-degree flip (`w == +0.0`) interpolates monotonically around `+rot_axis`.
+    let dq_full_raw = normalize4(Quat::from_xyzw(
+        (rot_axis[0] * sin_half) as f32,
+        (rot_axis[1] * sin_half) as f32,
+        (rot_axis[2] * sin_half) as f32,
+        canon_f32(cos_half as f32),
+    ));
+    let rot_full = canon_quat(normalize4(quat_mul(dq_full_raw, rot_pref)));
+    let rot_weighted = if pos_weight <= 0.0 {
+        rot_pref
+    } else if pos_weight >= 1.0 {
+        rot_full
+    } else {
+        let dq_w = slerp(Quat::IDENTITY, dq_full_raw, pos_weight);
+        canon_quat(normalize4(quat_mul(dq_w, rot_pref)))
+    };
+
+    PivotResult {
+        rot_full,
+        rot_weighted,
+        did_pivot: true,
+        contact_unreachable,
+    }
+}
+
+/// Returns `true` when the fixed-orientation candidate strictly improves reachability, contact
+/// residual, or (on reachable contact ties) orientation error over the pivoted candidate.
+fn fixed_beats_pivoted(fixed: &SocketIkResult, pivoted: &SocketIkResult) -> bool {
+    if pivoted.reach_limited && !fixed.reach_limited {
+        return true;
+    }
+    if !pivoted.reach_limited && fixed.reach_limited {
+        return false;
+    }
+    if fixed.position_error + 1e-4 < pivoted.position_error {
+        return true;
+    }
+    !fixed.reach_limited
+        && fixed.position_error < 1e-4
+        && pivoted.position_error < 1e-4
+        && (fixed.position_error - pivoted.position_error).abs() <= 1e-4
+        && fixed.angle_error_rad + 1e-4 < pivoted.angle_error_rad
+}
+
 /// Fit a rigid socket by rotating the original root → mid → end chain.
 ///
 /// Supply a model evaluated from this local pose with [`Skeleton::eval_model_pose`].
@@ -232,7 +483,89 @@ pub fn solve_two_bone_socket_ik(
     end_bone_idx: usize,
     target: &SocketIkTarget,
 ) -> Result<SocketIkResult, Error> {
-    check_poses("solve_two_bone_socket_ik", skeleton, local, model)?;
+    solve_socket_inner(
+        "solve_two_bone_socket_ik",
+        skeleton,
+        local,
+        model,
+        end_bone_idx,
+        target,
+        false,
+    )
+}
+
+/// Fit a rigid socket onto a target contact point while preferring the authored orientation,
+/// swinging the rigid shaft by the minimum feasible angle when preserving that orientation would
+/// push the wrist outside the arm's reach shell.
+///
+/// Shares the exact validation, bone-length conservation (`max_stretch`), pole-plane, and
+/// [`WristTwistLimit`] semantics of [`solve_two_bone_socket_ik`] without modifying [`SocketIkTarget`]:
+/// - When the preferred orientation already places the wrist within the arm's reachable shell
+///   `[|a - b| + 1e-4, (a + b) * max_stretch - 1e-4]`, the output is bit-identical to
+///   [`solve_two_bone_socket_ik`].
+/// - When the preferred orientation would over-extend or under-fold the arm while the contact
+///   point itself lies within the combined arm + tool span, the solver applies the exact minimum
+///   geodesic swing (preserving axial roll around the shaft, with a deterministic `pole_model`
+///   fallback plane for collinear preferred shafts) scaled smoothly by `pos_weight`. At full
+///   weight (`pos_weight == 1.0`), rigid reaches (`max_stretch == 1.0`) land within `< 0.1 mm`
+///   with zero arm stretch, while stretched reaches (`max_stretch > 1.0`) preserve
+///   [`solve_two_bone_ik`]'s `1e-4 m` anti-straight-lock elbow inset.
+/// - When [`WristTwistLimit`] is active and post-pivot twist clamping degrades reachability,
+///   contact residual, or (on reachable contact ties) orientation error relative to
+///   fixed-orientation twist recovery, the solver falls back to the fixed-orientation candidate
+///   (chosen at full weight so partial `pos_weight` blends and `reach_limited` stay invariant
+///   across `pos_weight ∈ [0, 1]`).
+/// - [`SocketIkResult::angle_error_rad`] always reports the achieved angular deviation from the
+///   original `target_model.rotation`, and [`SocketIkResult::position_error`] /
+///   [`SocketIkResult::reach_limited`] report the remaining residual whenever even the contact
+///   point lies outside the combined span or the twist-clamped link cannot reach it.
+/// - When the wrist-scaled offset `wrist.scale * socket_local.translation` is near zero
+///   (`< 1e-6 m`), delegates directly to fixed-orientation socket fitting. Invalid inputs return
+///   `E-ANIM` without writing either pose.
+pub fn solve_two_bone_socket_pivot_ik(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target: &SocketIkTarget,
+) -> Result<SocketIkResult, Error> {
+    solve_socket_inner(
+        "solve_two_bone_socket_pivot_ik",
+        skeleton,
+        local,
+        model,
+        end_bone_idx,
+        target,
+        true,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ReachMode {
+    /// Fixed-orientation reach check (`dist < lo || dist > hi || link_limited`).
+    Fixed,
+    /// Full-weight pivoted reach check (`contact_unreachable || link_limited`).
+    ContactOrLink(bool),
+    /// Exact full-weight reachability pinned across partial `pos_weight` blends.
+    Exact(bool),
+}
+
+struct CandidateSolve {
+    trial: LocalPose,
+    fk: ModelPose,
+    result: SocketIkResult,
+}
+
+fn solve_socket_inner(
+    solver: &str,
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target: &SocketIkTarget,
+    allow_pivot: bool,
+) -> Result<SocketIkResult, Error> {
+    check_poses(solver, skeleton, local, model)?;
     let end = end_bone_idx;
     let parent = |i: usize| {
         skeleton
@@ -242,165 +575,254 @@ pub fn solve_two_bone_socket_ik(
             .map(usize::from)
             .ok_or_else(|| {
                 anim_err(format!(
-                    "solve_two_bone_socket_ik: bone {i} needs a parent in a three-bone chain"
+                    "{solver}: bone {i} needs a parent in a three-bone chain"
                 ))
             })
     };
     let mid = parent(end)?;
     let root = parent(mid)?;
-    let t = target.validated().map_err(|e| {
-        anim_err(format!(
-            "solve_two_bone_socket_ik: end bone {end}: {}",
-            e.message
-        ))
-    })?;
+    let t = target
+        .validated()
+        .map_err(|e| anim_err(format!("{solver}: end bone {end}: {}", e.message)))?;
     for (kind, pose) in [("local", &local.bones), ("model", &model.bones)] {
         for (i, &bone) in pose.iter().enumerate() {
-            check_transform(bone).map_err(|e| {
-                anim_err(format!(
-                    "solve_two_bone_socket_ik: {kind} bone {i}: {}",
-                    e.message
-                ))
-            })?;
+            check_transform(bone)
+                .map_err(|e| anim_err(format!("{solver}: {kind} bone {i}: {}", e.message)))?;
         }
     }
     let p = model.bones[root].translation;
+    let mid_pos = model.bones[mid].translation;
     let wrist = model.bones[end];
-    let a = vec3_len(model.bones[mid].translation - p);
-    let b = vec3_len(wrist.translation - model.bones[mid].translation);
+    let a = vec3_len(mid_pos - p);
+    let b = vec3_len(wrist.translation - mid_pos);
     if a < 1e-4 || b < 1e-4 {
         return Err(anim_err(format!(
-            "solve_two_bone_socket_ik: degenerate chain lengths {a}, {b} at end bone {end}"
+            "{solver}: degenerate chain lengths {a}, {b} at end bone {end}"
         )));
     }
     let goal = t.target_model;
     let offset = wrist.scale * t.socket_local.translation;
+    let lo = (a - b).abs() + 1e-4;
+    let hi = dmath::max(lo, (a + b) * t.max_stretch - 1e-4);
     let wanted = canon_quat(normalize4(quat_mul(
         goal.rotation,
         quat_conjugate(t.socket_local.rotation),
     )));
-    let rot = slerp(canon_quat(wrist.rotation), wanted, t.rot_weight);
-    let report = |pose: &ModelPose, stretch: f32, limited: bool| {
+    let rot_pref = slerp(canon_quat(wrist.rotation), wanted, t.rot_weight);
+    let report = |pose: &ModelPose,
+                  stretch: f32,
+                  limited: bool,
+                  reach_mode: ReachMode,
+                  link_limited: bool| {
         let achieved = pose.bones[end];
         let mut socket = Trs::compose(achieved, t.socket_local).canonicalized();
         socket.scale = Vec3::ONE;
-        let distance = vec3_len(goal.translation - quat_rotate_vec3(achieved.rotation, offset) - p);
-        let lo = (a - b).abs() + 1e-4;
-        let hi = dmath::max(lo, (a + b) * t.max_stretch - 1e-4);
+        let reach_limited = match reach_mode {
+            ReachMode::Fixed => {
+                let distance =
+                    vec3_len(goal.translation - quat_rotate_vec3(achieved.rotation, offset) - p);
+                distance < lo || distance > hi || link_limited
+            }
+            ReachMode::ContactOrLink(contact_unreachable) => contact_unreachable || link_limited,
+            ReachMode::Exact(flag) => flag,
+        };
         SocketIkResult {
             reachable_socket: socket,
             position_error: canon_f32(vec3_len(goal.translation - socket.translation)),
             angle_error_rad: canon_f32(angle_error(socket.rotation, goal.rotation)),
             stretch_error: canon_f32(stretch),
-            reach_limited: distance < lo || distance > hi,
+            reach_limited,
             twist_limited: limited,
         }
     };
+
+    // Solve on scratch so no error path can write a partial result.
+    let solve_candidate =
+        |rot: Quat, pos_weight: f32, reach_mode: ReachMode| -> Result<CandidateSolve, Error> {
+            let mut trial = local.clone();
+            let mut fk = model.clone();
+            let origin = goal.translation - quat_rotate_vec3(rot, offset);
+            let (_, projected) = solve_point(
+                skeleton,
+                &mut trial,
+                &mut fk,
+                end,
+                origin,
+                t.pole_model,
+                pos_weight,
+                t.max_stretch,
+                1e-4,
+            )?;
+            let relative = canon_quat(normalize4(quat_mul(
+                quat_conjugate(fk.bones[mid].rotation),
+                rot,
+            )));
+            let (rotation, limited) = t
+                .twist_limit
+                .map_or((relative, false), |l| limit_twist(relative, l));
+            trial.bones[end].rotation = rotation;
+
+            let mut link_limited = false;
+            if limited && pos_weight > 0. && offset != Vec3::ZERO {
+                // Hold the bounded end rotation in mid space. The vector from
+                // elbow to contact now has a fixed shape. Temporarily aim that
+                // link directly rather than iterating a guess for wrist rotation.
+                let scale = fk.bones[mid].scale;
+                let palm = quat_rotate_vec3(rotation, offset);
+                let lower = scale * local.bones[end].translation;
+                // Retain the original bend and roll about the forearm. A fresh
+                // solve from bind would move a partially blended elbow even as
+                // the clamp tends to zero. The wrist is already weighted.
+                let pole = fk.bones[mid].translation;
+                let bounded = quat_rotate_vec3(fk.bones[mid].rotation, palm);
+                let tip = fk.bones[end].translation + bounded;
+                let shift = quat_rotate_vec3(rot, offset) - bounded;
+                // The point solver may have clipped the wrist. Recover lost
+                // reach as the clamp displaces the palm, without jumping by the
+                // entire reach deficit on the first constrained frame.
+                let mut lost = origin - projected;
+                let gap = vec3_len(lost);
+                let budget = vec3_len(shift);
+                if gap > budget {
+                    lost *= budget / gap;
+                }
+                let corrected = tip + (shift + lost) * pos_weight;
+                // The corrected contact already contains the weight. Only
+                // widen the first-pass lengths enough to reach this contact.
+                let max = 1. + (t.max_stretch - 1.) * pos_weight;
+                let needed = link_stretch(a, lower, palm, vec3_len(corrected - p), max);
+                let mut physical = trial.bones[end].translation;
+                if needed > 1. && b * needed > vec3_len(scale * physical) {
+                    trial.bones[mid].translation = local.bones[mid].translation * needed;
+                    physical = local.bones[end].translation * needed;
+                }
+                let link = scale * physical + palm;
+                let link_len = vec3_len(link);
+                let upper = vec3_len(fk.bones[root].scale * trial.bones[mid].translation);
+                let distance = vec3_len(goal.translation - p);
+                let longest = dmath::max(
+                    a + vec3_len(lower + palm),
+                    a * t.max_stretch + vec3_len(lower * t.max_stretch + palm),
+                );
+                link_limited = distance < (upper - link_len).abs() + 1e-4 || distance > longest;
+                if link_len >= 1e-4 && corrected != tip {
+                    trial.bones[end].translation = link / scale;
+                    skeleton.eval_model_pose(&trial, &mut fk);
+                    // An offset almost cancelling the lower bone can round
+                    // below the IK minimum when evaluated in model space.
+                    if vec3_len(fk.bones[end].translation - fk.bones[mid].translation) >= 1e-4 {
+                        // A fixed radial inset bends an almost straight arm
+                        // by several millimetres even for a sub-micron nudge.
+                        // Keep it positive at a folded target (cosine denominator).
+                        let inset = dmath::clamp(vec3_len(corrected - tip), 1e-8, 1e-4);
+                        solve_point(
+                            skeleton, &mut trial, &mut fk, end, corrected, pole, 1., 1., inset,
+                        )?;
+                    }
+                    trial.bones[end].translation = physical;
+                }
+            }
+            for h in [root, mid, end] {
+                check_transform(trial.bones[h])?;
+            }
+            skeleton.eval_model_pose(&trial, &mut fk);
+            for &bone in &fk.bones {
+                check_transform(bone)?;
+            }
+            let elbow = fk.bones[mid].translation;
+            let stretch = (vec3_len(elbow - p) - a).abs()
+                + (vec3_len(fk.bones[end].translation - elbow) - b).abs();
+            let result = report(&fk, stretch, limited, reach_mode, link_limited);
+            Ok(CandidateSolve { trial, fk, result })
+        };
+
+    let pivot = allow_pivot.then(|| {
+        pivot_wrist_rotation_into_reach(
+            p,
+            mid_pos,
+            t.pole_model,
+            goal.translation,
+            offset,
+            rot_pref,
+            lo,
+            hi,
+            t.pos_weight,
+        )
+    });
+
+    // Unified full-weight pivot vs. fixed decision when twist limits apply so branch selection,
+    // `reach_limited`, and error handling stay invariant across `pos_weight ∈ [0, 1]`.
+    let decide_twist_full = |pv: PivotResult| -> Result<(bool, CandidateSolve), Error> {
+        match solve_candidate(
+            pv.rot_full,
+            1.0,
+            ReachMode::ContactOrLink(pv.contact_unreachable),
+        ) {
+            Ok(fp) => {
+                if fp.result.twist_limited || fp.result.reach_limited {
+                    match solve_candidate(rot_pref, 1.0, ReachMode::Fixed) {
+                        Ok(ff) if fixed_beats_pivoted(&ff.result, &fp.result) => Ok((true, ff)),
+                        _ => Ok((false, fp)),
+                    }
+                } else {
+                    Ok((false, fp))
+                }
+            }
+            Err(err) => match solve_candidate(rot_pref, 1.0, ReachMode::Fixed) {
+                Ok(ff) => Ok((true, ff)),
+                Err(_) => Err(err),
+            },
+        }
+    };
+
     if t.pos_weight == 0. && t.rot_weight == 0. {
         let limited = t
             .twist_limit
             .is_some_and(|l| limit_twist(local.bones[end].rotation, l).1);
-        return Ok(report(model, 0., limited));
-    }
-    // Solve on scratch so no error path can write a partial result.
-    let mut trial = local.clone();
-    let mut fk = model.clone();
-    let origin = goal.translation - quat_rotate_vec3(rot, offset);
-    let (_, projected) = solve_point(
-        skeleton,
-        &mut trial,
-        &mut fk,
-        end,
-        origin,
-        t.pole_model,
-        t.pos_weight,
-        t.max_stretch,
-        1e-4,
-    )?;
-    let relative = canon_quat(normalize4(quat_mul(
-        quat_conjugate(fk.bones[mid].rotation),
-        rot,
-    )));
-    let (rotation, limited) = t
-        .twist_limit
-        .map_or((relative, false), |l| limit_twist(relative, l));
-    trial.bones[end].rotation = rotation;
-
-    let mut link_limited = false;
-    if limited && t.pos_weight > 0. && offset != Vec3::ZERO {
-        // Hold the bounded end rotation in mid space. The vector from
-        // elbow to contact now has a fixed shape. Temporarily aim that
-        // link directly rather than iterating a guess for wrist rotation.
-        let scale = fk.bones[mid].scale;
-        let palm = quat_rotate_vec3(rotation, offset);
-        let lower = scale * local.bones[end].translation;
-        // Retain the original bend and roll about the forearm. A fresh
-        // solve from bind would move a partially blended elbow even as
-        // the clamp tends to zero. The wrist is already weighted.
-        let pole = fk.bones[mid].translation;
-        let bounded = quat_rotate_vec3(fk.bones[mid].rotation, palm);
-        let tip = fk.bones[end].translation + bounded;
-        let shift = quat_rotate_vec3(rot, offset) - bounded;
-        // The point solver may have clipped the wrist. Recover lost
-        // reach as the clamp displaces the palm, without jumping by the
-        // entire reach deficit on the first constrained frame.
-        let mut lost = origin - projected;
-        let gap = vec3_len(lost);
-        let budget = vec3_len(shift);
-        if gap > budget {
-            lost *= budget / gap;
-        }
-        let corrected = tip + (shift + lost) * t.pos_weight;
-        // The corrected contact already contains the weight. Only
-        // widen the first-pass lengths enough to reach this contact.
-        let max = 1. + (t.max_stretch - 1.) * t.pos_weight;
-        let needed = link_stretch(a, lower, palm, vec3_len(corrected - p), max);
-        let mut physical = trial.bones[end].translation;
-        if needed > 1. && b * needed > vec3_len(scale * physical) {
-            trial.bones[mid].translation = local.bones[mid].translation * needed;
-            physical = local.bones[end].translation * needed;
-        }
-        let link = scale * physical + palm;
-        let link_len = vec3_len(link);
-        let upper = vec3_len(fk.bones[root].scale * trial.bones[mid].translation);
-        let distance = vec3_len(goal.translation - p);
-        let longest = dmath::max(
-            a + vec3_len(lower + palm),
-            a * t.max_stretch + vec3_len(lower * t.max_stretch + palm),
-        );
-        link_limited = distance < (upper - link_len).abs() + 1e-4 || distance > longest;
-        if link_len >= 1e-4 && corrected != tip {
-            trial.bones[end].translation = link / scale;
-            skeleton.eval_model_pose(&trial, &mut fk);
-            // An offset almost cancelling the lower bone can round
-            // below the IK minimum when evaluated in model space.
-            if vec3_len(fk.bones[end].translation - fk.bones[mid].translation) >= 1e-4 {
-                // A fixed radial inset bends an almost straight arm
-                // by several millimetres even for a sub-micron nudge.
-                // Keep it positive at a folded target (cosine denominator).
-                let inset = dmath::clamp(vec3_len(corrected - tip), 1e-8, 1e-4);
-                solve_point(
-                    skeleton, &mut trial, &mut fk, end, corrected, pole, 1., 1., inset,
-                )?;
+        let reach_mode = match pivot {
+            Some(pv) if pv.did_pivot => {
+                if t.twist_limit.is_some() {
+                    let full_reach = decide_twist_full(pv)
+                        .map_or(pv.contact_unreachable, |(_, c)| c.result.reach_limited);
+                    ReachMode::Exact(full_reach)
+                } else {
+                    ReachMode::Exact(pv.contact_unreachable)
+                }
             }
-            trial.bones[end].translation = physical;
+            _ => ReachMode::Fixed,
+        };
+        return Ok(report(model, 0., limited, reach_mode, false));
+    }
+
+    let chosen = match pivot {
+        Some(pv) if pv.did_pivot => {
+            if t.twist_limit.is_some() {
+                if t.pos_weight >= 1.0 {
+                    decide_twist_full(pv)?.1
+                } else {
+                    let (use_fixed, full_reach) = match decide_twist_full(pv) {
+                        Ok((use_fixed, full_chosen)) => {
+                            (use_fixed, full_chosen.result.reach_limited)
+                        }
+                        Err(_) => (false, pv.contact_unreachable),
+                    };
+                    let rot = if use_fixed { rot_pref } else { pv.rot_weighted };
+                    solve_candidate(rot, t.pos_weight, ReachMode::Exact(full_reach))?
+                }
+            } else {
+                solve_candidate(
+                    pv.rot_weighted,
+                    t.pos_weight,
+                    ReachMode::Exact(pv.contact_unreachable),
+                )?
+            }
         }
-    }
+        _ => solve_candidate(rot_pref, t.pos_weight, ReachMode::Fixed)?,
+    };
+
     for h in [root, mid, end] {
-        check_transform(trial.bones[h])?;
+        local.bones[h] = chosen.trial.bones[h];
     }
-    skeleton.eval_model_pose(&trial, &mut fk);
-    for &bone in &fk.bones {
-        check_transform(bone)?;
-    }
-    let elbow = fk.bones[mid].translation;
-    let stretch =
-        (vec3_len(elbow - p) - a).abs() + (vec3_len(fk.bones[end].translation - elbow) - b).abs();
-    let mut result = report(&fk, stretch, limited);
-    result.reach_limited |= link_limited;
-    for h in [root, mid, end] {
-        local.bones[h] = trial.bones[h];
-    }
-    model.bones.copy_from_slice(&fk.bones);
-    Ok(result)
+    model.bones.copy_from_slice(&chosen.fk.bones);
+    Ok(chosen.result)
 }
