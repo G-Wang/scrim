@@ -294,6 +294,7 @@ impl App {
             f,
             reads: Vec::new(),
             writes: Vec::new(),
+            optional_emits: Vec::new(),
             spawns: false,
             auto_schedule: false,
         });
@@ -492,11 +493,22 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                 };
+                let mut writes = resolve_names(&s.writes);
+                for (tid, _) in &s.optional_emits {
+                    if let Some(idx) = world.index_of(*tid)
+                        && world.info()[idx].kind == Kind::Event
+                    {
+                        let name = &world.info()[idx].name;
+                        if !writes.iter().any(|existing| existing == name) {
+                            writes.push(name.clone());
+                        }
+                    }
+                }
                 json!({
                     "name": s.name,
                     "doc": s.doc,
                     "reads": resolve_names(&s.reads),
-                    "writes": resolve_names(&s.writes),
+                    "writes": writes,
                     "spawns": s.spawns,
                     "auto_schedule": s.auto_schedule,
                 })

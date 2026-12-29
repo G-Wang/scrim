@@ -243,6 +243,17 @@ impl<'a> Ctx<'a> {
         Arc::downgrade(&self.world.event_timeline)
     }
 
+    /// Returns `true` iff event store `T` is registered in this world as an event and
+    /// this system has write/emit access to it (e.g., via [`crate::SystemDecl::emits`] or
+    /// [`crate::SystemDecl::emits_if_registered`]).
+    #[inline]
+    pub fn can_emit<T: Reflect>(&self) -> bool {
+        self.world.index_of(TypeId::of::<T>()).is_some_and(|idx| {
+            self.world.info()[idx].kind == crate::world::Kind::Event
+                && self.access.writes.contains(&idx)
+        })
+    }
+
     /// Queues an event of `T` to be emitted after this system returns.
     pub fn send<T: Reflect>(&mut self, event: T) -> Result<(), Error> {
         let idx = self.check::<T>(true)?;

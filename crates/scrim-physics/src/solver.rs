@@ -17,7 +17,7 @@ use crate::physics_err;
 use crate::trace::{ContactImpulseSample, ContactImpulseTrace, canon_vec3_zero};
 use crate::types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig,
-    PhysicsTelemetry, RigidBody, validate_transform,
+    PhysicsTelemetry, RigidBody, SubstepContactEvent, validate_transform,
 };
 use scrim_core::glam::{Quat, Vec3};
 use scrim_core::{Ctx, Entity, Error, Transform};
@@ -124,6 +124,8 @@ struct SolverContact {
     normal: Vec3,
     point: Vec3,
     depth: f32,
+    incoming_rel_vel: Vec3,
+    incoming_vn: f32,
     bounce_bias: f32,
     friction: f32,
     acc_normal_impulse: f32,
@@ -468,6 +470,8 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
     let sub_dt = dt / (substeps as f32);
     let sub_dt_f64 = f64::from(dt) / f64::from(substeps);
     let mut contact_map: BTreeMap<(Entity, Option<Entity>), ContactEvent> = BTreeMap::new();
+    let emit_substep_contacts = ctx.can_emit::<SubstepContactEvent>();
+    let mut substep_contacts: Vec<SubstepContactEvent> = Vec::new();
     let mut last_broadphase_pairs = 0u32;
 
     // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
@@ -567,17 +571,24 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             let shape_a = shapes[ia].expect("shape a");
             let shape_b = shapes[ib].expect("shape b");
             if let Some(m) = collide_shapes(shape_a, shape_b) {
-                let vn = if angular_enabled && (ba.has_angular || bb.has_angular) {
-                    let p = v3_to_f64(m.point);
-                    let ra = sub3(p, v3_to_f64(ba.pos));
-                    let rb = sub3(p, v3_to_f64(bb.pos));
-                    let va = point_velocity_f64(v3_to_f64(ba.vel), ba.omega, ra);
-                    let vb = point_velocity_f64(v3_to_f64(bb.vel), bb.omega, rb);
-                    dot3(sub3(va, vb), v3_to_f64(m.normal)) as f32
-                } else {
-                    let rv = ba.vel - bb.vel;
-                    vec3_dot(rv, m.normal)
-                };
+                let (incoming_rel_vel, vn) =
+                    if angular_enabled && (ba.has_angular || bb.has_angular) {
+                        let p = v3_to_f64(m.point);
+                        let ra = sub3(p, v3_to_f64(ba.pos));
+                        let rb = sub3(p, v3_to_f64(bb.pos));
+                        let va = point_velocity_f64(v3_to_f64(ba.vel), ba.omega, ra);
+                        let vb = point_velocity_f64(v3_to_f64(bb.vel), bb.omega, rb);
+                        let rv = sub3(va, vb);
+                        let rel = if emit_substep_contacts {
+                            f64_to_v3(rv)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        (rel, dot3(rv, v3_to_f64(m.normal)) as f32)
+                    } else {
+                        let rv = ba.vel - bb.vel;
+                        (rv, vec3_dot(rv, m.normal))
+                    };
                 let bounce_bias = if !is_sensor && vn < -cfg.restitution_threshold {
                     -dmath::max(ba.restitution, bb.restitution) * vn
                 } else {
@@ -590,6 +601,8 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                     normal: m.normal,
                     point: m.point,
                     depth: m.depth,
+                    incoming_rel_vel,
+                    incoming_vn: vn,
                     bounce_bias,
                     friction: fric,
                     acc_normal_impulse: 0.0,
@@ -614,13 +627,18 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                 }
                 let shape_a = shapes[ia].expect("shape a");
                 if let Some(m) = collide_shape_floor(shape_a, floor_y) {
-                    let vn = if angular_enabled && ba.has_angular {
+                    let (incoming_rel_vel, vn) = if angular_enabled && ba.has_angular {
                         let p = v3_to_f64(m.point);
                         let ra = sub3(p, v3_to_f64(ba.pos));
                         let va = point_velocity_f64(v3_to_f64(ba.vel), ba.omega, ra);
-                        dot3(va, v3_to_f64(m.normal)) as f32
+                        let rel = if emit_substep_contacts {
+                            f64_to_v3(va)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        (rel, dot3(va, v3_to_f64(m.normal)) as f32)
                     } else {
-                        vec3_dot(ba.vel, m.normal)
+                        (ba.vel, vec3_dot(ba.vel, m.normal))
                     };
                     let bounce_bias = if !ca.sensor && vn < -cfg.restitution_threshold {
                         -ba.restitution * vn
@@ -633,6 +651,8 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                         normal: m.normal,
                         point: m.point,
                         depth: m.depth,
+                        incoming_rel_vel,
+                        incoming_vn: vn,
                         bounce_bias,
                         friction: ba.friction,
                         acc_normal_impulse: 0.0,
@@ -872,6 +892,38 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                     }
                 });
             })?;
+
+            if emit_substep_contacts {
+                let start = substep_contacts.len();
+                substep_contacts.reserve(contacts.len());
+                for c in &contacts {
+                    let ent_a = bodies[c.idx_a].entity;
+                    let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+                    let (a, b, n, rel_vel) = match ent_b {
+                        Some(eb) if eb < ent_a => (eb, Some(ent_a), -c.normal, -c.incoming_rel_vel),
+                        other => (ent_a, other, c.normal, c.incoming_rel_vel),
+                    };
+                    let clean_depth = angular::canon_f32(dmath::clamp(c.depth, 0.0, 10_000.0));
+                    let clean_imp = if c.sensor {
+                        0.0
+                    } else {
+                        angular::canon_f32(dmath::clamp(c.acc_normal_impulse, 0.0, 1_000_000.0))
+                    };
+                    substep_contacts.push(SubstepContactEvent {
+                        substep: step_idx,
+                        a,
+                        b,
+                        normal: canon_vec3_zero(n),
+                        point: canon_vec3_zero(c.point),
+                        depth: clean_depth,
+                        relative_velocity: canon_vec3_zero(rel_vel),
+                        normal_velocity: angular::canon_f32(c.incoming_vn),
+                        normal_impulse: clean_imp,
+                        sensor: c.sensor,
+                    });
+                }
+                substep_contacts[start..].sort_by_key(|lhs| (lhs.a, lhs.b));
+            }
         }
 
         // 2e. Baumgarte positional depenetration, ground status, and contact recording.
@@ -1100,10 +1152,15 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
         }
     }
 
-    // 5. Emit canonical sorted ContactEvents and update PhysicsTelemetry.
+    // 5. Emit canonical sorted ContactEvents (and opt-in SubstepContactEvents) and update PhysicsTelemetry.
     let contact_count = contact_map.len().min(u32::MAX as usize) as u32;
     for (_key, ev) in contact_map {
         ctx.send(ev)?;
+    }
+    if emit_substep_contacts {
+        for ev in substep_contacts {
+            ctx.send(ev)?;
+        }
     }
 
     {

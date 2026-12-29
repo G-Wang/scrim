@@ -40,6 +40,7 @@ pub struct SystemDecl {
     pub f: SystemFn,
     pub(crate) reads: Vec<(TypeId, String)>,
     pub(crate) writes: Vec<(TypeId, String)>,
+    pub(crate) optional_emits: Vec<(TypeId, String)>,
     pub(crate) spawns: bool,
     pub(crate) auto_schedule: bool,
 }
@@ -87,6 +88,21 @@ impl SystemDecl {
     /// Alias for [`Self::writes`] expressing that this system emits event type `T`.
     pub fn emits<T: Reflect>(&mut self) -> &mut Self {
         self.writes::<T>()
+    }
+
+    /// Declares conditional event emit access to `T` whenever event store `T` is registered
+    /// in the built [`World`].
+    ///
+    /// When `T` is not registered, this declaration has zero effect on store layout,
+    /// `describe()` output, conflict edges, snapshots, or `Sim::hash()`. When `T` is
+    /// registered as an event store, it participates identically to [`Self::emits`] in DAG
+    /// conflict validation, `auto_schedule` edge insertion, `describe()`, and runtime
+    /// [`Ctx::can_emit`] / [`Ctx::send`] checks (and fails loudly with `E-SCHEDULE` if `T`
+    /// was registered as a component or resource instead of an event).
+    pub fn emits_if_registered<T: Reflect>(&mut self) -> &mut Self {
+        self.optional_emits
+            .push((TypeId::of::<T>(), snake_case(T::type_name())));
+        self
     }
 
     /// Declares read access to an opaque store registered via `App::opaque`.
@@ -210,6 +226,22 @@ fn resolve_access(d: &SystemDecl, world: &World) -> Result<Access, Error> {
             writes.push(idx);
         }
     }
+    for (tid, _label) in &d.optional_emits {
+        if let Some(idx) = world.index_of(*tid) {
+            let info = &world.info()[idx];
+            if info.kind != crate::world::Kind::Event {
+                return Err(Error::schedule(format!(
+                    "`{}` declares optional emit of `{}`, which is registered as a {}, not an event",
+                    d.name,
+                    info.name,
+                    info.kind.name()
+                )));
+            }
+            if !writes.contains(&idx) {
+                writes.push(idx);
+            }
+        }
+    }
     Ok(Access { reads, writes })
 }
 
@@ -269,6 +301,18 @@ pub fn resolve(
     // disabled, or replaced via `ov.replace`.
     let has_live_tick = entries.iter().any(|e| !disabled.contains(&e.name));
     if has_live_tick {
+        let is_registered_event = |tid: &TypeId| {
+            world
+                .index_of(*tid)
+                .is_some_and(|idx| world.info()[idx].kind == crate::world::Kind::Event)
+        };
+        let has_effective_write = |sys: &SystemDecl, tid: &TypeId| {
+            sys.writes.iter().any(|(wt, _)| wt == tid)
+                || sys
+                    .optional_emits
+                    .iter()
+                    .any(|(wt, _)| wt == tid && is_registered_event(wt))
+        };
         for s in systems.iter().filter(|s| s.auto_schedule) {
             if slot(&entries, &s.name).is_some()
                 || disabled.contains(&s.name)
@@ -283,13 +327,18 @@ pub fn resolve(
                     systems.iter().find(|d| d.name == e.name).is_some_and(|d| {
                         s.spawns
                             || d.spawns
-                            || s.reads
+                            || s.reads.iter().any(|(t, _)| has_effective_write(d, t))
+                            || s.writes
                                 .iter()
-                                .any(|(t, _)| d.writes.iter().any(|(wt, _)| wt == t))
-                            || s.writes.iter().any(|(t, _)| {
-                                d.reads.iter().any(|(rt, _)| rt == t)
-                                    || d.writes.iter().any(|(wt, _)| wt == t)
-                            })
+                                .chain(
+                                    s.optional_emits
+                                        .iter()
+                                        .filter(|(wt, _)| is_registered_event(wt)),
+                                )
+                                .any(|(t, _)| {
+                                    d.reads.iter().any(|(rt, _)| rt == t)
+                                        || has_effective_write(d, t)
+                                })
                     })
                 })
                 .map(|e| e.name.clone())
