@@ -220,4 +220,7 @@ pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,
     f32_to_f16_bits, sss_lut_hash,
 };
-pub use surface_shader::{MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceShaderData};
+pub use surface_shader::{
+    MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceDiagnosticSpan,
+    SurfaceDiagnosticSpanRole, SurfaceShaderData, parse_surface_diagnostic_spans,
+};
