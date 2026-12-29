@@ -526,11 +526,32 @@ impl LiveSession {
     /// Always integrates [`Bindings::advance`] with the simulation's fixed tick
     /// duration (`1.0 / sim.tick_hz()`), never the variable display frame delta.
     pub fn step_frame(&mut self, raw_dt_s: f64) -> Result<u32, Error> {
+        self.step_frame_observing(raw_dt_s, |_| {})
+    }
+
+    /// Advances the fixed-timestep accumulator by `raw_dt_s`, executes every
+    /// due simulation tick, and invokes `on_tick` once immediately after each
+    /// successfully committed fixed tick.
+    ///
+    /// - Zero-step frames, non-finite/non-positive deltas, and excess time shed
+    ///   by `max_frame_dt_s` / `max_substeps` emit zero callbacks.
+    /// - If [`Bindings::advance`] or [`Sim::step`] returns `Err`, the failed
+    ///   tick is never reported to `on_tick`.
+    /// - Read-only contract: `on_tick` receives `&Sim` and must not mutate
+    ///   reflected `Sim::world` state (draining hash-invisible `World` host
+    ///   observers via `observer_mut` is safe); under this contract, observation
+    ///   never alters `Sim::hash`, snapshots, or the captured [`InputRecord`].
+    pub fn step_frame_observing(
+        &mut self,
+        raw_dt_s: f64,
+        mut on_tick: impl FnMut(&Sim),
+    ) -> Result<u32, Error> {
         let ticks = self.clock.advance(raw_dt_s);
         let fixed_dt_s = self.clock.fixed_dt_s();
         for _ in 0..ticks {
             self.bindings.advance(&mut self.sim, fixed_dt_s)?;
             self.sim.step()?;
+            on_tick(&self.sim);
         }
         Ok(ticks)
     }
@@ -548,6 +569,24 @@ impl LiveSession {
         &mut self,
         raw_dt_s: f64,
         pending: &mut Vec<(f64, PlatformEvent)>,
+    ) -> Result<u32, Error> {
+        self.step_with_timed_events_observing(raw_dt_s, pending, |_| {})
+    }
+
+    /// Advances by `raw_dt_s` while dispatching timed [`PlatformEvent`]s onto
+    /// their exact fixed-tick intervals and invoking `on_tick` once immediately
+    /// after each successfully committed fixed tick.
+    ///
+    /// Semantics match [`Self::step_with_timed_events`] and
+    /// [`Self::step_frame_observing`]: zero-step frames and clamped-away excess
+    /// time emit nothing, failed event dispatch / step calls never report the
+    /// failed tick, and `on_tick` receives `&Sim` under a read-only contract
+    /// (must not mutate reflected `Sim::world` state).
+    pub fn step_with_timed_events_observing(
+        &mut self,
+        raw_dt_s: f64,
+        pending: &mut Vec<(f64, PlatformEvent)>,
+        mut on_tick: impl FnMut(&Sim),
     ) -> Result<u32, Error> {
         for (t, _) in pending.iter() {
             if !t.is_finite() || *t < 0.0 {
@@ -578,6 +617,7 @@ impl LiveSession {
             }
             self.bindings.advance(&mut self.sim, fixed_dt_s)?;
             self.sim.step()?;
+            on_tick(&self.sim);
         }
         Ok(ticks)
     }

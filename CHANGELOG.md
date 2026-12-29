@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Read-Only Post-Tick Observer & Composable `DesktopRunner` (`scrim-platform`, closes #189):**
+  - Added `LiveSession::step_frame_observing` and `LiveSession::step_with_timed_events_observing` invoking a caller-owned read-only `FnMut(&Sim)` callback once immediately after each successfully committed fixed tick (emitting nothing on zero-step frames, extra draws, clamped-away excess time, or failed ticks, with zero new dependencies and bit-exact `InputRecord`, snapshot, and `Sim::hash` parity across `30 / 40 / 45 / 60 / 120 / 144 Hz`).
+  - Added composable `DesktopRunner::new(...).with_overlay(...).with_tick_observer(...).run()` under the `window` feature (preserving existing `run_desktop` and `run_desktop_with_overlay` entrypoints unchanged).
 - **Hash-Invisible Host Observers & Per-Substep Contact Impulse Trace (`scrim-core`, `scrim-physics`, `xtask`, closes #135):**
   - Added unhashed, snapshot-excluded host observer slots on `scrim_core::World` (`attach_observer`, `detach_observer`, `has_observer`, `observer`, `try_observer`, `observer_mut`, `try_observer_mut`) and diagnostic `Ctx::observe`, atomically invoking `on_restore` inside `World::commit_staged` while keeping `Sim::hash()`, `Sim::snapshot()`, `try_put_tail()`, `Sim::diff()`, and `World::describe()` bit-exact identical.
   - Added bounded `ContactImpulseTrace`, `ContactImpulseSample`, `MAX_CONTACT_TRACE_SAMPLES`, and `attach_contact_impulse_trace` / `attach_contact_impulse_trace_with_limit` / `detach_contact_impulse_trace` / `contact_impulse_trace` / `contact_impulse_trace_mut` in `scrim-physics`, capturing per-substep converged normal and signed world-space tangential friction impulses alongside exact pre-Baumgarte lever arms (`r_a`, `r_b`) across both `PLUGIN` (`f32`) and `ANGULAR_PLUGIN` (`f64`) with canonical `a < b` sign negation and zero overhead when detached.

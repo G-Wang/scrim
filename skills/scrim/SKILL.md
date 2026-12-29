@@ -251,6 +251,8 @@ fn main() -> std::process::ExitCode {
 **Pause for equipment.** Run `cargo run -p scrim-core --example paused_equipment` for local previews, frozen combat and replayable typed commits. A pause requested this tick applies to the next one.
 See `crates/scrim-platform/tests/paused_equipment.rs` for held controls and clock reset. Paused ticks consume taps and age the two-tick event window. Include them in replay length.
 
+**Per-tick desktop observation.** For external audio, telemetry, or haptics observers that must see every committed fixed tick even on sub-60 Hz displays or catchup frames without mutating reflected `Sim::world` state, use `LiveSession::step_frame_observing` / `LiveSession::step_with_timed_events_observing` (headless) or `DesktopRunner::new(...).with_tick_observer(|sim| ...)` (combinable with `.with_overlay(...)` behind the `window` feature).
+
 ## 4. Writing Declarative TOML Scenarios (`scenarios/*.toml`)
 
 ```toml
