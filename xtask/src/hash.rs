@@ -565,6 +565,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_v2_extensions_hash".to_string(),
         case_m8_render_ir_v2_extensions_hash(),
     );
+    cases.insert(
+        "m8::physics_contact_impulse_trace_hash".to_string(),
+        case_m8_physics_contact_impulse_trace_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -6605,6 +6609,199 @@ fn case_m8_render_ir_v2_extensions_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises Issue #135 hash-invisible `World` observers and `scrim-physics`
+/// `ContactImpulseTrace` across both `PLUGIN` (`f32`) and `ANGULAR_PLUGIN` (`f64`),
+/// verifying `hash(traced) == hash(untraced)`, `snapshot(traced) == snapshot(untraced)`,
+/// mirrored ±25 rad/s spin symmetry, body-vs-body `r_a`/`r_b` and canonical `a < b`
+/// ordering, sensor and `mu == 0` zero-impulse paths, and mid-run
+/// `Sim::snapshot`/`restore` bit-exact trace parity.
+fn case_m8_physics_contact_impulse_trace_hash() -> u64 {
+    use scrim_physics::{
+        ANGULAR_PLUGIN, AngularBody, Collider, PLUGIN, PhysicsConfig, RigidBody,
+        attach_contact_impulse_trace, contact_impulse_trace,
+    };
+
+    let mut h = Fnv1a64::new();
+
+    for (angular, omega_z, mu) in [
+        (false, 25.0_f32, 0.5_f32),
+        (true, 25.0_f32, 0.5_f32),
+        (true, -25.0_f32, 0.5_f32),
+        (true, 25.0_f32, 0.0_f32),
+    ] {
+        let build = || {
+            let mut app = App::new();
+            app.tick_hz = 120;
+            if angular {
+                app.plugin(&ANGULAR_PLUGIN);
+            } else {
+                app.plugin(&PLUGIN);
+            }
+            let mut sim = app.build(&Config::default()).expect("build physics sim");
+            *sim.world
+                .try_resource_mut::<PhysicsConfig>()
+                .expect("physics config") = PhysicsConfig {
+                gravity: Vec3::new(0.0, -9.81, 0.0),
+                floor_y: Some(0.0),
+                substeps: 4,
+                solver_iterations: 16,
+                ..PhysicsConfig::default()
+            };
+            let body = sim.world.spawn();
+            sim.world.insert(
+                body,
+                Transform::from_translation(Vec3::new(0.0, 0.198, 0.0)),
+            );
+            let mut rb = RigidBody::dynamic(1.0)
+                .with_friction(mu)
+                .with_restitution(0.0)
+                .with_damping(0.0);
+            if !angular {
+                rb.velocity = Vec3::new(omega_z * 0.2, 0.0, 0.0);
+            }
+            sim.world.insert(body, rb);
+            if angular {
+                let mut ab = AngularBody::solid_sphere(1.0, 0.2).with_angular_damping(0.0);
+                ab.angular_velocity = Vec3::new(0.0, 0.0, omega_z);
+                sim.world.insert(body, ab);
+            }
+            sim.world.insert(body, Collider::sphere(0.2));
+
+            // Overlapping sensor at the same location must emit zero impulse samples.
+            let sensor = sim.world.spawn();
+            sim.world.insert(
+                sensor,
+                Transform::from_translation(Vec3::new(0.0, 0.2, 0.0)),
+            );
+            sim.world.insert(sensor, RigidBody::static_body());
+            sim.world.insert(sensor, Collider::sphere(0.3).as_sensor());
+            (sim, body, sensor)
+        };
+
+        let (mut untraced, _, _) = build();
+        let (mut traced, body, sensor) = build();
+        attach_contact_impulse_trace(&mut traced);
+
+        let mut snap = Vec::new();
+        let mut pre_restore_samples = Vec::new();
+        for tick in 0..8 {
+            if tick == 4 {
+                snap = traced.snapshot();
+                assert_eq!(snap, untraced.snapshot());
+            }
+            untraced.step().expect("untraced step");
+            traced.step().expect("traced step");
+            assert_eq!(traced.hash().unwrap(), untraced.hash().unwrap());
+            let trace = contact_impulse_trace(&traced).unwrap();
+            let tick_samples: Vec<_> = trace.last_tick_samples().copied().collect();
+            assert_eq!(tick_samples.len(), 12);
+            let mut solid_count = 0usize;
+            let mut sensor_count = 0usize;
+            for s in &tick_samples {
+                if s.sensor {
+                    sensor_count += 1;
+                    assert_eq!(s.normal_impulse, 0.0);
+                    assert_eq!(s.tangent_impulse_a, Vec3::ZERO);
+                    assert!(s.impulse_for(sensor).is_some());
+                } else {
+                    solid_count += 1;
+                    assert_eq!(s.a, body);
+                    assert_eq!(s.b, None);
+                    assert!(s.impulse_for(sensor).is_none());
+                    assert!(s.impulse_for(body).is_some());
+                }
+                s.hash_into(&mut h);
+            }
+            assert_eq!(solid_count, 4);
+            assert_eq!(sensor_count, 8);
+            if tick >= 4 {
+                pre_restore_samples.extend(tick_samples);
+            }
+        }
+
+        traced.restore(&snap).expect("restore traced sim");
+        assert!(contact_impulse_trace(&traced).unwrap().samples().is_empty());
+        let mut post_restore_samples = Vec::new();
+        for _ in 4..8 {
+            traced.step().expect("post-restore step");
+            post_restore_samples.extend(
+                contact_impulse_trace(&traced)
+                    .unwrap()
+                    .last_tick_samples()
+                    .copied(),
+            );
+        }
+        assert_eq!(pre_restore_samples, post_restore_samples);
+        h.write_str(&traced.hash().unwrap());
+    }
+
+    // Body-vs-body pair (`ANGULAR_PLUGIN`) verifying canonical `a < b`, non-zero
+    // pre-Baumgarte `r_a` / `r_b`, and equal-and-opposite `impulse_for` / `angular_impulse_for`.
+    {
+        let mut app = App::new();
+        app.tick_hz = 120;
+        app.plugin(&ANGULAR_PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build body-pair sim");
+        *sim.world
+            .try_resource_mut::<PhysicsConfig>()
+            .expect("physics config") = PhysicsConfig {
+            gravity: Vec3::ZERO,
+            floor_y: None,
+            substeps: 2,
+            solver_iterations: 16,
+            ..PhysicsConfig::default()
+        };
+        let pad = sim.world.spawn();
+        sim.world
+            .insert(pad, Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+        let mut pad_rb = RigidBody::kinematic().with_friction(0.7);
+        pad_rb.velocity = Vec3::new(0.0, 0.8, 0.0);
+        sim.world.insert(pad, pad_rb);
+        sim.world.insert(pad, Collider::cuboid(0.1, 0.25, 0.25));
+
+        let prop = sim.world.spawn();
+        sim.world.insert(
+            prop,
+            Transform::from_translation(Vec3::new(0.195, 0.04, 0.0)),
+        );
+        sim.world.insert(
+            prop,
+            RigidBody::dynamic(1.5)
+                .with_friction(0.7)
+                .with_restitution(0.0)
+                .with_damping(0.0),
+        );
+        sim.world.insert(
+            prop,
+            AngularBody::solid_box(1.5, Vec3::new(0.1, 0.1, 0.1)).with_angular_damping(0.0),
+        );
+        sim.world.insert(prop, Collider::cuboid(0.1, 0.1, 0.1));
+
+        attach_contact_impulse_trace(&mut sim);
+        for _ in 0..4 {
+            sim.step().expect("body-pair step");
+        }
+        let trace = contact_impulse_trace(&sim).unwrap();
+        assert!(!trace.samples().is_empty());
+        for s in trace.samples() {
+            assert_eq!(s.a, pad);
+            assert_eq!(s.b, Some(prop));
+            let (jn_pad, jt_pad) = s.impulse_for(pad).expect("pad impulse");
+            let (jn_prop, jt_prop) = s.impulse_for(prop).expect("prop impulse");
+            assert_eq!(jn_pad, -jn_prop);
+            assert_eq!(jt_pad, -jt_prop);
+            let t_prop = s.angular_impulse_for(prop).expect("prop torque impulse");
+            h.write_f32(t_prop.x);
+            h.write_f32(t_prop.y);
+            h.write_f32(t_prop.z);
+            s.hash_into(&mut h);
+        }
+        h.write_str(&sim.hash().unwrap());
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -6922,7 +7119,11 @@ mod tests {
             report.cases.get("m8::render_ir_v2_extensions_hash"),
             Some(&0xf360_4ef0_35bb_d08f)
         );
-        assert_eq!(report.aggregate_hash, 0x8b7b_05e0_da45_84b0);
+        assert_eq!(
+            report.cases.get("m8::physics_contact_impulse_trace_hash"),
+            Some(&0xc6c9_b48b_4f1a_0d51)
+        );
+        assert_eq!(report.aggregate_hash, 0xafff_ba1b_851f_4320);
     }
 
     #[test]

@@ -175,6 +175,7 @@ pub mod geometry;
 pub mod query;
 pub mod soft_tissue;
 pub mod solver;
+pub mod trace;
 pub mod types;
 
 pub use cylinder::{
@@ -194,6 +195,11 @@ pub use soft_tissue::{
     SoftTissueMaterial, SoftTissueSolveConfig, SoftTissueSolveReport, SoftTissueSolverKind,
     TetMesh, TetPinConstraint, TetPinKind, apply_barycentric_delta, bind_vertices_to_tet_mesh,
     signed_svd_3x3, snh_energy_and_pk1, snh_hessian_eigensystem, solve_soft_tissue_quasistatic,
+};
+pub use trace::{
+    ContactImpulseSample, ContactImpulseTrace, MAX_CONTACT_TRACE_SAMPLES,
+    attach_contact_impulse_trace, attach_contact_impulse_trace_with_limit, contact_impulse_trace,
+    contact_impulse_trace_mut, detach_contact_impulse_trace,
 };
 pub use types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, MAX_INERTIA_MOMENT,

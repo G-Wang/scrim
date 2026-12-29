@@ -14,6 +14,7 @@ use crate::geometry::{
     try_normalize_vec3, vec3_dot, vec3_len, vec3_len_sq,
 };
 use crate::physics_err;
+use crate::trace::{ContactImpulseSample, ContactImpulseTrace, canon_vec3_zero};
 use crate::types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig,
     PhysicsTelemetry, RigidBody, validate_transform,
@@ -455,11 +456,14 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
         (bodies, chars)
     };
 
+    let tick = ctx.tick();
     if dt == 0.0 {
         // Paused: entities validated, queued forces/impulses/torques/jumps preserved, world frozen cleanly.
+        ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_empty_tick(tick))?;
         return Ok(());
     }
 
+    ctx.observe::<ContactImpulseTrace>(|trace| trace.begin_staged(tick))?;
     let substeps = cfg.substeps.max(1);
     let sub_dt = dt / (substeps as f32);
     let sub_dt_f64 = f64::from(dt) / f64::from(substeps);
@@ -818,6 +822,58 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             }
         }
 
+        // 2d-trace. Capture converged substep impulses and exact pre-Baumgarte lever arms
+        // into the optional hash-invisible ContactImpulseTrace observer (zero work when detached).
+        if !contacts.is_empty() {
+            ctx.observe::<ContactImpulseTrace>(|trace| {
+                trace.stage_substep_with(contacts.len(), |out| {
+                    for c in &contacts {
+                        let ent_a = bodies[c.idx_a].entity;
+                        let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+                        let raw_ra = c.point - bodies[c.idx_a].pos;
+                        let raw_rb = c.idx_b.map(|ib| c.point - bodies[ib].pos);
+                        let raw_tangent = if angular_enabled {
+                            f64_to_v3(c.acc_tangent_f64)
+                        } else {
+                            c.acc_tangent_impulse
+                        };
+                        let (a, b, n, r_a, r_b, tangent_a) = match ent_b {
+                            Some(eb) if eb < ent_a => (
+                                eb,
+                                Some(ent_a),
+                                -c.normal,
+                                raw_rb.expect("idx_b present when ent_b is Some"),
+                                Some(raw_ra),
+                                -raw_tangent,
+                            ),
+                            other => (ent_a, other, c.normal, raw_ra, raw_rb, raw_tangent),
+                        };
+                        let clean_depth = angular::canon_f32(dmath::clamp(c.depth, 0.0, 10_000.0));
+                        let clean_normal =
+                            angular::canon_f32(dmath::max(c.acc_normal_impulse, 0.0));
+                        out.push(ContactImpulseSample {
+                            tick,
+                            substep: step_idx,
+                            a,
+                            b,
+                            point: canon_vec3_zero(c.point),
+                            normal: canon_vec3_zero(n),
+                            r_a: canon_vec3_zero(r_a),
+                            r_b: r_b.map(canon_vec3_zero),
+                            depth: clean_depth,
+                            normal_impulse: if c.sensor { 0.0 } else { clean_normal },
+                            tangent_impulse_a: if c.sensor {
+                                Vec3::ZERO
+                            } else {
+                                canon_vec3_zero(tangent_a)
+                            },
+                            sensor: c.sensor,
+                        });
+                    }
+                });
+            })?;
+        }
+
         // 2e. Baumgarte positional depenetration, ground status, and contact recording.
         for c in &contacts {
             let ent_a = bodies[c.idx_a].entity;
@@ -1064,6 +1120,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
         tel.max_penetration = dmath::clamp(max_penetration, 0.0, 10_000.0);
     }
 
+    ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_staged())?;
     Ok(())
 }
 

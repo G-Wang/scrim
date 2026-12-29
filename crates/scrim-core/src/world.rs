@@ -944,6 +944,36 @@ pub type OutOfRangeHit<'a> = (&'a str, Option<Entity>, String);
 
 type DecodedTail = (u64, Vec<(usize, Box<dyn Store>)>);
 
+trait ObserverSlot: Send {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+    fn on_restore(&mut self);
+}
+
+struct TypedObserver<T> {
+    value: T,
+    on_restore: fn(&mut T),
+}
+
+impl<T: Send + 'static> ObserverSlot for TypedObserver<T> {
+    fn as_any(&self) -> &dyn Any {
+        &self.value
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        &mut self.value
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        Box::new(self.value)
+    }
+
+    fn on_restore(&mut self) {
+        (self.on_restore)(&mut self.value);
+    }
+}
+
 /// Simulation state container holding generational [`Entities`] and all
 /// registered component columns, resources, event stores, and opaque stores.
 ///
@@ -959,6 +989,9 @@ pub struct World {
     pub(crate) event_timeline: Arc<()>,
     /// Global cross-type event counter (`Sent::order`, presentation-only, unhashed).
     orders: Cell<u64>,
+    /// Optional host-attached diagnostic observers (strictly excluded from hashing,
+    /// snapshots, diffs, and `describe`; reset automatically on atomic restore).
+    observers: BTreeMap<TypeId, RefCell<Box<dyn ObserverSlot>>>,
 }
 
 impl Default for World {
@@ -987,6 +1020,7 @@ impl World {
             by_name: BTreeMap::new(),
             event_timeline: Arc::new(()),
             orders: Cell::new(0),
+            observers: BTreeMap::new(),
         }
     }
 
@@ -1377,6 +1411,121 @@ impl World {
     /// Borrows opaque store `T` mutably (panics if unregistered or borrowed).
     pub fn opaque_mut<T: 'static>(&self) -> RefMut<'_, T> {
         self.try_opaque_mut::<T>().expect("World::opaque_mut")
+    }
+
+    // -----------------------------------------------------------------------
+    // Hash-invisible host observers
+    // -----------------------------------------------------------------------
+
+    /// Attaches a host-owned, hash-invisible diagnostic observer `T`, returning any previously
+    /// attached observer of the same type.
+    ///
+    /// Observers are strictly excluded from [`World::hash_into`], [`World::try_put`],
+    /// [`World::try_put_tail`], `Sim::diff`, and `Sim::describe`. `on_restore` is invoked
+    /// atomically whenever world state is restored via `Sim::restore` or `World::from_bytes`.
+    pub fn attach_observer<T: Send + 'static>(
+        &mut self,
+        observer: T,
+        on_restore: fn(&mut T),
+    ) -> Option<T> {
+        let slot: Box<dyn ObserverSlot> = Box::new(TypedObserver {
+            value: observer,
+            on_restore,
+        });
+        self.observers
+            .insert(TypeId::of::<T>(), RefCell::new(slot))
+            .map(|prev| {
+                *prev
+                    .into_inner()
+                    .into_any()
+                    .downcast::<T>()
+                    .expect("observer TypeId matches T")
+            })
+    }
+
+    /// Detaches and returns the attached observer `T`, if present.
+    pub fn detach_observer<T: 'static>(&mut self) -> Option<T> {
+        self.observers.remove(&TypeId::of::<T>()).map(|prev| {
+            *prev
+                .into_inner()
+                .into_any()
+                .downcast::<T>()
+                .expect("observer TypeId matches T")
+        })
+    }
+
+    /// Returns `true` if a host observer of type `T` is currently attached.
+    #[inline]
+    #[must_use]
+    pub fn has_observer<T: 'static>(&self) -> bool {
+        self.observers.contains_key(&TypeId::of::<T>())
+    }
+
+    /// Fallibly borrows attached observer `T` read-only (`Ok(None)` if not attached).
+    pub fn try_observer<T: 'static>(&self) -> Result<Option<Ref<'_, T>>, Error> {
+        let Some(cell) = self.observers.get(&TypeId::of::<T>()) else {
+            return Ok(None);
+        };
+        let borrow = cell.try_borrow().map_err(|_| {
+            Error::access(format!(
+                "observer `{}` is already borrowed mutably",
+                std::any::type_name::<T>()
+            ))
+        })?;
+        Ok(Some(Ref::map(borrow, |s| {
+            s.as_any()
+                .downcast_ref::<T>()
+                .expect("observer TypeId matches T")
+        })))
+    }
+
+    /// Borrows attached observer `T` read-only (`None` if not attached; panics if mutably borrowed).
+    pub fn observer<T: 'static>(&self) -> Option<Ref<'_, T>> {
+        self.try_observer::<T>().expect("World::observer")
+    }
+
+    /// Fallibly borrows attached observer `T` mutably (`Ok(None)` if not attached).
+    pub fn try_observer_mut<T: 'static>(&self) -> Result<Option<RefMut<'_, T>>, Error> {
+        let Some(cell) = self.observers.get(&TypeId::of::<T>()) else {
+            return Ok(None);
+        };
+        let borrow = cell.try_borrow_mut().map_err(|_| {
+            Error::access(format!(
+                "observer `{}` is already borrowed",
+                std::any::type_name::<T>()
+            ))
+        })?;
+        Ok(Some(RefMut::map(borrow, |s| {
+            s.as_any_mut()
+                .downcast_mut::<T>()
+                .expect("observer TypeId matches T")
+        })))
+    }
+
+    /// Borrows attached observer `T` mutably (`None` if not attached; panics if already borrowed).
+    pub fn observer_mut<T: 'static>(&self) -> Option<RefMut<'_, T>> {
+        self.try_observer_mut::<T>().expect("World::observer_mut")
+    }
+
+    pub(crate) fn observe_mut<T: 'static>(&self, f: impl FnOnce(&mut T)) -> Result<(), Error> {
+        if self.observers.is_empty() {
+            return Ok(());
+        }
+        let Some(cell) = self.observers.get(&TypeId::of::<T>()) else {
+            return Ok(());
+        };
+        let mut borrow = cell.try_borrow_mut().map_err(|_| {
+            Error::access(format!(
+                "observer `{}` is already borrowed",
+                std::any::type_name::<T>()
+            ))
+        })?;
+        let typed = borrow
+            .as_any_mut()
+            .downcast_mut::<T>()
+            .expect("observer TypeId matches T");
+        f(typed);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2226,6 +2375,10 @@ impl World {
         // Rotate timeline identity so any existing `EventCursor` observes
         // `cursor.restored == true` even on standalone `World::from_bytes` restores.
         self.event_timeline = Arc::new(());
+        // Atomically reset attached diagnostic observers so post-rollback samples never leak.
+        for slot in self.observers.values_mut() {
+            slot.get_mut().on_restore();
+        }
     }
 
     /// Atomically decodes world state from `input` under `ctx`.
