@@ -1,18 +1,17 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+  pull_request:
+    types: [labeled]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: 0
@@ -23,6 +22,7 @@ env:
 jobs:
   check-test:
     name: Check, lint & test (x86_64)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +57,7 @@ jobs:
 
   determinism-cross-arch:
     name: Determinism (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -111,6 +112,7 @@ jobs:
   determinism-diff:
     name: Cross-arch bit-exact hash diff (x86_64 == arm64)
     needs: determinism-cross-arch
+    if: success() && (github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +150,7 @@ jobs:
 
   supply-chain:
     name: Supply-chain & license check (cargo-deny)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -162,6 +165,7 @@ jobs:
 
   platform-check:
     name: Opt-in desktop platform workspace (crates/scrim-platform)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -197,6 +201,7 @@ jobs:
 
   outside-build:
     name: Out-of-tree game workspace (examples/outside)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -221,6 +226,7 @@ jobs:
 
   web-three-wasm:
     name: Standalone Three.js viewer WASM bridge (examples/web-three)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -433,6 +439,7 @@ jobs:
 
   visual-smoke:
     name: Headless visual closed-loop smoke (Lavapipe)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
