@@ -81,6 +81,11 @@ impl Frame {
                 }
             }
         }
+        if let Some(cascade) = self.sun.shadow_cascade {
+            h.write_str("scrim-render-ir-sun-shadow-cascade-v1");
+            h.write_f32(cascade.near_split_distance_m);
+            h.write_f32(cascade.blend_fraction);
+        }
 
         if let Some(cue) = &self.occluded_highlight {
             h.write_str("scrim-render-ir-occluded-highlight-v1");

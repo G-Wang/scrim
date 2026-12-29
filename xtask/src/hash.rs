@@ -585,6 +585,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_point_lights_32_hash".to_string(),
         case_m8_render_ir_point_lights_32_hash(),
     );
+    cases.insert(
+        "m8::render_ir_sun_shadow_cascade_hash".to_string(),
+        case_m8_render_ir_sun_shadow_cascade_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -7824,6 +7828,92 @@ fn case_m8_render_ir_point_lights_32_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic Render IR gate for opt-in 2-split directional CSM (`#161`):
+/// default `None` preservation, valid boundary configs, `-0.0` canonicalization,
+/// serde round-trip, conditional `to_inspect_json` emission, and `E-RENDER` rejections.
+fn case_m8_render_ir_sun_shadow_cascade_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        Aabb, DirectionalShadowBias, DirectionalShadowCascadeConfig, Frame, Instance, Material,
+        Primitive,
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-sun-shadow-cascade-v1");
+
+    let mut base = Frame::default();
+    base.sun.shadow_bounds = Some(Aabb {
+        min: Vec3::splat(-6.0),
+        max: Vec3::splat(6.0),
+    });
+    base.sun.shadow_bias = Some(DirectionalShadowBias::texel_default());
+    base.instances.push(Instance::new(
+        1,
+        "workbench",
+        Primitive::plane(0.4, 0.4),
+        Vec3::ZERO,
+        Material::matte(0.58, 0.58, 0.58, 0.9),
+    ));
+    let h_base = base.ir_hash().unwrap();
+    let inspect_base = base.to_inspect_json(960, 540).unwrap();
+    assert!(inspect_base["sun"].get("shadow_cascade").is_none());
+    h.write_str(&h_base);
+
+    // 1. Default blend_fraction (0.15) cascade hashes distinctly from None and round-trips via JSON.
+    let mut csm = base.clone();
+    csm.sun = csm
+        .sun
+        .with_shadow_cascade(DirectionalShadowCascadeConfig::new(0.8));
+    let h_csm = csm.ir_hash().unwrap();
+    assert_ne!(h_csm, h_base);
+    h.write_str(&h_csm);
+
+    let rt: Frame = serde_json::from_str(&serde_json::to_string(&csm).unwrap()).unwrap();
+    assert_eq!(rt.ir_hash().unwrap(), h_csm);
+
+    let inspect_csm = csm.to_inspect_json(960, 540).unwrap();
+    assert!(inspect_csm["sun"].get("shadow_cascade").is_some());
+    h.write_str(&serde_json::to_string(&inspect_csm).unwrap());
+
+    // 2. -0.0 blend_fraction canonicalizes to +0.0, while distinct blend_fraction changes ir_hash.
+    let mut zero_pos = base.clone();
+    zero_pos.sun = zero_pos
+        .sun
+        .with_shadow_cascade(DirectionalShadowCascadeConfig::new(0.8).with_blend_fraction(0.0));
+    let mut zero_neg = base.clone();
+    zero_neg.sun = zero_neg
+        .sun
+        .with_shadow_cascade(DirectionalShadowCascadeConfig::new(0.8).with_blend_fraction(-0.0));
+    let h_zero = zero_pos.ir_hash().unwrap();
+    assert_eq!(h_zero, zero_neg.ir_hash().unwrap());
+    assert_ne!(h_zero, h_csm);
+    h.write_str(&h_zero);
+
+    // 3. Inclusive boundary extremes validate cleanly; out-of-range fails with E-RENDER.
+    let mut max_cfg = base.clone();
+    max_cfg.sun = max_cfg.sun.with_shadow_cascade(
+        DirectionalShadowCascadeConfig::new(
+            DirectionalShadowCascadeConfig::MAX_NEAR_SPLIT_DISTANCE_M,
+        )
+        .with_blend_fraction(DirectionalShadowCascadeConfig::MAX_BLEND_FRACTION),
+    );
+    h.write_str(&max_cfg.ir_hash().unwrap());
+
+    let mut bad = base;
+    bad.sun.shadow_cascade = Some(DirectionalShadowCascadeConfig::new(0.04));
+    let err_dist = bad.validate().unwrap_err();
+    assert_eq!(err_dist.code, "E-RENDER");
+    h.write_str(err_dist.code);
+
+    bad.sun.shadow_cascade =
+        Some(DirectionalShadowCascadeConfig::new(1.0).with_blend_fraction(0.6));
+    let err_blend = bad.validate().unwrap_err();
+    assert_eq!(err_blend.code, "E-RENDER");
+    h.write_str(err_blend.code);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8161,7 +8251,11 @@ mod tests {
             report.cases.get("m8::render_ir_point_lights_32_hash"),
             Some(&0xb973_7029_16bf_6ded)
         );
-        assert_eq!(report.aggregate_hash, 0xddf1_8c01_3b62_2228);
+        assert_eq!(
+            report.cases.get("m8::render_ir_sun_shadow_cascade_hash"),
+            Some(&0xed9d_4053_aacd_da09)
+        );
+        assert_eq!(report.aggregate_hash, 0x33b9_7697_5313_9b16);
     }
 
     #[test]

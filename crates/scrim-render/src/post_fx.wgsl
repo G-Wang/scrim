@@ -31,7 +31,7 @@ struct PostFxUniforms {
     sun_dir_shafts: vec4<f32>,        // xyz = unit vector TOWARD sun, w = sun_shafts_active (0/1)
     sun_color_intensity: vec4<f32>,   // xyz = linear sun rgb, w = sun intensity
     shaft_params: vec4<f32>,          // x = intensity, y = density, z = anisotropy g, w = max_distance
-    vol_meta: vec4<f32>,              // x = local_fog_count (0..=8), y = shaft_steps (0..=32), z = bloom_spread ([0.25..=4.0]), w = 0
+    vol_meta: vec4<f32>,              // x = local_fog_count (0..=8), y = shaft_steps (0..=32), z = bloom_spread ([0.25..=4.0]), w = 2-split shadow inv_atlas_w (0 when single-map)
     fog_volumes: array<LocalFogVolumeGpu, 8>,
 }
 
@@ -552,10 +552,16 @@ fn eval_sun_shafts(
             && uv.x >= 0.0 && uv.x <= 1.0
             && uv.y >= 0.0 && uv.y <= 1.0
             && ndc.z >= 0.0 && ndc.z <= 1.0;
+        let inv_atlas_w = post.vol_meta.w;
+        var sample_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+        if inv_atlas_w > 0.0 {
+            let half_u = 0.5 * inv_atlas_w;
+            sample_uv.x = clamp(0.5 + sample_uv.x * 0.5, 0.5 + half_u, 1.0 - half_u);
+        }
         let vis = textureSampleCompareLevel(
             sun_shadow_map,
             sun_shadow_sampler,
-            clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+            sample_uv,
             clamp(ndc.z - 0.002, 0.0, 1.0),
         );
         let lit = select(0.0, vis, in_bounds);

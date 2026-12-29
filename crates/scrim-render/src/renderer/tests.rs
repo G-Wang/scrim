@@ -476,15 +476,23 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
     assert_eq!(active.local_fog_volumes, 1);
     assert_eq!(active.sun_shaft_steps, 16);
     assert_eq!(active.area_lights, 1);
+    assert_eq!(active.sun_shadow_cascades, 1);
+
+    let mut cascaded = frame.clone();
+    cascaded.sun.shadow_cascade = Some(crate::DirectionalShadowCascadeConfig::new(1.5));
+    let active_csm =
+        compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &cascaded);
+    assert_eq!(active_csm.sun_shadow_cascades, 2);
 
     // Disabling sun shadows disables sun shafts telemetry while keeping local fog active.
-    let mut no_shadow = frame.clone();
+    let mut no_shadow = cascaded;
     no_shadow.sun.casts_shadow = false;
     let active_no_shadow =
         compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &no_shadow);
     assert_eq!(active_no_shadow.local_fog_volumes, 1);
     assert_eq!(active_no_shadow.sun_shaft_steps, 0);
     assert_eq!(active_no_shadow.area_lights, 1);
+    assert_eq!(active_no_shadow.sun_shadow_cascades, 0);
 }
 
 #[test]

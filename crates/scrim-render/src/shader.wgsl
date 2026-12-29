@@ -23,6 +23,9 @@ struct FrameUniforms {
     point_lights: array<PointLightGpu, 32>,
     refl_params: vec4<f32>,  // x = plane_y, y = clip_bias, z = clip_side (+1/-1 in Pass 0r, 0 in Pass 1), w = distortion_scale
     time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
+    cascade_light_view_proj: mat4x4<f32>, // Split 0 near-cascade light view-proj (zero when inactive)
+    cascade_params: vec4<f32>, // x = near_split_end_m (0 = disabled), y = blend_start_m, z = near_normal_bias, w = near_depth_bias
+    cascade_atlas: vec4<f32>,  // x = far_u_offset (0 or 0.5), y = u_scale (1 or 0.5), z = 1 / atlas_w, w = 1 / atlas_h
 }
 
 struct InstanceGpu {
@@ -587,37 +590,116 @@ fn perturb_normal(
     return select(geo_n, perturbed / max(p_len, 1e-6), p_len > 1e-6);
 }
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
-    // Receiver normal offset and light-clip depth bias default to (0.02, 0.0015) and
-    // scale automatically when opt-in `DirectionalShadowBias` is configured (Issue #155).
-    let biased_pos = world_pos + world_n * frame.time_params.z;
-    let light_clip = frame.light_view_proj * vec4<f32>(biased_pos, 1.0);
+struct ShadowTileEval {
+    visibility: f32,
+    in_bounds: bool,
+}
+
+fn eval_shadow_tile_pcf(
+    light_vp: mat4x4<f32>,
+    world_pos: vec3<f32>,
+    world_n: vec3<f32>,
+    normal_bias: f32,
+    depth_bias: f32,
+    u_offset: f32,
+    u_scale: f32,
+    bounds_margin: f32,
+) -> ShadowTileEval {
+    let biased_pos = world_pos + world_n * normal_bias;
+    let light_clip = light_vp * vec4<f32>(biased_pos, 1.0);
     let inv_w = 1.0 / max(abs(light_clip.w), 1e-6);
     let ndc = light_clip.xyz * inv_w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let z = ndc.z;
 
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && z >= 0.0 && z <= 1.0;
-    let safe_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let safe_z = clamp(z - frame.time_params.w, 0.0, 1.0);
-    let texel = frame.sky_horizon.w;
+    let lo_b = bounds_margin;
+    let hi_b = 1.0 - bounds_margin;
+    let in_bounds = uv.x >= lo_b && uv.x <= hi_b
+        && uv.y >= lo_b && uv.y <= hi_b
+        && z >= 0.0 && z <= 1.0;
 
-    // Called unconditionally in uniform control flow for strict WGSL compliance.
+    let texel = frame.cascade_atlas.zw;
+    // Half-texel clamp inside the active atlas tile prevents bilinear cross-split bleed
+    // across the Split 0 / Split 1 seam (u = 0.5) while keeping single-map [0, 1] exact.
+    let half_u = select(0.0, 0.5 * texel.x, u_scale < 0.75);
+    let u_min = u_offset + half_u;
+    let u_max = u_offset + u_scale - half_u;
+    let atlas_uv = vec2<f32>(
+        clamp(u_offset + clamp(uv.x, 0.0, 1.0) * u_scale, u_min, u_max),
+        clamp(uv.y, 0.0, 1.0),
+    );
+    let safe_z = clamp(z - depth_bias, 0.0, 1.0);
+
     var sum = 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
         for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
-            sum = sum + textureSampleCompare(
+            let tap_uv = vec2<f32>(
+                clamp(atlas_uv.x + f32(dx) * texel.x, u_min, u_max),
+                clamp(atlas_uv.y + f32(dy) * texel.y, 0.0, 1.0),
+            );
+            sum = sum + textureSampleCompareLevel(
                 shadow_map,
                 shadow_sampler,
-                clamp(safe_uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)),
+                tap_uv,
                 safe_z,
             );
         }
     }
-    let visibility = sum / 9.0;
-    let use_shadow = in_bounds && (frame.sun_dir.w > 0.5);
-    return select(1.0, visibility, use_shadow);
+    return ShadowTileEval(sum / 9.0, in_bounds);
+}
+
+fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
+    if frame.sun_dir.w <= 0.5 {
+        return 1.0;
+    }
+    let near_end = frame.cascade_params.x;
+    if near_end > 0.0 {
+        let view_z = dot(world_pos - frame.camera_pos.xyz, frame.cam_fwd.xyz);
+        if view_z >= 0.0 && view_z <= near_end {
+            // Inset Split 0 bounds by 1.5 split texels so border fragments fall back cleanly to Split 1.
+            let near_margin = min(1.5 * frame.cascade_atlas.w, 0.25);
+            let near_eval = eval_shadow_tile_pcf(
+                frame.cascade_light_view_proj,
+                world_pos,
+                world_n,
+                frame.cascade_params.z,
+                frame.cascade_params.w,
+                0.0,
+                frame.cascade_atlas.y,
+                near_margin,
+            );
+            if near_eval.in_bounds {
+                let blend_start = frame.cascade_params.y;
+                if view_z > blend_start && near_end > blend_start {
+                    let far_eval = eval_shadow_tile_pcf(
+                        frame.light_view_proj,
+                        world_pos,
+                        world_n,
+                        frame.time_params.z,
+                        frame.time_params.w,
+                        frame.cascade_atlas.x,
+                        frame.cascade_atlas.y,
+                        0.0,
+                    );
+                    let far_vis = select(1.0, far_eval.visibility, far_eval.in_bounds);
+                    let t = clamp((view_z - blend_start) / (near_end - blend_start), 0.0, 1.0);
+                    return mix(near_eval.visibility, far_vis, t);
+                }
+                return near_eval.visibility;
+            }
+        }
+    }
+    let far_eval = eval_shadow_tile_pcf(
+        frame.light_view_proj,
+        world_pos,
+        world_n,
+        frame.time_params.z,
+        frame.time_params.w,
+        frame.cascade_atlas.x,
+        frame.cascade_atlas.y,
+        0.0,
+    );
+    return select(1.0, far_eval.visibility, far_eval.in_bounds);
 }
 
 // Same coverage and vertex path as the opaque pass. There is no

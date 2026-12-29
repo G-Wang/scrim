@@ -2,7 +2,7 @@
 //! pipeline/run draw emitter, and canonical primitive cache keys.
 
 use super::config::RenderConfig;
-use super::shadow::SunShadowProjection;
+use super::shadow::{NearCascadePlan, SunShadowProjection};
 use super::{skin, surface_shader, texture};
 use crate::ir::{Camera, Frame, Instance, MAX_POINT_LIGHTS, Primitive, render_err};
 use crate::mesh::{MeshData, SkinInfluence};
@@ -38,12 +38,15 @@ pub(super) struct FrameUniformsGpu {
     pub(super) point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
     pub(super) refl_params: [f32; 4],
     pub(super) time_params: [f32; 4],
+    pub(super) cascade_light_view_proj: [[f32; 4]; 4],
+    pub(super) cascade_params: [f32; 4],
+    pub(super) cascade_atlas: [f32; 4],
 }
 
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 1344);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1440);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -449,6 +452,9 @@ pub(super) fn build_frame_uniforms(
     camera: &Camera,
     cfg: RenderConfig,
     sun_shadow: SunShadowProjection,
+    near_cascade: Option<NearCascadePlan>,
+    two_split_atlas: bool,
+    shadow_atlas_dims: [u32; 2],
 ) -> FrameUniformsGpu {
     let view_proj = camera.view_projection(cfg.width, cfg.height);
     let f = (camera.target - camera.eye).normalize();
@@ -468,6 +474,26 @@ pub(super) fn build_frame_uniforms(
         dst.pos_range = [src.position.x, src.position.y, src.position.z, src.range];
         dst.color_intensity = [src.color[0], src.color[1], src.color[2], src.intensity];
     }
+
+    let atlas_w = shadow_atlas_dims[0].max(1) as f32;
+    let atlas_h = shadow_atlas_dims[1].max(1) as f32;
+    let (far_u_offset, u_scale) = if two_split_atlas {
+        (0.5, 0.5)
+    } else {
+        (0.0, 1.0)
+    };
+    let (cascade_light_view_proj, cascade_params) = match near_cascade {
+        Some(plan) if two_split_atlas => (
+            plan.projection.light_vp.to_cols_array_2d(),
+            [
+                plan.near_split_end_m,
+                plan.blend_start_m,
+                plan.projection.normal_bias,
+                plan.projection.depth_bias,
+            ],
+        ),
+        _ => ([[0.0; 4]; 4], [0.0; 4]),
+    };
 
     FrameUniformsGpu {
         view_proj: view_proj.to_cols_array_2d(),
@@ -508,7 +534,7 @@ pub(super) fn build_frame_uniforms(
             frame.environment.sky_horizon[0],
             frame.environment.sky_horizon[1],
             frame.environment.sky_horizon[2],
-            1.0 / (cfg.shadow_size as f32),
+            1.0 / (sun_shadow.resolution.max(1) as f32),
         ],
         ground_color: [
             frame.environment.ground_color[0],
@@ -530,6 +556,9 @@ pub(super) fn build_frame_uniforms(
             sun_shadow.normal_bias,
             sun_shadow.depth_bias,
         ],
+        cascade_light_view_proj,
+        cascade_params,
+        cascade_atlas: [far_u_offset, u_scale, 1.0 / atlas_w, 1.0 / atlas_h],
     }
 }
 

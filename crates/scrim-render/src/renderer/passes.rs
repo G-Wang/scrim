@@ -8,8 +8,9 @@ use super::pipelines::{
 use super::{
     CpuTimingBreakdown, DrawItem, FrameRenderStats, FrameTimingReport, FrameUniformsGpu, GpuMesh,
     InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, MAX_CACHED_PRIMITIVES, MAX_TEXTURE_CACHE_BYTES,
-    RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver, ViewRenderStats,
-    area_light, build_frame_uniforms, build_sun_shadow_projection, collect_shadow_runs,
+    NearCascadePlan, RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver,
+    ViewRenderStats, ViewShadowDiagnostics, area_light, build_frame_uniforms,
+    build_near_cascade_projection, build_sun_shadow_projection, collect_shadow_runs,
     cull_shadow_runs_into, cull_view_instances, diff_instance_span, filter_shadow_runs_for_light,
     frustum, needs_world_overflow_check, planar_reflection, point_shadow, post_fx,
     primitive_cache_key, same_shadow_run, skin, surface_shader, texture, timing, upload_mesh,
@@ -127,10 +128,53 @@ impl Renderer {
                 }
             },
         };
-        let sun_shadow = build_sun_shadow_projection(&frame.sun, shadow_aabb, cfg.shadow_size)?;
+        let limits = self.device.limits();
+        let cascade_requested = frame.sun.casts_shadow && frame.sun.shadow_cascade.is_some();
+        let candidate_split_size = if cascade_requested {
+            cfg.shadow_size
+                .min(limits.max_texture_dimension_2d / 2)
+                .max(1)
+        } else {
+            cfg.shadow_size
+        };
+        let mut sun_shadow =
+            build_sun_shadow_projection(&frame.sun, shadow_aabb, candidate_split_size)?;
+        let near_cascades: Vec<Option<NearCascadePlan>> = if let Some(cascade_cfg) =
+            frame.sun.shadow_cascade.filter(|_| frame.sun.casts_shadow)
+        {
+            let mut plans = Vec::with_capacity(cameras.len());
+            for camera in cameras {
+                plans.push(build_near_cascade_projection(
+                    &frame.sun,
+                    cascade_cfg,
+                    camera,
+                    cfg.width,
+                    cfg.height,
+                    shadow_aabb,
+                    sun_shadow,
+                    candidate_split_size,
+                )?);
+            }
+            plans
+        } else {
+            vec![None; cameras.len()]
+        };
+        let two_split_active = cascade_requested && near_cascades.iter().any(Option::is_some);
+        let split_size = if two_split_active {
+            candidate_split_size
+        } else {
+            if candidate_split_size != cfg.shadow_size {
+                sun_shadow = build_sun_shadow_projection(&frame.sun, shadow_aabb, cfg.shadow_size)?;
+            }
+            cfg.shadow_size
+        };
+        let desired_shadow_dims = if two_split_active {
+            [split_size * 2, split_size]
+        } else {
+            [cfg.shadow_size, cfg.shadow_size]
+        };
         let light_vp = sun_shadow.light_vp;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
-        let limits = self.device.limits();
         let point_shadow_plan = point_shadow::PointShadowPlan::prepare(
             frame,
             light_vp,
@@ -402,6 +446,16 @@ impl Renderer {
             }
             !selected.is_empty()
         });
+        let mut need_shadow_bg_rebuild = self.ensure_shadow_atlas(desired_shadow_dims);
+        if two_split_active && self.sun_cascade_vp_staging_buf.is_none() {
+            self.sun_cascade_vp_staging_buf =
+                Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scrim-sun-cascade-vp-staging"),
+                    size: (2 * size_of::<[[f32; 4]; 4]>()) as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
         if use_hdr {
             if let Some(hdr) = self.hdr.as_mut() {
                 hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
@@ -558,7 +612,6 @@ impl Renderer {
                 (0usize, 0usize)
             };
 
-        let mut need_shadow_bg_rebuild = false;
         if point_shadow_plan.active_count > 0 {
             let need_atlas = self
                 .point_shadow_atlas
@@ -700,6 +753,7 @@ impl Renderer {
             per_view: Vec::with_capacity(cameras.len()),
             ..FrameRenderStats::default()
         };
+        let mut shadow_diagnostics = Vec::with_capacity(cameras.len());
         let mut images = Vec::new();
         let mut submission: Option<wgpu::SubmissionIndex> = None;
         let mut visible_mask = Vec::with_capacity(instances.len());
@@ -709,8 +763,17 @@ impl Renderer {
             {
                 self.passes.views += 1;
             }
+            let near_cascade = near_cascades[view];
             let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
-            let mut uniforms = build_frame_uniforms(frame, camera, cfg, sun_shadow);
+            let mut uniforms = build_frame_uniforms(
+                frame,
+                camera,
+                cfg,
+                sun_shadow,
+                near_cascade,
+                two_split_active,
+                self.shadow_atlas_dims,
+            );
             uniforms.ground_color[3] = f32::from(self.target_format.has_srgb_suffix());
             let main_view_proj = Mat4::from_cols_array_2d(&uniforms.view_proj);
             if let Some(sw) = view_upload_sw {
@@ -759,6 +822,16 @@ impl Renderer {
                     );
                 }
             }
+            if let (Some(plan), Some(staging)) =
+                (near_cascade, self.sun_cascade_vp_staging_buf.as_ref())
+            {
+                let staged_vps = [
+                    plan.projection.light_vp.to_cols_array_2d(),
+                    sun_shadow.light_vp.to_cols_array_2d(),
+                ];
+                self.queue
+                    .write_buffer(staging, 0, bytemuck::cast_slice(&staged_vps));
+            }
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
             if let Some(sw) = view_upload_sw {
@@ -780,22 +853,31 @@ impl Renderer {
             let mut view_shadow_draws = 0usize;
             let mut view_refl_draws = 0usize;
 
-            // Pass 0a & 0b: Directional sun shadow map + point-light 6-face cube atlas (view 0 only)
-            if view == 0 {
-                frame_stats.shadow_passes += 1;
-                #[cfg(test)]
-                {
-                    self.passes.shadows += 1;
-                }
-                view_shadow_draws += self.encode_sun_shadow_pass(
+            // Pass 0a: Directional sun shadow map (view 0 always populates Split 1; under 2-split
+            // CSM, secondary views only re-render when they have an active camera-fitted Split 0,
+            // otherwise reusing Split 1 already populated in the right atlas half).
+            if view == 0 || (two_split_active && near_cascade.is_some()) {
+                let (sun_draws, sun_passes) = self.encode_sun_shadow_pass(
                     &mut encoder,
                     &mut gpu_rec,
                     view,
                     frame.sun.casts_shadow,
+                    two_split_active,
+                    near_cascade.is_some(),
+                    split_size,
                     &draw_items,
                     &pending,
                     skin_upload.as_ref(),
                 );
+                view_shadow_draws += sun_draws;
+                frame_stats.shadow_passes += sun_passes;
+                #[cfg(test)]
+                {
+                    self.passes.shadows += sun_passes;
+                }
+            }
+            // Pass 0b: Point-light 6-face cube atlas (camera-independent, view 0 only).
+            if view == 0 {
                 let (pt_draws, pt_passes) = self.encode_point_shadow_passes(
                     &mut encoder,
                     &mut gpu_rec,
@@ -942,8 +1024,23 @@ impl Renderer {
                 shadow_draws: view_shadow_draws,
                 reflection_draws: view_refl_draws,
             });
+            shadow_diagnostics.push(ViewShadowDiagnostics {
+                active_cascades: if !frame.sun.casts_shadow {
+                    0
+                } else if near_cascade.is_some() {
+                    2
+                } else {
+                    1
+                },
+                atlas_size: self.shadow_atlas_dims,
+                near_split_end_m: near_cascade.map(|p| p.near_split_end_m),
+                blend_start_m: near_cascade.map(|p| p.blend_start_m),
+                near_split: near_cascade.map(|p| p.projection.diagnostics()),
+                far_split: frame.sun.casts_shadow.then(|| sun_shadow.diagnostics()),
+            });
         }
         self.last_stats = Some(frame_stats);
+        self.last_shadow_diagnostics = shadow_diagnostics;
         if let Some(sw) = outer_sw {
             cpu_timing.total_wall_ms = sw.elapsed_ms();
             self.timing.frame_seq = next_frame_seq;
@@ -973,10 +1070,96 @@ impl Renderer {
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
         view: usize,
         casts_shadow: bool,
+        two_split_active: bool,
+        near_active: bool,
+        split_size: u32,
         draw_items: &[DrawItem],
         pending: &BTreeMap<String, GpuMesh>,
         skin_upload: Option<&skin::SkinFrameUpload>,
-    ) -> usize {
+    ) -> (usize, usize) {
+        if two_split_active {
+            let mut draws = 0usize;
+            let mut passes = 0usize;
+            let mat_bytes = size_of::<[[f32; 4]; 4]>() as u64;
+            let mut cleared = false;
+            if near_active && let Some(staging) = self.sun_cascade_vp_staging_buf.as_ref() {
+                encoder.copy_buffer_to_buffer(
+                    staging,
+                    0,
+                    &self.uniform_buf,
+                    LIGHT_VIEW_PROJ_OFFSET,
+                    mat_bytes,
+                );
+                let timestamp_writes = gpu_rec
+                    .as_mut()
+                    .and_then(|t| t.next_pass_writes("sun_shadow_near", view));
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: self.label_passes.then_some("scrim-shadow-near-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, split_size as f32, split_size as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, split_size, split_size);
+                draws += self.encode_shadow_draws(&mut pass, draw_items, pending, skin_upload);
+                drop(pass);
+                cleared = true;
+                passes += 1;
+                // Restore Split 1 `light_view_proj` for Split 1, Pass 0b, Pass 0r, Pass 1, and Pass 3.
+                encoder.copy_buffer_to_buffer(
+                    staging,
+                    mat_bytes,
+                    &self.uniform_buf,
+                    LIGHT_VIEW_PROJ_OFFSET,
+                    mat_bytes,
+                );
+            }
+            let timestamp_writes = gpu_rec
+                .as_mut()
+                .and_then(|t| t.next_pass_writes("sun_shadow_far", view));
+            let load = if cleared {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(1.0)
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: self.label_passes.then_some("scrim-shadow-far-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(
+                split_size as f32,
+                0.0,
+                split_size as f32,
+                split_size as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(split_size, 0, split_size, split_size);
+            draws += self.encode_shadow_draws(&mut pass, draw_items, pending, skin_upload);
+            passes += 1;
+            return (draws, passes);
+        }
+
         let timestamp_writes = gpu_rec
             .as_mut()
             .and_then(|t| t.next_pass_writes("sun_shadow", view));
@@ -995,11 +1178,12 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if casts_shadow {
+        let draws = if casts_shadow {
             self.encode_shadow_draws(&mut pass, draw_items, pending, skin_upload)
         } else {
             0
-        }
+        };
+        (draws, 1)
     }
 
     #[allow(clippy::too_many_arguments)]
