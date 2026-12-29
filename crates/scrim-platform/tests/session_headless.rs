@@ -944,3 +944,181 @@ rate = 1.0
         ]
     );
 }
+
+#[test]
+fn presentation_alpha_and_extract_context_cover_six_rates_same_tick_pause_and_drops() {
+    use scrim_platform::ExtractContext;
+
+    let app = build_test_app();
+    let cfg = PlatformConfig::default();
+
+    // 1) Initial startup frame (tick 0): alpha == 0.0, paused == false, time_dropped == false.
+    let mut live = LiveSession::new(new_sim(&app, 193), build_test_bindings(), &cfg).unwrap();
+    let ctx0: ExtractContext<'_> = live.extract_context(0);
+    assert_eq!(ctx0.sim().tick(), 0);
+    assert_eq!(ctx0.alpha(), 0.0);
+    assert_eq!(ctx0.ticks_committed(), 0);
+    assert!(!ctx0.paused());
+    assert!(!ctx0.time_dropped());
+
+    // 2) Same-tick zero-step redraws expose distinct presentation fractions while Sim::hash stays identical.
+    assert_eq!(live.step_frame(1.0 / 60.0).unwrap(), 1);
+    let hash_t1 = live.sim().hash().unwrap();
+    let ctx_a = live.extract_context(1);
+    assert_eq!(ctx_a.alpha(), 0.0);
+    assert_eq!(ctx_a.ticks_committed(), 1);
+    assert!(!ctx_a.time_dropped());
+
+    assert_eq!(live.step_frame(1.0 / 120.0).unwrap(), 0);
+    assert_eq!(live.sim().hash().unwrap(), hash_t1);
+    let ctx_b = live.extract_context(0);
+    assert!((ctx_b.alpha() - 0.5).abs() < 1e-12);
+    assert_eq!(ctx_b.ticks_committed(), 0);
+    assert!(!ctx_b.time_dropped());
+
+    // 3) Stall clamp (1.0s > max_frame_dt_s = 0.1s -> 6 ticks) sets time_dropped == true,
+    //    then clears on the next normal step.
+    let stall_ticks = live.step_frame(1.0).unwrap();
+    assert_eq!(stall_ticks, 6);
+    let ctx_stall = live.extract_context(stall_ticks);
+    assert!(ctx_stall.time_dropped());
+    assert!((0.0..=1.0).contains(&ctx_stall.alpha()));
+
+    let normal_ticks = live.step_frame(1.0 / 120.0).unwrap();
+    assert!(!live.extract_context(normal_ticks).time_dropped());
+
+    // 4) Anti-spiral shedding (max_substeps = 4, dt = 0.1s -> 4 ticks + shed) sets alpha == 0.0 & time_dropped == true.
+    let shed_cfg = PlatformConfig {
+        max_frame_dt_s: 0.1,
+        max_substeps: 4,
+        ..PlatformConfig::default()
+    };
+    let mut shed_live =
+        LiveSession::new(new_sim(&app, 194), build_test_bindings(), &shed_cfg).unwrap();
+    let shed_ticks = shed_live.step_frame(0.1).unwrap();
+    assert_eq!(shed_ticks, 4);
+    let ctx_shed = shed_live.extract_context(shed_ticks);
+    assert_eq!(ctx_shed.alpha(), 0.0);
+    assert!(ctx_shed.time_dropped());
+
+    // 5) reset_accumulator() discards remainder (alpha == 0.0) and reports time_dropped == true
+    //    both immediately and across a subsequent zero-dt redraw, clearing on the next normal redraw.
+    assert_eq!(shed_live.step_frame(1.0 / 120.0).unwrap(), 0);
+    assert!((shed_live.presentation_alpha() - 0.5).abs() < 1e-12);
+    shed_live.clock_mut().reset_accumulator();
+    assert_eq!(shed_live.clock().alpha(), 0.0);
+    assert!(shed_live.clock().last_time_dropped());
+    assert_eq!(shed_live.step_frame(0.0).unwrap(), 0);
+    assert!(shed_live.extract_context(0).time_dropped());
+    assert_eq!(shed_live.step_frame(0.0).unwrap(), 0);
+    assert!(!shed_live.extract_context(0).time_dropped());
+
+    // 5b) Non-finite and non-positive deltas return 0 ticks, keep alpha finite/+0.0/<=1.0,
+    //     and clear last_time_dropped when no reset is pending.
+    assert_eq!(shed_live.step_frame(1.0).unwrap(), 4);
+    assert!(shed_live.clock().last_time_dropped());
+    for bad_dt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, -0.0, 0.0] {
+        assert_eq!(shed_live.step_frame(bad_dt).unwrap(), 0);
+        let a = shed_live.clock().alpha();
+        assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+        assert_eq!(a.to_bits(), 0.0_f64.to_bits());
+        assert!(!shed_live.clock().last_time_dropped());
+    }
+
+    // 6) Pause policy: Time::paused == true pins alpha to 1.0 and sets paused == true across
+    //    both zero-step and tick-boundary redraws; unpausing restores smooth clock alpha cleanly.
+    shed_live
+        .sim_mut()
+        .world
+        .try_resource_mut::<scrim_core::Time>()
+        .unwrap()
+        .paused = true;
+    assert_eq!(shed_live.step_frame(0.3 / 60.0).unwrap(), 0);
+    let ctx_paused = shed_live.extract_context(0);
+    assert!(ctx_paused.paused());
+    assert_eq!(ctx_paused.alpha(), 1.0);
+    assert!((shed_live.clock().alpha() - 0.3).abs() < 1e-12);
+    // Stepping across a tick boundary while paused keeps paused == true and alpha == 1.0.
+    let paused_boundary_ticks = shed_live.step_frame(1.2 / 60.0).unwrap();
+    assert_eq!(paused_boundary_ticks, 1);
+    let ctx_paused_boundary = shed_live.extract_context(paused_boundary_ticks);
+    assert!(ctx_paused_boundary.paused());
+    assert_eq!(ctx_paused_boundary.alpha(), 1.0);
+    assert!((shed_live.clock().alpha() - 0.5).abs() < 1e-12);
+    shed_live
+        .sim_mut()
+        .world
+        .try_resource_mut::<scrim_core::Time>()
+        .unwrap()
+        .paused = false;
+    let ctx_resumed = shed_live.extract_context(0);
+    assert!(!ctx_resumed.paused());
+    assert!((ctx_resumed.alpha() - 0.5).abs() < 1e-12);
+
+    // 7) Smooth presentation time across all 6 rates [40, 42, 45, 60, 120, 144] Hz,
+    //    including previous/current pose interpolation + discontinuity snapping and
+    //    bit-exact tick/InputRecord/Sim::hash parity vs context-disabled baseline.
+    for hz in [40u32, 42, 45, 60, 120, 144] {
+        let mut with_ctx =
+            LiveSession::new(new_sim(&app, 77), build_test_bindings(), &cfg).unwrap();
+        let mut baseline =
+            LiveSession::new(new_sim(&app, 77), build_test_bindings(), &cfg).unwrap();
+        assert_eq!(with_ctx.step_frame(1.0 / 60.0).unwrap(), 1);
+        assert_eq!(baseline.step_frame(1.0 / 60.0).unwrap(), 1);
+
+        let mut prev_pos = 0.0_f64;
+        let mut curr_pos = 6.0 / 60.0; // 6 m/s motion at tick 1
+        let mut last_present_t = 0.0_f64;
+        let mut counts = [0u32; 3];
+
+        for _ in 0..hz {
+            let dt = 1.0 / f64::from(hz);
+            let ticks = with_ctx
+                .step_frame_observing(dt, |sim| {
+                    prev_pos = curr_pos;
+                    curr_pos = (sim.tick() as f64) * (6.0 / 60.0);
+                })
+                .unwrap();
+            let base_ticks = baseline.step_frame(dt).unwrap();
+            assert_eq!(ticks, base_ticks);
+            counts[ticks as usize] += 1;
+
+            let ctx = with_ctx.extract_context(ticks);
+            assert!(!ctx.time_dropped());
+            assert!(!ctx.paused());
+            assert!((0.0..=1.0).contains(&ctx.alpha()));
+
+            // Presentation time advances uniformly by 60 / hz ticks per draw.
+            let present_t = (ctx.sim().tick() - 1) as f64 + ctx.alpha();
+            let expected_step = 60.0 / f64::from(hz);
+            assert!(
+                (present_t - last_present_t - expected_step).abs() < 1e-8,
+                "{hz} Hz non-uniform present step: got {}, expected {expected_step}",
+                present_t - last_present_t
+            );
+            last_present_t = present_t;
+
+            // At 6 m/s on 40 Hz, previous/current blending produces exact 15 cm per draw.
+            let blended = prev_pos + (curr_pos - prev_pos) * ctx.alpha();
+            let expected_pos = present_t * (6.0 / 60.0);
+            assert!(
+                (blended - expected_pos).abs() < 1e-8,
+                "{hz} Hz pose blend mismatch: {blended} vs {expected_pos}"
+            );
+        }
+
+        assert_eq!(with_ctx.sim().tick(), 61);
+        assert_eq!(counts[0], hz.saturating_sub(60));
+        assert_eq!(counts[2], 60u32.saturating_sub(hz));
+        assert_eq!(
+            with_ctx.sim().hash().unwrap(),
+            baseline.sim().hash().unwrap(),
+            "{hz} Hz hash diverged"
+        );
+        assert_eq!(
+            with_ctx.record(),
+            baseline.record(),
+            "{hz} Hz InputRecord diverged"
+        );
+    }
+}

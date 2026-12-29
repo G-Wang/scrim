@@ -253,6 +253,8 @@ See `crates/scrim-platform/tests/paused_equipment.rs` for held controls and cloc
 
 **Per-tick desktop observation.** For external audio, telemetry, or haptics observers that must see every committed fixed tick even on sub-60 Hz displays or catchup frames without mutating reflected `Sim::world` state, use `LiveSession::step_frame_observing` / `LiveSession::step_with_timed_events_observing` (headless) or `DesktopRunner::new(...).with_tick_observer(|sim| ...)` (combinable with `.with_overlay(...)` behind the `window` feature).
 
+**Smooth sub-tick desktop presentation.** For games that interpolate caller-owned previous/current poses across uneven display refresh rates (`40 / 42 / 45 / 60 / 120 / 144 Hz`) without altering simulation ticks or `Renderer` state, use `DesktopRunner::with_context(sim, bindings, cfg, |ctx: &ExtractContext<'_>| ...)` (combinable with `.with_tick_observer(...)` and `.with_overlay(...)`). `ExtractContext` exposes `sim()`, clamped `alpha() ∈ [0.0, 1.0]` (`1.0` while `Time::paused == true`, `0.0` at startup or after shed/reset), `ticks_committed()`, `paused()`, and `time_dropped()` (true on stall clamping, anti-spiral shedding, or minimize/occlusion resume so callers can snap cleanly across discontinuities). Existing `&Sim` call sites (`DesktopRunner::new`, `run_desktop`, `run_desktop_with_overlay`) stay source-compatible with zero automatic blending.
+
 ## 4. Writing Declarative TOML Scenarios (`scenarios/*.toml`)
 
 ```toml

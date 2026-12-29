@@ -352,6 +352,9 @@ pub enum PlatformEvent {
 }
 
 /// Deterministic fixed-timestep accumulator with stall clamping and anti-spiral shedding.
+///
+/// `PartialEq` compares all observable clock state, including pending time-drop and
+/// reset flags reported by [`Self::last_time_dropped`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixedStepClock {
     tick_hz: u32,
@@ -359,6 +362,8 @@ pub struct FixedStepClock {
     max_frame_dt_s: f64,
     max_substeps: u32,
     accumulator_s: f64,
+    last_time_dropped: bool,
+    reset_since_advance: bool,
 }
 
 impl FixedStepClock {
@@ -385,6 +390,8 @@ impl FixedStepClock {
             max_frame_dt_s,
             max_substeps,
             accumulator_s: 0.0,
+            last_time_dropped: false,
+            reset_since_advance: false,
         })
     }
 
@@ -406,24 +413,53 @@ impl FixedStepClock {
         self.accumulator_s
     }
 
-    /// Discards any buffered sub-tick remainder (e.g. when resuming from minimization).
+    /// Unconsumed sub-tick remainder as a normalized fraction clamped to `[0.0, 1.0]`.
+    ///
+    /// Returns `0.0` at startup, right after [`Self::reset_accumulator`], or after
+    /// anti-spiral shedding discards excess remainder. Never affects simulation stepping.
+    #[inline]
+    pub fn alpha(&self) -> f64 {
+        let clamped = dmath::clamp_f64(self.accumulator_s / self.fixed_dt_s, 0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    }
+
+    /// Returns `true` when the most recent [`Self::advance`] clamped a finite stall delta
+    /// (`raw_dt_s.is_finite() && raw_dt_s > max_frame_dt_s`), shed anti-spiral excess
+    /// remainder at `max_substeps`, or followed a [`Self::reset_accumulator`] call (also
+    /// `true` immediately after `reset_accumulator` before the next `advance`).
+    ///
+    /// Non-finite (`NaN`, `±inf`) or non-positive (`<= 0.0`) deltas are ignored by
+    /// `advance` (returning `0` ticks) and clear `last_time_dropped` unless a
+    /// `reset_accumulator` was pending.
+    #[inline]
+    pub fn last_time_dropped(&self) -> bool {
+        self.last_time_dropped
+    }
+
+    /// Discards any buffered sub-tick remainder (e.g. when resuming from minimization
+    /// or occlusion) and marks a time discontinuity for the next extraction.
     #[inline]
     pub fn reset_accumulator(&mut self) {
         self.accumulator_s = 0.0;
+        self.last_time_dropped = true;
+        self.reset_since_advance = true;
     }
 
     /// Feeds one display frame delta (`raw_dt_s`) and returns the number of fixed
     /// simulation ticks to step (`0..=max_substeps`).
     ///
     /// Non-finite or non-positive deltas return `0` without corrupting the
-    /// accumulator. Deltas larger than `max_frame_dt_s` are clamped. If the
+    /// accumulator. Finite deltas larger than `max_frame_dt_s` are clamped. If the
     /// accumulator still holds at least one whole tick after `max_substeps`
     /// steps, excess remainder is shed (`accumulator_s = 0.0`) to prevent
     /// spiral-of-death lag accumulation.
     pub fn advance(&mut self, raw_dt_s: f64) -> u32 {
+        let was_reset = std::mem::take(&mut self.reset_since_advance);
         if !raw_dt_s.is_finite() || raw_dt_s <= 0.0 {
+            self.last_time_dropped = was_reset;
             return 0;
         }
+        let clamped = raw_dt_s > self.max_frame_dt_s;
         let clamped_dt = dmath::min_f64(raw_dt_s, self.max_frame_dt_s);
         self.accumulator_s += clamped_dt;
 
@@ -433,10 +469,130 @@ impl FixedStepClock {
             self.accumulator_s = dmath::max_f64(self.accumulator_s - self.fixed_dt_s, 0.0);
             ticks += 1;
         }
+        let mut shed = false;
         if ticks == self.max_substeps && self.accumulator_s + eps >= self.fixed_dt_s {
             self.accumulator_s = 0.0;
+            shed = true;
         }
+        self.last_time_dropped = clamped || shed || was_reset;
         ticks
+    }
+}
+
+/// Read-only presentation extraction context passed to opt-in desktop frame extractors.
+///
+/// Combines the committed deterministic [`Sim`] with the session's clamped fixed-step
+/// presentation fraction (`alpha`) and redraw metadata so games can interpolate
+/// caller-owned previous/current poses smoothly across uneven redraws (`40 / 42 / 45 /
+/// 60 / 120 / 144 Hz`) without changing hit ticks, [`InputRecord`]s, or `Renderer` state.
+///
+/// # Policy for First Frame, Pause, Resume, and Dropped Time
+/// - **First frame (`tick == 0`, startup):** `alpha() == 0.0`, `time_dropped() == false`.
+///   Initialize `prev_pose = curr_pose` from tick-0 state before launching `DesktopRunner`
+///   if you want the very first `0 -> 1` tick transition to interpolate smoothly.
+/// - **Normal redraw (including zero-step redraws):** `alpha()` is
+///   `clamp(accumulator_s / fixed_dt_s, 0.0, 1.0)` (`[0.0, 1.0)`), advancing smoothly
+///   even across consecutive draws at the same `sim().tick()`.
+/// - **Paused (`scrim_core::Time::paused == true`):** `paused() == true` and
+///   `alpha() == 1.0` so a paused frame holds the latest committed pose cleanly instead
+///   of oscillating as the host accumulator ticks over no-op paused steps.
+/// - **Stall clamp, anti-spiral drop, or minimize/occlusion resume:** `time_dropped() == true`
+///   on the affected redraw (`alpha() == 0.0` after shed or reset) so callers can snap
+///   their presentation cache cleanly across time discontinuities.
+/// - **Read-only contract:** Must not mutate reflected `Sim::world` state; interpolation,
+///   previous/current pose storage, and impact/cut snapping remain caller-owned.
+///
+/// # Previous/Current Pose Interpolation Example
+/// ```no_run
+/// # use scrim_core::Sim;
+/// # use scrim_platform::ExtractContext;
+/// struct PoseCache {
+///     prev_x: f32,
+///     curr_x: f32,
+///     initialized: bool,
+/// }
+///
+/// impl PoseCache {
+///     // Optional: call once with tick-0 state before `DesktopRunner::run` so tick 0 -> 1 blends.
+///     // Call from `DesktopRunner::with_tick_observer` once per committed tick.
+///     fn on_tick(&mut self, sample_x: f32, cut_or_impact: bool) {
+///         if !self.initialized || cut_or_impact {
+///             self.prev_x = sample_x;
+///             self.curr_x = sample_x;
+///             self.initialized = true;
+///         } else {
+///             self.prev_x = self.curr_x;
+///             self.curr_x = sample_x;
+///         }
+///     }
+///
+///     // Call from `DesktopRunner::with_context` on every redraw.
+///     fn presented_x(&mut self, ctx: &ExtractContext<'_>, latest_x: f32) -> f32 {
+///         if !self.initialized || ctx.time_dropped() || ctx.paused() {
+///             self.prev_x = latest_x;
+///             self.curr_x = latest_x;
+///             self.initialized = true;
+///             return latest_x;
+///         }
+///         let a = ctx.alpha() as f32;
+///         self.prev_x + (self.curr_x - self.prev_x) * a
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct ExtractContext<'a> {
+    sim: &'a Sim,
+    alpha: f64,
+    ticks_committed: u32,
+    paused: bool,
+    time_dropped: bool,
+}
+
+impl std::fmt::Debug for ExtractContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractContext")
+            .field("tick", &self.sim.tick())
+            .field("alpha", &self.alpha)
+            .field("ticks_committed", &self.ticks_committed)
+            .field("paused", &self.paused)
+            .field("time_dropped", &self.time_dropped)
+            .finish()
+    }
+}
+
+impl<'a> ExtractContext<'a> {
+    /// Shared reference to the committed deterministic simulation.
+    #[inline]
+    pub fn sim(&self) -> &'a Sim {
+        self.sim
+    }
+
+    /// Clamped presentation interpolation fraction in `[0.0, 1.0]`.
+    ///
+    /// Equal to `1.0` while `scrim_core::Time::paused` is `true`, and otherwise
+    /// equal to [`FixedStepClock::alpha`].
+    #[inline]
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Number of fixed simulation ticks committed during this redraw (`0..=max_substeps`).
+    #[inline]
+    pub fn ticks_committed(&self) -> u32 {
+        self.ticks_committed
+    }
+
+    /// Whether `scrim_core::Time::paused` is currently `true`.
+    #[inline]
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether stall clamping, anti-spiral shedding, or a minimize/occlusion resume
+    /// discarded wall time on this redraw.
+    #[inline]
+    pub fn time_dropped(&self) -> bool {
+        self.time_dropped
     }
 }
 
@@ -650,6 +806,57 @@ impl LiveSession {
     #[inline]
     pub fn close_requested(&self) -> bool {
         self.close_requested
+    }
+
+    /// Whether `scrim_core::Time::paused` is currently `true` in the simulation world.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.sim
+            .world
+            .try_resource::<scrim_core::Time>()
+            .is_ok_and(|t| t.paused)
+    }
+
+    /// Presentation interpolation fraction in `[0.0, 1.0]` derived from the session's
+    /// fixed-step clock and pause state.
+    ///
+    /// Returns `1.0` while `scrim_core::Time::paused` is `true` so paused frames hold
+    /// the latest committed state without oscillating; otherwise returns
+    /// [`FixedStepClock::alpha`].
+    #[inline]
+    pub fn presentation_alpha(&self) -> f64 {
+        if self.is_paused() {
+            1.0
+        } else {
+            self.clock.alpha()
+        }
+    }
+
+    /// Builds a read-only [`ExtractContext`] for a redraw after `ticks_committed` fixed
+    /// simulation ticks ran.
+    #[inline]
+    pub fn extract_context(&self, ticks_committed: u32) -> ExtractContext<'_> {
+        self.extract_context_with_drop(ticks_committed, false)
+    }
+
+    /// Internal helper used by the desktop runner to combine clock time-drop status with
+    /// window minimize/occlusion resume discontinuities.
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn extract_context_with_drop(
+        &self,
+        ticks_committed: u32,
+        extra_time_dropped: bool,
+    ) -> ExtractContext<'_> {
+        let paused = self.is_paused();
+        let alpha = if paused { 1.0 } else { self.clock.alpha() };
+        ExtractContext {
+            sim: &self.sim,
+            alpha,
+            ticks_committed,
+            paused,
+            time_dropped: self.clock.last_time_dropped() || extra_time_dropped,
+        }
     }
 
     /// Shared reference to the fixed-timestep clock.
