@@ -26,7 +26,8 @@ const STEP_EPS_RATIO: f64 = 1e-9;
 pub struct PlatformConfig {
     /// Window title shown by the desktop runner.
     pub title: String,
-    /// Initial physical surface size `(width, height)` in pixels.
+    /// Requested initial inner size `(width, height)` in physical pixels.
+    /// Rendering uses the granted size, subject to renderer and device limits.
     pub initial_size: (u32, u32),
     /// Directional shadow map resolution passed to `scrim-render`.
     pub shadow_size: u32,
