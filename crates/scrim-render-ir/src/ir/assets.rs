@@ -5,8 +5,8 @@ use super::{
     MAX_FRAME_SKIN_MATRICES, MAX_SKIN_PALETTES, render_err,
 };
 use crate::mesh::skin::{
-    MAX_SKIN_BONES, SkinInfluence, validate_and_bounds_skinned, validate_skin_influences,
-    validate_skin_palette,
+    MAX_SKIN_BONES, PosedBoundsTelemetry, SkinInfluence, validate_and_bounds_skinned_prevalidated,
+    validate_skin_influences, validate_skin_palette,
 };
 use crate::mesh::{Aabb, MAX_VERTICES_PER_MESH, MeshData};
 use scrim_core::Error;
@@ -413,6 +413,7 @@ pub struct SkinInfluenceData {
     #[cfg(any(test, feature = "test-support"))]
     walks: BoundsWalks,
     influences: std::sync::Arc<[SkinInfluence]>,
+    max_referenced_joint: u16,
     content_hash: [u64; 2],
 }
 
@@ -438,8 +439,12 @@ impl SkinInfluenceData {
         let mut b = Fnv1a64::from_seed(0x517c_c1b7_2722_0a95);
         a.write_u64(influences.len() as u64);
         b.write_u64(influences.len() as u64);
+        let mut max_referenced_joint = 0u16;
         for inf in influences.iter() {
             for &j in &inf.joints {
+                if j > max_referenced_joint {
+                    max_referenced_joint = j;
+                }
                 a.write_u32(u32::from(j));
                 b.write_u32(u32::from(j));
             }
@@ -452,6 +457,7 @@ impl SkinInfluenceData {
             #[cfg(any(test, feature = "test-support"))]
             walks: BoundsWalks::default(),
             influences,
+            max_referenced_joint,
             content_hash: [a.finish(), b.finish()],
         })
     }
@@ -460,12 +466,21 @@ impl SkinInfluenceData {
         &self,
         mesh: &MeshData,
         palette: &SkinPaletteData,
-    ) -> Result<Aabb, Error> {
+        bind_vertices_validated: bool,
+        normal_len_sq_range: Option<(f32, f32)>,
+    ) -> Result<(Aabb, PosedBoundsTelemetry), Error> {
         #[cfg(any(test, feature = "test-support"))]
         self.walks
             .0
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        validate_and_bounds_skinned(&mesh.vertices, self.influences(), palette.matrices())
+        validate_and_bounds_skinned_prevalidated(
+            &mesh.vertices,
+            self.influences(),
+            self.max_referenced_joint,
+            palette.matrices(),
+            bind_vertices_validated,
+            normal_len_sq_range,
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -482,6 +497,12 @@ impl SkinInfluenceData {
     #[inline]
     pub fn influences(&self) -> &[SkinInfluence] {
         &self.influences
+    }
+
+    /// Highest joint index referenced across all four influence lanes in this stream.
+    #[inline]
+    pub fn max_referenced_joint(&self) -> u16 {
+        self.max_referenced_joint
     }
 
     /// Number of vertices in this influence stream.

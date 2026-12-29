@@ -13,6 +13,8 @@ struct PreparedMeshInner {
     ir_content_hash: [u64; 2],
     local_aabb: Aabb,
     uv_in_bounds: bool,
+    min_normal_len_sq: f32,
+    max_normal_len_sq: f32,
     raw_bytes: u64,
 }
 
@@ -27,14 +29,26 @@ pub struct PreparedMesh {
 }
 
 impl PreparedMesh {
-    /// Validates `mesh` and caches its local AABB, UV range check, and content hashes once.
+    /// Validates `mesh` and caches its local AABB, UV range check, normal-length bounds, and content hashes once.
     pub fn new(mesh: MeshData) -> Result<Self, Error> {
         mesh.validate("prepared_mesh")?;
         let local_aabb = mesh.local_aabb()?;
-        let uv_in_bounds = mesh
-            .vertices
-            .iter()
-            .all(|v| v.uv.iter().all(|c| c.abs() <= MAX_UV_MAGNITUDE));
+        let mut uv_in_bounds = true;
+        let mut min_normal_len_sq = f32::INFINITY;
+        let mut max_normal_len_sq = 0.0_f32;
+        for v in &mesh.vertices {
+            if uv_in_bounds && v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE) {
+                uv_in_bounds = false;
+            }
+            let n2 =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1]) + v.normal[2] * v.normal[2];
+            if n2 < min_normal_len_sq {
+                min_normal_len_sq = n2;
+            }
+            if n2 > max_normal_len_sq {
+                max_normal_len_sq = n2;
+            }
+        }
         let content_hash = mesh.content_hash();
         let ir_content_hash = mesh.ir_content_hash();
         let raw_bytes = mesh.raw_byte_size();
@@ -45,6 +59,8 @@ impl PreparedMesh {
                 ir_content_hash,
                 local_aabb,
                 uv_in_bounds,
+                min_normal_len_sq,
+                max_normal_len_sq,
                 raw_bytes,
             }),
         })
@@ -90,6 +106,11 @@ impl PreparedMesh {
     #[inline]
     pub(crate) fn uv_in_bounds(&self) -> bool {
         self.inner.uv_in_bounds
+    }
+
+    #[inline]
+    pub(crate) fn normal_len_sq_range(&self) -> (f32, f32) {
+        (self.inner.min_normal_len_sq, self.inner.max_normal_len_sq)
     }
 
     #[inline]
