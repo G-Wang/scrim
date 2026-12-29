@@ -147,14 +147,13 @@ pub mod backend;
 pub mod cli;
 pub mod image;
 pub mod invariants;
-pub mod ir;
 pub mod ltc_lut;
-pub mod mesh;
 pub mod multiview;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 pub mod sss_lut;
-pub mod surface_shader;
+
+pub use scrim_render_ir::{ir, mesh, surface_shader};
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]

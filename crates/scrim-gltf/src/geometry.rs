@@ -7,7 +7,7 @@ use std::io::Cursor;
 use scrim_core::Error;
 use scrim_math::bits::canonical_f32;
 use scrim_math::dmath::clamp;
-use scrim_render::{
+use scrim_render_ir::{
     Material, MeshData, SkinInfluenceData, TextureColorSpace, TextureData, Vertex,
     compress_best_four,
 };

@@ -2,15 +2,15 @@
 //! for **Scrim**.
 //!
 //! # Features & Decoupling
-//! - `render` (enabled by default): imports static/skinned [`scrim_render::MeshData`],
-//!   [`scrim_render::SkinInfluenceData`] (compressing 5–8 bone influences via
-//!   [`scrim_render::compress_best_four`]), PBR [`scrim_render::Material`]s, and
-//!   bounded PNG [`scrim_render::TextureData`] (`default-features = false` on
-//!   `scrim-render` — zero GPU/window deps).
+//! - `render` (enabled by default): imports static/skinned [`scrim_render_ir::MeshData`],
+//!   [`scrim_render_ir::SkinInfluenceData`] (compressing 5–8 bone influences via
+//!   [`scrim_render_ir::compress_best_four`]), PBR [`scrim_render_ir::Material`]s, and
+//!   bounded PNG [`scrim_render_ir::TextureData`] via CPU-only `scrim-render-ir`
+//!   (re-exported identically from `scrim-render`, with zero GPU/window deps).
 //! - `anim` (enabled by default): imports topologically sorted [`scrim_anim::Skeleton`]s
 //!   preserving validated glTF `inverseBindMatrices` and converts `LINEAR`, `STEP`, and
 //!   `CUBICSPLINE` animation channels into deterministic [`scrim_anim::AnimClip`]s.
-//! - Neither `scrim-anim` nor `scrim-render` depends on `scrim-gltf` or on each other.
+//! - Neither `scrim-anim` nor `scrim-render-ir` / `scrim-render` depends on `scrim-gltf` or on each other.
 //! - All validation, container, URI, codec, and DoS failures return prescriptive
 //!   `E-ASSET` errors.
 
@@ -156,18 +156,18 @@ pub struct GltfSkinAsset {
     pub skeleton: scrim_anim::Skeleton,
 }
 
-/// Extracted mesh primitive ready for `scrim-render::Frame`.
+/// Extracted mesh primitive ready for `scrim_render_ir::Frame` / `scrim_render::Frame`.
 #[cfg(feature = "render")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct GltfPrimitiveAsset {
     pub mesh_index: usize,
     pub primitive_index: usize,
     pub name: String,
-    pub mesh: scrim_render::MeshData,
+    pub mesh: scrim_render_ir::MeshData,
     pub material_index: Option<usize>,
-    pub material: scrim_render::Material,
+    pub material: scrim_render_ir::Material,
     pub skin_index: Option<usize>,
-    pub skin_influences: Option<scrim_render::SkinInfluenceData>,
+    pub skin_influences: Option<scrim_render_ir::SkinInfluenceData>,
     /// `true` when vertex joint indices were remapped into topological `GltfSkinAsset` order.
     pub raw_joints_remapped: bool,
 }
@@ -179,9 +179,9 @@ pub struct GltfAsset {
     pub default_scene_roots: Vec<usize>,
     pub skins: Vec<GltfSkinAsset>,
     #[cfg(feature = "render")]
-    pub materials: Vec<scrim_render::Material>,
+    pub materials: Vec<scrim_render_ir::Material>,
     #[cfg(feature = "render")]
-    pub textures: BTreeMap<u64, scrim_render::TextureData>,
+    pub textures: BTreeMap<u64, scrim_render_ir::TextureData>,
     #[cfg(feature = "render")]
     pub primitives: Vec<GltfPrimitiveAsset>,
     #[cfg(feature = "anim")]

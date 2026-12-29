@@ -50,7 +50,7 @@ pub struct LoftSection<'a> {
 ///
 /// ```
 /// use scrim_core::glam::Vec3;
-/// use scrim_render::{build_loft, Frame, LoftSection, LoftOptions};
+/// use scrim_render_ir::{build_loft, Frame, LoftSection, LoftOptions};
 /// let base = [Vec3::X, -Vec3::Z, -Vec3::X, Vec3::Z];
 /// let tip = base.map(|p| p * 0.7 + Vec3::Y);
 /// let sections = [&base, &tip].map(|positions| LoftSection { positions, hard_edge: false });
@@ -101,7 +101,7 @@ pub struct LoftProvenance {
 ///
 /// ```
 /// use scrim_core::glam::Vec3;
-/// use scrim_render::{LoftSection, SkinInfluence, build_loft_with_provenance};
+/// use scrim_render_ir::{LoftSection, SkinInfluence, build_loft_with_provenance};
 /// let ring = [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z];
 /// let top = ring.map(|p| p + Vec3::Y);
 /// let rows = [&ring, &top].map(|positions| LoftSection { positions, hard_edge: false });

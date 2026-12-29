@@ -9,7 +9,7 @@ use scrim_gltf::{
 };
 use scrim_math::glam::Vec3;
 use scrim_math::spatial::quat_from_rotation_y;
-use scrim_render::{
+use scrim_render_ir::{
     Frame, Instance, Primitive, SkinPaletteData, TierADeformParams, Vertex, skin_vertices_dqs_into,
     skin_vertices_into,
 };
@@ -241,14 +241,14 @@ fn static_multi_material_pbr_png_interleaved_and_missing_normal_roundtrip() {
     );
     assert_eq!(
         asset.textures[&m_opaque.normal_texture.unwrap()].color_space(),
-        scrim_render::TextureColorSpace::Linear
+        scrim_render_ir::TextureColorSpace::Linear
     );
     assert_eq!(
         asset.textures[&m_opaque.metallic_roughness_texture.unwrap()].color_space(),
-        scrim_render::TextureColorSpace::Linear
+        scrim_render_ir::TextureColorSpace::Linear
     );
 
-    // Round-trip directly into scrim_render::Frame!
+    // Round-trip directly into scrim_render_ir::Frame (re-exported identically as scrim_render::Frame)!
     let mut frame = Frame {
         textures: asset.textures.clone(),
         ..Frame::default()

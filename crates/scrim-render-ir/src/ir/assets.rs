@@ -393,11 +393,11 @@ pub(super) fn bounded_skin_palettes<'de, D: serde::Deserializer<'de>>(
 
 // Test-only, scoped to one influence stream (and its clones). Counting
 // across a whole operation catches accidental revalidation by consumers.
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone)]
 struct BoundsWalks(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(any(test, feature = "test-support"))]
 impl PartialEq for BoundsWalks {
     fn eq(&self, _: &Self) -> bool {
         true // Observations are never part of value equality.
@@ -410,7 +410,7 @@ impl PartialEq for BoundsWalks {
 /// re-scan the influences once constructed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinInfluenceData {
-    #[cfg(all(test, feature = "gpu"))]
+    #[cfg(any(test, feature = "test-support"))]
     walks: BoundsWalks,
     influences: std::sync::Arc<[SkinInfluence]>,
     content_hash: [u64; 2],
@@ -449,7 +449,7 @@ impl SkinInfluenceData {
             }
         }
         Ok(Self {
-            #[cfg(all(test, feature = "gpu"))]
+            #[cfg(any(test, feature = "test-support"))]
             walks: BoundsWalks::default(),
             influences,
             content_hash: [a.finish(), b.finish()],
@@ -461,15 +461,16 @@ impl SkinInfluenceData {
         mesh: &MeshData,
         palette: &SkinPaletteData,
     ) -> Result<Aabb, Error> {
-        #[cfg(all(test, feature = "gpu"))]
+        #[cfg(any(test, feature = "test-support"))]
         self.walks
             .0
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         validate_and_bounds_skinned(&mesh.vertices, self.influences(), palette.matrices())
     }
 
-    #[cfg(all(test, feature = "gpu"))]
-    pub(crate) fn count_walks<T>(&self, count: &mut usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn count_walks<T>(&self, count: &mut usize, f: impl FnOnce() -> T) -> T {
         use std::sync::atomic::Ordering::Relaxed;
         let before = self.walks.0.load(Relaxed);
         let result = f();

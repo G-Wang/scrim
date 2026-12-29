@@ -10,7 +10,7 @@ Follow the coin from the index finger to the little finger. When it disappears f
 
 1. **Pose.** The study records the wrist and 21 finger joint coordinates. Scrim applies [joint limits](../crates/scrim-anim/src/retarget/constraints.rs) and evaluates the [skeleton and skin palette](../crates/scrim-anim/src/skeleton.rs).
 2. **Contact.** The recording contains only the initial state of the prop. The study's own 240 Hz solver advances the coin or pen under gravity, friction and contact with the moving hand. The hand follows its prescribed motion without recoil.
-3. **Skin.** The study supplies the procedural hand, five nails and materials. Scrim's [dual-quaternion skinning and tissue deformation](../crates/scrim-render/src/mesh/skin.rs) move the mesh. The study adds local compression around each contact for display. These surface corrections do not feed back into the prop simulation.
+3. **Skin.** The study supplies the procedural hand, five nails and materials. Scrim's [dual-quaternion skinning and tissue deformation](../crates/scrim-render-ir/src/mesh/skin.rs) move the mesh. The study adds local compression around each contact for display. These surface corrections do not feed back into the prop simulation.
 
 ### Try a contact check
 
