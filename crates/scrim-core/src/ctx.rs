@@ -205,6 +205,17 @@ impl<'a> Ctx<'a> {
         self.world.try_opaque_mut::<T>()
     }
 
+    /// Records diagnostic data into an optional host-attached observer `T`, if attached.
+    ///
+    /// Observers are strictly hash-invisible, snapshot-excluded, and reset automatically on
+    /// [`crate::Sim::restore`]. By contract, simulation systems must treat this hook as
+    /// write-only diagnostic recording and must never branch simulation behavior on whether
+    /// an observer is attached (the return value is intentionally `Result<(), Error>`, never
+    /// `bool`, though Rust's type system does not prevent closures from inspecting `T`).
+    pub fn observe<T: 'static>(&self, f: impl FnOnce(&mut T)) -> Result<(), Error> {
+        self.world.observe_mut(f)
+    }
+
     /// Reads unread events of `T` in the 2-tick simulation window, advancing
     /// this system's private cursor.
     pub fn events<T: Reflect>(&mut self) -> Result<Vec<T>, Error> {
