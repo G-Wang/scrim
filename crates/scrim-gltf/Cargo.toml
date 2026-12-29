@@ -12,6 +12,7 @@ publish = false
 default = ["anim", "render"]
 anim = ["dep:scrim-anim"]
 render = ["dep:scrim-render-ir", "dep:png"]
+jpeg = ["render"]
 
 # Pure deterministic asset importer: zero GPU, windowing, or network dependencies; wasm32-clean.
 [dependencies]
@@ -29,3 +30,7 @@ workspace = true
 [[test]]
 name = "gltf_import"
 required-features = ["anim", "render"]
+
+[[test]]
+name = "jpeg_import"
+required-features = ["render", "jpeg"]
