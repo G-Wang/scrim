@@ -40,6 +40,57 @@ pub const MAX_SURFACE_SHADERS: usize = 16;
 /// Maximum UTF-8 byte length of a single [`SurfaceShaderData`] WGSL snippet (`16 KiB`).
 pub const MAX_SURFACE_SHADER_BYTES: usize = 16 * 1024;
 
+/// Role of a snippet-relative diagnostic span extracted from a WGSL `SurfaceShader`
+/// compilation or validation error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceDiagnosticSpanRole {
+    /// Actionable innermost expression, statement, or syntax error inside the user snippet.
+    Primary,
+    /// Additional snippet-relative expression or statement span in the same diagnostic.
+    Secondary,
+    /// Broad enclosing function declaration span (such as `eval_surface` or a user helper
+    /// function) reported by Naga validation.
+    EnclosingFunction,
+}
+
+/// 1-based snippet-relative diagnostic span emitted alongside `SurfaceShader` `E-RENDER` errors.
+///
+/// Columns (`col`, `end`) are measured in **1-based Unicode scalar (`char`) positions** within
+/// `line` (matching Naga/`codespan-reporting` locus columns without tab expansion).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceDiagnosticSpan {
+    /// Whether this span pinpoints an actionable expression/statement or the enclosing function.
+    pub role: SurfaceDiagnosticSpanRole,
+    /// 1-based line number within the user's `SurfaceShaderData` snippet.
+    pub line: u32,
+    /// 1-based Unicode scalar (`char`) start column within `line`.
+    pub col: u32,
+    /// Optional 1-based exclusive Unicode scalar (`char`) end column within `line` when an
+    /// underline range is available.
+    pub end: Option<u32>,
+}
+
+/// Extracts structured [`SurfaceDiagnosticSpan`] entries from an `E-RENDER` surface shader
+/// compilation error message (`spans: [...]` lines).
+///
+/// Spans are returned in deterministic diagnostic emission order; within each diagnostic,
+/// actionable `Primary`/`Secondary` spans precede retained `EnclosingFunction` spans.
+/// Returns an empty `Vec` if the message contains no snippet-relative spans (for example,
+/// a hook-contract signature mismatch).
+#[must_use]
+pub fn parse_surface_diagnostic_spans(error_message: &str) -> Vec<SurfaceDiagnosticSpan> {
+    let mut out = Vec::new();
+    for line in error_message.lines() {
+        if let Some(json_part) = line.trim().strip_prefix("spans:")
+            && let Ok(spans) = serde_json::from_str::<Vec<SurfaceDiagnosticSpan>>(json_part.trim())
+        {
+            out.extend(spans);
+        }
+    }
+    out
+}
+
 #[cfg(any(feature = "gpu", test))]
 pub(crate) const HOOK_DECL_MARKER: &str = "// __SCRIM_SURFACE_HOOK_DECL__";
 #[cfg(any(feature = "gpu", test))]
@@ -1071,5 +1122,32 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         );
         let err = SurfaceShaderData::new(&huge).unwrap_err();
         assert!(err.message.contains("MAX_SURFACE_SHADER_BYTES"));
+    }
+
+    #[test]
+    fn parse_surface_diagnostic_spans_round_trips_and_ignores_malformed_lines() {
+        assert!(parse_surface_diagnostic_spans("plain error without spans").is_empty());
+        let msg = concat!(
+            "line 4, col 5: validation failed\n",
+            "spans: not-json\n",
+            "spans: [{\"role\": \"primary\", \"line\": 4, \"col\": 5, \"end\": 15}, {\"role\": \"enclosing_function\", \"line\": 1, \"col\": 1, \"end\": null}]\n",
+        );
+        assert_eq!(
+            parse_surface_diagnostic_spans(msg),
+            vec![
+                SurfaceDiagnosticSpan {
+                    role: SurfaceDiagnosticSpanRole::Primary,
+                    line: 4,
+                    col: 5,
+                    end: Some(15),
+                },
+                SurfaceDiagnosticSpan {
+                    role: SurfaceDiagnosticSpanRole::EnclosingFunction,
+                    line: 1,
+                    col: 1,
+                    end: None,
+                },
+            ]
+        );
     }
 }

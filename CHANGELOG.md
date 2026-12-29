@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Actionable `SurfaceShader` Diagnostic Spans (`scrim-render`, closes #157):**
+  - Added CPU-only typed `SurfaceDiagnosticSpan`, `SurfaceDiagnosticSpanRole::{Primary, Secondary, EnclosingFunction}`, and `parse_surface_diagnostic_spans(&err.message)` in `scrim-render`, updating Naga `eval_surface` compilation/validation diagnostics to extract 1-based snippet-relative expression/statement spans before line remapping, lead with the innermost offending expression (`line L, col C`) while retaining the enclosing function span, explicitly flag `[enclosing function span only]` when no finer span exists, and leave `ir_hash()`, cache atomicity, and hook-contract mismatch behavior untouched.
 - **Transparent Background Coverage (`scrim-render`, closes #69):**
   - Added opt-in `Environment::transparent_background` (`#[serde(default, skip_serializing_if = "is_false")]`, `Environment::with_transparent_background`), skipping the sky dome pass, clearing to transparent `(0, 0, 0, 0)`, and lazily compiling premultiplied-alpha Porter-Duff OVER translucent pipelines (static and skinned) across `render`, `render_to_view`, and `MultiviewCapture` with zero WGSL changes or raised WebGPU limits.
   - Rejected `environment.transparent_background && post_fx.hdr_pipeline` with `E-RENDER`, added gated `scrim-render-ir-transparent-bg-v1` IR hashing (preserving all 29 prior golden digests), surfaced `"environment"` in `Frame::to_inspect_json`, and added `transparent_background` to `FrameRenderingTelemetry`. Add `transparent_background: false` to exhaustive Rust `Environment` literals.

@@ -657,38 +657,150 @@ fn surface_shader_naga_error_remaps_line_numbers_and_preserves_cache_atomically(
         "Naga diagnostic header must remap spliced line numbers, got: {}",
         err.message
     );
+    let ident_spans = crate::parse_surface_diagnostic_spans(&err.message);
+    assert!(
+        ident_spans.iter().any(|s| {
+            s.role == crate::SurfaceDiagnosticSpanRole::Primary
+                && s.line == 4
+                && s.col == 28
+                && s.end == Some(43)
+        }),
+        "unknown identifier diagnostic must emit exact primary span (line 4, col 28..43), got spans={ident_spans:?} in:\n{}",
+        err.message
+    );
     assert_eq!(
         renderer.surface_shader_cache_stats(),
         stats_before,
         "failed compilation must not mutate cache"
     );
 
-    // Also verify WGSL validation type-mismatch errors remap pretty-printed gutter lines.
-    let mut bad_type_frame = flat_scene_frame();
-    bad_type_frame.surface_shaders.insert(
-        53,
-        SurfaceShaderData::new(
+    // Verify WGSL validation type-mismatch errors point straight at the offending expression
+    // AND retain the enclosing function span across:
+    // - key 53: value declared on line 3, stored on line 4
+    // - key 56: Issue #157 exact 6-line `out.albedo = vec2f(1.,0.);` repro
+    // - key 57: multi-line inner expression spanning lines 4..7 (`num_multi_labels >= 2`)
+    // - key 58: validation error inside a user helper function (`fn bad_helper`)
+    // - key 59: WGSL comment containing `┌─ fake:104:99` on/above error line
+    for (shader_key, wgsl_src, expected_primary_line, expected_enclosing_line) in [
+        (
+            53u64,
             "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    let x: vec2<f32> = vec2<f32>(1.0, 2.0);\n    out.albedo = x;\n    return out;\n}",
-        )
-        .unwrap(),
-    );
-    bad_type_frame.instances.push(Instance::new(
-        1,
-        "bad_type",
-        Primitive::cube(0.5, 0.5, 0.5),
-        Vec3::ZERO,
-        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(53, [[0.0; 4]; 4]),
-    ));
-    let type_err = renderer.render(&bad_type_frame).unwrap_err();
-    assert_eq!(type_err.code, "E-RENDER");
-    assert!(
-        type_err.message.contains("4 │") && !type_err.message.contains("107"),
-        "expected remapped snippet gutter line 4 without leaked template lines, got: {}",
-        type_err.message
-    );
-    assert_eq!(renderer.surface_shader_cache_stats(), stats_before);
+            3u32,
+            1u32,
+        ),
+        (
+            56u64,
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    // expected error one line below\n    out.albedo = vec2f(1.,0.);\n    return out;\n}",
+            4u32,
+            1u32,
+        ),
+        (
+            57u64,
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    // multi-line RHS expression\n    out.albedo = vec2f(\n        1.0,\n        0.0\n    );\n    return out;\n}",
+            4u32,
+            1u32,
+        ),
+        (
+            58u64,
+            "fn bad_helper(x: f32) -> vec3f {\n    var out = vec3f(0.0);\n    out = vec2f(x, 0.0);\n    return out;\n}\nfn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    out.albedo = bad_helper(1.0);\n    return out;\n}",
+            3u32,
+            1u32,
+        ),
+        (
+            59u64,
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n    // ┌─ fake:104:99\n    out.albedo = vec2f(1.,0.); // ┌─ fake:104:88\n    return out;\n}",
+            4u32,
+            1u32,
+        ),
+    ] {
+        let mut bad_type_frame = flat_scene_frame();
+        bad_type_frame
+            .surface_shaders
+            .insert(shader_key, SurfaceShaderData::new(wgsl_src).unwrap());
+        bad_type_frame.instances.push(Instance::new(
+            1,
+            "bad_type",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(shader_key, [[0.0; 4]; 4]),
+        ));
+        let type_err = renderer.render(&bad_type_frame).unwrap_err();
+        assert_eq!(type_err.code, "E-RENDER");
+        let expected_prefix = format!("line {expected_primary_line}, col ");
+        assert!(
+            type_err.message.contains(&expected_prefix)
+                && !type_err.message.contains("line 1, col 1:")
+                && !type_err.message.contains("[enclosing function span only]"),
+            "shader {shader_key}: validation header must point at '{expected_prefix}' instead of line 1, got:\n{}",
+            type_err.message
+        );
+        assert!(
+            !type_err.message.contains("107 │"),
+            "shader {shader_key}: must not leak spliced template gutter lines, got:\n{}",
+            type_err.message
+        );
+        let spans = crate::parse_surface_diagnostic_spans(&type_err.message);
+        let primary = spans
+            .iter()
+            .find(|s| s.role == crate::SurfaceDiagnosticSpanRole::Primary)
+            .unwrap_or_else(|| {
+                panic!(
+                    "shader {shader_key}: expected Primary span in validation diagnostic, got spans={spans:?}:\n{}",
+                    type_err.message
+                )
+            });
+        assert_eq!(
+            primary.line, expected_primary_line,
+            "shader {shader_key}: primary span must point to line {expected_primary_line}: {spans:?}\n{}",
+            type_err.message
+        );
+        assert!(
+            primary.col >= 5,
+            "shader {shader_key}: primary span must pinpoint expression column: {primary:?}\n{}",
+            type_err.message
+        );
+        if shader_key == 53 {
+            assert_eq!((primary.col, primary.end), (24, Some(43)));
+        } else if shader_key == 56 || shader_key == 59 {
+            assert_eq!(
+                (primary.col, primary.end),
+                (5, Some(15)),
+                "shader {shader_key}: expected exact LHS span col 5..15, got {spans:?}\n{}",
+                type_err.message
+            );
+            assert!(
+                spans.iter().any(|s| {
+                    s.role == crate::SurfaceDiagnosticSpanRole::Secondary
+                        && s.line == 4
+                        && s.col == 18
+                        && s.end == Some(30)
+                }),
+                "shader {shader_key}: expected exact RHS secondary span col 18..30, got {spans:?}\n{}",
+                type_err.message
+            );
+            assert!(
+                !spans.iter().any(|s| s.col == 99 || s.col == 88),
+                "shader {shader_key}: comment must never spoof spans: {spans:?}"
+            );
+        } else if shader_key == 57 {
+            assert!(
+                spans.iter().any(|s| s.line == 4 && s.col == 18),
+                "shader 57: multi-line vec2f(...) must capture col 18 start on line 4, got {spans:?}\n{}",
+                type_err.message
+            );
+        }
+        assert!(
+            spans.iter().any(|s| {
+                s.role == crate::SurfaceDiagnosticSpanRole::EnclosingFunction
+                    && s.line == expected_enclosing_line
+            }),
+            "shader {shader_key}: enclosing function span on line {expected_enclosing_line} must be retained: {spans:?}\n{}",
+            type_err.message
+        );
+        assert_eq!(renderer.surface_shader_cache_stats(), stats_before);
+    }
 
-    // Wrong eval_surface signature reports hook contract mismatch cleanly.
+    // Wrong eval_surface signature reports hook contract mismatch cleanly with no bogus snippet spans.
     let mut wrong_sig = flat_scene_frame();
     wrong_sig.surface_shaders.insert(
         52,
@@ -706,6 +818,11 @@ fn surface_shader_naga_error_remaps_line_numbers_and_preserves_cache_atomically(
     assert!(
         sig_err.message.contains("hook contract mismatch"),
         "expected hook contract mismatch message, got: {}",
+        sig_err.message
+    );
+    assert!(
+        crate::parse_surface_diagnostic_spans(&sig_err.message).is_empty(),
+        "hook contract mismatch outside snippet must not emit snippet spans: {}",
         sig_err.message
     );
 
