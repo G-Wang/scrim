@@ -1472,8 +1472,8 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let cam_len = length(to_cam);
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(cam_len, 1e-6), cam_len > 1e-6);
 
-    // Evaluate all implicit-derivative operations (textureSample, textureSampleCompare,
-    // dpdx/dpdy/fwidth) unconditionally BEFORE any discard for strict WGSL uniformity.
+    // Evaluate all implicit-derivative operations (textureSample, dpdx/dpdy/fwidth)
+    // unconditionally BEFORE any discard for strict WGSL uniformity.
     let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
     let base_texel = textureSample(base_color_tex, material_sampler, tex_uv);
     let normal_texel = textureSample(normal_tex, material_sampler, tex_uv);
@@ -1484,8 +1484,6 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let duv1 = dpdx(tex_uv);
     let duv2 = dpdy(tex_uv);
     let footprint = length(fwidth(in.world_pos));
-    // Use geometric normal for shadow receiver bias to avoid acne on steep normal-map ridges.
-    let shadow = sample_shadow_pcf(in.world_pos, geo_n);
 
     // __SCRIM_SURFACE_EARLY_DISCARD_BEGIN__
     // Planar reflection clip-plane discard (strictly after all implicit-derivative ops).
@@ -1649,6 +1647,17 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     // __SCRIM_SURFACE_HOOK_CALL__
 
     let t_factor = clamp(inst.transmission_params.x, 0.0, 1.0);
+    // Early exit on exact zero coverage for eligible blended (non-cutout, non-transmissive)
+    // fragments strictly AFTER all implicit-derivative operations and `eval_surface` (#229).
+    // Blended pipelines disable depth writes and use SrcAlpha / OneMinusSrcAlpha color blending
+    // (with Zero/One or One/OneMinusSrcAlpha alpha blending), so `alpha <= 0.0` is an exact
+    // no-op on color and alpha targets; discarding skips shadow PCF, LTC area lights, IBL/probe/
+    // planar reflection fetches, fog, tonemapping, and ROP blend traffic while leaving opaque,
+    // alpha-cutout, transmissive, and nonzero near-transparent pixels bit-identical.
+    if inst.billboard.w > 0.5 && inst.pbr_ext.y < 0.0 && t_factor <= 0.0 && alpha <= 0.0 {
+        discard;
+    }
+
     let refr_active = t_factor > 0.0 && frame.refraction_params.x > 0.5;
     let out_alpha_base = select(alpha, 1.0, inst.pbr_ext.y >= 0.0);
     let refr_cov = smoothstep(0.0, 0.05, out_alpha_base);
@@ -1669,7 +1678,10 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
     let f0 = mix(f0_base, albedo, metallic);
 
-    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS + optional light filter)
+    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS + optional light filter).
+    // Evaluated after all early discards using explicit-LOD `textureSampleCompareLevel` and the
+    // geometric normal for receiver bias to avoid acne on steep normal-map ridges.
+    let shadow = sample_shadow_pcf(in.world_pos, geo_n);
     let sun_filter = sample_sun_light_filter(in.world_pos);
     let sun_radiance = frame.sun_color.xyz * frame.sun_color.w * sun_filter;
     var lo = eval_light_with_sss(
