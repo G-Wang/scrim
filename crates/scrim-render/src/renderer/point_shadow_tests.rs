@@ -1644,3 +1644,341 @@ fn point_lights_32_support_transient_flashes_sparse_high_index_shadows_and_bound
         "sparse shadowed point_lights[31] must cast a clear shadow behind occluder (lit={luma_lit:.4}, shadowed={luma_sh:.4})"
     );
 }
+
+#[test]
+fn point_shadow_slot_table_encodes_sparse_high_and_zero_indices() {
+    fn decode_slot(table: [u32; 4], i: usize) -> Option<u32> {
+        if (table[0] & (1u32 << i)) == 0 {
+            return None;
+        }
+        let word = if i < 16 { table[1] } else { table[2] };
+        let shift = (i & 15) * 2;
+        Some((word >> shift) & 3)
+    }
+
+    let make_light = |x: f32, casts_shadow: bool| PointLight {
+        position: Vec3::new(x, 2.0, 0.0),
+        color: [1.0, 1.0, 1.0],
+        intensity: 2.0,
+        range: 4.0,
+        casts_shadow,
+    };
+
+    // 0 shadowed lights -> all-zero slot_table.
+    let mut f0 = dark_room_frame();
+    for i in 0..8 {
+        f0.point_lights.push(make_light(i as f32, false));
+    }
+    let p0 = point_shadow::PointShadowPlan::prepare(&f0, Mat4::IDENTITY, 2048).unwrap();
+    assert_eq!(p0.active_count, 0);
+    assert_eq!(p0.uniforms.slot_table, [0u32; 4]);
+
+    // Boundary and sparse sets spanning [0, 15, 16, 31] and reordered positions.
+    for indices in [
+        vec![0usize],
+        vec![15],
+        vec![16],
+        vec![31],
+        vec![0, 15, 16, 31],
+        vec![3, 14, 17, 30],
+    ] {
+        let mut f = dark_room_frame();
+        for i in 0..32 {
+            f.point_lights
+                .push(make_light(i as f32, indices.contains(&i)));
+        }
+        let plan = point_shadow::PointShadowPlan::prepare(&f, Mat4::IDENTITY, 2048).unwrap();
+        assert_eq!(plan.active_count, indices.len());
+        assert_eq!(plan.uniforms.slot_table[3], 0);
+        for i in 0..32 {
+            let expected = indices.iter().position(|&idx| idx == i).map(|s| s as u32);
+            assert_eq!(
+                decode_slot(plan.uniforms.slot_table, i),
+                expected,
+                "slot mismatch for index {i} with active set {indices:?}"
+            );
+        }
+        for (slot, &pl_idx) in indices.iter().enumerate() {
+            assert_eq!(plan.uniforms.lights[slot].params[0] as usize, pl_idx);
+        }
+    }
+
+    // Standalone defensive check: index >= MAX_POINT_LIGHTS is rejected without shift overflow.
+    let mut overflow = dark_room_frame();
+    for i in 0..33 {
+        overflow.point_lights.push(make_light(i as f32, i == 32));
+    }
+    let err = point_shadow::PointShadowPlan::prepare(&overflow, Mat4::IDENTITY, 2048)
+        .err()
+        .expect("shadowed index 32 must error");
+    assert_eq!(err.code, "E-RENDER");
+}
+
+#[test]
+fn point_shadow_slot_lookup_sparse_reordered_high_indices_mirror_and_zero_reset() {
+    use crate::ir::{PlanarReflectionConfig, PostFxConfig, ReflectionProbeBakeSpec};
+
+    let mut renderer = point_shadow_renderer(160, 120);
+
+    // 1. Issue #223 repro: 4 out-of-range shadowed lights + 24 in-range unshadowed fill lights
+    //    toggling 0 -> 1 -> 4 -> 1 -> 0 must stay bit-identical across every transition.
+    let mut fills_frame = dark_room_frame();
+    fills_frame.camera = Camera {
+        eye: Vec3::new(0.0, 4.0, 1.0),
+        target: Vec3::ZERO,
+        up: Vec3::Y,
+        fov_y_deg: 35.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    fills_frame.post_fx = PostFxConfig {
+        hdr_pipeline: true,
+        ..PostFxConfig::default()
+    };
+    fills_frame.instances.push(Instance::new(
+        1,
+        "floor",
+        Primitive::plane(10.0, 10.0),
+        Vec3::ZERO,
+        Material::matte_srgb(0.4, 0.4, 0.4, 0.6),
+    ));
+    for i in 0..4 {
+        fills_frame.point_lights.push(PointLight {
+            position: Vec3::new(20.0 + i as f32, 2.0, 0.0),
+            range: 1.0,
+            intensity: 2.0,
+            color: [1.0; 3],
+            casts_shadow: false,
+        });
+    }
+    for j in 0..24 {
+        fills_frame.point_lights.push(PointLight {
+            position: Vec3::new(j as f32 * 0.125 - 1.0, 3.0, 0.0),
+            range: 10.0,
+            intensity: 5.0 / 24.0,
+            color: [1.0; 3],
+            casts_shadow: false,
+        });
+    }
+    let fills_ref = renderer.render(&fills_frame).unwrap();
+    for slots in [1usize, 4, 1, 0] {
+        for (i, pl) in fills_frame.point_lights.iter_mut().enumerate() {
+            pl.casts_shadow = i < slots;
+        }
+        let img = renderer.render(&fills_frame).unwrap();
+        assert_eq!(
+            img.rgba(),
+            fills_ref.rgba(),
+            "24-fill plane drifted with {slots} distant shadowed slots"
+        );
+    }
+
+    // 2. Sparse & reordered active shadowed lights spanning slot_table.y (0, 15) and slot_table.z (16, 31):
+    //    verify all 4 shadows land identically whether placed at [0, 15, 16, 31] or reordered at [29, 17, 14, 2]
+    //    (different slot indices & bit words) while 28 unshadowed fills coexist.
+    let build_four_quadrant_scene = |placements: [(usize, Vec3, [f32; 3]); 4]| -> Frame {
+        let mut f = dark_room_frame();
+        f.camera = Camera {
+            eye: Vec3::new(0.0, 7.5, 0.01),
+            target: Vec3::ZERO,
+            up: Vec3::NEG_Z,
+            fov_y_deg: 55.0,
+            near: 0.1,
+            far: 40.0,
+        };
+        let mut floor = Instance::new(
+            1,
+            "floor",
+            Primitive::plane(8.0, 8.0),
+            Vec3::ZERO,
+            Material::matte(0.9, 0.9, 0.9, 0.85),
+        );
+        floor.cast_shadow = false;
+        f.instances.push(floor);
+        // 4 pillars shadowing outward from the 4 light positions toward the 4 outer corners.
+        for (k, (_, lpos, _)) in placements.iter().enumerate() {
+            let dir = Vec3::new(lpos.x, 0.0, lpos.z).normalize();
+            let pillar_pos = Vec3::new(lpos.x, 0.5, lpos.z) + dir * 1.0;
+            f.instances.push(Instance::new(
+                10 + k as u64,
+                format!("pillar_{k}"),
+                Primitive::cube(0.35, 0.5, 0.35),
+                pillar_pos,
+                Material::matte(0.2, 0.2, 0.2, 0.9),
+            ));
+        }
+        // Fill all 32 slots with faint unshadowed ambient lights, then install the 4 shadowed lights.
+        for i in 0..32 {
+            f.point_lights.push(PointLight {
+                position: Vec3::new(15.0 + (i as f32) * 0.1, 2.0, 15.0),
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.5,
+                range: 1.0,
+                casts_shadow: false,
+            });
+        }
+        for (idx, pos, col) in placements {
+            f.point_lights[idx] = PointLight {
+                position: pos,
+                color: col,
+                intensity: 14.0,
+                range: 4.5,
+                casts_shadow: true,
+            };
+        }
+        f
+    };
+
+    let l_a = (Vec3::new(-1.0, 0.9, -1.0), [1.0, 0.3, 0.3]);
+    let l_b = (Vec3::new(1.0, 0.9, -1.0), [0.3, 1.0, 0.3]);
+    let l_c = (Vec3::new(-1.0, 0.9, 1.0), [0.3, 0.4, 1.0]);
+    let l_d = (Vec3::new(1.0, 0.9, 1.0), [1.0, 0.9, 0.2]);
+
+    let scene_boundary = build_four_quadrant_scene([
+        (0, l_a.0, l_a.1),
+        (15, l_b.0, l_b.1),
+        (16, l_c.0, l_c.1),
+        (31, l_d.0, l_d.1),
+    ]);
+    let scene_relocated = build_four_quadrant_scene([
+        (2, l_a.0, l_a.1),
+        (14, l_b.0, l_b.1),
+        (17, l_c.0, l_c.1),
+        (29, l_d.0, l_d.1),
+    ]);
+    let scene_reversed = build_four_quadrant_scene([
+        (29, l_a.0, l_a.1),
+        (17, l_b.0, l_b.1),
+        (14, l_c.0, l_c.1),
+        (2, l_d.0, l_d.1),
+    ]);
+    let img_boundary = renderer.render(&scene_boundary).unwrap();
+    let img_relocated = renderer.render(&scene_relocated).unwrap();
+    let img_reversed = renderer.render(&scene_reversed).unwrap();
+    assert_eq!(
+        img_boundary.rgba(),
+        img_relocated.rgba(),
+        "relocating sparse shadowed lights across slot_table.y and slot_table.z in same order must match bit-exact"
+    );
+    let rev_diff = img_boundary.diff(&img_reversed).unwrap();
+    assert!(
+        rev_diff.max_channel_diff <= 1,
+        "reversing atlas slot assignments must match within 1-LSB float summation rounding, got {rev_diff:?}"
+    );
+
+    // Confirm all 4 quadrants actually receive shadows (compare against all casts_shadow = false),
+    // and verify the 4 -> 0 header reset matches a brand-new renderer bit-identically.
+    let mut scene_zero = scene_boundary.clone();
+    for pl in &mut scene_zero.point_lights {
+        pl.casts_shadow = false;
+    }
+    let img_zero_after_4 = renderer.render(&scene_zero).unwrap();
+    let mut fresh_renderer = point_shadow_renderer(160, 120);
+    let img_zero_fresh = fresh_renderer.render(&scene_zero).unwrap();
+    assert_eq!(
+        img_zero_after_4.rgba(),
+        img_zero_fresh.rgba(),
+        "transitioning 4 -> 0 shadowed point lights must zero slot_table cleanly"
+    );
+    assert!(
+        img_zero_after_4.metrics().mean_luma - img_boundary.metrics().mean_luma > 0.02,
+        "4 sparse shadowed lights must cast visible shadows (unshadowed={:.4}, shadowed={:.4})",
+        img_zero_after_4.metrics().mean_luma,
+        img_boundary.metrics().mean_luma
+    );
+
+    // 3. Planar reflection (Pass 0r) + baked reflection probe with high-index shadowed light #31.
+    let mut mirror_scene = dark_room_frame();
+    mirror_scene.camera = Camera {
+        eye: Vec3::new(0.0, 1.4, 3.2),
+        target: Vec3::new(0.0, 0.0, -2.0),
+        up: Vec3::Y,
+        fov_y_deg: 55.0,
+        near: 0.1,
+        far: 30.0,
+    };
+    mirror_scene.post_fx = PostFxConfig {
+        hdr_pipeline: true,
+        ..PostFxConfig::default()
+    };
+    mirror_scene.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+    let mut mirror_mat = Material::matte(0.05, 0.05, 0.05, 0.04);
+    mirror_mat.reflection_strength = 0.95;
+    let mut m_floor = Instance::new(
+        1,
+        "mirror_floor",
+        Primitive::plane(6.0, 6.0),
+        Vec3::ZERO,
+        mirror_mat,
+    );
+    m_floor.cast_shadow = false;
+    mirror_scene.instances.push(m_floor);
+    // White back wall at z = -2.5 lit by light #31 at z = +0.5, with an occluder cube at z = -1.0.
+    let mut wall = Instance::new(
+        2,
+        "back_wall",
+        Primitive::cube(3.0, 2.0, 0.1),
+        Vec3::new(0.0, 2.0, -2.5),
+        Material::matte(0.9, 0.9, 0.9, 0.9),
+    );
+    wall.cast_shadow = false;
+    mirror_scene.instances.push(wall);
+    mirror_scene.instances.push(Instance::new(
+        3,
+        "blocker",
+        Primitive::cube(0.45, 0.45, 0.45),
+        Vec3::new(0.0, 1.4, -1.0),
+        Material::matte(0.15, 0.15, 0.15, 0.9),
+    ));
+    for i in 0..31 {
+        mirror_scene.point_lights.push(PointLight {
+            position: Vec3::new(20.0 + (i as f32) * 0.1, 2.0, 20.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.2,
+            range: 1.0,
+            casts_shadow: false,
+        });
+    }
+    mirror_scene.point_lights.push(PointLight {
+        position: Vec3::new(0.0, 1.4, 0.5),
+        color: [1.0, 0.95, 0.9],
+        intensity: 18.0,
+        range: 8.0,
+        casts_shadow: true,
+    });
+    let mirror_sh = renderer.render(&mirror_scene).unwrap();
+    let mut mirror_unsh = mirror_scene.clone();
+    mirror_unsh.point_lights[31].casts_shadow = false;
+    let mirror_lit = renderer.render(&mirror_unsh).unwrap();
+    // Project the mirrored shadow center (0, -1.4, -2.4) onto the mirror floor view:
+    // note the blocker at (0, 1.4, -1.0) also reflects in front of (0, -1.4, -2.4), so sample
+    // slightly offset horizontally (x = 0.55) where the reflected shadow extends past the blocker!
+    let clip = mirror_scene.camera.view_projection(160, 120) * Vec4::new(0.55, -1.4, -2.4, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    let mx = ((ndc.x * 0.5 + 0.5) * 160.0) as u32;
+    let my = ((0.5 - ndc.y * 0.5) * 120.0) as u32;
+    let refl_luma_sh = pixel_luma(&mirror_sh, mx, my);
+    let refl_luma_lit = pixel_luma(&mirror_lit, mx, my);
+    assert!(
+        refl_luma_lit - refl_luma_sh > 0.10,
+        "Pass 0r mirror reflection must show shadow from point_lights[31] at ({mx},{my}) (lit={refl_luma_lit:.4}, sh={refl_luma_sh:.4})"
+    );
+
+    // Also verify reflection probe bake reads slot_table and resets cleanly when transitioning to 0 shadows.
+    let probe_spec = ReflectionProbeBakeSpec::new(Vec3::new(0.0, 1.4, -1.8))
+        .with_face_size(32)
+        .with_probe_size(32)
+        .with_mip_levels(4);
+    let probe_sh = renderer
+        .bake_reflection_probe(&mirror_scene, &probe_spec)
+        .unwrap();
+    let probe_lit = renderer
+        .bake_reflection_probe(&mirror_unsh, &probe_spec)
+        .unwrap();
+    let wall_sh = probe_sh.sample_linear(Vec3::NEG_Z, 0.0)[0];
+    let wall_lit = probe_lit.sample_linear(Vec3::NEG_Z, 0.0)[0];
+    assert!(
+        wall_lit > wall_sh + 0.15,
+        "baked probe must capture shadow from point_lights[31] and reset cleanly to 0 shadows (lit={wall_lit:.4}, sh={wall_sh:.4})"
+    );
+}

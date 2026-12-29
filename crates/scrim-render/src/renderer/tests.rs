@@ -270,6 +270,14 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                         size_of::<FrameUniformsGpu>()
                     );
                 }
+                if module.types[gv.ty].name.as_deref() == Some("PointShadowUniforms") {
+                    assert_eq!(
+                        ubo_bytes,
+                        size_of::<point_shadow::PointShadowUniformsGpu>() as u64,
+                        "{name}: WGSL PointShadowUniforms size ({ubo_bytes} B) drifted from Rust PointShadowUniformsGpu ({} B)",
+                        size_of::<point_shadow::PointShadowUniformsGpu>()
+                    );
+                }
             }
         }
 
