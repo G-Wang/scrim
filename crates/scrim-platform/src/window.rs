@@ -65,22 +65,7 @@ pub fn clamp_surface_size(width: u32, height: u32, max_tex_dim: u32) -> (u32, u3
     (width.min(cap), height.min(cap))
 }
 
-/// Device limits matching `scrim-render`'s downlevel requirements without
-/// raising WebGPU baseline caps.
-pub fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
-    wgpu::Limits {
-        max_color_attachments: 1,
-        max_color_attachment_bytes_per_sample: 8,
-        max_dynamic_storage_buffers_per_pipeline_layout: 0,
-        max_storage_buffers_per_shader_stage: 1,
-        max_storage_buffers_in_vertex_stage: 1,
-        max_storage_buffers_in_fragment_stage: 1,
-        max_storage_textures_per_shader_stage: 0,
-        max_storage_textures_in_vertex_stage: 0,
-        max_storage_textures_in_fragment_stage: 0,
-        ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.clone())
-    }
-}
+pub use crate::required_limits;
 
 /// Translates a `winit` physical key into a canonical [`PlatformKey`].
 pub fn translate_physical_key(key: PhysicalKey) -> Option<PlatformKey> {
