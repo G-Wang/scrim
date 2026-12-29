@@ -175,6 +175,11 @@ impl WetStoneParams {
             1.0,
             "WetStoneParams::dry_roughness",
         )?;
+        if wet_r > dry_r {
+            return Err(preset_err(format!(
+                "WetStoneParams::wet_roughness ({wet_r}) must be <= dry_roughness ({dry_r})"
+            )));
+        }
         let darken = check_range(self.wet_darken, 0.2, 1.0, "WetStoneParams::wet_darken")?;
         let amp = check_range(self.ripple_amp, 0.0, 0.15, "WetStoneParams::ripple_amp")?;
         let speed = check_range(self.ripple_speed, 0.0, 20.0, "WetStoneParams::ripple_speed")?;
@@ -207,9 +212,13 @@ impl WetStoneParams {
 
 /// Pure-WGSL snippet for wet stone with procedural puddles, wet darkening, and wind ripples.
 pub const WET_STONE_WGSL: &str = r#"
-fn kit_wet_hash(p: vec2<f32>) -> f32 {
-    let h = sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453;
-    return fract(h);
+fn kit_wet_hash(cell: vec2<f32>) -> f32 {
+    let wx = u32(cell.x - floor(cell.x * (1.0 / 4096.0)) * 4096.0);
+    let wy = u32(cell.y - floor(cell.y * (1.0 / 4096.0)) * 4096.0);
+    var h = wx * 374761393u + wy * 668265263u + 1442695041u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 fn kit_wet_noise(p: vec2<f32>) -> f32 {
@@ -238,7 +247,9 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     let macro_n = kit_wet_noise(p) * 0.65 + kit_wet_noise(p * 2.3 + vec2<f32>(4.1, 1.7)) * 0.35;
     let micro_n = kit_wet_noise(p * 7.5 + vec2<f32>(9.2, 3.4));
     let up_mask = smoothstep(slope_thresh - 0.12, min(slope_thresh + 0.12, 1.0), in.world_normal.y);
-    let threshold = 1.0 - coverage;
+    // Remap coverage across the smoothstep transition margin so coverage=0.0 is 100% dry
+    // and coverage=1.0 is 100% flooded while maintaining strict edge0 < edge1.
+    let threshold = mix(1.22, -0.22, coverage);
     let puddle = smoothstep(threshold - 0.08, threshold + 0.08, macro_n) * up_mask;
     let damp_ring = smoothstep(threshold - 0.20, threshold + 0.02, macro_n) * up_mask;
 
@@ -511,7 +522,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     let crest = clamp((sin(w1) * 0.5 + sin(w2) * 0.35 + sin(w3) * 0.25), 0.0, 1.0);
     let foam = smoothstep(0.62, 0.94, crest) * foam_str;
     let n_dot_v = clamp(dot(normalize(in.world_normal + out.normal_offset), normalize(in.view_dir)), 0.0, 1.0);
-    let fresnel = pow(1.0 - n_dot_v, fres_pow);
+    let fresnel = select(0.0, pow(max(1.0 - n_dot_v, 1e-6), fres_pow), n_dot_v < 1.0);
     let water_col = mix(deep, shallow, clamp(fresnel * 0.75 + crest * 0.25, 0.0, 1.0));
     out.albedo = mix(water_col, vec3<f32>(0.85, 0.90, 0.92), foam);
     out.roughness = mix(rough, 0.48, foam);
@@ -532,6 +543,11 @@ pub fn turbulent_water_shader() -> SurfaceShaderData {
 // ---------------------------------------------------------------------------
 
 /// Typed parameter layout for [`brushed_metal_shader`].
+///
+/// **Coordinate-space contract:** Streaks sample object-space `local_pos.xz` (planar
+/// top/bottom faces) and emit `normal_offset` in world space because `SurfaceInput`
+/// intentionally omits per-instance tangent bases; best suited for horizontal or
+/// yaw-aligned metal panels and plates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushedMetalParams {
     /// Fine linear brush-grain frequency (`[2.0, 200.0]`, `cycles/m`).
@@ -544,7 +560,7 @@ pub struct BrushedMetalParams {
     pub metallic: f32,
     /// Micro-streak normal perturbation amplitude (`[0.0, 0.15]`, unitless).
     pub streak_normal_amp: f32,
-    /// Brush orientation angle in local XZ / UV plane (`[-PI, PI]`, `rad`).
+    /// Brush orientation angle in local XZ / UV plane (`[-pi, pi]`, `rad`).
     pub axis_angle_rad: f32,
     /// Edge/micro-wear brightening & roughness lift (`[0.0, 1.0]`, unitless).
     pub wear_amount: f32,
@@ -607,7 +623,7 @@ impl BrushedMetalParams {
             lane: 1,
             name: "axis_angle_rad",
             units: "rad",
-            range: "-3.1416..=3.1416",
+            range: "-pi..=pi",
         },
         SurfaceParamSlot {
             slot: 1,
@@ -726,6 +742,9 @@ pub fn brushed_metal_shader() -> SurfaceShaderData {
 /// Typed parameter layout for [`forge_glow_shader`], tuned so the incandescent core,
 /// warm mid-body, and dark char crust stay distinctly legible under AgX tone mapping,
 /// HDR bloom, and planar reflections.
+///
+/// The radial heat profile is evaluated in object-local `XY` around `(0, 0)` with
+/// outer radius `core_radius_m` (default `0.87 m`), modulated by 3D thermal veins.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ForgeGlowParams {
     /// Peak HDR linear radiance of the hot core (`[0.0, 50.0]`, HDR linear radiance).
@@ -744,6 +763,8 @@ pub struct ForgeGlowParams {
     pub mid_color: [f32; 3],
     /// Fractional pulse modulation depth (`[0.0, 0.5]`, unitless).
     pub pulse_depth: f32,
+    /// Object-local `XY` outer radius where radial core heat falls to zero (`[0.05, 50.0]`, `m`).
+    pub core_radius_m: f32,
 }
 
 impl Default for ForgeGlowParams {
@@ -757,6 +778,7 @@ impl Default for ForgeGlowParams {
             crust_roughness: 0.88,
             mid_color: [1.0, 0.24, 0.03],
             pulse_depth: 0.14,
+            core_radius_m: 0.87,
         }
     }
 }
@@ -848,6 +870,13 @@ impl ForgeGlowParams {
             units: "fraction",
             range: "0.0..=0.5",
         },
+        SurfaceParamSlot {
+            slot: 3,
+            lane: 0,
+            name: "core_radius_m",
+            units: "m",
+            range: "0.05..=50.0",
+        },
     ];
 
     /// Validates all parameters and packs them into `Material::surface_params`.
@@ -901,7 +930,17 @@ impl ForgeGlowParams {
                 check_range(self.mid_color[2], 0.0, 1.0, "ForgeGlowParams::mid_color[2]")?,
                 check_range(self.pulse_depth, 0.0, 0.5, "ForgeGlowParams::pulse_depth")?,
             ],
-            [0.0; 4],
+            [
+                check_range(
+                    self.core_radius_m,
+                    0.05,
+                    50.0,
+                    "ForgeGlowParams::core_radius_m",
+                )?,
+                0.0,
+                0.0,
+                0.0,
+            ],
         ])
     }
 
@@ -917,8 +956,9 @@ impl ForgeGlowParams {
 
 /// Pure-WGSL snippet for an incandescent forge core with mid-ember falloff and dark slag crust.
 ///
-/// Uses `local_pos` radial falloff combined with low-frequency thermal veins so the hot core
-/// remains clearly distinct from mid-ember and char crust under AgX tone mapping and bloom.
+/// Uses object-local `XY` radial falloff scaled by `ForgeGlowParams::core_radius_m` combined
+/// with low-frequency thermal veins so the hot core remains clearly distinct from mid-ember
+/// and char crust under AgX tone mapping and bloom.
 pub const FORGE_GLOW_WGSL: &str = r#"
 fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     var out = surface_output_from_input(in);
@@ -930,9 +970,10 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     let crust_rough = clamp(in.params[1].w, 0.04, 1.0);
     let mid_col = in.params[2].xyz;
     let pulse_depth = clamp(in.params[2].w, 0.0, 0.5);
+    let inv_radius = 1.0 / max(in.params[3].x, 0.05);
 
-    // Radial heat profile in local space (`u = 0` at center, falls off outward) modulated by veins.
-    let radial = clamp(1.0 - length(in.local_pos.xy) * 1.15, 0.0, 1.0);
+    // Radial heat profile in object-local XY (`0` at center, falls off by `core_radius_m`) modulated by veins.
+    let radial = clamp(1.0 - length(in.local_pos.xy) * inv_radius, 0.0, 1.0);
     let vein = 0.5 + 0.5 * (
         sin(in.local_pos.x * scale * 2.1 + in.local_pos.y * scale * 1.3 + in.elapsed_s * 1.2) * 0.55
         + cos(in.local_pos.y * scale * 2.7 - in.local_pos.z * scale * 1.9 - in.elapsed_s * 0.9) * 0.45

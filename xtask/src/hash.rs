@@ -7453,7 +7453,7 @@ fn case_m8_scrim_kit_cross_crate_hash() -> u64 {
                     gravity_scale: 1.0,
                     extra_impulse: Some((
                         Vec3::new(0.0, 0.4, 0.0),
-                        w_pos + Vec3::new(0.0, 0.08, 0.0),
+                        w_pos + Vec3::new(0.12, 0.0, 0.0),
                     )),
                 };
                 let _ = release_attached_body(&mut st, tick, DT, &mut tf, &mut rb, &mut ang, &cfg)?;
@@ -7641,10 +7641,11 @@ fn case_m8_scrim_kit_cross_crate_hash() -> u64 {
         surface_thickness_m: 0.012,
         ..lm_a
     };
-    let audit = audit_contact_pads_against_landmarks(&[pad_a], &[lm_b], 0.0005).unwrap();
+    let audit = audit_contact_pads_against_landmarks(&[pad_a], &[lm_b], 0.0005, 2.0).unwrap();
     assert_eq!(audit.stale_count, 1);
     h.write_u64(audit.stale_count as u64);
     h.write_f64(audit.max_drift_m);
+    h.write_f64(audit.max_normal_drift_deg);
     h.write_f64(audit.diagnostics[0].normal_drift_m);
     h.write_f64(audit.diagnostics[0].tangential_drift_m);
 
@@ -8056,9 +8057,9 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::scrim_kit_cross_crate_hash"),
-            Some(&0x9f5f_07fc_9c4a_d789)
+            Some(&0x9329_852b_42a6_b37e)
         );
-        assert_eq!(report.aggregate_hash, 0x6559_0d3a_353e_8f30);
+        assert_eq!(report.aggregate_hash, 0x7554_d6d1_dfb7_d41e);
     }
 
     #[test]

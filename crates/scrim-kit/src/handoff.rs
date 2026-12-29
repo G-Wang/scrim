@@ -19,7 +19,7 @@
 use scrim_anim::Trs;
 use scrim_core::glam::{DQuat, DVec3, Quat, Vec3};
 use scrim_core::{Error, Transform, reflect, reflect_enum};
-use scrim_math::bits::canonical_f32;
+use scrim_math::bits::{canonical_f32, canonical_f64};
 use scrim_physics::{AngularBody, BodyKind, RigidBody, apply_impulse_at_point, velocity_at_point};
 
 /// Maximum finite world coordinate accepted by handoff helpers (`m`).
@@ -28,6 +28,8 @@ pub const MAX_HANDOFF_COORD: f32 = 100_000.0;
 pub const MAX_HANDOFF_LINEAR_SPEED: f32 = 10_000.0;
 /// Maximum finite angular speed produced by finite-difference handoff (`rad/s`).
 pub const MAX_HANDOFF_ANGULAR_SPEED: f32 = 1_000.0;
+/// Maximum linear or angular impulse component magnitude accepted by `scrim-physics` (`N*s` or `N*m*s`).
+const MAX_PHYSICS_IMPULSE: f32 = 1_000_000.0;
 
 #[inline]
 fn handoff_err(msg: impl Into<String>) -> Error {
@@ -72,9 +74,32 @@ fn atan2_first_quadrant_f64(y: f64, x: f64) -> f64 {
     }
 }
 
+/// Canonicalizes an `f64` unit quaternion to a unique lexicographic hemisphere
+/// matching `scrim_anim::types::canon_quat`, breaking 180-degree (`w == 0.0`) ties
+/// deterministically on `(w, z, y, x)` after collapsing `-0.0` to `+0.0`.
+#[inline]
+fn canonicalize_hemisphere_d(q: DQuat) -> DQuat {
+    let x = canonical_f64(q.x);
+    let y = canonical_f64(q.y);
+    let z = canonical_f64(q.z);
+    let w = canonical_f64(q.w);
+    let negate =
+        w < 0.0 || (w == 0.0 && (z < 0.0 || (z == 0.0 && (y < 0.0 || (y == 0.0 && x < 0.0)))));
+    if negate {
+        DQuat::from_xyzw(
+            canonical_f64(-x),
+            canonical_f64(-y),
+            canonical_f64(-z),
+            canonical_f64(-w),
+        )
+    } else {
+        DQuat::from_xyzw(x, y, z, w)
+    }
+}
+
 #[inline]
 fn canon_unit_quat_d(q: DQuat) -> Quat {
-    let qn = if q.w < 0.0 { -q } else { q };
+    let qn = canonicalize_hemisphere_d(q);
     Quat::from_xyzw(
         c0(qn.x as f32),
         c0(qn.y as f32),
@@ -120,6 +145,10 @@ reflect! {
     /// Register via `app.component::<PropHandoffState>()` (or insert on the prop entity
     /// alongside `Transform`, `RigidBody`, `AngularBody`, and `Collider`) so `Sim::snapshot`,
     /// `Sim::restore`, rollback, and `Sim::hash` include all handoff history deterministically.
+    ///
+    /// To re-attach a previously `Released` prop on a later gameplay action, reset
+    /// `*state = PropHandoffState::default()` and switch its `RigidBody::kind` back to
+    /// `BodyKind::Kinematic`.
     pub struct PropHandoffState {
         /// Current lifecycle mode (`Attached` or `Released`).
         pub mode: HandoffMode = HandoffMode::Attached,
@@ -172,7 +201,9 @@ pub struct ReleaseConfig {
     /// Dynamic gravity scale restored on release (`-10.0..=10.0`, default `1.0`).
     pub gravity_scale: f32,
     /// Optional single world-space impulse (`N*s`) applied via `apply_impulse_at_point`
-    /// at `(world_impulse, world_point)` on the release tick only.
+    /// at `(world_impulse, world_point)` on the release tick only. Both `world_impulse` and
+    /// the resulting angular impulse `(world_point - world_pos) × world_impulse` must stay
+    /// within `±1_000_000.0`.
     pub extra_impulse: Option<(Vec3, Vec3)>,
 }
 
@@ -195,7 +226,10 @@ pub struct ReleaseOutcome {
     pub world_pos: Vec3,
     /// Unit world-space orientation assigned to `Transform::rotation`.
     pub world_rot: Quat,
-    /// World-space linear & angular velocities transferred to `RigidBody` / `AngularBody`.
+    /// Pre-`extra_impulse` finite-difference world-space linear & angular velocity copied
+    /// into `RigidBody::velocity` and `AngularBody::angular_velocity` (any `extra_impulse`
+    /// is queued cleanly on `RigidBody::impulse` / `AngularBody::angular_impulse` for the
+    /// upcoming physics step).
     pub velocity: RigidVelocity,
 }
 
@@ -204,7 +238,8 @@ pub struct ReleaseOutcome {
 /// non-identity rotating, translating parent `(parent_translation, parent_rotation)`.
 ///
 /// Evaluated in `f64` before canonicalizing to `f32` so off-axis anchor and tip poses
-/// remain accurate under arbitrary parent rotations and world translations.
+/// remain accurate under arbitrary parent rotations and world translations. Requires
+/// strictly positive finite `bone_model_trs.scale`.
 pub fn bone_world_pose(
     parent_translation: Vec3,
     parent_rotation: Quat,
@@ -225,6 +260,15 @@ pub fn bone_world_pose(
         "bone_model_trs.scale",
         MAX_HANDOFF_COORD,
     )?;
+    if bone_model_trs.scale.x <= 0.0
+        || bone_model_trs.scale.y <= 0.0
+        || bone_model_trs.scale.z <= 0.0
+    {
+        return Err(handoff_err(format!(
+            "bone_model_trs.scale ({:?}) must be strictly positive",
+            bone_model_trs.scale
+        )));
+    }
     validate_vec3(local_offset, "local_offset", MAX_HANDOFF_COORD)?;
     let l_rot = validate_unit_quat(local_rotation, "local_rotation")?;
 
@@ -246,8 +290,10 @@ pub fn bone_world_pose(
 /// Computes deterministic world-space linear and angular velocity (`RigidVelocity`) between
 /// two distinct-tick [`WorldPoseSample`]s separated by `(curr.tick - prev.tick) * tick_dt_s`.
 ///
-/// Uses shortest-hemisphere quaternion logarithm via `scrim_math::dmath::atan2` in `f64`
-/// (with an exact small-angle branch below `1e-12` rad) for bit-exact cross-arch parity.
+/// Uses a shortest-hemisphere quaternion logarithm (canonicalized lexicographically on
+/// `(w, z, y, x)` at 180° ties) evaluated with a pure IEEE-754 `f64` first-quadrant `atan2`
+/// and an exact small-angle branch below `2e-12` rad (`sin(θ/2) <= 1e-12`) for bit-exact
+/// cross-arch parity.
 pub fn finite_difference_twist(
     prev: &WorldPoseSample,
     curr: &WorldPoseSample,
@@ -277,10 +323,8 @@ pub fn finite_difference_twist(
     let lin_d = (curr.translation.as_dvec3() - prev.translation.as_dvec3()) / dt;
 
     // World-space delta rotation: q1 = dq * q0  =>  dq = q1 * q0^{-1}.
-    let mut dq = (q1 * q0.conjugate()).normalize();
-    if dq.w < 0.0 {
-        dq = -dq;
-    }
+    // Lexicographic `(w, z, y, x)` canonicalization keeps 180-degree (`w == 0`) rotations deterministic.
+    let dq = canonicalize_hemisphere_d((q1 * q0.conjugate()).normalize());
     let v = DVec3::new(dq.x, dq.y, dq.z);
     let v_len_sq = v.length_squared();
     let ang_d = if v_len_sq <= 1e-24 {
@@ -341,15 +385,20 @@ pub fn record_attached_sample(
     Ok(true)
 }
 
-/// Transitions an attached kinematic prop to [`BodyKind::Dynamic`] **at most once**,
-/// transferring its captured world pose and finite-difference linear + angular velocity
-/// before any caller animation reset.
+/// Atomically transitions a kinematic attached prop to [`BodyKind::Dynamic`] **at most once**,
+/// clearing any stale `Kinematic` force/impulse/torque/grounded state, resetting
+/// `tf.scale = Vec3::ONE`, and transferring its captured world pose and finite-difference
+/// linear + angular velocity before any caller animation reset.
 ///
 /// - If `state.mode == HandoffMode::Released`, returns `Ok(None)` immediately (safe across
 ///   repeated calls, hit-stop draws, and post-release `Sim::snapshot`/`restore` rollbacks).
 /// - If only one sample exists (`!state.has_prev_sample`), releases cleanly from
 ///   `last_world_pos` / `last_world_rot` with zero initial velocity.
-/// - Fails with `E-PHYSICS` if `!state.has_sample` or if `cfg` parameters are out of range.
+/// - Allows `tick >= state.last_sample_tick` (supporting release on a held/hit-stop tick),
+///   and fails atomically with `E-PHYSICS` (without mutating `state`, `tf`, `rb`, or `ang`)
+///   if `!state.has_sample`, `tick < state.last_sample_tick`, `tick_dt_s` is not in `(0.0, 1.0]`,
+///   or any `cfg` field or resulting `extra_impulse` angular lever-arm torque `(r × J)` exceeds
+///   `scrim-physics` bounds.
 pub fn release_attached_body(
     state: &mut PropHandoffState,
     tick: u64,
@@ -367,6 +416,17 @@ pub fn release_attached_body(
             "cannot release PropHandoffState before recording at least one attached pose sample",
         ));
     }
+    if !tick_dt_s.is_finite() || tick_dt_s <= 0.0 || tick_dt_s > 1.0 {
+        return Err(handoff_err(format!(
+            "tick_dt_s={tick_dt_s} must be finite in (0.0, 1.0]"
+        )));
+    }
+    if tick < state.last_sample_tick {
+        return Err(handoff_err(format!(
+            "release tick ({tick}) precedes state.last_sample_tick ({})",
+            state.last_sample_tick
+        )));
+    }
     if !cfg.mass.is_finite() || !(0.001..=1_000_000.0).contains(&cfg.mass) {
         return Err(handoff_err(format!(
             "ReleaseConfig::mass={} must be finite in 0.001..=1_000_000.0",
@@ -379,9 +439,26 @@ pub fn release_attached_body(
             cfg.gravity_scale
         )));
     }
+
+    validate_vec3(
+        state.last_world_pos,
+        "state.last_world_pos",
+        MAX_HANDOFF_COORD,
+    )?;
+    let q_unit = validate_unit_quat(state.last_world_rot, "state.last_world_rot")?;
+    let world_pos = canon_vec3(state.last_world_pos);
+    let world_rot = canon_unit_quat_d(q_unit);
+
     if let Some((imp, pt)) = cfg.extra_impulse {
-        validate_vec3(imp, "ReleaseConfig::extra_impulse.0", 1_000_000.0)?;
+        validate_vec3(imp, "ReleaseConfig::extra_impulse.0", MAX_PHYSICS_IMPULSE)?;
         validate_vec3(pt, "ReleaseConfig::extra_impulse.1", MAX_HANDOFF_COORD)?;
+        let lever = pt.as_dvec3() - world_pos.as_dvec3();
+        let ang_imp = lever.cross(imp.as_dvec3()).as_vec3();
+        validate_vec3(
+            ang_imp,
+            "ReleaseConfig::extra_impulse angular lever-arm impulse (r x J)",
+            MAX_PHYSICS_IMPULSE,
+        )?;
     }
 
     let vel = if state.has_prev_sample {
@@ -400,19 +477,23 @@ pub fn release_attached_body(
         RigidVelocity::default()
     };
 
-    let q_unit = validate_unit_quat(state.last_world_rot, "state.last_world_rot")?;
-    let world_pos = canon_vec3(state.last_world_pos);
-    let world_rot = canon_unit_quat_d(q_unit);
-
     tf.translation = world_pos;
     tf.rotation = world_rot;
     tf.scale = Vec3::ONE;
 
+    // Clear stale queues preserved on `BodyKind::Kinematic` by `scrim-physics` before
+    // flipping to `Dynamic`, so old attached-phase forces/impulses cannot fire on release.
     rb.kind = BodyKind::Dynamic;
     rb.mass = c0(cfg.mass);
     rb.gravity_scale = c0(cfg.gravity_scale);
     rb.velocity = vel.linear;
+    rb.force = Vec3::ZERO;
+    rb.impulse = Vec3::ZERO;
+    rb.grounded = false;
+
     ang.angular_velocity = vel.angular;
+    ang.torque = Vec3::ZERO;
+    ang.angular_impulse = Vec3::ZERO;
 
     if let Some((world_impulse, world_point)) = cfg.extra_impulse {
         apply_impulse_at_point(rb, ang, world_pos, world_impulse, world_point);

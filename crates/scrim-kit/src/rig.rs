@@ -153,6 +153,42 @@ impl LandmarkSurfaceSpec {
     }
 }
 
+/// Deterministic IEEE-754 `atan2(y, x)` for `y >= 0.0` and any finite `x` (`(y, x) != (0, 0)`),
+/// returning an angle in `[0.0, pi]` using only `+`, `-`, `*`, `/`, and `sqrt`.
+fn atan2_nonneg_y_f64(y: f64, x: f64) -> f64 {
+    if y <= 0.0 {
+        return if x < 0.0 { std::f64::consts::PI } else { 0.0 };
+    }
+    if x == 0.0 {
+        return std::f64::consts::FRAC_PI_2;
+    }
+    let ax = x.abs();
+    let (mut t, flip) = if y > ax {
+        (ax / y, true)
+    } else {
+        (y / ax, false)
+    };
+    for _ in 0..2 {
+        t /= 1.0 + (1.0 + t * t).sqrt();
+    }
+    let t2 = t * t;
+    let (mut sum, mut term) = (0.0_f64, t);
+    for n in 0..14_u32 {
+        sum += term / f64::from(2 * n + 1);
+        term *= -t2;
+    }
+    let first_quad = if flip {
+        std::f64::consts::FRAC_PI_2 - sum * 4.0
+    } else {
+        sum * 4.0
+    };
+    if x < 0.0 {
+        std::f64::consts::PI - first_quad
+    } else {
+        first_quad
+    }
+}
+
 /// Per-pad drift diagnostic produced by [`audit_contact_pads_against_landmarks`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PadDriftDiagnostic {
@@ -167,7 +203,17 @@ pub struct PadDriftDiagnostic {
     pub tangential_drift_m: f64,
     /// Euclidean distance `|pad.local_point - expected_surface_point|` (`m`).
     pub total_drift_m: f64,
-    /// `true` when `pad.bone_idx != landmark.bone_idx` or `total_drift_m > max_drift_m`.
+    /// Angular deviation between `pad.local_normal` and the landmark outward normal (`deg`,
+    /// in `[0.0, 180.0]`; `180.0` if `pad.local_normal` is degenerate/zero).
+    pub normal_angle_drift_deg: f64,
+    /// `true` when `(|pad.local_normal|^2 - 1.0).abs() > 1e-4` (violating `scrim-anim`'s
+    /// solver unit-normal requirement).
+    pub normal_non_unit: bool,
+    /// `true` when `pad.contact_enabled != landmark.contact_enabled`.
+    pub contact_enabled_mismatch: bool,
+    /// `true` when `pad.bone_idx != landmark.bone_idx`, `total_drift_m > max_drift_m`,
+    /// `normal_non_unit`, `normal_angle_drift_deg > max_normal_drift_deg`, or
+    /// `contact_enabled_mismatch`.
     pub stale: bool,
 }
 
@@ -178,19 +224,23 @@ pub struct RigPadAuditReport {
     pub checked_pads: usize,
     /// Number of pairs flagged as stale (`stale == true`).
     pub stale_count: usize,
-    /// Maximum Euclidean drift observed across all audited pairs (`m`).
+    /// Maximum Euclidean position drift observed across all audited pairs (`m`).
     pub max_drift_m: f64,
+    /// Maximum normal angle drift observed across all audited pairs (`deg`).
+    pub max_normal_drift_deg: f64,
     /// Per-pad diagnostics in input index order.
     pub diagnostics: Vec<PadDriftDiagnostic>,
 }
 
 /// Audits solver [`ContactPadSpec`] entries against their corresponding [`LandmarkSurfaceSpec`]
-/// ground truth, flagging any pad whose bone index changed or whose `local_point` drifted
-/// by more than `max_drift_m` (for example, after changing mesh thickness at fixed bone length).
+/// ground truth, flagging any pad whose bone index changed, whose `local_point` drifted by
+/// more than `max_drift_m`, whose `local_normal` is non-unit or drifted by more than
+/// `max_normal_drift_deg`, or whose `contact_enabled` flag diverges from its landmark.
 pub fn audit_contact_pads_against_landmarks(
     pads: &[ContactPadSpec],
     landmarks: &[LandmarkSurfaceSpec],
     max_drift_m: f64,
+    max_normal_drift_deg: f64,
 ) -> Result<RigPadAuditReport, Error> {
     if pads.len() != landmarks.len() {
         return Err(rig_err(format!(
@@ -204,14 +254,33 @@ pub fn audit_contact_pads_against_landmarks(
             "max_drift_m={max_drift_m} must be finite in 0.0..={MAX_RIG_COORD}"
         )));
     }
+    if !max_normal_drift_deg.is_finite() || !(0.0..=180.0).contains(&max_normal_drift_deg) {
+        return Err(rig_err(format!(
+            "max_normal_drift_deg={max_normal_drift_deg} must be finite in 0.0..=180.0"
+        )));
+    }
 
     let mut diagnostics = Vec::with_capacity(pads.len());
     let mut stale_count = 0usize;
     let mut max_observed = 0.0_f64;
+    let mut max_normal_deg = 0.0_f64;
 
     for (idx, (pad, lm)) in pads.iter().zip(landmarks.iter()).enumerate() {
-        if !pad.local_point.is_finite() {
-            return Err(rig_err(format!("pad[{idx}].local_point must be finite")));
+        if !pad.local_point.is_finite()
+            || pad.local_point.x.abs() > MAX_RIG_COORD
+            || pad.local_point.y.abs() > MAX_RIG_COORD
+            || pad.local_point.z.abs() > MAX_RIG_COORD
+        {
+            return Err(rig_err(format!(
+                "pad[{idx}].local_point ({:?}) must be finite within ±{MAX_RIG_COORD}",
+                pad.local_point
+            )));
+        }
+        if !pad.local_normal.is_finite() {
+            return Err(rig_err(format!(
+                "pad[{idx}].local_normal ({:?}) must be finite",
+                pad.local_normal
+            )));
         }
         let (expected_p, expected_n) = lm.surface_point_and_normal_f64()?;
         let delta = pad.local_point.as_dvec3() - expected_p;
@@ -220,12 +289,32 @@ pub fn audit_contact_pads_against_landmarks(
         let tangential_drift = tang_vec.length_squared().sqrt();
         let total_drift = delta.length_squared().sqrt();
 
-        let stale = pad.bone_idx != lm.bone_idx || total_drift > max_drift_m;
+        let pad_n_raw = pad.local_normal.as_dvec3();
+        let pad_n_len_sq = pad_n_raw.length_squared();
+        let normal_non_unit = !pad_n_len_sq.is_finite() || (pad_n_len_sq - 1.0).abs() > 1e-4;
+        let normal_angle_drift_deg = if !pad_n_len_sq.is_finite() || pad_n_len_sq <= 1e-12 {
+            180.0
+        } else {
+            let pad_n = pad_n_raw / pad_n_len_sq.sqrt();
+            let sin_a = pad_n.cross(expected_n).length_squared().sqrt();
+            let cos_a = pad_n.dot(expected_n);
+            atan2_nonneg_y_f64(sin_a, cos_a) * (180.0 / std::f64::consts::PI)
+        };
+        let contact_enabled_mismatch = pad.contact_enabled != lm.contact_enabled;
+
+        let stale = pad.bone_idx != lm.bone_idx
+            || total_drift > max_drift_m
+            || normal_non_unit
+            || normal_angle_drift_deg > max_normal_drift_deg
+            || contact_enabled_mismatch;
         if stale {
             stale_count += 1;
         }
         if total_drift > max_observed {
             max_observed = total_drift;
+        }
+        if normal_angle_drift_deg > max_normal_deg {
+            max_normal_deg = normal_angle_drift_deg;
         }
         diagnostics.push(PadDriftDiagnostic {
             pad_index: idx,
@@ -233,6 +322,9 @@ pub fn audit_contact_pads_against_landmarks(
             normal_drift_m: canonical_f64(normal_drift),
             tangential_drift_m: canonical_f64(tangential_drift),
             total_drift_m: canonical_f64(total_drift),
+            normal_angle_drift_deg: canonical_f64(normal_angle_drift_deg),
+            normal_non_unit,
+            contact_enabled_mismatch,
             stale,
         });
     }
@@ -241,6 +333,7 @@ pub fn audit_contact_pads_against_landmarks(
         checked_pads: pads.len(),
         stale_count,
         max_drift_m: canonical_f64(max_observed),
+        max_normal_drift_deg: canonical_f64(max_normal_deg),
         diagnostics,
     })
 }

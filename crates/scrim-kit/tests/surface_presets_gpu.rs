@@ -35,13 +35,61 @@ fn luma_u8(rgb: [u8; 3]) -> f64 {
     0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
 }
 
+fn assert_layout_matches_params(
+    layout: &[scrim_kit::surface_presets::SurfaceParamSlot],
+    params: [[f32; 4]; 4],
+) {
+    let mut seen = [[false; 4]; 4];
+    for entry in layout {
+        assert!(entry.slot < 4, "slot {} out of bounds", entry.slot);
+        assert!(entry.lane < 4, "lane {} out of bounds", entry.lane);
+        assert!(
+            !seen[entry.slot][entry.lane],
+            "duplicate slot/lane ({}, {}) for {}",
+            entry.slot, entry.lane, entry.name
+        );
+        assert!(!entry.name.is_empty());
+        assert!(!entry.units.is_empty());
+        assert!(!entry.range.is_empty());
+        seen[entry.slot][entry.lane] = true;
+        assert!(params[entry.slot][entry.lane].is_finite());
+    }
+    for slot in 0..4 {
+        for lane in 0..4 {
+            if !seen[slot][lane] {
+                assert_eq!(
+                    params[slot][lane], 0.0,
+                    "unlisted lane ({slot}, {lane}) must be 0.0"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu() {
-    // 1. Validate machine-readable PARAM_LAYOUT tables and negative parameter bounds.
+    // 1. Validate machine-readable PARAM_LAYOUT tables (uniqueness, bounds, zero padding) and negative bounds.
     assert_eq!(WetStoneParams::PARAM_LAYOUT.len(), 8);
     assert_eq!(TurbulentWaterParams::PARAM_LAYOUT.len(), 12);
     assert_eq!(BrushedMetalParams::PARAM_LAYOUT.len(), 7);
-    assert_eq!(ForgeGlowParams::PARAM_LAYOUT.len(), 12);
+    assert_eq!(ForgeGlowParams::PARAM_LAYOUT.len(), 13);
+
+    assert_layout_matches_params(
+        WetStoneParams::PARAM_LAYOUT,
+        WetStoneParams::default().to_params().unwrap(),
+    );
+    assert_layout_matches_params(
+        TurbulentWaterParams::PARAM_LAYOUT,
+        TurbulentWaterParams::default().to_params().unwrap(),
+    );
+    assert_layout_matches_params(
+        BrushedMetalParams::PARAM_LAYOUT,
+        BrushedMetalParams::default().to_params().unwrap(),
+    );
+    assert_layout_matches_params(
+        ForgeGlowParams::PARAM_LAYOUT,
+        ForgeGlowParams::default().to_params().unwrap(),
+    );
 
     assert_eq!(
         WetStoneParams {
@@ -53,6 +101,17 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
         .code,
         "E-RENDER"
     );
+    // P2-4: wet_roughness > dry_roughness must fail validation explicitly.
+    let err_rough = WetStoneParams {
+        wet_roughness: 0.45,
+        dry_roughness: 0.25,
+        ..Default::default()
+    }
+    .to_params()
+    .unwrap_err();
+    assert_eq!(err_rough.code, "E-RENDER");
+    assert!(err_rough.message.contains("wet_roughness"));
+
     assert_eq!(
         TurbulentWaterParams {
             roughness: 0.01,
@@ -76,6 +135,16 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
     assert_eq!(
         ForgeGlowParams {
             core_intensity: -1.0,
+            ..Default::default()
+        }
+        .to_params()
+        .unwrap_err()
+        .code,
+        "E-RENDER"
+    );
+    assert_eq!(
+        ForgeGlowParams {
+            core_radius_m: 0.01,
             ..Default::default()
         }
         .to_params()
@@ -165,17 +234,160 @@ fn surface_presets_validate_params_layouts_and_compile_all_four_shaders_on_gpu()
         img2.rgba(),
         "identical ir_hash renders bit-exact pixels"
     );
+
+    // 3. Non-vacuous pixel checks for `turbulent_water_shader` (including normal-incidence P1-7 pow guard + animation across elapsed_s).
+    let build_water = |elapsed_s: f64, normal_strength: f32, eye: Vec3| -> Frame {
+        let mut wf = Frame {
+            elapsed_s,
+            camera: Camera {
+                eye,
+                target: Vec3::ZERO,
+                up: if eye.z.abs() < 0.01 { Vec3::Z } else { Vec3::Y },
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 40.0,
+            },
+            sun: DirectionalLight {
+                direction: Vec3::new(-0.25, -0.65, -0.7).normalize(),
+                color: [1.0, 0.98, 0.94],
+                intensity: 3.0,
+                casts_shadow: false,
+                shadow_bounds: None,
+                shadow_bias: None,
+            },
+            ..Frame::default()
+        };
+        wf.surface_shaders.insert(2, turbulent_water_shader());
+        let mat = TurbulentWaterParams {
+            normal_strength,
+            ..Default::default()
+        }
+        .apply_to_material(Material::matte(0.08, 0.20, 0.25, 0.08), 2)
+        .unwrap();
+        wf.instances.push(Instance::new(
+            1,
+            "water_plane",
+            Primitive::cube(2.5, 0.05, 2.5),
+            Vec3::new(0.0, -0.05, 0.0),
+            mat,
+        ));
+        wf
+    };
+    let w_t0 = renderer
+        .render(&build_water(0.0, 0.18, Vec3::new(0.0, 1.4, 2.6)))
+        .unwrap();
+    let w_t1 = renderer
+        .render(&build_water(1.5, 0.18, Vec3::new(0.0, 1.4, 2.6)))
+        .unwrap();
+    // Calm water looked at straight down (`n_dot_v == 1.0`) verifies P1-7 `pow` guard emits valid teal water (no NaN/black).
+    let w_top = renderer
+        .render(&build_water(0.0, 0.0, Vec3::new(0.0, 2.5, 0.0)))
+        .unwrap();
+    let top_center = px_rgb(&w_top, 80, 48);
+    assert!(
+        top_center[2] > top_center[0] && top_center[2] > 15,
+        "calm top-down water center pixel must render clean blue-teal (no pow NaN), got {top_center:?}"
+    );
+    let mut water_motion_px = 0u64;
+    for y in 24..80u32 {
+        for x in 24..136u32 {
+            let a = px_rgb(&w_t0, x, y);
+            let b = px_rgb(&w_t1, x, y);
+            let d = u64::from(a[0].abs_diff(b[0]))
+                + u64::from(a[1].abs_diff(b[1]))
+                + u64::from(a[2].abs_diff(b[2]));
+            if d > 8 {
+                water_motion_px += 1;
+            }
+        }
+    }
+    assert!(
+        water_motion_px > 400,
+        "turbulent_water_shader must visibly animate waves across elapsed_s (changed_px={water_motion_px})"
+    );
+
+    // 4. Non-vacuous pixel check for `brushed_metal_shader`: rotating `axis_angle_rad` 0 -> pi/2 shifts anisotropic streaks!
+    let build_metal = |axis_angle_rad: f32| -> Frame {
+        let mut mf = Frame {
+            elapsed_s: 0.0,
+            camera: Camera {
+                eye: Vec3::new(0.0, 1.3, 2.3),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 42.0,
+                near: 0.1,
+                far: 40.0,
+            },
+            sun: DirectionalLight {
+                direction: Vec3::new(-0.35, -0.45, -0.82).normalize(),
+                color: [1.0, 0.97, 0.92],
+                intensity: 3.5,
+                casts_shadow: false,
+                shadow_bounds: None,
+                shadow_bias: None,
+            },
+            ..Frame::default()
+        };
+        mf.surface_shaders.insert(3, brushed_metal_shader());
+        let mat = BrushedMetalParams {
+            grain_freq: 28.0,
+            grain_contrast: 0.22,
+            streak_normal_amp: 0.10,
+            axis_angle_rad,
+            ..Default::default()
+        }
+        .apply_to_material(Material::metal(0.82, 0.84, 0.88, 0.25), 3)
+        .unwrap();
+        mf.instances.push(Instance::new(
+            1,
+            "metal_plate",
+            Primitive::cube(2.0, 0.05, 2.0),
+            Vec3::new(0.0, -0.05, 0.0),
+            mat,
+        ));
+        mf
+    };
+    let m_a = renderer.render(&build_metal(0.0)).unwrap();
+    let m_b = renderer
+        .render(&build_metal(std::f32::consts::FRAC_PI_2))
+        .unwrap();
+    let mut metal_diff_px = 0u64;
+    let mut metal_luma_sum = 0.0_f64;
+    let mut metal_px = 0u64;
+    for y in 28..76u32 {
+        for x in 28..132u32 {
+            let a = px_rgb(&m_a, x, y);
+            let b = px_rgb(&m_b, x, y);
+            metal_luma_sum += luma_u8(a);
+            metal_px += 1;
+            let d = u64::from(a[0].abs_diff(b[0]))
+                + u64::from(a[1].abs_diff(b[1]))
+                + u64::from(a[2].abs_diff(b[2]));
+            if d > 8 {
+                metal_diff_px += 1;
+            }
+        }
+    }
+    assert!(
+        metal_luma_sum / (metal_px as f64) > 35.0,
+        "brushed_metal_shader plate must render lit metallic shading"
+    );
+    assert!(
+        metal_diff_px > 300,
+        "brushed_metal_shader must visibly shift streaks when axis_angle_rad rotates 90 deg (diff_px={metal_diff_px})"
+    );
 }
 
 /// #181 acceptance fixture: wet-stone floor under grazing light with planar reflections
-/// toggled OFF vs ON, verifying grazing puddle/stone contrast, visible reflection delta,
-/// and measured CPU render timing telemetry.
+/// toggled OFF vs ON and `puddle_coverage` 0.0 vs 0.55 isolated independently, verifying
+/// true puddle-vs-dry contrast (decoupled from beacon shadows), P1-5 zero-leakage at
+/// `puddle_coverage = 0.0`, visible reflection delta, and CPU render timing telemetry.
 #[test]
 fn wet_stone_grazing_light_and_planar_reflection_pass_delta() {
     let mut renderer = headless_renderer(160, 120);
     renderer.set_timing_enabled(true);
 
-    let build_frame = |enable_reflection: bool| -> Frame {
+    let build_frame = |enable_reflection: bool, puddle_coverage: f32| -> Frame {
         let mut f = Frame {
             elapsed_s: 0.75,
             camera: Camera {
@@ -220,7 +432,7 @@ fn wet_stone_grazing_light_and_planar_reflection_pass_delta() {
 
         f.surface_shaders.insert(10, wet_stone_shader());
         let mut wet_mat = WetStoneParams {
-            puddle_coverage: 0.55,
+            puddle_coverage,
             puddle_scale: 1.1,
             wet_roughness: 0.05,
             dry_roughness: 0.82,
@@ -254,9 +466,12 @@ fn wet_stone_grazing_light_and_planar_reflection_pass_delta() {
         f
     };
 
-    // Warm up once, then measure OFF vs ON.
-    let f_off = build_frame(false);
-    let f_on = build_frame(true);
+    // Warm up once, then measure OFF vs ON (at puddle_coverage = 0.55) and dry baseline (coverage = 0.0).
+    let f_off = build_frame(false, 0.55);
+    let f_on = build_frame(true, 0.55);
+    let f_dry_off = build_frame(false, 0.0);
+    let f_dry_on = build_frame(true, 0.0);
+
     let _ = renderer.render(&f_off).unwrap();
     let img_off = renderer.render(&f_off).unwrap();
     let timing_off = renderer
@@ -271,52 +486,71 @@ fn wet_stone_grazing_light_and_planar_reflection_pass_delta() {
         .expect("timing enabled ON")
         .clone();
 
+    let img_dry_off = renderer.render(&f_dry_off).unwrap();
+    let img_dry_on = renderer.render(&f_dry_on).unwrap();
+
     assert!(timing_off.cpu.total_wall_ms > 0.0);
     assert!(timing_on.cpu.total_wall_ms > 0.0);
 
     // Inspect the lower floor region (rows 72..114, cols 20..140):
-    // 1. Grazing contrast across wet puddles vs dry stone patches.
-    // 2. Reflection ON vs OFF produces a clear measurable pixel delta on the wet floor.
-    let mut min_luma = 255.0_f64;
-    let mut max_luma = 0.0_f64;
-    let mut diff_sum = 0u64;
-    let mut diff_px = 0u64;
+    // 1. Wet (0.55) vs Dry (0.0) with reflection OFF isolates true puddle darkening/specular contrast
+    //    independent of the beacon's shadow.
+    // 2. Reflection ON vs OFF produces a strong measurable pixel delta on wet puddles, and significantly
+    //    larger reflection lift than on 100% dry stone (`puddle_coverage = 0.0`, verifying P1-5).
+    let mut wet_vs_dry_px = 0u64;
+    let mut wet_vs_dry_sum = 0u64;
+    let mut refl_diff_sum = 0u64;
+    let mut refl_diff_px = 0u64;
+    let mut dry_refl_diff_sum = 0u64;
     let mut floor_px = 0u64;
     for y in 72..114u32 {
         for x in 20..140u32 {
-            let a = px_rgb(&img_off, x, y);
-            let b = px_rgb(&img_on, x, y);
-            let la = luma_u8(a);
-            if la < min_luma {
-                min_luma = la;
+            let w_off = px_rgb(&img_off, x, y);
+            let w_on = px_rgb(&img_on, x, y);
+            let d_off = px_rgb(&img_dry_off, x, y);
+            let d_on = px_rgb(&img_dry_on, x, y);
+
+            let wd = u64::from(w_off[0].abs_diff(d_off[0]))
+                + u64::from(w_off[1].abs_diff(d_off[1]))
+                + u64::from(w_off[2].abs_diff(d_off[2]));
+            wet_vs_dry_sum += wd;
+            if wd > 12 {
+                wet_vs_dry_px += 1;
             }
-            if la > max_luma {
-                max_luma = la;
+
+            let rd = u64::from(w_off[0].abs_diff(w_on[0]))
+                + u64::from(w_off[1].abs_diff(w_on[1]))
+                + u64::from(w_off[2].abs_diff(w_on[2]));
+            refl_diff_sum += rd;
+            if rd > 6 {
+                refl_diff_px += 1;
             }
-            let d = u64::from(a[0].abs_diff(b[0]))
-                + u64::from(a[1].abs_diff(b[1]))
-                + u64::from(a[2].abs_diff(b[2]));
-            diff_sum += d;
-            if d > 6 {
-                diff_px += 1;
-            }
+
+            dry_refl_diff_sum += u64::from(d_off[0].abs_diff(d_on[0]))
+                + u64::from(d_off[1].abs_diff(d_on[1]))
+                + u64::from(d_off[2].abs_diff(d_on[2]));
             floor_px += 1;
         }
     }
-    let grazing_contrast = max_luma - min_luma;
-    let mean_diff = (diff_sum as f64) / ((floor_px * 3) as f64);
+    let mean_wet_vs_dry = (wet_vs_dry_sum as f64) / ((floor_px * 3) as f64);
+    let mean_refl_diff = (refl_diff_sum as f64) / ((floor_px * 3) as f64);
+    let mean_dry_refl_diff = (dry_refl_diff_sum as f64) / ((floor_px * 3) as f64);
     assert!(
-        grazing_contrast > 30.0,
-        "wet-stone floor under grazing light must exhibit strong wet/dry contrast (got {grazing_contrast:.1})"
+        wet_vs_dry_px > 500 && mean_wet_vs_dry > 6.0,
+        "wet-stone (0.55) vs dry-stone (0.0) under identical grazing light must produce clear puddle contrast (px={wet_vs_dry_px}, mean={mean_wet_vs_dry:.2})"
     );
     assert!(
-        diff_px > 200 && mean_diff > 1.5,
-        "planar reflection ON vs OFF must visibly reflect into wet puddles (diff_px={diff_px}, mean_diff={mean_diff:.2})"
+        refl_diff_px > 200 && mean_refl_diff > 1.5,
+        "planar reflection ON vs OFF must visibly reflect into wet puddles (diff_px={refl_diff_px}, mean_diff={mean_refl_diff:.2})"
+    );
+    assert!(
+        mean_refl_diff > mean_dry_refl_diff * 2.0,
+        "wet puddles (mean_diff={mean_refl_diff:.2}) must reflect far stronger than 100% dry stone coverage=0.0 (mean_dry={mean_dry_refl_diff:.2})"
     );
 }
 
 /// #181 acceptance fixture: forge-glow hot core legibility under AgX tone mapping,
-/// HDR bloom, and a second planar-reflected view.
+/// HDR bloom, and a second planar-reflected view (with bloom and reflection isolated independently).
 #[test]
 fn forge_glow_hot_core_remains_legible_under_agx_bloom_and_planar_reflection() {
     let mut renderer = headless_renderer(160, 120);
@@ -407,7 +641,9 @@ fn forge_glow_hot_core_remains_legible_under_agx_bloom_and_planar_reflection() {
         f
     };
 
-    let img_no_fx = renderer.render(&build_frame(false, false)).unwrap();
+    // Isolate each pass independently: base (AgX only) -> bloom-only -> bloom + planar reflection.
+    let img_base = renderer.render(&build_frame(false, false)).unwrap();
+    let img_bloom_only = renderer.render(&build_frame(true, false)).unwrap();
     let img_full = renderer.render(&build_frame(true, true)).unwrap();
 
     // 1. Hot core vs mid-ember vs outer char crust legibility under AgX + bloom:
@@ -420,29 +656,29 @@ fn forge_glow_hot_core_remains_legible_under_agx_bloom_and_planar_reflection() {
         "forge core must stay legible under AgX+bloom (core={core_luma:.1}, mid={mid_luma:.1}, crust={crust_luma:.1})"
     );
 
-    // 2. Bloom halo lifts dark sky just above/beside the forge slab (`x=122, y=42`).
-    let halo_no_bloom = luma_u8(px_rgb(&img_no_fx, 122, 42));
-    let halo_bloom = luma_u8(px_rgb(&img_full, 122, 42));
+    // 2. Bloom pass alone lifts dark sky beside the forge slab (`x=122, y=42`).
+    let halo_no_bloom = luma_u8(px_rgb(&img_base, 122, 42));
+    let halo_bloom_only = luma_u8(px_rgb(&img_bloom_only, 122, 42));
     assert!(
-        halo_bloom > halo_no_bloom + 3.0,
-        "bloom must visibly lift halo pixels outside hot core (no_bloom={halo_no_bloom:.1}, bloom={halo_bloom:.1})"
+        halo_bloom_only > halo_no_bloom + 3.0,
+        "bloom alone must visibly lift halo pixels outside hot core (base={halo_no_bloom:.1}, bloom={halo_bloom_only:.1})"
     );
 
-    // 3. Planar reflection reflects the warm forge glow onto the dark floor below (`y=82..112, x=60..100`).
+    // 3. Planar reflection pass alone (comparing img_full vs img_bloom_only) reflects warm forge glow onto the dark floor!
     let mut refl_red_sum = 0u64;
-    let mut base_red_sum = 0u64;
+    let mut bloom_only_red_sum = 0u64;
     let mut count = 0u64;
     for y in 82..112u32 {
         for x in 60..100u32 {
             refl_red_sum += u64::from(px_rgb(&img_full, x, y)[0]);
-            base_red_sum += u64::from(px_rgb(&img_no_fx, x, y)[0]);
+            bloom_only_red_sum += u64::from(px_rgb(&img_bloom_only, x, y)[0]);
             count += 1;
         }
     }
     let mean_refl_red = (refl_red_sum as f64) / (count as f64);
-    let mean_base_red = (base_red_sum as f64) / (count as f64);
+    let mean_bloom_only_red = (bloom_only_red_sum as f64) / (count as f64);
     assert!(
-        mean_refl_red > mean_base_red + 15.0,
-        "planar reflection must clearly carry forge glow into floor (refl_r={mean_refl_red:.1}, base_r={mean_base_red:.1})"
+        mean_refl_red > mean_bloom_only_red + 15.0,
+        "planar reflection alone must clearly carry forge glow into floor (refl_r={mean_refl_red:.1}, bloom_only_r={mean_bloom_only_red:.1})"
     );
 }
