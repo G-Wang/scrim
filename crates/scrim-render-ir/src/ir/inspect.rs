@@ -14,7 +14,8 @@ impl Frame {
         PreparedFrame::prepare(self)?.to_inspect_json(width, height)
     }
 
-    pub(crate) fn inspect_projected(
+    #[doc(hidden)]
+    pub fn inspect_projected(
         &self,
         width: u32,
         height: u32,

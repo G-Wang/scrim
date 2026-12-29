@@ -76,7 +76,7 @@ a PR is merged.
   License. `envBRDFApprox` follows B. Karis, "Physically Based Shading on Mobile"
   (*SIGGRAPH Courses*, 2014).
 
-- **Schur-Complement KKT Active-Set 4-Influence Skin Weight Compressor (`compress_best_four`) & Quantile Capsule Fitting (`fit_capsule_from_samples`)** (`crates/scrim-render/src/mesh/skin.rs`, `crates/scrim-anim/src/retarget/fit.rs`):
+- **Schur-Complement KKT Active-Set 4-Influence Skin Weight Compressor (`compress_best_four`) & Quantile Capsule Fitting (`fit_capsule_from_samples`)** (`crates/scrim-render-ir/src/mesh/skin.rs`, `crates/scrim-anim/src/retarget/fit.rs`):
   Clean-room deterministic Rust ports adapted from `bestFour` and quantile capsule-fitting patterns
   in `gokayfem/conceptual-smooth-rigging`
   (<https://github.com/gokayfem/conceptual-smooth-rigging>), Copyright (c) 2026 Gökay Aydoğan,
@@ -140,7 +140,7 @@ a PR is merged.
   "Flexing Computational Muscle: Modeling and Simulation of Musculotendon Dynamics" (*ASME J.
   Biomech. Eng.*, 2013). Zero third-party code was copied.
 
-- **Dual Quaternion Skinning & Simplified Capsule Crease Implicit Skinning** (`crates/scrim-render/src/mesh/skin.rs`):
+- **Dual Quaternion Skinning & Simplified Capsule Crease Implicit Skinning** (`crates/scrim-render-ir/src/mesh/skin.rs`):
   Clean-room deterministic pure-`f64` Rust implementations of published skinning formulations:
   unit dual quaternion linear blending (DLB) with shortest-hemisphere antipodality alignment from
   L. Kavan, S. Collins, J. Žára, and C. O'Sullivan, "Geometric Skinning with Approximate Dual

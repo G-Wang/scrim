@@ -43,8 +43,11 @@ jobs:
         run: cargo run --locked --package xtask -- verify
       - name: Check bare WebAssembly tick and replay
         run: cargo run --locked --package xtask -- wasm-check
-      - name: Verify scrim-render optional feature combinations
+      - name: Verify scrim-render-ir and scrim-render optional feature combinations
         run: |
+          cargo clippy -p scrim-render-ir --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p scrim-render-ir --features test-support --all-targets --locked -- -D warnings
+          cargo test -p scrim-render-ir --features test-support --locked
           cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings
           cargo doc -p scrim-render --no-default-features --no-deps --locked
           cargo test -p scrim-render --no-default-features --locked

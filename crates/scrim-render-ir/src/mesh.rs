@@ -113,7 +113,8 @@ pub struct Aabb {
 impl Aabb {
     /// Use the same arithmetic for shadow validation and projection, including
     /// overflow in intermediate sums, differences or the squared length.
-    pub(crate) fn center_and_half_diagonal(self) -> Option<(Vec3, f32)> {
+    #[doc(hidden)]
+    pub fn center_and_half_diagonal(self) -> Option<(Vec3, f32)> {
         let center = (self.min + self.max) * 0.5;
         let half_diag = ((self.max - self.min) * 0.5).length();
         (center.is_finite() && half_diag.is_finite()).then_some((center, half_diag))
@@ -265,8 +266,9 @@ impl MeshData {
     }
 
     /// Raw GPU vertex + index buffer byte size (`vertices * size_of::<Vertex>() + indices * 4`).
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn raw_byte_size(&self) -> u64 {
+    pub fn raw_byte_size(&self) -> u64 {
         (self.vertices.len() as u64)
             .saturating_mul(std::mem::size_of::<Vertex>() as u64)
             .saturating_add(
@@ -276,7 +278,8 @@ impl MeshData {
 
     /// Computes a deterministic 128-bit content hash (two independent seeded FNV-1a streams)
     /// over raw vertex and index bytes plus element counts for GPU cache invalidation.
-    pub(crate) fn content_hash(&self) -> [u64; 2] {
+    #[doc(hidden)]
+    pub fn content_hash(&self) -> [u64; 2] {
         use scrim_math::hash::Fnv1a64;
 
         let v_bytes: &[u8] = bytemuck::cast_slice(&self.vertices);

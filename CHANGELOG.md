@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **CPU-Only `scrim-render-ir` Crate Extraction (`scrim-render-ir`, `scrim-render`, `scrim-gltf`, #179 Slice 1b):**
+  - Extracted pure-CPU, `#![forbid(unsafe_code)]`, `wasm32`-clean `crates/scrim-render-ir` (`ir`, `mesh`, `surface_shader` — zero `wgpu`, `pollster`, `png`, or `scrim` dependencies) with an opt-in `test-support` feature for per-instance `SkinInfluenceData::count_walks` instrumentation.
+  - Re-exported `ir`, `mesh`, `surface_shader`, and every public symbol identically from `scrim-render` for zero breaking API changes and zero determinism hash drift, switched Tier-3 `crates/scrim-gltf` (`render` feature) to depend directly on `scrim-render-ir`, and added CI `wasm32-unknown-unknown` and `--features test-support` checks.
 - **Read-Only Post-Tick Observer & Composable `DesktopRunner` (`scrim-platform`, closes #189):**
   - Added `LiveSession::step_frame_observing` and `LiveSession::step_with_timed_events_observing` invoking a caller-owned read-only `FnMut(&Sim)` callback once immediately after each successfully committed fixed tick (emitting nothing on zero-step frames, extra draws, clamped-away excess time, or failed ticks, with zero new dependencies and bit-exact `InputRecord`, snapshot, and `Sim::hash` parity across `30 / 40 / 45 / 60 / 120 / 144 Hz`).
   - Added composable `DesktopRunner::new(...).with_overlay(...).with_tick_observer(...).run()` under the `window` feature (preserving existing `run_desktop` and `run_desktop_with_overlay` entrypoints unchanged).

@@ -185,6 +185,18 @@ dependencies = [
  "png",
  "scrim-core",
  "scrim-math",
+ "scrim-render-ir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "scrim-render-ir"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bytemuck",
+ "scrim-core",
+ "scrim-math",
  "serde",
  "serde_json",
 ]

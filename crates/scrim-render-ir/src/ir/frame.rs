@@ -194,7 +194,7 @@ type CustomMeshHashes<'a> = BTreeMap<&'a str, std::sync::OnceLock<[u64; 2]>>;
 /// There is no cross-frame cache and no lookup by instance ID.
 ///
 /// ```
-/// use scrim_render::{Frame, PreparedFrame};
+/// use scrim_render_ir::{Frame, PreparedFrame};
 /// let frame = Frame::default();
 /// let prepared = PreparedFrame::prepare(&frame)?;
 /// let inspect = prepared.to_inspect_json(640, 360)?;
@@ -233,8 +233,8 @@ impl<'a> PreparedFrame<'a> {
     ///
     /// `bytes_hashed_now` is `0` for [`PreparedMesh`] entries (hashed once at construction)
     /// and for repeat lookups of raw `Frame::custom_meshes` on the same [`PreparedFrame`].
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    pub(crate) fn custom_mesh_hash(&self, name: &str) -> Option<([u64; 2], u64)> {
+    #[doc(hidden)]
+    pub fn custom_mesh_hash(&self, name: &str) -> Option<([u64; 2], u64)> {
         if let Some(pm) = self.frame.prepared_meshes.get(name) {
             return Some((pm.content_hash(), 0));
         }
@@ -253,13 +253,15 @@ impl<'a> PreparedFrame<'a> {
         self.instances_aabb(&self.frame.instances)
     }
 
-    pub(crate) fn instances_aabb(&self, instances: &[Instance]) -> Result<Aabb, Error> {
+    #[doc(hidden)]
+    pub fn instances_aabb(&self, instances: &[Instance]) -> Result<Aabb, Error> {
         Ok(self
             .bounds_for(instances, |_| true)?
             .unwrap_or_else(empty_scene_bounds))
     }
 
-    pub(crate) fn bounds_for(
+    #[doc(hidden)]
+    pub fn bounds_for(
         &self,
         instances: &[Instance],
         include: impl Fn(&Instance) -> bool,
@@ -270,7 +272,8 @@ impl<'a> PreparedFrame<'a> {
     }
 
     /// Accept an instance from the source frame or its ordered multiview subset.
-    pub(crate) fn instance_world_aabb(&self, index: usize, inst: &Instance) -> Result<Aabb, Error> {
+    #[doc(hidden)]
+    pub fn instance_world_aabb(&self, index: usize, inst: &Instance) -> Result<Aabb, Error> {
         let Primitive::Custom(name) = &inst.mesh else {
             return self.frame.instance_world_aabb(inst);
         };

@@ -23,7 +23,8 @@ impl Frame {
 
     /// Only for a validated source, validated camera and an ordered subset
     /// of the original instances. Preserve the entire asset registry in the hash.
-    pub(crate) fn ir_hash_with(&self, camera: &Camera, instances: &[Instance]) -> String {
+    #[doc(hidden)]
+    pub fn ir_hash_with(&self, camera: &Camera, instances: &[Instance]) -> String {
         let mut h = Fnv1a64::new();
         h.write_str("scrim-render-ir-v1");
         h.write_u64(self.tick);
