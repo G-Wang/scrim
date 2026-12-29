@@ -2477,6 +2477,50 @@ impl Primitive {
     }
 }
 
+/// Opt-in per-instance first-order (L1) world-space RGB directional diffuse irradiance.
+///
+/// Evaluated against the final perturbed unit world normal `n` (after normal mapping,
+/// micro-detail, contact shading, and any [`SurfaceShaderData`] hook) as:
+/// `max(vec3(dot(vec4(n, 1.0), r), dot(vec4(n, 1.0), g), dot(vec4(n, 1.0), b)), vec3(0.0))`
+/// (sanitized finite HDR), then multiplied by `albedo * kd_env` (and `kd_planar` on
+/// planar-reflective receivers), matching hemisphere `diffuse_ibl` in both main and
+/// planar-reflection passes without spending `surface_params` rows or breaking instancing.
+///
+/// Negative coefficients are valid (directional opposition and ringed L1 fits); non-finite
+/// values are rejected during validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffuseIrradianceL1 {
+    /// Linear `[nx, ny, nz, constant]` coefficients for red irradiance.
+    pub r: [f32; 4],
+    /// Linear `[nx, ny, nz, constant]` coefficients for green irradiance.
+    pub g: [f32; 4],
+    /// Linear `[nx, ny, nz, constant]` coefficients for blue irradiance.
+    pub b: [f32; 4],
+}
+
+impl DiffuseIrradianceL1 {
+    /// Constructs a first-order RGB irradiance triplet from linear `[nx, ny, nz, constant]` rows.
+    #[must_use]
+    pub const fn new(r: [f32; 4], g: [f32; 4], b: [f32; 4]) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Validates that every coefficient is finite (`NaN` / `Inf` rejected; negatives allowed).
+    pub fn validate(&self, ctx: &str) -> Result<(), Error> {
+        for (channel, row) in [("r", self.r), ("g", self.g), ("b", self.b)] {
+            for (lane, &v) in row.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(render_err(format!(
+                        "{ctx}.diffuse_irradiance.{channel}[{lane}] = {v} must be finite"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One renderable 3D instance in a [`Frame`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
@@ -2496,6 +2540,9 @@ pub struct Instance {
     /// Optional key into [`Frame::skin_palettes`] for GPU linear blend skinning of a custom mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin_palette: Option<u64>,
+    /// Optional per-instance first-order (L1) world-space RGB directional diffuse irradiance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse_irradiance: Option<DiffuseIrradianceL1>,
 }
 
 impl Instance {
@@ -2517,6 +2564,7 @@ impl Instance {
             material,
             cast_shadow: true,
             skin_palette: None,
+            diffuse_irradiance: None,
         }
     }
 
@@ -2542,6 +2590,13 @@ impl Instance {
     #[must_use]
     pub const fn with_skin_palette(mut self, key: u64) -> Self {
         self.skin_palette = Some(key);
+        self
+    }
+
+    /// Builder helper to attach per-instance first-order (L1) RGB directional diffuse irradiance.
+    #[must_use]
+    pub const fn with_diffuse_irradiance(mut self, irradiance: DiffuseIrradianceL1) -> Self {
+        self.diffuse_irradiance = Some(irradiance);
         self
     }
 
@@ -2602,6 +2657,9 @@ impl Instance {
             }
         }
         self.material.validate(&ctx)?;
+        if let Some(irradiance) = self.diffuse_irradiance {
+            irradiance.validate(&ctx)?;
+        }
         Ok(())
     }
 
@@ -5211,6 +5269,19 @@ impl Frame {
                 h.write_f32(m.lightmap_intensity);
             }
         }
+
+        // Gated Issue #165 per-instance L1 diffuse irradiance block (preserves all 30 prior golden digests when unused).
+        if instances.iter().any(|i| i.diffuse_irradiance.is_some()) {
+            h.write_str("scrim-render-ir-instance-diffuse-l1-v1");
+            for inst in instances {
+                h.write_bool(inst.diffuse_irradiance.is_some());
+                if let Some(irr) = inst.diffuse_irradiance {
+                    hash_f32_slice(&mut h, &irr.r);
+                    hash_f32_slice(&mut h, &irr.g);
+                    hash_f32_slice(&mut h, &irr.b);
+                }
+            }
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -5248,6 +5319,9 @@ impl Frame {
                 let mut m = serde_json::Map::new();
                 m.insert("id".into(), json!(p.id));
                 m.insert("skin_palette".into(), json!(inst.skin_palette));
+                if let Some(irr) = inst.diffuse_irradiance {
+                    m.insert("diffuse_irradiance".into(), json!(irr));
+                }
                 m.insert(
                     "base_color_texture".into(),
                     json!(inst.material.base_color_texture),

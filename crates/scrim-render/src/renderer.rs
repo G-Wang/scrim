@@ -212,6 +212,9 @@ pub struct FrameRenderingTelemetry {
     /// Number of distinct active baked diffuse lightmap textures referenced by instances in this frame.
     #[serde(default)]
     pub lightmaps: usize,
+    /// Number of instances supplying opt-in per-instance L1 directional diffuse irradiance.
+    #[serde(default)]
+    pub diffuse_irradiance_instances: usize,
 }
 
 /// Per-view draw and instance counts recorded for the most recent completed render.
@@ -500,8 +503,11 @@ struct InstanceGpu {
     surface_params: [[f32; 4]; 4],
     lightmap_uv_transform: [f32; 4],
     lightmap_params: [f32; 4],
+    diffuse_irradiance_r: [f32; 4],
+    diffuse_irradiance_g: [f32; 4],
+    diffuse_irradiance_b: [f32; 4],
 }
-const _: () = assert!(size_of::<InstanceGpu>() == 384);
+const _: () = assert!(size_of::<InstanceGpu>() == 432);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -2068,6 +2074,9 @@ impl Renderer {
                     0.0,
                     0.0,
                 ],
+                diffuse_irradiance_r: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.r),
+                diffuse_irradiance_g: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.g),
+                diffuse_irradiance_b: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.b),
             });
             draw_items.push(DrawItem {
                 idx: idx as u32,
@@ -4720,9 +4729,16 @@ fn compute_frame_rendering_telemetry(
         area_lights: area_light::active_area_light_count(&frame.area_lights),
         surface_shaders: active_surface_shaders.len(),
         lightmaps: active_lightmaps.len(),
+        diffuse_irradiance_instances: frame
+            .instances
+            .iter()
+            .filter(|inst| inst.diffuse_irradiance.is_some())
+            .count(),
     }
 }
 
+#[cfg(test)]
+mod diffuse_irradiance_tests;
 #[cfg(test)]
 mod lightmap_tests;
 #[cfg(test)]

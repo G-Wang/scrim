@@ -41,6 +41,9 @@ struct InstanceGpu {
     surface_params: array<vec4<f32>, 4>,
     lightmap_uv_transform: vec4<f32>, // xy = scale, zw = offset
     lightmap_params: vec4<f32>,       // x = effective_intensity (0 if none), y = has_lm_uv1 (0/1), zw = 0
+    diffuse_irradiance_r: vec4<f32>,  // linear L1 [nx, ny, nz, c] red irradiance
+    diffuse_irradiance_g: vec4<f32>,  // linear L1 [nx, ny, nz, c] green irradiance
+    diffuse_irradiance_b: vec4<f32>,  // linear L1 [nx, ny, nz, c] blue irradiance
 }
 
 @group(0) @binding(0)
@@ -1388,7 +1391,20 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let lm_rgb = sanitize_hdr(textureSampleLevel(lightmap_tex, lightmap_sampler, lm_uv, 0.0).rgb);
         lightmap_diffuse = lm_rgb * albedo * kd_env * inst.lightmap_params.x;
     }
-    let total_diffuse_ibl = diffuse_ibl + lightmap_diffuse;
+
+    // Opt-in per-instance L1 directional diffuse irradiance (Issue #165): evaluated on the
+    // final perturbed unit world normal `n` (post normal-map, micro-detail, contact shading,
+    // and SurfaceShader) using exact PBR diffuse/AO semantics in both main and reflection passes.
+    let l1_n = vec4<f32>(n, 1.0);
+    let l1_rgb = sanitize_hdr(max(
+        vec3<f32>(
+            dot(l1_n, inst.diffuse_irradiance_r),
+            dot(l1_n, inst.diffuse_irradiance_g),
+            dot(l1_n, inst.diffuse_irradiance_b),
+        ),
+        vec3<f32>(0.0),
+    ));
+    let total_diffuse_ibl = diffuse_ibl + lightmap_diffuse + l1_rgb * albedo * kd_env;
 
     let refl_dir = reflect(-v, n);
     let env_raw = mix(refl_dir, n, roughness * roughness);
