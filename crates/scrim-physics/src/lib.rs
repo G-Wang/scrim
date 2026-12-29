@@ -31,8 +31,9 @@
 //!   contacts) / Capsule (exact exterior & interior box depth) / flat-ended
 //!   Cylinder ([`Collider::cylinder`] aligned along local `+Y`, pairing with
 //!   [`AngularBody::solid_cylinder_y`] at unit `Transform::scale == Vec3::ONE`)
-//!   pairs plus cancellation-safe analytic ray intersections ([`ray_cylinder`],
-//!   [`raycast_shape`]).
+//!   pairs, cancellation-safe analytic ray intersections ([`ray_cylinder`],
+//!   [`raycast_shape`]), and exact continuous moving-capsule-vs-sphere TOI
+//!   queries ([`sweep_capsule_sphere`]).
 //! - **Deterministic solver ([`solver`]):** Sorted X-axis Sweep-and-Prune
 //!   broadphase, substepped Projected Gauss–Seidel (Sequential Impulse) rigid
 //!   body solver with restitution and Coulomb friction, and a swept
@@ -175,6 +176,7 @@ pub mod geometry;
 pub mod query;
 pub mod soft_tissue;
 pub mod solver;
+mod sweep;
 pub mod trace;
 pub mod types;
 
@@ -183,10 +185,11 @@ pub use cylinder::{
     collide_cylinder_cylinder, collide_sphere_cylinder, ray_cylinder,
 };
 pub use geometry::{
-    Aabb3, ContactManifold, WorldShape, closest_point_on_segment, closest_points_segment_segment,
-    collide_box_box, collide_capsule_box, collide_capsule_capsule, collide_capsule_sphere,
-    collide_shape_floor, collide_shapes, collide_sphere_box, collide_sphere_sphere, ray_box,
-    ray_capsule, ray_sphere, raycast_shape,
+    Aabb3, CapsuleSphereSweepHit, ContactManifold, SWEEP_TANGENT_TOLERANCE, WorldShape,
+    closest_point_on_segment, closest_points_segment_segment, collide_box_box, collide_capsule_box,
+    collide_capsule_capsule, collide_capsule_sphere, collide_shape_floor, collide_shapes,
+    collide_sphere_box, collide_sphere_sphere, ray_box, ray_capsule, ray_sphere, raycast_shape,
+    sweep_capsule_sphere,
 };
 pub use query::{RaycastHit, overlap_aabb, overlap_sphere, raycast_world};
 pub use soft_tissue::{

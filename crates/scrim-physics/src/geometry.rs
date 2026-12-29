@@ -9,6 +9,8 @@ use crate::types::{Collider, ShapeKind};
 use scrim_core::glam::{Quat, Vec3};
 use scrim_math::{dmath, spatial};
 
+pub use crate::sweep::{CapsuleSphereSweepHit, SWEEP_TANGENT_TOLERANCE, sweep_capsule_sphere};
+
 /// Axis-aligned 3D bounding box (`min <= max` component-wise).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb3 {

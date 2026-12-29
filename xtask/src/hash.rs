@@ -593,6 +593,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_reflection_probe_hash".to_string(),
         case_m8_render_ir_reflection_probe_hash(),
     );
+    cases.insert(
+        "m8::physics_sweep_capsule_sphere_hash".to_string(),
+        case_m8_physics_sweep_capsule_sphere_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -8049,6 +8053,169 @@ fn case_m8_render_ir_reflection_probe_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises Issue #208 continuous moving-capsule-vs-sphere TOI queries across
+/// fast tunneling passes, offset misses, initial overlaps, zero-length and
+/// collapsing segments, tip-only rotating sweeps, exact & rotated tangents,
+/// invalid inputs, and 128 seeded 3D twisting sweeps.
+fn case_m8_physics_sweep_capsule_sphere_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_math::{rng::Rng, spatial};
+    use scrim_physics::geometry::{CapsuleSphereSweepHit, sweep_capsule_sphere};
+
+    let mut h = Fnv1a64::new();
+    let write_opt_hit = |h: &mut Fnv1a64, hit: Option<CapsuleSphereSweepHit>| match hit {
+        Some(hit) => {
+            h.write_u8(1);
+            h.write_f32(hit.t);
+            h.write_f32(hit.u);
+            h.write_vec3(hit.point);
+            h.write_vec3(hit.segment_point);
+            h.write_vec3(hit.normal);
+            h.write_f32(hit.depth);
+        }
+        None => h.write_u8(0),
+    };
+
+    // 1. Issue #208 fast tunneling pass (t=0.42, u=0.5) & 31 mm miss.
+    let pass = sweep_capsule_sphere(
+        Vec3::new(-0.45, 0.0, -0.5),
+        Vec3::new(-0.45, 0.0, 0.5),
+        Vec3::new(0.55, 0.0, -0.5),
+        Vec3::new(0.55, 0.0, 0.5),
+        0.01,
+        Vec3::ZERO,
+        0.02,
+    )
+    .expect("issue 208 fast pass hit");
+    assert!((pass.t - 0.42).abs() < 1e-6 && (pass.u - 0.5).abs() < 1e-6);
+    write_opt_hit(&mut h, Some(pass));
+
+    let miss = sweep_capsule_sphere(
+        Vec3::new(-0.45, 0.031, -0.5),
+        Vec3::new(-0.45, 0.031, 0.5),
+        Vec3::new(0.55, 0.031, -0.5),
+        Vec3::new(0.55, 0.031, 0.5),
+        0.01,
+        Vec3::ZERO,
+        0.02,
+    );
+    assert!(miss.is_none());
+    write_opt_hit(&mut h, miss);
+
+    // 2. Initial overlap, zero-length tool, mid-sweep collapse, tip-only rotating sweep.
+    let overlap = sweep_capsule_sphere(
+        Vec3::new(0.01, 0.0, -0.5),
+        Vec3::new(0.01, 0.0, 0.5),
+        Vec3::new(1.01, 0.0, -0.5),
+        Vec3::new(1.01, 0.0, 0.5),
+        0.01,
+        Vec3::ZERO,
+        0.02,
+    )
+    .expect("initial overlap");
+    assert_eq!(overlap.t, 0.0);
+    assert!(overlap.depth > 0.0);
+    write_opt_hit(&mut h, Some(overlap));
+
+    let zero_len = sweep_capsule_sphere(
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        0.1,
+        Vec3::ZERO,
+        0.3,
+    )
+    .expect("zero-length tool");
+    assert_eq!(zero_len.u, 0.0);
+    write_opt_hit(&mut h, Some(zero_len));
+
+    let collapse_miss = sweep_capsule_sphere(
+        Vec3::new(10.0, -1.0, 0.0),
+        Vec3::new(10.0, 1.0, 0.0),
+        Vec3::new(10.0, 1.0, 0.0),
+        Vec3::new(10.0, -1.0, 0.0),
+        0.05,
+        Vec3::ZERO,
+        0.05,
+    );
+    assert!(collapse_miss.is_none());
+    write_opt_hit(&mut h, collapse_miss);
+
+    let tip_rot = sweep_capsule_sphere(
+        Vec3::ZERO,
+        Vec3::new(1.0, -1.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(1.0, 1.0, 0.0),
+        0.02,
+        Vec3::new(0.8, 0.0, 0.0),
+        0.03,
+    )
+    .expect("tip-only rotating sweep");
+    write_opt_hit(&mut h, Some(tip_rot));
+
+    // 3. Axis-aligned and 45-degree rotated grazing tangents + invalid rejection.
+    let q = spatial::quat_from_rotation_z(std::f32::consts::FRAC_PI_4);
+    let rot = |v: Vec3| spatial::quat_rotate_vec3(q, v);
+    let tan_rot = sweep_capsule_sphere(
+        rot(Vec3::new(-0.5, 0.03, -0.5)),
+        rot(Vec3::new(-0.5, 0.03, 0.5)),
+        rot(Vec3::new(0.5, 0.03, -0.5)),
+        rot(Vec3::new(0.5, 0.03, 0.5)),
+        0.01,
+        Vec3::ZERO,
+        0.02,
+    )
+    .expect("rotated tangent");
+    assert_eq!(tan_rot.depth, 0.0);
+    write_opt_hit(&mut h, Some(tan_rot));
+
+    assert!(
+        sweep_capsule_sphere(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::ZERO,
+            Vec3::X,
+            -0.1,
+            Vec3::ZERO,
+            0.1
+        )
+        .is_none()
+    );
+
+    // 4. 128 seeded 3D twisting sweeps (non-vacuous hit & miss counts).
+    let mut rng = Rng::stream(0x5357_4545_5032_3038, "m8-sweep-capsule-sphere");
+    let mut hits = 0u32;
+    let mut misses = 0u32;
+    for _ in 0..128 {
+        let rv = |rng: &mut Rng, lo: f32, hi: f32| {
+            Vec3::new(rng.range(lo, hi), rng.range(lo, hi), rng.range(lo, hi))
+        };
+        let a0 = rv(&mut rng, -1.2, 1.2);
+        let b0 = rv(&mut rng, -1.2, 1.2);
+        let a1 = rv(&mut rng, -1.2, 1.2);
+        let b1 = rv(&mut rng, -1.2, 1.2);
+        let cap_r = rng.range(0.01, 0.15);
+        let center = rv(&mut rng, -0.4, 0.4);
+        let sphere_r = rng.range(0.01, 0.15);
+        let hit = sweep_capsule_sphere(a0, b0, a1, b1, cap_r, center, sphere_r);
+        if hit.is_some() {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+        write_opt_hit(&mut h, hit);
+    }
+    assert!(
+        hits >= 15 && misses >= 30,
+        "unexpected hit/miss split: {hits}/{misses}"
+    );
+    h.write_u32(hits);
+    h.write_u32(misses);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8394,7 +8561,11 @@ mod tests {
             report.cases.get("m8::render_ir_reflection_probe_hash"),
             Some(&0xd913_ca4f_bb4b_c450)
         );
-        assert_eq!(report.aggregate_hash, 0xaa2f_3d62_1e00_781e);
+        assert_eq!(
+            report.cases.get("m8::physics_sweep_capsule_sphere_hash"),
+            Some(&0xcb25_ed7d_0745_d4a8)
+        );
+        assert_eq!(report.aggregate_hash, 0x51cc_9737_95c1_2a1c);
     }
 
     #[test]
