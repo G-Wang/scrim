@@ -73,6 +73,7 @@ struct PointShadowLight {
 
 struct PointShadowUniforms {
     atlas_params: vec4<f32>,     // x = active_count (0..=4), y = 1 / atlas_w, z = 1 / atlas_h, w = normal_bias_world
+    slot_table: vec4<u32>,       // x = 32-bit shadow mask, y = 2-bit slots [0..16), z = 2-bit slots [16..32), w = 0
     lights: array<PointShadowLight, 4>,
 }
 
@@ -1660,9 +1661,10 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         sss_curvature,
     ) * shadow;
 
-    // Local point lights (+ optional cube-atlas shadows when active_count > 0)
+    // Local point lights (+ O(1) bitmask/slot cube-atlas shadows when active_count > 0)
     let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 32.0));
     let ps_count = u32(clamp(point_shadows.atlas_params.x + 0.5, 0.0, 4.0));
+    let ps_mask = select(0u, point_shadows.slot_table.x, ps_count > 0u);
     for (var i: u32 = 0u; i < pl_count; i = i + 1u) {
         let pl = frame.point_lights[i];
         if pl.color_intensity.w <= 0.0 {
@@ -1679,19 +1681,17 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let window = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
             let atten = (window * window) / max(dist_sq + 0.25, 0.25);
             var pl_shadow = 1.0;
-            if ps_count > 0u {
-                for (var s: u32 = 0u; s < ps_count; s = s + 1u) {
-                    let target_idx = u32(point_shadows.lights[s].params.x + 0.5);
-                    if target_idx == i {
-                        pl_shadow = sample_point_shadow_pcf(
-                            s,
-                            in.world_pos,
-                            geo_n,
-                            pl.pos_range.xyz,
-                            dist,
-                        );
-                        break;
-                    }
+            if (ps_mask & (1u << i)) != 0u {
+                let slot_word = select(point_shadows.slot_table.y, point_shadows.slot_table.z, i >= 16u);
+                let slot = (slot_word >> ((i & 15u) * 2u)) & 3u;
+                if slot < ps_count {
+                    pl_shadow = sample_point_shadow_pcf(
+                        slot,
+                        in.world_pos,
+                        geo_n,
+                        pl.pos_range.xyz,
+                        dist,
+                    );
                 }
             }
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten * pl_shadow;

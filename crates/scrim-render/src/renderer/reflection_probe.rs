@@ -516,7 +516,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.point_shadow_uniform_buf,
                 0,
-                bytemuck::cast_slice(&[0.0f32; 4]),
+                bytemuck::cast_slice(&point_shadow::ZERO_HEADER_WORDS),
             );
             self.point_shadow_active_last_frame = false;
         }

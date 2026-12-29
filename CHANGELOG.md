@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **`O(1)` Point-Light Shadow Slot Lookup in Main Pass (`scrim-render`, closes #223):**
+  - Replaced the per-point-light `0..ps_count` UBO table scan over `point_shadows.lights[s].params.x` in `crates/scrim-render/src/shader.wgsl` with a direct 16-byte `PointShadowUniformsGpu::slot_table: [u32; 4]` (`x` = 32-bit shadow presence bitmask loaded once into a uniform scalar register before the point-light loop; `y` / `z` = packed 2-bit atlas slot indices for lights `0..16` and `16..32`; `PointShadowUniformsGpu` `1,680 -> 1,696 B`, `+0` bindings/samplers/passes, zero IR or golden hash changes), so unshadowed fill lights skip shadow-table UBO reads entirely on both Metal and Vulkan.
+  - Updated `passes.rs` and `reflection_probe.rs` to zero the full 32-byte `atlas_params + slot_table` header (`point_shadow::ZERO_HEADER_WORDS`) when transitioning back to zero shadowed point lights, added a WGSL-vs-Rust `PointShadowUniforms` size guard in `renderer/tests.rs`, and verified with unit and live Lavapipe GPU tests in `renderer/point_shadow_tests.rs` covering 24-fill + 4-distant-shadow parity, sparse/relocated/reversed indices spanning `[0, 15, 16, 31]`, Pass 0r planar mirrors, reflection probe bakes, and `4 -> 0` header resets.
+
 ### Added
 - **Opt-In World-Space Directional Sun Light Filter / Cookie (`scrim-render-ir`, `scrim-render`, `xtask`, closes #222):**
   - Added typed `DirectionalLightFilter` (`texture: u64`, `center`, `u_axis`, `v_axis`, `one_sided: bool` default `true`, `deny_unknown_fields`), `DirectionalLightFilterProjection` (`u_row`, `v_row`, `t_row`, `eval_uv_t`, `sample_uv`), `MIN_LIGHT_FILTER_AREA`, `MIN_LIGHT_FILTER_COS`, and `DirectionalLight::{light_filter, with_light_filter}` in CPU-only `scrim-render-ir` (re-exported identically from `scrim-render`), validating aperture finiteness/span/area/non-collinearity and counting the referenced `Srgb`/`Linear` texture against `MAX_FRAME_TEXTURES` / `MAX_FRAME_TEXTURE_BYTES` while gating `scrim-render-ir-sun-light-filter-v1` in `Frame::ir_hash()` and conditionally emitting `to_inspect_json()["sun"]["light_filter"]` so default `None` frames remain bit-identical across all 43 prior golden hashes.
