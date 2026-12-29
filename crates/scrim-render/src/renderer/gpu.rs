@@ -534,7 +534,7 @@ pub(super) fn build_frame_uniforms(
 }
 
 #[inline]
-pub(super) fn f32_bits(v: f32) -> u32 {
+fn f32_bits(v: f32) -> u32 {
     if v == 0.0 {
         0.0_f32.to_bits()
     } else {

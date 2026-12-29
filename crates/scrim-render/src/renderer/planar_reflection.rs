@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::ir::PlanarReflectionConfig;
-use crate::mesh::Aabb;
-use scrim_core::glam::Vec4;
+use crate::mesh::{Aabb, Vertex};
+use scrim_core::glam::{Mat4, Vec3, Vec4};
 
 /// Per-view mirrored camera uniforms and culling data for one planar reflection pass.
 pub(super) struct MirroredCameraPlan {
