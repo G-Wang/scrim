@@ -1436,3 +1436,531 @@ fn surface_shader_persistent_catalog_compiles_only_referenced_and_reports_teleme
     assert_eq!(tel_missing.surface_shaders, 2);
     assert_eq!(tel_missing.surface_shaders_registered, 2);
 }
+
+#[test]
+fn zero_coverage_blended_early_exit_preserves_all_passes_and_edge_cases() {
+    use crate::ir::{PointLight, TransmissionConfig};
+
+    let mut renderer = headless_renderer(160, 90);
+    assert!(
+        renderer.hdr_supported(),
+        "Lavapipe must support HDR for #229 coverage tests"
+    );
+
+    // 1. HDR + 2 LTC area lights + directional shadows + point shadow + inline fog + planar
+    // reflection: 0, 1, and 3 stacked zero-coverage blended cards (even with huge emissive)
+    // must match bit-for-bit across both SurfaceShader cards and stock zero-alpha textures.
+    let mut base = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.0, 3.2, 4.2),
+            target: Vec3::new(0.0, 0.3, 0.0),
+            up: Vec3::Y,
+            fov_y_deg: 40.0,
+            near: 0.1,
+            far: 40.0,
+        },
+        environment: Environment {
+            sky_top: [0.06, 0.09, 0.16],
+            sky_horizon: [0.12, 0.14, 0.18],
+            ground_color: [0.04, 0.04, 0.05],
+            ambient_intensity: 0.35,
+            fog_color: [0.22, 0.25, 0.30],
+            fog_density: 0.06,
+            transparent_background: false,
+        },
+        sun: DirectionalLight {
+            direction: Vec3::new(-0.35, -0.8, -0.45).normalize(),
+            color: [1.0, 0.96, 0.88],
+            intensity: 2.2,
+            casts_shadow: true,
+            ..DirectionalLight::default()
+        },
+        point_lights: vec![PointLight {
+            position: Vec3::new(1.5, 2.2, 1.5),
+            color: [0.9, 0.7, 0.5],
+            intensity: 4.0,
+            range: 10.0,
+            casts_shadow: true,
+        }],
+        area_lights: vec![
+            AreaLight::new(Vec3::new(-1.5, 2.0, -1.8), [1.0, 1.2], [1.0, 0.9, 0.8], 1.4),
+            AreaLight::new(Vec3::new(1.5, 2.0, -1.8), [1.0, 1.2], [0.8, 0.9, 1.0], 1.4),
+        ],
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 0.9,
+                intensity: 0.35,
+                mip_levels: 3,
+                ..BloomConfig::default()
+            },
+            ..PostFxConfig::default()
+        },
+        planar_reflection: Some(PlanarReflectionConfig {
+            plane_y: 0.0,
+            resolution_scale: 0.5,
+            clip_bias: 0.01,
+            distortion_scale: 0.0,
+            filter_mips: 0,
+        }),
+        ..Frame::default()
+    };
+    let mut floor_mat = Material::matte_srgb(0.32, 0.34, 0.38, 0.25);
+    floor_mat.reflection_strength = 0.45;
+    base.instances.push(Instance::new(
+        1,
+        "reflective_floor",
+        Primitive::plane(8.0, 8.0),
+        Vec3::ZERO,
+        floor_mat,
+    ));
+    base.instances.push(Instance::new(
+        2,
+        "shadow_pillar",
+        Primitive::cube(0.4, 0.9, 0.4),
+        Vec3::new(-0.8, 0.9, -0.4),
+        Material::matte_srgb(0.65, 0.35, 0.25, 0.5),
+    ));
+    let zero_shader = SurfaceShaderData::new(
+        "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+            var o = surface_output_from_input(i); \
+            o.albedo = vec3<f32>(1.0, 0.0, 1.0); \
+            o.emissive = vec3<f32>(500.0, 20.0, 500.0); \
+            o.alpha = i.params[0].x; \
+            return o; \
+        }",
+    )
+    .unwrap();
+    base.surface_shaders.insert(1, zero_shader);
+    base.textures.insert(
+        10,
+        TextureData::from_rgba_srgb(2, 2, [255u8, 0, 255, 0].repeat(4)).unwrap(),
+    );
+
+    let ref_inline_fog = renderer.render(&base).unwrap();
+
+    // Stack 1 and 3 full-screen zero-coverage SurfaceShader blended cards (also cast into Pass 0r reflection).
+    let mut blended_zero_mat = Material::matte_srgb(0.2, 0.2, 0.2, 0.5)
+        .with_surface_shader(1, [[0.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+    blended_zero_mat.albedo[3] = 0.7;
+    for layers in [1u64, 3] {
+        let mut f = base.clone();
+        for j in 0..layers {
+            f.instances.push(
+                Instance::new(
+                    10 + j,
+                    format!("clear_hook_{j}"),
+                    Primitive::plane(8.0, 8.0),
+                    Vec3::Y * (0.25 + j as f32 * 0.15),
+                    blended_zero_mat,
+                )
+                .with_cast_shadow(false),
+            );
+        }
+        let img = renderer.render(&f).unwrap();
+        assert_eq!(
+            img.rgba(),
+            ref_inline_fog.rgba(),
+            "{layers} zero-coverage SurfaceShader blended layers must match 0-layer reference bit-for-bit"
+        );
+    }
+    // Non-vacuous control: raising the same card's hook alpha from 0.0 to 0.85 must visibly alter pixels.
+    {
+        let mut visible_card = base.clone();
+        let mut vis_mat = Material::matte_srgb(0.2, 0.2, 0.2, 0.5)
+            .with_surface_shader(1, [[0.85, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        vis_mat.albedo[3] = 0.7;
+        visible_card.instances.push(
+            Instance::new(
+                19,
+                "visible_hook_control",
+                Primitive::plane(8.0, 8.0),
+                Vec3::Y * 0.25,
+                vis_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let vis_img = renderer.render(&visible_card).unwrap();
+        let diff = ref_inline_fog.diff(&vis_img).unwrap();
+        assert!(
+            diff.diff_fraction > 0.25,
+            "control card must cover >25% of frame when alpha > 0 (got {:.4})",
+            diff.diff_fraction
+        );
+    }
+
+    // Stock zero-alpha base_color_texture blended card (no SurfaceShader) with huge emissive must also match bit-for-bit.
+    {
+        let mut stock_clear = base.clone();
+        let mut tex_mat = Material::emissive(1.0, 0.1, 0.9, 500.0).with_base_color_texture(
+            10,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        );
+        tex_mat.albedo[3] = 0.8;
+        stock_clear.instances.push(
+            Instance::new(
+                20,
+                "clear_stock_tex",
+                Primitive::plane(8.0, 8.0),
+                Vec3::Y * 0.5,
+                tex_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let img = renderer.render(&stock_clear).unwrap();
+        assert_eq!(
+            img.rgba(),
+            ref_inline_fog.rgba(),
+            "stock zero-alpha textured blended card must match 0-layer reference bit-for-bit"
+        );
+    }
+
+    // HDR post-pass depth_fog preserves depth buffer identically under zero-coverage blended cards.
+    {
+        let mut df_ref_frame = base.clone();
+        df_ref_frame.post_fx.depth_fog = true;
+        let df_ref = renderer.render(&df_ref_frame).unwrap();
+        let mut df_layered = df_ref_frame.clone();
+        df_layered.instances.push(
+            Instance::new(
+                21,
+                "clear_depth_fog",
+                Primitive::plane(8.0, 8.0),
+                Vec3::Y * 0.4,
+                blended_zero_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let df_img = renderer.render(&df_layered).unwrap();
+        assert_eq!(
+            df_img.rgba(),
+            df_ref.rgba(),
+            "HDR depth_fog must match bit-for-bit with zero-coverage blended layers"
+        );
+    }
+
+    // 2. SDR transparent_background (TransparentTranslucent blend mode): zero-coverage blended card
+    // over both empty transparent sky and an opaque sphere preserves exact RGB and alpha.
+    {
+        let mut tbg = flat_scene_frame();
+        tbg.environment.transparent_background = true;
+        tbg.surface_shaders.insert(
+            1,
+            SurfaceShaderData::new(
+                "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+                    var o = surface_output_from_input(i); \
+                    o.albedo = vec3<f32>(0.9, 0.1, 0.1); \
+                    o.alpha = 0.0; \
+                    return o; \
+                }",
+            )
+            .unwrap(),
+        );
+        tbg.instances.push(Instance::new(
+            1,
+            "center_sphere",
+            Primitive::sphere(0.6),
+            Vec3::ZERO,
+            Material::matte(0.2, 0.7, 0.3, 0.4),
+        ));
+        let tbg_ref = renderer.render(&tbg).unwrap();
+        assert_eq!(px_rgba(&tbg_ref, 4, 4), [0, 0, 0, 0]);
+        assert_eq!(px_rgba(&tbg_ref, 80, 45)[3], 255);
+
+        let mut tbg_clear = tbg.clone();
+        let mut card_mat =
+            Material::matte(0.9, 0.1, 0.1, 0.5).with_surface_shader(1, [[0.0; 4]; 4]);
+        card_mat.albedo[3] = 0.5;
+        tbg_clear.instances.push(
+            Instance::new(
+                2,
+                "clear_billboard",
+                Primitive::billboard(4.0, 4.0),
+                Vec3::new(0.0, 0.0, 1.5),
+                card_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let tbg_img = renderer.render(&tbg_clear).unwrap();
+        assert_eq!(
+            tbg_img.rgba(),
+            tbg_ref.rgba(),
+            "transparent_background RGB and alpha must match bit-for-bit under zero-coverage blended card"
+        );
+        // Non-vacuous control: switching the billboard shader to alpha=0.6 visibly alters corner sky alpha.
+        tbg_clear.surface_shaders.insert(
+            1,
+            SurfaceShaderData::new(
+                "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+                    var o = surface_output_from_input(i); \
+                    o.albedo = vec3<f32>(0.9, 0.1, 0.1); \
+                    o.alpha = 0.6; \
+                    return o; \
+                }",
+            )
+            .unwrap(),
+        );
+        let tbg_vis = renderer.render(&tbg_clear).unwrap();
+        assert!(
+            px_rgba(&tbg_vis, 4, 4)[3] > 100,
+            "control billboard with alpha=0.6 must cover transparent sky corner, got {:?}",
+            px_rgba(&tbg_vis, 4, 4)
+        );
+    }
+
+    // 3. Nonzero near-transparent pixels must NEVER be dropped (strict exact zero `alpha <= 0.0`):
+    //    (a) tiny alpha = 0.002 with strong HDR emissive = 2000 produces strong red lift;
+    //    (b) faint alpha = 0.04 lit card produces measurable brightening over dark backdrop.
+    {
+        let mut faint = flat_scene_frame();
+        faint.post_fx.hdr_pipeline = true;
+        faint.camera.eye = Vec3::new(0.0, 0.0, 3.0);
+        faint.area_lights.push(AreaLight::new(
+            Vec3::new(0.0, 0.0, 2.5),
+            [2.0, 2.0],
+            [1.0, 1.0, 1.0],
+            3.0,
+        ));
+        faint.instances.push(Instance::new(
+            1,
+            "dark_bg",
+            Primitive::cube(4.0, 4.0, 0.1),
+            Vec3::new(0.0, 0.0, -1.0),
+            Material::matte(0.02, 0.02, 0.02, 0.9),
+        ));
+        let bg_only = renderer.render(&faint).unwrap();
+        let bg_px = px_rgba(&bg_only, 80, 45);
+
+        faint.surface_shaders.insert(
+            2,
+            SurfaceShaderData::new(
+                "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+                    var o = surface_output_from_input(i); \
+                    o.albedo = vec3<f32>(1.0, 1.0, 1.0); \
+                    o.emissive = vec3<f32>(i.params[0].y, 0.0, 0.0); \
+                    o.alpha = i.params[0].x; \
+                    return o; \
+                }",
+            )
+            .unwrap(),
+        );
+        // (a) alpha = 0.002, emissive.r = 2000.0 -> effective linear red ~4.0 before tonemap.
+        let mut micro_alpha_mat = Material::matte(1.0, 1.0, 1.0, 0.5)
+            .with_surface_shader(2, [[0.002, 2000.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        micro_alpha_mat.albedo[3] = 0.5;
+        let mut faint_emissive = faint.clone();
+        faint_emissive.instances.push(
+            Instance::new(
+                2,
+                "micro_alpha_glow",
+                Primitive::cube(2.0, 2.0, 0.05),
+                Vec3::ZERO,
+                micro_alpha_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let glow_img = renderer.render(&faint_emissive).unwrap();
+        let glow_px = px_rgba(&glow_img, 80, 45);
+        assert!(
+            glow_px[0] > bg_px[0].saturating_add(100),
+            "tiny nonzero alpha=0.002 with HDR emissive must remain visible (bg={bg_px:?}, glow={glow_px:?})"
+        );
+
+        // (b) alpha = 0.04 lit by LTC area light (zero emissive) must measurably brighten background.
+        let mut lit_faint_mat = Material::matte(1.0, 1.0, 1.0, 0.5)
+            .with_surface_shader(2, [[0.04, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        lit_faint_mat.albedo[3] = 0.5;
+        let mut faint_lit = faint.clone();
+        faint_lit.instances.push(
+            Instance::new(
+                3,
+                "faint_lit_haze",
+                Primitive::cube(2.0, 2.0, 0.05),
+                Vec3::ZERO,
+                lit_faint_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let lit_img = renderer.render(&faint_lit).unwrap();
+        let lit_px = px_rgba(&lit_img, 80, 45);
+        assert!(
+            lit_px[0] > bg_px[0].saturating_add(8)
+                && lit_px[1] > bg_px[1].saturating_add(8)
+                && lit_px[2] > bg_px[2].saturating_add(8),
+            "faint nonzero alpha=0.04 lit by LTC panels must remain visible (bg={bg_px:?}, lit={lit_px:?})"
+        );
+    }
+
+    // 4. Varying-opacity card using `fwidth(in.uv)` derivatives: left margin alpha==0 matches
+    // background bit-for-bit, center ramp is intermediate, right side is bright orange.
+    {
+        let mut vary = flat_scene_frame();
+        vary.post_fx.hdr_pipeline = true;
+        vary.camera.eye = Vec3::new(0.0, 0.0, 3.0);
+        vary.instances.push(Instance::new(
+            1,
+            "bg_plate",
+            Primitive::cube(4.0, 4.0, 0.1),
+            Vec3::new(0.0, 0.0, -0.5),
+            Material::matte(0.08, 0.10, 0.20, 0.8),
+        ));
+        let vary_bg = renderer.render(&vary).unwrap();
+
+        vary.surface_shaders.insert(
+            3,
+            SurfaceShaderData::new(
+                "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+                    var o = surface_output_from_input(i); \
+                    let fw = max(fwidth(i.uv.x), 1e-4); \
+                    let ramp = smoothstep(0.35 - fw, 0.65 + fw, i.uv.x); \
+                    o.albedo = vec3<f32>(0.95, 0.45, 0.08); \
+                    o.emissive = vec3<f32>(1.2, 0.4, 0.05); \
+                    o.alpha = select(ramp * 0.85, 0.0, i.uv.x < 0.30); \
+                    return o; \
+                }",
+            )
+            .unwrap(),
+        );
+        let mut vary_mat =
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(3, [[0.0; 4]; 4]);
+        vary_mat.albedo[3] = 0.7;
+        vary.instances.push(
+            Instance::new(
+                2,
+                "varying_card",
+                Primitive::cube(1.8, 1.0, 0.02),
+                Vec3::ZERO,
+                vary_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let vary_img = renderer.render(&vary).unwrap();
+
+        // Left clear region matches background bit-for-bit; center is ramped; right is bright orange.
+        let left_bg = px_rgba(&vary_bg, 40, 45);
+        let left_card = px_rgba(&vary_img, 40, 45);
+        let mid_card = px_rgba(&vary_img, 80, 45);
+        let right_card = px_rgba(&vary_img, 120, 45);
+        assert_eq!(
+            left_card, left_bg,
+            "zero-coverage margin of varying-opacity fwidth card must match background bit-for-bit"
+        );
+        assert!(
+            right_card[0] > left_bg[0].saturating_add(100),
+            "opaque-side of varying card must be bright orange (bg={left_bg:?}, right={right_card:?})"
+        );
+        assert!(
+            mid_card[0] > left_bg[0].saturating_add(15) && mid_card[0] < right_card[0],
+            "mid ramp must lie strictly between clear margin and bright edge (left={left_card:?}, mid={mid_card:?}, right={right_card:?})"
+        );
+    }
+
+    // 5. Opaque, alpha_cutoff: Some(0.0), and transmission surfaces are NOT short-circuited.
+    {
+        let mut guard = flat_scene_frame();
+        guard.camera.eye = Vec3::new(0.0, 0.0, 3.5);
+        guard.surface_shaders.insert(
+            4,
+            SurfaceShaderData::new(
+                "fn eval_surface(i: SurfaceInput) -> SurfaceOutput { \
+                    var o = surface_output_from_input(i); \
+                    o.albedo = i.params[0].xyz; \
+                    o.alpha = 0.0; \
+                    return o; \
+                }",
+            )
+            .unwrap(),
+        );
+        // Opaque material (albedo.a == 1.0, no alpha_cutoff): shader returning alpha=0 still renders solid green.
+        let opaque_mat = Material::matte(0.5, 0.5, 0.5, 0.5)
+            .with_surface_shader(4, [[0.1, 0.95, 0.1, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        // alpha_cutoff == Some(0.0): alpha=0 is NOT < 0.0, so must NOT discard -> renders solid cyan.
+        let cutout0_mat = Material::matte(0.5, 0.5, 0.5, 0.5)
+            .with_alpha_cutoff(0.0)
+            .with_surface_shader(4, [[0.1, 0.9, 0.95, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        guard.instances.push(Instance::new(
+            1,
+            "opaque_zero_alpha",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::new(-0.9, 0.0, 0.0),
+            opaque_mat,
+        ));
+        guard.instances.push(Instance::new(
+            2,
+            "cutout0_zero_alpha",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::new(0.9, 0.0, 0.0),
+            cutout0_mat,
+        ));
+        let guard_img = renderer.render(&guard).unwrap();
+        let left_g = px_rgba(&guard_img, 54, 45);
+        let right_c = px_rgba(&guard_img, 106, 45);
+        assert!(
+            left_g[1] > left_g[0] + 60 && left_g[1] > left_g[2] + 60,
+            "opaque draw with hook alpha=0 must stay solid green, got {left_g:?}"
+        );
+        assert!(
+            right_c[1] > right_c[0] + 50 && right_c[2] > right_c[0] + 50,
+            "alpha_cutoff=Some(0.0) draw with hook alpha=0 must not discard, got {right_c:?}"
+        );
+
+        // Transmissive material (transmission.factor > 0) stays on the transmissive path (never gated by early exit).
+        let mut trans = flat_scene_frame();
+        trans.post_fx.hdr_pipeline = true;
+        trans.camera.eye = Vec3::new(0.0, 0.0, 3.0);
+        trans.instances.push(Instance::new(
+            1,
+            "red_backdrop",
+            Primitive::cube(3.0, 3.0, 0.1),
+            Vec3::new(0.0, 0.0, -1.0),
+            Material::emissive(0.9, 0.1, 0.1, 1.5),
+        ));
+        let trans_bg = renderer.render(&trans).unwrap();
+        let bg_center = px_rgba(&trans_bg, 80, 45);
+
+        let mut glass_mat = Material::matte(0.9, 0.9, 0.9, 0.1).with_transmission(
+            TransmissionConfig::new(0.95, 1.5, 0.25).with_attenuation_color([0.1, 0.95, 0.95]),
+        );
+        glass_mat.albedo[3] = 0.04;
+        let mut trans_faint = trans.clone();
+        trans_faint.instances.push(
+            Instance::new(
+                2,
+                "faint_glass",
+                Primitive::cube(1.2, 1.2, 0.05),
+                Vec3::ZERO,
+                glass_mat,
+            )
+            .with_cast_shadow(false),
+        );
+        let trans_img = renderer.render(&trans_faint).unwrap();
+        let center_t = px_rgba(&trans_img, 80, 45);
+        assert!(
+            center_t[0] + 40 < bg_center[0],
+            "cyan-attenuating transmissive glass at alpha=0.04 must attenuate red backdrop (bg={bg_center:?}, glass={center_t:?})"
+        );
+
+        // Transmissive glass at alpha=0.0 leaves backdrop unchanged via existing transmission feathering.
+        let mut trans_zero = trans.clone();
+        let mut zero_glass = glass_mat;
+        zero_glass.albedo[3] = 0.0;
+        trans_zero.instances.push(
+            Instance::new(
+                3,
+                "zero_alpha_glass",
+                Primitive::cube(1.2, 1.2, 0.05),
+                Vec3::ZERO,
+                zero_glass,
+            )
+            .with_cast_shadow(false),
+        );
+        let zero_glass_img = renderer.render(&trans_zero).unwrap();
+        assert_eq!(
+            zero_glass_img.rgba(),
+            trans_bg.rgba(),
+            "transmissive surface at alpha=0.0 must preserve backdrop bit-for-bit"
+        );
+    }
+}
