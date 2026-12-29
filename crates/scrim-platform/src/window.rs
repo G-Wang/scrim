@@ -5,8 +5,8 @@
 //! `wgpu::Instance::create_surface(Arc<Window>)`.
 
 use crate::session::{
-    LiveSession, MAX_SURFACE_DIMENSION, MIN_SHADOW_SIZE, PlatformConfig, PlatformEvent,
-    PlatformKey, PlatformMouseButton,
+    ExtractContext, LiveSession, MAX_SURFACE_DIMENSION, MIN_SHADOW_SIZE, PlatformConfig,
+    PlatformEvent, PlatformKey, PlatformMouseButton,
 };
 use scrim_core::{Bindings, Error, InputRecord, Sim};
 use scrim_render::{
@@ -666,18 +666,21 @@ fn request_compatible_adapter(
 fn drive_redraw_step<F, T>(
     session: &mut LiveSession,
     dt_s: f64,
+    resumed_from_hidden: &mut bool,
     on_tick: &mut T,
     extract: &mut F,
 ) -> Result<Option<Frame>, Error>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error>,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error>,
     T: FnMut(&Sim),
 {
-    session.step_frame_observing(dt_s, on_tick)?;
+    let ticks = session.step_frame_observing(dt_s, on_tick)?;
     if !session.should_render() {
         return Ok(None);
     }
-    extract(session.sim()).map(Some)
+    let extra_drop = std::mem::take(resumed_from_hidden);
+    let ctx = session.extract_context_with_drop(ticks, extra_drop);
+    extract(&ctx).map(Some)
 }
 
 struct DesktopApp<F, O, T> {
@@ -690,12 +693,13 @@ struct DesktopApp<F, O, T> {
     last_frame: Instant,
     last_cursor: Option<(f64, f64)>,
     retry_at: Option<Instant>,
+    resumed_from_hidden: bool,
     error: Option<Error>,
 }
 
 impl<F, O, T> DesktopApp<F, O, T>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
     T: FnMut(&Sim) + 'static,
 {
@@ -715,7 +719,7 @@ where
 
 impl<F, O, T> ApplicationHandler for DesktopApp<F, O, T>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
     T: FnMut(&Sim) + 'static,
 {
@@ -739,7 +743,10 @@ where
                 );
                 self.last_frame = Instant::now();
                 self.retry_at = None;
-                self.session.clock_mut().reset_accumulator();
+                self.resumed_from_hidden = false;
+                if self.session.clock().accumulator_s() > 0.0 {
+                    self.session.clock_mut().reset_accumulator();
+                }
                 if self.session.should_render() {
                     gpu.window.request_redraw();
                 }
@@ -780,6 +787,7 @@ where
                         self.last_frame = Instant::now();
                         self.retry_at = None;
                         self.session.clock_mut().reset_accumulator();
+                        self.resumed_from_hidden = true;
                         gpu.window.request_redraw();
                     }
                 }
@@ -794,14 +802,17 @@ where
                 self.last_cursor = None;
             }
             WindowEvent::Occluded(occluded) => {
+                let was_occluded = self.session.occluded();
                 self.dispatch(event_loop, PlatformEvent::Occluded(occluded));
-                if !occluded {
+                if was_occluded
+                    && !occluded
+                    && let Some(gpu) = &self.gpu
+                {
                     self.last_frame = Instant::now();
                     self.retry_at = None;
                     self.session.clock_mut().reset_accumulator();
-                    if let Some(gpu) = &self.gpu
-                        && self.session.should_render()
-                    {
+                    self.resumed_from_hidden = true;
+                    if self.session.should_render() {
                         gpu.window.request_redraw();
                     }
                 }
@@ -865,6 +876,7 @@ where
                 let frame = match drive_redraw_step(
                     &mut self.session,
                     dt_s,
+                    &mut self.resumed_from_hidden,
                     &mut self.on_tick,
                     &mut self.extract,
                 ) {
@@ -934,6 +946,8 @@ fn noop_overlay(_: &OverlayContext<'_>) -> Result<(), Error> {
 
 fn noop_tick_observer(_: &Sim) {}
 
+type BoxedContextExtractor = Box<dyn FnMut(&ExtractContext<'_>) -> Result<Frame, Error>>;
+
 fn run_desktop_inner<F, O, T>(
     sim: Sim,
     bindings: Bindings,
@@ -943,7 +957,7 @@ fn run_desktop_inner<F, O, T>(
     on_tick: T,
 ) -> Result<InputRecord, Error>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
     T: FnMut(&Sim) + 'static,
 {
@@ -961,6 +975,7 @@ where
         last_frame: Instant::now(),
         last_cursor: None,
         retry_at: None,
+        resumed_from_hidden: false,
         error: None,
     };
     event_loop
@@ -974,14 +989,20 @@ where
 }
 
 /// Composable builder for an interactive desktop window session with optional
-/// post-tonemap presentation overlays ([`Self::with_overlay`]) and read-only
-/// post-tick observers ([`Self::with_tick_observer`]).
+/// context-aware presentation extraction ([`Self::with_context`]), post-tonemap
+/// presentation overlays ([`Self::with_overlay`]), and read-only post-tick
+/// observers ([`Self::with_tick_observer`]).
 ///
-/// Use [`DesktopRunner`] when combining hooks (such as HUD overlay blitting plus
-/// per-tick audio/telemetry/haptics observation) without duplicating the window
-/// event loop or adding audio/UI crate dependencies to `scrim-platform`.
+/// Use [`DesktopRunner`] when combining hooks (such as sub-tick pose interpolation,
+/// HUD overlay blitting, and per-tick audio/telemetry/haptics observation) without
+/// duplicating the window event loop or adding audio/UI crate dependencies to
+/// `scrim-platform`.
 #[must_use = "call `.run()` to launch the desktop window"]
-pub struct DesktopRunner<F, O = fn(&OverlayContext<'_>) -> Result<(), Error>, T = fn(&Sim)> {
+pub struct DesktopRunner<
+    F = BoxedContextExtractor,
+    O = fn(&OverlayContext<'_>) -> Result<(), Error>,
+    T = fn(&Sim),
+> {
     sim: Sim,
     bindings: Bindings,
     cfg: PlatformConfig,
@@ -990,12 +1011,36 @@ pub struct DesktopRunner<F, O = fn(&OverlayContext<'_>) -> Result<(), Error>, T 
     on_tick: T,
 }
 
+impl DesktopRunner {
+    /// Creates a new desktop runner using a `&Sim`-only frame extractor with
+    /// default no-op overlay and tick observer.
+    pub fn new<F>(sim: Sim, bindings: Bindings, cfg: PlatformConfig, mut extract: F) -> Self
+    where
+        F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    {
+        Self {
+            sim,
+            bindings,
+            cfg,
+            extract: Box::new(move |ctx: &ExtractContext<'_>| extract(ctx.sim())),
+            overlay: noop_overlay,
+            on_tick: noop_tick_observer,
+        }
+    }
+}
+
 impl<F> DesktopRunner<F>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
 {
-    /// Creates a new desktop runner with default no-op overlay and tick observer.
-    pub fn new(sim: Sim, bindings: Bindings, cfg: PlatformConfig, extract: F) -> Self {
+    /// Creates a new desktop runner whose frame extractor receives a read-only
+    /// [`ExtractContext`] (including the clamped fixed-step presentation fraction
+    /// `alpha`, committed tick count, pause state, and time-drop discontinuity flag).
+    ///
+    /// Interpolation, previous/current pose caching, and impact/cut snapping remain
+    /// strictly caller-owned; existing `&Sim` extractors via [`Self::new`],
+    /// [`run_desktop`], and [`run_desktop_with_overlay`] remain source-compatible.
+    pub fn with_context(sim: Sim, bindings: Bindings, cfg: PlatformConfig, extract: F) -> Self {
         Self {
             sim,
             bindings,
@@ -1009,7 +1054,7 @@ where
 
 impl<F, O, T> DesktopRunner<F, O, T>
 where
-    F: FnMut(&Sim) -> Result<Frame, Error> + 'static,
+    F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
     T: FnMut(&Sim) + 'static,
 {
@@ -2215,15 +2260,21 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
         let mut observed = Vec::new();
         let mut extracted_ticks = Vec::new();
+        let mut resumed_from_hidden = false;
 
         // 1) Catchup frame (1/30s = 2 ticks at 60 Hz): observer sees [1, 2], extractor sees [2].
         let f1 = drive_redraw_step(
             &mut session,
             1.0 / 30.0,
+            &mut resumed_from_hidden,
             &mut |s: &Sim| observed.push(s.tick()),
-            &mut |s: &Sim| {
-                extracted_ticks.push(s.tick());
-                Frame::from_sim(s)
+            &mut |ctx: &ExtractContext<'_>| {
+                assert_eq!(ctx.ticks_committed(), 2);
+                assert!(!ctx.time_dropped());
+                assert!(!ctx.paused());
+                assert_eq!(ctx.alpha(), 0.0);
+                extracted_ticks.push(ctx.sim().tick());
+                Frame::from_sim(ctx.sim())
             },
         )
         .unwrap();
@@ -2231,15 +2282,21 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         assert_eq!(observed, vec![1, 2]);
         assert_eq!(extracted_ticks, vec![2]);
 
-        // 2) Extra redraw (0.0s) and sub-tick delta (0.002s): redraws frame at tick 2, ZERO new tick observations.
+        // 2) Extra redraw (0.0s) and sub-tick delta (0.002s): redraws frame at tick 2, ZERO new tick observations,
+        //    with distinct presentation fractions on the same committed tick.
+        let mut same_tick_alphas = Vec::new();
         for dt in [0.0, 0.002] {
             let f = drive_redraw_step(
                 &mut session,
                 dt,
+                &mut resumed_from_hidden,
                 &mut |s: &Sim| observed.push(s.tick()),
-                &mut |s: &Sim| {
-                    extracted_ticks.push(s.tick());
-                    Frame::from_sim(s)
+                &mut |ctx: &ExtractContext<'_>| {
+                    assert_eq!(ctx.ticks_committed(), 0);
+                    assert!(!ctx.time_dropped());
+                    same_tick_alphas.push(ctx.alpha());
+                    extracted_ticks.push(ctx.sim().tick());
+                    Frame::from_sim(ctx.sim())
                 },
             )
             .unwrap();
@@ -2247,15 +2304,22 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         }
         assert_eq!(observed, vec![1, 2]);
         assert_eq!(extracted_ticks, vec![2, 2, 2]);
+        assert_eq!(same_tick_alphas[0], 0.0);
+        assert!((same_tick_alphas[1] - 0.12).abs() < 1e-9);
 
-        // 3) Clamped-away stall (10.0s -> max_substeps=4): only committed ticks [3, 4, 5, 6] observed.
+        // 3) Clamped-away stall (10.0s -> max_substeps=4): only committed ticks [3, 4, 5, 6] observed,
+        //    and time_dropped is flagged with alpha shed to 0.0.
         let f_stall = drive_redraw_step(
             &mut session,
             10.0,
+            &mut resumed_from_hidden,
             &mut |s: &Sim| observed.push(s.tick()),
-            &mut |s: &Sim| {
-                extracted_ticks.push(s.tick());
-                Frame::from_sim(s)
+            &mut |ctx: &ExtractContext<'_>| {
+                assert_eq!(ctx.ticks_committed(), 4);
+                assert!(ctx.time_dropped());
+                assert_eq!(ctx.alpha(), 0.0);
+                extracted_ticks.push(ctx.sim().tick());
+                Frame::from_sim(ctx.sim())
             },
         )
         .unwrap();
@@ -2263,7 +2327,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         assert_eq!(observed, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(extracted_ticks, vec![2, 2, 2, 6]);
 
-        // 4) Minimized (0x0) suppresses extract while still honoring per-tick stepping cleanly.
+        // 4) Minimized (0x0) suppresses extract while still honoring per-tick stepping cleanly
+        //    and preserving `resumed_from_hidden` until the first rendered redraw.
+        resumed_from_hidden = true;
         session
             .handle_event(PlatformEvent::Resized {
                 width: 0,
@@ -2273,16 +2339,55 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         let f_min = drive_redraw_step(
             &mut session,
             1.0 / 60.0,
+            &mut resumed_from_hidden,
             &mut |s: &Sim| observed.push(s.tick()),
-            &mut |s: &Sim| {
-                extracted_ticks.push(s.tick());
-                Frame::from_sim(s)
+            &mut |ctx: &ExtractContext<'_>| {
+                extracted_ticks.push(ctx.sim().tick());
+                Frame::from_sim(ctx.sim())
             },
         )
         .unwrap();
         assert!(f_min.is_none());
+        assert!(
+            resumed_from_hidden,
+            "unrendered redraw must not consume resume flag"
+        );
         assert_eq!(observed, vec![1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(extracted_ticks, vec![2, 2, 2, 6]);
+
+        // Restoring non-zero size delivers `time_dropped == true` once and clears the flag.
+        session
+            .handle_event(PlatformEvent::Resized {
+                width: 640,
+                height: 360,
+            })
+            .unwrap();
+        let f_restored = drive_redraw_step(
+            &mut session,
+            0.0,
+            &mut resumed_from_hidden,
+            &mut |s: &Sim| observed.push(s.tick()),
+            &mut |ctx: &ExtractContext<'_>| {
+                assert!(ctx.time_dropped());
+                assert_eq!(ctx.ticks_committed(), 0);
+                Frame::from_sim(ctx.sim())
+            },
+        )
+        .unwrap();
+        assert!(f_restored.is_some());
+        assert!(!resumed_from_hidden);
+        let f_after_restore = drive_redraw_step(
+            &mut session,
+            0.0,
+            &mut resumed_from_hidden,
+            &mut |s: &Sim| observed.push(s.tick()),
+            &mut |ctx: &ExtractContext<'_>| {
+                assert!(!ctx.time_dropped());
+                Frame::from_sim(ctx.sim())
+            },
+        )
+        .unwrap();
+        assert!(f_after_restore.is_some());
 
         // 5) Failed tick returns Err, never reports the failed tick, and skips extract.
         fn fail_tick_2(ctx: &mut Ctx<'_>) -> Result<(), Error> {
@@ -2305,13 +2410,15 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         .unwrap();
         let mut fail_obs = Vec::new();
         let mut fail_ext = 0usize;
+        let mut fail_resumed = false;
         let err = drive_redraw_step(
             &mut fail_session,
             3.0 / 60.0,
+            &mut fail_resumed,
             &mut |s: &Sim| fail_obs.push(s.tick()),
-            &mut |s: &Sim| {
+            &mut |ctx: &ExtractContext<'_>| {
                 fail_ext += 1;
-                Frame::from_sim(s)
+                Frame::from_sim(ctx.sim())
             },
         )
         .unwrap_err();
@@ -2319,8 +2426,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         assert_eq!(fail_obs, vec![1]);
         assert_eq!(fail_ext, 0);
 
-        // 6) Verify DesktopRunner composes capturing FnMut overlays and tick observers in either
-        //    builder order and supports replacing hooks cleanly without a display server.
+        // 6) Verify DesktopRunner composes capturing FnMut overlays, tick observers, and
+        //    opt-in ExtractContext extractors in either builder order without a display server.
         let mut obs_log = Vec::<u64>::new();
         let mut ov_log = Vec::<u32>::new();
         let r1 = DesktopRunner::new(
@@ -2342,13 +2449,152 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         let r2 = DesktopRunner::new(
             app.build(&Config::default()).unwrap(),
             Bindings::default(),
-            cfg,
+            cfg.clone(),
             Frame::from_sim,
         )
         .with_overlay(|_ctx: &OverlayContext<'_>| Ok(()))
         .with_tick_observer(move |s: &Sim| {
             obs_log2.push(s.tick());
         });
-        drop((r1, r2));
+        let mut alpha_log = Vec::<f64>::new();
+        let mut obs_log3 = Vec::<u64>::new();
+        let r3 = DesktopRunner::with_context(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            move |ctx: &ExtractContext<'_>| {
+                alpha_log.push(ctx.alpha());
+                Frame::from_sim(ctx.sim())
+            },
+        )
+        .with_tick_observer(move |s: &Sim| {
+            obs_log3.push(s.tick());
+        })
+        .with_overlay(|_ctx: &OverlayContext<'_>| Ok(()));
+        let r4 = DesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            |sim| {
+                let _ = sim.tick();
+                Frame::from_sim(sim)
+            },
+        );
+        let r5 = DesktopRunner::with_context(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg,
+            |ctx| {
+                let _ = ctx.alpha();
+                Frame::from_sim(ctx.sim())
+            },
+        );
+        drop((r1, r2, r3, r4, r5));
+    }
+
+    #[test]
+    fn redraw_step_pause_policy_and_identical_ir_hash_at_same_alpha() {
+        use scrim_core::{App, Config};
+        use scrim_math::glam::Vec3;
+        use scrim_render::{Instance, Material, Primitive};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let cfg = PlatformConfig::default();
+        let mut session = LiveSession::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            &cfg,
+        )
+        .unwrap();
+        let mut resumed = false;
+
+        let build_interpolated_frame = |ctx: &ExtractContext<'_>| -> Result<Frame, Error> {
+            let mut frame = Frame::from_sim(ctx.sim())?;
+            let x = (ctx.sim().tick() as f32) + (ctx.alpha() as f32);
+            frame.instances.push(Instance::new(
+                1,
+                "blade",
+                Primitive::Sphere {
+                    radius: 0.25,
+                    rings: 8,
+                    segments: 12,
+                },
+                Vec3::new(x, 1.0, 0.0),
+                Material::default(),
+            ));
+            Ok(frame)
+        };
+
+        // Advance 1 tick + half-tick remainder: alpha = 0.5.
+        let f_a = drive_redraw_step(
+            &mut session,
+            1.5 / 60.0,
+            &mut resumed,
+            &mut |_| {},
+            &mut |ctx| {
+                assert!((ctx.alpha() - 0.5).abs() < 1e-12);
+                assert!(!ctx.paused());
+                build_interpolated_frame(ctx)
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Repeated render-only draw (dt = 0.0) at the exact same fraction reproduces bit-exact IR!
+        let f_a_repeat =
+            drive_redraw_step(&mut session, 0.0, &mut resumed, &mut |_| {}, &mut |ctx| {
+                assert!((ctx.alpha() - 0.5).abs() < 1e-12);
+                assert_eq!(ctx.ticks_committed(), 0);
+                build_interpolated_frame(ctx)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_a.ir_hash().unwrap(), f_a_repeat.ir_hash().unwrap());
+
+        // Another sub-tick draw (dt = 0.25 / 60.0) at the SAME tick produces a distinct IR hash!
+        let f_b = drive_redraw_step(
+            &mut session,
+            0.25 / 60.0,
+            &mut resumed,
+            &mut |_| {},
+            &mut |ctx| {
+                assert!((ctx.alpha() - 0.75).abs() < 1e-12);
+                assert_eq!(ctx.ticks_committed(), 0);
+                build_interpolated_frame(ctx)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(f_a.ir_hash().unwrap(), f_b.ir_hash().unwrap());
+
+        // Pause (`Time::paused = true`): alpha pins to 1.0 across draws with zero oscillation.
+        session
+            .sim_mut()
+            .world
+            .try_resource_mut::<scrim_core::Time>()
+            .unwrap()
+            .paused = true;
+        let f_p1 = drive_redraw_step(
+            &mut session,
+            0.2 / 60.0,
+            &mut resumed,
+            &mut |_| {},
+            &mut |ctx| {
+                assert!(ctx.paused());
+                assert_eq!(ctx.alpha(), 1.0);
+                build_interpolated_frame(ctx)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let f_p2 = drive_redraw_step(&mut session, 0.0, &mut resumed, &mut |_| {}, &mut |ctx| {
+            assert!(ctx.paused());
+            assert_eq!(ctx.alpha(), 1.0);
+            build_interpolated_frame(ctx)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(f_p1.ir_hash().unwrap(), f_p2.ir_hash().unwrap());
     }
 }
