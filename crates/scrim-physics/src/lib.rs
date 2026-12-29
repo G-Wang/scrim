@@ -34,7 +34,7 @@
 //!   pairs, cancellation-safe analytic ray intersections ([`ray_cylinder`],
 //!   [`raycast_shape`]), and exact continuous moving-capsule-vs-sphere TOI
 //!   queries ([`sweep_capsule_sphere`]).
-//! - **Deterministic solver ([`solver`]):** Sorted X-axis Sweep-and-Prune
+//! - **Deterministic solver ([`solver`]):** Sorted X/Z sweep-and-prune
 //!   broadphase, substepped Projected Gauss–Seidel (Sequential Impulse) rigid
 //!   body solver with restitution and Coulomb friction, and a swept
 //!   [`CharacterController`] with collide-and-slide, slope limits, curb/stair

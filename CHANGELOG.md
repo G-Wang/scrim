@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Experiment [#220](https://github.com/G-Wang/scrim/issues/220)** · Let the physics broadphase sweep on Z for large batches that overlap on X and are sparse on Z. Both paths retain canonical pair order. See the [optional Lean model and local measurements](proofs/README.md).
+
 ### Added
 - **Opt-In `scrim-ui` Overlay & Offscreen Recording Bridge (`crates/scrim-platform`, Phase 2, closes #166):**
   - Added opt-in `ui` feature (`dep:scrim-ui`, `dep:scrim-render`, `dep:wgpu`, zero `winit`) in standalone `crates/scrim-platform`, keeping `default = []` 100% display-free and `window`-only builds completely free of `scrim-ui`, while re-exporting `scrim_ui`, `wgpu`, and `required_limits` under the appropriate features.

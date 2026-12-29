@@ -13,6 +13,8 @@
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
+> **Experimental branch** · [Lean proof and timings for collision sweep order](proofs/README.md). Lean is optional.
+
 ## Showcase
 
 **Dexterity** · Watch the thumb return the coin beneath the fingers. The two views show the same roll. The pen pass uses the same five-finger rig.

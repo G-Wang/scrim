@@ -24,36 +24,107 @@ use scrim_core::{Ctx, Entity, Error, Transform};
 use scrim_math::dmath;
 use std::collections::BTreeMap;
 
-/// Deterministic 1D X-axis sweep-and-prune broadphase returning canonical sorted
-/// unique index pairs `(i, j)` (`i < j` where entities are sorted canonically).
-pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)> {
-    let n = entries.len();
-    if n < 2 {
-        return Vec::new();
+#[cfg(test)]
+mod broadphase_tests;
+
+/// The two solver callers supply one box per entity in canonical order. Keep
+/// the old sweep for tiny batches and as soon as X can separate any pair.
+fn prefer_z(entries: &[(Entity, Aabb3)]) -> bool {
+    if entries.len() < 512 {
+        return false;
     }
-    let mut order: Vec<usize> = (0..n).collect();
+    let (mut lo_x, mut hi_x) = (f32::NEG_INFINITY, f32::INFINITY);
+    // A single outlier barely changes the work. Sample eight disjoint pairs
+    // in entity order before paying for a full pass. This only affects cost.
+    let stride = entries.len() / 16;
+    let mut gaps = 0;
+    for i in 0..8 {
+        let a = entries[i * stride].1;
+        let b = entries[(i + 8) * stride].1;
+        if a.max.z < b.min.z || b.max.z < a.min.z {
+            gaps += 1;
+        }
+    }
+    if gaps < 4 {
+        return false;
+    }
+
+    let mut previous = None;
+    for &(entity, a) in entries {
+        if previous.is_some_and(|e| e >= entity)
+            || !a.min.is_finite()
+            || !a.max.is_finite()
+            || !a.min.cmple(a.max).all()
+        {
+            return false;
+        }
+        previous = Some(entity);
+        lo_x = dmath::max(lo_x, a.min.x);
+        hi_x = dmath::min(hi_x, a.max.x);
+        if lo_x > hi_x {
+            return false;
+        }
+    }
+    true
+}
+
+fn axis_order<const AXIS: usize>(entries: &[(Entity, Aabb3)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|&a, &b| {
-        entries[a]
-            .1
-            .min
-            .x
-            .total_cmp(&entries[b].1.min.x)
+        entries[a].1.min[AXIS]
+            .total_cmp(&entries[b].1.min[AXIS])
             .then_with(|| entries[a].0.cmp(&entries[b].0))
     });
+    order
+}
 
+// Two dense clusters can pass every gap sample and leave a scrambled,
+// quadratic pair list for the final sort. A fixed cap of 16 per box was
+// still costly for small batches. Scale the limit with batch size, then
+// reject the first row whose next successor still touches or overlaps.
+fn z_order(entries: &[(Entity, Aabb3)]) -> Option<Vec<usize>> {
+    if !prefer_z(entries) {
+        return None;
+    }
+    let order = axis_order::<2>(entries);
+    let limit = (entries.len() / 256).min(16);
+    order
+        .windows(limit + 2)
+        .all(|w| entries[w[0]].1.max.z < entries[w[limit + 1]].1.min.z)
+        .then_some(order)
+}
+
+/// Deterministic sweep-and-prune, followed by the same canonical entity sort
+/// on either path. See proofs/Broadphase.lean for the ordered-interval model.
+pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)> {
+    if entries.len() < 2 {
+        return Vec::new();
+    }
+    if let Some(order) = z_order(entries) {
+        sweep::<2, 0>(entries, &order)
+    } else {
+        sweep::<0, 2>(entries, &axis_order::<0>(entries))
+    }
+}
+
+fn sweep<const AXIS: usize, const CROSS: usize>(
+    entries: &[(Entity, Aabb3)],
+    order: &[usize],
+) -> Vec<(usize, usize)> {
+    let n = entries.len();
     let mut pairs = Vec::new();
     for pos_i in 0..n {
         let idx_a = order[pos_i];
         let aabb_a = entries[idx_a].1;
         for &idx_b in &order[(pos_i + 1)..n] {
             let aabb_b = entries[idx_b].1;
-            if aabb_b.min.x > aabb_a.max.x {
+            if aabb_b.min[AXIS] > aabb_a.max[AXIS] {
                 break;
             }
             if aabb_a.min.y <= aabb_b.max.y
                 && aabb_a.max.y >= aabb_b.min.y
-                && aabb_a.min.z <= aabb_b.max.z
-                && aabb_a.max.z >= aabb_b.min.z
+                && aabb_a.min[CROSS] <= aabb_b.max[CROSS]
+                && aabb_a.max[CROSS] >= aabb_b.min[CROSS]
             {
                 let pair = if entries[idx_a].0 < entries[idx_b].0 {
                     (idx_a, idx_b)
