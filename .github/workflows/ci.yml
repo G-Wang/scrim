@@ -208,10 +208,15 @@ jobs:
         run: diff -u clippy.toml crates/scrim-platform/clippy.toml
       - name: Check formatting of crates/scrim-platform
         run: cargo fmt --manifest-path crates/scrim-platform/Cargo.toml -- --check
-      - name: Lint crates/scrim-platform (default and --all-features)
+      - name: Lint crates/scrim-platform (default, window, ui, and --all-features)
         run: |
           cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --features window --locked -- -D warnings
+          cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --features ui --locked -- -D warnings
           cargo clippy --manifest-path crates/scrim-platform/Cargo.toml --all-targets --all-features --locked -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --no-deps --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --features window --no-deps --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --features ui --no-deps --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/scrim-platform/Cargo.toml --all-features --no-deps --locked
       - name: Install Mesa Lavapipe software Vulkan ICD
         run: |
@@ -221,9 +226,11 @@ jobs:
           test -n "$ICD"
           echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
-      - name: Test crates/scrim-platform display-free (default and --all-features)
+      - name: Test crates/scrim-platform (default, window, ui, and --all-features)
         run: |
           cargo test --manifest-path crates/scrim-platform/Cargo.toml --locked
+          cargo test --manifest-path crates/scrim-platform/Cargo.toml --features window --locked
+          cargo test --manifest-path crates/scrim-platform/Cargo.toml --features ui --locked
           cargo test --manifest-path crates/scrim-platform/Cargo.toml --all-features --locked
 
   outside-build:

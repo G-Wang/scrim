@@ -34,10 +34,23 @@
 //!   overlays, and post-tick observers never affect `Sim::hash`, snapshots,
 //!   or the returned [`scrim_core::InputRecord`], and ordinary offline
 //!   `Renderer::render` / `scrim clip` captures do not execute desktop overlays.
+//! - **Opt-in `scrim-ui` overlay bridge (`ui` feature):** `ui_overlay` exposes
+//!   `UiOverlayRenderer` and pure-CPU `composite_ui_on_image` /
+//!   `composite_engine_on_image` (and `*_in_space`) helpers so a single shared
+//!   `scrim_ui::UiDisplayList` (plus `UiAssets` and optional authored `R8`
+//!   `GlyphAtlas`) renders from identical display-list pixels across CPU
+//!   reference images, offscreen `Renderer::render` / `Renderer::render_to_view`
+//!   recordings, and (when combined with `window`) live desktop `OverlayContext`
+//!   passes—matching linear-light compositing on sRGB targets (`*UnormSrgb`)
+//!   and encoded-space compositing on non-sRGB `*Unorm` targets—without adding
+//!   `wgpu` or `winit` to `scrim-ui` and without adding `scrim-ui` to default
+//!   or `window`-only builds.
 
 #![forbid(unsafe_code)]
 
 pub mod session;
+#[cfg(feature = "ui")]
+pub mod ui_overlay;
 #[cfg(feature = "window")]
 pub mod window;
 
@@ -47,12 +60,40 @@ pub use session::{
     PlatformKey, PlatformMouseButton, canonical_key_name, canonical_mouse_button,
 };
 
-#[cfg(feature = "window")]
+#[cfg(feature = "ui")]
+pub use scrim_ui;
+#[cfg(any(feature = "window", feature = "ui"))]
 pub use wgpu;
+
+/// Device limits matching `scrim-render`'s downlevel requirements without
+/// raising WebGPU baseline caps.
+#[cfg(any(feature = "window", feature = "ui"))]
+pub fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_color_attachments: 1,
+        max_color_attachment_bytes_per_sample: 8,
+        max_dynamic_storage_buffers_per_pipeline_layout: 0,
+        max_storage_buffers_per_shader_stage: 1,
+        max_storage_buffers_in_vertex_stage: 1,
+        max_storage_buffers_in_fragment_stage: 1,
+        max_storage_textures_per_shader_stage: 0,
+        max_storage_textures_in_vertex_stage: 0,
+        max_storage_textures_in_fragment_stage: 0,
+        ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.clone())
+    }
+}
+
+#[cfg(feature = "ui")]
+pub use ui_overlay::{
+    UiOverlayBlendSpace, UiOverlayConfig, UiOverlayFilter, UiOverlayRenderer, UiOverlaySizing,
+    UiOverlayStats, composite_engine_on_image, composite_engine_on_image_in_space,
+    composite_engine_on_image_with_config, composite_ui_on_image, composite_ui_on_image_in_space,
+    composite_ui_on_image_with_config,
+};
 
 #[cfg(feature = "window")]
 pub use window::{
-    DesktopRunner, OverlayContext, clamp_surface_size, pick_surface_format, required_limits,
-    run_desktop, run_desktop_with_overlay, translate_mouse_button, translate_physical_key,
+    DesktopRunner, OverlayContext, clamp_surface_size, pick_surface_format, run_desktop,
+    run_desktop_with_overlay, translate_mouse_button, translate_physical_key,
     translate_scroll_delta,
 };
