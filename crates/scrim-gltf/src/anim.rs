@@ -434,17 +434,7 @@ fn convert_quat_channel(
     Ok(keys)
 }
 
-const MAX_WARNINGS: usize = 256;
-
-fn push_warning(warnings: &mut Vec<String>, msg: String) {
-    if warnings.len() < MAX_WARNINGS {
-        warnings.push(msg);
-    } else if warnings.len() == MAX_WARNINGS {
-        warnings.push(format!(
-            "additional import warnings truncated at MAX_WARNINGS={MAX_WARNINGS}"
-        ));
-    }
-}
+use crate::push_warning;
 
 /// Converts all glTF `animations[]` entries into validated `scrim_anim::AnimClip`s.
 pub(crate) fn build_animations(

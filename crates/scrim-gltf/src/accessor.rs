@@ -472,3 +472,197 @@ pub(crate) fn read_weights_f32x4(
     }
     Ok(out)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TangentRunKey {
+    buffer: usize,
+    component_type: u32,
+    stride: usize,
+    phase: usize,
+}
+
+type ElementRun = (usize, usize);
+
+/// Cached validated quantized `TANGENT` regions across a single glTF asset:
+/// - `validated_runs` stores sorted, disjoint/non-adjacent validated element-index runs
+///   `[k_start, k_end)` per `(buffer_idx, component_type, stride, abs_start % stride)` so
+///   duplicate or staggered/overlapping accessors skip already-validated ranges in O(log R).
+/// - `validated_slots` tracks every 4-byte-aligned element slot already decoded per
+///   `(buffer_idx, component_type)` so overlapping accessors with different strides decode
+///   each buffer slot at most once.
+#[derive(Default)]
+pub(crate) struct ValidatedTangentCache {
+    validated_runs: std::collections::BTreeMap<TangentRunKey, Vec<ElementRun>>,
+    validated_slots: std::collections::BTreeMap<(usize, u32), Vec<u64>>,
+}
+
+impl ValidatedTangentCache {
+    /// Merges `[start, end)` into a sorted list of disjoint, non-adjacent half-open runs.
+    fn merge_run(runs: &mut Vec<ElementRun>, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first = runs.partition_point(|&(_, r_end)| r_end < start);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut last = first;
+        while last < runs.len() && runs[last].0 <= merged_end {
+            if runs[last].0 < merged_start {
+                merged_start = runs[last].0;
+            }
+            if runs[last].1 > merged_end {
+                merged_end = runs[last].1;
+            }
+            last += 1;
+        }
+        runs.splice(first..last, std::iter::once((merged_start, merged_end)));
+    }
+}
+
+/// Validates structural buffer layout of a core `POSITION` accessor (`VEC3`, unnormalized
+/// `FLOAT (5126)`, non-sparse, in-bounds `bufferView`, 4-byte-aligned stride) without
+/// allocating a vertex vector, so feature-disabled builds (`--no-default-features`) enforce
+/// the same structural `POSITION` contract as `render` builds.
+pub(crate) fn validate_position_accessor_layout(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+) -> Result<usize, Error> {
+    let layout = resolve_accessor(doc, buffers, accessor_idx, "VEC3", MAX_VERTICES, true)?;
+    if layout.component_type != COMP_F32 || layout.normalized {
+        return Err(asset_err(format!(
+            "POSITION accessor[{accessor_idx}] must have non-normalized componentType FLOAT (5126)"
+        )));
+    }
+    Ok(layout.count)
+}
+
+/// Validates a `KHR_mesh_quantization` `TANGENT` accessor (`VEC4`, `normalized = true`,
+/// `BYTE (5120)` or `SHORT (5122)`):
+/// - Enforces glTF 2.0 `KHR_mesh_quantization` 4-byte alignment on `bufferView.byteOffset`,
+///   `accessor.byteOffset`, and `bufferView.byteStride`.
+/// - Skips previously validated contiguous element runs in O(log R) and decodes each
+///   remaining 4-byte-aligned buffer slot at most once per `(buffer, component_type)` using
+///   glTF 2.0 §3.11 signed-normalized decoding, checking finite non-zero XYZ (`len^2 > 1e-12`)
+///   plus exact normalized handedness `w` (`(|w| - 1.0).abs() <= 1e-5`, matching
+///   `{-128, -127, 127}` for `BYTE` and `{-32768, -32767, 32767}` for `SHORT`).
+///
+/// Returns the validated vertex count on success.
+pub(crate) fn validate_quantized_tangent_accessor(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+    prim_label: &str,
+    cache: &mut ValidatedTangentCache,
+) -> Result<usize, Error> {
+    let layout = resolve_accessor(doc, buffers, accessor_idx, "VEC4", MAX_VERTICES, true)?;
+    match (layout.component_type, layout.normalized) {
+        (COMP_I8, true) | (COMP_I16, true) => {}
+        (ct, norm) => {
+            return Err(asset_err(format!(
+                "{prim_label} quantized TANGENT accessor[{accessor_idx}] unsupported (componentType={ct}, normalized={norm}); expected normalized BYTE (5120) or SHORT (5122)"
+            )));
+        }
+    }
+
+    // Per glTF 2.0 `KHR_mesh_quantization` §"Accessor Alignment", every vertex attribute
+    // element must be aligned to 4-byte boundaries: both `bufferView.byteOffset` and
+    // `accessor.byteOffset` (in addition to `byteStride`, checked in `resolve_accessor`)
+    // must be multiples of 4.
+    let acc = &doc.accessors[accessor_idx];
+    let bv_idx = acc.buffer_view.ok_or_else(|| {
+        asset_err(format!(
+            "{prim_label} quantized TANGENT accessor[{accessor_idx}] is missing required bufferView"
+        ))
+    })?;
+    let bv = &doc.buffer_views[bv_idx];
+    if !bv.byte_offset.is_multiple_of(4) {
+        return Err(asset_err(format!(
+            "{prim_label} quantized TANGENT accessor[{accessor_idx}] bufferView[{bv_idx}] byteOffset {} is not 4-byte aligned (required by KHR_mesh_quantization)",
+            bv.byte_offset
+        )));
+    }
+    if !acc.byte_offset.is_multiple_of(4) {
+        return Err(asset_err(format!(
+            "{prim_label} quantized TANGENT accessor[{accessor_idx}] byteOffset {} is not 4-byte aligned (required by KHR_mesh_quantization)",
+            acc.byte_offset
+        )));
+    }
+
+    let abs_start = bv.byte_offset + acc.byte_offset;
+    let phase = abs_start % layout.stride;
+    let k_start = abs_start / layout.stride;
+    let k_end = k_start + layout.count;
+    let run_key = TangentRunKey {
+        buffer: bv.buffer,
+        component_type: layout.component_type,
+        stride: layout.stride,
+        phase,
+    };
+
+    // Collect only the uncovered sub-ranges within `[k_start, k_end)`.
+    let mut uncovered: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = k_start;
+    if let Some(runs) = cache.validated_runs.get(&run_key) {
+        let mut idx = runs.partition_point(|&(_, r_end)| r_end <= cursor);
+        while idx < runs.len() && cursor < k_end {
+            let (r_start, r_end) = runs[idx];
+            if r_start >= k_end {
+                break;
+            }
+            if cursor < r_start {
+                uncovered.push((cursor, r_start));
+            }
+            if r_end > cursor {
+                cursor = r_end;
+            }
+            idx += 1;
+        }
+    }
+    if cursor < k_end {
+        uncovered.push((cursor, k_end));
+    }
+
+    if !uncovered.is_empty() {
+        let total_slots = buffers[bv.buffer].len() / 4;
+        let word_count = total_slots.div_ceil(64);
+        let slot_bits = cache
+            .validated_slots
+            .entry((bv.buffer, layout.component_type))
+            .or_insert_with(|| vec![0u64; word_count]);
+
+        for (seg_start, seg_end) in uncovered {
+            for k in seg_start..seg_end {
+                let vi = k - k_start;
+                let base = vi * layout.stride;
+                let slot = (abs_start + base) / 4;
+                let word_idx = slot >> 6;
+                let bit_mask = 1u64 << (slot & 63);
+                if (slot_bits[word_idx] & bit_mask) != 0 {
+                    continue;
+                }
+                let x = read_component_f32(layout, base, 0)? as f64;
+                let y = read_component_f32(layout, base, 1)? as f64;
+                let z = read_component_f32(layout, base, 2)? as f64;
+                let w = read_component_f32(layout, base, 3)? as f64;
+                let len_sq = (x * x + y * y) + z * z;
+                if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+                    return Err(asset_err(format!(
+                        "{prim_label} quantized TANGENT[{vi}] has degenerate/zero-length XYZ vector"
+                    )));
+                }
+                if !w.is_finite() || (w.abs() - 1.0).abs() > 1.0e-5 {
+                    return Err(asset_err(format!(
+                        "{prim_label} quantized TANGENT[{vi}] has invalid handedness w={w} (expected +1.0 or -1.0)"
+                    )));
+                }
+                slot_bits[word_idx] |= bit_mask;
+            }
+        }
+
+        let runs = cache.validated_runs.entry(run_key).or_default();
+        ValidatedTangentCache::merge_run(runs, k_start, k_end);
+    }
+
+    Ok(layout.count)
+}

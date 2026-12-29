@@ -1526,3 +1526,977 @@ fn pass1_security_container_base64_png_and_budget_negatives() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Helper building an indexed triangle with standard unquantized FLOAT POSITION/NORMAL/TEXCOORD_0
+/// and optional extra binary + JSON customization for `KHR_mesh_quantization` tests.
+fn build_unquantized_tri_buffers() -> (Vec<u8>, usize, usize, usize, usize) {
+    let mut bin = Vec::new();
+    let pos_bytes = f32s_to_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let norm_bytes = f32s_to_bytes(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+    let uv_bytes = f32s_to_bytes(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+    let idx_bytes: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let (pos_off, _) = append_aligned(&mut bin, &pos_bytes);
+    let (norm_off, _) = append_aligned(&mut bin, &norm_bytes);
+    let (uv_off, _) = append_aligned(&mut bin, &uv_bytes);
+    let (idx_off, _) = append_aligned(&mut bin, &idx_bytes);
+    (bin, pos_off, norm_off, uv_off, idx_off)
+}
+
+#[test]
+fn khr_mesh_quantization_quantized_tangent_positive_and_parity() {
+    let cfg = GltfImportConfig::default();
+
+    // 1. Control GLB: identical unquantized geometry without TANGENT or KHR_mesh_quantization.
+    let (ctrl_bin, pos_off, norm_off, uv_off, idx_off) = build_unquantized_tri_buffers();
+    let ctrl_doc = json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": ctrl_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ],
+        "meshes": [{
+            "name": "character",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                "indices": 3
+            }]
+        }]
+    });
+    let control = load_glb_bytes(&build_glb(&ctrl_doc, &ctrl_bin), &cfg)
+        .expect("control unquantized GLB must load");
+    assert!(control.warnings.is_empty());
+
+    // 2. Normalized I8 (BYTE 5120) TANGENT with +127, -127, and -128 handedness values.
+    let mut i8_bin = ctrl_bin.clone();
+    let i8_tans: [i8; 12] = [127, 0, 0, 127, 0, 127, 0, -127, 0, 0, -128, -128];
+    let i8_tan_bytes: Vec<u8> = i8_tans.iter().map(|&v| v as u8).collect();
+    let (tan_off, tan_len) = append_aligned(&mut i8_bin, &i8_tan_bytes);
+    let i8_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": i8_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+            { "buffer": 0, "byteOffset": tan_off, "byteLength": tan_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 4, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4" }
+        ],
+        "meshes": [{
+            "name": "character",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 4 },
+                "indices": 3
+            }]
+        }]
+    });
+    let loaded_i8 = load_glb_bytes(&build_glb(&i8_doc, &i8_bin), &cfg)
+        .expect("normalized BYTE TANGENT with KHR_mesh_quantization must load");
+    assert_eq!(
+        loaded_i8.primitives, control.primitives,
+        "quantized BYTE TANGENT import must produce bit-identical MeshData to tangent-stripped control"
+    );
+    assert_eq!(loaded_i8.warnings.len(), 1);
+    assert!(
+        loaded_i8.warnings[0].contains("mesh[0].primitives[0]")
+            && loaded_i8.warnings[0].contains("BYTE (5120)")
+            && loaded_i8.warnings[0].contains("discarded")
+            && loaded_i8.warnings[0].contains("cotangent"),
+        "unexpected BYTE TANGENT warning: {}",
+        loaded_i8.warnings[0]
+    );
+
+    // 3. Normalized I16 (SHORT 5122) TANGENT with +32767, -32767, and -32768 handedness values.
+    let mut i16_bin = ctrl_bin.clone();
+    let i16_tans: [i16; 12] = [
+        32767, 0, 0, 32767, 0, -32768, 0, -32767, 0, 0, 32767, -32768,
+    ];
+    let i16_tan_bytes: Vec<u8> = i16_tans.into_iter().flat_map(i16::to_le_bytes).collect();
+    let (tan16_off, tan16_len) = append_aligned(&mut i16_bin, &i16_tan_bytes);
+    let i16_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": i16_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+            { "buffer": 0, "byteOffset": tan16_off, "byteLength": tan16_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 4, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC4" }
+        ],
+        "meshes": [{
+            "name": "character",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 4 },
+                "indices": 3
+            }]
+        }]
+    });
+    let loaded_i16 = load_glb_bytes(&build_glb(&i16_doc, &i16_bin), &cfg)
+        .expect("normalized SHORT TANGENT with KHR_mesh_quantization must load");
+    assert_eq!(loaded_i16.primitives, control.primitives);
+    assert_eq!(loaded_i16.warnings.len(), 1);
+    assert!(loaded_i16.warnings[0].contains("SHORT (5122)"));
+
+    // 4. Interleaved vertex buffer with 4-byte-aligned quantized I8 TANGENT (stride=36, offset=32).
+    let mut inter_bin = Vec::new();
+    let pts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let uvs = [[0.0_f32, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    for i in 0..3 {
+        for c in pts[i] {
+            inter_bin.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in [0.0_f32, 0.0, 1.0] {
+            inter_bin.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in uvs[i] {
+            inter_bin.extend_from_slice(&c.to_le_bytes());
+        }
+        inter_bin.extend_from_slice(&[127u8, 0, 0, 127]);
+    }
+    let idx_bytes: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let (inter_idx_off, _) = append_aligned(&mut inter_bin, &idx_bytes);
+    let inter_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": inter_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 3 * 36, "byteStride": 36 },
+            { "buffer": 0, "byteOffset": inter_idx_off, "byteLength": 6 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 0, "byteOffset": 12, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 0, "byteOffset": 24, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 0, "byteOffset": 32, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4" },
+            { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ],
+        "meshes": [{
+            "name": "character",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3 },
+                "indices": 4
+            }]
+        }]
+    });
+    let loaded_inter = load_glb_bytes(&build_glb(&inter_doc, &inter_bin), &cfg)
+        .expect("interleaved quantized I8 TANGENT must load");
+    assert_eq!(loaded_inter.primitives, control.primitives);
+    assert_eq!(loaded_inter.warnings.len(), 1);
+
+    // 5. Core FLOAT TANGENT produces zero warnings even when KHR_mesh_quantization is declared.
+    let mut f32_bin = ctrl_bin;
+    let f32_tan_bytes =
+        f32s_to_bytes(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0]);
+    let (ftan_off, ftan_len) = append_aligned(&mut f32_bin, &f32_tan_bytes);
+    let f32_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": f32_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+            { "buffer": 0, "byteOffset": ftan_off, "byteLength": ftan_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" },
+            { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4" }
+        ],
+        "meshes": [{
+            "name": "character",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 4 },
+                "indices": 3
+            }]
+        }]
+    });
+    let loaded_f32 = load_glb_bytes(&build_glb(&f32_doc, &f32_bin), &cfg)
+        .expect("core FLOAT TANGENT must load with zero warnings");
+    assert_eq!(loaded_f32.primitives, control.primitives);
+    assert!(loaded_f32.warnings.is_empty());
+
+    // 6. Warning cap & shared quantized TANGENT accessor reuse across 260 primitives.
+    let prim_entry = json!({
+        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 4 },
+        "indices": 3
+    });
+    let many_prims = vec![prim_entry; 260];
+    let mut many_doc = i8_doc;
+    many_doc["meshes"][0]["primitives"] = Value::Array(many_prims);
+    let loaded_many = load_glb_bytes(&build_glb(&many_doc, &i8_bin), &cfg)
+        .expect("260 primitives sharing quantized TANGENT must load cleanly");
+    assert_eq!(loaded_many.warnings.len(), 257);
+    assert!(
+        loaded_many
+            .warnings
+            .last()
+            .unwrap()
+            .contains("truncated at MAX_WARNINGS=256")
+    );
+}
+
+#[test]
+fn khr_mesh_quantization_rejects_unsupported_attributes_and_malformed_tangents() {
+    let cfg = GltfImportConfig::default();
+    let assert_err_contains = |res: Result<_, scrim_core::Error>, needle: &str, label: &str| {
+        let err = res.expect_err(&format!("{label} must fail"));
+        assert_eq!(err.code, "E-ASSET", "{label} wrong code: {err:?}");
+        assert!(
+            err.message.contains(needle),
+            "{label} error `{}` missing `{needle}`",
+            err.message
+        );
+    };
+
+    // 1. KHR_mesh_quantization paired with another unsupported required extension.
+    let paired_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization", "KHR_draco_mesh_compression"],
+        "extensionsRequired": ["KHR_mesh_quantization", "KHR_draco_mesh_compression"]
+    });
+    assert_err_contains(
+        load_glb_bytes(&build_glb(&paired_doc, &[]), &cfg),
+        "KHR_draco_mesh_compression",
+        "paired unsupported required extension",
+    );
+
+    let (base_bin, pos_off, norm_off, uv_off, idx_off) = build_unquantized_tri_buffers();
+
+    // 2. Quantized POSITION (SHORT 5122) fails loudly naming primitive, attribute, and componentType.
+    let mut qpos_bin = base_bin.clone();
+    let qpos_bytes: Vec<u8> = [0i16, 0, 0, 100, 0, 0, 0, 100, 0]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let (qpos_off, qpos_len) = append_aligned(&mut qpos_bin, &qpos_bytes);
+    let qpos_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": qpos_bin.len() }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": qpos_off, "byteLength": qpos_len }],
+        "accessors": [{ "bufferView": 0, "componentType": 5122, "count": 3, "type": "VEC3" }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+    });
+    assert_err_contains(
+        load_glb_bytes(&build_glb(&qpos_doc, &qpos_bin), &cfg),
+        "POSITION",
+        "quantized SHORT POSITION",
+    );
+
+    // 3. Quantized NORMAL (normalized BYTE 5120) fails loudly naming NORMAL and 5120.
+    let mut qnorm_bin = base_bin.clone();
+    let (qnorm_off, qnorm_len) = append_aligned(
+        &mut qnorm_bin,
+        &[0u8, 0, 127, 0, 0, 0, 127, 0, 0, 0, 127, 0],
+    );
+    let qnorm_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": qnorm_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": qnorm_off, "byteLength": qnorm_len, "byteStride": 4 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC3" }
+        ],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 } }] }]
+    });
+    assert_err_contains(
+        load_glb_bytes(&build_glb(&qnorm_doc, &qnorm_bin), &cfg),
+        "NORMAL",
+        "quantized BYTE NORMAL",
+    );
+
+    // 4. Quantized TEXCOORD_0 (normalized SHORT 5122) fails loudly naming TEXCOORD_0.
+    let mut quv_bin = base_bin.clone();
+    let (quv_off, quv_len) = append_aligned(&mut quv_bin, &[0u8; 12]);
+    let quv_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": quv_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": quv_off, "byteLength": quv_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC2" }
+        ],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 } }] }]
+    });
+    assert_err_contains(
+        load_glb_bytes(&build_glb(&quv_doc, &quv_bin), &cfg),
+        "TEXCOORD_0",
+        "quantized SHORT TEXCOORD_0",
+    );
+
+    // 5. Quantized morph target delta rejected loudly naming targets[0].
+    let qmorph_doc = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "buffers": [{ "byteLength": qpos_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": qpos_off, "byteLength": qpos_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC3" }
+        ],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "targets": [{ "POSITION": 1 }]
+            }]
+        }]
+    });
+    assert_err_contains(
+        load_glb_bytes(&build_glb(&qmorph_doc, &qpos_bin), &cfg),
+        "targets[0]",
+        "quantized morph target POSITION",
+    );
+
+    // Helper for malformed TANGENT cases.
+    let make_tan_glb = |ext_req: &[&str],
+                        ext_used: &[&str],
+                        tan_bv_offset_pad: usize,
+                        tan_acc_offset: usize,
+                        tan_stride: Option<usize>,
+                        tan_comp: u32,
+                        tan_norm: bool,
+                        tan_type: &str,
+                        tan_count: usize,
+                        tan_bytes: &[u8],
+                        sparse: bool|
+     -> Vec<u8> {
+        let mut bin = base_bin.clone();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let bv_start = bin.len() + tan_bv_offset_pad;
+        bin.resize(bv_start + tan_acc_offset, 0);
+        bin.extend_from_slice(tan_bytes);
+        let bv_len = bin.len() - bv_start;
+
+        let mut tan_bv = json!({
+            "buffer": 0,
+            "byteOffset": bv_start,
+            "byteLength": bv_len
+        });
+        if let Some(s) = tan_stride {
+            tan_bv["byteStride"] = json!(s);
+        }
+        let mut tan_acc = json!({
+            "bufferView": 4,
+            "byteOffset": tan_acc_offset,
+            "componentType": tan_comp,
+            "normalized": tan_norm,
+            "count": tan_count,
+            "type": tan_type
+        });
+        if sparse {
+            tan_acc["sparse"] = json!({ "count": 1 });
+        }
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ext_used,
+            "extensionsRequired": ext_req,
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+                tan_bv
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                tan_acc
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 4 },
+                    "indices": 3
+                }]
+            }]
+        });
+        build_glb(&doc, &bin)
+    };
+
+    let good_i8 = [127u8, 0, 0, 127, 127, 0, 0, 127, 127, 0, 0, 127];
+    let khr = ["KHR_mesh_quantization"];
+
+    // 6. Non-normalized BYTE TANGENT rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5120, false, "VEC4", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "TANGENT",
+        "non-normalized BYTE TANGENT",
+    );
+
+    // 7. Unsigned normalized U8 TANGENT rejected (KHR_mesh_quantization requires signed BYTE/SHORT).
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5121, true, "VEC4", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "TANGENT",
+        "unsigned U8 TANGENT",
+    );
+
+    // 8. Wrong accessor type (VEC3) for TANGENT rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5120, true, "VEC3", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "TANGENT",
+        "VEC3 TANGENT",
+    );
+
+    // 9. Wrong vertex count (2 != 3) rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                None,
+                5120,
+                true,
+                "VEC4",
+                2,
+                &good_i8[..8],
+                false,
+            ),
+            &cfg,
+        ),
+        "count 2 != POSITION count 3",
+        "wrong TANGENT count",
+    );
+
+    // 10. Misaligned bufferView.byteOffset (+2) rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 2, 0, None, 5120, true, "VEC4", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "4-byte aligned",
+        "misaligned bufferView byteOffset",
+    );
+
+    // 11. Misaligned accessor.byteOffset (+2) even when bv_offset (+2) sums to 4 rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 2, 2, None, 5120, true, "VEC4", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "4-byte aligned",
+        "misaligned bv+acc byteOffset",
+    );
+
+    // 12. Misaligned accessor.byteOffset (+2) with 4-byte-aligned bufferView rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 2, None, 5120, true, "VEC4", 3, &good_i8, false,
+            ),
+            &cfg,
+        ),
+        "4-byte aligned",
+        "misaligned accessor byteOffset",
+    );
+
+    // 13. Misaligned byteStride (6) rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                Some(6),
+                5120,
+                true,
+                "VEC4",
+                3,
+                &[127u8; 18],
+                false,
+            ),
+            &cfg,
+        ),
+        "multiple of 4",
+        "misaligned byteStride",
+    );
+
+    // 14. Sparse quantized TANGENT rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5120, true, "VEC4", 3, &good_i8, true,
+            ),
+            &cfg,
+        ),
+        "sparse",
+        "sparse quantized TANGENT",
+    );
+
+    // 15. Degenerate zero XYZ tangent vector rejected.
+    let zero_xyz = [127u8, 0, 0, 127, 0, 0, 0, 127, 127, 0, 0, 127];
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5120, true, "VEC4", 3, &zero_xyz, false,
+            ),
+            &cfg,
+        ),
+        "degenerate/zero-length XYZ",
+        "zero XYZ quantized TANGENT",
+    );
+
+    // 16. Invalid handedness w (0 and 126 != ±1.0) rejected.
+    let bad_w_zero = [127u8, 0, 0, 127, 127, 0, 0, 0, 127, 0, 0, 127];
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                None,
+                5120,
+                true,
+                "VEC4",
+                3,
+                &bad_w_zero,
+                false,
+            ),
+            &cfg,
+        ),
+        "handedness",
+        "w=0 quantized TANGENT",
+    );
+    let bad_w_126 = [127u8, 0, 0, 127, 127, 0, 0, 126, 127, 0, 0, 127];
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5120, true, "VEC4", 3, &bad_w_126, false,
+            ),
+            &cfg,
+        ),
+        "handedness",
+        "w=126 quantized TANGENT",
+    );
+
+    // 17. Undeclared quantized TANGENT (omitting KHR_mesh_quantization from both extensions arrays) rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(&[], &[], 0, 0, None, 5120, true, "VEC4", 3, &good_i8, false),
+            &cfg,
+        ),
+        "without declaring `KHR_mesh_quantization`",
+        "undeclared quantized TANGENT",
+    );
+
+    // 18. SHORT (5122) negative suite: non-normalized, byteStride=4 < elem_bytes=8, w=32766,
+    // w=0, zero XYZ, and misaligned bufferView byteOffset.
+    let i16_bytes =
+        |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let good_i16 = i16_bytes(&[32767, 0, 0, 32767, 0, 32767, 0, -32767, 0, 0, 32767, -32768]);
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 0, 0, None, 5122, false, "VEC4", 3, &good_i16, false,
+            ),
+            &cfg,
+        ),
+        "TANGENT",
+        "non-normalized SHORT TANGENT",
+    );
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                Some(4),
+                5122,
+                true,
+                "VEC4",
+                3,
+                &good_i16,
+                false,
+            ),
+            &cfg,
+        ),
+        "byteStride 4 must be in 8..=255",
+        "SHORT TANGENT stride < 8",
+    );
+    let bad_i16_w_32766 = i16_bytes(&[32767, 0, 0, 32767, 32767, 0, 0, 32766, 32767, 0, 0, 32767]);
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                None,
+                5122,
+                true,
+                "VEC4",
+                3,
+                &bad_i16_w_32766,
+                false,
+            ),
+            &cfg,
+        ),
+        "handedness",
+        "SHORT TANGENT w=32766",
+    );
+    let bad_i16_w_0 = i16_bytes(&[32767, 0, 0, 32767, 32767, 0, 0, 0, 32767, 0, 0, 32767]);
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                None,
+                5122,
+                true,
+                "VEC4",
+                3,
+                &bad_i16_w_0,
+                false,
+            ),
+            &cfg,
+        ),
+        "handedness",
+        "SHORT TANGENT w=0",
+    );
+    let bad_i16_zero_xyz = i16_bytes(&[32767, 0, 0, 32767, 0, 0, 0, 32767, 32767, 0, 0, 32767]);
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &khr,
+                0,
+                0,
+                None,
+                5122,
+                true,
+                "VEC4",
+                3,
+                &bad_i16_zero_xyz,
+                false,
+            ),
+            &cfg,
+        ),
+        "degenerate/zero-length XYZ",
+        "SHORT TANGENT zero XYZ",
+    );
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr, &khr, 2, 0, None, 5122, true, "VEC4", 3, &good_i16, false,
+            ),
+            &cfg,
+        ),
+        "4-byte aligned",
+        "SHORT TANGENT misaligned bv offset",
+    );
+
+    // 19. `extensionsUsed`-only and `extensionsRequired`-only declaration loopholes rejected.
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &[],
+                &khr,
+                0,
+                0,
+                None,
+                5120,
+                true,
+                "VEC4",
+                3,
+                &good_i8,
+                false,
+            ),
+            &cfg,
+        ),
+        "extensionsRequired",
+        "extensionsUsed-only quantized TANGENT",
+    );
+    assert_err_contains(
+        load_glb_bytes(
+            &make_tan_glb(
+                &khr,
+                &[],
+                0,
+                0,
+                None,
+                5120,
+                true,
+                "VEC4",
+                3,
+                &good_i8,
+                false,
+            ),
+            &cfg,
+        ),
+        "extensionsUsed",
+        "extensionsRequired without extensionsUsed",
+    );
+
+    // 20. Duplicate, empty, and >MAX_EXTENSIONS extension lists + >MAX_MORPH_TARGETS rejected.
+    for (doc, needle, label) in [
+        (
+            json!({ "asset": { "version": "2.0" }, "extensionsUsed": [""] }),
+            "empty extension names",
+            "empty extensionsUsed entry",
+        ),
+        (
+            json!({
+                "asset": { "version": "2.0" },
+                "extensionsUsed": ["KHR_mesh_quantization", "KHR_mesh_quantization"]
+            }),
+            "duplicate entry",
+            "duplicate extensionsUsed",
+        ),
+        (
+            json!({
+                "asset": { "version": "2.0" },
+                "extensionsUsed": ["KHR_mesh_quantization"],
+                "extensionsRequired": ["KHR_mesh_quantization", "KHR_mesh_quantization"]
+            }),
+            "duplicate entry",
+            "duplicate extensionsRequired",
+        ),
+        (
+            json!({
+                "asset": { "version": "2.0" },
+                "extensionsUsed": (0..65).map(|i| format!("EXT_{i}")).collect::<Vec<_>>()
+            }),
+            "extensionsUsed count 65 exceeds maximum 64",
+            "MAX_EXTENSIONS overflow",
+        ),
+        (
+            json!({
+                "asset": { "version": "2.0" },
+                "meshes": [{ "primitives": [{ "attributes": {}, "targets": vec![json!({}); 4097] }] }]
+            }),
+            "morph target count 4097 exceeds maximum 4096",
+            "MAX_MORPH_TARGETS overflow",
+        ),
+    ] {
+        assert_err_contains(load_glb_bytes(&build_glb(&doc, &[]), &cfg), needle, label);
+    }
+
+    // 21. Quantized TEXCOORD_1, COLOR_0, JOINTS_0, and WEIGHTS_0 rejected BOTH with and without KHR_mesh_quantization.
+    for (attr, acc_type, comp, norm) in [
+        ("TEXCOORD_1", "VEC2", 5122u32, true),
+        ("COLOR_0", "VEC3", 5120u32, true),
+        ("JOINTS_0", "VEC4", 5121u32, true),
+        ("WEIGHTS_0", "VEC4", 5120u32, true),
+    ] {
+        for (ext_used, ext_req, suffix) in [
+            (
+                vec!["KHR_mesh_quantization"],
+                vec!["KHR_mesh_quantization"],
+                "declared",
+            ),
+            (vec![], vec![], "undeclared"),
+        ] {
+            let mut bin = base_bin.clone();
+            let (extra_off, extra_len) = append_aligned(&mut bin, &[0u8; 48]);
+            let doc = json!({
+                "asset": { "version": "2.0" },
+                "extensionsUsed": ext_used,
+                "extensionsRequired": ext_req,
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": extra_off, "byteLength": extra_len }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": comp, "normalized": norm, "count": 3, "type": acc_type }
+                ],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, attr: 1 } }] }]
+            });
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&doc, &bin), &cfg),
+                attr,
+                &format!("quantized {attr} ({suffix})"),
+            );
+        }
+    }
+
+    // 22. Morph target edge cases: unknown semantic `FOO`, out-of-bounds `_CUSTOM`, and undeclared quantized target.
+    for (target_obj, needle, label) in [
+        (
+            json!({ "FOO": 0 }),
+            "unsupported morph target semantic `FOO`",
+            "unknown morph semantic",
+        ),
+        (
+            json!({ "_CUSTOM": 99 }),
+            "out of bounds",
+            "OOB custom morph attribute",
+        ),
+        (
+            json!({ "POSITION": 1 }),
+            "targets[0]",
+            "undeclared quantized morph target",
+        ),
+    ] {
+        let mut bin = base_bin.clone();
+        let (q_off, q_len) = append_aligned(&mut bin, &[0u8; 24]);
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": q_off, "byteLength": q_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC3" }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "targets": [target_obj] }] }]
+        });
+        assert_err_contains(load_glb_bytes(&build_glb(&doc, &bin), &cfg), needle, label);
+    }
+
+    // 23. Shared quantized TANGENT accessor across two primitives where primitive 1 has 6 positions (count mismatch).
+    {
+        let mut bin = base_bin.clone();
+        let pos6 = f32s_to_bytes(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+            1.0,
+        ]);
+        let (pos6_off, pos6_len) = append_aligned(&mut bin, &pos6);
+        let (tan_off, tan_len) = append_aligned(&mut bin, &good_i8);
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": pos6_off, "byteLength": pos6_len },
+                { "buffer": 0, "byteOffset": tan_off, "byteLength": tan_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4" }
+            ],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "TANGENT": 2 } },
+                    { "attributes": { "POSITION": 1, "TANGENT": 2 } }
+                ]
+            }]
+        });
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&doc, &bin), &cfg),
+            "mesh[0].primitives[1] quantized TANGENT count 3 != POSITION count 6",
+            "shared quantized TANGENT count mismatch on primitive 1",
+        );
+    }
+
+    // 24. Missing POSITION paired with quantized TANGENT, and out-of-bounds TANGENT accessor index.
+    {
+        let mut bin = Vec::new();
+        let (tan_off, tan_len) = append_aligned(&mut bin, &good_i8);
+        let no_pos_doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": tan_off, "byteLength": tan_len }],
+            "accessors": [{ "bufferView": 0, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4" }],
+            "meshes": [{ "primitives": [{ "attributes": { "TANGENT": 0 } }] }]
+        });
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&no_pos_doc, &bin), &cfg),
+            "missing required POSITION",
+            "quantized TANGENT without POSITION",
+        );
+
+        let oob_tan_doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "meshes": [{ "primitives": [{ "attributes": { "TANGENT": 99 } }] }]
+        });
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&oob_tan_doc, &[]), &cfg),
+            "out of bounds",
+            "OOB TANGENT accessor index",
+        );
+    }
+}
