@@ -2,9 +2,9 @@
 
 use scrim_core::glam::{Mat4, Vec3};
 use scrim_render::{
-    Camera, Frame, Instance, MAX_SKIN_BONES, Material, MeshData, PreparedFrame, Primitive,
-    SkinInfluence, SkinInfluenceData, SkinPaletteData, Vertex, compress_best_four,
-    skin_vertices_into,
+    Camera, Frame, Instance, MAX_SKIN_BONES, Material, MeshData, PreparedFrame, PreparedMesh,
+    PreparedSkinStats, Primitive, SkinInfluence, SkinInfluenceData, SkinPaletteData, Vertex,
+    compress_best_four, skin_vertices_into,
 };
 
 fn make_quad_mesh() -> MeshData {
@@ -749,4 +749,294 @@ fn skin_ir_dos_caps_orphan_validation_and_ir_hash_completeness() {
     f_neg.skin_palettes.insert(1, pal_neg);
     f_neg.skin_influences.insert("q".into(), inf_neg);
     assert_eq!(f_pos.ir_hash().unwrap(), f_neg.ir_hash().unwrap());
+}
+
+#[test]
+fn prepared_mesh_skin_stats_parity_and_negative_guards() {
+    let n = 12u32;
+    let mut vertices = Vec::with_capacity((n * n) as usize);
+    let mut indices = Vec::with_capacity(((n - 1) * (n - 1) * 6) as usize);
+    let mut uniform_infs = Vec::with_capacity((n * n) as usize);
+    let mut smooth_infs = Vec::with_capacity((n * n) as usize);
+    for j in 0..n {
+        for i in 0..n {
+            let u = i as f32 / (n - 1) as f32;
+            let v = j as f32 / (n - 1) as f32;
+            vertices.push(Vertex::new([u, v, 0.0], [0.0, 0.0, 1.0], [u, v]));
+            if i + 1 < n && j + 1 < n {
+                let k = j * n + i;
+                indices.extend([k, k + 1, k + n, k + n, k + 1, k + n + 1]);
+            }
+            uniform_infs.push(SkinInfluence::from_two(0, 0.25, 1, 0.75).unwrap());
+            smooth_infs.push(
+                SkinInfluence::try_normalized(
+                    [0, 1, 2, 3],
+                    [
+                        (1.0 - u) * (1.0 - v) + 0.05,
+                        u * (1.0 - v) + 0.05,
+                        (1.0 - u) * v + 0.05,
+                        u * v + 0.05,
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let mesh = MeshData { vertices, indices };
+    let vcount = mesh.vertices.len() as u64;
+    let prepared_mesh = PreparedMesh::new(mesh.clone()).unwrap();
+
+    let uniform_stream = SkinInfluenceData::new(uniform_infs).unwrap();
+    let smooth_stream = SkinInfluenceData::new(smooth_infs).unwrap();
+    assert_eq!(uniform_stream.max_referenced_joint(), 1);
+    assert_eq!(smooth_stream.max_referenced_joint(), 3);
+
+    // Zero-weight lane still contributes to max_referenced_joint().
+    let sparse_stream = SkinInfluenceData::new(vec![
+        SkinInfluence {
+            joints: [0, 9, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        mesh.vertices.len()
+    ])
+    .unwrap();
+    assert_eq!(sparse_stream.max_referenced_joint(), 9);
+
+    let make_palette = |p: u64| -> SkinPaletteData {
+        let mut mats = Vec::new();
+        for b in 0..4usize {
+            let q = scrim_math::spatial::quat_from_rotation_z(0.05 * p as f32 + 0.02 * b as f32);
+            let tr = Vec3::new(0.0, 0.1 * p as f32 + 0.01 * b as f32, 0.0);
+            mats.push(Mat4::from_rotation_translation(q, tr).to_cols_array());
+        }
+        SkinPaletteData::new(mats).unwrap()
+    };
+
+    // 1) Shared-key control (8 actors, 1 palette): exactly 1 posed pair, 1 blend on uniform weights.
+    let mut f_shared = Frame::default();
+    f_shared
+        .prepared_meshes
+        .insert("g".into(), prepared_mesh.clone());
+    f_shared
+        .skin_influences
+        .insert("g".into(), uniform_stream.clone());
+    f_shared.skin_palettes.insert(1, make_palette(1));
+    for i in 0..8u64 {
+        f_shared.instances.push(
+            Instance::new(
+                1 + i,
+                "actor",
+                Primitive::Custom("g".into()),
+                Vec3::X * i as f32,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
+    }
+    let p_shared = PreparedFrame::prepare(&f_shared).unwrap();
+    assert_eq!(
+        p_shared.skin_stats(),
+        PreparedSkinStats {
+            distinct_posed_pairs: 1,
+            skinned_instances: 8,
+            posed_vertices_walked: vcount,
+            influence_blends_computed: 1,
+            normal_cofactor_fallbacks: 0,
+        }
+    );
+
+    // 2) Distinct palettes (8 actors, 4 distinct smooth palettes) vs raw custom_meshes parity.
+    let mut f_prep = Frame::default();
+    f_prep
+        .prepared_meshes
+        .insert("g".into(), prepared_mesh.clone());
+    f_prep
+        .skin_influences
+        .insert("g".into(), smooth_stream.clone());
+    let mut f_raw = Frame::default();
+    f_raw.custom_meshes.insert("g".into(), mesh.clone());
+    f_raw
+        .skin_influences
+        .insert("g".into(), smooth_stream.clone());
+    for p in 1..=4u64 {
+        let pal = make_palette(p);
+        f_prep.skin_palettes.insert(p, pal.clone());
+        f_raw.skin_palettes.insert(p, pal);
+    }
+    for i in 0..8u64 {
+        let inst = Instance::new(
+            1 + i,
+            "actor",
+            Primitive::Custom("g".into()),
+            Vec3::X * i as f32,
+            Material::default(),
+        )
+        .with_skin_palette(i % 4 + 1);
+        f_prep.instances.push(inst.clone());
+        f_raw.instances.push(inst);
+    }
+    let p_prep = PreparedFrame::prepare(&f_prep).unwrap();
+    let p_raw = PreparedFrame::prepare(&f_raw).unwrap();
+    assert_eq!(p_prep.ir_hash(), f_prep.ir_hash().unwrap());
+    assert_eq!(p_raw.ir_hash(), f_raw.ir_hash().unwrap());
+    assert_eq!(p_prep.scene_aabb().unwrap(), p_raw.scene_aabb().unwrap());
+    assert_eq!(
+        p_prep.project_instances(640, 360).unwrap(),
+        p_raw.project_instances(640, 360).unwrap()
+    );
+    assert_eq!(
+        p_prep.skin_stats(),
+        PreparedSkinStats {
+            distinct_posed_pairs: 4,
+            skinned_instances: 8,
+            posed_vertices_walked: 4 * vcount,
+            influence_blends_computed: 4 * vcount,
+            normal_cofactor_fallbacks: 0,
+        }
+    );
+    assert_eq!(p_raw.skin_stats(), p_prep.skin_stats());
+
+    // 3) Unskinned PreparedMesh reports zero skin stats.
+    let mut f_rigid = Frame::default();
+    f_rigid
+        .prepared_meshes
+        .insert("g".into(), prepared_mesh.clone());
+    f_rigid.instances.push(Instance::new(
+        1,
+        "static",
+        Primitive::Custom("g".into()),
+        Vec3::ZERO,
+        Material::default(),
+    ));
+    assert_eq!(
+        PreparedFrame::prepare(&f_rigid).unwrap().skin_stats(),
+        PreparedSkinStats::default()
+    );
+
+    // 4) Short replacement palette rejected with exact joint diagnostic on PreparedMesh.
+    let mut f_short = f_shared.clone();
+    f_short
+        .skin_palettes
+        .insert(1, SkinPaletteData::new(vec![identity_mat()]).unwrap());
+    let err = PreparedFrame::prepare(&f_short).unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message
+            .contains("skin influence[0] lane 1 joint 1 outside palette length 1"),
+        "unexpected short-palette diagnostic: {}",
+        err.message
+    );
+
+    // 5) Direct unvalidated Frame::instance_world_aabb on raw custom_meshes STILL rejects bad bind vertex.
+    let mut bad_mesh = make_quad_mesh();
+    bad_mesh.vertices[2].uv[0] = f32::NAN;
+    let mut f_bad_raw = Frame::default();
+    f_bad_raw.custom_meshes.insert("bad".into(), bad_mesh);
+    f_bad_raw.skin_influences.insert(
+        "bad".into(),
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 4]).unwrap(),
+    );
+    f_bad_raw
+        .skin_palettes
+        .insert(1, SkinPaletteData::new(vec![identity_mat()]).unwrap());
+    let inst = Instance::new(
+        1,
+        "bad",
+        Primitive::Custom("bad".into()),
+        Vec3::ZERO,
+        Material::default(),
+    )
+    .with_skin_palette(1);
+    let err = f_bad_raw.instance_world_aabb(&inst).unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message.contains("invalid skin bind vertex[2]"),
+        "unexpected raw unvalidated bind error: {}",
+        err.message
+    );
+
+    // 6) Extreme valid shear triggers non-zero normal_cofactor_fallbacks telemetry.
+    let x_quad = MeshData {
+        vertices: vec![
+            Vertex::new([-0.5, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex::new([0.5, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0]),
+            Vertex::new([0.5, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0]),
+            Vertex::new([-0.5, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0]),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+    };
+    let mut f_shear = Frame::default();
+    f_shear
+        .prepared_meshes
+        .insert("sx".into(), PreparedMesh::new(x_quad).unwrap());
+    f_shear.skin_influences.insert(
+        "sx".into(),
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 4]).unwrap(),
+    );
+    f_shear.skin_palettes.insert(
+        1,
+        SkinPaletteData::new(vec![
+            Mat4::from_scale(Vec3::new(1e-7, 1e-7, 1e3)).to_cols_array(),
+        ])
+        .unwrap(),
+    );
+    f_shear.instances.push(
+        Instance::new(
+            1,
+            "sheared",
+            Primitive::Custom("sx".into()),
+            Vec3::ZERO,
+            Material::default(),
+        )
+        .with_skin_palette(1),
+    );
+    let p_shear = PreparedFrame::prepare(&f_shear).unwrap();
+    assert_eq!(p_shear.skin_stats().normal_cofactor_fallbacks, 4);
+
+    // 7) Mixed frame combining prepared_meshes + custom_meshes + unused palette + interleaved duplicate pairs.
+    let mut f_mixed = Frame::default();
+    f_mixed.prepared_meshes.insert("prep".into(), prepared_mesh);
+    f_mixed.custom_meshes.insert("raw".into(), make_quad_mesh());
+    f_mixed
+        .skin_influences
+        .insert("prep".into(), uniform_stream);
+    f_mixed.skin_influences.insert(
+        "raw".into(),
+        SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 4]).unwrap(),
+    );
+    f_mixed.skin_palettes.insert(1, make_palette(1));
+    f_mixed.skin_palettes.insert(2, make_palette(2));
+    f_mixed.skin_palettes.insert(99, make_palette(3)); // unused palette must not inflate stats
+    for (idx, (mesh_name, pal_key)) in [
+        ("prep", Some(1)),
+        ("raw", Some(1)),
+        ("prep", Some(2)),
+        ("prep", Some(1)), // duplicate pair
+        ("raw", None),     // unskinned
+        ("raw", Some(1)),  // duplicate pair
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut inst = Instance::new(
+            1 + idx as u64,
+            "mix",
+            Primitive::Custom(mesh_name.into()),
+            Vec3::X * idx as f32,
+            Material::default(),
+        );
+        inst.skin_palette = pal_key;
+        f_mixed.instances.push(inst);
+    }
+    let p_mixed = PreparedFrame::prepare(&f_mixed).unwrap();
+    assert_eq!(
+        p_mixed.skin_stats(),
+        PreparedSkinStats {
+            distinct_posed_pairs: 3, // ("prep",1), ("raw",1), ("prep",2)
+            skinned_instances: 5,
+            posed_vertices_walked: 2 * vcount + 4,
+            influence_blends_computed: 3, // 1 blend per pair (uniform/rigid)
+            normal_cofactor_fallbacks: 0,
+        }
+    );
 }

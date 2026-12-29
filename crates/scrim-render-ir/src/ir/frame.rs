@@ -17,7 +17,6 @@ use super::{
     PreparedMesh, Primitive, SkinInfluenceData, SkinPaletteData, TextureColorSpace, TextureData,
     render_err,
 };
-use crate::mesh::skin::{MAX_SKIN_BONES, validate_skin_influences, validate_skin_palette};
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
 use scrim_core::glam::{Vec3, Vec4};
@@ -188,6 +187,24 @@ pub struct ProjectedInstance {
 pub(super) type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
 type CustomMeshHashes<'a> = BTreeMap<&'a str, std::sync::OnceLock<[u64; 2]>>;
 
+/// Deterministic CPU skinning validation counters captured during [`PreparedFrame::prepare`].
+///
+/// Useful for scaling regression gates and frame-preparation telemetry without mutating
+/// [`Frame`] or affecting [`Frame::ir_hash`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedSkinStats {
+    /// Distinct `(mesh, palette)` pairs validated and bounded during preparation.
+    pub distinct_posed_pairs: u64,
+    /// Total skinned instances referencing a validated `(mesh, palette)` pair.
+    pub skinned_instances: u64,
+    /// Total bind vertices walked across all distinct `(mesh, palette)` pairs.
+    pub posed_vertices_walked: u64,
+    /// Distinct consecutive influence blends evaluated (lower when adjacent vertices share weights).
+    pub influence_blends_computed: u64,
+    /// Vertices that fell back from the analytical normal certificate to exact 3× cofactor checks.
+    pub normal_cofactor_fallbacks: u64,
+}
+
 /// One validated, immutable frame and the local bounds of every referenced
 /// custom mesh in each pose. Share it across inspection, projection, hashing
 /// and rendering. Drop it before changing any part of the source frame.
@@ -206,22 +223,30 @@ pub struct PreparedFrame<'a> {
     frame: &'a Frame,
     pub(super) custom_bounds: CustomBounds<'a>,
     custom_mesh_hashes: CustomMeshHashes<'a>,
+    skin_stats: PreparedSkinStats,
 }
 
 impl<'a> PreparedFrame<'a> {
     /// Validate and collect local bounds once per distinct mesh/palette pair.
     pub fn prepare(frame: &'a Frame) -> Result<Self, Error> {
-        let (custom_bounds, custom_mesh_hashes) = frame.validate_and_collect(true)?;
+        let (custom_bounds, custom_mesh_hashes, skin_stats) = frame.validate_and_collect(true)?;
         Ok(Self {
             frame,
             custom_bounds,
             custom_mesh_hashes,
+            skin_stats,
         })
     }
 
     /// The exact frame used for preparation.
     pub fn frame(&self) -> &'a Frame {
         self.frame
+    }
+
+    /// Deterministic CPU skinning validation counters recorded during [`Self::prepare`].
+    #[inline]
+    pub fn skin_stats(&self) -> PreparedSkinStats {
+        self.skin_stats
     }
 
     /// Canonical Render IR digest. Reuses validation, including skin checks.
@@ -377,7 +402,7 @@ impl Frame {
     fn validate_and_collect(
         &self,
         collect_static: bool,
-    ) -> Result<(CustomBounds<'_>, CustomMeshHashes<'_>), Error> {
+    ) -> Result<(CustomBounds<'_>, CustomMeshHashes<'_>, PreparedSkinStats), Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
             return Err(render_err(format!(
                 "frame.elapsed_s = {} must be finite and >= 0.0",
@@ -471,9 +496,9 @@ impl Frame {
             )));
         }
         let mut total_skin_mats = 0usize;
-        for (&key, pal) in &self.skin_palettes {
-            validate_skin_palette(pal.matrices())
-                .map_err(|e| render_err(format!("skin_palettes[{key}]: {}", e.message)))?;
+        for pal in self.skin_palettes.values() {
+            // `SkinPaletteData` validates finiteness, affine bottom rows, and positive
+            // determinants once at construction; only frame-wide matrix budget checks remain.
             total_skin_mats = total_skin_mats
                 .checked_add(pal.bone_count())
                 .ok_or_else(|| render_err("skin_palettes matrix count overflow"))?;
@@ -496,8 +521,8 @@ impl Frame {
                     "skin_influences[{name:?}] has no matching custom_meshes or prepared_meshes entry"
                 ))
             })?;
-            validate_skin_influences(inf.influences(), MAX_SKIN_BONES)
-                .map_err(|e| render_err(format!("skin_influences[{name:?}]: {}", e.message)))?;
+            // `SkinInfluenceData` validates count, joint bounds (< MAX_SKIN_BONES), and
+            // normalized weights once at construction.
             if inf.len() != mesh.vertices.len() {
                 return Err(render_err(format!(
                     "skin_influences[{name:?}] length {} does not match custom mesh {name:?} vertex count {}",
@@ -570,6 +595,7 @@ impl Frame {
         }
         let mut sampled_meshes = std::collections::BTreeSet::new();
         let mut bounds = CustomBounds::new();
+        let mut skin_stats = PreparedSkinStats::default();
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
         for (i, inst) in self.instances.iter().enumerate() {
@@ -593,18 +619,34 @@ impl Frame {
                         inst.label
                     ))
                 })?;
+                skin_stats.skinned_instances += 1;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     bounds.entry((name.as_str(), Some(pkey)))
                 {
-                    let mesh = self
-                        .custom_mesh(name)
-                        .expect("validated custom mesh exists");
-                    let local = inf.posed_bounds(mesh, pal).map_err(|e| {
-                        render_err(format!(
-                            "instances[{i}] ({}) skinning validation failed: {}",
-                            inst.label, e.message
-                        ))
-                    })?;
+                    let (mesh, normal_range) = if let Some(pm) = self.prepared_meshes.get(name) {
+                        (pm.mesh(), Some(pm.normal_len_sq_range()))
+                    } else {
+                        (
+                            self.custom_meshes
+                                .get(name)
+                                .expect("validated custom mesh exists"),
+                            None,
+                        )
+                    };
+                    // Every custom_meshes entry passed `mesh.validate(...)` above and every
+                    // prepared_meshes entry passed `MeshData::validate` at construction.
+                    let (local, telemetry) = inf
+                        .posed_bounds(mesh, pal, true, normal_range)
+                        .map_err(|e| {
+                            render_err(format!(
+                                "instances[{i}] ({}) skinning validation failed: {}",
+                                inst.label, e.message
+                            ))
+                        })?;
+                    skin_stats.distinct_posed_pairs += 1;
+                    skin_stats.posed_vertices_walked += telemetry.vertices_walked;
+                    skin_stats.influence_blends_computed += telemetry.influence_blends;
+                    skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
                     entry.insert(local);
                 }
             } else if collect_static
@@ -709,7 +751,7 @@ impl Frame {
                 }
             }
         }
-        Ok((bounds, custom_mesh_hashes))
+        Ok((bounds, custom_mesh_hashes, skin_stats))
     }
 
     fn custom_local_aabb(
@@ -719,9 +761,18 @@ impl Frame {
         label: &str,
     ) -> Result<Aabb, Error> {
         if let Some(pkey) = skin_palette {
-            let mesh = self.custom_mesh(name).ok_or_else(|| {
-                render_err(format!("instance {label:?}: unknown custom mesh {name:?}"))
-            })?;
+            let (mesh, bind_vertices_validated, normal_range) =
+                if let Some(mesh) = self.custom_meshes.get(name) {
+                    // Direct `instance_world_aabb` / `scene_aabb` queries may inspect an unvalidated
+                    // `Frame::custom_meshes` entry, so keep full per-vertex bind validation on it.
+                    (mesh, false, None)
+                } else if let Some(pm) = self.prepared_meshes.get(name) {
+                    (pm.mesh(), true, Some(pm.normal_len_sq_range()))
+                } else {
+                    return Err(render_err(format!(
+                        "instance {label:?}: unknown custom mesh {name:?}"
+                    )));
+                };
             let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
                 render_err(format!(
                     "instance {label:?}: missing skin_palette key {pkey}"
@@ -732,7 +783,8 @@ impl Frame {
                     "instance {label:?}: custom mesh {name:?} has no matching skin_influences"
                 ))
             })?;
-            inf.posed_bounds(mesh, pal)
+            inf.posed_bounds(mesh, pal, bind_vertices_validated, normal_range)
+                .map(|(aabb, _)| aabb)
         } else if let Some(pm) = self.prepared_meshes.get(name) {
             Ok(pm.local_aabb())
         } else {

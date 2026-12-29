@@ -273,9 +273,323 @@ pub fn skin_vertices_into(
     Ok(())
 }
 
-/// Validates a skinned mesh against a skin palette with the exact same per-vertex
-/// determinant and transformed-normal rules as [`skin_vertices_into`], returning
-/// its deformed local-space [`Aabb`] with zero heap allocations.
+/// Per-pair deterministic CPU telemetry from [`validate_and_bounds_skinned_prevalidated`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PosedBoundsTelemetry {
+    pub vertices_walked: u64,
+    pub influence_blends: u64,
+    pub cofactor_fallbacks: u64,
+}
+
+#[inline]
+fn blend_fast(inf: &SkinInfluence, palette: &[[f32; 16]]) -> [Triple; 4] {
+    let w = inf.weights;
+    let m0 = &palette[usize::from(inf.joints[0])];
+    // Rigid single-bone fast path: weights = [1.0, 0.0, 0.0, 0.0].
+    if w[0] == 1.0 && w[1] == 0.0 && w[2] == 0.0 && w[3] == 0.0 {
+        return [
+            [m0[0], m0[1], m0[2]],
+            [m0[4], m0[5], m0[6]],
+            [m0[8], m0[9], m0[10]],
+            [m0[12], m0[13], m0[14]],
+        ];
+    }
+    let m1 = &palette[usize::from(inf.joints[1])];
+    // Two-bone fast path: contiguous 16-lane blend preserves exact IEEE-754 lane math.
+    if w[2] == 0.0 && w[3] == 0.0 {
+        let (w0, w1) = (w[0], w[1]);
+        let mut out = [0.0_f32; 16];
+        for i in 0..16 {
+            out[i] = w0 * m0[i] + w1 * m1[i];
+        }
+        return [
+            [out[0], out[1], out[2]],
+            [out[4], out[5], out[6]],
+            [out[8], out[9], out[10]],
+            [out[12], out[13], out[14]],
+        ];
+    }
+    let m2 = &palette[usize::from(inf.joints[2])];
+    let m3 = &palette[usize::from(inf.joints[3])];
+    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+    let mut out = [0.0_f32; 16];
+    for i in 0..16 {
+        out[i] = (w0 * m0[i] + w1 * m1[i]) + (w2 * m2[i] + w3 * m3[i]);
+    }
+    [
+        [out[0], out[1], out[2]],
+        [out[4], out[5], out[6]],
+        [out[8], out[9], out[10]],
+        [out[12], out[13], out[14]],
+    ]
+}
+
+/// Fast pure-`f32` sufficient certificate for well-conditioned skeletal blends on
+/// meshes whose bind normals satisfy `0.01 < min_n2 <= max_n2 < 256.0`.
+///
+/// Whenever `f2 < 256.0`, every linear entry has `|M_jk| < 16.0`, so `det32` and
+/// `mag32` are guaranteed finite with rounding error `<= 3.1e-7 * mag32`.
+/// Requiring `det32 > 1e-2 && det32 > 1e-4 * mag32` guarantees exact
+/// `det_exact > 0.996 * det32 > 0.996e-2` and satisfies all three inequalities of
+/// [`normal_certificate_ok`] with >15× margin on the lower bound, >9 orders on the
+/// cancellation bound, and >26 orders on the finiteness bound.
+///
+/// Any matrix failing this guard falls through to the exact `f64` [`triple`] +
+/// [`normal_certificate_ok`] + 3× cofactor check — zero false accepts or rejects.
+#[inline]
+fn fast_well_conditioned_blend(cols: &[Triple; 3]) -> bool {
+    let f2 = (norm_sq(cols[0]) + norm_sq(cols[1])) + norm_sq(cols[2]);
+    if !(f2 > 0.0 && f2 < 256.0) {
+        return false;
+    }
+    let [x, y, z] = cols[0];
+    let [p, q, r] = cols[1];
+    let [u, v, w] = cols[2];
+    let t0 = x * q * w;
+    let t1 = -x * r * v;
+    let t2 = y * r * u;
+    let t3 = -y * p * w;
+    let t4 = z * p * v;
+    let t5 = -z * q * u;
+    let det32 = ((t0 + t1) + (t2 + t3)) + (t4 + t5);
+    let mag32 = ((t0.abs() + t1.abs()) + (t2.abs() + t3.abs())) + (t4.abs() + t5.abs());
+    det32 > 1e-2 && det32 > 1e-4 * mag32
+}
+
+#[inline]
+fn frobenius_sq([x, y, z]: &[Triple; 3]) -> f64 {
+    let sq = |v: Triple| {
+        let a = f64::from(v[0]);
+        let b = f64::from(v[1]);
+        let c = f64::from(v[2]);
+        (a * a + b * b) + c * c
+    };
+    (sq(*x) + sq(*y)) + sq(*z)
+}
+
+/// Conservative, sqrt-free `f64` certificate proving that for every bind normal `n`
+/// with `min_n2 <= norm_sq(n) <= max_n2`, the transformed cofactor normal `n_out = C n`
+/// computed via three [`triple`] calls is strictly finite (`norm_sq(n_out) < 1e34 < f32::MAX`)
+/// and strictly non-degenerate (`norm_sq(n_out) > 1e-12`).
+///
+/// Proof sketch:
+/// - `det = triple(c0, c1, c2, 1e-12) > 0` implies exact `|det_exact(M)| > 0.5 * det`
+///   because `triple` suppresses values within `8 * f64::EPSILON * magnitude` while the
+///   6-term `f64` rounding error is at most `3 * f64::EPSILON * magnitude`.
+/// - By `M^T (C n) = (det_exact M) n`, `||C n||_2 >= |det_exact M| ||n||_2 / ||M||_F`,
+///   giving `||C n||_2^2 > 0.24 * det^2 * min_n2 / f2`.
+/// - By Cauchy-Schwarz and AM-GM, each component's 6-term `magnitude_i` satisfies
+///   `magnitude_i <= sqrt(2) ||n||_2 ||r1||_2 ||r2||_2 <= (1 / sqrt(2)) ||n||_2 ||M||_F^2`,
+///   so `norm_sq(n_out) < 3 * max_n2 * f2^2` (even after `as f32` and `f32` `norm_sq` rounding)
+///   and `triple(..., 0.0)` cancellation/zeroing perturbations satisfy
+///   `||v_computed - C n||_2^2 < 1.5e-29 * max_n2 * f2^2`.
+/// - Requiring `0.06 * det^2 * min_n2 >= 1e-26 * max_n2 * f2^3` forces the perturbation
+///   below `0.5 * ||C n||_2`, and `det^2 * min_n2 > 2.56e-10 * f2` guarantees
+///   `norm_sq(n_out) > 1.5e-11 > 1e-12` including `f64 -> f32` cast and `f32` `norm_sq` rounding.
+///
+/// Whenever this certificate returns `false` (extreme shear, tiny determinant, or huge
+/// scale), callers fall back to the exact 3× [`triple`] cofactor evaluation — yielding
+/// zero false accepts and zero false rejects.
+#[inline]
+fn normal_certificate_ok(det: f64, f2: f64, min_n2: f32, max_n2: f32) -> bool {
+    let min_n = f64::from(min_n2);
+    let max_n = f64::from(max_n2);
+    if !(f2.is_finite()
+        && f2 > 0.0
+        && f2 < 1e60
+        && min_n.is_finite()
+        && min_n > 0.0
+        && max_n.is_finite()
+        && max_n >= min_n)
+    {
+        return false;
+    }
+    let f2_sq = f2 * f2;
+    let det2_min = det * det * min_n;
+    3.0 * max_n * f2_sq < 1e34
+        && 0.06 * det2_min >= 1e-26 * max_n * f2_sq * f2
+        && det2_min > 2.56e-10 * f2
+}
+
+#[inline]
+fn transform_normal(normal: Triple, [x, y, z]: &[Triple; 3]) -> Triple {
+    let row = |i: usize| [x[i], y[i], z[i]];
+    std::array::from_fn(|i| triple(normal, row((i + 1) % 3), row((i + 2) % 3), 0.) as f32)
+}
+
+/// Validates a skinned mesh against a pre-validated [`SkinPaletteData`](crate::ir::SkinPaletteData)
+/// and [`SkinInfluenceData`](crate::ir::SkinInfluenceData) with bit-exact identical error and
+/// local-space [`Aabb`] semantics as [`skin_vertices_into`], with zero heap allocations.
+///
+/// Callers must only pass `influences` / `max_referenced_joint` from a validated
+/// `SkinInfluenceData` (`1..=MAX_VERTICES_PER_MESH`, valid nonnegative weights summing to 1,
+/// `max_referenced_joint` equal to the maximum joint index across all 4 lanes) and `palette`
+/// from a validated `SkinPaletteData` (`1..=MAX_SKIN_BONES`, finite affine matrices with
+/// positive determinant `> 1e-12`).
+///
+/// Pass `bind_vertices_validated = true` only when every bind vertex already passed
+/// `MeshData::validate`, and `normal_len_sq_range = Some((min_n2, max_n2))` only when
+/// precomputed over all vertices of `bind_vertices`.
+pub(crate) fn validate_and_bounds_skinned_prevalidated(
+    bind_vertices: &[Vertex],
+    influences: &[SkinInfluence],
+    max_referenced_joint: u16,
+    palette: &[[f32; 16]],
+    bind_vertices_validated: bool,
+    normal_len_sq_range: Option<(f32, f32)>,
+) -> Result<(Aabb, PosedBoundsTelemetry), Error> {
+    if bind_vertices.len() != influences.len() {
+        return Err(render_err(format!(
+            "skin influence count {} does not match mesh vertex count {}",
+            influences.len(),
+            bind_vertices.len()
+        )));
+    }
+    palette_size(palette.len())?;
+    if !(1..=MAX_VERTICES_PER_MESH).contains(&influences.len()) {
+        return Err(render_err(format!(
+            "skin influence count {} outside 1..={MAX_VERTICES_PER_MESH}",
+            influences.len()
+        )));
+    }
+    let palette_len = palette.len();
+    if usize::from(max_referenced_joint) >= palette_len {
+        for (i, inf) in influences.iter().enumerate() {
+            for (lane, &j) in inf.joints.iter().enumerate() {
+                if usize::from(j) >= palette_len {
+                    return Err(render_err(format!(
+                        "skin influence[{i}] lane {lane} joint {j} outside palette length {palette_len}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mesh_normals_well_scaled = matches!(
+        normal_len_sq_range,
+        Some((lo, hi)) if lo > 0.01 && hi < 256.0
+    );
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+
+    let mut last_key: Option<([u16; 4], [u32; 4])> = None;
+    let mut last_cols: [Triple; 4] = [[0.0; 3]; 4];
+    let mut last_det: f64 = 0.0;
+    let mut last_f2: f64 = 0.0;
+    let mut last_mesh_cert_ok = false;
+
+    let mut influence_blends = 0u64;
+    let mut cofactor_fallbacks = 0u64;
+
+    for (i, (v, inf)) in bind_vertices.iter().zip(influences).enumerate() {
+        let mut vertex_n2 = 0.0_f32;
+        if !bind_vertices_validated {
+            vertex_n2 = norm_sq(v.normal);
+            if !v.uv.iter().chain(&v.position).all(|c| c.is_finite())
+                || !vertex_n2.is_finite()
+                || vertex_n2 <= 1e-12
+            {
+                return Err(render_err(format!("invalid skin bind vertex[{i}]")));
+            }
+        }
+
+        let key = (inf.joints, inf.weights.map(f32::to_bits));
+        if last_key != Some(key) {
+            let cols = blend_fast(inf, palette);
+            let lin = [cols[0], cols[1], cols[2]];
+            if mesh_normals_well_scaled && fast_well_conditioned_blend(&lin) {
+                last_mesh_cert_ok = true;
+            } else {
+                let det = triple(cols[0], cols[1], cols[2], 1e-12);
+                if !det.is_finite() || det <= 0.0 {
+                    return Err(render_err(format!(
+                        "skin vertex[{i}] blend needs positive determinant > 1e-12"
+                    )));
+                }
+                let f2 = frobenius_sq(&lin);
+                last_det = det;
+                last_f2 = f2;
+                last_mesh_cert_ok = match normal_len_sq_range {
+                    Some((min_n2, max_n2)) => normal_certificate_ok(det, f2, min_n2, max_n2),
+                    None => false,
+                };
+            }
+            last_key = Some(key);
+            last_cols = cols;
+            influence_blends += 1;
+        }
+
+        let lin = [last_cols[0], last_cols[1], last_cols[2]];
+        let p = apply(lin, v.position);
+        let px = p[0] + last_cols[3][0];
+        let py = p[1] + last_cols[3][1];
+        let pz = p[2] + last_cols[3][2];
+        if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
+            return Err(render_err(format!(
+                "skin vertex[{i}] has a non-finite position or degenerate transformed normal"
+            )));
+        }
+
+        if !last_mesh_cert_ok {
+            let cert_ok = if normal_len_sq_range.is_none() {
+                if bind_vertices_validated {
+                    vertex_n2 = norm_sq(v.normal);
+                }
+                normal_certificate_ok(last_det, last_f2, vertex_n2, vertex_n2)
+            } else {
+                false
+            };
+            if !cert_ok {
+                cofactor_fallbacks += 1;
+                let n_out = transform_normal(v.normal, &lin);
+                let n_len = norm_sq(n_out);
+                if !n_len.is_finite() || n_len <= 1e-12 {
+                    return Err(render_err(format!(
+                        "skin vertex[{i}] has a non-finite position or degenerate transformed normal"
+                    )));
+                }
+            }
+        }
+
+        if px < min_x {
+            min_x = px;
+        }
+        if py < min_y {
+            min_y = py;
+        }
+        if pz < min_z {
+            min_z = pz;
+        }
+        if px > max_x {
+            max_x = px;
+        }
+        if py > max_y {
+            max_y = py;
+        }
+        if pz > max_z {
+            max_z = pz;
+        }
+    }
+
+    let aabb = Aabb {
+        min: Vec3::new(c0(min_x), c0(min_y), c0(min_z)),
+        max: Vec3::new(c0(max_x), c0(max_y), c0(max_z)),
+    };
+    let telemetry = PosedBoundsTelemetry {
+        vertices_walked: bind_vertices.len() as u64,
+        influence_blends,
+        cofactor_fallbacks,
+    };
+    Ok((aabb, telemetry))
+}
+
+/// Reference oracle for testing bit-exact parity with [`validate_and_bounds_skinned_prevalidated`].
+#[cfg(test)]
 pub(crate) fn validate_and_bounds_skinned(
     bind_vertices: &[Vertex],
     influences: &[SkinInfluence],
@@ -1710,4 +2024,400 @@ pub fn skin_vertices_dqs_into(
 
     out_vertices.copy_from_slice(&staged);
     Ok(())
+}
+
+#[cfg(test)]
+mod prevalidated_tests {
+    use super::*;
+    use scrim_core::glam::Mat4;
+    use scrim_math::spatial::{quat_from_axis_angle, quat_from_rotation_z};
+
+    fn max_joint_of(influences: &[SkinInfluence]) -> u16 {
+        influences
+            .iter()
+            .flat_map(|inf| inf.joints)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn normal_range_of(vertices: &[Vertex]) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = 0.0_f32;
+        for v in vertices {
+            let n2 = norm_sq(v.normal);
+            if n2 < lo {
+                lo = n2;
+            }
+            if n2 > hi {
+                hi = n2;
+            }
+        }
+        (lo, hi)
+    }
+
+    fn assert_aabb_bit_exact(a: Aabb, b: Aabb, ctx: &str) {
+        assert_eq!(
+            a.min.to_array().map(f32::to_bits),
+            b.min.to_array().map(f32::to_bits),
+            "{ctx}: Aabb.min bits differ: {a:?} vs {b:?}"
+        );
+        assert_eq!(
+            a.max.to_array().map(f32::to_bits),
+            b.max.to_array().map(f32::to_bits),
+            "{ctx}: Aabb.max bits differ: {a:?} vs {b:?}"
+        );
+    }
+
+    #[test]
+    fn prevalidated_matches_oracle_bit_exact_across_modes_and_negative_zeros() {
+        let mut palette = Vec::new();
+        for b in 0..8usize {
+            let angle = 0.37 * (b as f32) - 0.5;
+            let axis = Vec3::new(1.0 + b as f32 * 0.2, 0.5, -0.3 - b as f32 * 0.1).normalize();
+            let scale = Vec3::new(0.6 + 0.15 * b as f32, 1.4 - 0.08 * b as f32, 0.9);
+            let trans = Vec3::new(-0.0, 0.25 * b as f32, -0.4 * b as f32);
+            let mut cols = Mat4::from_scale_rotation_translation(
+                scale,
+                quat_from_axis_angle(axis, angle),
+                trans,
+            )
+            .to_cols_array();
+            if b == 0 {
+                // Inject -0.0 entries to verify signed-zero bit parity after canonicalization.
+                cols[1] = -0.0;
+                cols[12] = -0.0;
+            }
+            palette.push(cols);
+        }
+
+        let mut vertices = Vec::new();
+        let mut influences = Vec::new();
+        for i in 0..96usize {
+            let t = i as f32 / 95.0;
+            let pos = [
+                t * 2.0 - 1.0,
+                (i % 7) as f32 * 0.15 - 0.4,
+                if i % 5 == 0 { -0.0 } else { t - 0.5 },
+            ];
+            let nrm = [0.2 + (i % 3) as f32 * 0.3, -0.4 + (i % 5) as f32 * 0.2, 0.8];
+            vertices.push(Vertex::new(pos, nrm, [t, 1.0 - t]));
+
+            let inf = match i % 4 {
+                // Consecutive rigid run + mixed single/two/four-bone weights
+                0 => SkinInfluence::rigid((i / 12) as u16 % 8),
+                1 => {
+                    SkinInfluence::from_two((i % 8) as u16, 0.3, ((i + 3) % 8) as u16, 0.7).unwrap()
+                }
+                2 => SkinInfluence::try_normalized(
+                    [
+                        (i % 8) as u16,
+                        ((i + 1) % 8) as u16,
+                        ((i + 2) % 8) as u16,
+                        ((i + 3) % 8) as u16,
+                    ],
+                    [0.1 + 0.01 * (i % 9) as f32, 0.25, 0.35, 0.30],
+                )
+                .unwrap(),
+                _ => SkinInfluence {
+                    joints: [(i % 8) as u16, ((i + 5) % 8) as u16, 0, 0],
+                    weights: [0.0, 1.0, 0.0, 0.0],
+                },
+            };
+            influences.push(inf);
+        }
+
+        let oracle = validate_and_bounds_skinned(&vertices, &influences, &palette).unwrap();
+        let max_j = max_joint_of(&influences);
+        let range = normal_range_of(&vertices);
+
+        let (fast_prep, tel_prep) = validate_and_bounds_skinned_prevalidated(
+            &vertices,
+            &influences,
+            max_j,
+            &palette,
+            true,
+            Some(range),
+        )
+        .unwrap();
+        assert_aabb_bit_exact(fast_prep, oracle, "prepared_mesh fast path");
+        assert_eq!(tel_prep.vertices_walked, vertices.len() as u64);
+        assert_eq!(tel_prep.cofactor_fallbacks, 0);
+
+        let (fast_raw, tel_raw) = validate_and_bounds_skinned_prevalidated(
+            &vertices,
+            &influences,
+            max_j,
+            &palette,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_aabb_bit_exact(fast_raw, oracle, "raw unvalidated fast path");
+        assert_eq!(tel_raw.vertices_walked, vertices.len() as u64);
+        assert_eq!(tel_raw.cofactor_fallbacks, 0);
+
+        // Also match full `skin_vertices_into` deformed vertex positions bit-for-bit.
+        let mut skinned = vec![Vertex::new([0.0; 3], [0.0, 0.0, 1.0], [0.0; 2]); vertices.len()];
+        skin_vertices_into(&vertices, &influences, &palette, &mut skinned).unwrap();
+        let mut min_v = Vec3::splat(f32::INFINITY);
+        let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+        for v in &skinned {
+            min_v.x = dmath::min(min_v.x, v.position[0]);
+            min_v.y = dmath::min(min_v.y, v.position[1]);
+            min_v.z = dmath::min(min_v.z, v.position[2]);
+            max_v.x = dmath::max(max_v.x, v.position[0]);
+            max_v.y = dmath::max(max_v.y, v.position[1]);
+            max_v.z = dmath::max(max_v.z, v.position[2]);
+        }
+        let skinned_aabb = Aabb {
+            min: Vec3::new(c0(min_v.x), c0(min_v.y), c0(min_v.z)),
+            max: Vec3::new(c0(max_v.x), c0(max_v.y), c0(max_v.z)),
+        };
+        assert_aabb_bit_exact(fast_prep, skinned_aabb, "vs skin_vertices_into");
+    }
+
+    #[test]
+    fn prevalidated_fallback_catches_collapsed_and_overflowing_normals_and_bad_blends() {
+        // 1) Short replacement palette — even when the OOB joint has weight 0.0!
+        let verts = vec![
+            Vertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            Vertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ];
+        let infs = vec![
+            SkinInfluence::rigid(0),
+            SkinInfluence {
+                joints: [0, 5, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        let short_pal = vec![Mat4::IDENTITY.to_cols_array(); 2];
+        let oracle_err = validate_and_bounds_skinned(&verts, &infs, &short_pal).unwrap_err();
+        let fast_err = validate_and_bounds_skinned_prevalidated(
+            &verts,
+            &infs,
+            max_joint_of(&infs),
+            &short_pal,
+            true,
+            Some(normal_range_of(&verts)),
+        )
+        .unwrap_err();
+        assert_eq!(fast_err.message, oracle_err.message);
+        assert!(
+            fast_err
+                .message
+                .contains("skin influence[1] lane 1 joint 5 outside palette length 2")
+        );
+
+        // 2) Opposite 180-degree rotation blend collapses determinant to 0.
+        let deg_pal = vec![
+            Mat4::IDENTITY.to_cols_array(),
+            Mat4::from_quat(quat_from_rotation_z(std::f32::consts::PI)).to_cols_array(),
+        ];
+        let half = vec![SkinInfluence::from_two(0, 0.5, 1, 0.5).unwrap(); 2];
+        let oracle_det_err = validate_and_bounds_skinned(&verts, &half, &deg_pal).unwrap_err();
+        let fast_det_err = validate_and_bounds_skinned_prevalidated(
+            &verts,
+            &half,
+            max_joint_of(&half),
+            &deg_pal,
+            true,
+            Some(normal_range_of(&verts)),
+        )
+        .unwrap_err();
+        assert_eq!(fast_det_err.message, oracle_det_err.message);
+        assert!(
+            fast_det_err
+                .message
+                .contains("positive determinant > 1e-12")
+        );
+
+        // 3) Extreme anisotropic squash: det = 1e-11 > 1e-12 (valid palette!),
+        //    but cofactor on [0, 0, 1] is 1e-7 * 1e-7 = 1e-14 -> norm_sq = 1e-28 <= 1e-12!
+        let squash = Mat4::from_scale(Vec3::new(1e-7, 1e-7, 1e3)).to_cols_array();
+        validate_skin_palette(&[squash]).unwrap();
+        let rigid0 = vec![SkinInfluence::rigid(0); 2];
+        let oracle_nrm_err = validate_and_bounds_skinned(&verts, &rigid0, &[squash]).unwrap_err();
+        let fast_nrm_err = validate_and_bounds_skinned_prevalidated(
+            &verts,
+            &rigid0,
+            0,
+            &[squash],
+            true,
+            Some(normal_range_of(&verts)),
+        )
+        .unwrap_err();
+        assert_eq!(fast_nrm_err.message, oracle_nrm_err.message);
+        assert!(
+            fast_nrm_err
+                .message
+                .contains("degenerate transformed normal")
+        );
+
+        // 4) Same extreme squash with normal along X ([1, 0, 0]) yields cofactor 1e-7 * 1e3 = 1e-4
+        //    (norm_sq = 1e-8 > 1e-12), so it is VALID and MUST succeed via cofactor fallback!
+        let valid_x_verts = vec![
+            Vertex::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex::new([2.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0]),
+        ];
+        let oracle_ok = validate_and_bounds_skinned(&valid_x_verts, &rigid0, &[squash]).unwrap();
+        let (fast_ok, tel_ok) = validate_and_bounds_skinned_prevalidated(
+            &valid_x_verts,
+            &rigid0,
+            0,
+            &[squash],
+            true,
+            Some(normal_range_of(&valid_x_verts)),
+        )
+        .unwrap();
+        assert_aabb_bit_exact(fast_ok, oracle_ok, "valid extreme squash fallback");
+        assert_eq!(
+            tel_ok.cofactor_fallbacks, 2,
+            "extreme shear must trigger exact cofactor fallback on every vertex"
+        );
+
+        // 5) Huge scale causes transformed normal norm_sq to overflow f32::MAX (must reject!).
+        let huge = Mat4::from_scale(Vec3::splat(1e12)).to_cols_array();
+        validate_skin_palette(&[huge]).unwrap();
+        let oracle_ovf = validate_and_bounds_skinned(&verts, &rigid0, &[huge]).unwrap_err();
+        let fast_ovf = validate_and_bounds_skinned_prevalidated(
+            &verts,
+            &rigid0,
+            0,
+            &[huge],
+            true,
+            Some(normal_range_of(&verts)),
+        )
+        .unwrap_err();
+        assert_eq!(fast_ovf.message, oracle_ovf.message);
+
+        // 6) Huge translation causes deformed position overflow (must reject!).
+        let huge_t = Mat4::from_translation(Vec3::new(3e38, 0.0, 0.0)).to_cols_array();
+        let huge_v = vec![Vertex::new([2e38, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0])];
+        let oracle_pos_ovf =
+            validate_and_bounds_skinned(&huge_v, &[SkinInfluence::rigid(0)], &[huge_t])
+                .unwrap_err();
+        let fast_pos_ovf = validate_and_bounds_skinned_prevalidated(
+            &huge_v,
+            &[SkinInfluence::rigid(0)],
+            0,
+            &[huge_t],
+            true,
+            Some(normal_range_of(&huge_v)),
+        )
+        .unwrap_err();
+        assert_eq!(fast_pos_ovf.message, oracle_pos_ovf.message);
+
+        // 7) Unvalidated bind vertex (NaN UV / zero normal) rejected when bind_vertices_validated = false.
+        let bad_v = vec![Vertex::new([0.0; 3], [0.0, 0.0, 1.0], [f32::NAN, 0.0])];
+        let oracle_bad_v =
+            validate_and_bounds_skinned(&bad_v, &[SkinInfluence::rigid(0)], &short_pal)
+                .unwrap_err();
+        let fast_bad_v = validate_and_bounds_skinned_prevalidated(
+            &bad_v,
+            &[SkinInfluence::rigid(0)],
+            0,
+            &short_pal,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(fast_bad_v.message, oracle_bad_v.message);
+        assert!(fast_bad_v.message.contains("invalid skin bind vertex[0]"));
+    }
+
+    #[test]
+    fn prevalidated_run_length_transitions_and_threshold_boundaries() {
+        // Palette mixing:
+        //   bone 0: identity (fast_well_conditioned_blend = true)
+        //   bone 1: extreme anisotropic squash det=1e-11 (fast = false, normal_certificate_ok = false -> cofactor fallback)
+        //   bone 2: uniform scale 9.5 -> f2 = 270.75 > 256.0 (fast = false, f64 normal_certificate_ok = true)
+        //   bone 3: uniform scale 0.15 -> det32 = 0.003375 < 1e-2 (fast = false, f64 normal_certificate_ok = true)
+        let palette = vec![
+            Mat4::IDENTITY.to_cols_array(),
+            Mat4::from_scale(Vec3::new(1e-7, 1e-7, 1e3)).to_cols_array(),
+            Mat4::from_scale(Vec3::splat(9.5)).to_cols_array(),
+            Mat4::from_scale(Vec3::splat(0.15)).to_cols_array(),
+        ];
+        validate_skin_palette(&palette).unwrap();
+
+        // Transition sequence in one mesh:
+        //   v0: bone 0 (fast hit)
+        //   v1: bone 1 (slow miss -> cofactor fallback; normal [1,0,0] valid)
+        //   v2: bone 1 (repeat hit on same slow key -> MUST still run cofactor fallback!)
+        //   v3: bone 2 (straddles f2 > 256 -> f64 cert accepts with 0 fallback)
+        //   v4: bone 3 (straddles det32 < 1e-2 -> f64 cert accepts with 0 fallback)
+        //   v5: bone 0 (back to fast hit)
+        let verts = vec![
+            Vertex::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex::new([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.2, 0.0]),
+            Vertex::new([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.4, 0.0]),
+            Vertex::new([0.5, 1.0, 0.0], [1.0, 0.0, 0.0], [0.6, 0.0]),
+            Vertex::new([-0.5, 0.5, 0.0], [1.0, 0.0, 0.0], [0.8, 0.0]),
+            Vertex::new([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0]),
+        ];
+        let infs = vec![
+            SkinInfluence::rigid(0),
+            SkinInfluence::rigid(1),
+            SkinInfluence::rigid(1),
+            SkinInfluence::rigid(2),
+            SkinInfluence::rigid(3),
+            SkinInfluence::rigid(0),
+        ];
+
+        let oracle = validate_and_bounds_skinned(&verts, &infs, &palette).unwrap();
+        let (fast, tel) = validate_and_bounds_skinned_prevalidated(
+            &verts,
+            &infs,
+            max_joint_of(&infs),
+            &palette,
+            true,
+            Some(normal_range_of(&verts)),
+        )
+        .unwrap();
+        assert_aabb_bit_exact(fast, oracle, "run-length transition sequence");
+        assert_eq!(tel.influence_blends, 5, "v1 and v2 share one blend");
+        assert_eq!(
+            tel.cofactor_fallbacks, 2,
+            "both v1 and repeated-key v2 must run cofactor fallback"
+        );
+
+        // Raw mesh (`normal_len_sq_range = None`) where v0 and v1 share the SAME key (bone 1):
+        // v0 has valid X normal (passes cofactor), v1 has collapsing Z normal -> MUST be rejected!
+        let raw_verts = vec![
+            Vertex::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ];
+        let same_key = vec![SkinInfluence::rigid(1), SkinInfluence::rigid(1)];
+        let oracle_err = validate_and_bounds_skinned(&raw_verts, &same_key, &palette).unwrap_err();
+        let fast_err = validate_and_bounds_skinned_prevalidated(
+            &raw_verts, &same_key, 1, &palette, false, None,
+        )
+        .unwrap_err();
+        assert_eq!(fast_err.message, oracle_err.message);
+        assert!(fast_err.message.contains("skin vertex[1]"));
+
+        // Raw mesh (`normal_len_sq_range = None`) with same bone 3 (det=0.003375, f2=0.0675):
+        // v0 has huge normal (n2=100 -> f64 cert passes), v1 has tiny normal (n2=2.5e-7 -> det^2*n2 < 2.56e-10*f2 -> fallback runs, actual n_out^2 ≈ 1.27e-10 > 1e-12).
+        let mixed_n_verts = vec![
+            Vertex::new([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex::new([1.0, 0.0, 0.0], [0.0005, 0.0, 0.0], [1.0, 0.0]),
+        ];
+        let same_b3 = vec![SkinInfluence::rigid(3), SkinInfluence::rigid(3)];
+        let oracle_mixed = validate_and_bounds_skinned(&mixed_n_verts, &same_b3, &palette).unwrap();
+        let (fast_mixed, tel_mixed) = validate_and_bounds_skinned_prevalidated(
+            &mixed_n_verts,
+            &same_b3,
+            3,
+            &palette,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_aabb_bit_exact(fast_mixed, oracle_mixed, "raw mesh mixed normal lengths");
+        assert_eq!(tel_mixed.influence_blends, 1);
+        assert_eq!(
+            tel_mixed.cofactor_fallbacks, 1,
+            "only v1 with tiny normal should trigger cofactor fallback"
+        );
+    }
 }

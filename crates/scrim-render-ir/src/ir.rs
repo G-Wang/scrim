@@ -82,7 +82,7 @@ pub use self::assets::{
     SkinPaletteData, TextureColorSpace, TextureData,
 };
 pub use self::camera::{Camera, Environment};
-pub use self::frame::{Frame, PreparedFrame, ProjectedInstance};
+pub use self::frame::{Frame, PreparedFrame, PreparedSkinStats, ProjectedInstance};
 pub use self::lights::{AreaLight, DirectionalLight, DirectionalShadowBias, PointLight};
 pub use self::material::{ContactShadingConfig, Material, srgb_to_linear_channel};
 pub use self::post_fx::{
