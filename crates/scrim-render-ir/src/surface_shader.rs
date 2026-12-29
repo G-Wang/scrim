@@ -101,6 +101,12 @@ pub fn parse_surface_diagnostic_spans(error_message: &str) -> Vec<SurfaceDiagnos
 ///
 /// `eval_surface` executes in main and planar-reflection color passes; shadow-map and
 /// occluded-highlight cutouts follow base `albedo[3] * base_color_texture.a`.
+///
+/// **Platform note (Apple Silicon Metal):** When densely overlapping thin primitives evaluate
+/// screen-space quad derivatives (`fwidth` / `dpdx` / `dpdy`), Metal can vary a handful of
+/// silhouette/overlap pixels across consecutive renders of an identical `Frame` (see
+/// `docs/GPU_WORKFLOW.md`). Keep strict repeatability assertions on `Frame::ir_hash()`, shader
+/// diagnostics, or derivative-free/separated controls rather than raw `--exact` Metal pixel diffs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceShaderData {
     source: Arc<str>,
