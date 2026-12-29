@@ -7,7 +7,9 @@ use scrim_math::hash::Fnv1a64;
 use std::collections::BTreeMap;
 
 use crate::display::{QuadKind, TextureRef, UiDisplayList, UiQuad};
+use crate::font::{BUILTIN_FONT_HASH, BUILTIN_FONT_REVISION, GlyphAtlas};
 use crate::font5x7::{FontAtlas, GLYPH_H, GLYPH_W, bake_r8_atlas, glyph_index};
+use crate::raster::{UiImage, UiRasterStats, rasterize_rgba8_with_font};
 use crate::theme::UiTheme;
 use crate::tree::{
     Align, Justify, Layout, MAX_UI_NODES, NodeId, SizeSpec, UiAssets, UiCanvasBuf, UiImageBuf,
@@ -35,6 +37,12 @@ pub struct WrapKey {
     pub text_hash: u64,
     pub max_width_bits: u32,
     pub scale: u8,
+    /// Canonical `f32` bits of the effective text scale (supports non-integer scales).
+    pub scale_bits: u32,
+    /// Active font revision (`0` = built-in 5×7 face; `>= 1` = authored [`GlyphAtlas`]).
+    pub font_revision: u64,
+    /// Active font content hash (`0` = built-in 5×7 face; `GlyphAtlas::content_hash()` otherwise).
+    pub font_hash: u64,
 }
 
 /// Entry pointing into [`TextWrapCache`] line spans.
@@ -73,7 +81,8 @@ impl TextWrapCache {
         self.clock = 0;
     }
 
-    /// Computes or retrieves wrapped line byte spans `(start, end)` for `text` inside `max_width`.
+    /// Computes or retrieves wrapped line byte spans `(start, end)` for `text` inside `max_width`
+    /// using the built-in 5×7 monochrome ASCII face.
     /// Returns `(slice_start, slice_len, max_line_width_px)` with ZERO allocations on cache hit.
     pub fn wrap_lines(
         &mut self,
@@ -96,6 +105,9 @@ impl TextWrapCache {
             text_hash: h.finish(),
             max_width_bits: clamped_max.to_bits(),
             scale,
+            scale_bits: canon_f32(scale as f32).to_bits(),
+            font_revision: BUILTIN_FONT_REVISION,
+            font_hash: BUILTIN_FONT_HASH,
         };
 
         self.clock = self.clock.saturating_add(1);
@@ -132,6 +144,94 @@ impl TextWrapCache {
         };
         self.entries.insert(key, entry);
         (start_idx, span_len, canon_f32(max_line_w))
+    }
+
+    /// Computes or retrieves wrapped line byte spans `(start, end)` for `text` inside `max_width`
+    /// using an authored [`GlyphAtlas`] at an arbitrary positive finite `scale` (including
+    /// non-integer scales such as `0.75`, `1.25`, or `1.5`).
+    ///
+    /// When `wrap` is `false` or `max_width` is non-positive / non-finite (e.g. `0.0`, `NaN`, or
+    /// `INFINITY` during `Auto`-width measurement), wrapping is disabled and only explicit `'\n'`
+    /// newlines split lines. Cache keys include `(font.revision(), font.content_hash(), scale)`
+    /// so swapping atlases on a warm cache immediately invalidates stale widths and line breaks.
+    /// Returns `(slice_start, slice_len, max_line_width_px)` with ZERO allocations on cache hit.
+    pub fn wrap_lines_with_font(
+        &mut self,
+        text: &str,
+        max_width: f32,
+        scale: f32,
+        letter_gap_px: f32,
+        wrap: bool,
+        font: &GlyphAtlas,
+    ) -> Result<(usize, usize, f32), Error> {
+        let scale = canon_f32(scale);
+        if !scale.is_finite() || scale <= 0.0 || scale > 256.0 {
+            return Err(ui_err(format!(
+                "wrap_lines_with_font scale ({scale}) out of range (0.0..=256.0]"
+            )));
+        }
+        let letter_gap_px = canon_f32(letter_gap_px);
+        if !letter_gap_px.is_finite() || letter_gap_px < 0.0 || letter_gap_px > 256.0 {
+            return Err(ui_err(format!(
+                "wrap_lines_with_font letter_gap_px ({letter_gap_px}) out of range [0.0..=256.0]"
+            )));
+        }
+
+        let clamped_max = if wrap && max_width.is_finite() && max_width > 0.0 {
+            canon_f32(max_width)
+        } else {
+            f32::INFINITY
+        };
+        let mut h = Fnv1a64::new();
+        h.write_u8(u8::from(wrap));
+        h.write_f32(letter_gap_px);
+        h.write_bytes(text.as_bytes());
+        let key = WrapKey {
+            text_hash: h.finish(),
+            max_width_bits: clamped_max.to_bits(),
+            scale: 0,
+            scale_bits: scale.to_bits(),
+            font_revision: font.revision(),
+            font_hash: font.content_hash(),
+        };
+
+        self.clock = self.clock.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_use = self.clock;
+            self.hits = self.hits.saturating_add(1);
+            return Ok((
+                entry.arena_start as usize,
+                entry.arena_len as usize,
+                f32::from_bits(entry.max_line_w_bits),
+            ));
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        if self.entries.len() >= MAX_WRAP_CACHE_ENTRIES
+            || self.line_spans.len() + 64 > MAX_WRAP_SPANS
+        {
+            self.entries.clear();
+            self.line_spans.clear();
+        }
+
+        let start_idx = self.line_spans.len();
+        let max_line_w = compute_wrapped_spans_with_font(
+            text,
+            clamped_max,
+            scale,
+            letter_gap_px,
+            font,
+            &mut self.line_spans,
+        );
+        let span_len = self.line_spans.len() - start_idx;
+        let entry = WrapEntry {
+            arena_start: start_idx as u32,
+            arena_len: span_len as u32,
+            max_line_w_bits: canon_f32(max_line_w).to_bits(),
+            last_use: self.clock,
+        };
+        self.entries.insert(key, entry);
+        Ok((start_idx, span_len, canon_f32(max_line_w)))
     }
 
     #[inline]
@@ -286,6 +386,160 @@ fn compute_wrapped_spans(
     max_w
 }
 
+fn compute_wrapped_spans_with_font(
+    text: &str,
+    max_width: f32,
+    scale: f32,
+    letter_gap_px: f32,
+    font: &GlyphAtlas,
+    out: &mut Vec<(u32, u32)>,
+) -> f32 {
+    let mut max_w = 0.0_f32;
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+
+    while pos <= bytes.len() {
+        let mut nl = pos;
+        while nl < bytes.len() && bytes[nl] != b'\n' {
+            nl += 1;
+        }
+        let para_start = pos;
+        let para_end = nl;
+        let para = &text[para_start..para_end];
+
+        if para.is_empty() {
+            if out.len() < MAX_WRAP_SPANS {
+                out.push((para_start as u32, para_end as u32));
+            }
+        } else if !max_width.is_finite() {
+            let w = font.measure_str_width(para, scale, letter_gap_px);
+            max_w = dmath::max(max_w, w);
+            if out.len() < MAX_WRAP_SPANS {
+                out.push((para_start as u32, para_end as u32));
+            }
+        } else {
+            let para_span_start = out.len();
+            let mut line_start = para_start;
+            let mut line_end = para_start;
+            let mut line_chars = 0usize;
+            let mut line_pen = 0.0_f32;
+            let mut line_ext = 0.0_f32;
+            let mut cur = para_start;
+
+            while cur < para_end {
+                if line_chars == 0 {
+                    while cur < para_end && bytes[cur] == b' ' {
+                        cur += 1;
+                    }
+                    if cur >= para_end {
+                        break;
+                    }
+                    line_start = cur;
+                    line_end = cur;
+                }
+
+                let word_with_space_start = cur;
+                while cur < para_end && bytes[cur] == b' ' {
+                    cur += 1;
+                }
+                let word_start = cur;
+                while cur < para_end && bytes[cur] != b' ' {
+                    cur += 1;
+                }
+                let word_end = cur;
+                if word_start == word_end {
+                    break;
+                }
+
+                let mut cand_pen = line_pen;
+                let mut cand_ext = line_ext;
+                let mut cand_chars = line_chars;
+                for ch in text[word_with_space_start..word_end].chars() {
+                    (cand_pen, cand_ext) = font.step_char_extent(
+                        cand_pen,
+                        cand_ext,
+                        cand_chars > 0,
+                        ch,
+                        scale,
+                        letter_gap_px,
+                    );
+                    cand_chars += 1;
+                }
+
+                if line_chars > 0 && cand_ext > max_width {
+                    max_w = dmath::max(max_w, line_ext);
+                    if out.len() < MAX_WRAP_SPANS {
+                        out.push((line_start as u32, line_end as u32));
+                    }
+                    line_chars = 0;
+                    line_pen = 0.0;
+                    line_ext = 0.0;
+                    cur = word_start;
+                } else if line_chars == 0 && cand_ext > max_width {
+                    let mut seg_start = word_start;
+                    let mut seg_chars = 0usize;
+                    let mut seg_pen = 0.0_f32;
+                    let mut seg_ext = 0.0_f32;
+                    let mut iter = text[word_start..word_end].char_indices().peekable();
+                    while let Some((rel, ch)) = iter.next() {
+                        let next_rel = rel + ch.len_utf8();
+                        let (next_pen, next_ext) = font.step_char_extent(
+                            seg_pen,
+                            seg_ext,
+                            seg_chars > 0,
+                            ch,
+                            scale,
+                            letter_gap_px,
+                        );
+                        if seg_chars > 0 && next_ext > max_width {
+                            max_w = dmath::max(max_w, seg_ext);
+                            if out.len() < MAX_WRAP_SPANS {
+                                out.push((seg_start as u32, (word_start + rel) as u32));
+                            }
+                            seg_start = word_start + rel;
+                            seg_chars = 1;
+                            (seg_pen, seg_ext) =
+                                font.step_char_extent(0.0, 0.0, false, ch, scale, letter_gap_px);
+                        } else {
+                            seg_chars += 1;
+                            seg_pen = next_pen;
+                            seg_ext = next_ext;
+                        }
+                        if iter.peek().is_none() {
+                            line_start = seg_start;
+                            line_end = word_start + next_rel;
+                            line_chars = seg_chars;
+                            line_pen = seg_pen;
+                            line_ext = seg_ext;
+                        }
+                    }
+                } else {
+                    line_end = word_end;
+                    line_chars = cand_chars;
+                    line_pen = cand_pen;
+                    line_ext = cand_ext;
+                }
+            }
+
+            if line_chars > 0 {
+                max_w = dmath::max(max_w, line_ext);
+                if out.len() < MAX_WRAP_SPANS {
+                    out.push((line_start as u32, line_end as u32));
+                }
+            } else if out.len() == para_span_start && out.len() < MAX_WRAP_SPANS {
+                out.push((para_start as u32, para_start as u32));
+            }
+        }
+
+        if nl == bytes.len() {
+            break;
+        }
+        pos = nl + 1;
+    }
+
+    max_w
+}
+
 /// Transient pipeline counters excluded from `SUID` snapshots and `Sim::hash()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiPipelineStats {
@@ -349,6 +603,7 @@ pub struct UiEngine {
     pub(crate) scratch: LayoutScratch,
     pub(crate) display_list: UiDisplayList,
     pub(crate) font_atlas: FontAtlas,
+    pub(crate) glyph_atlas: Option<GlyphAtlas>,
     pub(crate) stats: UiPipelineStats,
 }
 
@@ -362,6 +617,7 @@ impl PartialEq for UiEngine {
             && self.focused == other.focused
             && self.hovered == other.hovered
             && self.active == other.active
+            && self.glyph_atlas == other.glyph_atlas
     }
 }
 
@@ -392,6 +648,7 @@ impl UiEngine {
             scratch: LayoutScratch::with_capacity(),
             display_list: UiDisplayList::with_preallocated_capacity(),
             font_atlas: bake_r8_atlas(),
+            glyph_atlas: None,
             stats: UiPipelineStats::default(),
         })
     }
@@ -429,6 +686,72 @@ impl UiEngine {
     #[inline]
     pub fn font_atlas(&self) -> &FontAtlas {
         &self.font_atlas
+    }
+
+    /// Returns the active caller-supplied [`GlyphAtlas`], or `None` when using the
+    /// built-in 5×7 monochrome ASCII face.
+    #[inline]
+    pub fn glyph_atlas(&self) -> Option<&GlyphAtlas> {
+        self.glyph_atlas.as_ref()
+    }
+
+    /// Returns the active font revision (`0` = built-in 5×7; `>= 1` = authored [`GlyphAtlas`]).
+    #[inline]
+    pub fn font_revision(&self) -> u64 {
+        self.glyph_atlas
+            .as_ref()
+            .map_or(BUILTIN_FONT_REVISION, GlyphAtlas::revision)
+    }
+
+    /// Returns the active font content hash (`0` = built-in 5×7; `GlyphAtlas::content_hash()` otherwise).
+    #[inline]
+    pub fn font_hash(&self) -> u64 {
+        self.glyph_atlas
+            .as_ref()
+            .map_or(BUILTIN_FONT_HASH, GlyphAtlas::content_hash)
+    }
+
+    /// Installs or clears an opt-in authored [`GlyphAtlas`].
+    ///
+    /// Marks `DIRTY_LAYOUT | DIRTY_PAINT` whenever the active font changes while keeping
+    /// [`TextWrapCache`] warm (`WrapKey` includes `(font_revision, font_hash, scale_bits)`).
+    pub fn set_glyph_atlas(&mut self, atlas: Option<GlyphAtlas>) {
+        if self.glyph_atlas != atlas {
+            self.glyph_atlas = atlas;
+            self.dirty |= DIRTY_LAYOUT | DIRTY_PAINT;
+        }
+    }
+
+    /// Rasterizes the current display list using the active font (`glyph_atlas()` or built-in 5×7)
+    /// into caller-supplied `out_rgba` with **zero heap allocations**.
+    pub fn rasterize_rgba8(
+        &self,
+        width: u32,
+        height: u32,
+        clear: [u8; 4],
+        out_rgba: &mut [u8],
+    ) -> Result<UiRasterStats, Error> {
+        rasterize_rgba8_with_font(
+            &self.display_list,
+            width,
+            height,
+            clear,
+            &self.assets,
+            self.glyph_atlas.as_ref(),
+            out_rgba,
+        )
+    }
+
+    /// Rasterizes the current display list using the active font into a fresh [`UiImage`].
+    pub fn render_image(&self, width: u32, height: u32, clear: [u8; 4]) -> Result<UiImage, Error> {
+        UiImage::from_display_list_with_font(
+            &self.display_list,
+            width,
+            height,
+            clear,
+            &self.assets,
+            self.glyph_atlas.as_ref(),
+        )
     }
 
     #[inline]
@@ -922,7 +1245,7 @@ impl UiEngine {
             if !self.tree.nodes[root.index()].visible {
                 continue;
             }
-            self.measure_node(root, self.viewport_w);
+            self.measure_node(root, self.viewport_w)?;
             let rw = match self.tree.nodes[root.index()].width {
                 SizeSpec::Fixed(v) => v,
                 SizeSpec::Grow(_) => self.viewport_w,
@@ -939,12 +1262,12 @@ impl UiEngine {
         Ok(())
     }
 
-    fn measure_node(&mut self, id: NodeId, avail_w: f32) -> (f32, f32) {
+    fn measure_node(&mut self, id: NodeId, avail_w: f32) -> Result<(f32, f32), Error> {
         let idx = id.index();
         if !self.tree.nodes[idx].visible {
             self.scratch.intrinsic_w[idx] = 0.0;
             self.scratch.intrinsic_h[idx] = 0.0;
-            return (0.0, 0.0);
+            return Ok((0.0, 0.0));
         }
 
         let padding = self.tree.nodes[idx].padding;
@@ -965,9 +1288,9 @@ impl UiEngine {
         let has_children = child_start < child_end;
 
         let (content_w, content_h) = if has_children {
-            self.measure_children(layout, gap, child_start, child_end, inner_avail_w)
+            self.measure_children(layout, gap, child_start, child_end, inner_avail_w)?
         } else {
-            self.measure_leaf(idx, inner_avail_w)
+            self.measure_leaf(idx, inner_avail_w)?
         };
 
         // Store measured Scroll content extents in scratch (never mutating WidgetKind::Scroll
@@ -991,7 +1314,7 @@ impl UiEngine {
         let ch = canon_f32(dmath::max(0.0, h));
         self.scratch.intrinsic_w[idx] = cw;
         self.scratch.intrinsic_h[idx] = ch;
-        (cw, ch)
+        Ok((cw, ch))
     }
 
     fn measure_children(
@@ -1001,7 +1324,7 @@ impl UiEngine {
         child_start: usize,
         child_end: usize,
         inner_avail_w: f32,
-    ) -> (f32, f32) {
+    ) -> Result<(f32, f32), Error> {
         let mut visible_count = 0usize;
         match layout {
             Layout::Column => {
@@ -1012,7 +1335,7 @@ impl UiEngine {
                     if !self.tree.nodes[cid.index()].visible {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node(cid, inner_avail_w);
+                    let (cw, ch) = self.measure_node(cid, inner_avail_w)?;
                     max_w = dmath::max(max_w, cw);
                     if visible_count > 0 {
                         sum_h += gap;
@@ -1020,7 +1343,7 @@ impl UiEngine {
                     sum_h += ch;
                     visible_count += 1;
                 }
-                (max_w, sum_h)
+                Ok((max_w, sum_h))
             }
             Layout::Row => {
                 let mut sum_w = 0.0_f32;
@@ -1030,7 +1353,7 @@ impl UiEngine {
                     if !self.tree.nodes[cid.index()].visible {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node(cid, inner_avail_w);
+                    let (cw, ch) = self.measure_node(cid, inner_avail_w)?;
                     if visible_count > 0 {
                         sum_w += gap;
                     }
@@ -1038,7 +1361,7 @@ impl UiEngine {
                     max_h = dmath::max(max_h, ch);
                     visible_count += 1;
                 }
-                (sum_w, max_h)
+                Ok((sum_w, max_h))
             }
             Layout::Stack => {
                 let mut max_w = 0.0_f32;
@@ -1048,11 +1371,11 @@ impl UiEngine {
                     if !self.tree.nodes[cid.index()].visible {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node(cid, inner_avail_w);
+                    let (cw, ch) = self.measure_node(cid, inner_avail_w)?;
                     max_w = dmath::max(max_w, cw);
                     max_h = dmath::max(max_h, ch);
                 }
-                (max_w, max_h)
+                Ok((max_w, max_h))
             }
             Layout::Grid { columns } => {
                 let cols = (columns.max(1)) as usize;
@@ -1072,11 +1395,11 @@ impl UiEngine {
                     if !self.tree.nodes[cid.index()].visible {
                         continue;
                     }
-                    self.measure_node(cid, col_avail);
+                    self.measure_node(cid, col_avail)?;
                     total_vis += 1;
                 }
                 if total_vis == 0 {
-                    return (0.0, 0.0);
+                    return Ok((0.0, 0.0));
                 }
 
                 // Aggregate column widths & row heights using stack-safe slices of reusable scratch vecs.
@@ -1119,80 +1442,142 @@ impl UiEngine {
                 }
                 self.scratch.col_widths.truncate(base_cw);
                 self.scratch.row_heights.truncate(base_rh);
-                (total_w, total_h)
+                Ok((total_w, total_h))
             }
         }
     }
 
-    fn measure_leaf(&mut self, idx: usize, inner_avail_w: f32) -> (f32, f32) {
+    fn measure_leaf(&mut self, idx: usize, inner_avail_w: f32) -> Result<(f32, f32), Error> {
         let letter_gap = self.theme.typography.letter_gap_px;
         let line_gap = self.theme.typography.line_gap_px;
         let pad_md = self.theme.spacing.pad_md;
         let pad_sm = self.theme.spacing.pad_sm;
 
         // Clone-free measurement borrowing only immutable fields.
-        match &self.tree.nodes[idx].kind {
+        Ok(match &self.tree.nodes[idx].kind {
             WidgetKind::Box => (0.0, 0.0),
             WidgetKind::Label { text, scale, wrap } => {
                 let sc = *scale;
                 let w_flag = *wrap;
-                let (_start, line_count, max_w) =
-                    self.wrap_cache
-                        .wrap_lines(text, inner_avail_w, sc, letter_gap, w_flag);
-                let line_h = (GLYPH_H as f32) * (sc as f32);
-                let total_h = if line_count == 0 {
-                    line_h
+                if let Some(atlas) = &self.glyph_atlas {
+                    let eff_scale = (sc as f32) * atlas.base_scale();
+                    let (_start, line_count, max_w) = self.wrap_cache.wrap_lines_with_font(
+                        text,
+                        inner_avail_w,
+                        eff_scale,
+                        letter_gap,
+                        w_flag,
+                        atlas,
+                    )?;
+                    let line_h = atlas.line_height_px() * eff_scale;
+                    let total_h = if line_count == 0 {
+                        line_h
+                    } else {
+                        (line_count as f32) * line_h + ((line_count - 1) as f32) * line_gap
+                    };
+                    (max_w, total_h)
                 } else {
-                    (line_count as f32) * line_h + ((line_count - 1) as f32) * line_gap
-                };
-                (max_w, total_h)
+                    let (_start, line_count, max_w) =
+                        self.wrap_cache
+                            .wrap_lines(text, inner_avail_w, sc, letter_gap, w_flag);
+                    let line_h = (GLYPH_H as f32) * (sc as f32);
+                    let total_h = if line_count == 0 {
+                        line_h
+                    } else {
+                        (line_count as f32) * line_h + ((line_count - 1) as f32) * line_gap
+                    };
+                    (max_w, total_h)
+                }
             }
             WidgetKind::Button { label, scale } => {
-                let gw = (GLYPH_W as f32) * (*scale as f32);
-                let gh = (GLYPH_H as f32) * (*scale as f32);
-                let tw = measure_str_width(label, gw, gw + letter_gap);
-                (
-                    dmath::max(tw + pad_md * 2.0, 28.0),
-                    dmath::max(gh + pad_sm * 2.0, 28.0),
-                )
+                if let Some(atlas) = &self.glyph_atlas {
+                    let eff_scale = (*scale as f32) * atlas.base_scale();
+                    let gh = atlas.line_height_px() * eff_scale;
+                    let tw = atlas.measure_str_width(label, eff_scale, letter_gap);
+                    (
+                        dmath::max(tw + pad_md * 2.0, 28.0),
+                        dmath::max(gh + pad_sm * 2.0, 28.0),
+                    )
+                } else {
+                    let gw = (GLYPH_W as f32) * (*scale as f32);
+                    let gh = (GLYPH_H as f32) * (*scale as f32);
+                    let tw = measure_str_width(label, gw, gw + letter_gap);
+                    (
+                        dmath::max(tw + pad_md * 2.0, 28.0),
+                        dmath::max(gh + pad_sm * 2.0, 28.0),
+                    )
+                }
             }
             WidgetKind::Choice {
                 options,
                 selected,
                 scale,
             } => {
-                let gw = (GLYPH_W as f32) * (*scale as f32);
-                let gh = (GLYPH_H as f32) * (*scale as f32);
                 let text = options
                     .get(*selected as usize)
                     .map(String::as_str)
                     .unwrap_or("");
-                let tw = measure_str_width(text, gw, gw + letter_gap);
-                // Space for "< " and " >" arrows
-                let arrow_w = (gw + letter_gap) * 4.0;
-                (
-                    dmath::max(tw + arrow_w + pad_md * 2.0, 48.0),
-                    dmath::max(gh + pad_sm * 2.0, 28.0),
-                )
+                if let Some(atlas) = &self.glyph_atlas {
+                    let eff_scale = (*scale as f32) * atlas.base_scale();
+                    let gh = atlas.line_height_px() * eff_scale;
+                    let tw = atlas.measure_str_width(text, eff_scale, letter_gap);
+                    let left_w = atlas.measure_str_width("<", eff_scale, letter_gap);
+                    let right_w = atlas.measure_str_width(">", eff_scale, letter_gap);
+                    (
+                        dmath::max(tw + left_w + right_w + pad_sm * 4.0, 48.0),
+                        dmath::max(gh + pad_sm * 2.0, 28.0),
+                    )
+                } else {
+                    let gw = (GLYPH_W as f32) * (*scale as f32);
+                    let gh = (GLYPH_H as f32) * (*scale as f32);
+                    let tw = measure_str_width(text, gw, gw + letter_gap);
+                    // Space for "< " and " >" arrows
+                    let arrow_w = (gw + letter_gap) * 4.0;
+                    (
+                        dmath::max(tw + arrow_w + pad_md * 2.0, 48.0),
+                        dmath::max(gh + pad_sm * 2.0, 28.0),
+                    )
+                }
             }
             WidgetKind::Chip { label, scale, .. } => {
-                let gw = (GLYPH_W as f32) * (*scale as f32);
-                let gh = (GLYPH_H as f32) * (*scale as f32);
-                let tw = measure_str_width(label, gw, gw + letter_gap);
-                (
-                    dmath::max(tw + pad_md * 2.0, 32.0),
-                    dmath::max(gh + pad_sm * 2.0, 26.0),
-                )
+                if let Some(atlas) = &self.glyph_atlas {
+                    let eff_scale = (*scale as f32) * atlas.base_scale();
+                    let gh = atlas.line_height_px() * eff_scale;
+                    let tw = atlas.measure_str_width(label, eff_scale, letter_gap);
+                    (
+                        dmath::max(tw + pad_md * 2.0, 32.0),
+                        dmath::max(gh + pad_sm * 2.0, 26.0),
+                    )
+                } else {
+                    let gw = (GLYPH_W as f32) * (*scale as f32);
+                    let gh = (GLYPH_H as f32) * (*scale as f32);
+                    let tw = measure_str_width(label, gw, gw + letter_gap);
+                    (
+                        dmath::max(tw + pad_md * 2.0, 32.0),
+                        dmath::max(gh + pad_sm * 2.0, 26.0),
+                    )
+                }
             }
             WidgetKind::Check { label, scale, .. } => {
-                let gw = (GLYPH_W as f32) * (*scale as f32);
-                let gh = (GLYPH_H as f32) * (*scale as f32);
-                let box_sz = dmath::max(gh + 4.0, 16.0);
-                let tw = measure_str_width(label, gw, gw + letter_gap);
-                (
-                    dmath::max(box_sz + pad_sm + tw + pad_sm * 2.0, 28.0),
-                    dmath::max(box_sz + pad_sm * 2.0, 28.0),
-                )
+                if let Some(atlas) = &self.glyph_atlas {
+                    let eff_scale = (*scale as f32) * atlas.base_scale();
+                    let gh = atlas.line_height_px() * eff_scale;
+                    let box_sz = dmath::max(gh + 4.0, 16.0);
+                    let tw = atlas.measure_str_width(label, eff_scale, letter_gap);
+                    (
+                        dmath::max(box_sz + pad_sm + tw + pad_sm * 2.0, 28.0),
+                        dmath::max(box_sz + pad_sm * 2.0, 28.0),
+                    )
+                } else {
+                    let gw = (GLYPH_W as f32) * (*scale as f32);
+                    let gh = (GLYPH_H as f32) * (*scale as f32);
+                    let box_sz = dmath::max(gh + 4.0, 16.0);
+                    let tw = measure_str_width(label, gw, gw + letter_gap);
+                    (
+                        dmath::max(box_sz + pad_sm + tw + pad_sm * 2.0, 28.0),
+                        dmath::max(box_sz + pad_sm * 2.0, 28.0),
+                    )
+                }
             }
             WidgetKind::Slider { .. } => (140.0, 28.0),
             WidgetKind::Progress { .. } => (140.0, 16.0),
@@ -1208,7 +1593,7 @@ impl UiEngine {
                 content_h,
                 ..
             } => (*content_w, *content_h),
-        }
+        })
     }
 
     fn place_node(&mut self, id: NodeId, rect: UiRect, parent_clip: UiRect) {
@@ -1562,7 +1947,12 @@ impl UiEngine {
     }
 
     fn run_paint(&mut self) -> Result<(), Error> {
-        self.display_list.clear(self.viewport_w, self.viewport_h);
+        self.display_list.clear_with_font(
+            self.viewport_w,
+            self.viewport_h,
+            self.font_revision(),
+            self.font_hash(),
+        );
         self.scratch.paint_order.clear();
 
         // Record any canvases whose generation advanced since last paint (zero allocations).
@@ -1681,14 +2071,23 @@ impl UiEngine {
                     let inner_w = dmath::max(0.0, rect.w - padding[1] - padding[3]);
                     let text_x = rect.x + padding[3];
                     let text_y = rect.y + padding[0];
-                    let (span_start, span_len, _) = {
+                    let (span_start, span_len, line_h) = {
                         let WidgetKind::Label { ref text, .. } = self.tree.nodes[idx].kind else {
                             unreachable!()
                         };
-                        self.wrap_cache
-                            .wrap_lines(text, inner_w, scale, letter_gap, wrap)
+                        if let Some(atlas) = &self.glyph_atlas {
+                            let eff_scale = (scale as f32) * atlas.base_scale();
+                            let (s, l, _) = self.wrap_cache.wrap_lines_with_font(
+                                text, inner_w, eff_scale, letter_gap, wrap, atlas,
+                            )?;
+                            (s, l, atlas.line_height_px() * eff_scale)
+                        } else {
+                            let (s, l, _) = self
+                                .wrap_cache
+                                .wrap_lines(text, inner_w, scale, letter_gap, wrap);
+                            (s, l, (GLYPH_H as f32) * (scale as f32))
+                        }
                     };
-                    let line_h = (GLYPH_H as f32) * (scale as f32);
                     for li in 0..span_len {
                         let (b0, b1) = self.wrap_cache.line_spans[span_start + li];
                         let y = text_y + (li as f32) * (line_h + line_gap);
@@ -1738,18 +2137,27 @@ impl UiEngine {
                         },
                     )?;
                     let fg = node_fg.unwrap_or(pal.text);
-                    let gw = (GLYPH_W as f32) * (scale as f32);
-                    let gh = (GLYPH_H as f32) * (scale as f32);
-                    let len_chars = {
+                    let (tw, gh) = {
                         let WidgetKind::Button { ref label, .. } = self.tree.nodes[idx].kind else {
                             unreachable!()
                         };
-                        label.chars().count()
-                    };
-                    let tw = if len_chars == 0 {
-                        0.0
-                    } else {
-                        gw + ((len_chars - 1) as f32) * (gw + letter_gap)
+                        if let Some(atlas) = &self.glyph_atlas {
+                            let eff_scale = (scale as f32) * atlas.base_scale();
+                            (
+                                atlas.measure_str_width(label, eff_scale, letter_gap),
+                                atlas.line_height_px() * eff_scale,
+                            )
+                        } else {
+                            let gw = (GLYPH_W as f32) * (scale as f32);
+                            let gh = (GLYPH_H as f32) * (scale as f32);
+                            let len_chars = label.chars().count();
+                            let tw = if len_chars == 0 {
+                                0.0
+                            } else {
+                                gw + ((len_chars - 1) as f32) * (gw + letter_gap)
+                            };
+                            (tw, gh)
+                        }
                     };
                     let tx = rect.x + dmath::max(pad_sm, (rect.w - tw) * 0.5);
                     let ty = rect.y + dmath::max(0.0, (rect.h - gh) * 0.5);
@@ -1788,12 +2196,30 @@ impl UiEngine {
                         },
                     )?;
                     let fg = node_fg.unwrap_or(pal.text);
-                    let gw = (GLYPH_W as f32) * (scale as f32);
-                    let gh = (GLYPH_H as f32) * (scale as f32);
+                    let (left_w, right_w, gh) = if let Some(atlas) = &self.glyph_atlas {
+                        let eff_scale = (scale as f32) * atlas.base_scale();
+                        (
+                            atlas.measure_str_width("<", eff_scale, letter_gap),
+                            atlas.measure_str_width(">", eff_scale, letter_gap),
+                            atlas.line_height_px() * eff_scale,
+                        )
+                    } else {
+                        let gw = (GLYPH_W as f32) * (scale as f32);
+                        let gh = (GLYPH_H as f32) * (scale as f32);
+                        (gw, gw, gh)
+                    };
                     let ty = rect.y + dmath::max(0.0, (rect.h - gh) * 0.5);
                     self.emit_str_quads("<", rect.x + pad_sm, ty, scale, fg, clip, id)?;
-                    self.emit_str_quads(">", rect.right() - pad_sm - gw, ty, scale, fg, clip, id)?;
-                    let tx = rect.x + pad_sm + gw + pad_sm;
+                    self.emit_str_quads(
+                        ">",
+                        rect.right() - pad_sm - right_w,
+                        ty,
+                        scale,
+                        fg,
+                        clip,
+                        id,
+                    )?;
+                    let tx = rect.x + pad_sm + left_w + pad_sm;
                     self.emit_widget_text(idx, tx, ty, scale, fg, clip, id)?;
                 }
                 WidgetKind::Chip {
@@ -1829,7 +2255,11 @@ impl UiEngine {
                             node: id,
                         },
                     )?;
-                    let gh = (GLYPH_H as f32) * (scale as f32);
+                    let gh = if let Some(atlas) = &self.glyph_atlas {
+                        atlas.line_height_px() * ((scale as f32) * atlas.base_scale())
+                    } else {
+                        (GLYPH_H as f32) * (scale as f32)
+                    };
                     let ty = rect.y + dmath::max(0.0, (rect.h - gh) * 0.5);
                     self.emit_widget_text(idx, rect.x + pad_md, ty, scale, fg, clip, id)?;
                 }
@@ -1853,7 +2283,11 @@ impl UiEngine {
                             },
                         )?;
                     }
-                    let gh = (GLYPH_H as f32) * (scale as f32);
+                    let gh = if let Some(atlas) = &self.glyph_atlas {
+                        atlas.line_height_px() * ((scale as f32) * atlas.base_scale())
+                    } else {
+                        (GLYPH_H as f32) * (scale as f32)
+                    };
                     let box_sz =
                         dmath::min(dmath::max(gh + 2.0, 14.0), dmath::max(8.0, rect.h - 4.0));
                     let bx = rect.x + pad_sm;
@@ -2252,39 +2686,23 @@ impl UiEngine {
         clip: UiRect,
         node_id: NodeId,
     ) -> Result<(), Error> {
-        let gw = (GLYPH_W as f32) * (scale as f32);
-        let gh = (GLYPH_H as f32) * (scale as f32);
-        let adv = gw + self.theme.typography.letter_gap_px;
-        let mut cx = x;
         let WidgetKind::Label { ref text, .. } = self.tree.nodes[node_idx].kind else {
             return Ok(());
         };
         let slice = &text[b0..b1];
-        for ch in slice.chars() {
-            let g_idx = glyph_index(ch);
-            if ch != ' ' {
-                let uv = self.font_atlas.uvs[g_idx];
-                self.display_list.push_quad(
-                    clip,
-                    TextureRef::FontAtlas,
-                    UiQuad {
-                        rect: UiRect::new(cx, y, gw, gh),
-                        uv,
-                        fill: fg,
-                        border: [0, 0, 0, 0],
-                        border_width: 0.0,
-                        corner_radius: 0.0,
-                        param0: g_idx as f32,
-                        param1: scale as f32,
-                        param2: 0.0,
-                        kind: QuadKind::Glyph,
-                        node: node_id,
-                    },
-                )?;
-            }
-            cx += adv;
-        }
-        Ok(())
+        emit_glyph_run(
+            slice,
+            x,
+            y,
+            scale,
+            self.theme.typography.letter_gap_px,
+            fg,
+            clip,
+            node_id,
+            &self.font_atlas,
+            self.glyph_atlas.as_ref(),
+            &mut self.display_list,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2298,10 +2716,6 @@ impl UiEngine {
         clip: UiRect,
         node_id: NodeId,
     ) -> Result<(), Error> {
-        let gw = (GLYPH_W as f32) * (scale as f32);
-        let gh = (GLYPH_H as f32) * (scale as f32);
-        let adv = gw + self.theme.typography.letter_gap_px;
-        let mut cx = x;
         let s: &str = match &self.tree.nodes[node_idx].kind {
             WidgetKind::Button { label, .. }
             | WidgetKind::Chip { label, .. }
@@ -2314,31 +2728,19 @@ impl UiEngine {
                 .unwrap_or(""),
             _ => "",
         };
-        for ch in s.chars() {
-            let g_idx = glyph_index(ch);
-            if ch != ' ' {
-                let uv = self.font_atlas.uvs[g_idx];
-                self.display_list.push_quad(
-                    clip,
-                    TextureRef::FontAtlas,
-                    UiQuad {
-                        rect: UiRect::new(cx, y, gw, gh),
-                        uv,
-                        fill: fg,
-                        border: [0, 0, 0, 0],
-                        border_width: 0.0,
-                        corner_radius: 0.0,
-                        param0: g_idx as f32,
-                        param1: scale as f32,
-                        param2: 0.0,
-                        kind: QuadKind::Glyph,
-                        node: node_id,
-                    },
-                )?;
-            }
-            cx += adv;
-        }
-        Ok(())
+        emit_glyph_run(
+            s,
+            x,
+            y,
+            scale,
+            self.theme.typography.letter_gap_px,
+            fg,
+            clip,
+            node_id,
+            &self.font_atlas,
+            self.glyph_atlas.as_ref(),
+            &mut self.display_list,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2352,36 +2754,104 @@ impl UiEngine {
         clip: UiRect,
         node_id: NodeId,
     ) -> Result<(), Error> {
-        let gw = (GLYPH_W as f32) * (scale as f32);
-        let gh = (GLYPH_H as f32) * (scale as f32);
-        let adv = gw + self.theme.typography.letter_gap_px;
-        let mut cx = x;
-        for ch in s.chars() {
-            let g_idx = glyph_index(ch);
-            if ch != ' ' {
-                let uv = self.font_atlas.uvs[g_idx];
-                self.display_list.push_quad(
+        emit_glyph_run(
+            s,
+            x,
+            y,
+            scale,
+            self.theme.typography.letter_gap_px,
+            fg,
+            clip,
+            node_id,
+            &self.font_atlas,
+            self.glyph_atlas.as_ref(),
+            &mut self.display_list,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_glyph_run(
+    s: &str,
+    x: f32,
+    y: f32,
+    scale: u8,
+    letter_gap_px: f32,
+    fg: [u8; 4],
+    clip: UiRect,
+    node_id: NodeId,
+    font_atlas: &FontAtlas,
+    glyph_atlas: Option<&GlyphAtlas>,
+    display_list: &mut UiDisplayList,
+) -> Result<(), Error> {
+    if let Some(atlas) = glyph_atlas {
+        let eff_scale = (scale as f32) * atlas.base_scale();
+        let baseline = atlas.baseline_px();
+        let mut pen = 0.0_f32;
+        for (i, ch) in s.chars().enumerate() {
+            if i > 0 {
+                pen += letter_gap_px;
+            }
+            let slot = atlas.glyph_slot(ch);
+            let entry = &atlas.glyphs()[slot as usize];
+            let m = entry.metrics;
+            if m.is_drawable() {
+                let qx = x + (pen + m.bearing_x_px * eff_scale);
+                let qy = y + (baseline - m.bearing_y_px) * eff_scale;
+                let qw = m.width_px * eff_scale;
+                let qh = m.height_px * eff_scale;
+                display_list.push_quad(
                     clip,
                     TextureRef::FontAtlas,
                     UiQuad {
-                        rect: UiRect::new(cx, y, gw, gh),
-                        uv,
+                        rect: UiRect::new(qx, qy, qw, qh),
+                        uv: entry.uv,
                         fill: fg,
                         border: [0, 0, 0, 0],
                         border_width: 0.0,
                         corner_radius: 0.0,
-                        param0: g_idx as f32,
-                        param1: scale as f32,
+                        param0: slot as f32,
+                        param1: eff_scale,
                         param2: 0.0,
                         kind: QuadKind::Glyph,
                         node: node_id,
                     },
                 )?;
             }
-            cx += adv;
+            pen += m.advance_px * eff_scale;
         }
-        Ok(())
+        return Ok(());
     }
+
+    let gw = (GLYPH_W as f32) * (scale as f32);
+    let gh = (GLYPH_H as f32) * (scale as f32);
+    let adv = gw + letter_gap_px;
+    let mut cx = x;
+    for ch in s.chars() {
+        let g_idx = glyph_index(ch);
+        if ch != ' ' {
+            let uv = font_atlas.uvs[g_idx];
+            display_list.push_quad(
+                clip,
+                TextureRef::FontAtlas,
+                UiQuad {
+                    rect: UiRect::new(cx, y, gw, gh),
+                    uv,
+                    fill: fg,
+                    border: [0, 0, 0, 0],
+                    border_width: 0.0,
+                    corner_radius: 0.0,
+                    param0: g_idx as f32,
+                    param1: scale as f32,
+                    param2: 0.0,
+                    kind: QuadKind::Glyph,
+                    node: node_id,
+                },
+            )?;
+        }
+        cx += adv;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_viewport(w: f32, h: f32) -> Result<(), Error> {
