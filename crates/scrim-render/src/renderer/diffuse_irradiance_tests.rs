@@ -40,6 +40,7 @@ fn astro_control_frame(eye: Vec3, metallic: f32, irradiance: Option<DiffuseIrrad
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

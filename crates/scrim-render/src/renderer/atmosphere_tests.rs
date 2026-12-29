@@ -215,6 +215,7 @@ fn local_fog_volumes_clip_at_opaque_depth_support_large_offsets_and_merge_with_d
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,
@@ -416,6 +417,7 @@ fn shadowed_sun_shafts_carve_occluder_gap_clip_walls_and_preserve_seek_and_multi
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

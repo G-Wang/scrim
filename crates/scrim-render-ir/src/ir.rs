@@ -87,7 +87,9 @@ pub use self::frame::{
     Frame, OwnedPreparedFrame, PreparedFrame, PreparedSkinStats, ProjectedInstance,
 };
 pub use self::lights::{
-    AreaLight, DirectionalLight, DirectionalShadowBias, DirectionalShadowCascadeConfig, PointLight,
+    AreaLight, DirectionalLight, DirectionalLightFilter, DirectionalLightFilterProjection,
+    DirectionalShadowBias, DirectionalShadowCascadeConfig, MIN_LIGHT_FILTER_AREA,
+    MIN_LIGHT_FILTER_COS, PointLight,
 };
 pub use self::material::{
     ContactShadingConfig, MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, Material,

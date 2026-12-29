@@ -50,7 +50,7 @@ fn device_limits_fit_small_adapters_and_preserve_required_bindings() {
         );
         assert!(required.max_bind_groups >= 4);
         assert!(required.max_uniform_buffers_per_shader_stage >= 3);
-        assert!(required.max_sampled_textures_per_shader_stage >= 14);
+        assert!(required.max_sampled_textures_per_shader_stage >= 15);
         assert!(required.max_samplers_per_shader_stage >= 3);
         assert!(required.max_vertex_buffers >= 3);
         assert!(required.max_vertex_attributes >= 6);
@@ -122,7 +122,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             name: "shader.wgsl",
             src: include_str!("../shader.wgsl"),
             groups: 4,
-            group_counts: [2, 11, 8, 1],
+            group_counts: [2, 12, 8, 1],
             vs: StageUsage {
                 sampled_textures: 0,
                 storage_textures: 0,
@@ -131,7 +131,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                 storage_buffers: 1,
             },
             fs: StageUsage {
-                sampled_textures: 14,
+                sampled_textures: 15,
                 storage_textures: 0,
                 samplers: 3,
                 ubos: 3,

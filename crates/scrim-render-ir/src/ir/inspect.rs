@@ -192,6 +192,9 @@ impl Frame {
         if let Some(cascade) = self.sun.shadow_cascade {
             report["sun"]["shadow_cascade"] = json!(cascade);
         }
+        if let Some(filter) = self.sun.light_filter {
+            report["sun"]["light_filter"] = json!(filter);
+        }
         if let Some(cue) = &self.occluded_highlight {
             report["occluded_highlight"] = json!(cue);
         }

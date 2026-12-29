@@ -437,6 +437,8 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "reflection_probe_tex",
     "opaque_color_tex",
     "opaque_depth_tex",
+    "sun_light_filter_tex",
+    "sample_sun_light_filter",
     "base_color_tex",
     "material_sampler",
     "normal_tex",

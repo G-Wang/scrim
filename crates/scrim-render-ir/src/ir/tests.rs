@@ -1284,4 +1284,303 @@ mod highlight_ir_tests {
         assert_eq!(returned.tick, 2);
         assert_eq!(returned.instances.capacity(), inst_cap);
     }
+
+    #[test]
+    fn directional_light_filter_hash_serde_inspect_and_clear_for_reuse() {
+        let mut frame = Frame::default();
+        let baseline = frame.ir_hash().unwrap();
+        let baseline_json = serde_json::to_string(&frame).unwrap();
+        assert!(
+            !baseline_json.contains("light_filter"),
+            "default frame JSON must omit sun.light_filter"
+        );
+        let baseline_inspect = frame.to_inspect_json(320, 180).unwrap();
+        assert!(baseline_inspect["sun"].get("light_filter").is_none());
+
+        let tex_srgb = TextureData::from_rgba_srgb(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+        frame.textures.insert(77, tex_srgb);
+        let filter = DirectionalLightFilter::new(
+            77,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+        frame.sun = frame.sun.with_light_filter(filter);
+        let h_filter = frame.ir_hash().unwrap();
+        assert_ne!(h_filter, baseline);
+
+        // JSON round-trip and inspect output.
+        let round_trip: Frame =
+            serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(round_trip.sun.light_filter, Some(filter));
+        assert_eq!(round_trip.ir_hash().unwrap(), h_filter);
+        let inspect = frame.to_inspect_json(320, 180).unwrap();
+        assert_eq!(
+            inspect["sun"]["light_filter"],
+            serde_json::to_value(filter).unwrap()
+        );
+
+        // Omitted `one_sided` defaults to `true`, and unknown fields are rejected.
+        let minimal_json = serde_json::json!({
+            "texture": 77,
+            "center": [0.0, 2.0, 0.0],
+            "u_axis": [2.0, 0.0, 0.0],
+            "v_axis": [0.0, 2.0, 0.0],
+        });
+        let parsed: DirectionalLightFilter = serde_json::from_value(minimal_json).unwrap();
+        assert!(parsed.one_sided);
+        assert_eq!(parsed, filter);
+        let unknown_json = serde_json::json!({
+            "texture": 77,
+            "center": [0.0, 2.0, 0.0],
+            "u_axis": [2.0, 0.0, 0.0],
+            "v_axis": [0.0, 2.0, 0.0],
+            "extra_field": 123,
+        });
+        assert!(serde_json::from_value::<DirectionalLightFilter>(unknown_json).is_err());
+
+        // -0.0 canonicalization across center, u_axis, v_axis.
+        let mut neg_zero = frame.clone();
+        neg_zero.sun.light_filter = Some(DirectionalLightFilter::new(
+            77,
+            Vec3::new(-0.0, 2.0, -0.0),
+            Vec3::new(2.0, -0.0, -0.0),
+            Vec3::new(-0.0, 2.0, -0.0),
+        ));
+        assert_eq!(neg_zero.ir_hash().unwrap(), h_filter);
+
+        // Every field perturbs ir_hash, including texture content & color space.
+        let mut alt_tex_id = frame.clone();
+        alt_tex_id
+            .textures
+            .insert(78, alt_tex_id.textures[&77].clone());
+        alt_tex_id.sun.light_filter.as_mut().unwrap().texture = 78;
+        assert_ne!(alt_tex_id.ir_hash().unwrap(), h_filter);
+
+        let mut alt_center = frame.clone();
+        alt_center.sun.light_filter.as_mut().unwrap().center.x += 0.25;
+        assert_ne!(alt_center.ir_hash().unwrap(), h_filter);
+
+        let mut alt_u = frame.clone();
+        alt_u.sun.light_filter.as_mut().unwrap().u_axis.x += 0.25;
+        assert_ne!(alt_u.ir_hash().unwrap(), h_filter);
+
+        let mut alt_v = frame.clone();
+        alt_v.sun.light_filter.as_mut().unwrap().v_axis.y += 0.25;
+        assert_ne!(alt_v.ir_hash().unwrap(), h_filter);
+
+        let mut alt_sided = frame.clone();
+        alt_sided.sun.light_filter = Some(filter.with_one_sided(false));
+        assert_ne!(alt_sided.ir_hash().unwrap(), h_filter);
+
+        // Linear textures are also accepted and hash distinctly from Srgb.
+        let mut alt_linear = frame.clone();
+        alt_linear.textures.insert(
+            77,
+            TextureData::from_rgba_linear(2, 2, [255, 0, 0, 255].repeat(4)).unwrap(),
+        );
+        assert_ne!(alt_linear.ir_hash().unwrap(), h_filter);
+
+        // Clearing back to default restores exact baseline hash.
+        let mut cleared = frame.clone();
+        cleared.clear_for_reuse();
+        assert_eq!(cleared.sun.light_filter, None);
+        assert_eq!(cleared.ir_hash().unwrap(), baseline);
+    }
+
+    #[test]
+    fn directional_light_filter_validation_rejects_degenerate_and_missing_textures() {
+        let tex = TextureData::from_rgba_srgb(1, 1, [255, 255, 255, 255]).unwrap();
+        let valid = DirectionalLightFilter::new(
+            1,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+
+        // Missing texture key rejected even when textures map is non-empty.
+        let mut missing = Frame::default();
+        missing.textures.insert(2, tex.clone());
+        missing.sun.light_filter = Some(valid);
+        let err = missing.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("missing texture key 1"));
+
+        // Non-finite center/axes, tiny spans, tiny area, and nearly-collinear sheared axes.
+        let bad_filters = [
+            DirectionalLightFilter::new(1, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::X, Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Y),
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, f32::NEG_INFINITY, 0.0),
+            ),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::new(1e-5, 0.0, 0.0), Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::X, Vec3::new(0.0, 1e-5, 0.0)),
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::new(5e-4, 0.0, 0.0),
+                Vec3::new(0.0, 5e-4, 0.0),
+            ), // area = 2.5e-7 < MIN_LIGHT_FILTER_AREA (1e-6)
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 1e-3, 0.0),
+            ), // sin(angle) ~= 1e-4 < 1e-3 even though area = 0.01
+        ];
+        for bad in bad_filters {
+            let mut f = Frame::default();
+            f.textures.insert(1, tex.clone());
+            f.sun.light_filter = Some(bad);
+            let err = f.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("sun.light_filter"));
+            assert!(
+                bad.projection_rows(Vec3::new(0.0, -1.0, -1.0)).is_err(),
+                "standalone projection_rows must also reject invalid filter {bad:?}"
+            );
+        }
+
+        // Budget enforcement: sun.light_filter.texture counts toward MAX_FRAME_TEXTURES.
+        let mut over_budget = Frame::default();
+        for k in 0..=(MAX_FRAME_TEXTURES as u64) {
+            over_budget.textures.insert(k, tex.clone());
+        }
+        over_budget.sun.light_filter = Some(DirectionalLightFilter::new(
+            0,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ));
+        for k in 1..=(MAX_FRAME_TEXTURES as u64) {
+            over_budget.instances.push(Instance::new(
+                k,
+                format!("m{k}"),
+                Primitive::Cube {
+                    half_extents: Vec3::splat(0.5),
+                },
+                Vec3::new(k as f32, 0.0, 0.0),
+                Material::default().with_base_color_texture(k, [1.0, 1.0], [0.0, 0.0]),
+            ));
+        }
+        let err = over_budget.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("maximum"));
+    }
+
+    #[test]
+    fn directional_light_filter_projection_math_and_fallbacks() {
+        // Upright vertical window at z = 0, centered at (0, 2, 0), spanning x in [-1, 1], y in [1, 3].
+        let window = DirectionalLightFilter::new(
+            1,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+        // Sun shining from (+Y, +Z) toward (-Y, -Z) at 45 degrees.
+        let sun_dir = Vec3::new(0.0, -1.0, -1.0);
+        let proj = window.projection_rows(sun_dir).unwrap();
+
+        // Floor point (0, 0, -2) traces along L = (0, +1/sqrt2, +1/sqrt2) by t = 2*sqrt2 to (0, 2, 0).
+        let ([u, v], t) = proj.eval_uv_t(Vec3::new(0.0, 0.0, -2.0));
+        assert!((u - 0.5).abs() < 1e-5, "u={u}");
+        assert!((v - 0.5).abs() < 1e-5, "v={v}");
+        assert!((t - 2.0 * std::f32::consts::SQRT_2).abs() < 1e-4, "t={t}");
+        assert!(proj.sample_uv(Vec3::new(0.0, 0.0, -2.0)).is_some());
+
+        // Top-down image convention: top edge of window (y = 3) maps to v = 0, bottom (y = 1) to v = 1.
+        let uv_top = proj.sample_uv(Vec3::new(0.0, 0.0, -3.0)).unwrap();
+        assert!(
+            (uv_top[0] - 0.5).abs() < 1e-5 && uv_top[1].abs() < 1e-5,
+            "{uv_top:?}"
+        );
+        let uv_bottom = proj.sample_uv(Vec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert!(
+            (uv_bottom[0] - 0.5).abs() < 1e-5 && (uv_bottom[1] - 1.0).abs() < 1e-5,
+            "{uv_bottom:?}"
+        );
+        // Left edge (x = -1) maps to u = 0, right edge (x = +1) maps to u = 1.
+        let uv_left = proj.sample_uv(Vec3::new(-1.0, 0.0, -2.0)).unwrap();
+        assert!(
+            uv_left[0].abs() < 1e-5 && (uv_left[1] - 0.5).abs() < 1e-5,
+            "{uv_left:?}"
+        );
+        let uv_right = proj.sample_uv(Vec3::new(1.0, 0.0, -2.0)).unwrap();
+        assert!(
+            (uv_right[0] - 1.0).abs() < 1e-5 && (uv_right[1] - 0.5).abs() < 1e-5,
+            "{uv_right:?}"
+        );
+
+        // Outside the aperture quad returns None.
+        assert_eq!(proj.sample_uv(Vec3::new(1.2, 0.0, -2.0)), None);
+        assert_eq!(proj.sample_uv(Vec3::new(0.0, 0.0, -3.2)), None);
+
+        // Sunward point (0, 4, +2) has negative t: rejected when one_sided=true, accepted when false.
+        let (_, t_sunward) = proj.eval_uv_t(Vec3::new(0.0, 4.0, 2.0));
+        assert!(t_sunward < -2.0, "t_sunward={t_sunward}");
+        assert_eq!(proj.sample_uv(Vec3::new(0.0, 4.0, 2.0)), None);
+        let two_sided_proj = window
+            .with_one_sided(false)
+            .projection_rows(sun_dir)
+            .unwrap();
+        let uv_two = two_sided_proj.sample_uv(Vec3::new(0.0, 4.0, 2.0)).unwrap();
+        assert!((uv_two[0] - 0.5).abs() < 1e-5 && (uv_two[1] - 0.5).abs() < 1e-5);
+
+        // Sun shining from the opposite side (-Z toward +Z): downstream (+Z) still gets t > 0!
+        let opp_proj = window.projection_rows(Vec3::new(0.0, -1.0, 1.0)).unwrap();
+        let (uv_opp, t_opp) = opp_proj.eval_uv_t(Vec3::new(0.0, 0.0, 2.0));
+        assert!(t_opp > 2.0 && (uv_opp[0] - 0.5).abs() < 1e-5 && (uv_opp[1] - 0.5).abs() < 1e-5);
+        assert_eq!(opp_proj.sample_uv(Vec3::new(0.0, 4.0, -2.0)), None);
+
+        // Sheared parallelogram aperture: verify exact ray-plane reconstruction P + t*L = Q(u, v).
+        let sheared = DirectionalLightFilter::new(
+            1,
+            Vec3::new(1.5, 3.0, -0.5),
+            Vec3::new(2.0, 0.5, 0.25),
+            Vec3::new(0.6, 2.2, -0.4),
+        );
+        let dir = Vec3::new(-0.3, -0.8, -0.5);
+        let l_unit = -dir.normalize();
+        let s_proj = sheared.projection_rows(dir).unwrap();
+        let p = Vec3::new(0.4, 0.2, -2.1);
+        let ([su, sv], st) = s_proj.eval_uv_t(p);
+        let lhs = p + l_unit * st;
+        let rhs = sheared.center + sheared.u_axis * (su - 0.5) + sheared.v_axis * (0.5 - sv);
+        assert!((lhs - rhs).length() < 1e-4, "lhs={lhs:?} rhs={rhs:?}");
+
+        // Parallel/grazing sun, zero sun, and astronomical f32-overflowing coordinates return Err cleanly.
+        assert!(window.projection_rows(Vec3::new(1.0, 0.0, 0.0)).is_err());
+        assert!(window.projection_rows(Vec3::new(0.0, -1.0, 1e-5)).is_err());
+        assert!(window.projection_rows(Vec3::ZERO).is_err());
+        assert!(
+            window
+                .projection_rows(Vec3::new(f32::NAN, -1.0, 0.0))
+                .is_err()
+        );
+        let huge = DirectionalLightFilter::new(
+            1,
+            Vec3::new(1e36, 0.0, 0.0),
+            Vec3::new(1e-3, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        assert!(huge.projection_rows(Vec3::new(0.0, 0.0, -1.0)).is_err());
+
+        // SurfaceShader snippets cannot shadow or reference internal light filter symbols.
+        for forbidden in ["sun_light_filter_tex", "sample_sun_light_filter"] {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ \
+                    let {forbidden} = 1.0; \
+                    return surface_output_from_input(in); \
+                }}"
+            );
+            assert!(
+                crate::surface_shader::SurfaceShaderData::new(src).is_err(),
+                "SurfaceShader must reject reserved symbol `{forbidden}`"
+            );
+        }
+    }
 }
