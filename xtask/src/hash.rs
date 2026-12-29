@@ -609,6 +609,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_loft_concave_cap_hash".to_string(),
         case_m8_render_ir_loft_concave_cap_hash(),
     );
+    cases.insert(
+        "m8::ui_glyph_atlas_hash".to_string(),
+        case_m8_ui_glyph_atlas_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -8666,6 +8670,179 @@ fn case_m8_render_ir_loft_concave_cap_hash() -> u64 {
     h.finish()
 }
 
+/// M8.8 deterministic `scrim-ui` authored `R8` [`scrim_ui::GlyphAtlas`] gate (`#166`):
+/// exercises proportional `i`/`W`/`g`/`•`/`É`/fallback metrics at non-integer scale `1.5`,
+/// warm `TextWrapCache` invalidation on atlas swap (updating widths, fallback, and focus bounds),
+/// clipped bilinear `R8` coverage rasterization, and `SUID` v2 encode/decode + font-hash validation.
+fn case_m8_ui_glyph_atlas_hash() -> u64 {
+    use scrim_ui::{
+        GlyphAtlas, GlyphAtlasDesc, GlyphMetrics, Layout, NodeId, QuadKind, SizeSpec, UiEngine,
+        UiNode, UiTheme, WidgetKind, decode_suid_with_font, encode_suid,
+    };
+
+    let build_atlas = |rev: u64, base_scale: f32, i_adv: f32, map_bullet: bool| -> GlyphAtlas {
+        let aw = 48u32;
+        let ah = 24u32;
+        let mut bytes = vec![0u8; (aw * ah) as usize];
+        let mut fill = |rect: [u32; 4], lo: u8, hi: u8| {
+            let [rx, ry, rw, rh] = rect;
+            for y in 0..rh {
+                for x in 0..rw {
+                    let v = if (x + y) % 2 == 0 { hi } else { lo };
+                    bytes[((ry + y) * aw + (rx + x)) as usize] = v;
+                }
+            }
+        };
+        fill([1, 1, 2, 10], 128, 192);
+        fill([5, 1, 11, 10], 160, 255);
+        fill([18, 1, 6, 11], 192, 255);
+        fill([26, 1, 4, 4], 200, 240);
+        fill([32, 1, 6, 10], 180, 255);
+        fill([1, 14, 6, 8], 96, 224);
+
+        let glyphs = vec![
+            GlyphMetrics::space(1, 4.0),
+            GlyphMetrics::from_atlas_rect(10, [1, 1, 2, 10], i_adv, 1.0, 10.0),
+            GlyphMetrics::from_atlas_rect(20, [5, 1, 11, 10], 12.0, 0.5, 10.0),
+            GlyphMetrics::from_atlas_rect(30, [18, 1, 6, 11], 7.0, 0.5, 7.0),
+            GlyphMetrics::from_atlas_rect(40, [26, 1, 4, 4], 6.0, 1.0, 7.0),
+            GlyphMetrics::from_atlas_rect(50, [32, 1, 6, 10], 8.0, 1.0, 10.0),
+            GlyphMetrics::from_atlas_rect(999, [1, 14, 6, 8], 7.0, 0.5, 9.0),
+        ];
+        let mut cmap = BTreeMap::new();
+        cmap.insert(' ', 1);
+        cmap.insert('i', 10);
+        cmap.insert('W', 20);
+        cmap.insert('g', 30);
+        if map_bullet {
+            cmap.insert('•', 40);
+        }
+        cmap.insert('É', 50);
+
+        GlyphAtlas::new(GlyphAtlasDesc {
+            width: aw,
+            height: ah,
+            bytes,
+            line_height_px: 14.0,
+            baseline_px: 10.0,
+            base_scale,
+            revision: rev,
+            fallback_glyph_id: 999,
+            glyphs,
+            cmap,
+        })
+        .expect("golden GlyphAtlas")
+    };
+
+    let atlas_a = build_atlas(1, 1.5, 4.0, true);
+    let atlas_b = build_atlas(2, 1.25, 10.0, false);
+
+    let mut eng = UiEngine::new(160.0, 110.0, UiTheme::default()).expect("golden ui engine");
+    eng.set_glyph_atlas(Some(atlas_a.clone()));
+
+    let mut root = UiNode::new(NodeId(0), None, WidgetKind::Box);
+    root.layout = Layout::Column;
+    root.width = SizeSpec::Fixed(160.0);
+    root.height = SizeSpec::Fixed(110.0);
+    root.padding = [4.0; 4];
+    root.gap = 4.0;
+    let root_id = eng.add_node(None, root).unwrap();
+
+    let mut lbl = UiNode::new(
+        NodeId(0),
+        Some(root_id),
+        WidgetKind::Label {
+            text: "iiii WWWW g•ÉΩ".into(),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    lbl.width = SizeSpec::Fixed(76.0);
+    let lbl_id = eng.add_node(Some(root_id), lbl).unwrap();
+
+    let mut clip_box = UiNode::new(NodeId(0), Some(root_id), WidgetKind::Box);
+    clip_box.width = SizeSpec::Fixed(32.0);
+    clip_box.height = SizeSpec::Fixed(22.0);
+    clip_box.clip_children = true;
+    let clip_id = eng.add_node(Some(root_id), clip_box).unwrap();
+    let clipped = UiNode::new(
+        NodeId(0),
+        Some(clip_id),
+        WidgetKind::Label {
+            text: "WWWW".into(),
+            scale: 1,
+            wrap: false,
+        },
+    );
+    eng.add_node(Some(clip_id), clipped).unwrap();
+
+    let mut btn = UiNode::new(
+        NodeId(0),
+        Some(root_id),
+        WidgetKind::Button {
+            label: "iiii •".into(),
+            scale: 1,
+        },
+    );
+    btn.action = "ui.ok".into();
+    let btn_id = eng.add_node(Some(root_id), btn).unwrap();
+    eng.set_focus(Some(btn_id)).unwrap();
+    assert!(eng.update().unwrap());
+
+    let mut rgba_a = vec![0u8; 160 * 110 * 4];
+    let stats_a = eng
+        .rasterize_rgba8(160, 110, eng.theme.palette.canvas_bg, &mut rgba_a)
+        .unwrap();
+    let suid_a = encode_suid(&eng).unwrap();
+    let rt_a = decode_suid_with_font(&suid_a, Some(&atlas_a)).unwrap();
+    assert_eq!(rt_a, eng);
+
+    let mut h = Fnv1a64::new();
+    h.write_u64(atlas_a.content_hash());
+    h.write_u64(atlas_b.content_hash());
+    h.write_u32(stats_a.quads_drawn);
+    h.write_u64(stats_a.pixels_shaded);
+    h.write_bytes(&rgba_a);
+    h.write_bytes(&suid_a);
+
+    // Warm-cache swap to atlas_b: updates label height, fallback glyph, and focused button bounds.
+    let btn_w_a = eng.rect_of(btn_id).unwrap().w;
+    eng.set_glyph_atlas(Some(atlas_b.clone()));
+    assert!(eng.update().unwrap());
+    let btn_w_b = eng.rect_of(btn_id).unwrap().w;
+    assert!(btn_w_b > btn_w_a);
+    let lbl_r_b = eng.rect_of(lbl_id).unwrap();
+
+    let mut rgba_b = vec![0u8; 160 * 110 * 4];
+    let stats_b = eng
+        .rasterize_rgba8(160, 110, eng.theme.palette.canvas_bg, &mut rgba_b)
+        .unwrap();
+    let suid_b = encode_suid(&eng).unwrap();
+    let rt_b = decode_suid_with_font(&suid_b, Some(&atlas_b)).unwrap();
+    assert_eq!(rt_b, eng);
+
+    h.write_f32(lbl_r_b.w);
+    h.write_f32(lbl_r_b.h);
+    h.write_f32(btn_w_b);
+    for q in eng
+        .display_list()
+        .quads
+        .iter()
+        .filter(|q| q.kind == QuadKind::Glyph)
+    {
+        h.write_f32(q.rect.x);
+        h.write_f32(q.rect.y);
+        h.write_f32(q.rect.w);
+        h.write_f32(q.rect.h);
+        h.write_f32(q.param0);
+        h.write_f32(q.param1);
+    }
+    h.write_u64(stats_b.pixels_shaded);
+    h.write_bytes(&rgba_b);
+    h.write_bytes(&suid_b);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -9029,7 +9206,11 @@ mod tests {
             report.cases.get("m8::render_ir_loft_concave_cap_hash"),
             Some(&0xa824_9586_37dc_4d8d)
         );
-        assert_eq!(report.aggregate_hash, 0xd396_6cf2_34ea_806c);
+        assert_eq!(
+            report.cases.get("m8::ui_glyph_atlas_hash"),
+            Some(&0xe385_bf3d_4ddc_41ed)
+        );
+        assert_eq!(report.aggregate_hash, 0x3182_57ac_df2f_4df8);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::display::{QuadKind, UiDisplayList, UiQuad};
+use crate::font::{BUILTIN_FONT_HASH, BUILTIN_FONT_REVISION, GlyphAtlas};
 use crate::font5x7::{ASCII_FIRST, GLYPH_H, GLYPH_W, glyph_5x7, glyph_pixel};
 use crate::tree::{UiAssets, UiRect};
 use crate::ui_err;
@@ -22,7 +23,7 @@ pub const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum PNG input file length (`32 MiB`).
 pub const MAX_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Counters returned by [`rasterize_rgba8`].
+/// Counters returned by [`rasterize_rgba8`] and [`rasterize_rgba8_with_font`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiRasterStats {
     pub batches_drawn: u32,
@@ -53,7 +54,7 @@ impl UiImage {
         })
     }
 
-    /// Rasterizes `dl` into a fresh [`UiImage`].
+    /// Rasterizes `dl` (built with the default 5×7 font) into a fresh [`UiImage`].
     pub fn from_display_list(
         dl: &UiDisplayList,
         width: u32,
@@ -61,8 +62,21 @@ impl UiImage {
         clear: [u8; 4],
         assets: &UiAssets,
     ) -> Result<Self, Error> {
+        Self::from_display_list_with_font(dl, width, height, clear, assets, None)
+    }
+
+    /// Rasterizes `dl` into a fresh [`UiImage`] using `glyph_atlas` (`None` for the built-in 5×7
+    /// font, or `Some(&atlas)` matching `dl.font_revision` / `dl.font_hash`).
+    pub fn from_display_list_with_font(
+        dl: &UiDisplayList,
+        width: u32,
+        height: u32,
+        clear: [u8; 4],
+        assets: &UiAssets,
+        glyph_atlas: Option<&GlyphAtlas>,
+    ) -> Result<Self, Error> {
         let mut img = Self::new_filled(width, height, clear)?;
-        rasterize_rgba8(dl, width, height, clear, assets, &mut img.rgba)?;
+        rasterize_rgba8_with_font(dl, width, height, clear, assets, glyph_atlas, &mut img.rgba)?;
         Ok(img)
     }
 
@@ -123,8 +137,12 @@ pub fn src_over_rgba8(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-/// Rasterizes `dl` into caller-supplied `out_rgba` (`width * height * 4` bytes)
-/// with **zero heap allocations**.
+/// Rasterizes `dl` (built with the default 5×7 font) into caller-supplied `out_rgba`
+/// (`width * height * 4` bytes) with **zero heap allocations**.
+///
+/// Fails loudly with `E-UI` if `dl` was painted with an authored [`GlyphAtlas`]
+/// (`dl.font_revision != 0 || dl.font_hash != 0`); call [`rasterize_rgba8_with_font`]
+/// or `UiEngine::rasterize_rgba8` in that case.
 pub fn rasterize_rgba8(
     dl: &UiDisplayList,
     width: u32,
@@ -133,6 +151,43 @@ pub fn rasterize_rgba8(
     assets: &UiAssets,
     out_rgba: &mut [u8],
 ) -> Result<UiRasterStats, Error> {
+    rasterize_rgba8_with_font(dl, width, height, clear, assets, None, out_rgba)
+}
+
+/// Rasterizes `dl` into caller-supplied `out_rgba` (`width * height * 4` bytes)
+/// using `glyph_atlas` (`None` for the built-in 5×7 font, or `Some(&atlas)` matching
+/// `dl.font_revision` and `dl.font_hash`) with **zero heap allocations**.
+pub fn rasterize_rgba8_with_font(
+    dl: &UiDisplayList,
+    width: u32,
+    height: u32,
+    clear: [u8; 4],
+    assets: &UiAssets,
+    glyph_atlas: Option<&GlyphAtlas>,
+    out_rgba: &mut [u8],
+) -> Result<UiRasterStats, Error> {
+    match glyph_atlas {
+        None => {
+            if dl.font_revision != BUILTIN_FONT_REVISION || dl.font_hash != BUILTIN_FONT_HASH {
+                return Err(ui_err(format!(
+                    "UiDisplayList requires authored GlyphAtlas (revision={}, hash={:016x}); call rasterize_rgba8_with_font(..., engine.glyph_atlas(), ...)",
+                    dl.font_revision, dl.font_hash
+                )));
+            }
+        }
+        Some(atlas) => {
+            if dl.font_revision != atlas.revision() || dl.font_hash != atlas.content_hash() {
+                return Err(ui_err(format!(
+                    "GlyphAtlas mismatch: display list expects (revision={}, hash={:016x}), got (revision={}, hash={:016x})",
+                    dl.font_revision,
+                    dl.font_hash,
+                    atlas.revision(),
+                    atlas.content_hash()
+                )));
+            }
+        }
+    }
+
     let expected = checked_rgba_len(width, height)?;
     if out_rgba.len() != expected {
         return Err(ui_err(format!(
@@ -162,7 +217,15 @@ pub fn rasterize_rgba8(
         stats.batches_drawn = stats.batches_drawn.saturating_add(1);
 
         for quad in &dl.quads[q_start..q_end] {
-            let shaded = draw_quad(batch.texture, quad, sc, width, assets, out_rgba);
+            let shaded = draw_quad(
+                batch.texture,
+                quad,
+                sc,
+                width,
+                assets,
+                glyph_atlas,
+                out_rgba,
+            );
             stats.quads_drawn = stats.quads_drawn.saturating_add(1);
             stats.pixels_shaded = stats.pixels_shaded.saturating_add(shaded);
         }
@@ -194,13 +257,22 @@ fn draw_quad(
     scissor: (i32, i32, i32, i32),
     width: u32,
     assets: &UiAssets,
+    glyph_atlas: Option<&GlyphAtlas>,
     out: &mut [u8],
 ) -> u64 {
+    if !q.rect.x.is_finite()
+        || !q.rect.y.is_finite()
+        || !q.rect.w.is_finite()
+        || !q.rect.h.is_finite()
+        || q.rect.is_empty()
+    {
+        return 0;
+    }
     let qx0 = (q.rect.x.floor() as i32).max(scissor.0);
     let qy0 = (q.rect.y.floor() as i32).max(scissor.1);
     let qx1 = (q.rect.right().ceil() as i32).min(scissor.2);
     let qy1 = (q.rect.bottom().ceil() as i32).min(scissor.3);
-    if qx1 <= qx0 || qy1 <= qy0 || q.rect.is_empty() {
+    if qx1 <= qx0 || qy1 <= qy0 {
         return 0;
     }
 
@@ -238,28 +310,106 @@ fn draw_quad(
             }
         }
         QuadKind::Glyph => {
-            if q.fill[3] == 0 {
+            if batch_texture != crate::display::TextureRef::FontAtlas || q.fill[3] == 0 {
                 return 0;
             }
-            let ch_idx = (q.param0 as u32).min(94);
-            let ch = char::from(ASCII_FIRST + (ch_idx as u8));
-            let rows = glyph_5x7(ch);
-            let inv_w = (GLYPH_W as f32) / dmath::max(q.rect.w, 1e-4);
-            let inv_h = (GLYPH_H as f32) / dmath::max(q.rect.h, 1e-4);
-
-            for py in qy0..qy1 {
-                let ly = (((py as f32) + 0.5 - q.rect.y) * inv_h).floor() as i32;
-                if ly < 0 || ly >= (GLYPH_H as i32) {
-                    continue;
+            if let Some(atlas) = glyph_atlas {
+                if !q.param0.is_finite()
+                    || q.param0 < 0.0
+                    || q.param0.fract() != 0.0
+                    || q.param0 >= (atlas.glyphs().len() as f32)
+                {
+                    return 0;
                 }
-                for px in qx0..qx1 {
-                    let lx = (((px as f32) + 0.5 - q.rect.x) * inv_w).floor() as i32;
-                    if lx < 0 || lx >= (GLYPH_W as i32) {
+                let slot = q.param0 as usize;
+                let Some(entry) = atlas.glyph_by_slot(slot) else {
+                    return 0;
+                };
+                let [rx, ry, rw, rh] = entry.metrics.atlas_rect;
+                if rw == 0 || rh == 0 {
+                    return 0;
+                }
+                let aw = atlas.width() as usize;
+                let abytes = atlas.bytes();
+                let rect_x = f64::from(q.rect.x);
+                let rect_y = f64::from(q.rect.y);
+                let rect_w = f64::from(q.rect.w);
+                let rect_h = f64::from(q.rect.h);
+                let max_lx = (rw - 1) as f64;
+                let max_ly = (rh - 1) as f64;
+                let fill_a = q.fill[3] as u32;
+
+                for py in qy0..qy1 {
+                    let uy = (py as f64) + 0.5 - rect_y;
+                    if uy < 0.0 || uy >= rect_h {
                         continue;
                     }
-                    if glyph_pixel(rows, lx as u32, ly as u32) {
-                        write_pixel(out, width, px, py, q.fill);
-                        shaded += 1;
+                    let ty = dmath::clamp_f64((uy / rect_h) * (rh as f64) - 0.5, 0.0, max_ly);
+                    let y0 = ty.floor() as u32;
+                    let y1 = (y0 + 1).min(rh - 1);
+                    let fy_w = (((ty - (y0 as f64)) * 256.0 + 0.5).floor() as u32).min(256);
+                    let wy0 = 256 - fy_w;
+                    let wy1 = fy_w;
+                    let row0 = ((ry + y0) as usize) * aw;
+                    let row1 = ((ry + y1) as usize) * aw;
+
+                    for px in qx0..qx1 {
+                        let ux = (px as f64) + 0.5 - rect_x;
+                        if ux < 0.0 || ux >= rect_w {
+                            continue;
+                        }
+                        let tx = dmath::clamp_f64((ux / rect_w) * (rw as f64) - 0.5, 0.0, max_lx);
+                        let x0 = tx.floor() as u32;
+                        let x1 = (x0 + 1).min(rw - 1);
+                        let fx_w = (((tx - (x0 as f64)) * 256.0 + 0.5).floor() as u32).min(256);
+                        let wx0 = 256 - fx_w;
+                        let wx1 = fx_w;
+
+                        let c00 = abytes[row0 + ((rx + x0) as usize)] as u32;
+                        let c10 = abytes[row0 + ((rx + x1) as usize)] as u32;
+                        let c01 = abytes[row1 + ((rx + x0) as usize)] as u32;
+                        let c11 = abytes[row1 + ((rx + x1) as usize)] as u32;
+
+                        let top = c00 * wx0 + c10 * wx1;
+                        let bot = c01 * wx0 + c11 * wx1;
+                        let cov = (top * wy0 + bot * wy1 + 32_768) >> 16;
+                        if cov == 0 {
+                            continue;
+                        }
+                        let eff_a = ((cov * fill_a + 127) / 255) as u8;
+                        if eff_a > 0 {
+                            write_pixel(
+                                out,
+                                width,
+                                px,
+                                py,
+                                [q.fill[0], q.fill[1], q.fill[2], eff_a],
+                            );
+                            shaded += 1;
+                        }
+                    }
+                }
+            } else {
+                let ch_idx = (q.param0 as u32).min(94);
+                let ch = char::from(ASCII_FIRST + (ch_idx as u8));
+                let rows = glyph_5x7(ch);
+                let inv_w = (GLYPH_W as f32) / dmath::max(q.rect.w, 1e-4);
+                let inv_h = (GLYPH_H as f32) / dmath::max(q.rect.h, 1e-4);
+
+                for py in qy0..qy1 {
+                    let ly = (((py as f32) + 0.5 - q.rect.y) * inv_h).floor() as i32;
+                    if ly < 0 || ly >= (GLYPH_H as i32) {
+                        continue;
+                    }
+                    for px in qx0..qx1 {
+                        let lx = (((px as f32) + 0.5 - q.rect.x) * inv_w).floor() as i32;
+                        if lx < 0 || lx >= (GLYPH_W as i32) {
+                            continue;
+                        }
+                        if glyph_pixel(rows, lx as u32, ly as u32) {
+                            write_pixel(out, width, px, py, q.fill);
+                            shaded += 1;
+                        }
                     }
                 }
             }

@@ -1,11 +1,14 @@
-//! Canonical `SUID` v1 binary checkpoint encoder/decoder for [`UiEngine`].
+//! Canonical `SUID` v1/v2 binary checkpoint encoder/decoder for [`UiEngine`].
 //!
 //! Guarantees:
-//! - Deterministic little-endian wire format (`magic = b"SUID"`, `version = 1`).
+//! - Deterministic little-endian wire format (`magic = b"SUID"`, `version = 1`
+//!   for the default 5×7 face, `version = 2` when an authored [`GlyphAtlas`]
+//!   is installed).
 //! - Strictly rejects truncated payloads, trailing bytes, non-finite floats,
 //!   negative zero (`0x8000_0000`), reserved flag bits, cyclic/out-of-bounds
-//!   parent links, duplicate/unsorted asset IDs, and DoS counts exceeding
-//!   [`MAX_SNAPSHOT_BYTES`] (`32 MiB`) before allocating.
+//!   parent links, duplicate/unsorted asset/glyph/cmap keys, tampered font
+//!   content hashes, and DoS counts exceeding [`MAX_SNAPSHOT_BYTES`] (`40 MiB`)
+//!   before allocating.
 //! - Transient pipeline stats (`layout_passes`, `paint_passes`, wrap cache
 //!   counters) are excluded from `SUID` so snapshots and `Sim::hash()` depend
 //!   strictly on deterministic UI state.
@@ -14,6 +17,10 @@ use scrim_core::Error;
 use std::collections::BTreeMap;
 
 use crate::canon_f32;
+use crate::font::{
+    BUILTIN_FONT_REVISION, GlyphAtlas, GlyphAtlasDesc, GlyphMetrics, MAX_FONT_CMAP_ENTRIES,
+    MAX_FONT_GLYPHS, check_font_atlas_dims,
+};
 use crate::layout::{DIRTY_ALL, UiEngine, validate_viewport};
 use crate::theme::{
     ThemeContrast, ThemeFocus, ThemePalette, ThemeRadii, ThemeSpacing, ThemeTypography, UiTheme,
@@ -26,15 +33,21 @@ use crate::tree::{
 
 /// 4-byte binary magic for `scrim-ui` checkpoints.
 pub const SUID_MAGIC: [u8; 4] = *b"SUID";
-/// Current `SUID` binary schema version.
+/// Base `SUID` binary schema version (default 5×7 monochrome font, byte-exact).
 pub const SUID_VERSION: u32 = 1;
-/// Hard byte cap on encoded/decoded `SUID` payloads (`32 MiB`, well inside
+/// Extended `SUID` binary schema version carrying a canonical authored [`GlyphAtlas`]
+/// and verified `(revision, content_hash)` identity.
+pub const SUID_VERSION_FONT: u32 = 2;
+/// Hard byte cap on encoded/decoded `SUID` payloads (`40 MiB`, covering max-budget
+/// assets (`24 MiB`) + tree text (`4 MiB`) + node headers (`~2.7 MiB`) + max-budget
+/// authored `GlyphAtlas` (`3.125 MiB`) with headroom while staying well inside
 /// `scrim-core`'s `64 MiB` `DecodeLimits::max_alloc_bytes`).
-pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: usize = 40 * 1024 * 1024;
 
 const NONE_U32: u32 = u32::MAX;
 
-/// Encodes `engine` into canonical `SUID` v1 bytes.
+/// Encodes `engine` into canonical `SUID` bytes (`SUID` v1 when using the built-in
+/// 5×7 font, or `SUID` v2 when an authored [`GlyphAtlas`] is installed).
 pub fn encode_suid(engine: &UiEngine) -> Result<Vec<u8>, Error> {
     validate_viewport(engine.viewport_w, engine.viewport_h)?;
     engine.theme.validate()?;
@@ -51,9 +64,14 @@ pub fn encode_suid(engine: &UiEngine) -> Result<Vec<u8>, Error> {
         )));
     }
 
+    let version = if engine.glyph_atlas.is_some() {
+        SUID_VERSION_FONT
+    } else {
+        SUID_VERSION
+    };
     let mut w = Writer::new();
     w.write_bytes(&SUID_MAGIC)?;
-    w.write_u32(SUID_VERSION)?;
+    w.write_u32(version)?;
     w.write_f32(engine.viewport_w)?;
     w.write_f32(engine.viewport_h)?;
 
@@ -106,11 +124,36 @@ pub fn encode_suid(engine: &UiEngine) -> Result<Vec<u8>, Error> {
         w.write_bytes(&buf.rgba)?;
     }
 
+    if let Some(atlas) = &engine.glyph_atlas {
+        encode_glyph_atlas(&mut w, atlas)?;
+    }
+
     Ok(w.buf)
 }
 
-/// Decodes canonical `SUID` v1 bytes into a validated [`UiEngine`] ready for `update()`.
+/// Decodes canonical `SUID` v1 or v2 bytes into a validated [`UiEngine`] ready for `update()`.
 pub fn decode_suid(bytes: &[u8]) -> Result<UiEngine, Error> {
+    decode_suid_inner(bytes, None)
+}
+
+/// Decodes `bytes` and explicitly validates that the restored engine's active font
+/// `(revision, content_hash)` matches `expected_font` (`None` for the built-in 5×7
+/// font, or `Some(&atlas)` for a specific authored [`GlyphAtlas`]).
+///
+/// Validates font identity before running layout/paint and fails loudly with `E-SNAPSHOT`
+/// on built-in vs authored mismatch, revision mismatch, or content-hash mismatch so
+/// dynamic atlas swaps can never silently desync across checkpoint restore.
+pub fn decode_suid_with_font(
+    bytes: &[u8],
+    expected_font: Option<&GlyphAtlas>,
+) -> Result<UiEngine, Error> {
+    decode_suid_inner(bytes, Some(expected_font))
+}
+
+fn decode_suid_inner(
+    bytes: &[u8],
+    expected_font: Option<Option<&GlyphAtlas>>,
+) -> Result<UiEngine, Error> {
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(Error::snapshot(format!(
             "SUID payload length {} exceeds MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES})",
@@ -125,10 +168,27 @@ pub fn decode_suid(bytes: &[u8]) -> Result<UiEngine, Error> {
         )));
     }
     let version = r.take_u32()?;
-    if version != SUID_VERSION {
+    if version != SUID_VERSION && version != SUID_VERSION_FONT {
         return Err(Error::snapshot(format!(
-            "unsupported SUID version {version} (expected {SUID_VERSION})"
+            "unsupported SUID version {version} (expected {SUID_VERSION} or {SUID_VERSION_FONT})"
         )));
+    }
+    if let Some(exp) = expected_font {
+        match (exp, version) {
+            (None, SUID_VERSION_FONT) => {
+                return Err(Error::snapshot(
+                    "SUID font mismatch: checkpoint is SUID v2 (authored GlyphAtlas), expected built-in 5x7 font",
+                ));
+            }
+            (Some(expected), SUID_VERSION) => {
+                return Err(Error::snapshot(format!(
+                    "SUID font mismatch: checkpoint uses built-in 5x7 font, expected authored GlyphAtlas (revision={}, hash={:016x})",
+                    expected.revision(),
+                    expected.content_hash()
+                )));
+            }
+            _ => {}
+        }
     }
     let viewport_w = r.take_strict_f32("viewport_w")?;
     let viewport_h = r.take_strict_f32("viewport_h")?;
@@ -260,6 +320,12 @@ pub fn decode_suid(bytes: &[u8]) -> Result<UiEngine, Error> {
         );
     }
 
+    let glyph_atlas = if version == SUID_VERSION_FONT {
+        Some(decode_glyph_atlas(&mut r)?)
+    } else {
+        None
+    };
+
     if r.remaining() != 0 {
         return Err(Error::snapshot(format!(
             "SUID payload has {} trailing byte(s)",
@@ -267,10 +333,32 @@ pub fn decode_suid(bytes: &[u8]) -> Result<UiEngine, Error> {
         )));
     }
 
+    if let Some(Some(expected)) = expected_font {
+        let Some(actual) = glyph_atlas.as_ref() else {
+            return Err(Error::snapshot(format!(
+                "SUID font mismatch: checkpoint uses built-in 5x7 font, expected authored GlyphAtlas (revision={}, hash={:016x})",
+                expected.revision(),
+                expected.content_hash()
+            )));
+        };
+        if expected.revision() != actual.revision()
+            || expected.content_hash() != actual.content_hash()
+        {
+            return Err(Error::snapshot(format!(
+                "SUID font mismatch: checkpoint has (revision={}, hash={:016x}), expected (revision={}, hash={:016x})",
+                actual.revision(),
+                actual.content_hash(),
+                expected.revision(),
+                expected.content_hash()
+            )));
+        }
+    }
+
     let mut engine =
         UiEngine::new(viewport_w, viewport_h, theme).map_err(|e| Error::snapshot(e.message))?;
     engine.tree.nodes = nodes;
     engine.assets = UiAssets { canvases, images };
+    engine.glyph_atlas = glyph_atlas;
     engine.focused = focused;
     engine.hovered = hovered;
     engine.active = active;
@@ -291,6 +379,152 @@ pub fn decode_suid(bytes: &[u8]) -> Result<UiEngine, Error> {
     }
     engine.update().map_err(|e| Error::snapshot(e.message))?;
     Ok(engine)
+}
+
+fn encode_glyph_atlas(w: &mut Writer, atlas: &GlyphAtlas) -> Result<(), Error> {
+    w.write_u64(atlas.revision())?;
+    w.write_u64(atlas.content_hash())?;
+    w.write_u32(atlas.width())?;
+    w.write_u32(atlas.height())?;
+    w.write_f32(atlas.line_height_px())?;
+    w.write_f32(atlas.baseline_px())?;
+    w.write_f32(atlas.base_scale())?;
+    w.write_u32(atlas.fallback_glyph_id())?;
+
+    w.write_u32(atlas.glyphs().len() as u32)?;
+    for entry in atlas.glyphs() {
+        let m = entry.metrics;
+        w.write_u32(m.id)?;
+        for v in m.atlas_rect {
+            w.write_u32(v)?;
+        }
+        w.write_f32(m.advance_px)?;
+        w.write_f32(m.bearing_x_px)?;
+        w.write_f32(m.bearing_y_px)?;
+        w.write_f32(m.width_px)?;
+        w.write_f32(m.height_px)?;
+    }
+
+    w.write_u32(atlas.cmap_len() as u32)?;
+    for (ch, gid) in atlas.cmap_entries() {
+        w.write_u32(ch as u32)?;
+        w.write_u32(gid)?;
+    }
+
+    w.write_u32(atlas.bytes().len() as u32)?;
+    w.write_bytes(atlas.bytes())?;
+    Ok(())
+}
+
+fn decode_glyph_atlas(r: &mut Reader<'_>) -> Result<GlyphAtlas, Error> {
+    let revision = r.take_u64()?;
+    if revision == BUILTIN_FONT_REVISION {
+        return Err(Error::snapshot("SUID v2 glyph atlas revision must be >= 1"));
+    }
+    let stored_hash = r.take_u64()?;
+    let width = r.take_u32()?;
+    let height = r.take_u32()?;
+    let expected_bytes =
+        check_font_atlas_dims(width, height).map_err(|e| Error::snapshot(e.message))?;
+    let line_height_px = r.take_strict_f32("font.line_height_px")?;
+    let baseline_px = r.take_strict_f32("font.baseline_px")?;
+    let base_scale = r.take_strict_f32("font.base_scale")?;
+    let fallback_glyph_id = r.take_u32()?;
+
+    let glyph_count = r.take_u32()? as usize;
+    const GLYPH_WIRE_BYTES: usize = 40;
+    if glyph_count == 0
+        || glyph_count > MAX_FONT_GLYPHS
+        || glyph_count > r.remaining() / GLYPH_WIRE_BYTES
+    {
+        return Err(Error::snapshot(format!(
+            "SUID v2 glyph_count {glyph_count} invalid or exceeds remaining bytes"
+        )));
+    }
+    let mut glyphs = Vec::with_capacity(glyph_count.min(1024));
+    let mut prev_gid: Option<u32> = None;
+    for _ in 0..glyph_count {
+        let id = r.take_u32()?;
+        if let Some(prev) = prev_gid
+            && id <= prev
+        {
+            return Err(Error::snapshot(format!(
+                "SUID v2 glyph IDs not strictly ascending ({id} after {prev})"
+            )));
+        }
+        prev_gid = Some(id);
+        let atlas_rect = [r.take_u32()?, r.take_u32()?, r.take_u32()?, r.take_u32()?];
+        let advance_px = r.take_strict_f32("glyph.advance_px")?;
+        let bearing_x_px = r.take_strict_f32("glyph.bearing_x_px")?;
+        let bearing_y_px = r.take_strict_f32("glyph.bearing_y_px")?;
+        let width_px = r.take_strict_f32("glyph.width_px")?;
+        let height_px = r.take_strict_f32("glyph.height_px")?;
+        glyphs.push(GlyphMetrics {
+            id,
+            atlas_rect,
+            advance_px,
+            bearing_x_px,
+            bearing_y_px,
+            width_px,
+            height_px,
+        });
+    }
+
+    let cmap_count = r.take_u32()? as usize;
+    const CMAP_WIRE_BYTES: usize = 8;
+    if cmap_count > MAX_FONT_CMAP_ENTRIES || cmap_count > r.remaining() / CMAP_WIRE_BYTES {
+        return Err(Error::snapshot(format!(
+            "SUID v2 cmap_count {cmap_count} invalid or exceeds remaining bytes"
+        )));
+    }
+    let mut cmap = BTreeMap::new();
+    let mut prev_cp: Option<u32> = None;
+    for _ in 0..cmap_count {
+        let cp = r.take_u32()?;
+        if let Some(prev) = prev_cp
+            && cp <= prev
+        {
+            return Err(Error::snapshot(format!(
+                "SUID v2 cmap codepoints not strictly ascending ({cp} after {prev})"
+            )));
+        }
+        prev_cp = Some(cp);
+        let ch = char::from_u32(cp)
+            .ok_or_else(|| Error::snapshot(format!("SUID v2 invalid Unicode scalar 0x{cp:x}")))?;
+        let gid = r.take_u32()?;
+        cmap.insert(ch, gid);
+    }
+
+    let bytes_len = r.take_u32()? as usize;
+    if bytes_len != expected_bytes {
+        return Err(Error::snapshot(format!(
+            "SUID v2 glyph atlas bytes_len {bytes_len} != expected {expected_bytes}"
+        )));
+    }
+    let bytes = r.take_slice(bytes_len)?.to_vec();
+
+    let atlas = GlyphAtlas::new(GlyphAtlasDesc {
+        width,
+        height,
+        bytes,
+        line_height_px,
+        baseline_px,
+        base_scale,
+        revision,
+        fallback_glyph_id,
+        glyphs,
+        cmap,
+    })
+    .map_err(|e| Error::snapshot(e.message))?;
+
+    if atlas.content_hash() != stored_hash {
+        return Err(Error::snapshot(format!(
+            "SUID v2 glyph atlas content_hash mismatch: payload declared {:016x}, computed {:016x}",
+            stored_hash,
+            atlas.content_hash()
+        )));
+    }
+    Ok(atlas)
 }
 
 fn decode_opt_node_id(raw: u32, count: usize, field: &str) -> Result<Option<NodeId>, Error> {

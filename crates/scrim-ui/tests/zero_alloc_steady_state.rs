@@ -235,4 +235,76 @@ fn steady_state_clean_paint_only_and_wrap_cache_hit_perform_zero_heap_allocation
     assert_eq!(eng.stats().layout_passes, layout_before_2 + 1);
     assert!(eng.wrap_cache_hits() > hits_before);
     assert_eq!(eng.wrap_cache_misses(), misses_before);
+
+    // 4. Authored GlyphAtlas at non-integer base_scale = 1.5: steady-state clean,
+    //    paint-only + rasterize_rgba8, and layout-dirty wrap-cache hit all perform 0 heap allocs.
+    let mut cmap = std::collections::BTreeMap::new();
+    cmap.insert(' ', 1);
+    cmap.insert('i', 2);
+    cmap.insert('W', 3);
+    let mut atlas_bytes = vec![0u8; 32 * 16];
+    for y in 1..11 {
+        for x in 1..3 {
+            atlas_bytes[y * 32 + x] = 192;
+        }
+        for x in 5..15 {
+            atlas_bytes[y * 32 + x] = 240;
+        }
+        for x in 17..23 {
+            atlas_bytes[y * 32 + x] = 160;
+        }
+    }
+    let atlas = scrim_ui::GlyphAtlas::new(scrim_ui::GlyphAtlasDesc {
+        width: 32,
+        height: 16,
+        bytes: atlas_bytes,
+        line_height_px: 12.0,
+        baseline_px: 10.0,
+        base_scale: 1.5,
+        revision: 1,
+        fallback_glyph_id: 4,
+        glyphs: vec![
+            scrim_ui::GlyphMetrics::space(1, 4.0),
+            scrim_ui::GlyphMetrics::from_atlas_rect(2, [1, 1, 2, 10], 4.0, 1.0, 10.0),
+            scrim_ui::GlyphMetrics::from_atlas_rect(3, [5, 1, 10, 10], 11.0, 0.5, 10.0),
+            scrim_ui::GlyphMetrics::from_atlas_rect(4, [17, 1, 6, 10], 7.0, 0.5, 10.0),
+        ],
+        cmap,
+    })
+    .unwrap();
+    eng.set_glyph_atlas(Some(atlas));
+    assert!(eng.update().unwrap());
+    eng.rasterize_rgba8(320, 200, eng.theme.palette.canvas_bg, &mut fb)
+        .unwrap();
+
+    // Clean frame with authored GlyphAtlas: 0 allocs.
+    let (ran_clean_atlas, allocs_clean_atlas) = measure_allocs(|| eng.update().unwrap());
+    assert!(!ran_clean_atlas);
+    assert_eq!(allocs_clean_atlas, 0);
+
+    // Paint-only + R8 coverage rasterization with authored GlyphAtlas: 0 allocs.
+    let (_, allocs_paint_atlas) = measure_allocs(|| {
+        eng.set_focus(Some(btn_id)).unwrap();
+        assert!(eng.update().unwrap());
+        eng.rasterize_rgba8(320, 200, eng.theme.palette.canvas_bg, &mut fb)
+            .unwrap();
+    });
+    assert_eq!(
+        allocs_paint_atlas, 0,
+        "authored GlyphAtlas paint-only + R8 rasterization must allocate 0 bytes"
+    );
+
+    // Layout-dirty wrap-cache hit with authored GlyphAtlas: 0 allocs.
+    let hits_atlas = eng.wrap_cache_hits();
+    let misses_atlas = eng.wrap_cache_misses();
+    let (_, allocs_layout_atlas) = measure_allocs(|| {
+        eng.set_padding(root_id, [12.0, 8.0, 8.0, 8.0]).unwrap();
+        assert!(eng.update().unwrap());
+    });
+    assert_eq!(
+        allocs_layout_atlas, 0,
+        "authored GlyphAtlas layout-dirty wrap-cache hit must allocate 0 bytes"
+    );
+    assert!(eng.wrap_cache_hits() > hits_atlas);
+    assert_eq!(eng.wrap_cache_misses(), misses_atlas);
 }

@@ -8,6 +8,8 @@ use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::canon_f32;
+use crate::display::QuadKind;
+use crate::font5x7::GLYPH_H;
 use crate::input::{FocusDir, hit_test};
 use crate::layout::UiEngine;
 use crate::raster::src_over_rgba8;
@@ -230,6 +232,8 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
     let viewport = UiRect::new(0.0, 0.0, engine.viewport_w, engine.viewport_h);
     let mut visible_interactives: Vec<NodeId> = Vec::new();
     let mut checked_any_contrast = false;
+    let mut node_bounds_warned = vec![false; engine.tree.nodes.len()];
+    let mut node_clip_warned = vec![false; engine.tree.nodes.len()];
 
     // Root-to-root overlap check.
     let roots = engine.tree.roots();
@@ -279,6 +283,7 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
                 || rect.right() > engine.viewport_w + GEOM_EPS_PX
                 || rect.bottom() > engine.viewport_h + GEOM_EPS_PX;
             if out {
+                node_bounds_warned[id.index()] = true;
                 report.out_of_bounds_count = report.out_of_bounds_count.saturating_add(1);
                 report.push_warning(
                     "W-UI-BOUNDS",
@@ -315,6 +320,7 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
                         || rect.right() > inner_r + GEOM_EPS_PX
                         || rect.bottom() > inner_b + GEOM_EPS_PX)
                 {
+                    node_clip_warned[id.index()] = true;
                     report.clip_count = report.clip_count.saturating_add(1);
                     report.push_warning(
                         "W-UI-CLIP",
@@ -409,7 +415,7 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
             report.focusable_count = report.focusable_count.saturating_add(1);
         }
 
-        // WCAG 2.1 text contrast check.
+        // WCAG 2.1 text contrast check (effective rendered line height for authored GlyphAtlas).
         if let Some((fg, scale)) = node_text_fg_and_scale(engine, id) {
             let bg = resolve_effective_bg(engine, id);
             let ratio = wcag_contrast_ratio(fg, bg);
@@ -420,22 +426,141 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
             } else {
                 report.min_contrast_observed = dmath::min(report.min_contrast_observed, ratio);
             }
-            let threshold = if scale >= budgets.large_scale_threshold {
+            let is_large = if let Some(atlas) = engine.glyph_atlas() {
+                let eff_h = atlas.line_height_px() * ((scale as f32) * atlas.base_scale());
+                let large_h = (budgets.large_scale_threshold as f32) * (GLYPH_H as f32);
+                eff_h + 1e-4 >= large_h
+            } else {
+                scale >= budgets.large_scale_threshold
+            };
+            let threshold = if is_large {
                 budgets.min_contrast_large
             } else {
                 budgets.min_contrast_normal
             };
             if ratio + 1e-4 < threshold {
                 report.low_contrast_count = report.low_contrast_count.saturating_add(1);
-                report.push_warning(
-                    "W-UI-CONTRAST",
-                    id,
-                    None,
+                let detail = if let Some(atlas) = engine.glyph_atlas() {
+                    let eff_h = atlas.line_height_px() * ((scale as f32) * atlas.base_scale());
+                    format!(
+                        "node {:?} (`{}`) WCAG contrast {:.2}:1 < {:.2}:1 (scale={scale}, eff_line_h={eff_h:.1}px)",
+                        id, node.key, ratio, threshold
+                    )
+                } else {
                     format!(
                         "node {:?} (`{}`) WCAG contrast {:.2}:1 < {:.2}:1 (scale={scale})",
                         id, node.key, ratio, threshold
+                    )
+                };
+                report.push_warning("W-UI-CONTRAST", id, None, detail);
+            }
+        }
+    }
+
+    // Audit emitted authored-glyph ink boxes so negative bearings or ascender/descender overhang
+    // outside a node's em-box, non-Scroll parent/scissor clip, or viewport cannot clip silently.
+    if engine.glyph_atlas().is_some() {
+        let mut ink_bounds: Vec<Option<(f32, f32, f32, f32)>> = vec![None; engine.tree.nodes.len()];
+        for q in &engine.display_list().quads {
+            if q.kind != QuadKind::Glyph || q.rect.is_empty() {
+                continue;
+            }
+            let idx = q.node.index();
+            if idx >= ink_bounds.len() {
+                continue;
+            }
+            let (ql, qt, qr, qb) = (q.rect.x, q.rect.y, q.rect.right(), q.rect.bottom());
+            ink_bounds[idx] = Some(match ink_bounds[idx] {
+                None => (ql, qt, qr, qb),
+                Some((l, t, r, b)) => (
+                    dmath::min(l, ql),
+                    dmath::min(t, qt),
+                    dmath::max(r, qr),
+                    dmath::max(b, qb),
+                ),
+            });
+        }
+        for (idx, bounds) in ink_bounds.into_iter().enumerate() {
+            let Some((ink_l, ink_t, ink_r, ink_b)) = bounds else {
+                continue;
+            };
+            let node = &engine.tree.nodes[idx];
+            let id = node.id;
+            if !engine.is_effectively_visible(id) {
+                continue;
+            }
+            let scroll_dims = enclosing_scroll_dimensions(engine, id, viewport);
+            if !node_bounds_warned[idx]
+                && scroll_dims.is_none()
+                && (ink_l < -GEOM_EPS_PX
+                    || ink_t < -GEOM_EPS_PX
+                    || ink_r > engine.viewport_w + GEOM_EPS_PX
+                    || ink_b > engine.viewport_h + GEOM_EPS_PX)
+            {
+                node_bounds_warned[idx] = true;
+                report.out_of_bounds_count = report.out_of_bounds_count.saturating_add(1);
+                report.push_warning(
+                    "W-UI-BOUNDS",
+                    id,
+                    None,
+                    format!(
+                        "node {:?} (`{}`) glyph ink [{ink_l:.1},{ink_t:.1}..{ink_r:.1},{ink_b:.1}] exceeds viewport {}x{}",
+                        id, node.key, engine.viewport_w, engine.viewport_h
                     ),
                 );
+            }
+            if !node_clip_warned[idx] {
+                let rect = engine.rect_of(id).unwrap_or_default();
+                let mut clipped_by: Option<NodeId> = None;
+                let mut clipped = !rect.is_empty()
+                    && (ink_l < rect.x - GEOM_EPS_PX
+                        || ink_t < rect.y - GEOM_EPS_PX
+                        || ink_r > rect.right() + GEOM_EPS_PX
+                        || ink_b > rect.bottom() + GEOM_EPS_PX);
+                if !clipped && scroll_dims.is_none() {
+                    let clip = engine.clip_rect_of(id).unwrap_or(viewport);
+                    if !clip.is_empty()
+                        && (ink_l < clip.x - GEOM_EPS_PX
+                            || ink_t < clip.y - GEOM_EPS_PX
+                            || ink_r > clip.right() + GEOM_EPS_PX
+                            || ink_b > clip.bottom() + GEOM_EPS_PX)
+                    {
+                        clipped = true;
+                        clipped_by = node.parent;
+                    }
+                }
+                if !clipped && let Some(pid) = node.parent {
+                    let pnode = &engine.tree.nodes[pid.index()];
+                    if !matches!(pnode.kind, WidgetKind::Scroll { .. }) {
+                        let prect = engine.rect_of(pid).unwrap_or_default();
+                        let pad = pnode.padding;
+                        let inner_l = prect.x + pad[3];
+                        let inner_t = prect.y + pad[0];
+                        let inner_r = prect.right() - pad[1];
+                        let inner_b = prect.bottom() - pad[2];
+                        if ink_l < inner_l - GEOM_EPS_PX
+                            || ink_t < inner_t - GEOM_EPS_PX
+                            || ink_r > inner_r + GEOM_EPS_PX
+                            || ink_b > inner_b + GEOM_EPS_PX
+                        {
+                            clipped = true;
+                            clipped_by = Some(pid);
+                        }
+                    }
+                }
+                if clipped {
+                    node_clip_warned[idx] = true;
+                    report.clip_count = report.clip_count.saturating_add(1);
+                    report.push_warning(
+                        "W-UI-CLIP",
+                        id,
+                        clipped_by,
+                        format!(
+                            "node {:?} (`{}`) glyph ink [{ink_l:.1},{ink_t:.1}..{ink_r:.1},{ink_b:.1}] overflows layout/clip bounds",
+                            id, node.key
+                        ),
+                    );
+                }
             }
         }
     }
@@ -616,7 +741,7 @@ pub fn describe_ui_json(engine: &UiEngine, budgets: UiQaBudgets) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut out = json!({
         "viewport": [engine.viewport_w, engine.viewport_h],
         "dirty": engine.dirty_flags() != 0,
         "focused": engine.focused.map(|id| id.0),
@@ -635,7 +760,27 @@ pub fn describe_ui_json(engine: &UiEngine, budgets: UiQaBudgets) -> Value {
         },
         "qa": qa,
         "nodes": nodes,
-    })
+    });
+    if let Some(atlas) = engine.glyph_atlas()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert(
+            "font".to_owned(),
+            json!({
+                "kind": "glyph_atlas",
+                "revision": atlas.revision(),
+                "hash": format!("{:016x}", atlas.content_hash()),
+                "width": atlas.width(),
+                "height": atlas.height(),
+                "line_height_px": atlas.line_height_px(),
+                "baseline_px": atlas.baseline_px(),
+                "base_scale": atlas.base_scale(),
+                "glyph_count": atlas.glyphs().len(),
+                "fallback_glyph_id": atlas.fallback_glyph_id(),
+            }),
+        );
+    }
+    out
 }
 
 /// Probes point `(x, y)` in UI coordinates for the `ui::probe` plugin method.

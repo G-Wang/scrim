@@ -1,7 +1,7 @@
 //! Clean-room, bit-exact cross-architecture (`x86_64 == arm64`, `dev == release`)
 //! deterministic UI layout, zero-allocation steady-state dirty-flag display-list
 //! pipeline, software RGBA8 rasterizer + PNG codec, 6-direction focus navigation,
-//! `SUID` v1 binary checkpoints, and agent-first WCAG 2.1 QA crate for **Scrim**.
+//! `SUID` v1/v2 binary checkpoints, and agent-first WCAG 2.1 QA crate for **Scrim**.
 //!
 //! # Design, Scope & Guarantees
 //! - `#![forbid(unsafe_code)]`, zero GPU/window/OS-thread/wall-clock dependencies,
@@ -13,12 +13,15 @@
 //!   frames return `Ok(false)` with zero layout/paint work; paint-only updates
 //!   (focus, slider, scroll offset, in-place canvas edits) skip layout and reuse
 //!   display-list buffers; `TextWrapCache` avoids re-wrapping unchanged text.
-//! - **Software rasterizer & PNG ([`raster`]):** Zero-alloc `rasterize_rgba8`
-//!   supporting SDF rounded rects, borders, 5×7 bitmap glyphs, radial arcs, clipped
-//!   image/canvas blits, and integer straight-alpha `src_over`, plus `UiImage`
+//! - **Software rasterizer & PNG ([`raster`], [`font`]):** Zero-alloc `rasterize_rgba8`
+//!   / `rasterize_rgba8_with_font` supporting SDF rounded rects, borders, built-in 5×7
+//!   bitmap glyphs and opt-in caller-supplied `R8` coverage [`GlyphAtlas`]es, radial arcs,
+//!   clipped image/canvas blits, and integer straight-alpha `src_over`, plus `UiImage`
 //!   pure-Rust PNG I/O (`png = "0.18"`).
-//! - **Canonical `SUID` v1 checkpoints ([`checkpoint`]):** Strict DoS-guarded,
-//!   `-0.0`/NaN-rejecting opaque `"ui::state"` persistence inside `Sim::snapshot()`.
+//! - **Canonical `SUID` v1/v2 checkpoints ([`checkpoint`]):** Strict DoS-guarded,
+//!   `-0.0`/NaN-rejecting opaque `"ui::state"` persistence inside `Sim::snapshot()`
+//!   (`SUID` v1 byte-exact for default 5×7; `SUID` v2 for authored [`GlyphAtlas`] with
+//!   verified `content_hash` and explicit `decode_suid_with_font`).
 //! - **Agent QA & introspection ([`qa`], [`plugin`]):** Exact WCAG 2.1 contrast,
 //!   overlap/clip/bounds/hit-target/focus-reachability detectors, `ui::describe` /
 //!   `ui::probe` / `ui::script` plugin methods, and 7 non-vacuous `ui::*` assertions.
@@ -27,6 +30,7 @@
 
 pub mod checkpoint;
 pub mod display;
+pub mod font;
 pub mod font5x7;
 pub mod input;
 pub mod layout;
@@ -36,9 +40,16 @@ pub mod raster;
 pub mod theme;
 pub mod tree;
 
-pub use checkpoint::{MAX_SNAPSHOT_BYTES, SUID_MAGIC, SUID_VERSION, decode_suid, encode_suid};
+pub use checkpoint::{
+    MAX_SNAPSHOT_BYTES, SUID_MAGIC, SUID_VERSION, SUID_VERSION_FONT, decode_suid,
+    decode_suid_with_font, encode_suid,
+};
 pub use display::{
     MAX_DISPLAY_BATCHES, MAX_DISPLAY_QUADS, QuadKind, TextureRef, UiBatch, UiDisplayList, UiQuad,
+};
+pub use font::{
+    BUILTIN_FONT_HASH, BUILTIN_FONT_REVISION, GlyphAtlas, GlyphAtlasDesc, GlyphEntry, GlyphMetrics,
+    MAX_FONT_ATLAS_BYTES, MAX_FONT_ATLAS_DIM, MAX_FONT_CMAP_ENTRIES, MAX_FONT_GLYPHS,
 };
 pub use font5x7::{
     ASCII_FIRST, ASCII_LAST, FontAtlas, GLYPH_COUNT, GLYPH_H, GLYPH_W, bake_r8_atlas, glyph_5x7,
@@ -61,7 +72,7 @@ pub use qa::{
 };
 pub use raster::{
     MAX_PNG_DECODE_BYTES, MAX_PNG_INPUT_BYTES, MAX_RASTER_DIM, UiImage, UiRasterStats, decode_png,
-    encode_png, rasterize_rgba8, src_over_rgba8, write_png,
+    encode_png, rasterize_rgba8, rasterize_rgba8_with_font, src_over_rgba8, write_png,
 };
 pub use theme::{
     MAX_THEME_FILE_BYTES, ThemeContrast, ThemeFocus, ThemePalette, ThemeRadii, ThemeSpacing,
