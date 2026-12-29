@@ -3,6 +3,7 @@
 //! cache slots or byte budgets. Bind groups keep their referenced views alive.
 use super::*;
 use crate::ir::{Material, TextureColorSpace, TextureData};
+use std::collections::BTreeSet;
 
 /// Maximum logical image keys resident on this renderer, excluding fallbacks.
 pub const MAX_CACHED_TEXTURES: usize = crate::ir::MAX_FRAME_TEXTURES;

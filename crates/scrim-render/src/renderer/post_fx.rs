@@ -4,7 +4,8 @@
 //! and `MultiviewCapture`.
 use super::*;
 use crate::ir::{PostFxConfig, TonemapMode};
-use bytemuck::Pod;
+use crate::mesh::Vertex;
+use bytemuck::{Pod, Zeroable};
 
 /// Capability probe for the opt-in linear HDR + sampleable depth path.
 #[derive(Clone, Copy, Debug)]

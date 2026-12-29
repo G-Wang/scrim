@@ -268,8 +268,8 @@ pub(super) fn shadow_caster_aabb(
     }
 }
 
-pub(super) const LEGACY_SUN_SHADOW_NORMAL_BIAS: f32 = 0.02;
-pub(super) const LEGACY_SUN_SHADOW_DEPTH_BIAS: f32 = 0.0015;
+const LEGACY_SUN_SHADOW_NORMAL_BIAS: f32 = 0.02;
+const LEGACY_SUN_SHADOW_DEPTH_BIAS: f32 = 0.0015;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SunShadowProjection {
