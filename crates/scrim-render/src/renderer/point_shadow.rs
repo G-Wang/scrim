@@ -52,16 +52,31 @@ pub(super) struct PointShadowLightGpu {
 }
 const _: () = assert!(size_of::<PointShadowLightGpu>() == 416);
 
-/// Uniform buffer bound at `@group(1) @binding(4)` (`1,680 B`, 10.2% of `downlevel_defaults()` 16 KiB UBO cap).
+const _: () = assert!(crate::ir::MAX_POINT_LIGHTS <= 32);
+const _: () = assert!(MAX_SHADOWED_POINT_LIGHTS <= 4);
+
+/// Zeroed 32-byte prefix (`atlas_params` + `slot_table`) written to `point_shadow_uniform_buf`
+/// when transitioning back to zero active shadowed point lights.
+pub(super) const ZERO_HEADER_WORDS: [u32; 8] = [0u32; 8];
+
+/// Uniform buffer bound at `@group(1) @binding(4)` (`1,696 B`, 10.35% of `downlevel_defaults()` 16 KiB UBO cap).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct PointShadowUniformsGpu {
     /// `x` = active shadowed light count (`0..=4`), `y` = `1.0 / atlas_w`,
     /// `z` = `1.0 / atlas_h`, `w` = world-space normal bias (meters).
     pub(super) atlas_params: [f32; 4],
+    /// Direct `O(1)` lookup table mapping `frame.point_lights[i]` (`i ∈ 0..32`) to its atlas slot (`0..4`):
+    /// - `[0]` (`x`): 32-bit bitmask; bit `i` is `1` iff light `i` has an active shadow slot.
+    /// - `[1]` (`y`): packed 2-bit slot indices (`0..=3`) for lights `0..16` at bits `2 * i .. 2 * i + 2`.
+    /// - `[2]` (`z`): packed 2-bit slot indices (`0..=3`) for lights `16..32` at bits `2 * (i - 16) .. 2 * (i - 16) + 2`.
+    /// - `[3]` (`w`): reserved (`0`).
+    pub(super) slot_table: [u32; 4],
     pub(super) lights: [PointShadowLightGpu; MAX_SHADOWED_POINT_LIGHTS],
 }
-const _: () = assert!(size_of::<PointShadowUniformsGpu>() == 1_680);
+const _: () = assert!(std::mem::offset_of!(PointShadowUniformsGpu, slot_table) == 16);
+const _: () = assert!(std::mem::offset_of!(PointShadowUniformsGpu, lights) == 32);
+const _: () = assert!(size_of::<PointShadowUniformsGpu>() == 1_696);
 
 /// Lazily allocated 2D depth atlas + VP staging buffer for point-light shadows.
 pub(super) struct PointShadowAtlas {
@@ -354,6 +369,12 @@ impl PointShadowPlan {
         let mut vp_staging = Vec::with_capacity(shadowed_indices.len() * 6 + 1);
         let mut lights = Vec::with_capacity(shadowed_indices.len());
         for (slot, &pl_idx) in shadowed_indices.iter().enumerate() {
+            if pl_idx >= crate::ir::MAX_POINT_LIGHTS {
+                return Err(render_err(format!(
+                    "shadowed point light index {pl_idx} exceeds MAX_POINT_LIGHTS ({})",
+                    crate::ir::MAX_POINT_LIGHTS
+                )));
+            }
             let pl = &frame.point_lights[pl_idx];
             let near = point_shadow_near(pl.range);
             let mut face_vp = [[[0.0f32; 4]; 4]; 6];
@@ -370,6 +391,13 @@ impl PointShadowPlan {
                 range: pl.range,
                 face_frustums,
             });
+            uniforms.slot_table[0] |= 1u32 << pl_idx;
+            let slot_bits = (slot as u32) & 0x3;
+            if pl_idx < 16 {
+                uniforms.slot_table[1] |= slot_bits << (pl_idx * 2);
+            } else {
+                uniforms.slot_table[2] |= slot_bits << ((pl_idx - 16) * 2);
+            }
             let block_col = (slot % 2) as f32;
             let block_row = (slot / 2) as f32;
             uniforms.lights[slot] = PointShadowLightGpu {

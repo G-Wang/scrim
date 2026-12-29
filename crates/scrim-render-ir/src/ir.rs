@@ -74,6 +74,7 @@ mod post_fx;
 mod prepared_mesh;
 mod reflection_probe;
 mod scene;
+mod surface_field;
 #[cfg(test)]
 mod tests;
 
@@ -83,9 +84,13 @@ pub use self::assets::{
     SkinPaletteData, TextureColorSpace, TextureData,
 };
 pub use self::camera::{Camera, Environment};
-pub use self::frame::{Frame, PreparedFrame, PreparedSkinStats, ProjectedInstance};
+pub use self::frame::{
+    Frame, OwnedPreparedFrame, PreparedFrame, PreparedSkinStats, ProjectedInstance,
+};
 pub use self::lights::{
-    AreaLight, DirectionalLight, DirectionalShadowBias, DirectionalShadowCascadeConfig, PointLight,
+    AreaLight, DirectionalLight, DirectionalLightFilter, DirectionalLightFilterProjection,
+    DirectionalShadowBias, DirectionalShadowCascadeConfig, MIN_LIGHT_FILTER_AREA,
+    MIN_LIGHT_FILTER_COS, PointLight,
 };
 pub use self::material::{
     ContactShadingConfig, MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, Material,
@@ -106,3 +111,4 @@ pub use self::reflection_probe::{
     octahedral_wrap_texel,
 };
 pub use self::scene::{DiffuseIrradianceL1, Instance, Primitive};
+pub use self::surface_field::{MIN_SURFACE_FIELD_AREA, SurfaceFieldConfig, SurfaceFieldProjection};

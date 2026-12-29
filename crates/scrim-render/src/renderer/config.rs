@@ -195,6 +195,18 @@ pub struct FrameRenderingTelemetry {
     /// transmissive instances are present, or `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refraction_fallback_reason: Option<String>,
+    /// `true` when an opt-in world-space directional sun light filter (`sun.light_filter`)
+    /// is active for this frame (`sun.intensity > 0.0` and non-parallel aperture projection).
+    #[serde(default)]
+    pub sun_light_filter_active: bool,
+    /// Human-readable reason `sun.light_filter` fell back to unfiltered white `(1, 1, 1)`,
+    /// or `None` when inactive by default or active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_light_filter_fallback_reason: Option<String>,
+    /// `true` when an opt-in world-space linear simulation field (`Frame::surface_field`)
+    /// is active and exposed to `eval_surface` hooks via `SurfaceInput.field`.
+    #[serde(default)]
+    pub surface_field_active: bool,
 }
 
 /// Per-split directional shadow projection diagnostics for a single rendered view.
@@ -601,6 +613,16 @@ pub(super) fn compute_frame_rendering_telemetry(
     } else {
         (true, None)
     };
+    let (sun_light_filter_active, sun_light_filter_fallback_reason) =
+        match super::resolve_sun_light_filter(&frame.sun) {
+            Ok(Some((key, _))) if frame.textures.contains_key(&key) => (true, None),
+            Ok(Some((key, _))) => (
+                false,
+                Some(format!("sun.light_filter texture key {key} is missing")),
+            ),
+            Ok(None) => (false, None),
+            Err(reason) => (false, Some(reason.to_string())),
+        };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -646,5 +668,8 @@ pub(super) fn compute_frame_rendering_telemetry(
         refraction_active,
         refractive_instances,
         refraction_fallback_reason,
+        sun_light_filter_active,
+        sun_light_filter_fallback_reason,
+        surface_field_active: super::resolve_surface_field(frame).is_some(),
     }
 }

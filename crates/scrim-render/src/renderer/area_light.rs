@@ -1,8 +1,9 @@
-//! GPU uniform packing and LTC lookup-table texture creation for opt-in
-//! rectangular area lights (Issue #114).
+//! GPU uniform packing for opt-in rectangular area lights (Issue #114).
+//!
+//! The deterministic `64 × 128` GGX LTC lookup table is packed alongside the
+//! `129 × 65` skin SSS lookup table in [`super::pipelines::create_pbr_lut_texture`].
 
 use crate::ir::{AreaLight, MAX_AREA_LIGHTS};
-use crate::ltc_lut::{LTC_LUT_HEIGHT, LTC_LUT_WIDTH, build_ltc_lut_rgba16f};
 use bytemuck::{Pod, Zeroable};
 use scrim_core::glam::Vec3;
 use std::mem::size_of;
@@ -80,42 +81,4 @@ pub(super) fn build_area_light_uniforms(area_lights: &[AreaLight]) -> AreaLightU
         params: [count as f32, 0.0, 0.0, 0.0],
         lights,
     }
-}
-
-/// Uploads the deterministic `64 × 128` `Rgba16Float` GGX LTC lookup table once at startup.
-pub(super) fn create_ltc_lut_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> wgpu::TextureView {
-    let bytes = build_ltc_lut_rgba16f();
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("scrim-ltc-lut-tex"),
-        size: wgpu::Extent3d {
-            width: LTC_LUT_WIDTH,
-            height: LTC_LUT_HEIGHT,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    queue.write_texture(
-        tex.as_image_copy(),
-        &bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(LTC_LUT_WIDTH * 8),
-            rows_per_image: Some(LTC_LUT_HEIGHT),
-        },
-        wgpu::Extent3d {
-            width: LTC_LUT_WIDTH,
-            height: LTC_LUT_HEIGHT,
-            depth_or_array_layers: 1,
-        },
-    );
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
 }

@@ -27,6 +27,7 @@ const SURFACE_ABI_DECL_WGSL: &str = r#"struct SurfaceInput {
     base_emissive: vec3<f32>,
     base_alpha: f32,
     params: array<vec4<f32>, 4>,
+    field: vec4<f32>,
 }
 
 struct SurfaceOutput {
@@ -65,6 +66,7 @@ const SURFACE_HOOK_CALL_WGSL: &str = r#"    {
             emissive,
             alpha,
             inst.surface_params,
+            sample_surface_field(in.world_pos),
         );
         let scrim_hook_out = eval_surface(scrim_hook_in);
         let scrim_hook_alb = scrim_hook_out.albedo;

@@ -181,6 +181,7 @@ fn dark_studio_frame(instances: Vec<Instance>) -> Frame {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances,
         ..Frame::default()
@@ -1207,6 +1208,7 @@ fn hdr_dof_small_coc_3x3_fallback_monotonic_and_bleed_guarded() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances: instances.clone(),
         post_fx: PostFxConfig {

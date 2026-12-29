@@ -181,6 +181,265 @@ impl DirectionalShadowCascadeConfig {
     }
 }
 
+/// Minimum cross-product area (`|u_axis × v_axis|`, in square world units)
+/// required for a non-degenerate [`DirectionalLightFilter`] aperture quad.
+pub const MIN_LIGHT_FILTER_AREA: f64 = 1e-6;
+
+/// Minimum absolute cosine (`|dot(unit_normal, sun_dir_toward)|`) below which
+/// sunlight is treated as grazing/parallel to a [`DirectionalLightFilter`] plane
+/// and evaluates cleanly to unfiltered white `(1, 1, 1)`.
+pub const MIN_LIGHT_FILTER_COS: f64 = 1e-4;
+
+const MIN_LIGHT_FILTER_SPAN: f64 = 1e-4;
+const MIN_LIGHT_FILTER_SIN_ANGLE: f64 = 1e-3;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Precomputed GPU-ready linear rows projecting any world position `P` along
+/// `sun.direction` onto a [`DirectionalLightFilter`] aperture quad.
+///
+/// Computed in `f64` from the exact inverse of `[u_axis, v_axis, -L]` where
+/// `L = -normalize(sun.direction)` so the GPU evaluates `u`, `v`, and signed
+/// ray distance `t` in three `dot(vec4(P, 1.0), row)` instructions with zero
+/// divisions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectionalLightFilterProjection {
+    /// `u = dot(u_row.xyz, P) + u_row.w` (`0` = left edge, `1` = right edge).
+    pub u_row: [f32; 4],
+    /// `v = dot(v_row.xyz, P) + v_row.w` (`0` = top edge, `1` = bottom edge).
+    pub v_row: [f32; 4],
+    /// `t = dot(t_row.xyz, P) + t_row.w` (signed distance from `P` toward sun to aperture plane).
+    pub t_row: [f32; 4],
+    /// When `true`, only receivers downstream of the aperture (`t >= 0.0`) are filtered.
+    pub one_sided: bool,
+}
+
+impl DirectionalLightFilterProjection {
+    /// Evaluates `(u, v, t)` for a world-space point `world_pos` using the exact
+    /// same linear dot products executed by the fragment shader.
+    #[inline]
+    pub fn eval_uv_t(&self, world_pos: Vec3) -> ([f32; 2], f32) {
+        let dot4 =
+            |r: [f32; 4]| r[0] * world_pos.x + r[1] * world_pos.y + r[2] * world_pos.z + r[3];
+        ([dot4(self.u_row), dot4(self.v_row)], dot4(self.t_row))
+    }
+
+    /// Returns `Some([u, v])` in `[0.0, 1.0]^2` if `world_pos` receives sunlight
+    /// through the bounded aperture, or `None` if outside the aperture (or on
+    /// the sunward side when [`Self::one_sided`] is `true`).
+    #[inline]
+    pub fn sample_uv(&self, world_pos: Vec3) -> Option<[f32; 2]> {
+        let ([u, v], t) = self.eval_uv_t(world_pos);
+        if (!self.one_sided || t >= 0.0) && (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            Some([u, v])
+        } else {
+            None
+        }
+    }
+}
+
+/// Opt-in world-space projected RGB filter ("light cookie" / "gobo") modulating
+/// direct [`DirectionalLight`] radiance through a bounded planar aperture.
+///
+/// Rays traced from each receiver's world position `P` toward the sun
+/// (`L = -normalize(sun.direction)`) intersect the bounded quad:
+/// `Q(u, v) = center + (u - 0.5) * u_axis + (0.5 - v) * v_axis`
+/// where `+u_axis` spans left (`u = 0`) to right (`u = 1`) and `+v_axis` spans
+/// bottom (`v = 1`) to top (`v = 0`) so top-down image row `0` maps to the top
+/// edge of upright windows (`+Y`).
+///
+/// Receivers whose intersection lies inside `u ∈ [0, 1]` and `v ∈ [0, 1]` (and
+/// downstream of the aperture `t >= 0` when [`Self::one_sided`] is `true`)
+/// multiply direct sun radiance by the sampled linear RGB of [`Self::texture`]
+/// (ignoring alpha); points outside the aperture or sunward of it receive
+/// unfiltered white `(1, 1, 1)`. Opaque depth shadows, indirect IBL, local
+/// lights, and emissive remain unchanged, and planar mirrors / reflection
+/// probes evaluate the same world-space coordinates automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionalLightFilter {
+    /// Stable key in [`crate::Frame::textures`] (`Srgb` or `Linear`; sampled as
+    /// linear RGB transmittance in `[0, 1]^3`, ignoring alpha).
+    pub texture: u64,
+    /// World-space center of the bounded aperture quad.
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub center: Vec3,
+    /// Full world-space width vector from left edge (`u = 0`) to right edge (`u = 1`).
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub u_axis: Vec3,
+    /// Full world-space height vector from bottom edge (`v = 1`) to top edge (`v = 0`).
+    #[serde(with = "crate::mesh::serde_vec3")]
+    pub v_axis: Vec3,
+    /// When `true` (default), only receivers downstream of the aperture along
+    /// `sun.direction` (`t >= 0`) are filtered; sunward geometry behind the
+    /// aperture stays unfiltered white. Set `false` for a bi-directional beam.
+    #[serde(default = "default_true")]
+    pub one_sided: bool,
+}
+
+impl DirectionalLightFilter {
+    /// Constructs a one-sided bounded planar light filter referencing `texture`
+    /// in `Frame::textures`.
+    #[inline]
+    pub const fn new(texture: u64, center: Vec3, u_axis: Vec3, v_axis: Vec3) -> Self {
+        Self {
+            texture,
+            center,
+            u_axis,
+            v_axis,
+            one_sided: true,
+        }
+    }
+
+    /// Configures whether filtering applies only downstream of the aperture
+    /// (`true`, default) or bi-directionally along the entire sun beam (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_one_sided(mut self, one_sided: bool) -> Self {
+        self.one_sided = one_sided;
+        self
+    }
+
+    /// Validates finiteness, non-zero spans, non-collinear area, and numerical conditioning.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !vec3_finite(self.center) {
+            return Err(render_err(
+                "sun.light_filter.center contains non-finite component",
+            ));
+        }
+        if !vec3_finite(self.u_axis) {
+            return Err(render_err(
+                "sun.light_filter.u_axis contains non-finite component",
+            ));
+        }
+        if !vec3_finite(self.v_axis) {
+            return Err(render_err(
+                "sun.light_filter.v_axis contains non-finite component",
+            ));
+        }
+        let u = self.u_axis.as_dvec3();
+        let v = self.v_axis.as_dvec3();
+        let u_len = u.length();
+        let v_len = v.length();
+        if !u_len.is_finite() || u_len < MIN_LIGHT_FILTER_SPAN {
+            return Err(render_err(format!(
+                "sun.light_filter.u_axis length = {u_len} must be finite and >= {MIN_LIGHT_FILTER_SPAN}"
+            )));
+        }
+        if !v_len.is_finite() || v_len < MIN_LIGHT_FILTER_SPAN {
+            return Err(render_err(format!(
+                "sun.light_filter.v_axis length = {v_len} must be finite and >= {MIN_LIGHT_FILTER_SPAN}"
+            )));
+        }
+        let area = u.cross(v).length();
+        if !area.is_finite() || area < MIN_LIGHT_FILTER_AREA {
+            return Err(render_err(format!(
+                "sun.light_filter aperture area |u_axis x v_axis| = {area} must be finite and >= {MIN_LIGHT_FILTER_AREA}"
+            )));
+        }
+        let sin_angle = area / (u_len * v_len);
+        if !sin_angle.is_finite() || sin_angle < MIN_LIGHT_FILTER_SIN_ANGLE {
+            return Err(render_err(format!(
+                "sun.light_filter u_axis and v_axis are too collinear (sin(angle) = {sin_angle} < {MIN_LIGHT_FILTER_SIN_ANGLE})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Computes exact `f64`-derived GPU projection rows for `sun_direction`
+    /// (the direction rays travel, i.e., `DirectionalLight::direction`).
+    ///
+    /// Returns `Err(reason)` cleanly (so the renderer falls back to unfiltered
+    /// white and records telemetry) when `sun_direction` is nearly parallel to
+    /// the aperture plane (`|dot(unit_normal, L)| < MIN_LIGHT_FILTER_COS`) or
+    /// when world-space coordinates overflow `f32` projection coefficients.
+    pub fn projection_rows(
+        &self,
+        sun_direction: Vec3,
+    ) -> Result<DirectionalLightFilterProjection, &'static str> {
+        let s_dir = sun_direction.as_dvec3();
+        let s_len = s_dir.length();
+        if !s_len.is_finite() || s_len <= 1e-6 {
+            return Err("sun direction is degenerate");
+        }
+        if !vec3_finite(self.center) || !vec3_finite(self.u_axis) || !vec3_finite(self.v_axis) {
+            return Err("aperture geometry contains non-finite component");
+        }
+        // Unit vector pointing TOWARD the sun.
+        let l_vec = -(s_dir / s_len);
+        let u = self.u_axis.as_dvec3();
+        let v = self.v_axis.as_dvec3();
+        let c = self.center.as_dvec3();
+        let u_len = u.length();
+        let v_len = v.length();
+        if !u_len.is_finite()
+            || u_len < MIN_LIGHT_FILTER_SPAN
+            || !v_len.is_finite()
+            || v_len < MIN_LIGHT_FILTER_SPAN
+        {
+            return Err("aperture axis length is degenerate");
+        }
+        let n_area = u.cross(v);
+        let area = n_area.length();
+        if !area.is_finite() || area < MIN_LIGHT_FILTER_AREA {
+            return Err("aperture area is degenerate");
+        }
+        let sin_angle = area / (u_len * v_len);
+        if !sin_angle.is_finite() || sin_angle < MIN_LIGHT_FILTER_SIN_ANGLE {
+            return Err("aperture axes are nearly collinear");
+        }
+        let unit_n = n_area / area;
+        let cos_theta = unit_n.dot(l_vec);
+        if !cos_theta.is_finite() || cos_theta.abs() < MIN_LIGHT_FILTER_COS {
+            return Err("sun direction is nearly parallel to the aperture plane");
+        }
+        // Solve s * u + r * v - t * L = P - c (i.e. P + t * L = c + s * u + r * v).
+        // det([u, v, -L]) = dot(u x v, -L) = -dot(n_area, L).
+        let det = -n_area.dot(l_vec);
+        if !det.is_finite() || det == 0.0 {
+            return Err("sun direction is nearly parallel to the aperture plane");
+        }
+        let inv_det = 1.0 / det;
+        let row_s = l_vec.cross(v) * inv_det;
+        let row_r = u.cross(l_vec) * inv_det;
+        let row_t = n_area * inv_det;
+
+        // u = 0.5 + s, v = 0.5 - r, t = t
+        let u_row = [
+            row_s.x as f32,
+            row_s.y as f32,
+            row_s.z as f32,
+            (0.5 - row_s.dot(c)) as f32,
+        ];
+        let v_row = [
+            (-row_r.x) as f32,
+            (-row_r.y) as f32,
+            (-row_r.z) as f32,
+            (0.5 + row_r.dot(c)) as f32,
+        ];
+        let t_row = [
+            row_t.x as f32,
+            row_t.y as f32,
+            row_t.z as f32,
+            (-row_t.dot(c)) as f32,
+        ];
+        if !u_row.iter().all(|x| x.is_finite())
+            || !v_row.iter().all(|x| x.is_finite())
+            || !t_row.iter().all(|x| x.is_finite())
+        {
+            return Err("aperture projection coefficients overflowed f32");
+        }
+        Ok(DirectionalLightFilterProjection {
+            u_row,
+            v_row,
+            t_row,
+            one_sided: self.one_sided,
+        })
+    }
+}
+
 /// Primary directional sun light (with optional PCF shadow map).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DirectionalLight {
@@ -204,6 +463,11 @@ pub struct DirectionalLight {
     /// (`+0` fragment sampled textures). `None` preserves the single-map path bit-identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_cascade: Option<DirectionalShadowCascadeConfig>,
+    /// Opt-in world-space projected RGB filter ("cookie" / "gobo") modulating
+    /// direct sunlight through a bounded planar aperture. `None` preserves the
+    /// default shader path and IR digests bit-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_filter: Option<DirectionalLightFilter>,
 }
 
 impl Default for DirectionalLight {
@@ -216,6 +480,7 @@ impl Default for DirectionalLight {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         }
     }
 }
@@ -253,6 +518,14 @@ impl DirectionalLight {
         self
     }
 
+    /// Attaches an opt-in world-space projected RGB filter ("cookie" / "gobo")
+    /// modulating direct sunlight through a bounded planar aperture.
+    #[must_use]
+    pub fn with_light_filter(mut self, filter: DirectionalLightFilter) -> Self {
+        self.light_filter = Some(filter);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         let len = self.direction.length();
         if !vec3_finite(self.direction) || !len.is_finite() || len <= 1e-6 {
@@ -277,6 +550,9 @@ impl DirectionalLight {
         }
         if let Some(cascade) = self.shadow_cascade {
             cascade.validate()?;
+        }
+        if let Some(filter) = self.light_filter {
+            filter.validate()?;
         }
         validate_rgb("sun.color", self.color)?;
         if !self.intensity.is_finite() || self.intensity < 0.0 {

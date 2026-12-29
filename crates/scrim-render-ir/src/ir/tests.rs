@@ -1163,4 +1163,678 @@ mod highlight_ir_tests {
         cutout_bad.transmission = TransmissionConfig::DEFAULT;
         assert!(cutout_bad.validate("test").is_ok());
     }
+
+    #[test]
+    fn owned_prepared_frame_matches_borrowed_and_frame_clear_for_reuse_retains_capacity() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OwnedPreparedFrame>();
+
+        let cube = crate::generate_primitive(&Primitive::cube(1.0, 1.0, 1.0)).unwrap();
+        let pm = PreparedMesh::new(cube.clone()).unwrap();
+        let inf = SkinInfluenceData::new(vec![
+            crate::mesh::SkinInfluence {
+                joints: [0, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            cube.vertices.len()
+        ])
+        .unwrap();
+        let pal =
+            SkinPaletteData::new(vec![scrim_core::glam::Mat4::IDENTITY.to_cols_array()]).unwrap();
+
+        let mut frame = Frame {
+            tick: 42,
+            elapsed_s: 0.7,
+            ..Frame::default()
+        };
+        frame.custom_meshes.insert("raw".into(), cube.clone());
+        frame.custom_meshes.insert("sk".into(), cube.clone());
+        frame.prepared_meshes.insert("prep".into(), pm.clone());
+        frame.skin_influences.insert("sk".into(), inf);
+        frame.skin_palettes.insert(1, pal);
+        frame.point_lights.push(PointLight {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.0,
+            range: 6.0,
+            casts_shadow: false,
+        });
+        frame.area_lights.push(AreaLight::default());
+        frame.local_fog_volumes.push(LocalFogVolume::default());
+        frame.instances.push(Instance::new(
+            1,
+            "raw",
+            Primitive::Custom("raw".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        frame.instances.push(
+            Instance::new(
+                2,
+                "sk",
+                Primitive::Custom("sk".into()),
+                Vec3::X,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
+        frame.instances.push(Instance::new(
+            3,
+            "prep",
+            Primitive::Custom("prep".into()),
+            Vec3::NEG_X,
+            Material::default(),
+        ));
+
+        let borrowed = PreparedFrame::prepare(&frame).unwrap();
+        let borrowed_hash = borrowed.ir_hash();
+        let borrowed_inspect = borrowed.to_inspect_json(320, 180).unwrap();
+        let borrowed_aabb = borrowed.scene_aabb().unwrap();
+        let borrowed_stats = borrowed.skin_stats();
+
+        let owned = OwnedPreparedFrame::prepare(frame.clone()).unwrap();
+        assert_eq!(owned.ir_hash(), borrowed_hash);
+        assert_eq!(owned.skin_stats(), borrowed_stats);
+        assert_eq!(owned.to_inspect_json(320, 180).unwrap(), borrowed_inspect);
+        assert_eq!(owned.as_prepared().scene_aabb().unwrap(), borrowed_aabb);
+
+        // Lazy custom mesh hash caching persists across independent `as_prepared()` borrows.
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("prep"),
+            Some((pm.content_hash(), 0))
+        );
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("raw"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("raw"),
+            Some((cube.content_hash(), 0))
+        );
+
+        // Reclaim frame and verify `clear_for_reuse` resets every field to default while keeping Vec capacity.
+        let mut reclaimed = owned.into_frame();
+        let inst_cap = reclaimed.instances.capacity();
+        let pl_cap = reclaimed.point_lights.capacity();
+        let al_cap = reclaimed.area_lights.capacity();
+        let fog_cap = reclaimed.local_fog_volumes.capacity();
+        assert!(inst_cap >= 3 && pl_cap >= 1 && al_cap >= 1 && fog_cap >= 1);
+
+        reclaimed.clear_for_reuse();
+        assert_eq!(reclaimed, Frame::default());
+        assert_eq!(reclaimed.instances.capacity(), inst_cap);
+        assert_eq!(reclaimed.point_lights.capacity(), pl_cap);
+        assert_eq!(reclaimed.area_lights.capacity(), al_cap);
+        assert_eq!(reclaimed.local_fog_volumes.capacity(), fog_cap);
+
+        // `prepare_or_return` returns the frame buffer intact on validation failure.
+        reclaimed.elapsed_s = -1.0;
+        let (mut returned, err) = OwnedPreparedFrame::prepare_or_return(reclaimed).unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert_eq!(returned.instances.capacity(), inst_cap);
+
+        // `reset_from_sim` matches `Frame::from_sim` while preserving Vec capacities.
+        let mut app = scrim_core::App::new();
+        app.tick_hz = 60;
+        let mut sim = app.build(&scrim_core::Config::default()).unwrap();
+        sim.step().unwrap();
+        sim.step().unwrap();
+        returned.reset_from_sim(&sim).unwrap();
+        assert_eq!(returned, Frame::from_sim(&sim).unwrap());
+        assert_eq!(returned.tick, 2);
+        assert_eq!(returned.instances.capacity(), inst_cap);
+    }
+
+    #[test]
+    fn directional_light_filter_hash_serde_inspect_and_clear_for_reuse() {
+        let mut frame = Frame::default();
+        let baseline = frame.ir_hash().unwrap();
+        let baseline_json = serde_json::to_string(&frame).unwrap();
+        assert!(
+            !baseline_json.contains("light_filter"),
+            "default frame JSON must omit sun.light_filter"
+        );
+        let baseline_inspect = frame.to_inspect_json(320, 180).unwrap();
+        assert!(baseline_inspect["sun"].get("light_filter").is_none());
+
+        let tex_srgb = TextureData::from_rgba_srgb(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+        frame.textures.insert(77, tex_srgb);
+        let filter = DirectionalLightFilter::new(
+            77,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+        frame.sun = frame.sun.with_light_filter(filter);
+        let h_filter = frame.ir_hash().unwrap();
+        assert_ne!(h_filter, baseline);
+
+        // JSON round-trip and inspect output.
+        let round_trip: Frame =
+            serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(round_trip.sun.light_filter, Some(filter));
+        assert_eq!(round_trip.ir_hash().unwrap(), h_filter);
+        let inspect = frame.to_inspect_json(320, 180).unwrap();
+        assert_eq!(
+            inspect["sun"]["light_filter"],
+            serde_json::to_value(filter).unwrap()
+        );
+
+        // Omitted `one_sided` defaults to `true`, and unknown fields are rejected.
+        let minimal_json = serde_json::json!({
+            "texture": 77,
+            "center": [0.0, 2.0, 0.0],
+            "u_axis": [2.0, 0.0, 0.0],
+            "v_axis": [0.0, 2.0, 0.0],
+        });
+        let parsed: DirectionalLightFilter = serde_json::from_value(minimal_json).unwrap();
+        assert!(parsed.one_sided);
+        assert_eq!(parsed, filter);
+        let unknown_json = serde_json::json!({
+            "texture": 77,
+            "center": [0.0, 2.0, 0.0],
+            "u_axis": [2.0, 0.0, 0.0],
+            "v_axis": [0.0, 2.0, 0.0],
+            "extra_field": 123,
+        });
+        assert!(serde_json::from_value::<DirectionalLightFilter>(unknown_json).is_err());
+
+        // -0.0 canonicalization across center, u_axis, v_axis.
+        let mut neg_zero = frame.clone();
+        neg_zero.sun.light_filter = Some(DirectionalLightFilter::new(
+            77,
+            Vec3::new(-0.0, 2.0, -0.0),
+            Vec3::new(2.0, -0.0, -0.0),
+            Vec3::new(-0.0, 2.0, -0.0),
+        ));
+        assert_eq!(neg_zero.ir_hash().unwrap(), h_filter);
+
+        // Every field perturbs ir_hash, including texture content & color space.
+        let mut alt_tex_id = frame.clone();
+        alt_tex_id
+            .textures
+            .insert(78, alt_tex_id.textures[&77].clone());
+        alt_tex_id.sun.light_filter.as_mut().unwrap().texture = 78;
+        assert_ne!(alt_tex_id.ir_hash().unwrap(), h_filter);
+
+        let mut alt_center = frame.clone();
+        alt_center.sun.light_filter.as_mut().unwrap().center.x += 0.25;
+        assert_ne!(alt_center.ir_hash().unwrap(), h_filter);
+
+        let mut alt_u = frame.clone();
+        alt_u.sun.light_filter.as_mut().unwrap().u_axis.x += 0.25;
+        assert_ne!(alt_u.ir_hash().unwrap(), h_filter);
+
+        let mut alt_v = frame.clone();
+        alt_v.sun.light_filter.as_mut().unwrap().v_axis.y += 0.25;
+        assert_ne!(alt_v.ir_hash().unwrap(), h_filter);
+
+        let mut alt_sided = frame.clone();
+        alt_sided.sun.light_filter = Some(filter.with_one_sided(false));
+        assert_ne!(alt_sided.ir_hash().unwrap(), h_filter);
+
+        // Linear textures are also accepted and hash distinctly from Srgb.
+        let mut alt_linear = frame.clone();
+        alt_linear.textures.insert(
+            77,
+            TextureData::from_rgba_linear(2, 2, [255, 0, 0, 255].repeat(4)).unwrap(),
+        );
+        assert_ne!(alt_linear.ir_hash().unwrap(), h_filter);
+
+        // Clearing back to default restores exact baseline hash.
+        let mut cleared = frame.clone();
+        cleared.clear_for_reuse();
+        assert_eq!(cleared.sun.light_filter, None);
+        assert_eq!(cleared.ir_hash().unwrap(), baseline);
+    }
+
+    #[test]
+    fn directional_light_filter_validation_rejects_degenerate_and_missing_textures() {
+        let tex = TextureData::from_rgba_srgb(1, 1, [255, 255, 255, 255]).unwrap();
+        let valid = DirectionalLightFilter::new(
+            1,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+
+        // Missing texture key rejected even when textures map is non-empty.
+        let mut missing = Frame::default();
+        missing.textures.insert(2, tex.clone());
+        missing.sun.light_filter = Some(valid);
+        let err = missing.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("missing texture key 1"));
+
+        // Non-finite center/axes, tiny spans, tiny area, and nearly-collinear sheared axes.
+        let bad_filters = [
+            DirectionalLightFilter::new(1, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::X, Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Y),
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, f32::NEG_INFINITY, 0.0),
+            ),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::new(1e-5, 0.0, 0.0), Vec3::Y),
+            DirectionalLightFilter::new(1, Vec3::ZERO, Vec3::X, Vec3::new(0.0, 1e-5, 0.0)),
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::new(5e-4, 0.0, 0.0),
+                Vec3::new(0.0, 5e-4, 0.0),
+            ), // area = 2.5e-7 < MIN_LIGHT_FILTER_AREA (1e-6)
+            DirectionalLightFilter::new(
+                1,
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 1e-3, 0.0),
+            ), // sin(angle) ~= 1e-4 < 1e-3 even though area = 0.01
+        ];
+        for bad in bad_filters {
+            let mut f = Frame::default();
+            f.textures.insert(1, tex.clone());
+            f.sun.light_filter = Some(bad);
+            let err = f.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("sun.light_filter"));
+            assert!(
+                bad.projection_rows(Vec3::new(0.0, -1.0, -1.0)).is_err(),
+                "standalone projection_rows must also reject invalid filter {bad:?}"
+            );
+        }
+
+        // Budget enforcement: sun.light_filter.texture counts toward MAX_FRAME_TEXTURES.
+        let mut over_budget = Frame::default();
+        for k in 0..=(MAX_FRAME_TEXTURES as u64) {
+            over_budget.textures.insert(k, tex.clone());
+        }
+        over_budget.sun.light_filter = Some(DirectionalLightFilter::new(
+            0,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ));
+        for k in 1..=(MAX_FRAME_TEXTURES as u64) {
+            over_budget.instances.push(Instance::new(
+                k,
+                format!("m{k}"),
+                Primitive::Cube {
+                    half_extents: Vec3::splat(0.5),
+                },
+                Vec3::new(k as f32, 0.0, 0.0),
+                Material::default().with_base_color_texture(k, [1.0, 1.0], [0.0, 0.0]),
+            ));
+        }
+        let err = over_budget.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("maximum"));
+    }
+
+    #[test]
+    fn directional_light_filter_projection_math_and_fallbacks() {
+        // Upright vertical window at z = 0, centered at (0, 2, 0), spanning x in [-1, 1], y in [1, 3].
+        let window = DirectionalLightFilter::new(
+            1,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        );
+        // Sun shining from (+Y, +Z) toward (-Y, -Z) at 45 degrees.
+        let sun_dir = Vec3::new(0.0, -1.0, -1.0);
+        let proj = window.projection_rows(sun_dir).unwrap();
+
+        // Floor point (0, 0, -2) traces along L = (0, +1/sqrt2, +1/sqrt2) by t = 2*sqrt2 to (0, 2, 0).
+        let ([u, v], t) = proj.eval_uv_t(Vec3::new(0.0, 0.0, -2.0));
+        assert!((u - 0.5).abs() < 1e-5, "u={u}");
+        assert!((v - 0.5).abs() < 1e-5, "v={v}");
+        assert!((t - 2.0 * std::f32::consts::SQRT_2).abs() < 1e-4, "t={t}");
+        assert!(proj.sample_uv(Vec3::new(0.0, 0.0, -2.0)).is_some());
+
+        // Top-down image convention: top edge of window (y = 3) maps to v = 0, bottom (y = 1) to v = 1.
+        let uv_top = proj.sample_uv(Vec3::new(0.0, 0.0, -3.0)).unwrap();
+        assert!(
+            (uv_top[0] - 0.5).abs() < 1e-5 && uv_top[1].abs() < 1e-5,
+            "{uv_top:?}"
+        );
+        let uv_bottom = proj.sample_uv(Vec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert!(
+            (uv_bottom[0] - 0.5).abs() < 1e-5 && (uv_bottom[1] - 1.0).abs() < 1e-5,
+            "{uv_bottom:?}"
+        );
+        // Left edge (x = -1) maps to u = 0, right edge (x = +1) maps to u = 1.
+        let uv_left = proj.sample_uv(Vec3::new(-1.0, 0.0, -2.0)).unwrap();
+        assert!(
+            uv_left[0].abs() < 1e-5 && (uv_left[1] - 0.5).abs() < 1e-5,
+            "{uv_left:?}"
+        );
+        let uv_right = proj.sample_uv(Vec3::new(1.0, 0.0, -2.0)).unwrap();
+        assert!(
+            (uv_right[0] - 1.0).abs() < 1e-5 && (uv_right[1] - 0.5).abs() < 1e-5,
+            "{uv_right:?}"
+        );
+
+        // Outside the aperture quad returns None.
+        assert_eq!(proj.sample_uv(Vec3::new(1.2, 0.0, -2.0)), None);
+        assert_eq!(proj.sample_uv(Vec3::new(0.0, 0.0, -3.2)), None);
+
+        // Sunward point (0, 4, +2) has negative t: rejected when one_sided=true, accepted when false.
+        let (_, t_sunward) = proj.eval_uv_t(Vec3::new(0.0, 4.0, 2.0));
+        assert!(t_sunward < -2.0, "t_sunward={t_sunward}");
+        assert_eq!(proj.sample_uv(Vec3::new(0.0, 4.0, 2.0)), None);
+        let two_sided_proj = window
+            .with_one_sided(false)
+            .projection_rows(sun_dir)
+            .unwrap();
+        let uv_two = two_sided_proj.sample_uv(Vec3::new(0.0, 4.0, 2.0)).unwrap();
+        assert!((uv_two[0] - 0.5).abs() < 1e-5 && (uv_two[1] - 0.5).abs() < 1e-5);
+
+        // Sun shining from the opposite side (-Z toward +Z): downstream (+Z) still gets t > 0!
+        let opp_proj = window.projection_rows(Vec3::new(0.0, -1.0, 1.0)).unwrap();
+        let (uv_opp, t_opp) = opp_proj.eval_uv_t(Vec3::new(0.0, 0.0, 2.0));
+        assert!(t_opp > 2.0 && (uv_opp[0] - 0.5).abs() < 1e-5 && (uv_opp[1] - 0.5).abs() < 1e-5);
+        assert_eq!(opp_proj.sample_uv(Vec3::new(0.0, 4.0, -2.0)), None);
+
+        // Sheared parallelogram aperture: verify exact ray-plane reconstruction P + t*L = Q(u, v).
+        let sheared = DirectionalLightFilter::new(
+            1,
+            Vec3::new(1.5, 3.0, -0.5),
+            Vec3::new(2.0, 0.5, 0.25),
+            Vec3::new(0.6, 2.2, -0.4),
+        );
+        let dir = Vec3::new(-0.3, -0.8, -0.5);
+        let l_unit = -dir.normalize();
+        let s_proj = sheared.projection_rows(dir).unwrap();
+        let p = Vec3::new(0.4, 0.2, -2.1);
+        let ([su, sv], st) = s_proj.eval_uv_t(p);
+        let lhs = p + l_unit * st;
+        let rhs = sheared.center + sheared.u_axis * (su - 0.5) + sheared.v_axis * (0.5 - sv);
+        assert!((lhs - rhs).length() < 1e-4, "lhs={lhs:?} rhs={rhs:?}");
+
+        // Parallel/grazing sun, zero sun, and astronomical f32-overflowing coordinates return Err cleanly.
+        assert!(window.projection_rows(Vec3::new(1.0, 0.0, 0.0)).is_err());
+        assert!(window.projection_rows(Vec3::new(0.0, -1.0, 1e-5)).is_err());
+        assert!(window.projection_rows(Vec3::ZERO).is_err());
+        assert!(
+            window
+                .projection_rows(Vec3::new(f32::NAN, -1.0, 0.0))
+                .is_err()
+        );
+        let huge = DirectionalLightFilter::new(
+            1,
+            Vec3::new(1e36, 0.0, 0.0),
+            Vec3::new(1e-3, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        assert!(huge.projection_rows(Vec3::new(0.0, 0.0, -1.0)).is_err());
+
+        // SurfaceShader snippets cannot shadow or reference internal light filter symbols.
+        for forbidden in ["sun_light_filter_tex", "sample_sun_light_filter"] {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ \
+                    let {forbidden} = 1.0; \
+                    return surface_output_from_input(in); \
+                }}"
+            );
+            assert!(
+                crate::surface_shader::SurfaceShaderData::new(src).is_err(),
+                "SurfaceShader must reject reserved symbol `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_field_validation_hashing_serde_and_inspect() {
+        let base = Frame::default();
+        let base_hash = base.ir_hash().unwrap();
+        let base_inspect = base.to_inspect_json(64, 64).unwrap();
+        assert!(base_inspect.get("surface_field").is_none());
+        let base_json = serde_json::to_string(&base).unwrap();
+        assert!(!base_json.contains("surface_field"));
+
+        // Linear RGBA8 texture with A = 0 (pure simulation channel, must pass validation).
+        let linear_tex = TextureData::from_rgba_linear(
+            2,
+            2,
+            vec![
+                255, 128, 64, 0, // (0,0)
+                128, 64, 32, 0, // (1,0)
+                64, 32, 16, 0, // (0,1)
+                32, 16, 8, 0, // (1,1)
+            ],
+        )
+        .unwrap();
+        let srgb_tex = TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap();
+
+        let cfg = SurfaceFieldConfig::world_xz(7, [-4.0, -2.0], [4.0, 6.0]);
+        let mut framed = Frame::default();
+        framed.textures.insert(7, linear_tex.clone());
+        framed.surface_field = Some(cfg);
+        framed.validate().unwrap();
+        let hash_a = framed.ir_hash().unwrap();
+        assert_ne!(hash_a, base_hash);
+
+        let inspect = framed.to_inspect_json(64, 64).unwrap();
+        assert_eq!(inspect["surface_field"]["texture"], 7);
+        assert_eq!(inspect["surface_field"]["origin"], json!([-4.0, 0.0, -2.0]));
+        assert_eq!(inspect["surface_field"]["u_axis"], json!([8.0, 0.0, 0.0]));
+        assert_eq!(inspect["surface_field"]["v_axis"], json!([0.0, 0.0, 8.0]));
+
+        // JSON round-trip preserves exact fields & ir_hash, and deny_unknown_fields rejects typos.
+        let encoded = serde_json::to_string(&framed).unwrap();
+        let decoded: Frame = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.surface_field, Some(cfg));
+        assert_eq!(decoded.ir_hash().unwrap(), hash_a);
+        let bad_json =
+            r#"{"texture":7,"origin":[0,0,0],"u_axis":[1,0,0],"v_axis":[0,0,1],"extra":1}"#;
+        assert!(serde_json::from_str::<SurfaceFieldConfig>(bad_json).is_err());
+
+        // Negative zero in origin/axes hashes bit-identically to +0.0.
+        let mut neg_zero = framed.clone();
+        neg_zero.surface_field = Some(SurfaceFieldConfig::new(
+            7,
+            Vec3::new(-4.0, -0.0, -2.0),
+            Vec3::new(8.0, -0.0, -0.0),
+            Vec3::new(-0.0, -0.0, 8.0),
+        ));
+        assert_eq!(neg_zero.ir_hash().unwrap(), hash_a);
+
+        // Changing origin or axis span changes ir_hash.
+        let mut shifted = framed.clone();
+        shifted.surface_field = Some(SurfaceFieldConfig::world_xz(7, [-3.0, -2.0], [5.0, 6.0]));
+        assert_ne!(shifted.ir_hash().unwrap(), hash_a);
+
+        // clear_for_reuse resets surface_field to None.
+        let mut cleared = framed.clone();
+        cleared.clear_for_reuse();
+        assert_eq!(cleared.surface_field, None);
+        assert_eq!(cleared.ir_hash().unwrap(), base_hash);
+
+        // Missing texture key rejected with E-RENDER.
+        let mut missing = Frame::default();
+        missing.textures.insert(9, linear_tex.clone());
+        missing.surface_field = Some(cfg);
+        let err = missing.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("missing texture key 7"));
+
+        // Srgb texture rejected with prescriptive E-RENDER (must be Linear).
+        let mut bad_space = Frame::default();
+        bad_space.textures.insert(7, srgb_tex.clone());
+        bad_space.surface_field = Some(cfg);
+        let err = bad_space.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(
+            err.message.contains("Linear"),
+            "expected Linear error, got: {}",
+            err.message
+        );
+
+        // Degenerate/non-finite/overflowing domains rejected cleanly.
+        let bad_configs = [
+            SurfaceFieldConfig::new(7, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::X, Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Z),
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+            ),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::new(1e-5, 0.0, 0.0), Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, 1e-5)),
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(5e-4, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 5e-4),
+            ), // area = 2.5e-7 < MIN_SURFACE_FIELD_AREA (1e-6)
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 1e-3),
+            ), // sin(angle) ~= 1e-4 < 1e-3
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::new(1e36, 0.0, 0.0),
+                Vec3::new(1e-3, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ), // -row_u.dot(origin) overflows f32
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(1e38, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1e38),
+            ), // 1/1e38 < f32::MIN_POSITIVE subnormalizes on FTZ GPUs
+        ];
+        for bad in bad_configs {
+            let mut f = Frame::default();
+            f.textures.insert(7, linear_tex.clone());
+            f.surface_field = Some(bad);
+            let err = f.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("surface_field"), "{err}");
+            assert!(bad.projection_rows().is_err());
+        }
+        // Valid slightly tilted domain whose normal has a tiny single component must still pass
+        // because row vector norms are O(1) >> f32::MIN_POSITIVE.
+        let tiny_tilt = SurfaceFieldConfig::new(
+            7,
+            Vec3::ZERO,
+            Vec3::new(1.0, 1e-39, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        assert!(tiny_tilt.projection_rows().is_ok());
+
+        // Frame texture budget: counts once toward MAX_FRAME_TEXTURES, no double-count when shared.
+        let mut at_budget = Frame::default();
+        for k in 0..(MAX_FRAME_TEXTURES as u64) {
+            at_budget.textures.insert(k, linear_tex.clone());
+        }
+        at_budget.surface_field = Some(SurfaceFieldConfig::world_xz(0, [-1.0, -1.0], [1.0, 1.0]));
+        for k in 0..(MAX_FRAME_TEXTURES as u64) {
+            at_budget.instances.push(Instance::new(
+                k + 1,
+                format!("m{k}"),
+                Primitive::Cube {
+                    half_extents: Vec3::splat(0.25),
+                },
+                Vec3::new(k as f32, 0.0, 0.0),
+                Material::default().with_normal_texture(k, 1.0),
+            ));
+        }
+        // Key 0 is shared by surface_field and instance 0, so distinct count is MAX_FRAME_TEXTURES.
+        at_budget.validate().unwrap();
+
+        let mut over_budget = at_budget.clone();
+        let extra_key = MAX_FRAME_TEXTURES as u64;
+        over_budget.textures.insert(extra_key, linear_tex);
+        over_budget.surface_field = Some(SurfaceFieldConfig::world_xz(
+            extra_key,
+            [-1.0, -1.0],
+            [1.0, 1.0],
+        ));
+        let err = over_budget.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("maximum"));
+    }
+
+    #[test]
+    fn surface_field_projection_math_and_reserved_symbols() {
+        // Axis-aligned world XZ grid: [-2, 6] x [-4, 4] (span 8 x 8).
+        let xz = SurfaceFieldConfig::world_xz(1, [-2.0, -4.0], [6.0, 4.0]);
+        let proj = xz.projection_rows().unwrap();
+        let corners = [
+            (Vec3::new(-2.0, 0.0, -4.0), [0.0, 0.0]),
+            (Vec3::new(6.0, 0.0, -4.0), [1.0, 0.0]),
+            (Vec3::new(-2.0, 0.0, 4.0), [0.0, 1.0]),
+            (Vec3::new(6.0, 0.0, 4.0), [1.0, 1.0]),
+            (Vec3::new(2.0, 12.5, 0.0), [0.5, 0.5]),
+            (Vec3::new(2.0, -7.25, 0.0), [0.5, 0.5]),
+        ];
+        for (p, exp) in corners {
+            let uv = proj.eval_uv(p);
+            assert!(
+                (uv[0] - exp[0]).abs() < 1e-6 && (uv[1] - exp[1]).abs() < 1e-6,
+                "p={p:?} uv={uv:?} exp={exp:?}"
+            );
+        }
+        // Out-of-bounds points clamp to [0, 1]^2; non-finite points return None.
+        assert_eq!(
+            proj.sample_uv_clamped(Vec3::new(-10.0, 3.0, 20.0)),
+            Some([0.0, 1.0])
+        );
+        assert_eq!(
+            proj.sample_uv_clamped(Vec3::new(100.0, -5.0, -100.0)),
+            Some([1.0, 0.0])
+        );
+        assert_eq!(proj.sample_uv_clamped(Vec3::new(f32::NAN, 0.0, 0.0)), None);
+
+        // Reversed Z bounds (+Z at v = 0, -Z at v = 1) work cleanly.
+        let flip_z = SurfaceFieldConfig::world_xz(1, [-5.0, 5.0], [5.0, -5.0]);
+        let flip_proj = flip_z.projection_rows().unwrap();
+        assert_eq!(
+            flip_proj.sample_uv_clamped(Vec3::new(-5.0, 0.0, 5.0)),
+            Some([0.0, 0.0])
+        );
+        assert_eq!(
+            flip_proj.sample_uv_clamped(Vec3::new(5.0, 0.0, -5.0)),
+            Some([1.0, 1.0])
+        );
+
+        // Arbitrary 3D tilted and sheared parallelogram: verify orthogonal projection Q(u,v) + h*n == P.
+        let tilted = SurfaceFieldConfig::new(
+            1,
+            Vec3::new(1.5, -0.5, 2.0),
+            Vec3::new(3.0, 0.8, 0.5),
+            Vec3::new(0.9, -0.4, 2.5),
+        );
+        let t_proj = tilted.projection_rows().unwrap();
+        let n_unit = tilted.u_axis.cross(tilted.v_axis).normalize();
+        let p = tilted.origin + tilted.u_axis * 0.35 + tilted.v_axis * 0.72 + n_unit * 4.2;
+        let [u, v] = t_proj.eval_uv(p);
+        assert!((u - 0.35).abs() < 1e-5, "u={u}");
+        assert!((v - 0.72).abs() < 1e-5, "v={v}");
+        let q = tilted.origin + tilted.u_axis * u + tilted.v_axis * v;
+        assert!(
+            ((p - q) - n_unit * (p - q).dot(n_unit)).length() < 1e-4,
+            "residual must be purely orthogonal to plane"
+        );
+
+        // SurfaceShader snippets cannot shadow or reference packed PBR LUT or surface field symbols.
+        for forbidden in ["pbr_lut_tex", "surface_field_tex", "sample_surface_field"] {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ \
+                    let {forbidden} = 1.0; \
+                    return surface_output_from_input(in); \
+                }}"
+            );
+            assert!(
+                crate::surface_shader::SurfaceShaderData::new(src).is_err(),
+                "SurfaceShader must reject reserved symbol `{forbidden}`"
+            );
+        }
+    }
 }

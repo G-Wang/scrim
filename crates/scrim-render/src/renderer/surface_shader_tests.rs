@@ -50,6 +50,7 @@ fn flat_scene_frame() -> Frame {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         ..Frame::default()
     }
@@ -490,6 +491,7 @@ fn surface_shader_interoperates_with_hdr_bloom_ltc_planar_reflection_skinning_an
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,

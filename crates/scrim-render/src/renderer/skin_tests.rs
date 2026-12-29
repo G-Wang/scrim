@@ -256,6 +256,7 @@ fn build_sleeve_scene(
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         environment: Environment::default(),
         post_fx,
@@ -411,6 +412,7 @@ fn gpu_skinned_alpha_cutout_shadow_matches_cpu() {
                 shadow_bounds: None,
                 shadow_bias: None,
                 shadow_cascade: None,
+                light_filter: None,
             },
             ..Default::default()
         };

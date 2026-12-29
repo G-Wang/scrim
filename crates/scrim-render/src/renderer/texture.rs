@@ -34,6 +34,7 @@ struct CachedImage {
     color_space: TextureColorSpace,
     hash: [u64; 2],
     last_used: u64,
+    upload_id: u64,
     view: wgpu::TextureView,
 }
 
@@ -67,6 +68,7 @@ pub(super) struct TextureCache {
     images: BTreeMap<u64, CachedImage>,
     groups: BTreeMap<MaterialTextureKey, CachedGroup>,
     seq: u64,
+    next_upload_id: u64,
 }
 
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -183,6 +185,7 @@ impl TextureCache {
             images: BTreeMap::new(),
             groups: BTreeMap::new(),
             seq: 0,
+            next_upload_id: 1,
         }
     }
 
@@ -201,6 +204,14 @@ impl TextureCache {
         }
         let mut used_keys = BTreeSet::new();
         let mut used_tuples = BTreeSet::new();
+        if let Some((filter_key, _)) = resolve_sun_light_filter(&frame.sun).ok().flatten()
+            && frame.textures.contains_key(&filter_key)
+        {
+            used_keys.insert(filter_key);
+        }
+        if let Some((field_key, _)) = resolve_surface_field(frame) {
+            used_keys.insert(field_key);
+        }
         for inst in instances {
             let tuple = material_key(&inst.material);
             if tuple != [None; 6] {
@@ -262,12 +273,15 @@ impl TextureCache {
                     image.rgba(),
                     "scrim-material-tex",
                 );
+                let upload_id = self.next_upload_id;
+                self.next_upload_id = self.next_upload_id.wrapping_add(1).max(1);
                 CachedImage {
                     width: image.width(),
                     height: image.height(),
                     color_space: image.color_space(),
                     hash: image.content_hash(),
                     last_used: self.seq,
+                    upload_id,
                     view,
                 }
             });
@@ -323,6 +337,37 @@ impl TextureCache {
 
     fn bytes(&self) -> usize {
         self.images.values().map(CachedImage::bytes).sum()
+    }
+
+    pub(super) fn white_srgb_view(&self) -> &wgpu::TextureView {
+        &self.white_srgb
+    }
+
+    pub(super) fn black_linear_view(&self) -> &wgpu::TextureView {
+        &self.black_linear
+    }
+
+    pub(super) fn view_and_id(&self, key: Option<u64>) -> (&wgpu::TextureView, Option<u64>) {
+        if let Some(k) = key
+            && let Some(img) = self.images.get(&k)
+        {
+            (&img.view, Some(img.upload_id))
+        } else {
+            (&self.white_srgb, None)
+        }
+    }
+
+    pub(super) fn view_and_id_or_black(
+        &self,
+        key: Option<u64>,
+    ) -> (&wgpu::TextureView, Option<u64>) {
+        if let Some(k) = key
+            && let Some(img) = self.images.get(&k)
+        {
+            (&img.view, Some(img.upload_id))
+        } else {
+            (&self.black_linear, None)
+        }
     }
 
     pub(super) fn group(&self, key: MaterialTextureKey) -> &wgpu::BindGroup {

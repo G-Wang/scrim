@@ -56,6 +56,7 @@ fn dark_frame() -> Frame {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         camera: Camera {
             eye: Vec3::new(0.0, 0.0, 2.2),

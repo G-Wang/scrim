@@ -15,7 +15,7 @@ use super::{
     MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_TEXTURES,
     MAX_UV_MAGNITUDE, OccludedHighlightConfig, PlanarReflectionConfig, PointLight, PostFxConfig,
     PreparedMesh, Primitive, ReflectionProbeConfig, SkinInfluenceData, SkinPaletteData,
-    TextureColorSpace, TextureData, render_err,
+    SurfaceFieldConfig, TextureColorSpace, TextureData, render_err,
 };
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
@@ -108,6 +108,10 @@ pub struct Frame {
     /// with optional box-projected parallax correction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_probe: Option<ReflectionProbeConfig>,
+    /// Opt-in world-space linear RGBA simulation field projected into
+    /// `SurfaceInput.field` for all `eval_surface` hooks independently of per-mesh UVs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_field: Option<SurfaceFieldConfig>,
 }
 
 fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
@@ -167,6 +171,7 @@ impl Default for Frame {
             area_lights: Vec::new(),
             surface_shaders: BTreeMap::new(),
             reflection_probe: None,
+            surface_field: None,
         }
     }
 }
@@ -191,6 +196,55 @@ pub struct ProjectedInstance {
 
 pub(super) type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
 type CustomMeshHashes<'a> = BTreeMap<&'a str, std::sync::OnceLock<[u64; 2]>>;
+type OwnedCustomBounds = BTreeMap<String, BTreeMap<Option<u64>, Aabb>>;
+type OwnedCustomMeshHashes = BTreeMap<String, std::sync::OnceLock<[u64; 2]>>;
+
+#[derive(Debug)]
+pub(super) enum PreparedBounds<'a> {
+    Owned(CustomBounds<'a>),
+    Borrowed(&'a OwnedCustomBounds),
+}
+
+impl PreparedBounds<'_> {
+    #[inline]
+    fn get(&self, name: &str, palette: Option<u64>) -> Option<Aabb> {
+        match self {
+            Self::Owned(map) => map.get(&(name, palette)).copied(),
+            Self::Borrowed(map) => map.get(name)?.get(&palette).copied(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Owned(map) => map.len(),
+            Self::Borrowed(map) => map.values().map(BTreeMap::len).sum(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PreparedMeshHashes<'a> {
+    Owned(CustomMeshHashes<'a>),
+    Borrowed(&'a OwnedCustomMeshHashes),
+}
+
+impl PreparedMeshHashes<'_> {
+    #[inline]
+    fn get(&self, name: &str) -> Option<&std::sync::OnceLock<[u64; 2]>> {
+        match self {
+            Self::Owned(map) => map.get(name),
+            Self::Borrowed(map) => map.get(name),
+        }
+    }
+}
 
 /// Deterministic CPU skinning validation counters captured during [`PreparedFrame::prepare`].
 ///
@@ -226,8 +280,8 @@ pub struct PreparedSkinStats {
 #[derive(Debug)]
 pub struct PreparedFrame<'a> {
     frame: &'a Frame,
-    pub(super) custom_bounds: CustomBounds<'a>,
-    custom_mesh_hashes: CustomMeshHashes<'a>,
+    pub(super) custom_bounds: PreparedBounds<'a>,
+    custom_mesh_hashes: PreparedMeshHashes<'a>,
     skin_stats: PreparedSkinStats,
 }
 
@@ -237,8 +291,8 @@ impl<'a> PreparedFrame<'a> {
         let (custom_bounds, custom_mesh_hashes, skin_stats) = frame.validate_and_collect(true)?;
         Ok(Self {
             frame,
-            custom_bounds,
-            custom_mesh_hashes,
+            custom_bounds: PreparedBounds::Owned(custom_bounds),
+            custom_mesh_hashes: PreparedMeshHashes::Owned(custom_mesh_hashes),
             skin_stats,
         })
     }
@@ -311,14 +365,11 @@ impl<'a> PreparedFrame<'a> {
     }
 
     fn local(&self, index: usize, name: &str, palette: Option<u64>) -> Result<Aabb, Error> {
-        self.custom_bounds
-            .get(&(name, palette))
-            .copied()
-            .ok_or_else(|| {
-                render_err(format!(
-                    "instance {index} has no prepared bounds for {name:?}"
-                ))
-            })
+        self.custom_bounds.get(name, palette).ok_or_else(|| {
+            render_err(format!(
+                "instance {index} has no prepared bounds for {name:?}"
+            ))
+        })
     }
 
     /// Inspect projected geometry without revalidating or reskinning the frame.
@@ -327,6 +378,103 @@ impl<'a> PreparedFrame<'a> {
         Ok(self
             .frame
             .inspect_projected(width, height, &self.ir_hash(), &projected))
+    }
+}
+
+/// Owned, validated, `Send + Sync` equivalent of [`PreparedFrame`].
+///
+/// Validates a [`Frame`] and collects custom/skinned local bounds once so the
+/// prepared payload can cross a thread boundary by value under
+/// `#![forbid(unsafe_code)]` (for example, overlapping CPU frame preparation
+/// with GPU command encoding in `scrim-platform`), borrow a zero-allocation
+/// [`PreparedFrame`] view via [`Self::as_prepared`], and later reclaim the
+/// underlying [`Frame`] via [`Self::into_frame`] for slot buffer reuse
+/// ([`Frame::clear_for_reuse`]).
+#[derive(Debug)]
+pub struct OwnedPreparedFrame {
+    frame: Frame,
+    custom_bounds: OwnedCustomBounds,
+    custom_mesh_hashes: OwnedCustomMeshHashes,
+    skin_stats: PreparedSkinStats,
+}
+
+impl OwnedPreparedFrame {
+    /// Validates `frame` and collects local bounds once per distinct mesh/palette pair.
+    pub fn prepare(frame: Frame) -> Result<Self, Error> {
+        Self::prepare_or_return(frame).map_err(|(_, err)| err)
+    }
+
+    /// Like [`Self::prepare`], returning the original `frame` alongside any
+    /// validation [`Error`] so callers reusing a fixed pool of [`Frame`] buffers
+    /// never lose their slot capacity on invalid input.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_or_return(frame: Frame) -> Result<Self, (Frame, Error)> {
+        let prepared_parts = match frame.validate_and_collect(true) {
+            Ok((bounds, hashes, skin_stats)) => {
+                let mut owned_bounds = OwnedCustomBounds::new();
+                for ((name, palette), aabb) in bounds {
+                    owned_bounds
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(palette, aabb);
+                }
+                let mut owned_hashes = OwnedCustomMeshHashes::new();
+                for (name, cell) in hashes {
+                    owned_hashes.insert(name.to_owned(), cell);
+                }
+                Ok((owned_bounds, owned_hashes, skin_stats))
+            }
+            Err(err) => Err(err),
+        };
+        match prepared_parts {
+            Ok((custom_bounds, custom_mesh_hashes, skin_stats)) => Ok(Self {
+                frame,
+                custom_bounds,
+                custom_mesh_hashes,
+                skin_stats,
+            }),
+            Err(err) => Err((frame, err)),
+        }
+    }
+
+    /// Borrows a zero-allocation [`PreparedFrame`] view over this owned prepared frame.
+    #[inline]
+    pub fn as_prepared(&self) -> PreparedFrame<'_> {
+        PreparedFrame {
+            frame: &self.frame,
+            custom_bounds: PreparedBounds::Borrowed(&self.custom_bounds),
+            custom_mesh_hashes: PreparedMeshHashes::Borrowed(&self.custom_mesh_hashes),
+            skin_stats: self.skin_stats,
+        }
+    }
+
+    /// Returns a read-only reference to the validated [`Frame`].
+    #[inline]
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    /// Deterministic CPU skinning validation counters recorded during [`Self::prepare`].
+    #[inline]
+    pub fn skin_stats(&self) -> PreparedSkinStats {
+        self.skin_stats
+    }
+
+    /// Canonical Render IR digest (identical to [`PreparedFrame::ir_hash`]).
+    pub fn ir_hash(&self) -> String {
+        self.frame.ir_hash_validated()
+    }
+
+    /// Inspect projected geometry without revalidating or reskinning the frame.
+    pub fn to_inspect_json(&self, width: u32, height: u32) -> Result<Value, Error> {
+        self.as_prepared().to_inspect_json(width, height)
+    }
+
+    /// Unwraps and returns the underlying [`Frame`] so its allocations can be
+    /// cleared via [`Frame::clear_for_reuse`] and reused for a subsequent frame.
+    #[inline]
+    pub fn into_frame(self) -> Frame {
+        self.frame
     }
 }
 
@@ -384,6 +532,67 @@ impl Frame {
         })
     }
 
+    /// Resets this [`Frame`] via [`Self::clear_for_reuse`] (retaining allocated
+    /// `Vec` capacities) and populates [`Self::tick`] and [`Self::elapsed_s`]
+    /// from `sim` (`sim.tick()`, `sim.try_elapsed()?`).
+    pub fn reset_from_sim(&mut self, sim: &Sim) -> Result<(), Error> {
+        let elapsed_s = sim.try_elapsed()?;
+        self.clear_for_reuse();
+        self.tick = sim.tick();
+        self.elapsed_s = elapsed_s;
+        Ok(())
+    }
+
+    /// Resets every field to [`Frame::default()`] while retaining allocated `Vec`
+    /// capacities (`instances`, `point_lights`, `local_fog_volumes`, `area_lights`)
+    /// for zero-allocation steady-state slot reuse in multi-buffered pipelines.
+    pub fn clear_for_reuse(&mut self) {
+        let Self {
+            tick,
+            elapsed_s,
+            camera,
+            environment,
+            sun,
+            point_lights,
+            custom_meshes,
+            prepared_meshes,
+            skin_influences,
+            lightmap_uvs,
+            skin_palettes,
+            textures,
+            instances,
+            post_fx,
+            occluded_highlight,
+            planar_reflection,
+            local_fog_volumes,
+            area_lights,
+            surface_shaders,
+            reflection_probe,
+            surface_field,
+        } = self;
+        *tick = 0;
+        *elapsed_s = 0.0;
+        *camera = Camera::default();
+        *environment = Environment::default();
+        *sun = DirectionalLight::default();
+        point_lights.clear();
+        custom_meshes.clear();
+        prepared_meshes.clear();
+        skin_influences.clear();
+        lightmap_uvs.clear();
+        skin_palettes.clear();
+        textures.clear();
+        instances.clear();
+        *post_fx = PostFxConfig::default();
+        *occluded_highlight = None;
+        *planar_reflection = None;
+        local_fog_volumes.clear();
+        area_lights.clear();
+        surface_shaders.clear();
+        *reflection_probe = None;
+        *surface_field = None;
+    }
+
     /// Looks up a custom mesh by key in either [`Frame::custom_meshes`] or [`Frame::prepared_meshes`].
     #[inline]
     pub fn custom_mesh(&self, name: &str) -> Option<&MeshData> {
@@ -431,6 +640,9 @@ impl Frame {
         }
         if let Some(probe) = &self.reflection_probe {
             probe.validate()?;
+        }
+        if let Some(field) = self.surface_field {
+            field.validate()?;
         }
         if self.local_fog_volumes.len() > MAX_LOCAL_FOG_VOLUMES {
             return Err(render_err(format!(
@@ -606,6 +818,47 @@ impl Frame {
         let mut skin_stats = PreparedSkinStats::default();
         let mut used = std::collections::BTreeSet::new();
         let mut bytes = 0;
+        if let Some(filter) = self.sun.light_filter {
+            let tex = self.textures.get(&filter.texture).ok_or_else(|| {
+                render_err(format!(
+                    "sun.light_filter references missing texture key {}",
+                    filter.texture
+                ))
+            })?;
+            if used.insert(filter.texture) {
+                bytes += tex.byte_size();
+                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                    return Err(render_err(format!(
+                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                        used.len()
+                    )));
+                }
+            }
+        }
+        if let Some(field) = self.surface_field {
+            let tex = self.textures.get(&field.texture).ok_or_else(|| {
+                render_err(format!(
+                    "surface_field references missing texture key {}",
+                    field.texture
+                ))
+            })?;
+            if tex.color_space() != TextureColorSpace::Linear {
+                return Err(render_err(format!(
+                    "surface_field texture key {} must use TextureColorSpace::Linear (found {:?}); simulation field channels are linear data",
+                    field.texture,
+                    tex.color_space()
+                )));
+            }
+            if used.insert(field.texture) {
+                bytes += tex.byte_size();
+                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                    return Err(render_err(format!(
+                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                        used.len()
+                    )));
+                }
+            }
+        }
         for (i, inst) in self.instances.iter().enumerate() {
             inst.validate_with_lookup(i, |name| self.has_custom_mesh(name))?;
             if let Some(pkey) = inst.skin_palette {

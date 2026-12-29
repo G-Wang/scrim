@@ -50,7 +50,7 @@ fn device_limits_fit_small_adapters_and_preserve_required_bindings() {
         );
         assert!(required.max_bind_groups >= 4);
         assert!(required.max_uniform_buffers_per_shader_stage >= 3);
-        assert!(required.max_sampled_textures_per_shader_stage >= 14);
+        assert!(required.max_sampled_textures_per_shader_stage >= 15);
         assert!(required.max_samplers_per_shader_stage >= 3);
         assert!(required.max_vertex_buffers >= 3);
         assert!(required.max_vertex_attributes >= 6);
@@ -106,23 +106,29 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
     let downlevel = wgpu::Limits::downlevel_defaults();
     let req = required_limits(&downlevel);
 
-    struct ShaderBudgetSpec {
+    struct ShaderBudgetSpec<'a> {
         name: &'static str,
-        src: &'static str,
+        src: &'a str,
         groups: usize,
         group_counts: [u32; 4],
         vs: StageUsage,
         fs: StageUsage,
     }
 
-    // Exact live binding ledger across all 6 WGSL modules (Stewardship Rule 2).
+    let spliced_surface_wgsl = surface_shader_splice::splice_surface_shader_wgsl(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = in.field.rgb; return o; }",
+    )
+    .expect("splice minimal field-reading SurfaceShader")
+    .wgsl;
+
+    // Exact live binding ledger across all 6 WGSL modules + spliced SurfaceShader (Stewardship Rule 2).
     // Update intentionally alongside docs/DESIGN.md & required_limits when refactoring passes.
-    let shaders: &[ShaderBudgetSpec] = &[
+    let shaders: &[ShaderBudgetSpec<'_>] = &[
         ShaderBudgetSpec {
             name: "shader.wgsl",
             src: include_str!("../shader.wgsl"),
             groups: 4,
-            group_counts: [2, 11, 8, 1],
+            group_counts: [2, 12, 8, 1],
             vs: StageUsage {
                 sampled_textures: 0,
                 storage_textures: 0,
@@ -132,6 +138,26 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             },
             fs: StageUsage {
                 sampled_textures: 14,
+                storage_textures: 0,
+                samplers: 3,
+                ubos: 3,
+                storage_buffers: 1,
+            },
+        },
+        ShaderBudgetSpec {
+            name: "shader.wgsl (spliced SurfaceShader)",
+            src: spliced_surface_wgsl.as_str(),
+            groups: 4,
+            group_counts: [2, 12, 8, 1],
+            vs: StageUsage {
+                sampled_textures: 0,
+                storage_textures: 0,
+                samplers: 0,
+                ubos: 2,
+                storage_buffers: 1,
+            },
+            fs: StageUsage {
+                sampled_textures: 15,
                 storage_textures: 0,
                 samplers: 3,
                 ubos: 3,
@@ -268,6 +294,14 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                         size_of::<FrameUniformsGpu>() as u64,
                         "{name}: WGSL FrameUniforms size ({ubo_bytes} B) drifted from Rust FrameUniformsGpu ({} B)",
                         size_of::<FrameUniformsGpu>()
+                    );
+                }
+                if module.types[gv.ty].name.as_deref() == Some("PointShadowUniforms") {
+                    assert_eq!(
+                        ubo_bytes,
+                        size_of::<point_shadow::PointShadowUniformsGpu>() as u64,
+                        "{name}: WGSL PointShadowUniforms size ({ubo_bytes} B) drifted from Rust PointShadowUniformsGpu ({} B)",
+                        size_of::<point_shadow::PointShadowUniformsGpu>()
                     );
                 }
             }
@@ -409,6 +443,37 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
         missing_reserved.is_empty(),
         "shader.wgsl module-scope symbols missing from surface_shader::RESERVED_SCRIM_SYMBOLS: {missing_reserved:?}"
     );
+}
+
+#[test]
+fn packed_pbr_lut_preserves_sss_and_ltc_bytes_bit_for_bit() {
+    let packed = pipelines::build_pbr_lut_rgba16f();
+    let sss = crate::sss_lut::build_sss_lut_rgba16f();
+    let ltc = crate::ltc_lut::build_ltc_lut_rgba16f();
+    let row_bytes = (pipelines::PBR_LUT_WIDTH as usize) * 8;
+    let ltc_row_bytes = (crate::ltc_lut::LTC_LUT_WIDTH as usize) * 8;
+    assert_eq!(
+        packed.len(),
+        row_bytes * (pipelines::PBR_LUT_HEIGHT as usize)
+    );
+    // Rows 0..65, cols 0..129 match the standalone SSS LUT bit-for-bit.
+    assert_eq!(&packed[..sss.len()], sss.as_slice());
+    // Rows 65..193, cols 0..64 match the standalone 2-band LTC LUT bit-for-bit; cols 64..129 are zero.
+    for y in 0..(crate::ltc_lut::LTC_LUT_HEIGHT as usize) {
+        let dst_off = ((pipelines::PBR_LUT_LTC_Y_OFFSET as usize) + y) * row_bytes;
+        let src_off = y * ltc_row_bytes;
+        assert_eq!(
+            &packed[dst_off..dst_off + ltc_row_bytes],
+            &ltc[src_off..src_off + ltc_row_bytes],
+            "LTC row {y} mismatch in packed pbr_lut_tex"
+        );
+        assert!(
+            packed[dst_off + ltc_row_bytes..dst_off + row_bytes]
+                .iter()
+                .all(|&b| b == 0),
+            "unused padding cols in LTC row {y} must be zero-initialized"
+        );
+    }
 }
 
 #[test]

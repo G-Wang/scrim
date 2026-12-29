@@ -6,7 +6,8 @@ use super::{
     DrawItem, InstanceGpu, MAX_CACHED_PRIMITIVES, MAX_TEXTURE_CACHE_BYTES, RenderConfig, Renderer,
     area_light, build_frame_uniforms, build_instance_gpu, build_sun_shadow_projection,
     cull_view_instances, diff_instance_span, frustum, needs_world_overflow_check, point_shadow,
-    post_fx, primitive_cache_key, skin, surface_shader, texture, upload_mesh,
+    post_fx, primitive_cache_key, resolve_sun_light_filter, resolve_surface_field, skin,
+    surface_shader, texture, upload_mesh,
 };
 use crate::ir::{
     PostFxConfig, PreparedFrame, Primitive, ReflectionProbeBakeSpec, ReflectionProbeData,
@@ -444,6 +445,19 @@ impl Renderer {
             instances,
             MAX_TEXTURE_CACHE_BYTES,
         );
+        let sun_filter_tex_key = resolve_sun_light_filter(&bake_frame.sun)
+            .ok()
+            .flatten()
+            .map(|(k, _)| k);
+        if self.textures.view_and_id(sun_filter_tex_key).1 != self.bound_sun_filter_upload_id {
+            need_shadow_bg_rebuild = true;
+        }
+        let surface_field_tex_key = resolve_surface_field(&bake_frame).map(|(k, _)| k);
+        if self.textures.view_and_id_or_black(surface_field_tex_key).1
+            != self.bound_surface_field_upload_id
+        {
+            need_shadow_bg_rebuild = true;
+        }
         self.custom_mesh_cache.commit(custom_stage);
 
         if instance_gpu.len() > self.inst_buf_cap {
@@ -508,7 +522,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.point_shadow_uniform_buf,
                 0,
-                bytemuck::cast_slice(&[0.0f32; 4]),
+                bytemuck::cast_slice(&point_shadow::ZERO_HEADER_WORDS),
             );
             self.point_shadow_active_last_frame = false;
         }
@@ -530,7 +544,7 @@ impl Renderer {
             self.area_light_active_last_frame = false;
         }
         if need_shadow_bg_rebuild {
-            self.rebuild_shadow_bind_groups();
+            self.rebuild_shadow_bind_groups(sun_filter_tex_key, surface_field_tex_key);
         }
 
         // Allocate temporary square face targets + readback buffer (dropped before return).

@@ -30,6 +30,13 @@ struct FrameUniforms {
     probe_box_min_flags: vec4<f32>, // xyz = box min, w = 1.0 if box projection enabled else 0.0
     probe_box_max_mips: vec4<f32>,  // xyz = box max, w = max mip index (mip_levels - 1)
     refraction_params: vec4<f32>,   // x = active (1 in Pass 1b when HDR refraction snapshots are bound), y = near, z = far, w = 0
+    sun_filter_u_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_u_row) -> aperture u in [0, 1]
+    sun_filter_v_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_v_row) -> aperture v in [0, 1]
+    sun_filter_t_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_t_row) -> ray distance t toward sun
+    sun_filter_params: vec4<f32>,   // x = active (0/1), y = one_sided (0/1), zw = 0
+    surface_field_u_row: vec4<f32>, // dot(vec4(world_pos, 1.0), surface_field_u_row) -> field u in [0, 1]
+    surface_field_v_row: vec4<f32>, // dot(vec4(world_pos, 1.0), surface_field_v_row) -> field v in [0, 1]
+    surface_field_params: vec4<f32>,// x = active (0/1), yzw = 0
 }
 
 struct InstanceGpu {
@@ -69,6 +76,7 @@ struct PointShadowLight {
 
 struct PointShadowUniforms {
     atlas_params: vec4<f32>,     // x = active_count (0..=4), y = 1 / atlas_w, z = 1 / atlas_h, w = normal_bias_world
+    slot_table: vec4<u32>,       // x = 32-bit shadow mask, y = 2-bit slots [0..16), z = 2-bit slots [16..32), w = 0
     lights: array<PointShadowLight, 4>,
 }
 
@@ -79,7 +87,7 @@ var shadow_map: texture_depth_2d;
 var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(2)
-var sss_lut_tex: texture_2d<f32>;
+var pbr_lut_tex: texture_2d<f32>;
 
 @group(1) @binding(3)
 var point_shadow_atlas: texture_depth_2d;
@@ -104,7 +112,7 @@ struct AreaLightUniforms {
 }
 
 @group(1) @binding(6)
-var ltc_lut_tex: texture_2d<f32>;
+var surface_field_tex: texture_2d<f32>;
 
 @group(1) @binding(7)
 var<uniform> area_lights: AreaLightUniforms;
@@ -117,6 +125,9 @@ var opaque_color_tex: texture_2d<f32>;
 
 @group(1) @binding(10)
 var opaque_depth_tex: texture_depth_2d;
+
+@group(1) @binding(11)
+var sun_light_filter_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -463,24 +474,24 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
     return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-// Exact ClampToEdge 4-tap bilinear lookup into the 129x65 Rgba16Float pre-integrated
-// skin SSS delta LUT using textureLoad (zero extra sampler, valid in non-uniform flow,
-// works identically regardless of Rgba16Float hardware filterability).
+// Exact ClampToEdge 4-tap bilinear lookup into rows [0, 65) x cols [0, 129) of the
+// packed 129x193 Rgba16Float PBR LUT (pre-integrated skin SSS delta) using textureLoad
+// (zero extra sampler, valid in non-uniform flow, works identically regardless of f16 filterability).
 fn sample_sss_delta(n_dot_l: f32, curvature: f32) -> vec3<f32> {
-    let dims = vec2<i32>(textureDimensions(sss_lut_tex, 0));
-    let max_i = max(dims - vec2<i32>(1), vec2<i32>(0));
-    let u = clamp(n_dot_l * 0.5 + 0.5, 0.0, 1.0) * f32(max_i.x);
-    let v = clamp(curvature, 0.0, 1.0) * f32(max_i.y);
-    let x0 = clamp(i32(floor(u)), 0, max_i.x);
-    let y0 = clamp(i32(floor(v)), 0, max_i.y);
-    let x1 = min(x0 + 1, max_i.x);
-    let y1 = min(y0 + 1, max_i.y);
+    let max_x = 128;
+    let max_y = 64;
+    let u = clamp(n_dot_l * 0.5 + 0.5, 0.0, 1.0) * f32(max_x);
+    let v = clamp(curvature, 0.0, 1.0) * f32(max_y);
+    let x0 = clamp(i32(floor(u)), 0, max_x);
+    let y0 = clamp(i32(floor(v)), 0, max_y);
+    let x1 = min(x0 + 1, max_x);
+    let y1 = min(y0 + 1, max_y);
     let fx = clamp(u - f32(x0), 0.0, 1.0);
     let fy = clamp(v - f32(y0), 0.0, 1.0);
-    let c00 = textureLoad(sss_lut_tex, vec2<i32>(x0, y0), 0).rgb;
-    let c10 = textureLoad(sss_lut_tex, vec2<i32>(x1, y0), 0).rgb;
-    let c01 = textureLoad(sss_lut_tex, vec2<i32>(x0, y1), 0).rgb;
-    let c11 = textureLoad(sss_lut_tex, vec2<i32>(x1, y1), 0).rgb;
+    let c00 = textureLoad(pbr_lut_tex, vec2<i32>(x0, y0), 0).rgb;
+    let c10 = textureLoad(pbr_lut_tex, vec2<i32>(x1, y0), 0).rgb;
+    let c01 = textureLoad(pbr_lut_tex, vec2<i32>(x0, y1), 0).rgb;
+    let c11 = textureLoad(pbr_lut_tex, vec2<i32>(x1, y1), 0).rgb;
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
@@ -661,6 +672,48 @@ fn eval_shadow_tile_pcf(
         }
     }
     return ShadowTileEval(sum / 9.0, in_bounds);
+}
+
+// Opt-in world-space projected RGB filter ("cookie" / "gobo", Issue #222).
+// Returns (1, 1, 1) outside the bounded aperture, sunward of one-sided apertures,
+// on non-finite coordinates, or when inactive (`sun_filter_params.x < 0.5`).
+fn sample_sun_light_filter(world_pos: vec3<f32>) -> vec3<f32> {
+    if frame.sun_filter_params.x < 0.5 {
+        return vec3<f32>(1.0);
+    }
+    let p = vec4<f32>(world_pos, 1.0);
+    let u = dot(p, frame.sun_filter_u_row);
+    let v = dot(p, frame.sun_filter_v_row);
+    let t = dot(p, frame.sun_filter_t_row);
+    let in_side = frame.sun_filter_params.y <= 0.5 || t >= 0.0;
+    if !(in_side && u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
+        return vec3<f32>(1.0);
+    }
+    return clamp(
+        textureSampleLevel(sun_light_filter_tex, lightmap_sampler, vec2<f32>(u, v), 0.0).rgb,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+// Opt-in world-space linear simulation field exposed via `SurfaceInput.field` (Issue #224).
+// Returns `vec4(0.0)` when inactive (`surface_field_params.x < 0.5`) or on non-finite UVs;
+// otherwise projects `world_pos` orthogonally onto the planar domain and samples
+// `@group(1) @binding(6)` with bilinear `ClampToEdge` filtering (`lightmap_sampler`).
+fn sample_surface_field(world_pos: vec3<f32>) -> vec4<f32> {
+    if frame.surface_field_params.x < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let p = vec4<f32>(world_pos, 1.0);
+    let u = dot(p, frame.surface_field_u_row);
+    let v = dot(p, frame.surface_field_v_row);
+    let u_fin = (bitcast<u32>(u) & 0x7F800000u) != 0x7F800000u;
+    let v_fin = (bitcast<u32>(v) & 0x7F800000u) != 0x7F800000u;
+    if !(u_fin && v_fin) {
+        return vec4<f32>(0.0);
+    }
+    let uv = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
+    return textureSampleLevel(surface_field_tex, lightmap_sampler, uv, 0.0);
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
@@ -965,10 +1018,11 @@ fn ltc_safe_unit(v: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 0.0, 1.0), s / max(len, 1e-6), len > 1e-6);
 }
 
-// Manual ClampToEdge 4-tap bilinear fetch within one 64x64 band of the 64x128 Rgba16Float LTC LUT
-// (`band_y = 0` for M^-1 [m00, m02, m20, m22]; `band_y = 64` for [norm, fresnel, 0, 1]).
-// Uses `textureLoad` so it needs zero extra samplers, works in non-uniform control flow (zero
-// fetches when `area_lights.params.x == 0`), and stays identical regardless of f16 filterability.
+// Manual ClampToEdge 4-tap bilinear fetch within one 64x64 band of the packed 129x193
+// Rgba16Float PBR LUT (`band_y = 65` for M^-1 [m00, m02, m20, m22]; `band_y = 129`
+// for [norm, fresnel, 0, 1]). Uses `textureLoad` so it needs zero extra samplers, works
+// in non-uniform control flow (zero fetches when `area_lights.params.x == 0`), and stays
+// identical regardless of f16 filterability.
 fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
     let u = clamp((roughness - 0.04) / 0.96, 0.0, 1.0) * 63.0;
     let v = sqrt(clamp(1.0 - clamp(n_dot_v, 0.0, 1.0), 0.0, 1.0)) * 63.0;
@@ -978,10 +1032,10 @@ fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
     let y1 = min(y0 + 1, 63);
     let fx = clamp(u - f32(x0), 0.0, 1.0);
     let fy = clamp(v - f32(y0), 0.0, 1.0);
-    let c00 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y0), 0);
-    let c10 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y0), 0);
-    let c01 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y1), 0);
-    let c11 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y1), 0);
+    let c00 = textureLoad(pbr_lut_tex, vec2<i32>(x0, band_y + y0), 0);
+    let c10 = textureLoad(pbr_lut_tex, vec2<i32>(x1, band_y + y0), 0);
+    let c01 = textureLoad(pbr_lut_tex, vec2<i32>(x0, band_y + y1), 0);
+    let c11 = textureLoad(pbr_lut_tex, vec2<i32>(x1, band_y + y1), 0);
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
@@ -1615,8 +1669,9 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     }
     let f0 = mix(f0_base, albedo, metallic);
 
-    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS)
-    let sun_radiance = frame.sun_color.xyz * frame.sun_color.w;
+    // Directional sun + 3x3 PCF shadow (+ optional pre-integrated skin SSS + optional light filter)
+    let sun_filter = sample_sun_light_filter(in.world_pos);
+    let sun_radiance = frame.sun_color.xyz * frame.sun_color.w * sun_filter;
     var lo = eval_light_with_sss(
         n,
         v,
@@ -1630,9 +1685,10 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         sss_curvature,
     ) * shadow;
 
-    // Local point lights (+ optional cube-atlas shadows when active_count > 0)
+    // Local point lights (+ O(1) bitmask/slot cube-atlas shadows when active_count > 0)
     let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 32.0));
     let ps_count = u32(clamp(point_shadows.atlas_params.x + 0.5, 0.0, 4.0));
+    let ps_mask = select(0u, point_shadows.slot_table.x, ps_count > 0u);
     for (var i: u32 = 0u; i < pl_count; i = i + 1u) {
         let pl = frame.point_lights[i];
         if pl.color_intensity.w <= 0.0 {
@@ -1649,19 +1705,17 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let window = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
             let atten = (window * window) / max(dist_sq + 0.25, 0.25);
             var pl_shadow = 1.0;
-            if ps_count > 0u {
-                for (var s: u32 = 0u; s < ps_count; s = s + 1u) {
-                    let target_idx = u32(point_shadows.lights[s].params.x + 0.5);
-                    if target_idx == i {
-                        pl_shadow = sample_point_shadow_pcf(
-                            s,
-                            in.world_pos,
-                            geo_n,
-                            pl.pos_range.xyz,
-                            dist,
-                        );
-                        break;
-                    }
+            if (ps_mask & (1u << i)) != 0u {
+                let slot_word = select(point_shadows.slot_table.y, point_shadows.slot_table.z, i >= 16u);
+                let slot = (slot_word >> ((i & 15u) * 2u)) & 3u;
+                if slot < ps_count {
+                    pl_shadow = sample_point_shadow_pcf(
+                        slot,
+                        in.world_pos,
+                        geo_n,
+                        pl.pos_range.xyz,
+                        dist,
+                    );
                 }
             }
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten * pl_shadow;
@@ -1684,8 +1738,8 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let al_count = u32(clamp(area_lights.params.x + 0.5, 0.0, 8.0));
     if al_count > 0u {
         let al_ndv = max(dot(n, v), 0.0);
-        let m_inv = sample_ltc_band(roughness, al_ndv, 0);
-        let ltc2 = sample_ltc_band(roughness, al_ndv, 64);
+        let m_inv = sample_ltc_band(roughness, al_ndv, 65);
+        let ltc2 = sample_ltc_band(roughness, al_ndv, 129);
         let v_tan = v - n * dot(v, n);
         let v_tan_sq = dot(v_tan, v_tan);
         let t1 = select(
@@ -1784,6 +1838,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let r8 = r4 * r4;
     let r16 = r8 * r8;
     let sun_ibl = frame.sun_color.xyz
+        * sun_filter
         * (r16 * 0.35 * smoothness)
         * min(frame.sun_color.w, 3.0)
         * shadow

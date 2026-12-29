@@ -181,6 +181,7 @@ fn billboard_faces_each_camera_independently_across_views_multiview_and_batching
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         ..Frame::default()
     };
@@ -366,6 +367,7 @@ fn billboard_pole_fallback_alpha_cutout_shadow_translucent_and_reflection() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances: vec![
             Instance::new(
@@ -441,6 +443,7 @@ fn billboard_pole_fallback_alpha_cutout_shadow_translucent_and_reflection() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances: vec![
             Instance::new(
@@ -532,6 +535,7 @@ fn billboard_pole_fallback_alpha_cutout_shadow_translucent_and_reflection() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         planar_reflection: Some(PlanarReflectionConfig::new(0.0)),
         instances: vec![

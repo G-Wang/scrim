@@ -554,6 +554,7 @@ fn gpu_lavapipe_contact_shading_parity_blanching_crease_and_fold_slope() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances: vec![Instance::new(
             1,

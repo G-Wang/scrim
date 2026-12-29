@@ -209,6 +209,7 @@ fn planar_reflection_reflects_off_camera_geometry_and_clips_submerged() {
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         instances: vec![
             // Reflective smooth dark water plane at y = 0.
@@ -446,6 +447,7 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         point_lights: vec![PointLight {
             position: Vec3::new(0.0, 4.5, 1.0),
@@ -846,6 +848,7 @@ fn issue_162_repro_frame(
             shadow_bounds: None,
             shadow_bias: None,
             shadow_cascade: None,
+            light_filter: None,
         },
         post_fx: PostFxConfig {
             hdr_pipeline: true,
