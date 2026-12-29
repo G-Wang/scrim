@@ -52,6 +52,7 @@ mod skin;
 #[cfg(test)]
 mod skin_tests;
 mod surface_shader;
+mod surface_shader_splice;
 #[cfg(test)]
 mod surface_shader_tests;
 mod texture;
@@ -1961,7 +1962,7 @@ impl Renderer {
         let mut draw_items: Vec<DrawItem> = Vec::with_capacity(instances.len());
 
         for (idx, inst) in instances.iter().enumerate() {
-            let key = inst.mesh.cache_key();
+            let key = primitive_cache_key(&inst.mesh);
             let is_custom = matches!(inst.mesh, Primitive::Custom(_));
             if !is_custom && !self.primitive_cache.contains_key(&key) && !pending.contains_key(&key)
             {
@@ -4734,6 +4735,61 @@ fn compute_frame_rendering_telemetry(
             .iter()
             .filter(|inst| inst.diffuse_irradiance.is_some())
             .count(),
+    }
+}
+
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Canonical cache key (`String`) for deduplicating identical procedural meshes on the GPU.
+fn primitive_cache_key(prim: &Primitive) -> String {
+    match prim {
+        Primitive::Cube { half_extents: h } => format!(
+            "cube:{:08x}:{:08x}:{:08x}",
+            f32_bits(h.x),
+            f32_bits(h.y),
+            f32_bits(h.z)
+        ),
+        Primitive::Sphere {
+            radius,
+            segments,
+            rings,
+        } => format!("sphere:{:08x}:{segments}:{rings}", f32_bits(*radius)),
+        Primitive::Cylinder {
+            radius,
+            half_height,
+            segments,
+        } => format!(
+            "cyl:{:08x}:{:08x}:{segments}",
+            f32_bits(*radius),
+            f32_bits(*half_height)
+        ),
+        Primitive::Capsule {
+            radius,
+            half_height,
+            segments,
+            rings,
+        } => format!(
+            "cap:{:08x}:{:08x}:{segments}:{rings}",
+            f32_bits(*radius),
+            f32_bits(*half_height)
+        ),
+        Primitive::Plane {
+            half_extents: h,
+            subdivisions,
+        } => format!(
+            "plane:{:08x}:{:08x}:{subdivisions}",
+            f32_bits(h.x),
+            f32_bits(h.y)
+        ),
+        Primitive::Billboard { .. } => "billboard".to_string(),
+        Primitive::Custom(name) => format!("custom:{name}"),
     }
 }
 
