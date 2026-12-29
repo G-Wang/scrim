@@ -621,6 +621,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_surface_field_hash".to_string(),
         case_m8_render_ir_surface_field_hash(),
     );
+    cases.insert(
+        "m8::render_ir_surface_shader_budget_hash".to_string(),
+        case_m8_render_ir_surface_shader_budget_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -9114,6 +9118,178 @@ fn case_m8_render_ir_surface_field_hash() -> u64 {
     h.finish()
 }
 
+/// Issue #228 golden determinism gate: exercises two-tier registered vs. referenced
+/// `SurfaceShader` budgets (`MAX_SURFACE_SHADERS = 64`, `MAX_REGISTERED_SURFACE_SHADER_BYTES = 512 KiB`,
+/// `MAX_FRAME_SURFACE_SHADERS = 16`), read-only `Frame::surface_shader_budget()`, conditional
+/// `to_inspect_json()` surface-shader metadata, explicit opt-in `Frame::retain_referenced_surface_shaders()`,
+/// bounded serde rejections, and zero-hot-path-cost diagnostic errors.
+fn case_m8_render_ir_surface_shader_budget_hash() -> u64 {
+    use scrim_math::glam::Vec3;
+    use scrim_render::{
+        Frame, Instance, MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES,
+        MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, Material, Primitive, SurfaceShaderData,
+    };
+
+    assert_eq!(MAX_SURFACE_SHADERS, 64);
+    assert_eq!(MAX_REGISTERED_SURFACE_SHADER_BYTES, 512 * 1024);
+    assert_eq!(MAX_FRAME_SURFACE_SHADERS, 16);
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::render_ir_surface_shader_budget_hash");
+    h.write_u64(MAX_SURFACE_SHADERS as u64);
+    h.write_u64(MAX_REGISTERED_SURFACE_SHADER_BYTES as u64);
+    h.write_u64(MAX_FRAME_SURFACE_SHADERS as u64);
+
+    let make_shader = |id: u64| {
+        SurfaceShaderData::new(format!(
+            "fn eval_surface(i:SurfaceInput)->SurfaceOutput{{var o=surface_output_from_input(i);o.roughness={id}./32.;return o;}}"
+        ))
+        .expect("valid surface shader")
+    };
+
+    // Baseline frame omits conditional surface-shader inspect keys.
+    let baseline = Frame::default();
+    let base_inspect = baseline.to_inspect_json(64, 64).expect("baseline inspect");
+    assert!(base_inspect.get("surface_shaders").is_none());
+    assert!(base_inspect.get("surface_shader_count").is_none());
+
+    // Issue #228 repro: 17 registered (0..=16), 16 referenced (1..=16), key 0 unused.
+    let mut repro = Frame::default();
+    for id in 0..=16u64 {
+        repro.surface_shaders.insert(id, make_shader(id));
+        if id > 0 {
+            repro.instances.push(Instance::new(
+                id,
+                "mat",
+                Primitive::cube(1.0, 0.1, 1.0),
+                Vec3::X * id as f32,
+                Material::matte_srgb(1.0, 1.0, 1.0, 0.5).with_surface_shader(id, [[0.0; 4]; 4]),
+            ));
+        }
+    }
+    repro
+        .validate()
+        .expect("17 registered / 16 referenced validates");
+    let untrimmed_ir = repro.ir_hash().expect("untrimmed ir_hash");
+    h.write_str(&untrimmed_ir);
+
+    let budget = repro.surface_shader_budget();
+    assert_eq!(budget.registered, 17);
+    assert_eq!(budget.referenced, 16);
+    assert_eq!(budget.unreferenced_keys, vec![0]);
+    assert!(budget.missing_keys.is_empty());
+    assert!(budget.is_within_limits());
+    h.write_u64(budget.registered as u64);
+    h.write_u64(budget.registered_bytes as u64);
+    h.write_u64(budget.referenced as u64);
+    for &k in &budget.unreferenced_keys {
+        h.write_u64(k);
+    }
+
+    let inspect = repro.to_inspect_json(64, 64).expect("repro inspect");
+    assert_eq!(inspect["surface_shader_count"], 17);
+    assert_eq!(inspect["referenced_surface_shader_count"], 16);
+    assert_eq!(inspect["max_surface_shaders"], MAX_SURFACE_SHADERS);
+    assert_eq!(
+        inspect["max_frame_surface_shaders"],
+        MAX_FRAME_SURFACE_SHADERS
+    );
+    assert_eq!(inspect["surface_shaders"][0]["referenced"], false);
+    assert_eq!(inspect["surface_shaders"][1]["referenced"], true);
+    assert_eq!(inspect["instances"][0]["surface_shader"], 1);
+
+    let removed = repro.retain_referenced_surface_shaders();
+    assert_eq!(removed, 1);
+    let trimmed_ir = repro.ir_hash().expect("trimmed ir_hash");
+    assert_eq!(trimmed_ir, "550dbc51180f08ab");
+    assert_ne!(trimmed_ir, untrimmed_ir);
+    assert_eq!(repro.retain_referenced_surface_shaders(), 0);
+    h.write_str(&trimmed_ir);
+
+    // Full 64-entry persistent catalog with 16 distinct referenced keys (32 instances) + serde parity.
+    let mut full = Frame::default();
+    for id in 0..(MAX_SURFACE_SHADERS as u64) {
+        full.surface_shaders.insert(id, make_shader(id));
+    }
+    for idx in 0..32u64 {
+        let key = (idx % 16) + 1;
+        full.instances.push(Instance::new(
+            idx + 1,
+            format!("m_{idx}"),
+            Primitive::cube(0.2, 0.2, 0.2),
+            Vec3::X * idx as f32,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(key, [[0.0; 4]; 4]),
+        ));
+    }
+    let full_ir = full.ir_hash().expect("full catalog ir_hash");
+    let rt: Frame = serde_json::from_slice(&serde_json::to_vec(&full).expect("serde encode"))
+        .expect("serde decode");
+    assert_eq!(rt.ir_hash().expect("rt ir_hash"), full_ir);
+    h.write_str(&full_ir);
+
+    // Negative boundaries: > MAX_SURFACE_SHADERS, > MAX_FRAME_SURFACE_SHADERS, > MAX_REGISTERED_SURFACE_SHADER_BYTES.
+    let mut over_reg = full.clone();
+    over_reg.surface_shaders.insert(999, make_shader(999));
+    let reg_err = over_reg.validate().unwrap_err();
+    assert!(reg_err.message.contains("unreferenced 49"), "{reg_err}");
+    assert!(
+        reg_err
+            .message
+            .contains("retain_referenced_surface_shaders()"),
+        "{reg_err}"
+    );
+    assert!(
+        serde_json::from_str::<Frame>(&serde_json::to_string(&over_reg).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("MAX_SURFACE_SHADERS")
+    );
+
+    let mut over_ref = Frame::default();
+    for id in 1..=17u64 {
+        over_ref.surface_shaders.insert(id, make_shader(id));
+        over_ref.instances.push(Instance::new(
+            id,
+            format!("r_{id}"),
+            Primitive::cube(0.2, 0.2, 0.2),
+            Vec3::X * id as f32,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(id, [[0.0; 4]; 4]),
+        ));
+    }
+    let ref_err = over_ref.validate().unwrap_err();
+    assert!(
+        ref_err
+            .message
+            .contains("references 17 distinct surface shaders"),
+        "{ref_err}"
+    );
+    assert!(
+        ref_err.message.contains("Material::surface_params"),
+        "{ref_err}"
+    );
+
+    let prefix = "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n//";
+    let suffix = "\nreturn surface_output_from_input(in);\n}";
+    let max_shader = SurfaceShaderData::new(format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(MAX_SURFACE_SHADER_BYTES - prefix.len() - suffix.len())
+    ))
+    .unwrap();
+    let mut over_bytes = Frame::default();
+    for id in 0..33u64 {
+        over_bytes.surface_shaders.insert(id, max_shader.clone());
+    }
+    assert!(over_bytes.validate().is_err());
+    assert!(
+        serde_json::from_str::<Frame>(&serde_json::to_string(&over_bytes).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("MAX_REGISTERED_SURFACE_SHADER_BYTES")
+    );
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -9489,7 +9665,11 @@ mod tests {
             report.cases.get("m8::render_ir_surface_field_hash"),
             Some(&0x2f55_fb91_c8ea_2bda)
         );
-        assert_eq!(report.aggregate_hash, 0x9d8c_1490_3475_82ec);
+        assert_eq!(
+            report.cases.get("m8::render_ir_surface_shader_budget_hash"),
+            Some(&0xc1b8_12c8_55b9_33f4)
+        );
+        assert_eq!(report.aggregate_hash, 0x7e26_e617_1189_f595);
     }
 
     #[test]

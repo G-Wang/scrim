@@ -1304,3 +1304,135 @@ fn metal_dense_overlap_derivative_probe_on_hardware() {
     .expect("hardware renderer should initialize");
     run_dense_overlap_derivative_probe(&mut renderer, 12, true, true);
 }
+
+#[test]
+fn surface_shader_persistent_catalog_compiles_only_referenced_and_reports_telemetry() {
+    let mut renderer = headless_renderer(120, 64);
+
+    // Register 24 distinct shaders (> old 16 cap, <= MAX_SURFACE_SHADERS = 64) while
+    // referencing only 2 keys (1 = red, 2 = blue). Unreferenced keys must compile 0 modules/pipelines.
+    let mut frame = flat_scene_frame();
+    frame.camera.eye = Vec3::new(0.0, 0.0, 4.0);
+    frame.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.95, 0.05, 0.05); return out; }",
+        )
+        .unwrap(),
+    );
+    frame.surface_shaders.insert(
+        2,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.05, 0.05, 0.95); return out; }",
+        )
+        .unwrap(),
+    );
+    for unused_key in 3..=24u64 {
+        let g = (unused_key as f32) / 32.0;
+        frame.surface_shaders.insert(
+            unused_key,
+            SurfaceShaderData::new(format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ var out = surface_output_from_input(in); out.albedo = vec3<f32>(0.1, {g:.4}, 0.1); return out; }}"
+            ))
+            .unwrap(),
+        );
+    }
+    frame.instances.push(Instance::new(
+        1,
+        "red_cube",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::new(-0.9, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(1, [[0.0; 4]; 4]),
+    ));
+    frame.instances.push(Instance::new(
+        2,
+        "blue_cube",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::new(0.9, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(2, [[0.0; 4]; 4]),
+    ));
+
+    let tel_before_trim = renderer.frame_rendering_telemetry(&frame);
+    assert_eq!(tel_before_trim.surface_shaders, 2);
+    assert_eq!(tel_before_trim.surface_shaders_registered, 24);
+
+    let img_catalog = renderer
+        .render(&frame)
+        .expect("24 registered / 2 referenced frame must render");
+    let (cached_mods, cached_pipes, mod_compiles, pipe_compiles) =
+        renderer.surface_shader_cache_stats();
+    assert_eq!(
+        (cached_mods, cached_pipes, mod_compiles, pipe_compiles),
+        (2, 2, 2, 2),
+        "unreferenced catalog entries must incur zero WGSL module or pipeline compiles"
+    );
+
+    let left = px_rgba(&img_catalog, 40, 32);
+    let right = px_rgba(&img_catalog, 80, 32);
+    assert!(
+        left[0] > left[1] + 60 && left[0] > left[2] + 60,
+        "left cube must render red, got {left:?}"
+    );
+    assert!(
+        right[2] > right[0] + 60 && right[2] > right[1] + 60,
+        "right cube must render blue, got {right:?}"
+    );
+
+    // Explicit opt-in trim keeps identical pixels and hits warm cache with zero extra compiles.
+    assert_eq!(frame.retain_referenced_surface_shaders(), 22);
+    let tel_after_trim = renderer.frame_rendering_telemetry(&frame);
+    assert_eq!(tel_after_trim.surface_shaders, 2);
+    assert_eq!(tel_after_trim.surface_shaders_registered, 2);
+    let img_trimmed = renderer.render(&frame).expect("trimmed frame must render");
+    assert_eq!(img_catalog.rgba(), img_trimmed.rgba());
+    assert_eq!(
+        renderer.surface_shader_cache_stats(),
+        (2, 2, 2, 2),
+        "trimmed frame must hit warm shader cache with zero recompiles"
+    );
+
+    // Negative: referencing 17 distinct shaders rejects before touching GPU shader cache.
+    let mut over_ref = flat_scene_frame();
+    for id in 1..=17u64 {
+        let r = (id as f32) / 20.0;
+        over_ref.surface_shaders.insert(
+            id,
+            SurfaceShaderData::new(format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ var out = surface_output_from_input(in); out.albedo = vec3<f32>({r:.4}, 0.2, 0.2); return out; }}"
+            ))
+            .unwrap(),
+        );
+        over_ref.instances.push(Instance::new(
+            id,
+            format!("over_{id}"),
+            Primitive::cube(0.1, 0.1, 0.1),
+            Vec3::X * id as f32,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(id, [[0.0; 4]; 4]),
+        ));
+    }
+    let err = renderer.render(&over_ref).unwrap_err();
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message
+            .contains("references 17 distinct surface shaders"),
+        "{err}"
+    );
+    assert_eq!(
+        renderer.surface_shader_cache_stats(),
+        (2, 2, 2, 2),
+        "over-budget frame rejection must not compile or mutate shader cache"
+    );
+
+    // Unvalidated telemetry counts registered entries and excludes dangling missing keys.
+    let mut unvalidated_missing = frame.clone();
+    unvalidated_missing.instances.push(Instance::new(
+        99,
+        "missing_shader",
+        Primitive::cube(0.1, 0.1, 0.1),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(9999, [[0.0; 4]; 4]),
+    ));
+    let tel_missing = renderer.frame_rendering_telemetry(&unvalidated_missing);
+    assert_eq!(tel_missing.surface_shaders, 2);
+    assert_eq!(tel_missing.surface_shaders_registered, 2);
+}

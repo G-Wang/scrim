@@ -1837,4 +1837,355 @@ mod highlight_ir_tests {
             );
         }
     }
+
+    #[test]
+    fn surface_shader_two_tier_budgets_inspect_trim_and_diagnostics() {
+        use crate::surface_shader::{
+            MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES,
+            MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceShaderData,
+        };
+
+        assert_eq!(MAX_SURFACE_SHADERS, 64);
+        assert_eq!(MAX_REGISTERED_SURFACE_SHADER_BYTES, 512 * 1024);
+        assert_eq!(MAX_FRAME_SURFACE_SHADERS, 16);
+
+        let make_shader = |id: u64| {
+            SurfaceShaderData::new(format!(
+                "fn eval_surface(i:SurfaceInput)->SurfaceOutput{{var o=surface_output_from_input(i);o.roughness={id}./32.;return o;}}"
+            ))
+            .unwrap()
+        };
+
+        // 1. Baseline frame with no surface shaders omits all surface-shader keys in to_inspect_json.
+        let baseline = Frame::default();
+        let baseline_hash = baseline.ir_hash().unwrap();
+        let base_inspect = baseline.to_inspect_json(64, 64).unwrap();
+        assert!(base_inspect.get("surface_shaders").is_none());
+        assert!(base_inspect.get("surface_shader_count").is_none());
+        assert!(
+            base_inspect
+                .get("referenced_surface_shader_count")
+                .is_none()
+        );
+        assert!(base_inspect.get("max_surface_shaders").is_none());
+        assert!(base_inspect.get("max_frame_surface_shaders").is_none());
+        let mut empty_trim = baseline.clone();
+        assert_eq!(empty_trim.retain_referenced_surface_shaders(), 0);
+        assert_eq!(empty_trim.ir_hash().unwrap(), baseline_hash);
+
+        // 2. Issue #228 exact repro: 17 registered (0..=16), 16 referenced (1..=16), key 0 unused.
+        let mut repro = Frame::default();
+        for id in 0..=16u64 {
+            repro.surface_shaders.insert(id, make_shader(id));
+            if id > 0 {
+                repro.instances.push(Instance::new(
+                    id,
+                    "mat",
+                    Primitive::cube(1.0, 0.1, 1.0),
+                    Vec3::X * id as f32,
+                    Material::matte_srgb(1.0, 1.0, 1.0, 0.5).with_surface_shader(id, [[0.0; 4]; 4]),
+                ));
+            }
+        }
+        // Now valid without manual pruning because registered (17 <= 64) and referenced (16 <= 16).
+        repro
+            .validate()
+            .expect("17 registered / 16 referenced must validate");
+        let untrimmed_hash = repro.ir_hash().unwrap();
+
+        // Read-only budget inspection reports exact headroom without perturbing ir_hash.
+        let budget = repro.surface_shader_budget();
+        assert_eq!(budget.registered, 17);
+        assert_eq!(budget.max_registered, MAX_SURFACE_SHADERS);
+        assert_eq!(budget.referenced, 16);
+        assert_eq!(budget.max_referenced, MAX_FRAME_SURFACE_SHADERS);
+        assert_eq!(budget.unreferenced_keys, vec![0]);
+        assert!(budget.missing_keys.is_empty());
+        assert_eq!(budget.unreferenced_count(), 1);
+        assert_eq!(budget.remaining_registered(), MAX_SURFACE_SHADERS - 17);
+        assert_eq!(budget.remaining_referenced(), 0);
+        assert!(budget.remaining_registered_bytes() < MAX_REGISTERED_SURFACE_SHADER_BYTES);
+        assert!(budget.is_within_limits());
+        assert_eq!(repro.ir_hash().unwrap(), untrimmed_hash);
+
+        // Conditional to_inspect_json exposes registered vs referenced counts, per-shader status, and instance binding.
+        let inspect = repro.to_inspect_json(64, 64).unwrap();
+        assert_eq!(inspect["surface_shader_count"], 17);
+        assert_eq!(inspect["referenced_surface_shader_count"], 16);
+        assert_eq!(inspect["max_surface_shaders"], MAX_SURFACE_SHADERS);
+        assert_eq!(
+            inspect["max_frame_surface_shaders"],
+            MAX_FRAME_SURFACE_SHADERS
+        );
+        let shader_entries = inspect["surface_shaders"].as_array().unwrap();
+        assert_eq!(shader_entries.len(), 17);
+        assert_eq!(shader_entries[0]["key"], 0);
+        assert_eq!(shader_entries[0]["referenced"], false);
+        assert_eq!(
+            shader_entries[0]["byte_size"],
+            repro.surface_shaders[&0].byte_size()
+        );
+        let h0 = repro.surface_shaders[&0].content_hash();
+        assert_eq!(
+            shader_entries[0]["content_hash"],
+            format!("{:016x}{:016x}", h0[0], h0[1])
+        );
+        assert_eq!(shader_entries[1]["key"], 1);
+        assert_eq!(shader_entries[1]["referenced"], true);
+        assert_eq!(inspect["instances"][0]["surface_shader"], 1);
+
+        // Explicit opt-in retain_referenced_surface_shaders trims key 0 and matches manual removal bit-for-bit.
+        let mut manual = repro.clone();
+        manual.surface_shaders.remove(&0);
+        let manual_hash = manual.ir_hash().unwrap();
+        assert_eq!(manual_hash, "550dbc51180f08ab");
+
+        let removed = repro.retain_referenced_surface_shaders();
+        assert_eq!(removed, 1);
+        assert!(!repro.surface_shaders.contains_key(&0));
+        assert_eq!(repro.surface_shaders.len(), 16);
+        assert_eq!(repro.ir_hash().unwrap(), manual_hash);
+        assert_ne!(repro.ir_hash().unwrap(), untrimmed_hash);
+        // Second call is an idempotent no-op.
+        assert_eq!(repro.retain_referenced_surface_shaders(), 0);
+        assert_eq!(repro.ir_hash().unwrap(), manual_hash);
+
+        // 3. Full persistent catalog at MAX_SURFACE_SHADERS (64) with duplicate instance references (32 instances -> 16 distinct keys).
+        let mut full_catalog = Frame::default();
+        for id in 0..(MAX_SURFACE_SHADERS as u64) {
+            full_catalog.surface_shaders.insert(id, make_shader(id));
+        }
+        for idx in 0..32u64 {
+            let shader_key = (idx % 16) + 1;
+            full_catalog.instances.push(Instance::new(
+                idx + 1,
+                format!("inst_{idx}"),
+                Primitive::cube(0.2, 0.2, 0.2),
+                Vec3::X * idx as f32,
+                Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(shader_key, [[0.0; 4]; 4]),
+            ));
+        }
+        full_catalog
+            .validate()
+            .expect("64 registered / 16 distinct referenced must validate");
+        let full_budget = full_catalog.surface_shader_budget();
+        assert_eq!(full_budget.registered, MAX_SURFACE_SHADERS);
+        assert_eq!(full_budget.referenced, 16);
+        assert_eq!(full_budget.unreferenced_count(), MAX_SURFACE_SHADERS - 16);
+        assert_eq!(full_budget.remaining_registered(), 0);
+        assert_eq!(full_budget.remaining_referenced(), 0);
+        assert!(full_budget.is_within_limits());
+        // Serde round-trip succeeds at MAX_SURFACE_SHADERS.
+        let full_json = serde_json::to_vec(&full_catalog).unwrap();
+        let full_rt: Frame = serde_json::from_slice(&full_json).unwrap();
+        assert_eq!(full_rt.ir_hash().unwrap(), full_catalog.ir_hash().unwrap());
+
+        // 4. Negative: > MAX_SURFACE_SHADERS (65 registered, 16 referenced, 49 unreferenced) reports bounded sample + trim hint.
+        let mut over_reg = full_catalog.clone();
+        over_reg.surface_shaders.insert(999, make_shader(999));
+        let over_reg_budget = over_reg.surface_shader_budget();
+        assert!(!over_reg_budget.is_within_limits());
+        assert_eq!(over_reg_budget.registered, MAX_SURFACE_SHADERS + 1);
+        assert_eq!(over_reg_budget.unreferenced_count(), 49);
+        let err = over_reg.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(
+            err.message.contains("65 registered surface shaders"),
+            "{err}"
+        );
+        assert!(err.message.contains("maximum is 64"), "{err}");
+        assert!(err.message.contains("referenced 16/16"), "{err}");
+        assert!(err.message.contains("unreferenced 49"), "{err}");
+        assert!(
+            err.message
+                .contains("unreferenced keys: [0, 17, 18, 19, 20, 21, 22, 23, ... (+41 more)]"),
+            "{err}"
+        );
+        assert!(
+            err.message.contains("retain_referenced_surface_shaders()"),
+            "{err}"
+        );
+        let mut over_reg_missing = over_reg.clone();
+        over_reg_missing.instances.push(Instance::new(
+            777,
+            "missing_ref",
+            Primitive::cube(0.1, 0.1, 0.1),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(8888, [[0.0; 4]; 4]),
+        ));
+        let err_missing = over_reg_missing.validate().unwrap_err();
+        assert!(
+            err_missing.message.contains("missing keys: [8888]"),
+            "{err_missing}"
+        );
+        assert_eq!(over_reg.retain_referenced_surface_shaders(), 49);
+        over_reg.validate().expect("trimmed frame must validate");
+
+        // 5. Negative: > MAX_FRAME_SURFACE_SHADERS referenced (19 referenced out of 22 registered, 3 unreferenced).
+        let mut over_ref = Frame::default();
+        for id in 1..=19u64 {
+            over_ref.surface_shaders.insert(id, make_shader(id));
+            over_ref.instances.push(Instance::new(
+                id,
+                format!("r_{id}"),
+                Primitive::cube(0.2, 0.2, 0.2),
+                Vec3::X * id as f32,
+                Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(id, [[0.0; 4]; 4]),
+            ));
+        }
+        for unused in [100u64, 101, 102] {
+            over_ref.surface_shaders.insert(unused, make_shader(unused));
+        }
+        let over_ref_budget = over_ref.surface_shader_budget();
+        assert!(!over_ref_budget.is_within_limits());
+        assert_eq!(over_ref_budget.referenced, 19);
+        assert_eq!(over_ref_budget.unreferenced_keys, vec![100, 101, 102]);
+        let err = over_ref.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        // Must report exact full referenced total (19), not stop at 17.
+        assert!(
+            err.message
+                .contains("references 19 distinct surface shaders"),
+            "{err}"
+        );
+        assert!(err.message.contains("maximum is 16"), "{err}");
+        assert!(err.message.contains("22/64 registered"), "{err}");
+        assert!(
+            err.message
+                .contains("unreferenced 3, unreferenced keys: [100, 101, 102]"),
+            "{err}"
+        );
+        assert!(err.message.contains("Material::surface_params"), "{err}");
+
+        // With 0 unreferenced shaders, must not emit an empty `unreferenced keys: []` suffix.
+        assert_eq!(over_ref.retain_referenced_surface_shaders(), 3);
+        let err_no_unused = over_ref.validate().unwrap_err();
+        assert!(
+            err_no_unused
+                .message
+                .contains("19/64 registered, unreferenced 0)"),
+            "{err_no_unused}"
+        );
+        assert!(!err_no_unused.message.contains("unreferenced keys:"));
+
+        // 6. Aggregate byte bound: 32 x 16 KiB == 512 KiB passes; 33rd fails in both validate() and bounded serde.
+        let prefix = "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n//";
+        let suffix = "\nreturn surface_output_from_input(in);\n}";
+        let pad_len = MAX_SURFACE_SHADER_BYTES - prefix.len() - suffix.len();
+        let max_shader =
+            SurfaceShaderData::new(format!("{prefix}{}{suffix}", "a".repeat(pad_len))).unwrap();
+        assert_eq!(max_shader.byte_size(), MAX_SURFACE_SHADER_BYTES);
+
+        let mut byte_cap_frame = Frame::default();
+        for id in 0..32u64 {
+            byte_cap_frame
+                .surface_shaders
+                .insert(id, max_shader.clone());
+        }
+        byte_cap_frame.instances.push(Instance::new(
+            1,
+            "one",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(0, [[0.0; 4]; 4]),
+        ));
+        byte_cap_frame
+            .validate()
+            .expect("exact 512 KiB registered surface shaders must validate");
+        assert_eq!(
+            byte_cap_frame
+                .surface_shader_budget()
+                .remaining_registered_bytes(),
+            0
+        );
+
+        byte_cap_frame.surface_shaders.insert(32, make_shader(32));
+        assert!(!byte_cap_frame.surface_shader_budget().is_within_limits());
+        let byte_err = byte_cap_frame.validate().unwrap_err();
+        assert_eq!(byte_err.code, "E-RENDER");
+        assert!(
+            byte_err
+                .message
+                .contains(&MAX_REGISTERED_SURFACE_SHADER_BYTES.to_string()),
+            "{byte_err}"
+        );
+        assert!(byte_err.message.contains("unreferenced 32"), "{byte_err}");
+        assert!(
+            byte_err
+                .message
+                .contains("retain_referenced_surface_shaders()"),
+            "{byte_err}"
+        );
+        // Bounded serde rejects oversized total bytes early.
+        let over_bytes_json = serde_json::to_string(&byte_cap_frame).unwrap();
+        let serde_err = serde_json::from_str::<Frame>(&over_bytes_json).unwrap_err();
+        assert!(
+            serde_err
+                .to_string()
+                .contains("MAX_REGISTERED_SURFACE_SHADER_BYTES"),
+            "{serde_err}"
+        );
+        // Bounded serde rejects duplicate keys without silent overwrite.
+        let dup_json = format!(
+            "{{\"tick\":0,\"elapsed_s\":0.0,\"camera\":{},\"environment\":{},\"sun\":{},\"point_lights\":[],\"custom_meshes\":{{}},\"instances\":[],\"surface_shaders\":{{\"1\":{{\"source\":\"fn eval_surface(i:SurfaceInput)->SurfaceOutput{{return surface_output_from_input(i);}}\"}},\"1\":{{\"source\":\"fn eval_surface(i:SurfaceInput)->SurfaceOutput{{return surface_output_from_input(i);}}\"}}}}}}",
+            serde_json::to_string(&baseline.camera).unwrap(),
+            serde_json::to_string(&baseline.environment).unwrap(),
+            serde_json::to_string(&baseline.sun).unwrap(),
+        );
+        let dup_err = serde_json::from_str::<Frame>(&dup_json).unwrap_err();
+        assert!(
+            dup_err
+                .to_string()
+                .contains("duplicate surface_shaders key 1"),
+            "{dup_err}"
+        );
+        // Trimming unreferenced entries brings bytes back within budget.
+        assert_eq!(byte_cap_frame.retain_referenced_surface_shaders(), 32);
+        byte_cap_frame
+            .validate()
+            .expect("trimmed frame under byte cap must validate");
+
+        // 7. Edge cases: all-unreferenced trim restores baseline hash; missing keys are reported and preserved.
+        let mut all_unused = Frame::default();
+        for id in 10..15u64 {
+            all_unused.surface_shaders.insert(id, make_shader(id));
+        }
+        assert_ne!(all_unused.ir_hash().unwrap(), baseline_hash);
+        assert_eq!(all_unused.retain_referenced_surface_shaders(), 5);
+        assert_eq!(all_unused.ir_hash().unwrap(), baseline_hash);
+
+        let mut with_missing = Frame::default();
+        with_missing.surface_shaders.insert(1, make_shader(1));
+        with_missing.surface_shaders.insert(2, make_shader(2));
+        with_missing.instances.push(Instance::new(
+            1,
+            "ok",
+            Primitive::cube(0.2, 0.2, 0.2),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(1, [[0.0; 4]; 4]),
+        ));
+        with_missing.instances.push(Instance::new(
+            2,
+            "dangling",
+            Primitive::cube(0.2, 0.2, 0.2),
+            Vec3::X,
+            Material::matte(0.5, 0.5, 0.5, 0.5).with_surface_shader(999, [[0.0; 4]; 4]),
+        ));
+        let mb = with_missing.surface_shader_budget();
+        assert_eq!(mb.registered, 2);
+        assert_eq!(mb.referenced, 1);
+        assert_eq!(mb.unreferenced_keys, vec![2]);
+        assert_eq!(mb.missing_keys, vec![999]);
+        assert!(!mb.is_within_limits());
+        assert_eq!(with_missing.retain_referenced_surface_shaders(), 1);
+        assert!(with_missing.surface_shaders.contains_key(&1));
+        assert!(!with_missing.surface_shaders.contains_key(&2));
+        let miss_err = with_missing.validate().unwrap_err();
+        assert!(
+            miss_err
+                .message
+                .contains("references missing surface_shaders key 999"),
+            "{miss_err}"
+        );
+    }
 }

@@ -34,11 +34,102 @@ use scrim_core::Error;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Maximum number of distinct [`SurfaceShaderData`] entries registered in [`crate::Frame::surface_shaders`].
-pub const MAX_SURFACE_SHADERS: usize = 16;
+/// Maximum number of distinct [`SurfaceShaderData`] entries registered in
+/// [`crate::Frame::surface_shaders`] (including entries unused by the current frame).
+///
+/// Mirrors [`crate::MAX_TEXTURES`] so persistent room/effect shader catalogs can remain
+/// registered across clips, pauses, replays, and room transitions while keeping untrusted
+/// IR deserialization bounded. Distinct keys actually referenced by
+/// [`crate::Frame::instances`] remain bounded by [`MAX_FRAME_SURFACE_SHADERS`].
+pub const MAX_SURFACE_SHADERS: usize = 64;
+
+/// Maximum aggregate normalized WGSL byte length across all [`SurfaceShaderData`] entries
+/// registered in [`crate::Frame::surface_shaders`] (`512 KiB`), including entries unused
+/// by the current frame.
+pub const MAX_REGISTERED_SURFACE_SHADER_BYTES: usize = 512 * 1024;
+
+/// Maximum number of distinct [`SurfaceShaderData`] keys actively referenced by
+/// [`crate::Frame::instances`] in a single frame.
+///
+/// Keeps active single-frame shader module compilation within `scrim-render`'s
+/// `32`-module persistent LRU cache (holding two full 16-shader rooms hot across
+/// transitions) and keeps typical `<= 4`-variant-per-shader scenes within the
+/// `64`-pipeline cache without ephemeral per-frame recompilation thrashing. Share
+/// one parameterized hook via `Material::surface_params` (`[[f32; 4]; 4]`) across
+/// related finishes to stay within budget and preserve single-draw instanced coalescing.
+pub const MAX_FRAME_SURFACE_SHADERS: usize = 16;
 
 /// Maximum UTF-8 byte length of a single [`SurfaceShaderData`] WGSL snippet (`16 KiB`).
 pub const MAX_SURFACE_SHADER_BYTES: usize = 16 * 1024;
+
+/// Read-only CPU budget summary of registered vs. referenced [`SurfaceShaderData`]
+/// entries on a [`crate::Frame`].
+///
+/// Computed on demand by [`crate::Frame::surface_shader_budget`] (safe even on
+/// unvalidated or over-budget frames) without mutating the frame or affecting
+/// [`crate::Frame::ir_hash`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceShaderBudget {
+    /// Total distinct shader keys currently registered in `Frame::surface_shaders`.
+    pub registered: usize,
+    /// Maximum registered shader keys allowed (`MAX_SURFACE_SHADERS`).
+    pub max_registered: usize,
+    /// Aggregate normalized WGSL byte length across all registered entries.
+    pub registered_bytes: usize,
+    /// Maximum aggregate registered WGSL bytes allowed (`MAX_REGISTERED_SURFACE_SHADER_BYTES`).
+    pub max_registered_bytes: usize,
+    /// Distinct registered shader keys referenced by at least one `Instance` in `Frame::instances`.
+    pub referenced: usize,
+    /// Maximum distinct referenced shader keys allowed per frame (`MAX_FRAME_SURFACE_SHADERS`).
+    pub max_referenced: usize,
+    /// Registered shader keys not referenced by any `Instance` (sorted ascending).
+    pub unreferenced_keys: Vec<u64>,
+    /// Shader keys referenced by `Frame::instances` that are absent from `Frame::surface_shaders`
+    /// (sorted ascending).
+    pub missing_keys: Vec<u64>,
+}
+
+impl SurfaceShaderBudget {
+    /// Remaining registered catalog slots (`max_registered.saturating_sub(registered)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_registered(&self) -> usize {
+        self.max_registered.saturating_sub(self.registered)
+    }
+
+    /// Remaining aggregate registered WGSL bytes (`max_registered_bytes.saturating_sub(registered_bytes)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_registered_bytes(&self) -> usize {
+        self.max_registered_bytes
+            .saturating_sub(self.registered_bytes)
+    }
+
+    /// Remaining distinct active per-frame shader slots (`max_referenced.saturating_sub(referenced)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_referenced(&self) -> usize {
+        self.max_referenced.saturating_sub(self.referenced)
+    }
+
+    /// Number of registered shader keys not referenced by any instance in the frame.
+    #[inline]
+    #[must_use]
+    pub fn unreferenced_count(&self) -> usize {
+        self.unreferenced_keys.len()
+    }
+
+    /// `true` when registered count, registered bytes, referenced count, and missing-key
+    /// checks are all within valid `Frame::validate()` surface-shader bounds.
+    #[inline]
+    #[must_use]
+    pub fn is_within_limits(&self) -> bool {
+        self.registered <= self.max_registered
+            && self.registered_bytes <= self.max_registered_bytes
+            && self.referenced <= self.max_referenced
+            && self.missing_keys.is_empty()
+    }
+}
 
 /// Role of a snippet-relative diagnostic span extracted from a WGSL `SurfaceShader`
 /// compilation or validation error.

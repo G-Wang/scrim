@@ -165,6 +165,10 @@ pub struct FrameRenderingTelemetry {
     /// Number of distinct opt-in `SurfaceShader` (`eval_surface`) hooks referenced by instances in this frame.
     #[serde(default)]
     pub surface_shaders: usize,
+    /// Total number of opt-in `SurfaceShader` (`eval_surface`) hooks registered in `Frame::surface_shaders`
+    /// (including unreferenced persistent catalog entries).
+    #[serde(default)]
+    pub surface_shaders_registered: usize,
     /// Number of distinct active baked diffuse lightmap textures referenced by instances in this frame.
     #[serde(default)]
     pub lightmaps: usize,
@@ -650,6 +654,7 @@ pub(super) fn compute_frame_rendering_telemetry(
         sun_shaft_steps,
         area_lights: area_light::active_area_light_count(&frame.area_lights),
         surface_shaders: active_surface_shaders.len(),
+        surface_shaders_registered: frame.surface_shaders.len(),
         lightmaps: active_lightmaps.len(),
         diffuse_irradiance_instances: frame
             .instances
