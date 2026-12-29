@@ -404,11 +404,13 @@ pub fn extract_scene(sim: &Sim) -> Result<Frame, Error> {
     };
     frame.environment = Environment::default();
     frame.sun = DirectionalLight::default();
+    // Up to MAX_POINT_LIGHTS (32) local point lights; at most MAX_SHADOWED_POINT_LIGHTS (4) may set casts_shadow = true.
     frame.point_lights.push(PointLight {
         position: Vec3::new(0.0, 4.0, 0.0),
         color: [0.2, 0.9, 1.0],
         intensity: 2.5,
         range: 16.0,
+        casts_shadow: false,
     });
 
     // Checkerboard ground plane at y = 0.0 (checker_scale > 0 enables procedural world-XZ checker).

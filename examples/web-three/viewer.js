@@ -23,7 +23,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { decodeTypedFrameEnvelope } from './instance_stream.js';
 
 const WASM_URL = './scrim_web_three_wasm.wasm';
-const MAX_POINT_LIGHTS = 8;
+const MAX_POINT_LIGHTS = 32;
+const INITIAL_POINT_LIGHT_POOL = 8;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 const decoder = new TextDecoder('utf-8');
@@ -494,7 +495,7 @@ class ThreeFrameView {
     this.scene.add(this.sunLight.target);
 
     this.pointLights = [];
-    for (let i = 0; i < MAX_POINT_LIGHTS; i += 1) {
+    for (let i = 0; i < INITIAL_POINT_LIGHT_POOL; i += 1) {
       const pl = new THREE.PointLight(0xffffff, 0, 10, 2);
       pl.visible = false;
       this.scene.add(pl);
@@ -712,11 +713,18 @@ class ThreeFrameView {
     this.fogUniforms.color.copy(linearColor(env.fog_color));
     this.fogUniforms.density = env.fog_density;
 
-    // Point lights
+    // Point lights (lazily grow pool up to MAX_POINT_LIGHTS so <=8 light scenes stay lightweight)
     const pls = frame.point_lights || [];
-    for (let i = 0; i < MAX_POINT_LIGHTS; i += 1) {
+    const targetPool = Math.min(pls.length, MAX_POINT_LIGHTS);
+    while (this.pointLights.length < targetPool) {
+      const pl = new THREE.PointLight(0xffffff, 0, 10, 2);
+      pl.visible = false;
+      this.scene.add(pl);
+      this.pointLights.push(pl);
+    }
+    for (let i = 0; i < this.pointLights.length; i += 1) {
       const pl = this.pointLights[i];
-      if (i < pls.length) {
+      if (i < targetPool) {
         const src = pls[i];
         pl.visible = true;
         pl.position.set(src.position[0], src.position[1], src.position[2]);

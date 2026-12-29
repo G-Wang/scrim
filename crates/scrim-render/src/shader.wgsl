@@ -20,7 +20,7 @@ struct FrameUniforms {
     sky_horizon: vec4<f32>,  // xyz = linear rgb, w = shadow_texel_size
     ground_color: vec4<f32>, // xyz = linear rgb, w = hardware sRGB conversion
     fog_color: vec4<f32>,    // xyz = linear rgb, w = point_light_count
-    point_lights: array<PointLightGpu, 8>,
+    point_lights: array<PointLightGpu, 32>,
     refl_params: vec4<f32>,  // x = plane_y, y = clip_bias, z = clip_side (+1/-1 in Pass 0r, 0 in Pass 1), w = distortion_scale
     time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
 }
@@ -1293,10 +1293,13 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     ) * shadow;
 
     // Local point lights (+ optional cube-atlas shadows when active_count > 0)
-    let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 8.0));
+    let pl_count = u32(clamp(frame.fog_color.w + 0.5, 0.0, 32.0));
     let ps_count = u32(clamp(point_shadows.atlas_params.x + 0.5, 0.0, 4.0));
     for (var i: u32 = 0u; i < pl_count; i = i + 1u) {
         let pl = frame.point_lights[i];
+        if pl.color_intensity.w <= 0.0 {
+            continue;
+        }
         let to_light = pl.pos_range.xyz - in.world_pos;
         let dist_sq = dot(to_light, to_light);
         let range = max(pl.pos_range.w, 1e-4);

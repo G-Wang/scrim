@@ -20,7 +20,7 @@ struct FrameUniforms {
     sky_horizon: vec4<f32>,
     ground_color: vec4<f32>,
     fog_color: vec4<f32>,
-    point_lights: array<PointLightGpu, 8>,
+    point_lights: array<PointLightGpu, 32>,
     refl_params: vec4<f32>,
     time_params: vec4<f32>,  // x = elapsed_s, y = reserved (0.0), z = sun_shadow_normal_bias, w = sun_shadow_depth_bias
 }

@@ -11,8 +11,8 @@
 
 use scrim_core::{Error, Sim};
 
-/// Maximum point lights supported per frame.
-pub const MAX_POINT_LIGHTS: usize = 8;
+/// Maximum point lights supported per frame (at most [`MAX_SHADOWED_POINT_LIGHTS`] may cast shadows).
+pub const MAX_POINT_LIGHTS: usize = 32;
 /// Maximum shadow-casting point lights supported per frame (`6 × 4` cube atlas).
 pub const MAX_SHADOWED_POINT_LIGHTS: usize = 4;
 /// Maximum rectangular LTC area lights supported per frame.
