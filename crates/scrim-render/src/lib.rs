@@ -198,14 +198,14 @@ pub use ltc_lut::{
     eval_ltc_params, eval_ltc_uv, ltc_lut_hash,
 };
 pub use mesh::{
-    Aabb, CapsuleCreasePair, LoftOptions, LoftProvenance, LoftSection, LoftVMode, LoftVertexRole,
-    LoftVertexSource, MAX_INDICES_PER_MESH, MAX_SKIN_BONES, MAX_TIER_A_CREASE_PAIRS,
-    MAX_TIER_A_MUSCLES, MAX_TIER_A_SOFT_PADS, MAX_VERTICES_PER_MESH, MeshData,
-    MuscleBellyDeformSpec, SkinInfluence, SoftPadDeformSpec, TierADeformParams, Vertex,
-    build_billboard_quad, build_capsule, build_cube, build_cylinder, build_loft,
-    build_loft_with_provenance, build_plane, build_sphere, compress_best_four, generate_primitive,
-    primitive_local_aabb, skin_vertices_dqs_into, skin_vertices_into, validate_skin_influences,
-    validate_skin_palette,
+    Aabb, CapsuleCreasePair, LoftCapMode, LoftOptions, LoftProvenance, LoftSection, LoftVMode,
+    LoftVertexRole, LoftVertexSource, MAX_EAR_CLIP_RING_POINTS, MAX_INDICES_PER_MESH,
+    MAX_SKIN_BONES, MAX_TIER_A_CREASE_PAIRS, MAX_TIER_A_MUSCLES, MAX_TIER_A_SOFT_PADS,
+    MAX_VERTICES_PER_MESH, MeshData, MuscleBellyDeformSpec, SkinInfluence, SoftPadDeformSpec,
+    TierADeformParams, Vertex, build_billboard_quad, build_capsule, build_cube, build_cylinder,
+    build_loft, build_loft_with_provenance, build_plane, build_sphere, compress_best_four,
+    generate_primitive, primitive_local_aabb, skin_vertices_dqs_into, skin_vertices_into,
+    validate_skin_influences, validate_skin_palette,
 };
 pub use multiview::{
     InstanceSelection, MAX_CLIP_BUFFER_BYTES, MAX_CLIP_FRAMES, MultiviewConfig, ResolvedViews,
