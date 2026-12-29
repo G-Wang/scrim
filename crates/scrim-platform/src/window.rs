@@ -672,12 +672,26 @@ where
     extract(&ctx).map(Some)
 }
 
+type RendererInitFn = Box<dyn FnOnce(&mut Renderer, &Sim) -> Result<(), Error>>;
+
+fn run_renderer_init(
+    renderer_init: &mut Option<RendererInitFn>,
+    renderer: &mut Renderer,
+    sim: &Sim,
+) -> Result<(), Error> {
+    if let Some(init) = renderer_init.take() {
+        init(renderer, sim)?;
+    }
+    Ok(())
+}
+
 struct DesktopApp<F, O, T> {
     cfg: PlatformConfig,
     session: LiveSession,
     extract: F,
     overlay: O,
     on_tick: T,
+    renderer_init: Option<RendererInitFn>,
     gpu: Option<GpuState>,
     last_frame: Instant,
     last_cursor: Option<(f64, f64)>,
@@ -713,12 +727,25 @@ where
     T: FnMut(&Sim) + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
         if self.gpu.is_some() {
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
         match GpuState::new(event_loop, &self.cfg) {
-            Ok(gpu) => {
+            Ok(mut gpu) => {
+                if let Err(err) = run_renderer_init(
+                    &mut self.renderer_init,
+                    &mut gpu.renderer,
+                    self.session.sim(),
+                ) {
+                    drop(gpu);
+                    self.fail(event_loop, err);
+                    return;
+                }
                 let sz = gpu.window.inner_size();
                 // Keep unclamped physical window size in LiveSession so `CursorMoved`
                 // physical coordinates normalize cleanly to [0, 1] on 5K+ HiDPI displays,
@@ -944,6 +971,7 @@ fn run_desktop_inner<F, O, T>(
     extract: F,
     overlay: O,
     on_tick: T,
+    renderer_init: Option<RendererInitFn>,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
@@ -960,6 +988,7 @@ where
         extract,
         overlay,
         on_tick,
+        renderer_init,
         gpu: None,
         last_frame: Instant::now(),
         last_cursor: None,
@@ -979,13 +1008,14 @@ where
 
 /// Composable builder for an interactive desktop window session with optional
 /// context-aware presentation extraction ([`Self::with_context`]), post-tonemap
-/// presentation overlays ([`Self::with_overlay`]), and read-only post-tick
-/// observers ([`Self::with_tick_observer`]).
+/// presentation overlays ([`Self::with_overlay`]), read-only post-tick
+/// observers ([`Self::with_tick_observer`]), and one-shot renderer initialization
+/// ([`Self::with_renderer_init`]).
 ///
 /// Use [`DesktopRunner`] when combining hooks (such as sub-tick pose interpolation,
-/// HUD overlay blitting, and per-tick audio/telemetry/haptics observation) without
-/// duplicating the window event loop or adding audio/UI crate dependencies to
-/// `scrim-platform`.
+/// HUD overlay blitting, `SurfaceShader` pre-warming, and per-tick audio/telemetry/
+/// haptics observation) without duplicating the window event loop or adding audio/UI
+/// crate dependencies to `scrim-platform`.
 #[must_use = "call `.run()` to launch the desktop window"]
 pub struct DesktopRunner<
     F = BoxedContextExtractor,
@@ -998,6 +1028,7 @@ pub struct DesktopRunner<
     extract: F,
     overlay: O,
     on_tick: T,
+    renderer_init: Option<RendererInitFn>,
 }
 
 impl DesktopRunner {
@@ -1014,6 +1045,7 @@ impl DesktopRunner {
             extract: Box::new(move |ctx: &ExtractContext<'_>| extract(ctx.sim())),
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
+            renderer_init: None,
         }
     }
 }
@@ -1037,6 +1069,7 @@ where
             extract,
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
+            renderer_init: None,
         }
     }
 }
@@ -1063,6 +1096,7 @@ where
             extract: self.extract,
             overlay,
             on_tick: self.on_tick,
+            renderer_init: self.renderer_init,
         }
     }
 
@@ -1091,7 +1125,30 @@ where
             extract: self.extract,
             overlay: self.overlay,
             on_tick,
+            renderer_init: self.renderer_init,
         }
+    }
+
+    /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
+    /// immediately after the desktop [`Renderer`] is created and before frame 0 is
+    /// extracted, rendered, or timed.
+    ///
+    /// Use this hook to pre-warm `SurfaceShader` variants via
+    /// [`Renderer::warm_surface_shaders`] or enable opt-in renderer timing before
+    /// the first live frame so shader compilation does not stall frame 0 or inflate
+    /// the first fixed-step delta.
+    ///
+    /// - Read-only `&Sim` contract: `init` receives `&Sim` at the session's initial
+    ///   state before this runner steps it and must not mutate reflected `Sim::world`
+    ///   state, so `Sim::hash`, snapshots, and the returned [`InputRecord`] remain unchanged.
+    /// - Returning `Err(err)` aborts window startup cleanly and returns `Err(err)`
+    ///   from [`Self::run`] without advancing `Sim` or drawing frame 0.
+    pub fn with_renderer_init<R>(mut self, init: R) -> Self
+    where
+        R: FnOnce(&mut Renderer, &Sim) -> Result<(), Error> + 'static,
+    {
+        self.renderer_init = Some(Box::new(init));
+        self
     }
 
     /// Launches the interactive desktop window and returns the session's lossless
@@ -1104,6 +1161,7 @@ where
             self.extract,
             self.overlay,
             self.on_tick,
+            self.renderer_init,
         )
     }
 }
@@ -1229,10 +1287,14 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
         cfg: &PlatformConfig,
         overlap_cfg: OverlapConfig,
         overlay: O,
+        mut renderer_init: Option<RendererInitFn>,
+        sim: &Sim,
     ) -> Result<Self, Error>
     where
         O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
     {
+        let mut gpu = GpuState::new(event_loop, cfg)?;
+        run_renderer_init(&mut renderer_init, &mut gpu.renderer, sim)?;
         let GpuState {
             renderer,
             surface,
@@ -1244,8 +1306,19 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
             adapter,
             instance,
             window,
-        } = GpuState::new(event_loop, cfg)?;
-        let pipeline = OverlappedRenderPipeline::new(renderer, overlap_cfg, overlay)?;
+        } = gpu;
+        let pipeline = match OverlappedRenderPipeline::new(renderer, overlap_cfg, overlay) {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                drop(surface);
+                drop(queue);
+                drop(device);
+                drop(adapter);
+                drop(instance);
+                drop(window);
+                return Err(err);
+            }
+        };
         Ok(Self {
             pipeline,
             surface,
@@ -1667,6 +1740,7 @@ struct OverlappedDesktopApp<F, O, T, M, H: Send + 'static> {
     overlay: Option<O>,
     on_tick: T,
     on_metrics: M,
+    renderer_init: Option<RendererInitFn>,
     gpu: Option<OverlappedGpuState<H>>,
     last_frame: Instant,
     last_cursor: Option<(f64, f64)>,
@@ -1709,6 +1783,10 @@ where
     H: Send + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
         if self.gpu.is_some() {
             return;
         }
@@ -1720,7 +1798,15 @@ where
             );
             return;
         };
-        match OverlappedGpuState::new(event_loop, &self.cfg, self.overlap_cfg, overlay) {
+        let renderer_init = self.renderer_init.take();
+        match OverlappedGpuState::new(
+            event_loop,
+            &self.cfg,
+            self.overlap_cfg,
+            overlay,
+            renderer_init,
+            self.session.sim(),
+        ) {
             Ok(gpu) => {
                 let sz = gpu.window.inner_size();
                 self.dispatch_event(
@@ -1968,6 +2054,7 @@ fn run_overlapped_desktop_inner<F, O, T, M, H>(
     overlay: O,
     on_tick: T,
     on_metrics: M,
+    renderer_init: Option<RendererInitFn>,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
@@ -1989,6 +2076,7 @@ where
         overlay: Some(overlay),
         on_tick,
         on_metrics,
+        renderer_init,
         gpu: None,
         last_frame: Instant::now(),
         last_cursor: None,
@@ -2043,6 +2131,7 @@ pub struct OverlappedDesktopRunner<
     overlay: O,
     on_tick: T,
     on_metrics: M,
+    renderer_init: Option<RendererInitFn>,
     _marker: std::marker::PhantomData<fn() -> H>,
 }
 
@@ -2070,6 +2159,7 @@ where
             overlay: noop_snapshot_overlay::<H>,
             on_tick: noop_tick_observer,
             on_metrics: noop_metrics_observer,
+            renderer_init: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -2099,6 +2189,7 @@ where
             overlay,
             on_tick: self.on_tick,
             on_metrics: self.on_metrics,
+            renderer_init: self.renderer_init,
             _marker: self._marker,
         }
     }
@@ -2119,6 +2210,7 @@ where
             overlay: self.overlay,
             on_tick,
             on_metrics: self.on_metrics,
+            renderer_init: self.renderer_init,
             _marker: self._marker,
         }
     }
@@ -2142,8 +2234,33 @@ where
             overlay: self.overlay,
             on_tick: self.on_tick,
             on_metrics,
+            renderer_init: self.renderer_init,
             _marker: self._marker,
         }
+    }
+
+    /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
+    /// on the main thread immediately after the desktop [`Renderer`] is created
+    /// and before handing it to the overlapped render worker thread (and before
+    /// frame 0 is extracted, rendered, or timed).
+    ///
+    /// Use this hook to pre-warm `SurfaceShader` variants via
+    /// [`Renderer::warm_surface_shaders`] or enable opt-in renderer timing before
+    /// the worker thread starts so shader compilation never stalls frame 0 or
+    /// inflates the first fixed-step delta.
+    ///
+    /// - Read-only `&Sim` contract: `init` receives `&Sim` at the session's initial
+    ///   state before this runner steps it and must not mutate reflected `Sim::world`
+    ///   state, so `Sim::hash`, snapshots, and the returned [`InputRecord`] remain unchanged.
+    /// - Returning `Err(err)` aborts window startup cleanly and returns `Err(err)`
+    ///   from [`Self::run`] without spawning the worker, advancing `Sim`, or drawing
+    ///   frame 0.
+    pub fn with_renderer_init<R>(mut self, init: R) -> Self
+    where
+        R: FnOnce(&mut Renderer, &Sim) -> Result<(), Error> + 'static,
+    {
+        self.renderer_init = Some(Box::new(init));
+        self
     }
 
     /// Launches the interactive overlapped desktop window and returns the
@@ -2158,6 +2275,7 @@ where
             self.overlay,
             self.on_tick,
             self.on_metrics,
+            self.renderer_init,
         )
     }
 }
@@ -4317,5 +4435,283 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         assert!(wait_rec < acq);
         assert_eq!(host.presented, vec![(1, 1, true)]);
         assert_eq!(host.free_slots.len(), 1);
+    }
+
+    #[test]
+    fn desktop_and_overlapped_runners_compose_with_renderer_init() {
+        use scrim_core::{App, Config};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let cfg = PlatformConfig::default();
+
+        // DesktopRunner::new and DesktopRunner::with_context compose with_renderer_init
+        // in any order alongside overlay and tick_observer without changing type params.
+        let d1 = DesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            |_sim| Ok(Frame::default()),
+        )
+        .with_renderer_init(|_renderer, sim| {
+            assert_eq!(sim.tick(), 0);
+            Ok(())
+        })
+        .with_overlay(|_| Ok(()))
+        .with_tick_observer(|_| {});
+
+        let d2 = DesktopRunner::with_context(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            |_ctx| Ok(Frame::default()),
+        )
+        .with_tick_observer(|_| {})
+        .with_overlay(|_| Ok(()))
+        .with_renderer_init(|_, _| Ok(()))
+        // Replacing a prior renderer_init hook compiles and overwrites cleanly.
+        .with_renderer_init(|_, _| Ok(()));
+
+        // OverlappedDesktopRunner composes with_renderer_init in any order too.
+        let o1 = OverlappedDesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            OverlapConfig::default(),
+            |ctx, _frame| Ok(ctx.sim().tick()),
+        )
+        .with_renderer_init(|_renderer, sim| {
+            assert_eq!(sim.tick(), 0);
+            Ok(())
+        })
+        .with_overlay(|_| Ok(()))
+        .with_tick_observer(|_| {})
+        .with_metrics_observer(|_| {});
+
+        let o2 = OverlappedDesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg,
+            OverlapConfig::default(),
+            |ctx, _frame| Ok(ctx.sim().tick()),
+        )
+        .with_metrics_observer(|_| {})
+        .with_tick_observer(|_| {})
+        .with_overlay(|_| Ok(()))
+        .with_renderer_init(|_, _| Ok(()));
+
+        drop((d1, d2, o1, o2));
+    }
+
+    #[test]
+    fn renderer_init_warms_surface_shaders_before_frame_zero_and_preserves_sim_hash() {
+        use crate::pipeline::OffscreenTarget;
+        use scrim_core::glam::Vec3;
+        use scrim_core::{App, Config};
+        use scrim_render::{
+            Instance, Material, Primitive, SurfaceShaderData, parse_surface_diagnostic_spans,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends =
+            wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(instance_desc);
+        let try_req = |fallback: bool| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: fallback,
+                apply_limit_buckets: false,
+            }))
+        };
+        let adapter = if cfg!(target_os = "macos") {
+            try_req(false).or_else(|_| try_req(true))
+        } else {
+            try_req(true).or_else(|_| try_req(false))
+        }
+        .expect("headless GPU or Lavapipe adapter");
+        let limits = crate::required_limits(&adapter.limits());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("scrim-platform-renderer-init-test-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("device");
+        let summary = AdapterSummary::from(device.adapter_info());
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let (w, h) = (64u32, 64u32);
+        let render_cfg = RenderConfig {
+            width: w,
+            height: h,
+            shadow_size: 128,
+            backend: BackendPref::Auto,
+        };
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let sim = app.build(&Config::default()).unwrap();
+        let hash_before = sim.hash();
+        assert_eq!(sim.tick(), 0);
+
+        let shader = SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    out.albedo = vec3<f32>(0.2, 0.75, 0.35);
+    out.alpha = in.params[0].x;
+    return out;
+}
+"#,
+        )
+        .unwrap();
+
+        let mut warm_frame = Frame::default();
+        warm_frame.post_fx.hdr_pipeline = true;
+        warm_frame.surface_shaders.insert(1, shader);
+        warm_frame.instances.push(Instance::new(
+            1,
+            "warm_opaque",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::new(-0.8, 0.0, 0.0),
+            Material::matte(0.5, 0.5, 0.5, 0.4)
+                .with_surface_shader(1, [[1.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]),
+        ));
+        let mut blend_mat = Material::matte(0.5, 0.5, 0.5, 0.4)
+            .with_surface_shader(1, [[0.5, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        blend_mat.albedo[3] = 0.5;
+        warm_frame.instances.push(
+            Instance::new(
+                2,
+                "warm_blend",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::new(0.8, 0.0, 0.0),
+                blend_mat,
+            )
+            .with_cast_shadow(false),
+        );
+
+        // 1. Direct desktop path: run_renderer_init warms once, preserves Sim::hash & tick 0,
+        //    and frame 0 hits 0 module and pipeline misses.
+        let mut renderer = Renderer::from_device(
+            device.clone(),
+            queue.clone(),
+            summary.clone(),
+            format,
+            render_cfg,
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let warm_for_hook = warm_frame.clone();
+        let mut hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
+            calls_hook.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(s.tick(), 0);
+            let stats = r.warm_surface_shaders(&warm_for_hook)?;
+            assert_eq!(stats.compiled_modules, 1);
+            assert_eq!(stats.compiled_pipelines, 2);
+            Ok(())
+        }));
+        run_renderer_init(&mut hook, &mut renderer, &sim).unwrap();
+        // One-shot consumption: a second call is a no-op.
+        run_renderer_init(&mut hook, &mut renderer, &sim).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(hook.is_none());
+        assert_eq!(sim.tick(), 0);
+        assert_eq!(sim.hash(), hash_before);
+        assert!(renderer.last_render_stats().is_none());
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("renderer-init-frame0"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.render_to_view(&warm_frame, &view, w, h).unwrap();
+        let st = renderer.last_render_stats().unwrap();
+        assert_eq!(st.surface_shader_module_misses, 0);
+        assert_eq!(st.surface_shader_pipeline_misses, 0);
+
+        // 2. Overlapped path: warm before OverlappedRenderPipeline::new handoff, then submit frame 0.
+        let mut overlap_renderer = Renderer::from_device(
+            device.clone(),
+            queue.clone(),
+            summary.clone(),
+            format,
+            render_cfg,
+        )
+        .unwrap();
+        let warm_for_overlap = warm_frame.clone();
+        let mut overlap_hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
+            assert_eq!(s.tick(), 0);
+            let stats = r.warm_surface_shaders(&warm_for_overlap)?;
+            assert_eq!(stats.compiled_modules, 1);
+            assert_eq!(stats.compiled_pipelines, 2);
+            Ok(())
+        }));
+        run_renderer_init(&mut overlap_hook, &mut overlap_renderer, &sim).unwrap();
+        // Verify subsequent warm is a 0-miss hit before worker ownership transfer.
+        let rewarm = overlap_renderer.warm_surface_shaders(&warm_frame).unwrap();
+        assert_eq!(rewarm.compiled_modules, 0);
+        assert_eq!(rewarm.compiled_pipelines, 0);
+
+        let mut pipe = OverlappedRenderPipeline::<OffscreenTarget, u64>::new(
+            overlap_renderer,
+            OverlapConfig::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let target = OffscreenTarget {
+            texture: tex,
+            format,
+            width: w,
+            height: h,
+        };
+        let prepared = OwnedPreparedFrame::prepare(warm_frame).unwrap();
+        pipe.dispatch(prepared, 0, target, Instant::now(), 0.0, 0.0)
+            .unwrap();
+        let mut presented = 0usize;
+        pipe.drain_in_flight(|_target, _metrics| presented += 1)
+            .unwrap();
+        assert_eq!(presented, 1);
+        assert_eq!(sim.hash(), hash_before);
+
+        // 3. Error propagation: broken WGSL in renderer_init fails cleanly with diagnostic spans.
+        let mut err_renderer =
+            Renderer::from_device(device, queue, summary, format, render_cfg).unwrap();
+        let mut bad_frame = Frame::default();
+        bad_frame.surface_shaders.insert(
+            1,
+            SurfaceShaderData::new(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return broken_sym; }",
+            )
+            .unwrap(),
+        );
+        bad_frame.instances.push(Instance::new(
+            1,
+            "bad",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(1, [[0.0; 4]; 4]),
+        ));
+        let mut bad_hook: Option<RendererInitFn> = Some(Box::new(move |r, _| {
+            r.warm_surface_shaders(&bad_frame).map(|_| ())
+        }));
+        let err = run_renderer_init(&mut bad_hook, &mut err_renderer, &sim).unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(!parse_surface_diagnostic_spans(&err.message).is_empty());
+        assert_eq!(sim.tick(), 0);
+        assert_eq!(sim.hash(), hash_before);
     }
 }
