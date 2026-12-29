@@ -59,6 +59,9 @@ mod post_fx;
 mod post_fx_tests;
 #[cfg(test)]
 mod pr4a_tests;
+mod reflection_probe;
+#[cfg(test)]
+mod reflection_probe_tests;
 mod shadow;
 mod skin;
 #[cfg(test)]
@@ -92,8 +95,9 @@ use config::PacerQueue;
 use config::compute_frame_rendering_telemetry;
 use gpu::{
     FrameUniformsGpu, GpuMesh, InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, RunEmitter,
-    SurfacePipelineResolver, build_frame_uniforms, diff_instance_span, needs_world_overflow_check,
-    primitive_cache_key, upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
+    SurfacePipelineResolver, build_frame_uniforms, build_instance_gpu, diff_instance_span,
+    needs_world_overflow_check, primitive_cache_key, upload_lightmap_uv_vb, upload_mesh,
+    upload_skin_vb,
 };
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
@@ -148,6 +152,8 @@ pub struct Renderer {
     point_shadow_active_last_frame: bool,
     planar_refl_fallback_view: wgpu::TextureView,
     planar_reflection: Option<planar_reflection::PlanarReflectionState>,
+    reflection_probe_fallback_view: wgpu::TextureView,
+    reflection_probe_cache: Option<reflection_probe::ReflectionProbeGpuCache>,
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,

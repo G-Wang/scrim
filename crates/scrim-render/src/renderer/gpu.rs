@@ -41,12 +41,15 @@ pub(super) struct FrameUniformsGpu {
     pub(super) cascade_light_view_proj: [[f32; 4]; 4],
     pub(super) cascade_params: [f32; 4],
     pub(super) cascade_atlas: [f32; 4],
+    pub(super) probe_pos_intensity: [f32; 4],
+    pub(super) probe_box_min_flags: [f32; 4],
+    pub(super) probe_box_max_mips: [f32; 4],
 }
 
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 1440);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1488);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -447,6 +450,117 @@ pub(super) fn needs_world_overflow_check(inst: &Instance) -> bool {
         && local.max.cmple(limit).all())
 }
 
+/// Packs one [`Instance`] into its GPU storage-buffer representation (`432 B`), shared by
+/// both `Renderer::draw_views` and `Renderer::bake_reflection_probe` so field layouts never drift.
+pub(super) fn build_instance_gpu(
+    frame: &Frame,
+    inst: &Instance,
+    surface_shader: Option<[u64; 2]>,
+    translucent: bool,
+) -> InstanceGpu {
+    let translucent_flag = if translucent { 1.0 } else { 0.0 };
+    let lightmap_intensity = if inst.material.lightmap_texture.is_some() {
+        inst.material.lightmap_intensity
+    } else {
+        0.0
+    };
+    let has_lightmap_uv1 = lightmap_intensity > 0.0
+        && matches!(
+            &inst.mesh,
+            Primitive::Custom(name) if frame.lightmap_uvs.contains_key(name.as_str())
+        );
+    InstanceGpu {
+        model: inst.model_matrix().to_cols_array_2d(),
+        normal_mat: inst.normal_matrix().to_cols_array_2d(),
+        albedo: inst.material.albedo,
+        uv_transform: [
+            inst.material.uv_scale[0],
+            inst.material.uv_scale[1],
+            inst.material.uv_offset[0],
+            inst.material.uv_offset[1],
+        ],
+        pbr: [
+            inst.material.metallic,
+            inst.material.roughness,
+            inst.material.checker_scale,
+            if inst.material.micro_detail_texture.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+        ],
+        emissive: [
+            inst.material.emissive[0],
+            inst.material.emissive[1],
+            inst.material.emissive[2],
+            inst.material.reflection_strength,
+        ],
+        pbr_ext: [
+            inst.material.normal_scale,
+            inst.material.alpha_cutoff.unwrap_or(-1.0),
+            if inst.material.normal_texture.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+            if inst.material.has_uv_texture() || surface_shader.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+        ],
+        surface_sss: [
+            inst.material.sss_strength,
+            inst.material.sss_curvature,
+            inst.material.micro_detail_scale,
+            inst.material.micro_detail_strength,
+        ],
+        surface_fuzz: [
+            inst.material.fuzz_color[0],
+            inst.material.fuzz_color[1],
+            inst.material.fuzz_color[2],
+            inst.material.fuzz_strength,
+        ],
+        contact_shading: [
+            inst.material.contact_shading.blanch_intensity,
+            inst.material.contact_shading.shear_norm,
+            inst.material.contact_shading.crease_darkening,
+            inst.material.contact_shading.motion_fold_slope,
+        ],
+        contact_shading_ext: [
+            inst.material.contact_shading.contact_ao_weight,
+            inst.material.contact_shading.tension_norm,
+            inst.material.contact_shading.subcutaneous_contrast,
+            inst.material.contact_shading.fold_frequency,
+        ],
+        billboard: match inst.mesh {
+            Primitive::Billboard { half_extents: h } => [
+                1.0,
+                h.x * inst.scale.x.abs(),
+                h.y * inst.scale.y.abs(),
+                translucent_flag,
+            ],
+            _ => [0.0, 0.0, 0.0, translucent_flag],
+        },
+        surface_params: inst.material.surface_params,
+        lightmap_uv_transform: [
+            inst.material.lightmap_uv_scale[0],
+            inst.material.lightmap_uv_scale[1],
+            inst.material.lightmap_uv_offset[0],
+            inst.material.lightmap_uv_offset[1],
+        ],
+        lightmap_params: [
+            lightmap_intensity,
+            if has_lightmap_uv1 { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ],
+        diffuse_irradiance_r: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.r),
+        diffuse_irradiance_g: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.g),
+        diffuse_irradiance_b: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.b),
+    }
+}
+
 pub(super) fn build_frame_uniforms(
     frame: &Frame,
     camera: &Camera,
@@ -493,6 +607,31 @@ pub(super) fn build_frame_uniforms(
             ],
         ),
         _ => ([[0.0; 4]; 4], [0.0; 4]),
+    };
+
+    let (probe_pos_intensity, probe_box_min_flags, probe_box_max_mips) = match frame
+        .reflection_probe
+        .as_ref()
+        .filter(|p| p.intensity > 0.0)
+    {
+        Some(probe) => {
+            let max_mip = probe.data.mip_levels().saturating_sub(1) as f32;
+            let pos = [
+                probe.position.x,
+                probe.position.y,
+                probe.position.z,
+                probe.intensity,
+            ];
+            let (bmin, bmax) = match probe.box_bounds {
+                Some(b) => (
+                    [b.min.x, b.min.y, b.min.z, 1.0],
+                    [b.max.x, b.max.y, b.max.z, max_mip],
+                ),
+                None => ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, max_mip]),
+            };
+            (pos, bmin, bmax)
+        }
+        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
     };
 
     FrameUniformsGpu {
@@ -559,6 +698,9 @@ pub(super) fn build_frame_uniforms(
         cascade_light_view_proj,
         cascade_params,
         cascade_atlas: [far_u_offset, u_scale, 1.0 / atlas_w, 1.0 / atlas_h],
+        probe_pos_intensity,
+        probe_box_min_flags,
+        probe_box_max_mips,
     }
 }
 

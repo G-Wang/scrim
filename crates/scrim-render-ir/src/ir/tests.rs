@@ -655,4 +655,333 @@ mod highlight_ir_tests {
         f_off.sun.shadow_cascade = None;
         assert_eq!(f_off.ir_hash().unwrap(), base_hash);
     }
+
+    #[test]
+    fn reflection_probe_f16_octahedral_and_cube_face_roundtrip() {
+        // 1. IEEE-754 f16 encode/decode vectors + non-negative canonicalization.
+        assert_eq!(f32_to_f16_nonneg_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(-0.0), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(-5.0), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(f32::NAN), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(f32::NEG_INFINITY), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(f32::INFINITY), 0x7BFF);
+        assert_eq!(f32_to_f16_nonneg_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_nonneg_bits(6.0), 0x4600);
+        assert_eq!(f32_to_f16_nonneg_bits(65504.0), 0x7BFF);
+        assert_eq!(f32_to_f16_nonneg_bits(1e9), 0x7BFF);
+        assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+        assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_bits_to_f32(0x4600), 6.0);
+        assert_eq!(f16_bits_to_f32(0x7BFF), 65504.0);
+        // Smallest positive f16 subnormal: 2^-24, plus subnormal/normal round-to-even & carry boundaries.
+        assert_eq!(f16_bits_to_f32(0x0001), 5.960_464_5e-8);
+        assert!(f16_bits_to_f32(0x7C00).is_infinite());
+        assert!(f16_bits_to_f32(0x7E00).is_nan());
+        // Extreme underflow & f32 subnormal flush to +0.0.
+        let pow2 = |exp: i32| f32::from_bits(((127 + exp) as u32) << 23);
+        assert_eq!(f32_to_f16_nonneg_bits(f32::MIN_POSITIVE * 0.5), 0x0000);
+        assert_eq!(f32_to_f16_nonneg_bits(pow2(-30)), 0x0000);
+        // Subnormal half-way tie-to-even: 2^-25 -> 0 (even), just above 2^-25 -> 0x0001.
+        let half_sub = pow2(-25);
+        assert_eq!(f32_to_f16_nonneg_bits(half_sub), 0x0000);
+        assert_eq!(
+            f32_to_f16_nonneg_bits(f32::from_bits(half_sub.to_bits() + 1)),
+            0x0001
+        );
+        // Subnormal ties: 1.5 * 2^-24 -> 0x0002 (odd rounds up), 2.5 * 2^-24 -> 0x0002 (even stays).
+        assert_eq!(f32_to_f16_nonneg_bits(3.0 * half_sub), 0x0002);
+        assert_eq!(f32_to_f16_nonneg_bits(5.0 * half_sub), 0x0002);
+        // Subnormal carry into smallest normal (0x03FF + 0.5 ULP -> 0x0400 = 2^-14).
+        assert_eq!(f32_to_f16_nonneg_bits(2047.0 * half_sub), 0x0400);
+        assert_eq!(f16_bits_to_f32(0x0400), pow2(-14));
+        // Normal round-to-nearest-even & exponent carry (1.0 + 1023.5/1024 -> 2.0 = 0x4000).
+        let half_ulp_one = pow2(-11);
+        assert_eq!(f32_to_f16_nonneg_bits(1.0 + half_ulp_one), 0x3C00);
+        assert_eq!(f32_to_f16_nonneg_bits(1.0 + 3.0 * half_ulp_one), 0x3C02);
+        assert_eq!(f32_to_f16_nonneg_bits(2.0 - half_ulp_one), 0x4000);
+        // Max finite f16 saturation boundary (65504 -> 0x7BFF; 65519.996 and 65520.0 saturate cleanly).
+        assert_eq!(f32_to_f16_nonneg_bits(65519.996), 0x7BFF);
+        assert_eq!(f32_to_f16_nonneg_bits(65520.0), 0x7BFF);
+
+        // 2. +Y-up octahedral encode/decode round-trip on axes, diagonals, and degenerates.
+        for raw in [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(-0.3, -0.8, 0.5),
+            Vec3::new(0.7, -0.1, -0.7),
+        ] {
+            let d = raw.normalize();
+            let uv = octahedral_encode(d);
+            assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]));
+            let back = octahedral_decode(uv);
+            assert!(
+                d.dot(back) > 0.999_99,
+                "octahedral round-trip failed for {d:?} -> {uv:?} -> {back:?}"
+            );
+        }
+        assert_eq!(octahedral_encode(Vec3::ZERO), [0.5, 0.5]);
+        assert_eq!(octahedral_encode(Vec3::splat(f32::NAN)), [0.5, 0.5]);
+        assert_eq!(octahedral_decode([f32::NAN, f32::INFINITY]), Vec3::Y);
+
+        // 3. Seamless octahedral border wrap across all 4 edges & all 4 -Y corners.
+        let n = 16u32;
+        let last = (n - 1) as i32;
+        assert_eq!(octahedral_wrap_texel(-1, -1, n), (n - 1, n - 1));
+        assert_eq!(octahedral_wrap_texel(n as i32, n as i32, n), (0, 0));
+        assert_eq!(octahedral_wrap_texel(-1, n as i32, n), (n - 1, 0));
+        assert_eq!(octahedral_wrap_texel(n as i32, -1, n), (0, n - 1));
+        for k in 0..n as i32 {
+            let edge_cases = [
+                ("left", (0, k), (-1, k)),
+                ("right", (last, k), (n as i32, k)),
+                ("top", (k, 0), (k, -1)),
+                ("bottom", (k, last), (k, n as i32)),
+            ];
+            for (edge, (ix, iy), (ox, oy)) in edge_cases {
+                let uv_in = [
+                    ((ix as f32) + 0.5) / (n as f32),
+                    ((iy as f32) + 0.5) / (n as f32),
+                ];
+                let (wx, wy) = octahedral_wrap_texel(ox, oy, n);
+                assert!(wx < n && wy < n, "{edge} wrap out of bounds: ({wx}, {wy})");
+                let uv_wrap = [
+                    ((wx as f32) + 0.5) / (n as f32),
+                    ((wy as f32) + 0.5) / (n as f32),
+                ];
+                let d_in = octahedral_decode(uv_in);
+                let d_wrap = octahedral_decode(uv_wrap);
+                assert!(
+                    d_in.dot(d_wrap) > 0.9,
+                    "{edge}-edge wrap seam at k={k}: {d_in:?} vs {d_wrap:?}"
+                );
+            }
+        }
+
+        // 4. Shared 6-face basis orthonormality + un-mirrored off-center cube-face impulse lookup.
+        for &(fwd, right_s, up_u) in &CUBE_FACE_BASES {
+            assert!((fwd.cross(up_u) - right_s).length() < 1e-6);
+            assert!((right_s.cross(fwd) - up_u).length() < 1e-6);
+            assert!((up_u.cross(right_s) - fwd).length() < 1e-6);
+        }
+        let cams = cube_face_cameras(Vec3::new(1.0, 2.0, -3.0), 0.05, 50.0).unwrap();
+        assert_eq!(cams.len(), 6);
+        // Place an off-center impulse at (ndc_x = +0.5, ndc_y = +0.25) on each cube face and
+        // confirm `from_cube_faces_linear` maps it to the exact world direction `fwd + 0.5*s + 0.25*u`.
+        let face_dim = 32u32;
+        for (face_idx, &(fwd, right_s, up_u)) in CUBE_FACE_BASES.iter().enumerate() {
+            let mut faces = vec![vec![[0.0f32; 3]; (face_dim * face_dim) as usize]; 6];
+            // Paint a small 5x5 patch around ndc_x = +0.5 (u = 0.75), ndc_y = +0.25 (v = 0.375).
+            let cx = (0.75 * face_dim as f32) as i32;
+            let cy = (0.375 * face_dim as f32) as i32;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let px = (cx + dx).clamp(0, face_dim as i32 - 1) as usize;
+                    let py = (cy + dy).clamp(0, face_dim as i32 - 1) as usize;
+                    faces[face_idx][py * face_dim as usize + px] = [5.0, 2.0, 0.5];
+                }
+            }
+            let refs: [&[[f32; 3]]; 6] = [
+                &faces[0], &faces[1], &faces[2], &faces[3], &faces[4], &faces[5],
+            ];
+            let probe = ReflectionProbeData::from_cube_faces_linear(face_dim, &refs, 64, 1)
+                .expect("cube face probe");
+            let expected_dir = (fwd + right_s * 0.5 + up_u * 0.25).normalize();
+            let hit = probe.sample_linear(expected_dir, 0.04);
+            let mirrored =
+                probe.sample_linear((fwd - right_s * 0.5 + up_u * 0.25).normalize(), 0.04);
+            assert!(
+                hit[0] > 3.0 && mirrored[0] < 0.1,
+                "cube face {face_idx} axis mismatch: hit={hit:?}, mirrored={mirrored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reflection_probe_ggx_prefilter_energy_validation_serde_and_gated_hash() {
+        // 1. Constant linear HDR environment conserves energy across all GGX mip levels.
+        let uniform = ReflectionProbeData::from_linear_env_fn(32, 4, |_| [2.5, 1.25, 0.5])
+            .expect("uniform probe");
+        for &r in &[0.04_f32, 0.35, 0.7, 1.0] {
+            let s = uniform.sample_linear(Vec3::new(0.4, -0.7, 0.5).normalize(), r);
+            assert!(
+                (s[0] - 2.5).abs() < 0.02
+                    && (s[1] - 1.25).abs() < 0.02
+                    && (s[2] - 0.5).abs() < 0.02,
+                "uniform env energy drift at r={r}: {s:?}"
+            );
+        }
+
+        // 2. Sharp HDR lobe on +X softens at center and spreads to 25-degree off-axis as roughness rises.
+        let lobe = ReflectionProbeData::from_linear_env_fn(32, 4, |d| {
+            if d.x > 0.96 {
+                [8.0, 0.5, 0.1]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        })
+        .expect("lobe probe");
+        let peak_sharp = lobe.sample_linear(Vec3::X, 0.04)[0];
+        let peak_mid = lobe.sample_linear(Vec3::X, 0.5)[0];
+        let peak_rough = lobe.sample_linear(Vec3::X, 1.0)[0];
+        assert!(
+            peak_sharp > peak_mid && peak_mid > peak_rough && peak_rough > 0.05,
+            "GGX prefilter peak must soften monotonically: {peak_sharp} -> {peak_mid} -> {peak_rough}"
+        );
+        let off_dir = Vec3::new(0.90, 0.435, 0.0).normalize();
+        assert!(
+            lobe.sample_linear(off_dir, 0.7)[0] > lobe.sample_linear(off_dir, 0.04)[0] + 0.05,
+            "GGX prefilter must spread energy into off-axis lobe"
+        );
+
+        // 3. Raw Rgba16Float validation: -0.0 canonicalizes; NaN, Inf, negative, bad dims rejected.
+        let raw_pos = vec![0u8; 16 * 16 * 8];
+        let mut raw_neg0 = raw_pos.clone();
+        raw_neg0[0] = 0x00;
+        raw_neg0[1] = 0x80; // -0.0 in LE f16
+        let p_pos = ReflectionProbeData::from_rgba16f_mips(16, 1, raw_pos.clone()).unwrap();
+        let p_neg0 = ReflectionProbeData::from_rgba16f_mips(16, 1, raw_neg0).unwrap();
+        assert_eq!(p_pos, p_neg0);
+        assert_eq!(p_pos.content_hash(), p_neg0.content_hash());
+
+        for (label, bad_bits) in [
+            ("NaN", 0x7E00_u16),
+            ("+Inf", 0x7C00_u16),
+            ("-Inf", 0xFC00_u16),
+            ("-1.0", 0xBC00_u16),
+        ] {
+            let mut bad = raw_pos.clone();
+            let le = bad_bits.to_le_bytes();
+            bad[0] = le[0];
+            bad[1] = le[1];
+            let err = ReflectionProbeData::from_rgba16f_mips(16, 1, bad).unwrap_err();
+            assert_eq!(err.code, "E-RENDER", "{label} must return E-RENDER");
+        }
+        assert!(ReflectionProbeData::from_rgba16f_mips(24, 1, vec![0; 24 * 24 * 8]).is_err());
+        assert!(ReflectionProbeData::from_rgba16f_mips(8, 1, vec![0; 8 * 8 * 8]).is_err());
+        assert!(ReflectionProbeData::from_rgba16f_mips(16, 4, vec![0; 3000]).is_err()); // min mip 2 < 4
+        assert!(ReflectionProbeData::from_rgba16f_mips(16, 1, vec![0; 16 * 16 * 8 - 8]).is_err());
+
+        // 4. ReflectionProbeConfig & ReflectionProbeBakeSpec validation, bounds & unknown fields.
+        let room = Aabb {
+            min: Vec3::new(-4.0, 0.0, -4.0),
+            max: Vec3::new(4.0, 3.0, 4.0),
+        };
+        let valid_cfg = ReflectionProbeConfig::new(Vec3::new(0.0, 1.0, 0.0), uniform.clone())
+            .with_box_bounds(room)
+            .with_intensity(1.5);
+        valid_cfg.validate().unwrap();
+        // Invalid intensity, position outside box, degenerate box, non-finite pos.
+        assert!(valid_cfg.clone().with_intensity(-0.01).validate().is_err());
+        assert!(
+            valid_cfg
+                .clone()
+                .with_intensity(MAX_REFLECTION_PROBE_INTENSITY + 0.1)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ReflectionProbeConfig::new(Vec3::new(5.0, 1.0, 0.0), uniform.clone())
+                .with_box_bounds(room)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ReflectionProbeConfig::new(Vec3::ZERO, uniform.clone())
+                .with_box_bounds(Aabb {
+                    min: Vec3::ZERO,
+                    max: Vec3::ZERO,
+                })
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ReflectionProbeBakeSpec::new(Vec3::ZERO)
+                .with_face_size(8)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ReflectionProbeBakeSpec::new(Vec3::ZERO)
+                .with_clip(1.0, 1.0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ReflectionProbeBakeSpec::new(Vec3::ZERO)
+                .with_exclude_ids(vec![1u64; MAX_INSTANCES + 1])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ReflectionProbeBakeSpec>(
+                r#"{"position":[0,0,0],"near":0.1,"far":10.0,"face_size":64,"probe_size":64,"mip_levels":5,"extra":1}"#
+            )
+            .is_err()
+        );
+        // Bounded deserializers must fail eagerly when payloads exceed engine caps.
+        let mut oversized_ids = String::with_capacity((MAX_INSTANCES + 1) * 2 + 128);
+        oversized_ids.push_str(
+            r#"{"position":[0,0,0],"near":0.1,"far":10.0,"face_size":64,"probe_size":64,"mip_levels":5,"exclude_ids":["#,
+        );
+        for i in 0..=MAX_INSTANCES {
+            if i > 0 {
+                oversized_ids.push(',');
+            }
+            oversized_ids.push('0');
+        }
+        oversized_ids.push_str("]}");
+        let ids_err = serde_json::from_str::<ReflectionProbeBakeSpec>(&oversized_ids)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ids_err.contains("MAX_INSTANCES"),
+            "expected MAX_INSTANCES bound error, got: {ids_err}"
+        );
+        let mut oversized_bytes = String::with_capacity((MAX_REFLECTION_PROBE_BYTES + 1) * 2 + 64);
+        oversized_bytes.push_str(r#"{"base_size":16,"mip_levels":1,"rgba16f":["#);
+        for i in 0..=MAX_REFLECTION_PROBE_BYTES {
+            if i > 0 {
+                oversized_bytes.push(',');
+            }
+            oversized_bytes.push('0');
+        }
+        oversized_bytes.push_str("]}");
+        let bytes_err = serde_json::from_str::<ReflectionProbeData>(&oversized_bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bytes_err.contains("MAX_REFLECTION_PROBE_BYTES") || bytes_err.contains("exceed"),
+            "expected MAX_REFLECTION_PROBE_BYTES bound error, got: {bytes_err}"
+        );
+
+        // 5. Gated ir_hash, serde round-trip, and conditional to_inspect_json.
+        let base = Frame::default();
+        let base_hash = base.ir_hash().unwrap();
+        let base_inspect = base.to_inspect_json(640, 360).unwrap();
+        assert!(base_inspect.get("reflection_probe").is_none());
+
+        let mut probed = base.clone();
+        probed.reflection_probe = Some(valid_cfg.clone());
+        let probed_hash = probed.ir_hash().unwrap();
+        assert_ne!(probed_hash, base_hash);
+
+        let rt: Frame = serde_json::from_str(&serde_json::to_string(&probed).unwrap()).unwrap();
+        assert_eq!(rt.ir_hash().unwrap(), probed_hash);
+
+        let inspect = probed.to_inspect_json(640, 360).unwrap();
+        assert_eq!(inspect["reflection_probe"]["base_size"], json!(32));
+        assert_eq!(inspect["reflection_probe"]["mip_levels"], json!(4));
+        assert_eq!(inspect["reflection_probe"]["intensity"], json!(1.5));
+
+        let mut cleared = probed.clone();
+        cleared.reflection_probe = None;
+        assert_eq!(cleared.ir_hash().unwrap(), base_hash);
+    }
 }

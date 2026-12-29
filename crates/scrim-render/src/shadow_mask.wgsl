@@ -26,6 +26,9 @@ struct FrameUniforms {
     cascade_light_view_proj: mat4x4<f32>,
     cascade_params: vec4<f32>,
     cascade_atlas: vec4<f32>,
+    probe_pos_intensity: vec4<f32>,
+    probe_box_min_flags: vec4<f32>,
+    probe_box_max_mips: vec4<f32>,
 }
 
 struct InstanceGpu {

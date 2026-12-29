@@ -26,6 +26,9 @@ struct FrameUniforms {
     cascade_light_view_proj: mat4x4<f32>, // Split 0 near-cascade light view-proj (zero when inactive)
     cascade_params: vec4<f32>, // x = near_split_end_m (0 = disabled), y = blend_start_m, z = near_normal_bias, w = near_depth_bias
     cascade_atlas: vec4<f32>,  // x = far_u_offset (0 or 0.5), y = u_scale (1 or 0.5), z = 1 / atlas_w, w = 1 / atlas_h
+    probe_pos_intensity: vec4<f32>, // xyz = probe world pos, w = intensity (0 = disabled)
+    probe_box_min_flags: vec4<f32>, // xyz = box min, w = 1.0 if box projection enabled else 0.0
+    probe_box_max_mips: vec4<f32>,  // xyz = box max, w = max mip index (mip_levels - 1)
 }
 
 struct InstanceGpu {
@@ -102,6 +105,9 @@ var ltc_lut_tex: texture_2d<f32>;
 
 @group(1) @binding(7)
 var<uniform> area_lights: AreaLightUniforms;
+
+@group(1) @binding(8)
+var reflection_probe_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var base_color_tex: texture_2d<f32>;
@@ -813,6 +819,122 @@ fn sample_planar_reflection(uv: vec2<f32>, roughness: f32) -> vec3<f32> {
     return mix(c0, c1, t);
 }
 
+// ---------- Opt-in Stateless Baked 2D Octahedral Reflection Probe (Issue #146) ----------
+
+// +Y-up octahedral projection (Cigolle et al., JCGT 2014) matching `octahedral_encode` in Rust.
+fn oct_encode(dir: vec3<f32>) -> vec2<f32> {
+    let l1 = abs(dir.x) + abs(dir.y) + abs(dir.z);
+    if !(l1 > 1e-12) || (bitcast<u32>(l1) & 0x7F800000u) == 0x7F800000u {
+        return vec2<f32>(0.5, 0.5);
+    }
+    var ox = dir.x / l1;
+    var oz = dir.z / l1;
+    if dir.y < 0.0 {
+        let sx = select(-1.0, 1.0, ox >= 0.0);
+        let sz = select(-1.0, 1.0, oz >= 0.0);
+        let nx = (1.0 - abs(oz)) * sx;
+        let nz = (1.0 - abs(ox)) * sz;
+        ox = nx;
+        oz = nz;
+    }
+    return clamp(vec2<f32>(ox, oz) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Seamless octahedral border wrap across all four edges and all four -Y-pole corners.
+fn oct_wrap_texel(coord: vec2<i32>, size: i32) -> vec2<i32> {
+    let last = max(size - 1, 0);
+    var c = coord;
+    if c.x < 0 {
+        c.x = 0;
+        c.y = last - c.y;
+    } else if c.x > last {
+        c.x = last;
+        c.y = last - c.y;
+    }
+    if c.y < 0 {
+        c.y = 0;
+        c.x = last - c.x;
+    } else if c.y > last {
+        c.y = last;
+        c.x = last - c.x;
+    }
+    return clamp(c, vec2<i32>(0), vec2<i32>(last));
+}
+
+// Lagarde (2012) parallax-corrected box projection inside `box_bounds` with graceful
+// fallback to unprojected `refl_dir` for fragments outside the box or on degenerate hits.
+fn box_project_probe_dir(world_pos: vec3<f32>, refl_dir: vec3<f32>) -> vec3<f32> {
+    if frame.probe_box_min_flags.w < 0.5 {
+        return refl_dir;
+    }
+    let bmin = frame.probe_box_min_flags.xyz;
+    let bmax = frame.probe_box_max_mips.xyz;
+    let eps = vec3<f32>(1e-3);
+    if any(world_pos < bmin - eps) || any(world_pos > bmax + eps) {
+        return refl_dir;
+    }
+    var tx = 1e30;
+    if abs(refl_dir.x) > 1e-6 {
+        tx = max((bmin.x - world_pos.x) / refl_dir.x, (bmax.x - world_pos.x) / refl_dir.x);
+    }
+    var ty = 1e30;
+    if abs(refl_dir.y) > 1e-6 {
+        ty = max((bmin.y - world_pos.y) / refl_dir.y, (bmax.y - world_pos.y) / refl_dir.y);
+    }
+    var tz = 1e30;
+    if abs(refl_dir.z) > 1e-6 {
+        tz = max((bmin.z - world_pos.z) / refl_dir.z, (bmax.z - world_pos.z) / refl_dir.z);
+    }
+    let t_hit = min(tx, min(ty, tz));
+    if !(t_hit > 0.0) || t_hit >= 1e29 || (bitcast<u32>(t_hit) & 0x7F800000u) == 0x7F800000u {
+        return refl_dir;
+    }
+    let hit_pos = world_pos + refl_dir * t_hit;
+    let corr = hit_pos - frame.probe_pos_intensity.xyz;
+    let corr_len_sq = dot(corr, corr);
+    if !(corr_len_sq > 1e-12) || (bitcast<u32>(corr_len_sq) & 0x7F800000u) == 0x7F800000u {
+        return refl_dir;
+    }
+    return corr * inverseSqrt(corr_len_sq);
+}
+
+fn sample_reflection_probe_mip(uv: vec2<f32>, mip: i32) -> vec3<f32> {
+    let dims = textureDimensions(reflection_probe_tex, mip);
+    let size = i32(dims.x);
+    let fcoord = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims) - vec2<f32>(0.5);
+    let c0 = vec2<i32>(floor(fcoord));
+    let frac = clamp(fcoord - vec2<f32>(c0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let p00 = oct_wrap_texel(c0, size);
+    let p10 = oct_wrap_texel(c0 + vec2<i32>(1, 0), size);
+    let p01 = oct_wrap_texel(c0 + vec2<i32>(0, 1), size);
+    let p11 = oct_wrap_texel(c0 + vec2<i32>(1, 1), size);
+    let s00 = textureLoad(reflection_probe_tex, p00, mip).rgb;
+    let s10 = textureLoad(reflection_probe_tex, p10, mip).rgb;
+    let s01 = textureLoad(reflection_probe_tex, p01, mip).rgb;
+    let s11 = textureLoad(reflection_probe_tex, p11, mip).rgb;
+    return mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+}
+
+fn sample_reflection_probe(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let uv = oct_encode(dir);
+    let levels = textureNumLevels(reflection_probe_tex);
+    if levels <= 1u {
+        return sample_reflection_probe_mip(uv, 0);
+    }
+    let tex_max_mip = i32(levels - 1u);
+    let max_mip = clamp(i32(frame.probe_box_max_mips.w + 0.5), 0, tex_max_mip);
+    let r_norm = clamp((roughness - 0.04) / 0.96, 0.0, 1.0);
+    let lod = r_norm * f32(max_mip);
+    let mip0 = clamp(i32(floor(lod)), 0, max_mip);
+    let t = clamp(lod - f32(mip0), 0.0, 1.0);
+    let c0 = sample_reflection_probe_mip(uv, mip0);
+    if t <= 1e-4 || mip0 >= max_mip {
+        return c0;
+    }
+    let c1 = sample_reflection_probe_mip(uv, mip0 + 1);
+    return mix(c0, c1, t);
+}
+
 // ---------- Opt-in Unrolled Horizon-Clipped LTC Rectangular Area Lights (Issue #114) ----------
 
 // Branchless orthonormal tangent vector perpendicular to unit normal `n` (Duff et al., JCGT 2017).
@@ -1496,6 +1618,12 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let env_len = length(env_raw);
     let env_dir = select(n, env_raw / max(env_len, 1e-6), env_len > 1e-6);
     let env_sky = eval_sky_radiance(env_dir);
+    var spec_env_rgb = env_sky * frame.sky_top.w;
+    if frame.probe_pos_intensity.w > 0.0 {
+        let probe_dir = box_project_probe_dir(in.world_pos, refl_dir);
+        let probe_rgb = sanitize_hdr(sample_reflection_probe(probe_dir, roughness));
+        spec_env_rgb = probe_rgb * frame.probe_pos_intensity.w;
+    }
     let smoothness = 1.0 - roughness;
     let smoothness2 = smoothness * smoothness;
 
@@ -1514,7 +1642,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         * shadow
         * sun_facing
         * frame.sky_top.w;
-    let specular_ibl = env_sky * spec_env_fresnel * frame.sky_top.w
+    let specular_ibl = spec_env_rgb * spec_env_fresnel
         + sun_ibl * spec_env_fresnel * smoothness2;
     var ambient = total_diffuse_ibl + specular_ibl;
 
@@ -1543,7 +1671,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
             let refl_f = max(spec_env_fresnel, vec3<f32>(base_refl)) * refl_strength * smoothness;
             let kd_planar = clamp(vec3<f32>(1.0) - refl_f, vec3<f32>(0.0), vec3<f32>(1.0));
             ambient = total_diffuse_ibl * kd_planar
-                + env_sky * spec_env_fresnel * frame.sky_top.w * kd_planar
+                + spec_env_rgb * spec_env_fresnel * kd_planar
                 + sun_ibl * spec_env_fresnel * smoothness2
                 + planar_rgb * refl_tint * refl_f;
         }

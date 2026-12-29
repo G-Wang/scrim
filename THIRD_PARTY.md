@@ -232,6 +232,19 @@ a PR is merged.
   > ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
   > DAMAGE.
 
+- **Octahedral Environment Mapping, GGX Filtered Importance Sampling Prefilter & Box-Projected Parallax Correction** (`crates/scrim-render-ir/src/ir/reflection_probe.rs`, `crates/scrim-render/src/shader.wgsl`):
+  Clean-room deterministic Rust and WGSL implementations from published graphics equations:
+  `+Y`-up octahedral unit-vector encoding/decoding and border wrapping from Z. H. Cigolle,
+  S. Donow, D. Evangelakos, M. Mara, M. McGuire, and Q. Meyer, "A Survey of Efficient
+  Representations for Independent Unit Vectors" (*Journal of Computer Graphics Techniques*,
+  Vol. 3, No. 2, 2014); isotropic split-sum GGX environment prefiltering with Hammersley
+  filtered importance sampling from B. Karis, "Real Shading in Unreal Engine 4" (*ACM SIGGRAPH
+  Courses*, 2013) and J. Křivánek & M. Colbert, "Real-time Shading with Filtered Importance
+  Sampling" (*Eurographics Symposium on Rendering*, 2008); and AABB parallax-corrected
+  cubemap reflection ray intersection from S. Lagarde, "Image-Based Lighting Approaches and
+  Parallax-Corrected Cubemap" (*ACM SIGGRAPH Talks*, 2012). Zero third-party code or probe
+  assets were copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):

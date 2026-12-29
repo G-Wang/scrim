@@ -541,6 +541,23 @@ impl Frame {
                 }
             }
         }
+
+        // Gated Issue #146 stateless baked octahedral reflection probe block (O(1); preserves all 37 prior golden digests when None).
+        if let Some(probe) = &self.reflection_probe {
+            h.write_str("scrim-render-ir-reflection-probe-v1");
+            hash_vec3(&mut h, probe.position);
+            h.write_bool(probe.box_bounds.is_some());
+            if let Some(bounds) = probe.box_bounds {
+                hash_vec3(&mut h, bounds.min);
+                hash_vec3(&mut h, bounds.max);
+            }
+            h.write_f32(probe.intensity);
+            h.write_u32(probe.data.base_size());
+            h.write_u32(probe.data.mip_levels());
+            for word in probe.data.content_hash() {
+                h.write_u64(word);
+            }
+        }
         format!("{:016x}", h.finish())
     }
 }

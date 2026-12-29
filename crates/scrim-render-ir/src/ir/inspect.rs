@@ -195,6 +195,18 @@ impl Frame {
         if let Some(cue) = &self.occluded_highlight {
             report["occluded_highlight"] = json!(cue);
         }
+        if let Some(probe) = &self.reflection_probe {
+            let hash = probe.data.content_hash();
+            report["reflection_probe"] = json!({
+                "position": probe.position.to_array(),
+                "box_bounds": probe.box_bounds,
+                "intensity": probe.intensity,
+                "base_size": probe.data.base_size(),
+                "mip_levels": probe.data.mip_levels(),
+                "byte_size": probe.data.byte_size(),
+                "content_hash": format!("{:016x}{:016x}", hash[0], hash[1]),
+            });
+        }
         report
     }
 }
