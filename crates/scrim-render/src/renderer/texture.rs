@@ -209,6 +209,9 @@ impl TextureCache {
         {
             used_keys.insert(filter_key);
         }
+        if let Some((field_key, _)) = resolve_surface_field(frame) {
+            used_keys.insert(field_key);
+        }
         for inst in instances {
             let tuple = material_key(&inst.material);
             if tuple != [None; 6] {
@@ -340,6 +343,10 @@ impl TextureCache {
         &self.white_srgb
     }
 
+    pub(super) fn black_linear_view(&self) -> &wgpu::TextureView {
+        &self.black_linear
+    }
+
     pub(super) fn view_and_id(&self, key: Option<u64>) -> (&wgpu::TextureView, Option<u64>) {
         if let Some(k) = key
             && let Some(img) = self.images.get(&k)
@@ -347,6 +354,19 @@ impl TextureCache {
             (&img.view, Some(img.upload_id))
         } else {
             (&self.white_srgb, None)
+        }
+    }
+
+    pub(super) fn view_and_id_or_black(
+        &self,
+        key: Option<u64>,
+    ) -> (&wgpu::TextureView, Option<u64>) {
+        if let Some(k) = key
+            && let Some(img) = self.images.get(&k)
+        {
+            (&img.view, Some(img.upload_id))
+        } else {
+            (&self.black_linear, None)
         }
     }
 

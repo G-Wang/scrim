@@ -203,6 +203,10 @@ pub struct FrameRenderingTelemetry {
     /// or `None` when inactive by default or active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sun_light_filter_fallback_reason: Option<String>,
+    /// `true` when an opt-in world-space linear simulation field (`Frame::surface_field`)
+    /// is active and exposed to `eval_surface` hooks via `SurfaceInput.field`.
+    #[serde(default)]
+    pub surface_field_active: bool,
 }
 
 /// Per-split directional shadow projection diagnostics for a single rendered view.
@@ -666,5 +670,6 @@ pub(super) fn compute_frame_rendering_telemetry(
         refraction_fallback_reason,
         sun_light_filter_active,
         sun_light_filter_fallback_reason,
+        surface_field_active: super::resolve_surface_field(frame).is_some(),
     }
 }

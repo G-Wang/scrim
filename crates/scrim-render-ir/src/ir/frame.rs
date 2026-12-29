@@ -15,7 +15,7 @@ use super::{
     MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_TEXTURES,
     MAX_UV_MAGNITUDE, OccludedHighlightConfig, PlanarReflectionConfig, PointLight, PostFxConfig,
     PreparedMesh, Primitive, ReflectionProbeConfig, SkinInfluenceData, SkinPaletteData,
-    TextureColorSpace, TextureData, render_err,
+    SurfaceFieldConfig, TextureColorSpace, TextureData, render_err,
 };
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
@@ -108,6 +108,10 @@ pub struct Frame {
     /// with optional box-projected parallax correction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_probe: Option<ReflectionProbeConfig>,
+    /// Opt-in world-space linear RGBA simulation field projected into
+    /// `SurfaceInput.field` for all `eval_surface` hooks independently of per-mesh UVs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_field: Option<SurfaceFieldConfig>,
 }
 
 fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
@@ -167,6 +171,7 @@ impl Default for Frame {
             area_lights: Vec::new(),
             surface_shaders: BTreeMap::new(),
             reflection_probe: None,
+            surface_field: None,
         }
     }
 }
@@ -563,6 +568,7 @@ impl Frame {
             area_lights,
             surface_shaders,
             reflection_probe,
+            surface_field,
         } = self;
         *tick = 0;
         *elapsed_s = 0.0;
@@ -584,6 +590,7 @@ impl Frame {
         area_lights.clear();
         surface_shaders.clear();
         *reflection_probe = None;
+        *surface_field = None;
     }
 
     /// Looks up a custom mesh by key in either [`Frame::custom_meshes`] or [`Frame::prepared_meshes`].
@@ -633,6 +640,9 @@ impl Frame {
         }
         if let Some(probe) = &self.reflection_probe {
             probe.validate()?;
+        }
+        if let Some(field) = self.surface_field {
+            field.validate()?;
         }
         if self.local_fog_volumes.len() > MAX_LOCAL_FOG_VOLUMES {
             return Err(render_err(format!(
@@ -816,6 +826,30 @@ impl Frame {
                 ))
             })?;
             if used.insert(filter.texture) {
+                bytes += tex.byte_size();
+                if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                    return Err(render_err(format!(
+                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
+                        used.len()
+                    )));
+                }
+            }
+        }
+        if let Some(field) = self.surface_field {
+            let tex = self.textures.get(&field.texture).ok_or_else(|| {
+                render_err(format!(
+                    "surface_field references missing texture key {}",
+                    field.texture
+                ))
+            })?;
+            if tex.color_space() != TextureColorSpace::Linear {
+                return Err(render_err(format!(
+                    "surface_field texture key {} must use TextureColorSpace::Linear (found {:?}); simulation field channels are linear data",
+                    field.texture,
+                    tex.color_space()
+                )));
+            }
+            if used.insert(field.texture) {
                 bytes += tex.byte_size();
                 if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
                     return Err(render_err(format!(

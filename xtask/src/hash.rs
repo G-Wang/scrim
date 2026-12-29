@@ -617,6 +617,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_sun_light_filter_hash".to_string(),
         case_m8_render_ir_sun_light_filter_hash(),
     );
+    cases.insert(
+        "m8::render_ir_surface_field_hash".to_string(),
+        case_m8_render_ir_surface_field_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -8988,6 +8992,128 @@ fn case_m8_render_ir_sun_light_filter_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_render_ir_surface_field_hash() -> u64 {
+    use scrim_render::{Frame, Instance, Material, Primitive, SurfaceFieldConfig, TextureData};
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-surface-field-v1");
+
+    let mut base = Frame::default();
+    base.instances.push(Instance::new(
+        1,
+        "stone",
+        Primitive::Cube {
+            half_extents: Vec3::new(2.0, 0.1, 2.0),
+        },
+        Vec3::new(0.0, -0.1, 0.0),
+        Material::matte(0.85, 0.85, 0.85, 0.75),
+    ));
+    let h_base = base.ir_hash().unwrap();
+    let inspect_base = base.to_inspect_json(640, 360).unwrap();
+    assert!(inspect_base.get("surface_field").is_none());
+    h.write_str(&h_base);
+
+    let mut framed = base.clone();
+    // Linear RGBA8 field with A = 0 (pure simulation channel, must remain valid & opaque).
+    framed.textures.insert(
+        17,
+        TextureData::from_rgba_linear(
+            2,
+            2,
+            vec![
+                255, 128, 32, 0, // (0,0)
+                192, 96, 64, 0, // (1,0)
+                64, 192, 128, 240, // (0,1)
+                32, 240, 255, 255, // (1,1)
+            ],
+        )
+        .unwrap(),
+    );
+    let field = SurfaceFieldConfig::world_xz(17, [-4.0, -2.0], [4.0, 6.0]);
+    framed.surface_field = Some(field);
+
+    let h_field = framed.ir_hash().unwrap();
+    assert_ne!(h_field, h_base);
+    h.write_str(&h_field);
+
+    // Canonical serde JSON round-trip and -0.0 invariance.
+    let rt: Frame = serde_json::from_str(&serde_json::to_string(&framed).unwrap()).unwrap();
+    assert_eq!(rt.ir_hash().unwrap(), h_field);
+    let mut neg_zero = framed.clone();
+    neg_zero.surface_field = Some(SurfaceFieldConfig::new(
+        17,
+        Vec3::new(-4.0, -0.0, -2.0),
+        Vec3::new(8.0, -0.0, -0.0),
+        Vec3::new(-0.0, -0.0, 8.0),
+    ));
+    assert_eq!(neg_zero.ir_hash().unwrap(), h_field);
+
+    let inspect = framed.to_inspect_json(640, 360).unwrap();
+    assert_eq!(inspect["surface_field"]["texture"].as_u64(), Some(17));
+    h.write_u64(inspect["surface_field"]["texture"].as_u64().unwrap());
+
+    // Shifted and reversed-Z bounds produce distinct hashes.
+    let mut shifted = framed.clone();
+    shifted.surface_field = Some(SurfaceFieldConfig::world_xz(17, [-2.0, -2.0], [6.0, 6.0]));
+    let h_shifted = shifted.ir_hash().unwrap();
+    assert_ne!(h_shifted, h_field);
+    h.write_str(&h_shifted);
+
+    let mut flip_z = framed.clone();
+    flip_z.surface_field = Some(SurfaceFieldConfig::world_xz(17, [-4.0, 6.0], [4.0, -2.0]));
+    let h_flip_z = flip_z.ir_hash().unwrap();
+    assert_ne!(h_flip_z, h_field);
+    h.write_str(&h_flip_z);
+
+    // Srgb texture is rejected cleanly in validation.
+    let mut bad_srgb = framed.clone();
+    bad_srgb.textures.insert(
+        17,
+        TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap(),
+    );
+    assert!(bad_srgb.validate().is_err());
+
+    // Deterministic f64-derived projection rows and CPU queries across world_xz and tilted 3D domains.
+    let proj = field.projection_rows().unwrap();
+    for row in [proj.u_row, proj.v_row] {
+        for v in row {
+            h.write_f32(v);
+        }
+    }
+    for p in [
+        Vec3::new(-4.0, 0.0, -2.0),
+        Vec3::new(0.0, 5.25, 2.0),
+        Vec3::new(4.0, -3.5, 6.0),
+        Vec3::new(-10.0, 0.0, 12.0),
+        Vec3::new(12.0, 0.0, -10.0),
+    ] {
+        let [u, v] = proj.eval_uv(p);
+        h.write_f32(u);
+        h.write_f32(v);
+        let clamped = proj.sample_uv_clamped(p).unwrap();
+        h.write_f32(clamped[0]);
+        h.write_f32(clamped[1]);
+    }
+
+    let tilted = SurfaceFieldConfig::new(
+        17,
+        Vec3::new(1.5, -0.5, 2.0),
+        Vec3::new(3.0, 0.8, 0.5),
+        Vec3::new(0.9, -0.4, 2.5),
+    );
+    let t_proj = tilted.projection_rows().unwrap();
+    for row in [t_proj.u_row, t_proj.v_row] {
+        for v in row {
+            h.write_f32(v);
+        }
+    }
+    let [tu, tv] = t_proj.eval_uv(Vec3::new(2.75, 0.1, 3.8));
+    h.write_f32(tu);
+    h.write_f32(tv);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -9359,7 +9485,11 @@ mod tests {
             report.cases.get("m8::render_ir_sun_light_filter_hash"),
             Some(&0x2418_11fa_3710_c53b)
         );
-        assert_eq!(report.aggregate_hash, 0xf621_f269_5573_ca99);
+        assert_eq!(
+            report.cases.get("m8::render_ir_surface_field_hash"),
+            Some(&0x2f55_fb91_c8ea_2bda)
+        );
+        assert_eq!(report.aggregate_hash, 0x9d8c_1490_3475_82ec);
     }
 
     #[test]

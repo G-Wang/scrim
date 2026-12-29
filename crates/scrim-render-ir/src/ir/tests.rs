@@ -1583,4 +1583,258 @@ mod highlight_ir_tests {
             );
         }
     }
+
+    #[test]
+    fn surface_field_validation_hashing_serde_and_inspect() {
+        let base = Frame::default();
+        let base_hash = base.ir_hash().unwrap();
+        let base_inspect = base.to_inspect_json(64, 64).unwrap();
+        assert!(base_inspect.get("surface_field").is_none());
+        let base_json = serde_json::to_string(&base).unwrap();
+        assert!(!base_json.contains("surface_field"));
+
+        // Linear RGBA8 texture with A = 0 (pure simulation channel, must pass validation).
+        let linear_tex = TextureData::from_rgba_linear(
+            2,
+            2,
+            vec![
+                255, 128, 64, 0, // (0,0)
+                128, 64, 32, 0, // (1,0)
+                64, 32, 16, 0, // (0,1)
+                32, 16, 8, 0, // (1,1)
+            ],
+        )
+        .unwrap();
+        let srgb_tex = TextureData::from_rgba_srgb(1, 1, vec![255, 255, 255, 255]).unwrap();
+
+        let cfg = SurfaceFieldConfig::world_xz(7, [-4.0, -2.0], [4.0, 6.0]);
+        let mut framed = Frame::default();
+        framed.textures.insert(7, linear_tex.clone());
+        framed.surface_field = Some(cfg);
+        framed.validate().unwrap();
+        let hash_a = framed.ir_hash().unwrap();
+        assert_ne!(hash_a, base_hash);
+
+        let inspect = framed.to_inspect_json(64, 64).unwrap();
+        assert_eq!(inspect["surface_field"]["texture"], 7);
+        assert_eq!(inspect["surface_field"]["origin"], json!([-4.0, 0.0, -2.0]));
+        assert_eq!(inspect["surface_field"]["u_axis"], json!([8.0, 0.0, 0.0]));
+        assert_eq!(inspect["surface_field"]["v_axis"], json!([0.0, 0.0, 8.0]));
+
+        // JSON round-trip preserves exact fields & ir_hash, and deny_unknown_fields rejects typos.
+        let encoded = serde_json::to_string(&framed).unwrap();
+        let decoded: Frame = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.surface_field, Some(cfg));
+        assert_eq!(decoded.ir_hash().unwrap(), hash_a);
+        let bad_json =
+            r#"{"texture":7,"origin":[0,0,0],"u_axis":[1,0,0],"v_axis":[0,0,1],"extra":1}"#;
+        assert!(serde_json::from_str::<SurfaceFieldConfig>(bad_json).is_err());
+
+        // Negative zero in origin/axes hashes bit-identically to +0.0.
+        let mut neg_zero = framed.clone();
+        neg_zero.surface_field = Some(SurfaceFieldConfig::new(
+            7,
+            Vec3::new(-4.0, -0.0, -2.0),
+            Vec3::new(8.0, -0.0, -0.0),
+            Vec3::new(-0.0, -0.0, 8.0),
+        ));
+        assert_eq!(neg_zero.ir_hash().unwrap(), hash_a);
+
+        // Changing origin or axis span changes ir_hash.
+        let mut shifted = framed.clone();
+        shifted.surface_field = Some(SurfaceFieldConfig::world_xz(7, [-3.0, -2.0], [5.0, 6.0]));
+        assert_ne!(shifted.ir_hash().unwrap(), hash_a);
+
+        // clear_for_reuse resets surface_field to None.
+        let mut cleared = framed.clone();
+        cleared.clear_for_reuse();
+        assert_eq!(cleared.surface_field, None);
+        assert_eq!(cleared.ir_hash().unwrap(), base_hash);
+
+        // Missing texture key rejected with E-RENDER.
+        let mut missing = Frame::default();
+        missing.textures.insert(9, linear_tex.clone());
+        missing.surface_field = Some(cfg);
+        let err = missing.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("missing texture key 7"));
+
+        // Srgb texture rejected with prescriptive E-RENDER (must be Linear).
+        let mut bad_space = Frame::default();
+        bad_space.textures.insert(7, srgb_tex.clone());
+        bad_space.surface_field = Some(cfg);
+        let err = bad_space.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(
+            err.message.contains("Linear"),
+            "expected Linear error, got: {}",
+            err.message
+        );
+
+        // Degenerate/non-finite/overflowing domains rejected cleanly.
+        let bad_configs = [
+            SurfaceFieldConfig::new(7, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::X, Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Z),
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+            ),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::new(1e-5, 0.0, 0.0), Vec3::Z),
+            SurfaceFieldConfig::new(7, Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, 1e-5)),
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(5e-4, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 5e-4),
+            ), // area = 2.5e-7 < MIN_SURFACE_FIELD_AREA (1e-6)
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 1e-3),
+            ), // sin(angle) ~= 1e-4 < 1e-3
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::new(1e36, 0.0, 0.0),
+                Vec3::new(1e-3, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ), // -row_u.dot(origin) overflows f32
+            SurfaceFieldConfig::new(
+                7,
+                Vec3::ZERO,
+                Vec3::new(1e38, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1e38),
+            ), // 1/1e38 < f32::MIN_POSITIVE subnormalizes on FTZ GPUs
+        ];
+        for bad in bad_configs {
+            let mut f = Frame::default();
+            f.textures.insert(7, linear_tex.clone());
+            f.surface_field = Some(bad);
+            let err = f.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("surface_field"), "{err}");
+            assert!(bad.projection_rows().is_err());
+        }
+        // Valid slightly tilted domain whose normal has a tiny single component must still pass
+        // because row vector norms are O(1) >> f32::MIN_POSITIVE.
+        let tiny_tilt = SurfaceFieldConfig::new(
+            7,
+            Vec3::ZERO,
+            Vec3::new(1.0, 1e-39, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        assert!(tiny_tilt.projection_rows().is_ok());
+
+        // Frame texture budget: counts once toward MAX_FRAME_TEXTURES, no double-count when shared.
+        let mut at_budget = Frame::default();
+        for k in 0..(MAX_FRAME_TEXTURES as u64) {
+            at_budget.textures.insert(k, linear_tex.clone());
+        }
+        at_budget.surface_field = Some(SurfaceFieldConfig::world_xz(0, [-1.0, -1.0], [1.0, 1.0]));
+        for k in 0..(MAX_FRAME_TEXTURES as u64) {
+            at_budget.instances.push(Instance::new(
+                k + 1,
+                format!("m{k}"),
+                Primitive::Cube {
+                    half_extents: Vec3::splat(0.25),
+                },
+                Vec3::new(k as f32, 0.0, 0.0),
+                Material::default().with_normal_texture(k, 1.0),
+            ));
+        }
+        // Key 0 is shared by surface_field and instance 0, so distinct count is MAX_FRAME_TEXTURES.
+        at_budget.validate().unwrap();
+
+        let mut over_budget = at_budget.clone();
+        let extra_key = MAX_FRAME_TEXTURES as u64;
+        over_budget.textures.insert(extra_key, linear_tex);
+        over_budget.surface_field = Some(SurfaceFieldConfig::world_xz(
+            extra_key,
+            [-1.0, -1.0],
+            [1.0, 1.0],
+        ));
+        let err = over_budget.validate().unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert!(err.message.contains("maximum"));
+    }
+
+    #[test]
+    fn surface_field_projection_math_and_reserved_symbols() {
+        // Axis-aligned world XZ grid: [-2, 6] x [-4, 4] (span 8 x 8).
+        let xz = SurfaceFieldConfig::world_xz(1, [-2.0, -4.0], [6.0, 4.0]);
+        let proj = xz.projection_rows().unwrap();
+        let corners = [
+            (Vec3::new(-2.0, 0.0, -4.0), [0.0, 0.0]),
+            (Vec3::new(6.0, 0.0, -4.0), [1.0, 0.0]),
+            (Vec3::new(-2.0, 0.0, 4.0), [0.0, 1.0]),
+            (Vec3::new(6.0, 0.0, 4.0), [1.0, 1.0]),
+            (Vec3::new(2.0, 12.5, 0.0), [0.5, 0.5]),
+            (Vec3::new(2.0, -7.25, 0.0), [0.5, 0.5]),
+        ];
+        for (p, exp) in corners {
+            let uv = proj.eval_uv(p);
+            assert!(
+                (uv[0] - exp[0]).abs() < 1e-6 && (uv[1] - exp[1]).abs() < 1e-6,
+                "p={p:?} uv={uv:?} exp={exp:?}"
+            );
+        }
+        // Out-of-bounds points clamp to [0, 1]^2; non-finite points return None.
+        assert_eq!(
+            proj.sample_uv_clamped(Vec3::new(-10.0, 3.0, 20.0)),
+            Some([0.0, 1.0])
+        );
+        assert_eq!(
+            proj.sample_uv_clamped(Vec3::new(100.0, -5.0, -100.0)),
+            Some([1.0, 0.0])
+        );
+        assert_eq!(proj.sample_uv_clamped(Vec3::new(f32::NAN, 0.0, 0.0)), None);
+
+        // Reversed Z bounds (+Z at v = 0, -Z at v = 1) work cleanly.
+        let flip_z = SurfaceFieldConfig::world_xz(1, [-5.0, 5.0], [5.0, -5.0]);
+        let flip_proj = flip_z.projection_rows().unwrap();
+        assert_eq!(
+            flip_proj.sample_uv_clamped(Vec3::new(-5.0, 0.0, 5.0)),
+            Some([0.0, 0.0])
+        );
+        assert_eq!(
+            flip_proj.sample_uv_clamped(Vec3::new(5.0, 0.0, -5.0)),
+            Some([1.0, 1.0])
+        );
+
+        // Arbitrary 3D tilted and sheared parallelogram: verify orthogonal projection Q(u,v) + h*n == P.
+        let tilted = SurfaceFieldConfig::new(
+            1,
+            Vec3::new(1.5, -0.5, 2.0),
+            Vec3::new(3.0, 0.8, 0.5),
+            Vec3::new(0.9, -0.4, 2.5),
+        );
+        let t_proj = tilted.projection_rows().unwrap();
+        let n_unit = tilted.u_axis.cross(tilted.v_axis).normalize();
+        let p = tilted.origin + tilted.u_axis * 0.35 + tilted.v_axis * 0.72 + n_unit * 4.2;
+        let [u, v] = t_proj.eval_uv(p);
+        assert!((u - 0.35).abs() < 1e-5, "u={u}");
+        assert!((v - 0.72).abs() < 1e-5, "v={v}");
+        let q = tilted.origin + tilted.u_axis * u + tilted.v_axis * v;
+        assert!(
+            ((p - q) - n_unit * (p - q).dot(n_unit)).length() < 1e-4,
+            "residual must be purely orthogonal to plane"
+        );
+
+        // SurfaceShader snippets cannot shadow or reference packed PBR LUT or surface field symbols.
+        for forbidden in ["pbr_lut_tex", "surface_field_tex", "sample_surface_field"] {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ \
+                    let {forbidden} = 1.0; \
+                    return surface_output_from_input(in); \
+                }}"
+            );
+            assert!(
+                crate::surface_shader::SurfaceShaderData::new(src).is_err(),
+                "SurfaceShader must reject reserved symbol `{forbidden}`"
+            );
+        }
+    }
 }

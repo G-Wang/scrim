@@ -13,8 +13,8 @@ use super::{
     build_near_cascade_projection, build_sun_shadow_projection, collect_shadow_runs,
     cull_shadow_runs_into, cull_view_instances, diff_instance_span, filter_shadow_runs_for_light,
     frustum, needs_world_overflow_check, planar_reflection, point_shadow, post_fx,
-    primitive_cache_key, reflection_probe, resolve_sun_light_filter, same_shadow_run, skin,
-    surface_shader, texture, timing, upload_mesh,
+    primitive_cache_key, reflection_probe, resolve_sun_light_filter, resolve_surface_field,
+    same_shadow_run, skin, surface_shader, texture, timing, upload_mesh,
 };
 use crate::image::RenderedImage;
 use crate::ir::{
@@ -488,6 +488,12 @@ impl Renderer {
         if self.textures.view_and_id(sun_filter_tex_key).1 != self.bound_sun_filter_upload_id {
             need_shadow_bg_rebuild = true;
         }
+        let surface_field_tex_key = resolve_surface_field(frame).map(|(k, _)| k);
+        if self.textures.view_and_id_or_black(surface_field_tex_key).1
+            != self.bound_surface_field_upload_id
+        {
+            need_shadow_bg_rebuild = true;
+        }
         if cue.is_some() {
             let skinned = selected
                 .iter()
@@ -639,16 +645,18 @@ impl Renderer {
                     .as_ref()
                     .map_or(&self.reflection_probe_fallback_view, |c| &c.view);
                 let (sun_filter_view, _) = self.textures.view_and_id(sun_filter_tex_key);
+                let (surface_field_view, _) =
+                    self.textures.view_and_id_or_black(surface_field_tex_key);
                 let refl_shadow_bg = create_shadow_bind_group(
                     &self.device,
                     &self.shadow_bgl,
                     &self.shadow_view,
                     &self.shadow_sampler,
-                    &self.sss_lut_view,
+                    &self.pbr_lut_view,
                     point_view,
                     &self.point_shadow_uniform_buf,
                     &self.planar_refl_fallback_view,
-                    &self.ltc_lut_view,
+                    surface_field_view,
                     &self.area_light_uniform_buf,
                     probe_view,
                     &self.planar_refl_fallback_view,
@@ -680,7 +688,7 @@ impl Renderer {
             }
         }
         if need_shadow_bg_rebuild {
-            self.rebuild_shadow_bind_groups(sun_filter_tex_key);
+            self.rebuild_shadow_bind_groups(sun_filter_tex_key, surface_field_tex_key);
         }
         if let Some(sw) = upload_sw {
             cpu_timing.upload_prep_ms += sw.elapsed_ms();
@@ -754,7 +762,7 @@ impl Renderer {
                     need_refr_bg = true;
                 }
                 if need_refr_bg {
-                    self.rebuild_shadow_bind_groups(sun_filter_tex_key);
+                    self.rebuild_shadow_bind_groups(sun_filter_tex_key, surface_field_tex_key);
                 }
                 self.refraction_shadow_bind_group.is_some()
             } else {

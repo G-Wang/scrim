@@ -74,6 +74,7 @@ mod post_fx;
 mod prepared_mesh;
 mod reflection_probe;
 mod scene;
+mod surface_field;
 #[cfg(test)]
 mod tests;
 
@@ -110,3 +111,4 @@ pub use self::reflection_probe::{
     octahedral_wrap_texel,
 };
 pub use self::scene::{DiffuseIrradianceL1, Instance, Primitive};
+pub use self::surface_field::{MIN_SURFACE_FIELD_AREA, SurfaceFieldConfig, SurfaceFieldProjection};
