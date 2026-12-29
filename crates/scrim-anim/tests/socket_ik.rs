@@ -3,14 +3,14 @@
 use core::f32::consts::PI;
 use scrim_anim::{
     LocalPose, ModelPose, Skeleton, SocketIkResult, SocketIkTarget, Trs, WristTwistLimit,
-    solve_two_bone_socket_ik,
+    solve_two_bone_socket_ik, solve_two_bone_socket_pivot_ik,
 };
 use scrim_math::{
     dmath,
     glam::{Quat, Vec3},
     spatial::{
-        quat_from_rotation_x as rx, quat_from_rotation_y as ry, quat_from_rotation_z as rz,
-        quat_mul, quat_rotate_vec3, slerp,
+        normalize4, quat_from_rotation_x as rx, quat_from_rotation_y as ry,
+        quat_from_rotation_z as rz, quat_mul, quat_rotate_vec3, slerp,
     },
 };
 
@@ -939,4 +939,993 @@ fn infinitesimal_weight_does_not_bend_a_straight_virtual_link() {
     assert!(r.twist_limited);
     let delta = m.bones[i - 1].translation.distance(before);
     assert!(delta < 1e-5, "elbow moved {delta}");
+}
+
+#[test]
+fn pivot_ik_issue_211_exact_repro_keeps_feasible_unchanged_and_fixes_090_rad() {
+    let s = Skeleton::humanoid_biped("arm");
+    let mut fresh = ModelPose::default();
+    s.eval_model_pose(&s.bind_local_pose(), &mut fresh);
+    let end = 11usize;
+    let shoulder = fresh.bones[9].translation;
+    let contact = shoulder + 0.90 * Vec3::Z;
+
+    // 1. Feasible preferred angles (0.50 rad and 0.00 rad) match solve_two_bone_socket_ik bit-for-bit.
+    for angle in [0.50_f32, 0.0] {
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+            target_model: Trs::from_tr(contact, ry(angle)),
+            pole_model: shoulder + Vec3::NEG_Y,
+            pos_weight: 1.,
+            rot_weight: 1.,
+            max_stretch: 1.,
+            twist_limit: None,
+        };
+        let (mut l_fixed, mut m_fixed) = (s.bind_local_pose(), fresh.clone());
+        let r_fixed = solve_two_bone_socket_ik(&s, &mut l_fixed, &mut m_fixed, end, &cfg).unwrap();
+        let (mut l_pivot, mut m_pivot) = (s.bind_local_pose(), fresh.clone());
+        let r_pivot =
+            solve_two_bone_socket_pivot_ik(&s, &mut l_pivot, &mut m_pivot, end, &cfg).unwrap();
+
+        check(&s, &l_pivot, &m_pivot, end, &cfg, &r_pivot);
+        equal_bytes(&l_fixed.bones, &l_pivot.bones);
+        equal_bytes(&m_fixed.bones, &m_pivot.bones);
+        assert_eq!(r_fixed, r_pivot);
+        assert!(!r_pivot.reach_limited && r_pivot.position_error < 1e-4);
+        assert!(r_pivot.angle_error_rad < 1e-5);
+    }
+
+    // 2. Over-extended preferred angle (0.90 rad): fixed misses by 159 mm, pivot hits < 0.1 mm
+    //    with zero arm stretch, exact tool length, minimum geodesic swing, and preserved roll.
+    let cfg_090 = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(contact, ry(0.90)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut l_fixed, mut m_fixed) = (s.bind_local_pose(), fresh.clone());
+    let r_fixed = solve_two_bone_socket_ik(&s, &mut l_fixed, &mut m_fixed, end, &cfg_090).unwrap();
+    assert!(r_fixed.reach_limited && r_fixed.position_error > 0.15);
+
+    let (mut l_pivot, mut m_pivot) = (s.bind_local_pose(), fresh.clone());
+    let r_pivot =
+        solve_two_bone_socket_pivot_ik(&s, &mut l_pivot, &mut m_pivot, end, &cfg_090).unwrap();
+    check(&s, &l_pivot, &m_pivot, end, &cfg_090, &r_pivot);
+    assert!(
+        !r_pivot.reach_limited && !r_pivot.twist_limited,
+        "0.90 rad contact is well inside combined rigid reach: {r_pivot:?}"
+    );
+    assert!(
+        r_pivot.position_error < 1e-4,
+        "expected < 0.1 mm tip error, got {}",
+        r_pivot.position_error
+    );
+    assert!(
+        r_pivot.stretch_error < 1e-5,
+        "expected zero arm stretch, got {}",
+        r_pivot.stretch_error
+    );
+    let achieved_tool_len =
+        (r_pivot.reachable_socket.translation - m_pivot.bones[end].translation).length();
+    assert!(
+        (achieved_tool_len - 0.70).abs() < 1e-5,
+        "rigid tool length must stay 0.70 m, got {achieved_tool_len}"
+    );
+    // Theoretical minimum swing angle: 0.90 - acos((0.90^2 + 0.70^2 - 0.5599^2) / (2 * 0.90 * 0.70)).
+    let cos_max = (0.90_f32 * 0.90 + 0.70 * 0.70 - 0.5599 * 0.5599) / (2.0 * 0.90 * 0.70);
+    let expected_swing = 0.90 - dmath::acos(cos_max);
+    assert!(
+        (r_pivot.angle_error_rad - expected_swing).abs() < 1e-3,
+        "expected minimum swing ~{expected_swing:.5} rad, got {:.5} rad",
+        r_pivot.angle_error_rad
+    );
+    // Pure yaw swing in XZ plane preserves the socket's +Y axis (zero spurious axial roll).
+    let achieved_up = quat_rotate_vec3(r_pivot.reachable_socket.rotation, Vec3::Y);
+    assert!(
+        achieved_up.distance(Vec3::Y) < 1e-5,
+        "pure XZ swing must preserve +Y roll axis, got {achieved_up:?}"
+    );
+}
+
+#[test]
+fn pivot_ik_oblique_tool_inner_shell_and_geodesic_minimality() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+
+    // 1. Oblique tool translation + non-identity socket_local rotation hitting outer reach boundary.
+    let socket_local = Trs::from_tr(Vec3::new(0.25, -0.35, 0.55), quat_mul(rx(0.4), rz(-0.3)));
+    let tool_len = socket_local.translation.length();
+    let contact = shoulder + Vec3::new(0.30, -0.15, 0.85);
+    let pref_rot = quat_mul(ry(1.1), rx(-0.5));
+    let cfg = SocketIkTarget {
+        socket_local,
+        target_model: Trs::from_tr(contact, pref_rot),
+        pole_model: shoulder + Vec3::new(-0.3, -1.0, 0.0),
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut lp, mut mp) = (l.clone(), m.clone());
+    let r = solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).unwrap();
+    check(&s, &lp, &mp, end, &cfg, &r);
+    assert!(!r.reach_limited && r.position_error < 1e-4 && r.stretch_error < 1e-5);
+    assert!(r.angle_error_rad > 0.05);
+    let actual_len = (r.reachable_socket.translation - mp.bones[end].translation).length();
+    assert!((actual_len - tool_len).abs() < 1e-5);
+
+    // Brute-force check over random deterministic rotations around the feasible cone:
+    // none may beat `r.angle_error_rad` while keeping `|W - S| in [0.0401, 0.5599]`.
+    let a = (m.bones[end - 1].translation - shoulder).length();
+    let b = (m.bones[end].translation - m.bones[end - 1].translation).length();
+    let hi = a + b - 1e-4;
+    let axis = (contact - shoulder).normalize();
+    let basis_u = axis.cross(Vec3::Y).normalize();
+    let basis_v = axis.cross(basis_u).normalize();
+    let d = (contact - shoulder).length();
+    let c_lo = dmath::clamp(
+        (d * d + tool_len * tool_len - hi * hi) / (2.0 * d * tool_len),
+        -1.0,
+        1.0,
+    );
+    let s_lo = dmath::max(0.0, 1.0 - c_lo * c_lo).sqrt();
+    let wanted_wrist = quat_mul(pref_rot, socket_local.rotation.conjugate());
+    let u_pref = quat_rotate_vec3(wanted_wrist, socket_local.translation).normalize();
+    let mut best_oracle_swing = f32::INFINITY;
+    for k in 0..720 {
+        let phi = (k as f32) * (2.0 * PI / 720.0);
+        let (sp, cp) = dmath::sin_cos(phi);
+        let cand_u = axis * c_lo + (basis_u * cp + basis_v * sp) * s_lo;
+        let dot = dmath::clamp(u_pref.dot(cand_u), -1.0, 1.0);
+        let ang = dmath::acos(dot);
+        if ang < best_oracle_swing {
+            best_oracle_swing = ang;
+        }
+    }
+    assert!(
+        r.angle_error_rad <= best_oracle_swing + 2e-3,
+        "pivot angle {:.5} exceeded dense cone oracle {:.5}",
+        r.angle_error_rad,
+        best_oracle_swing
+    );
+
+    // 2. Inner reach dead-zone (`|W_pref - S| < lo = 0.0401`): contact at 0.71 m with 0.70 m tool
+    //    and preferred yaw = 0.0 places wrist at 0.01 m < lo. Pivot swings wrist cleanly out onto lo.
+    let inner_cfg = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 0.71, Quat::IDENTITY),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut lf, mut mf) = (l.clone(), m.clone());
+    let rf = solve_two_bone_socket_ik(&s, &mut lf, &mut mf, end, &inner_cfg).unwrap();
+    assert!(rf.reach_limited && rf.position_error > 0.025);
+
+    let (mut li, mut mi) = (l, m);
+    let ri = solve_two_bone_socket_pivot_ik(&s, &mut li, &mut mi, end, &inner_cfg).unwrap();
+    check(&s, &li, &mi, end, &inner_cfg, &ri);
+    assert!(
+        !ri.reach_limited && ri.position_error < 1e-4 && ri.stretch_error < 1e-5,
+        "inner dead-zone pivot must reach contact cleanly: {ri:?}"
+    );
+    assert!(ri.angle_error_rad > 0.03);
+}
+
+#[test]
+fn pivot_ik_unreachable_spans_and_shoulder_coincident_contact_report_exact_residuals() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+    let a = (m.bones[end - 1].translation - shoulder).length();
+    let b = (m.bones[end].translation - m.bones[end - 1].translation).length();
+    let lo = (a - b).abs() + 1e-4;
+    let hi = a + b - 1e-4;
+
+    // 1. Beyond combined outer span (D = 1.50 > hi + 0.70 = 1.2599).
+    let far_cfg = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 1.50, ry(1.2)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut lf, mut mf) = (l.clone(), m.clone());
+    let rf = solve_two_bone_socket_pivot_ik(&s, &mut lf, &mut mf, end, &far_cfg).unwrap();
+    check(&s, &lf, &mf, end, &far_cfg, &rf);
+    assert!(rf.reach_limited && rf.stretch_error < 1e-5);
+    let expected_far_err = 1.50 - (hi + 0.70);
+    assert!(
+        (rf.position_error - expected_far_err).abs() < 2e-3,
+        "expected far residual ~{expected_far_err:.5}, got {:.5}",
+        rf.position_error
+    );
+
+    // 2. Tool longer than D + hi (D = 0.10, L = 0.90 => L - D = 0.80 > hi = 0.5599).
+    let long_tool_cfg = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.90, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 0.10, ry(0.8)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut lt, mut mt) = (l.clone(), m.clone());
+    let rt = solve_two_bone_socket_pivot_ik(&s, &mut lt, &mut mt, end, &long_tool_cfg).unwrap();
+    check(&s, &lt, &mt, end, &long_tool_cfg, &rt);
+    assert!(rt.reach_limited && rt.stretch_error < 1e-5);
+    let expected_long_err = (0.90 - 0.10) - hi;
+    assert!(
+        (rt.position_error - expected_long_err).abs() < 2e-3,
+        "expected long-tool residual ~{expected_long_err:.5}, got {:.5}",
+        rt.position_error
+    );
+
+    // 3. Inside inner dead-zone beyond tool reach (D = 0.005, L = 0.01 => D + L = 0.015 < lo = 0.0401).
+    let inner_unreach_cfg = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.01, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 0.005, Quat::IDENTITY),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+    let (mut li, mut mi) = (l.clone(), m.clone());
+    let ri = solve_two_bone_socket_pivot_ik(&s, &mut li, &mut mi, end, &inner_unreach_cfg).unwrap();
+    check(&s, &li, &mi, end, &inner_unreach_cfg, &ri);
+    assert!(ri.reach_limited && ri.stretch_error < 1e-5);
+    let expected_inner_err = lo - 0.015;
+    assert!(
+        (ri.position_error - expected_inner_err).abs() < 2e-3,
+        "expected inner residual ~{expected_inner_err:.5}, got {:.5}",
+        ri.position_error
+    );
+
+    // 4. Contact coincident with shoulder (D = 0): reachable iff L in [lo, hi].
+    for (tool_len, expect_limited) in [(0.30_f32, false), (0.70_f32, true)] {
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * tool_len, Quat::IDENTITY),
+            target_model: Trs::from_tr(shoulder, ry(0.4)),
+            pole_model: shoulder + Vec3::NEG_Y,
+            pos_weight: 1.,
+            rot_weight: 1.,
+            max_stretch: 1.,
+            twist_limit: None,
+        };
+        let (mut lc, mut mc) = (l.clone(), m.clone());
+        let rc = solve_two_bone_socket_pivot_ik(&s, &mut lc, &mut mc, end, &cfg).unwrap();
+        check(&s, &lc, &mc, end, &cfg, &rc);
+        assert_eq!(rc.reach_limited, expect_limited, "tool_len={tool_len}");
+        if !expect_limited {
+            assert!(rc.position_error < 1e-4);
+        } else {
+            assert!((rc.position_error - (tool_len - hi)).abs() < 2e-3);
+        }
+    }
+}
+
+#[test]
+fn pivot_ik_collinear_preferred_axis_is_deterministic_and_follows_pole_plane() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+    let contact = shoulder + Vec3::Z * 0.90;
+
+    // Antiparallel preferred shaft (`ry(PI)` -> u_pref = -Z, axis = +Z): must swing cleanly in the
+    // pole plane and hit `contact` to < 0.1 mm without singularity.
+    let make_cfg = |pole_dir: Vec3, dist: f32| SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * dist, ry(PI)),
+        pole_model: shoulder + pole_dir,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: None,
+    };
+
+    // Reachable collinear antiparallel with pole -Y vs +Y mirrors wrist Y deterministically.
+    let cfg_neg_y = make_cfg(Vec3::NEG_Y, 0.90);
+    let cfg_pos_y = make_cfg(Vec3::Y, 0.90);
+    let (mut l1, mut m1) = (l.clone(), m.clone());
+    let r1 = solve_two_bone_socket_pivot_ik(&s, &mut l1, &mut m1, end, &cfg_neg_y).unwrap();
+    let (mut l1b, mut m1b) = (l.clone(), m.clone());
+    let r1b = solve_two_bone_socket_pivot_ik(&s, &mut l1b, &mut m1b, end, &cfg_neg_y).unwrap();
+    equal_bytes(&l1.bones, &l1b.bones);
+    assert_eq!(r1, r1b);
+    check(&s, &l1, &m1, end, &cfg_neg_y, &r1);
+    assert!(!r1.reach_limited && r1.position_error < 1e-4);
+
+    let (mut l2, mut m2) = (l.clone(), m.clone());
+    let r2 = solve_two_bone_socket_pivot_ik(&s, &mut l2, &mut m2, end, &cfg_pos_y).unwrap();
+    check(&s, &l2, &m2, end, &cfg_pos_y, &r2);
+    assert!(!r2.reach_limited && r2.position_error < 1e-4);
+
+    // Pole -Y vs +Y swings the shaft into opposite Y half-planes around `contact`.
+    let dy1 = m1.bones[end].translation.y - contact.y;
+    let dy2 = m2.bones[end].translation.y - contact.y;
+    assert!(
+        dy1.abs() > 0.20 && dy2.abs() > 0.20 && dy1 * dy2 < 0.0,
+        "opposite poles must swing collinear shaft into opposite half-planes: dy1={dy1}, dy2={dy2}"
+    );
+
+    // Exact 180-degree collinear flip on unreachable far target (D = 1.50, u_pref = -Z -> +Z)
+    // and collinear pole (`pole_dir = Vec3::Z` triggering fallback plane).
+    for pole_dir in [Vec3::NEG_Y, Vec3::Z] {
+        let cfg_180 = make_cfg(pole_dir, 1.50);
+        let (mut l180, mut m180) = (l.clone(), m.clone());
+        let r180 = solve_two_bone_socket_pivot_ik(&s, &mut l180, &mut m180, end, &cfg_180).unwrap();
+        check(&s, &l180, &m180, end, &cfg_180, &r180);
+        assert!(r180.reach_limited && r180.position_error < 0.25);
+        assert!(
+            (r180.angle_error_rad - PI).abs() < 1e-3,
+            "180-degree collinear flip must report ~PI angle error, got {}",
+            r180.angle_error_rad
+        );
+    }
+}
+
+#[test]
+fn pivot_ik_twist_limit_stretch_weights_scale_and_atomic_errors() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+    let contact = shoulder + Vec3::Z * 0.90;
+
+    // 1. WristTwistLimit honored alongside reach pivoting.
+    let cfg_twist = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(contact, quat_mul(ry(0.95), rz(1.4))),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.,
+        twist_limit: Some(WristTwistLimit {
+            axis_local: Vec3::Z,
+            max_angle_rad: 0.25,
+            preferred_angle_rad: 0.0,
+        }),
+    };
+    let (mut lt, mut mt) = (l.clone(), m.clone());
+    let rt = solve_two_bone_socket_pivot_ik(&s, &mut lt, &mut mt, end, &cfg_twist).unwrap();
+    check(&s, &lt, &mt, end, &cfg_twist, &rt);
+    assert!(rt.twist_limited, "expected twist limit to bind: {rt:?}");
+    let q_rel = lt.bones[end].rotation;
+    let axial_ang = (2.0 * dmath::atan2(q_rel.z, q_rel.w)).abs();
+    assert!(
+        axial_ang <= 0.25 + 1e-3,
+        "local wrist twist exceeded 0.25 rad: {axial_ang}"
+    );
+
+    // 2. max_stretch > 1.0 expands feasible cone before pivoting, reducing required angle_error_rad
+    //    while preserving solve_two_bone_ik's 1e-4 m anti-straight-lock elbow inset.
+    let cfg_rigid = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(contact, ry(0.90)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.,
+        rot_weight: 1.,
+        max_stretch: 1.0,
+        twist_limit: None,
+    };
+    let mut cfg_stretch = cfg_rigid;
+    cfg_stretch.max_stretch = 1.25;
+    let (mut lr, mut mr) = (l.clone(), m.clone());
+    let rr = solve_two_bone_socket_pivot_ik(&s, &mut lr, &mut mr, end, &cfg_rigid).unwrap();
+    let (mut ls, mut ms) = (l.clone(), m.clone());
+    let rs = solve_two_bone_socket_pivot_ik(&s, &mut ls, &mut ms, end, &cfg_stretch).unwrap();
+    assert!(!rs.reach_limited && rs.position_error < 1.5e-4, "{rs:?}");
+    assert!(
+        rs.angle_error_rad + 0.05 < rr.angle_error_rad && rs.stretch_error > 0.05,
+        "max_stretch=1.25 should trade arm stretch for smaller swing: stretch={rs:?} rigid={rr:?}"
+    );
+
+    // 3. pos_weight == 0.0 keeps bit-identical poses to solve_two_bone_socket_ik while reporting
+    //    pivot reachability consistently with pos_weight > 0.0 (no reach_limited flip at 0 -> 1e-6).
+    for (pw, rw, expect_fixed_limited) in [(0.0_f32, 0.0_f32, false), (0.0, 1.0, true)] {
+        let mut cfg_w = cfg_rigid;
+        cfg_w.pos_weight = pw;
+        cfg_w.rot_weight = rw;
+        let (mut la, mut ma) = (l.clone(), m.clone());
+        let ra = solve_two_bone_socket_ik(&s, &mut la, &mut ma, end, &cfg_w).unwrap();
+        let (mut lb, mut mb) = (l.clone(), m.clone());
+        let rb = solve_two_bone_socket_pivot_ik(&s, &mut lb, &mut mb, end, &cfg_w).unwrap();
+        equal_bytes(&la.bones, &lb.bones);
+        equal_bytes(&ma.bones, &mb.bones);
+        assert_eq!(ra.reachable_socket, rb.reachable_socket);
+        assert_eq!(ra.position_error, rb.position_error);
+        assert_eq!(ra.angle_error_rad, rb.angle_error_rad);
+        assert_eq!(ra.stretch_error, rb.stretch_error);
+        assert_eq!(ra.twist_limited, rb.twist_limited);
+        assert_eq!(ra.reach_limited, expect_fixed_limited);
+        assert!(!rb.reach_limited);
+    }
+
+    // 4. Non-uniform wrist bone scale and non-uniform parent/shoulder scale keep exact contact.
+    let mut l_scaled = l.clone();
+    l_scaled.bones[end - 2].scale = Vec3::new(1.1, 0.9, 1.05);
+    l_scaled.bones[end].scale = Vec3::new(1.0, 1.2, 0.8);
+    let mut m_scaled = ModelPose::default();
+    s.eval_model_pose(&l_scaled, &mut m_scaled);
+    let mut cfg_scaled = cfg_rigid;
+    cfg_scaled.target_model = Trs::from_tr(
+        m_scaled.bones[end - 2].translation + Vec3::Z * 0.90,
+        ry(0.95),
+    );
+    let r_sc =
+        solve_two_bone_socket_pivot_ik(&s, &mut l_scaled, &mut m_scaled, end, &cfg_scaled).unwrap();
+    let mut fk_scaled = ModelPose::default();
+    s.eval_model_pose(&l_scaled, &mut fk_scaled);
+    equal_bytes(&fk_scaled.bones, &m_scaled.bones);
+    assert_eq!(r_sc.reachable_socket.scale, Vec3::ONE);
+    let expected_offset_len =
+        (m_scaled.bones[end].scale * cfg_scaled.socket_local.translation).length();
+    assert!(
+        ((r_sc.reachable_socket.translation - m_scaled.bones[end].translation).length()
+            - expected_offset_len)
+            .abs()
+            < 1e-4
+    );
+    assert!(!r_sc.reach_limited && r_sc.position_error < 1e-4);
+
+    // 5. Invalid inputs across target, weights, stretch, twist, and bone index return E-ANIM
+    //    atomically without writing either pose.
+    let mut bad_nan = cfg_rigid;
+    bad_nan.target_model.translation.x = f32::NAN;
+    let mut bad_weight = cfg_rigid;
+    bad_weight.pos_weight = 1.5;
+    let mut bad_stretch = cfg_rigid;
+    bad_stretch.max_stretch = 0.9;
+    let mut bad_scale = cfg_rigid;
+    bad_scale.socket_local.scale = Vec3::splat(2.0);
+    let mut bad_twist = cfg_rigid;
+    bad_twist.twist_limit = Some(WristTwistLimit {
+        axis_local: Vec3::ZERO,
+        max_angle_rad: 0.5,
+        preferred_angle_rad: 0.0,
+    });
+    for (bad_end, bad_cfg) in [
+        (end, bad_nan),
+        (end, bad_weight),
+        (end, bad_stretch),
+        (end, bad_scale),
+        (end, bad_twist),
+        (0usize, cfg_rigid),
+        (999usize, cfg_rigid),
+    ] {
+        let (mut l_err, mut m_err) = (l.clone(), m.clone());
+        let err = solve_two_bone_socket_pivot_ik(&s, &mut l_err, &mut m_err, bad_end, &bad_cfg)
+            .unwrap_err();
+        assert_eq!(err.code, "E-ANIM");
+        assert!(err.message.contains("solve_two_bone_socket_pivot_ik"));
+        equal_bytes(&l.bones, &l_err.bones);
+        equal_bytes(&m.bones, &m_err.bones);
+    }
+}
+
+#[test]
+fn pivot_ik_pos_weight_is_continuous_including_180_flip_and_stretch() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+
+    // 1. Issue #211 case, 180-degree flip (rot_weight=1.0), and max_stretch=1.5 sweep.
+    let cases = [
+        (
+            "issue_211_090",
+            l.clone(),
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(shoulder + Vec3::Z * 0.90, ry(0.90)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 0.,
+                rot_weight: 1.,
+                max_stretch: 1.,
+                twist_limit: None,
+            },
+            false,
+            1e-4_f32,
+        ),
+        (
+            "flip_180_rot1",
+            l.clone(),
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(shoulder + Vec3::Z * 1.50, ry(PI)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 0.,
+                rot_weight: 1.,
+                max_stretch: 1.,
+                twist_limit: None,
+            },
+            true,
+            0.25_f32,
+        ),
+        (
+            "stretch_150",
+            l.clone(),
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(shoulder + Vec3::Z * 1.30, ry(0.90)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 0.,
+                rot_weight: 1.,
+                max_stretch: 1.5,
+                twist_limit: None,
+            },
+            false,
+            1.5e-4_f32,
+        ),
+    ];
+
+    for (name, base_l, base_cfg, expect_limited, max_full_err) in cases {
+        let mut base_m = ModelPose::default();
+        s.eval_model_pose(&base_l, &mut base_m);
+
+        // Zero -> 1e-6 must not snap wrist angle, tip position, or reach_limited.
+        let mut c0 = base_cfg;
+        c0.pos_weight = 0.0;
+        let (mut l0, mut m0) = (base_l.clone(), base_m.clone());
+        let r0 = solve_two_bone_socket_pivot_ik(&s, &mut l0, &mut m0, end, &c0).unwrap();
+
+        let mut c_eps = base_cfg;
+        c_eps.pos_weight = 1e-6;
+        let (mut le, mut me) = (base_l.clone(), base_m.clone());
+        let re = solve_two_bone_socket_pivot_ik(&s, &mut le, &mut me, end, &c_eps).unwrap();
+
+        assert_eq!(r0.reach_limited, expect_limited, "{name} at w=0");
+        assert_eq!(re.reach_limited, expect_limited, "{name} at w=1e-6");
+        let tip_jump = r0
+            .reachable_socket
+            .translation
+            .distance(re.reachable_socket.translation);
+        let ang_jump = (r0.angle_error_rad - re.angle_error_rad).abs();
+        assert!(
+            tip_jump < 2e-5 && ang_jump < 1e-5,
+            "{name} snapped at 0 -> 1e-6: tip_jump={tip_jump}, ang_jump={ang_jump}"
+        );
+
+        // Dense monotonic sweep across [0, 1] has bounded per-step motion and constant reach_limited.
+        let mut prev_tip = r0.reachable_socket.translation;
+        let mut prev_ang = r0.angle_error_rad;
+        for step in 1..=20 {
+            let w = step as f32 / 20.0;
+            let mut cw = base_cfg;
+            cw.pos_weight = w;
+            let (mut lw, mut mw) = (base_l.clone(), base_m.clone());
+            let rw = solve_two_bone_socket_pivot_ik(&s, &mut lw, &mut mw, end, &cw).unwrap();
+            check(&s, &lw, &mw, end, &cw, &rw);
+            assert_eq!(rw.reach_limited, expect_limited, "{name} flipped at w={w}");
+            let dt = rw.reachable_socket.translation.distance(prev_tip);
+            let da = (rw.angle_error_rad - prev_ang).abs();
+            assert!(
+                dt < 0.20 && da < 0.25,
+                "{name} discontinuous at w={w}: dt={dt}, da={da}"
+            );
+            prev_tip = rw.reachable_socket.translation;
+            prev_ang = rw.angle_error_rad;
+            if step == 20 {
+                assert!(
+                    rw.position_error <= max_full_err,
+                    "{name} full error {} > {max_full_err}",
+                    rw.position_error
+                );
+            }
+        }
+
+        // 0.999999 -> 1.0 continuity.
+        let mut c99 = base_cfg;
+        c99.pos_weight = 0.999999;
+        let (mut l99, mut m99) = (base_l.clone(), base_m.clone());
+        let r99 = solve_two_bone_socket_pivot_ik(&s, &mut l99, &mut m99, end, &c99).unwrap();
+        assert!(
+            r99.reachable_socket.translation.distance(prev_tip) < 1e-4,
+            "{name} snapped at 0.999999 -> 1.0"
+        );
+    }
+
+    // 2. 180-degree flip with rot_weight == 0.0 (initial hand rotated ry(PI)) and partial rot_weight.
+    let mut l_pi = l.clone();
+    l_pi.bones[end].rotation = ry(PI);
+    let mut m_pi = ModelPose::default();
+    s.eval_model_pose(&l_pi, &mut m_pi);
+    let mut cfg_rw0 = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 1.50, ry(PI)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 0.0,
+        rot_weight: 0.0,
+        max_stretch: 1.0,
+        twist_limit: None,
+    };
+    let (mut la, mut ma) = (l_pi.clone(), m_pi.clone());
+    let ra = solve_two_bone_socket_pivot_ik(&s, &mut la, &mut ma, end, &cfg_rw0).unwrap();
+    cfg_rw0.pos_weight = 1e-6;
+    let (mut lb, mut mb) = (l_pi.clone(), m_pi.clone());
+    let rb = solve_two_bone_socket_pivot_ik(&s, &mut lb, &mut mb, end, &cfg_rw0).unwrap();
+    assert!(
+        ra.reachable_socket
+            .translation
+            .distance(rb.reachable_socket.translation)
+            < 2e-5,
+        "rot_weight=0 180-deg flip snapped at 0 -> 1e-6"
+    );
+
+    // 3. rot_weight = 0.0 and 0.5 with pos_weight = 1.0 still reach exact contact.
+    for rw in [0.0_f32, 0.5] {
+        let cfg_r = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+            target_model: Trs::from_tr(shoulder + Vec3::Z * 0.90, ry(0.90)),
+            pole_model: shoulder + Vec3::NEG_Y,
+            pos_weight: 1.0,
+            rot_weight: rw,
+            max_stretch: 1.0,
+            twist_limit: None,
+        };
+        let (mut lr, mut mr) = (l.clone(), m.clone());
+        let rr = solve_two_bone_socket_pivot_ik(&s, &mut lr, &mut mr, end, &cfg_r).unwrap();
+        check(&s, &lr, &mr, end, &cfg_r, &rr);
+        assert!(
+            !rr.reach_limited && rr.position_error < 1e-4,
+            "rw={rw}: {rr:?}"
+        );
+    }
+}
+
+#[test]
+fn pivot_ik_twist_limit_never_regresses_fixed_socket_ik_and_handles_coupled_axes() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+
+    // 1. Swing-coupled twist axis (forearm -Y axis, same as rig helper `twist()`) + partial weight sweep.
+    let cfg_coupled = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 0.90, ry(1.2)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.0,
+        rot_weight: 1.0,
+        max_stretch: 1.0,
+        twist_limit: Some(twist()),
+    };
+    let (mut lc, mut mc) = (l.clone(), m.clone());
+    let rc = solve_two_bone_socket_pivot_ik(&s, &mut lc, &mut mc, end, &cfg_coupled).unwrap();
+    check(&s, &lc, &mc, end, &cfg_coupled, &rc);
+    let q_rel = lc.bones[end].rotation;
+    let turn = 2. * dmath::atan2(-q_rel.y, q_rel.w);
+    assert!(
+        (turn - twist().preferred_angle_rad).abs() <= twist().max_angle_rad + 1e-4,
+        "coupled -Y twist exceeded bound: {turn}"
+    );
+    assert!(!rc.reach_limited && rc.position_error < 1e-4, "{rc:?}");
+
+    // 2. Deterministic 2,000-sample randomized stress test with arbitrary WristTwistLimit axes,
+    //    oblique offsets, and max_stretch in [1.0, 1.35]: pivot IK must never regress reach_limited
+    //    from false -> true, position_error by > 1.5e-4 m, or orientation on reachable contact ties,
+    //    and `reach_limited` must stay invariant across `pos_weight` in [0.0, 1e-6, 0.25, 0.5, 1.0].
+    let mut state: u64 = 0x5EED_0211_CAFE_BEEF;
+    let next_f32 = |st: &mut u64| -> f32 {
+        *st = st
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bits = (*st >> 40) as u32;
+        (bits as f32) / ((1u32 << 24) as f32)
+    };
+    let next_signed = |st: &mut u64, scale: f32| (next_f32(st) * 2.0 - 1.0) * scale;
+
+    let mut twist_bound_count = 0usize;
+    let mut fallback_saved_count = 0usize;
+    let mut sweep_checked = 0usize;
+    for sample in 0..2000 {
+        let off = Vec3::new(
+            next_signed(&mut state, 0.8),
+            next_signed(&mut state, 0.8),
+            next_signed(&mut state, 0.8),
+        );
+        if off.length() < 0.05 {
+            continue;
+        }
+        let goal_pos = shoulder
+            + Vec3::new(
+                next_signed(&mut state, 1.0),
+                next_signed(&mut state, 1.0),
+                next_signed(&mut state, 1.0),
+            );
+        let goal_rot = normalize4(quat_mul(
+            quat_mul(
+                ry(next_signed(&mut state, PI)),
+                rx(next_signed(&mut state, PI)),
+            ),
+            rz(next_signed(&mut state, PI)),
+        ));
+        let sock_rot = normalize4(quat_mul(
+            rx(next_signed(&mut state, PI)),
+            rz(next_signed(&mut state, PI)),
+        ));
+        let axis = Vec3::new(
+            next_signed(&mut state, 1.0),
+            next_signed(&mut state, 1.0),
+            next_signed(&mut state, 1.0),
+        );
+        if axis.length() < 0.1 {
+            continue;
+        }
+        let lim = WristTwistLimit {
+            axis_local: axis.normalize(),
+            max_angle_rad: 0.15 + next_f32(&mut state) * 1.4,
+            preferred_angle_rad: next_signed(&mut state, PI),
+        };
+        let rot_w = match sample % 4 {
+            0 => 0.0,
+            1 => 0.5,
+            _ => 1.0,
+        };
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(off, sock_rot).canonicalized(),
+            target_model: Trs::from_tr(goal_pos, goal_rot).canonicalized(),
+            pole_model: shoulder
+                + Vec3::new(
+                    next_signed(&mut state, 1.0),
+                    -0.5 + next_signed(&mut state, 0.5),
+                    next_signed(&mut state, 1.0),
+                ),
+            pos_weight: 1.0,
+            rot_weight: rot_w,
+            max_stretch: 1.0 + next_f32(&mut state) * 0.35,
+            twist_limit: Some(lim),
+        };
+        let (mut lf, mut mf) = (l.clone(), m.clone());
+        let rf = solve_two_bone_socket_ik(&s, &mut lf, &mut mf, end, &cfg).unwrap();
+        let (mut lp, mut mp) = (l.clone(), m.clone());
+        let rp = solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).unwrap();
+        let mut cfg_norm = cfg;
+        cfg_norm.socket_local =
+            Trs::from_tr(off, normalize4(cfg.socket_local.rotation)).canonicalized();
+        check(&s, &lp, &mp, end, &cfg_norm, &rp);
+        if rp.twist_limited {
+            twist_bound_count += 1;
+        }
+        if !rf.reach_limited {
+            assert!(
+                !rp.reach_limited,
+                "sample {sample} regressed reach_limited: fixed={rf:?}, pivot={rp:?}"
+            );
+        }
+        assert!(
+            rp.position_error <= rf.position_error + 1.5e-4,
+            "sample {sample} regressed position_error: fixed={rf:?}, pivot={rp:?}"
+        );
+        if (rp.twist_limited || rot_w == 1.0)
+            && !rf.reach_limited
+            && !rp.reach_limited
+            && rf.position_error < 1e-4
+            && rp.position_error < 1e-4
+        {
+            assert!(
+                rp.angle_error_rad <= rf.angle_error_rad + 1.5e-3,
+                "sample {sample} regressed angle on contact tie: fixed={rf:?}, pivot={rp:?}"
+            );
+        }
+        let is_fallback_saved = rf.twist_limited
+            && !rf.reach_limited
+            && (rf.position_error - rp.position_error).abs() < 1e-6;
+        if is_fallback_saved {
+            fallback_saved_count += 1;
+        }
+        if sample < 160 || is_fallback_saved {
+            // Only enforce pivot reach_limited invariance across pos_weight when the preferred
+            // wrist actually lay outside [lo, hi] (otherwise pivot delegates bit-identically to
+            // solve_two_bone_socket_ik).
+            let wrist = m.bones[end];
+            let a = (m.bones[end - 1].translation - shoulder).length();
+            let b = (wrist.translation - m.bones[end - 1].translation).length();
+            let lo = (a - b).abs() + 1e-4;
+            let hi = dmath::max(lo, (a + b) * cfg.max_stretch - 1e-4);
+            let wanted = normalize4(quat_mul(
+                cfg.target_model.rotation,
+                cfg_norm.socket_local.rotation.conjugate(),
+            ));
+            let rot_pref = slerp(wrist.rotation, wanted, cfg.rot_weight);
+            let dist_pref = ((cfg.target_model.translation - shoulder)
+                - quat_rotate_vec3(rot_pref, off))
+            .length();
+            let pivoted_path = dist_pref < lo - 1e-5 || dist_pref > hi + 1e-5;
+            if pivoted_path {
+                let mut r0_pos = Vec3::ZERO;
+                for &w in &[0.0_f32, 1e-6, 0.001, 0.25, 0.5, 0.999999, 1.0] {
+                    let mut cw = cfg;
+                    cw.pos_weight = w;
+                    let (mut lw, mut mw) = (l.clone(), m.clone());
+                    let rw =
+                        solve_two_bone_socket_pivot_ik(&s, &mut lw, &mut mw, end, &cw).unwrap();
+                    assert_eq!(
+                        rw.reach_limited, rp.reach_limited,
+                        "sample {sample} flipped reach_limited at w={w} (rot_w={rot_w})"
+                    );
+                    if w == 0.0 {
+                        r0_pos = rw.reachable_socket.translation;
+                    } else if w == 1e-6 && rot_w > 0.0 {
+                        assert!(
+                            r0_pos.distance(rw.reachable_socket.translation) < 1e-4,
+                            "sample {sample} snapped at 0 -> 1e-6"
+                        );
+                    }
+                }
+                sweep_checked += 1;
+            }
+        }
+    }
+    assert!(twist_bound_count > 100 && fallback_saved_count > 10 && sweep_checked > 100);
+}
+
+#[test]
+fn pivot_ik_boundary_smoothness_collinear_fallbacks_and_extreme_geometry() {
+    let (s, l, m) = rig();
+    let end = s.bone_index("hand_r").unwrap();
+    let shoulder = m.bones[end - 2].translation;
+
+    // 1. Near-collinear crossing of outer reach boundary `dist_pref == hi` must not jump by ~1 mm.
+    let mut prev_wrist: Option<Vec3> = None;
+    for step in 0..=20 {
+        let ang = 0.0040 + (step as f32) * 0.0001;
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+            target_model: Trs::from_tr(shoulder + Vec3::Z * 1.25988, ry(ang)),
+            pole_model: shoulder + Vec3::NEG_Y,
+            pos_weight: 1.0,
+            rot_weight: 1.0,
+            max_stretch: 1.0,
+            twist_limit: None,
+        };
+        let (mut lp, mut mp) = (l.clone(), m.clone());
+        let r = solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).unwrap();
+        assert!(
+            !r.reach_limited && r.position_error < 1e-4,
+            "step {step}: {r:?}"
+        );
+        if let Some(prev) = prev_wrist {
+            assert!(
+                mp.bones[end].translation.distance(prev) < 2e-4,
+                "boundary jump at step {step}"
+            );
+        }
+        prev_wrist = Some(mp.bones[end].translation);
+    }
+
+    // 2. Parallel collinear preferred shaft (`u_pref == +axis`) in inner dead-zone exercising
+    //    `pole_model`, `mid_pos - shoulder`, and `+X` fallback planes (`axis == +Y` skips `mid_v` & `+Y`).
+    for (axis_dir, pole_dir, pref_rot) in [
+        (Vec3::Z, Vec3::NEG_Y, Quat::IDENTITY),
+        (Vec3::Z, Vec3::Z, Quat::IDENTITY),
+        (Vec3::Y, Vec3::Y, rx(-PI * 0.5)),
+        (Vec3::X, Vec3::X, ry(PI * 0.5)),
+    ] {
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+            target_model: Trs::from_tr(shoulder + axis_dir * 0.71, pref_rot),
+            pole_model: shoulder + pole_dir,
+            pos_weight: 1.0,
+            rot_weight: 1.0,
+            max_stretch: 1.0,
+            twist_limit: None,
+        };
+        let (mut lp, mut mp) = (l.clone(), m.clone());
+        let r = solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).unwrap();
+        check(&s, &lp, &mp, end, &cfg, &r);
+        assert!(!r.reach_limited && r.position_error < 1e-4);
+    }
+
+    // 3. Oblique tool preserves axial roll about the rotated shaft (zero twist around shaft).
+    let socket_local = Trs::from_tr(Vec3::new(0.25, -0.35, 0.55), quat_mul(rx(0.4), rz(-0.3)));
+    let pref_rot = quat_mul(ry(1.1), rx(-0.5));
+    let cfg_ob = SocketIkTarget {
+        socket_local,
+        target_model: Trs::from_tr(shoulder + Vec3::new(0.30, -0.15, 0.85), pref_rot),
+        pole_model: shoulder + Vec3::new(-0.3, -1.0, 0.0),
+        pos_weight: 1.0,
+        rot_weight: 1.0,
+        max_stretch: 1.0,
+        twist_limit: None,
+    };
+    let (mut lo_p, mut mo_p) = (l.clone(), m.clone());
+    let ro = solve_two_bone_socket_pivot_ik(&s, &mut lo_p, &mut mo_p, end, &cfg_ob).unwrap();
+    let dq = quat_mul(ro.reachable_socket.rotation, pref_rot.conjugate());
+    let u_pref = quat_rotate_vec3(
+        quat_mul(pref_rot, socket_local.rotation.conjugate()),
+        socket_local.translation,
+    )
+    .normalize();
+    let dq_axis = Vec3::new(dq.x, dq.y, dq.z).normalize();
+    assert!(dq_axis.dot(u_pref).abs() < 1e-4);
+
+    // 4. Degenerate shell (`a == b == 1e-4` => `lo == hi == 1e-4`) and straight-Z arm hitting the
+    //    `+Y` fallback plane (`pole_model` & `mid_pos` both collinear with `+Z`).
+    let tiny = Skeleton::new(
+        "tiny",
+        vec![
+            scrim_anim::Bone {
+                name: "root".into(),
+                parent: None,
+                bind_local: Trs::IDENTITY,
+            },
+            scrim_anim::Bone {
+                name: "mid".into(),
+                parent: Some(0),
+                bind_local: Trs::from_translation(Vec3::Z * 1e-4),
+            },
+            scrim_anim::Bone {
+                name: "end".into(),
+                parent: Some(1),
+                bind_local: Trs::from_translation(Vec3::Z * 1e-4),
+            },
+        ],
+    )
+    .unwrap();
+    for (target_z, pref_rot, pole) in [
+        (0.01005_f32, ry(0.8), Vec3::NEG_Y),
+        (0.01005_f32, Quat::IDENTITY, Vec3::Z),
+    ] {
+        let mut lt = tiny.bind_local_pose();
+        let mut mt = ModelPose::default();
+        tiny.eval_model_pose(&lt, &mut mt);
+        let cfg_tiny = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.01, Quat::IDENTITY),
+            target_model: Trs::from_tr(Vec3::Z * target_z, pref_rot),
+            pole_model: pole,
+            pos_weight: 1.0,
+            rot_weight: 1.0,
+            max_stretch: 1.0,
+            twist_limit: None,
+        };
+        let rt = solve_two_bone_socket_pivot_ik(&tiny, &mut lt, &mut mt, 2, &cfg_tiny).unwrap();
+        assert!(!rt.reach_limited && rt.position_error < 1e-4 && rt.angle_error_rad.is_finite());
+    }
+
+    // Large translation near MAX_ANIM_COORD (`50_000.0`) & tiny wrist scale (`MIN_POSE_SCALE = 1e-6`).
+    let mut l_far = l.clone();
+    l_far.bones[0].translation = Vec3::new(50_000.0, 0.0, 0.0);
+    let mut m_far = ModelPose::default();
+    s.eval_model_pose(&l_far, &mut m_far);
+    let far_shoulder = m_far.bones[end - 2].translation;
+    let cfg_far = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(far_shoulder + Vec3::Z * 0.90, ry(0.90)),
+        pole_model: far_shoulder + Vec3::NEG_Y,
+        pos_weight: 1.0,
+        rot_weight: 1.0,
+        max_stretch: 1.0,
+        twist_limit: None,
+    };
+    let r_far = solve_two_bone_socket_pivot_ik(&s, &mut l_far, &mut m_far, end, &cfg_far).unwrap();
+    assert!(
+        !r_far.reach_limited && r_far.position_error < 1e-2 && r_far.angle_error_rad.is_finite()
+    );
+
+    let mut l_min = l.clone();
+    l_min.bones[end].scale = Vec3::splat(scrim_anim::MIN_POSE_SCALE);
+    let mut m_min = ModelPose::default();
+    s.eval_model_pose(&l_min, &mut m_min);
+    let cfg_min = SocketIkTarget {
+        socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+        target_model: Trs::from_tr(shoulder + Vec3::Z * 0.40, ry(0.90)),
+        pole_model: shoulder + Vec3::NEG_Y,
+        pos_weight: 1.0,
+        rot_weight: 1.0,
+        max_stretch: 1.0,
+        twist_limit: None,
+    };
+    let (mut lf_min, mut mf_min) = (l_min.clone(), m_min.clone());
+    let rf_min = solve_two_bone_socket_ik(&s, &mut lf_min, &mut mf_min, end, &cfg_min).unwrap();
+    let rp_min = solve_two_bone_socket_pivot_ik(&s, &mut l_min, &mut m_min, end, &cfg_min).unwrap();
+    equal_bytes(&lf_min.bones, &l_min.bones);
+    assert_eq!(rf_min, rp_min);
 }

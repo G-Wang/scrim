@@ -16,7 +16,8 @@
 //!   exact loop-aware root-motion extraction, and timed event markers — all stored in Scrim's
 //!   snapshot-persisted opaque `"anim::library"` store ([`AnimLibrary`]).
 //! - **Clean-room procedural pose modifiers ([`ik`]):** Exact law-of-cosines 2-bone IK
-//!   ([`AnimTwoBoneIk`]), offset socket fitting ([`solve_two_bone_socket_ik`]),
+//!   ([`AnimTwoBoneIk`]), fixed-orientation and reach-pivoting rigid socket fitting
+//!   ([`solve_two_bone_socket_ik`], [`solve_two_bone_socket_pivot_ik`]),
 //!   yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
 //! - **Offline joint limits ([`angle_qa`]):** [`MotionAnalyzer::analyze_joint_angles`]
@@ -61,7 +62,7 @@ pub use clip::{
 };
 pub use ik::{
     IkSolveResult, SocketIkResult, SocketIkTarget, WristTwistLimit, solve_look_at,
-    solve_two_bone_ik, solve_two_bone_socket_ik, step_spring_bone,
+    solve_two_bone_ik, solve_two_bone_socket_ik, solve_two_bone_socket_pivot_ik, step_spring_bone,
 };
 pub use metrics::{
     AnimPoseStore, AnnotatedMotionSummary, AttachmentClearanceReport, AttachmentSamplePoint,

@@ -601,6 +601,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_transmission_refraction_hash".to_string(),
         case_m8_render_ir_transmission_refraction_hash(),
     );
+    cases.insert(
+        "m8::anim_socket_pivot_ik_hash".to_string(),
+        case_m8_anim_socket_pivot_ik_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -8352,6 +8356,187 @@ fn case_m8_render_ir_transmission_refraction_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_anim_socket_pivot_ik_hash() -> u64 {
+    use core::f32::consts::PI;
+    use scrim_anim::{
+        ModelPose, Skeleton, SocketIkTarget, Trs, WristTwistLimit, solve_two_bone_socket_ik,
+        solve_two_bone_socket_pivot_ik,
+    };
+    use scrim_math::glam::Quat;
+
+    let mut h = Fnv1a64::new();
+    let s = Skeleton::humanoid_biped("arm");
+    let mut fresh = ModelPose::default();
+    s.eval_model_pose(&s.bind_local_pose(), &mut fresh);
+    let end = 11usize;
+    let shoulder = fresh.bones[9].translation;
+
+    let hash_pose_and_result = |h: &mut Fnv1a64,
+                                local: &scrim_anim::LocalPose,
+                                model: &ModelPose,
+                                r: &scrim_anim::SocketIkResult| {
+        for bone in &local.bones {
+            for v in bone
+                .translation
+                .to_array()
+                .into_iter()
+                .chain(bone.rotation.to_array())
+                .chain(bone.scale.to_array())
+            {
+                h.write_f32(v);
+            }
+        }
+        for v in model.bones[end]
+            .translation
+            .to_array()
+            .into_iter()
+            .chain(model.bones[end].rotation.to_array())
+            .chain(r.reachable_socket.translation.to_array())
+            .chain(r.reachable_socket.rotation.to_array())
+        {
+            h.write_f32(v);
+        }
+        h.write_f32(r.position_error);
+        h.write_f32(r.angle_error_rad);
+        h.write_f32(r.stretch_error);
+        h.write_u8(u8::from(r.reach_limited));
+        h.write_u8(u8::from(r.twist_limited));
+    };
+
+    // 1. Issue #211 angles (0.00, 0.50 feasible -> bit-exact parity; 0.90 -> pivots to <0.1 mm).
+    let contact = shoulder + 0.90 * Vec3::Z;
+    for angle in [0.0_f32, 0.50, 0.90] {
+        let cfg = SocketIkTarget {
+            socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+            target_model: Trs::from_tr(contact, quat_from_rotation_y(angle)),
+            pole_model: shoulder + Vec3::NEG_Y,
+            pos_weight: 1.0,
+            rot_weight: 1.0,
+            max_stretch: 1.0,
+            twist_limit: None,
+        };
+        let (mut lp, mut mp) = (s.bind_local_pose(), fresh.clone());
+        let rp =
+            solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).expect("pivot solve");
+        assert!(!rp.reach_limited && rp.position_error < 1e-4 && rp.stretch_error < 1e-5);
+        if angle <= 0.50 {
+            let (mut lf, mut mf) = (s.bind_local_pose(), fresh.clone());
+            let rf =
+                solve_two_bone_socket_ik(&s, &mut lf, &mut mf, end, &cfg).expect("fixed solve");
+            assert_eq!(rp, rf);
+        } else {
+            assert!(rp.angle_error_rad > 0.20);
+        }
+        hash_pose_and_result(&mut h, &lp, &mp, &rp);
+    }
+
+    // 2. Inner dead-zone, collinear antiparallel, unreachable far span, and WristTwistLimit.
+    let cases = [
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(shoulder + Vec3::Z * 0.71, Quat::IDENTITY),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 1.0,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: None,
+            },
+            false,
+            false,
+        ),
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(contact, quat_from_rotation_y(PI)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 1.0,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: None,
+            },
+            false,
+            false,
+        ),
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(shoulder + Vec3::Z * 1.50, quat_from_rotation_y(1.2)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 1.0,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: None,
+            },
+            true,
+            false,
+        ),
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(contact, quat_from_rotation_y(0.90)),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 0.5,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: None,
+            },
+            false,
+            false,
+        ),
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(
+                    contact,
+                    quat_mul(quat_from_rotation_y(0.95), quat_from_rotation_z(1.4)),
+                ),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 0.5,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: Some(WristTwistLimit {
+                    axis_local: Vec3::Z,
+                    max_angle_rad: 0.25,
+                    preferred_angle_rad: 0.0,
+                }),
+            },
+            false,
+            true,
+        ),
+        (
+            SocketIkTarget {
+                socket_local: Trs::from_tr(Vec3::Z * 0.70, Quat::IDENTITY),
+                target_model: Trs::from_tr(
+                    contact,
+                    quat_mul(quat_from_rotation_y(0.95), quat_from_rotation_z(1.4)),
+                ),
+                pole_model: shoulder + Vec3::NEG_Y,
+                pos_weight: 1.0,
+                rot_weight: 1.0,
+                max_stretch: 1.0,
+                twist_limit: Some(WristTwistLimit {
+                    axis_local: Vec3::Z,
+                    max_angle_rad: 0.25,
+                    preferred_angle_rad: 0.0,
+                }),
+            },
+            false,
+            true,
+        ),
+    ];
+    for (cfg, expect_reach_lim, expect_twist_lim) in cases {
+        let (mut lp, mut mp) = (s.bind_local_pose(), fresh.clone());
+        let rp =
+            solve_two_bone_socket_pivot_ik(&s, &mut lp, &mut mp, end, &cfg).expect("pivot case");
+        assert_eq!(rp.reach_limited, expect_reach_lim);
+        assert_eq!(rp.twist_limited, expect_twist_lim);
+        hash_pose_and_result(&mut h, &lp, &mp, &rp);
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8707,7 +8892,11 @@ mod tests {
                 .get("m8::render_ir_transmission_refraction_hash"),
             Some(&0x6ec4_92b1_104f_8255)
         );
-        assert_eq!(report.aggregate_hash, 0x4f52_59c1_1044_6b47);
+        assert_eq!(
+            report.cases.get("m8::anim_socket_pivot_ik_hash"),
+            Some(&0x2dc4_3998_162f_7781)
+        );
+        assert_eq!(report.aggregate_hash, 0xca45_7d04_3136_220d);
     }
 
     #[test]

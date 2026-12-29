@@ -16,7 +16,10 @@ use crate::skeleton::{
 use crate::types::{AnimSpringBone, MAX_ANIM_COORD};
 
 mod socket;
-pub use socket::{SocketIkResult, SocketIkTarget, WristTwistLimit, solve_two_bone_socket_ik};
+pub use socket::{
+    SocketIkResult, SocketIkTarget, WristTwistLimit, solve_two_bone_socket_ik,
+    solve_two_bone_socket_pivot_ik,
+};
 
 /// Exact post-solve metrics returned by [`solve_two_bone_ik`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
