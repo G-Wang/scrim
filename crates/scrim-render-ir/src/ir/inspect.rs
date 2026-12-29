@@ -2,9 +2,11 @@
 
 use super::{Frame, PreparedFrame, ProjectedInstance};
 use crate::mesh::Aabb;
+use crate::surface_shader::{MAX_FRAME_SURFACE_SHADERS, MAX_SURFACE_SHADERS};
 use scrim_core::glam::Vec3;
 use scrim_core::{Error, Value};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 impl Frame {
     /// Emits a structured JSON inspection snapshot (camera, lights, `ir_hash`,
@@ -44,6 +46,9 @@ impl Frame {
                 m.insert("skin_palette".into(), json!(inst.skin_palette));
                 if let Some(irr) = inst.diffuse_irradiance {
                     m.insert("diffuse_irradiance".into(), json!(irr));
+                }
+                if let Some(shader_key) = inst.material.surface_shader {
+                    m.insert("surface_shader".into(), json!(shader_key));
                 }
                 m.insert(
                     "base_color_texture".into(),
@@ -197,6 +202,37 @@ impl Frame {
         }
         if let Some(field) = self.surface_field {
             report["surface_field"] = json!(field);
+        }
+        if !self.surface_shaders.is_empty()
+            || self
+                .instances
+                .iter()
+                .any(|i| i.material.surface_shader.is_some())
+        {
+            let referenced_shaders: BTreeSet<u64> = self
+                .instances
+                .iter()
+                .filter_map(|i| i.material.surface_shader)
+                .filter(|k| self.surface_shaders.contains_key(k))
+                .collect();
+            report["surface_shader_count"] = json!(self.surface_shaders.len());
+            report["referenced_surface_shader_count"] = json!(referenced_shaders.len());
+            report["max_surface_shaders"] = json!(MAX_SURFACE_SHADERS);
+            report["max_frame_surface_shaders"] = json!(MAX_FRAME_SURFACE_SHADERS);
+            report["surface_shaders"] = json!(
+                self.surface_shaders
+                    .iter()
+                    .map(|(key, shader)| {
+                        let hash = shader.content_hash();
+                        json!({
+                            "key": key,
+                            "byte_size": shader.byte_size(),
+                            "referenced": referenced_shaders.contains(key),
+                            "content_hash": format!("{:016x}{:016x}", hash[0], hash[1]),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            );
         }
         if let Some(cue) = &self.occluded_highlight {
             report["occluded_highlight"] = json!(cue);

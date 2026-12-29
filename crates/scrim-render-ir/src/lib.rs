@@ -49,6 +49,7 @@ pub use mesh::{
     validate_skin_influences, validate_skin_palette,
 };
 pub use surface_shader::{
-    MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceDiagnosticSpan,
-    SurfaceDiagnosticSpanRole, SurfaceShaderData, parse_surface_diagnostic_spans,
+    MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADER_BYTES,
+    MAX_SURFACE_SHADERS, SurfaceDiagnosticSpan, SurfaceDiagnosticSpanRole, SurfaceShaderBudget,
+    SurfaceShaderData, parse_surface_diagnostic_spans,
 };

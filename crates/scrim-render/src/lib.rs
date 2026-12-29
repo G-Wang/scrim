@@ -104,10 +104,14 @@
 //!
 //! For rapid procedural material iteration without shipping shader bloat or exposing raw
 //! `wgpu` pipelines, register up to [`MAX_SURFACE_SHADERS`] bounded WGSL snippets
-//! (each up to [`MAX_SURFACE_SHADER_BYTES`]) in [`Frame::surface_shaders`] via
-//! [`SurfaceShaderData::new`] and attach one to any [`Material`] with
+//! (each up to [`MAX_SURFACE_SHADER_BYTES`], aggregate up to [`MAX_REGISTERED_SURFACE_SHADER_BYTES`])
+//! in [`Frame::surface_shaders`] via [`SurfaceShaderData::new`] and attach up to
+//! [`MAX_FRAME_SURFACE_SHADERS`] distinct referenced hooks per frame with
 //! [`Material::with_surface_shader`] (keeping `Material: Copy` and instanced draw coalescing
-//! across distinct `surface_params`):
+//! across distinct `surface_params`). Inspect live capacity anytime via
+//! [`Frame::surface_shader_budget`] (`SurfaceShaderBudget`) and explicitly trim unreferenced
+//! keys before serialization or hashing via [`Frame::retain_referenced_surface_shaders`]
+//! (never pruned silently):
 //!
 //! ```
 //! use scrim_render::{Frame, Material, SurfaceShaderData};
@@ -137,8 +141,9 @@
 //! reflections, skinning, billboards, and HDR post-FX pipeline. `eval_surface` runs in main
 //! and planar-reflection color passes; directional/point shadow maps and occluded-highlight
 //! silhouettes test `alpha_cutoff` against base `albedo[3] * base_color_texture.a` (set
-//! `cast_shadow = false` for procedural dissolve effects). Unused snippets add zero
-//! pipeline overhead and preserve `Frame::ir_hash` bit-for-bit.
+//! `cast_shadow = false` for procedural dissolve effects). Unreferenced registered entries
+//! incur zero WGSL compilation or pipeline overhead; frames with empty `surface_shaders`
+//! preserve `Frame::ir_hash` bit-for-bit.
 
 #![forbid(unsafe_code)]
 
@@ -230,6 +235,7 @@ pub use sss_lut::{
     f32_to_f16_bits, sss_lut_hash,
 };
 pub use surface_shader::{
-    MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceDiagnosticSpan,
-    SurfaceDiagnosticSpanRole, SurfaceShaderData, parse_surface_diagnostic_spans,
+    MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADER_BYTES,
+    MAX_SURFACE_SHADERS, SurfaceDiagnosticSpan, SurfaceDiagnosticSpanRole, SurfaceShaderBudget,
+    SurfaceShaderData, parse_surface_diagnostic_spans,
 };

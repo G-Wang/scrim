@@ -18,12 +18,15 @@ use super::{
     SurfaceFieldConfig, TextureColorSpace, TextureData, render_err,
 };
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
-use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
+use crate::surface_shader::{
+    MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS,
+    SurfaceShaderBudget, SurfaceShaderData,
+};
 use scrim_core::glam::{Vec3, Vec4};
 use scrim_core::{Error, Sim, Value};
 use scrim_math::dmath;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Complete, immutable, strongly-typed 3D Render IR for a single simulation frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,7 +100,9 @@ pub struct Frame {
     )]
     pub area_lights: Vec<AreaLight>,
     /// Opt-in bounded WGSL `eval_surface` surface shader snippets keyed by stable
-    /// numeric ID (capped at [`MAX_SURFACE_SHADERS`]).
+    /// numeric ID (registered catalog capped at [`MAX_SURFACE_SHADERS`] entries and
+    /// [`MAX_REGISTERED_SURFACE_SHADER_BYTES`]; distinct keys actively referenced by
+    /// [`Frame::instances`] are capped at [`MAX_FRAME_SURFACE_SHADERS`]).
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -128,6 +133,7 @@ fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut shaders = BTreeMap::new();
+            let mut remaining_bytes = MAX_REGISTERED_SURFACE_SHADER_BYTES;
             while let Some(key) = map.next_key::<u64>()? {
                 if shaders.len() == MAX_SURFACE_SHADERS {
                     return Err(serde::de::Error::custom(format!(
@@ -140,6 +146,11 @@ fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
                     )));
                 }
                 let shader = map.next_value::<SurfaceShaderData>()?;
+                remaining_bytes = remaining_bytes.checked_sub(shader.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "surface_shaders exceed MAX_REGISTERED_SURFACE_SHADER_BYTES ({MAX_REGISTERED_SURFACE_SHADER_BYTES})"
+                    ))
+                })?;
                 shaders.insert(key, shader);
             }
             Ok(shaders)
@@ -607,6 +618,125 @@ impl Frame {
         self.custom_meshes.contains_key(name) || self.prepared_meshes.contains_key(name)
     }
 
+    /// Computes a read-only CPU summary of registered vs. referenced [`SurfaceShaderData`]
+    /// entries on this frame (including sorted unreferenced and missing keys).
+    ///
+    /// Safe to call before [`Frame::validate`] — including on over-budget or unvalidated
+    /// frames — so callers reusing a persistent shader catalog can inspect remaining
+    /// headroom (`MAX_SURFACE_SHADERS`, `MAX_REGISTERED_SURFACE_SHADER_BYTES`,
+    /// `MAX_FRAME_SURFACE_SHADERS`) without mutating the frame or affecting
+    /// [`Frame::ir_hash`].
+    #[must_use]
+    pub fn surface_shader_budget(&self) -> SurfaceShaderBudget {
+        let mut referenced = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for inst in &self.instances {
+            if let Some(key) = inst.material.surface_shader {
+                if self.surface_shaders.contains_key(&key) {
+                    referenced.insert(key);
+                } else {
+                    missing.insert(key);
+                }
+            }
+        }
+        let mut registered_bytes = 0usize;
+        let mut unreferenced_keys = Vec::new();
+        for (&key, shader) in &self.surface_shaders {
+            registered_bytes = registered_bytes.saturating_add(shader.byte_size());
+            if !referenced.contains(&key) {
+                unreferenced_keys.push(key);
+            }
+        }
+        SurfaceShaderBudget {
+            registered: self.surface_shaders.len(),
+            max_registered: MAX_SURFACE_SHADERS,
+            registered_bytes,
+            max_registered_bytes: MAX_REGISTERED_SURFACE_SHADER_BYTES,
+            referenced: referenced.len(),
+            max_referenced: MAX_FRAME_SURFACE_SHADERS,
+            unreferenced_keys,
+            missing_keys: missing.into_iter().collect(),
+        }
+    }
+
+    /// Explicitly removes entries from [`Frame::surface_shaders`] that are not referenced by
+    /// any [`Instance`](super::Instance)'s `material.surface_shader`, returning the number
+    /// of removed keys.
+    ///
+    /// # Explicit Opt-In Contract
+    ///
+    /// - Neither [`Frame::validate`], [`PreparedFrame::prepare`], [`Frame::ir_hash`], nor
+    ///   rendering ever prunes [`Frame::surface_shaders`] silently.
+    /// - Because [`Frame::ir_hash`] hashes the full registered [`Frame::surface_shaders`]
+    ///   map, removing one or more unreferenced keys intentionally changes [`Frame::ir_hash`]
+    ///   so the trimmed frame's digest and serialized payload depend only on active hooks.
+    /// - Callers that reuse a single [`Frame`] across ticks, clips, or room transitions
+    ///   must restore any pruned keys from their persistent catalog before subsequent
+    ///   extractions that reference them (`SurfaceShaderData::clone` is an `Arc` refcount
+    ///   bump with zero WGSL string copy), or keep up to [`MAX_SURFACE_SHADERS`] hooks
+    ///   registered in place without pruning.
+    pub fn retain_referenced_surface_shaders(&mut self) -> usize {
+        if self.surface_shaders.is_empty() {
+            return 0;
+        }
+        let mut referenced = BTreeSet::new();
+        for inst in &self.instances {
+            if let Some(key) = inst.material.surface_shader
+                && self.surface_shaders.contains_key(&key)
+            {
+                referenced.insert(key);
+            }
+        }
+        let before = self.surface_shaders.len();
+        if referenced.len() == before {
+            return 0;
+        }
+        if referenced.is_empty() {
+            self.surface_shaders.clear();
+            return before;
+        }
+        self.surface_shaders
+            .retain(|key, _| referenced.contains(key));
+        before - self.surface_shaders.len()
+    }
+
+    fn summarize_surface_shader_budget(&self) -> SurfaceShaderBudgetSummary {
+        let mut referenced = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for inst in &self.instances {
+            if let Some(key) = inst.material.surface_shader {
+                if self.surface_shaders.contains_key(&key) {
+                    referenced.insert(key);
+                } else {
+                    missing.insert(key);
+                }
+            }
+        }
+        let mut registered_bytes = 0usize;
+        let mut unreferenced_count = 0usize;
+        let mut unreferenced_sample = Vec::with_capacity(MAX_BUDGET_KEY_SAMPLE);
+        for (&key, shader) in &self.surface_shaders {
+            registered_bytes = registered_bytes.saturating_add(shader.byte_size());
+            if !referenced.contains(&key) {
+                unreferenced_count += 1;
+                if unreferenced_sample.len() < MAX_BUDGET_KEY_SAMPLE {
+                    unreferenced_sample.push(key);
+                }
+            }
+        }
+        let missing_count = missing.len();
+        let missing_sample = missing.into_iter().take(MAX_BUDGET_KEY_SAMPLE).collect();
+        SurfaceShaderBudgetSummary {
+            registered: self.surface_shaders.len(),
+            registered_bytes,
+            referenced: referenced.len(),
+            unreferenced_count,
+            unreferenced_sample,
+            missing_count,
+            missing_sample,
+        }
+    }
+
     /// Validates every camera, light, environment, custom mesh, skin registry, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
         self.validate_and_collect(false).map(drop)
@@ -793,10 +923,20 @@ impl Frame {
             )));
         }
         if self.surface_shaders.len() > MAX_SURFACE_SHADERS {
-            return Err(render_err(format!(
-                "frame has {} surface shaders (maximum is {MAX_SURFACE_SHADERS})",
-                self.surface_shaders.len()
+            let summary = self.summarize_surface_shader_budget();
+            return Err(render_err(format_registered_surface_shader_count_error(
+                &summary,
             )));
+        }
+        let mut remaining_shader_bytes = MAX_REGISTERED_SURFACE_SHADER_BYTES;
+        for shader in self.surface_shaders.values() {
+            let Some(next) = remaining_shader_bytes.checked_sub(shader.byte_size()) else {
+                let summary = self.summarize_surface_shader_budget();
+                return Err(render_err(format_registered_surface_shader_bytes_error(
+                    &summary,
+                )));
+            };
+            remaining_shader_bytes = next;
         }
         if self.textures.len() > MAX_TEXTURES {
             return Err(render_err(format!(
@@ -813,10 +953,11 @@ impl Frame {
                 ))
             })?;
         }
-        let mut sampled_meshes = std::collections::BTreeSet::new();
+        let mut sampled_meshes = BTreeSet::new();
         let mut bounds = CustomBounds::new();
         let mut skin_stats = PreparedSkinStats::default();
-        let mut used = std::collections::BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut used_surface_shaders = BTreeSet::new();
         let mut bytes = 0;
         if let Some(filter) = self.sun.light_filter {
             let tex = self.textures.get(&filter.texture).ok_or_else(|| {
@@ -922,12 +1063,20 @@ impl Frame {
                 };
                 entry.insert(local);
             }
-            if let Some(shader_key) = inst.material.surface_shader
-                && !self.surface_shaders.contains_key(&shader_key)
-            {
-                return Err(render_err(format!(
-                    "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
-                )));
+            if let Some(shader_key) = inst.material.surface_shader {
+                if !self.surface_shaders.contains_key(&shader_key) {
+                    return Err(render_err(format!(
+                        "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
+                    )));
+                }
+                if used_surface_shaders.insert(shader_key)
+                    && used_surface_shaders.len() > MAX_FRAME_SURFACE_SHADERS
+                {
+                    let summary = self.summarize_surface_shader_budget();
+                    return Err(render_err(format_referenced_surface_shader_count_error(
+                        &summary,
+                    )));
+                }
             }
             // Check UV0-sampled custom meshes (base UV textures, surface-shader, or lightmap fallback without UV1), once per mesh.
             if let Primitive::Custom(name) = &inst.mesh
@@ -1302,4 +1451,93 @@ impl PreparedFrame<'_> {
         }
         Ok(out)
     }
+}
+
+const MAX_BUDGET_KEY_SAMPLE: usize = 8;
+
+struct SurfaceShaderBudgetSummary {
+    registered: usize,
+    registered_bytes: usize,
+    referenced: usize,
+    unreferenced_count: usize,
+    unreferenced_sample: Vec<u64>,
+    missing_count: usize,
+    missing_sample: Vec<u64>,
+}
+
+fn format_key_sample(sample: &[u64], total: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[");
+    for (idx, key) in sample.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{key}");
+    }
+    if total > sample.len() {
+        let _ = write!(out, ", ... (+{} more)", total - sample.len());
+    }
+    out.push(']');
+    out
+}
+
+fn append_surface_shader_key_samples(msg: &mut String, summary: &SurfaceShaderBudgetSummary) {
+    use std::fmt::Write as _;
+    if summary.unreferenced_count > 0 {
+        let _ = write!(
+            msg,
+            ", unreferenced keys: {}",
+            format_key_sample(&summary.unreferenced_sample, summary.unreferenced_count)
+        );
+    }
+    if summary.missing_count > 0 {
+        let _ = write!(
+            msg,
+            ", missing keys: {}",
+            format_key_sample(&summary.missing_sample, summary.missing_count)
+        );
+    }
+}
+
+fn format_registered_surface_shader_count_error(summary: &SurfaceShaderBudgetSummary) -> String {
+    let mut msg = format!(
+        "frame has {} registered surface shaders (maximum is {MAX_SURFACE_SHADERS}; referenced {}/{MAX_FRAME_SURFACE_SHADERS}, unreferenced {}",
+        summary.registered, summary.referenced, summary.unreferenced_count
+    );
+    append_surface_shader_key_samples(&mut msg, summary);
+    msg.push(')');
+    if summary.unreferenced_count > 0 {
+        msg.push_str(
+            "; call Frame::retain_referenced_surface_shaders() (opt-in; changes ir_hash and trims unused entries) or remove unused keys before validation",
+        );
+    }
+    msg
+}
+
+fn format_registered_surface_shader_bytes_error(summary: &SurfaceShaderBudgetSummary) -> String {
+    let mut msg = format!(
+        "frame registered surface shaders total {} bytes (maximum is {MAX_REGISTERED_SURFACE_SHADER_BYTES}; {}/{MAX_SURFACE_SHADERS} registered, referenced {}/{MAX_FRAME_SURFACE_SHADERS}, unreferenced {}",
+        summary.registered_bytes,
+        summary.registered,
+        summary.referenced,
+        summary.unreferenced_count
+    );
+    append_surface_shader_key_samples(&mut msg, summary);
+    msg.push(')');
+    if summary.unreferenced_count > 0 {
+        msg.push_str(
+            "; call Frame::retain_referenced_surface_shaders() (opt-in; changes ir_hash and trims unused entries) or remove unused keys before validation",
+        );
+    }
+    msg
+}
+
+fn format_referenced_surface_shader_count_error(summary: &SurfaceShaderBudgetSummary) -> String {
+    let mut msg = format!(
+        "frame references {} distinct surface shaders (maximum is {MAX_FRAME_SURFACE_SHADERS}; {}/{MAX_SURFACE_SHADERS} registered, unreferenced {}",
+        summary.referenced, summary.registered, summary.unreferenced_count
+    );
+    append_surface_shader_key_samples(&mut msg, summary);
+    msg.push_str("); share parameterized hooks via Material::surface_params to stay within budget");
+    msg
 }
