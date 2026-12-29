@@ -475,6 +475,29 @@ impl UiOverlayRenderer {
         )
     }
 
+    /// Composites a [`UiDisplayList`] post-tonemap onto a
+    /// [`crate::SnapshotOverlayContext`] inside [`crate::OverlappedRenderPipeline`]
+    /// or (when the `window` feature is also enabled) `OverlappedDesktopRunner::with_overlay`.
+    pub fn render_snapshot_overlay<H>(
+        &mut self,
+        ctx: &crate::pipeline::SnapshotOverlayContext<'_, H>,
+        dl: &UiDisplayList,
+        assets: &UiAssets,
+        glyph_atlas: Option<&GlyphAtlas>,
+    ) -> Result<UiOverlayStats, Error> {
+        self.render_to_view(
+            ctx.device,
+            ctx.queue,
+            ctx.view,
+            ctx.format,
+            ctx.width,
+            ctx.height,
+            dl,
+            assets,
+            glyph_atlas,
+        )
+    }
+
     /// Composites a [`UiDisplayList`] post-tonemap onto a desktop swapchain
     /// [`OverlayContext`] inside `run_desktop_with_overlay` or
     /// `DesktopRunner::with_overlay`.

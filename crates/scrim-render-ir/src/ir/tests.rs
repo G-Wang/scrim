@@ -1163,4 +1163,125 @@ mod highlight_ir_tests {
         cutout_bad.transmission = TransmissionConfig::DEFAULT;
         assert!(cutout_bad.validate("test").is_ok());
     }
+
+    #[test]
+    fn owned_prepared_frame_matches_borrowed_and_frame_clear_for_reuse_retains_capacity() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OwnedPreparedFrame>();
+
+        let cube = crate::generate_primitive(&Primitive::cube(1.0, 1.0, 1.0)).unwrap();
+        let pm = PreparedMesh::new(cube.clone()).unwrap();
+        let inf = SkinInfluenceData::new(vec![
+            crate::mesh::SkinInfluence {
+                joints: [0, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            cube.vertices.len()
+        ])
+        .unwrap();
+        let pal =
+            SkinPaletteData::new(vec![scrim_core::glam::Mat4::IDENTITY.to_cols_array()]).unwrap();
+
+        let mut frame = Frame {
+            tick: 42,
+            elapsed_s: 0.7,
+            ..Frame::default()
+        };
+        frame.custom_meshes.insert("raw".into(), cube.clone());
+        frame.custom_meshes.insert("sk".into(), cube.clone());
+        frame.prepared_meshes.insert("prep".into(), pm.clone());
+        frame.skin_influences.insert("sk".into(), inf);
+        frame.skin_palettes.insert(1, pal);
+        frame.point_lights.push(PointLight {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.0,
+            range: 6.0,
+            casts_shadow: false,
+        });
+        frame.area_lights.push(AreaLight::default());
+        frame.local_fog_volumes.push(LocalFogVolume::default());
+        frame.instances.push(Instance::new(
+            1,
+            "raw",
+            Primitive::Custom("raw".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        frame.instances.push(
+            Instance::new(
+                2,
+                "sk",
+                Primitive::Custom("sk".into()),
+                Vec3::X,
+                Material::default(),
+            )
+            .with_skin_palette(1),
+        );
+        frame.instances.push(Instance::new(
+            3,
+            "prep",
+            Primitive::Custom("prep".into()),
+            Vec3::NEG_X,
+            Material::default(),
+        ));
+
+        let borrowed = PreparedFrame::prepare(&frame).unwrap();
+        let borrowed_hash = borrowed.ir_hash();
+        let borrowed_inspect = borrowed.to_inspect_json(320, 180).unwrap();
+        let borrowed_aabb = borrowed.scene_aabb().unwrap();
+        let borrowed_stats = borrowed.skin_stats();
+
+        let owned = OwnedPreparedFrame::prepare(frame.clone()).unwrap();
+        assert_eq!(owned.ir_hash(), borrowed_hash);
+        assert_eq!(owned.skin_stats(), borrowed_stats);
+        assert_eq!(owned.to_inspect_json(320, 180).unwrap(), borrowed_inspect);
+        assert_eq!(owned.as_prepared().scene_aabb().unwrap(), borrowed_aabb);
+
+        // Lazy custom mesh hash caching persists across independent `as_prepared()` borrows.
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("prep"),
+            Some((pm.content_hash(), 0))
+        );
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("raw"),
+            Some((cube.content_hash(), cube.raw_byte_size()))
+        );
+        assert_eq!(
+            owned.as_prepared().custom_mesh_hash("raw"),
+            Some((cube.content_hash(), 0))
+        );
+
+        // Reclaim frame and verify `clear_for_reuse` resets every field to default while keeping Vec capacity.
+        let mut reclaimed = owned.into_frame();
+        let inst_cap = reclaimed.instances.capacity();
+        let pl_cap = reclaimed.point_lights.capacity();
+        let al_cap = reclaimed.area_lights.capacity();
+        let fog_cap = reclaimed.local_fog_volumes.capacity();
+        assert!(inst_cap >= 3 && pl_cap >= 1 && al_cap >= 1 && fog_cap >= 1);
+
+        reclaimed.clear_for_reuse();
+        assert_eq!(reclaimed, Frame::default());
+        assert_eq!(reclaimed.instances.capacity(), inst_cap);
+        assert_eq!(reclaimed.point_lights.capacity(), pl_cap);
+        assert_eq!(reclaimed.area_lights.capacity(), al_cap);
+        assert_eq!(reclaimed.local_fog_volumes.capacity(), fog_cap);
+
+        // `prepare_or_return` returns the frame buffer intact on validation failure.
+        reclaimed.elapsed_s = -1.0;
+        let (mut returned, err) = OwnedPreparedFrame::prepare_or_return(reclaimed).unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert_eq!(returned.instances.capacity(), inst_cap);
+
+        // `reset_from_sim` matches `Frame::from_sim` while preserving Vec capacities.
+        let mut app = scrim_core::App::new();
+        app.tick_hz = 60;
+        let mut sim = app.build(&scrim_core::Config::default()).unwrap();
+        sim.step().unwrap();
+        sim.step().unwrap();
+        returned.reset_from_sim(&sim).unwrap();
+        assert_eq!(returned, Frame::from_sim(&sim).unwrap());
+        assert_eq!(returned.tick, 2);
+        assert_eq!(returned.instances.capacity(), inst_cap);
+    }
 }

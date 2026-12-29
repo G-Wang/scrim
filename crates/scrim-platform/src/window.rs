@@ -4,6 +4,10 @@
 //! Operates completely under `#![forbid(unsafe_code)]` via safe
 //! `wgpu::Instance::create_surface(Arc<Window>)`.
 
+use crate::pipeline::{
+    OverlapConfig, OverlappedFrameMetrics, OverlappedRenderPipeline, OverlappedTarget,
+    SnapshotOverlayContext,
+};
 use crate::session::{
     ExtractContext, LiveSession, MAX_SURFACE_DIMENSION, MIN_SHADOW_SIZE, PlatformConfig,
     PlatformEvent, PlatformKey, PlatformMouseButton,
@@ -11,7 +15,7 @@ use crate::session::{
 use scrim_core::{Bindings, Error, InputRecord, Sim};
 use scrim_render::{
     AdapterSummary, BackendPref, Frame, MAX_DIMENSION, MIN_SHADOW_SIZE as RENDER_MIN_SHADOW_SIZE,
-    RenderConfig, Renderer, render_err,
+    OwnedPreparedFrame, RenderConfig, Renderer, render_err,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1153,6 +1157,1009 @@ where
     DesktopRunner::new(sim, bindings, cfg, extract)
         .with_overlay(overlay)
         .run()
+}
+
+struct SwapchainTarget {
+    tex: wgpu::SurfaceTexture,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    reconfigure_after: bool,
+}
+
+impl OverlappedTarget for SwapchainTarget {
+    fn create_view(&self) -> wgpu::TextureView {
+        self.tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    #[inline]
+    fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    #[inline]
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// Returns `Some((clamped_w, clamped_h))` only when a `WindowEvent::Resized`
+/// changes the clamped swapchain dimensions or its configured state; returns
+/// `None` on no-op resize pings (identical clamped dimensions with matching
+/// configured state) so in-flight overlapped frames are not spuriously drained
+/// and discarded.
+fn should_reconfigure_on_resize(
+    current: (u32, u32),
+    configured: bool,
+    incoming: (u32, u32),
+    max_tex_dim: u32,
+) -> Option<(u32, u32)> {
+    let clamped = clamp_surface_size(incoming.0, incoming.1, max_tex_dim);
+    let unchanged = clamped == current
+        && ((clamped == (0, 0) && !configured) || (clamped.0 > 0 && clamped.1 > 0 && configured));
+    (!unchanged).then_some(clamped)
+}
+
+struct OverlappedGpuState<H: Send + 'static> {
+    // Field order guarantees deterministic teardown:
+    // pipeline (drains & drops any in-flight SwapchainTarget, drains GPU, joins worker)
+    // -> surface -> queue -> device -> adapter -> instance -> window.
+    pipeline: OverlappedRenderPipeline<SwapchainTarget, H>,
+    surface: Option<wgpu::Surface<'static>>,
+    surface_cfg: wgpu::SurfaceConfiguration,
+    configured: bool,
+    prefer_vsync: bool,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    adapter: wgpu::Adapter,
+    instance: wgpu::Instance,
+    window: Arc<Window>,
+}
+
+impl<H: Send + 'static> OverlappedGpuState<H> {
+    fn new<O>(
+        event_loop: &ActiveEventLoop,
+        cfg: &PlatformConfig,
+        overlap_cfg: OverlapConfig,
+        overlay: O,
+    ) -> Result<Self, Error>
+    where
+        O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    {
+        let GpuState {
+            renderer,
+            surface,
+            surface_cfg,
+            configured,
+            prefer_vsync,
+            queue,
+            device,
+            adapter,
+            instance,
+            window,
+        } = GpuState::new(event_loop, cfg)?;
+        let pipeline = OverlappedRenderPipeline::new(renderer, overlap_cfg, overlay)?;
+        Ok(Self {
+            pipeline,
+            surface,
+            surface_cfg,
+            configured,
+            prefer_vsync,
+            queue,
+            device,
+            adapter,
+            instance,
+            window,
+        })
+    }
+
+    fn drain_before_surface_change(&mut self) -> Result<(), Error> {
+        self.pipeline.drain_gpu(|target, _metrics| drop(target))
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<bool, Error> {
+        let max_tex = self.device.limits().max_texture_dimension_2d;
+        let Some((w, h)) = should_reconfigure_on_resize(
+            (self.surface_cfg.width, self.surface_cfg.height),
+            self.configured,
+            (width, height),
+            max_tex,
+        ) else {
+            return Ok(false);
+        };
+        self.drain_before_surface_change()?;
+        self.surface_cfg.width = w;
+        self.surface_cfg.height = h;
+        self.reconfigure();
+        Ok(true)
+    }
+
+    fn reconfigure(&mut self) {
+        if let Some(surface) = &self.surface
+            && self.surface_cfg.width > 0
+            && self.surface_cfg.height > 0
+        {
+            surface.configure(&self.device, &self.surface_cfg);
+            self.configured = true;
+        } else {
+            self.configured = false;
+        }
+    }
+
+    fn recreate_surface(&mut self) -> Result<(), Error> {
+        // Caller must drain GPU before recreating the native surface.
+        self.surface = None;
+        self.configured = false;
+        let surface = self
+            .instance
+            .create_surface(self.window.clone())
+            .map_err(|e| render_err(format!("failed to recreate lost wgpu surface: {e}")))?;
+
+        let caps = surface.get_capabilities(&self.adapter);
+        let (alpha_mode, present_mode) = resolve_recreated_surface_caps(
+            &caps.formats,
+            &caps.alpha_modes,
+            &caps.present_modes,
+            self.surface_cfg.format,
+            self.prefer_vsync,
+        )?;
+        self.surface_cfg.alpha_mode = alpha_mode;
+        self.surface_cfg.present_mode = present_mode;
+        self.surface = Some(surface);
+        self.reconfigure();
+        Ok(())
+    }
+}
+
+fn finish_swapchain_present(
+    window: &Window,
+    queue: &wgpu::Queue,
+    target: SwapchainTarget,
+    metrics: OverlappedFrameMetrics,
+    needs_reconfigure: &mut bool,
+    on_metrics: &mut impl FnMut(OverlappedFrameMetrics),
+) {
+    let reconfigure_after = target.reconfigure_after;
+    window.pre_present_notify();
+    queue.present(target.tex);
+    on_metrics(metrics);
+    if reconfigure_after {
+        *needs_reconfigure = true;
+    }
+}
+
+trait OverlappedPresentHost<H> {
+    type SurfaceTex: SurfaceTarget;
+
+    fn wait_pacing_budget(&mut self) -> Result<f64, Error>;
+    fn take_slot(&mut self) -> Result<Frame, Error>;
+    fn return_unused_slot(&mut self, frame: Frame);
+    fn drain_in_flight_and_present(&mut self) -> Result<(), Error>;
+    fn drain_gpu_discard(&mut self) -> Result<(), Error>;
+    fn surface_size(&self) -> (u32, u32);
+    fn has_surface(&self) -> bool;
+    fn is_configured(&self) -> bool;
+    fn reconfigure(&mut self);
+    fn recreate_surface(&mut self) -> Result<(), Error>;
+    fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>>;
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &mut self,
+        prepared: OwnedPreparedFrame,
+        payload: H,
+        tex: Self::SurfaceTex,
+        reconfigure_after: bool,
+        sample_start: Instant,
+        prep_ms: f64,
+        pre_sample_wait_ms: f64,
+    ) -> Result<(), Error>;
+}
+
+/// Executes one `RedrawRequested` cycle of the opt-in bounded 2-slot overlapped
+/// desktop presentation pipeline.
+///
+/// Order of operations:
+/// 1. Optional bounded pre-sample wait (wakes early and presents Frame `N - 1`
+///    immediately if the render worker finishes before the wait budget expires).
+/// 2. Sample wall-clock delta, step fixed simulation (`on_tick`), reset a
+///    recycled `Frame` slot, extract Frame `N` + immutable overlay payload `H`,
+///    and validate/bound into [`OwnedPreparedFrame`] in parallel with Frame `N - 1`.
+/// 3. Drain and present Frame `N - 1` on the main thread before acquiring Frame `N`'s
+///    swapchain texture (preserving single active swapchain acquire and bounded
+///    1-job worker depth).
+/// 4. Acquire Frame `N`'s swapchain texture on the main thread (handling every
+///    `SurfaceAcquire` variant and dimension mismatch, draining the GPU before
+///    any `reconfigure` / `recreate_surface` and returning unused slots on skips).
+/// 5. Dispatch Frame `N` + matching payload `H` + swapchain target to the worker.
+#[allow(clippy::too_many_arguments)]
+fn drive_overlapped_redraw<Host, F, T, H>(
+    host: &mut Host,
+    session: &mut LiveSession,
+    last_frame: &mut Instant,
+    resumed_from_hidden: &mut bool,
+    on_tick: &mut T,
+    extract: &mut F,
+    dt_override: Option<f64>,
+) -> Result<PresentOutcome, Error>
+where
+    Host: OverlappedPresentHost<H>,
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error>,
+    T: FnMut(&Sim),
+{
+    let pre_sample_wait_ms = host.wait_pacing_budget()?;
+
+    let sample_start = Instant::now();
+    let dt_s = match dt_override {
+        Some(dt) => {
+            *last_frame = sample_start;
+            dt
+        }
+        None => {
+            let dt = sample_start
+                .saturating_duration_since(*last_frame)
+                .as_secs_f64();
+            *last_frame = sample_start;
+            dt
+        }
+    };
+
+    let ticks = match session.step_frame_observing(dt_s, on_tick) {
+        Ok(ticks) => ticks,
+        Err(err) => {
+            let _ = host.drain_gpu_discard();
+            return Err(err);
+        }
+    };
+    if !session.should_render() {
+        host.drain_gpu_discard()?;
+        return Ok(PresentOutcome::Skipped);
+    }
+
+    let mut frame = match host.take_slot() {
+        Ok(frame) => frame,
+        Err(err) => {
+            let _ = host.drain_gpu_discard();
+            return Err(err);
+        }
+    };
+    if let Err(err) = frame.reset_from_sim(session.sim()) {
+        host.return_unused_slot(frame);
+        let _ = host.drain_gpu_discard();
+        return Err(err);
+    }
+    let extra_drop = std::mem::take(resumed_from_hidden);
+    let ctx = session.extract_context_with_drop(ticks, extra_drop);
+    let payload = match extract(&ctx, &mut frame) {
+        Ok(payload) => payload,
+        Err(err) => {
+            host.return_unused_slot(frame);
+            let _ = host.drain_gpu_discard();
+            return Err(err);
+        }
+    };
+    let prepared = match OwnedPreparedFrame::prepare_or_return(frame) {
+        Ok(prepared) => prepared,
+        Err((returned_frame, err)) => {
+            host.return_unused_slot(returned_frame);
+            let _ = host.drain_gpu_discard();
+            return Err(err);
+        }
+    };
+    // Measure full producer pre-dispatch work starting at `sample_start`
+    // (fixed-step sim + slot reset + extraction + OwnedPreparedFrame::prepare)
+    // so BoundedLatencyWait never oversleeps on sim-heavy or catchup frames.
+    let prep_ms = sample_start.elapsed().as_secs_f64() * 1000.0;
+
+    if let Err(err) = host.drain_in_flight_and_present() {
+        host.return_unused_slot(prepared.into_frame());
+        let _ = host.drain_gpu_discard();
+        return Err(err);
+    }
+
+    let (w, h) = host.surface_size();
+    if w == 0 || h == 0 {
+        host.return_unused_slot(prepared.into_frame());
+        return Ok(PresentOutcome::Skipped);
+    }
+    if !host.has_surface() {
+        if let Err(err) = host.drain_gpu_discard() {
+            host.return_unused_slot(prepared.into_frame());
+            return Err(err);
+        }
+        if let Err(err) = host.recreate_surface() {
+            host.return_unused_slot(prepared.into_frame());
+            return Err(err);
+        }
+    }
+    if !host.is_configured() {
+        if let Err(err) = host.drain_gpu_discard() {
+            host.return_unused_slot(prepared.into_frame());
+            return Err(err);
+        }
+        host.reconfigure();
+    }
+    let Some(acquired) = host.acquire_texture() else {
+        host.return_unused_slot(prepared.into_frame());
+        return Ok(PresentOutcome::Skipped);
+    };
+    let (tex, reconfigure_after) = match acquired {
+        SurfaceAcquire::Success(tex) => (tex, false),
+        SurfaceAcquire::Suboptimal(tex) => (tex, true),
+        SurfaceAcquire::Timeout => {
+            host.return_unused_slot(prepared.into_frame());
+            return Ok(PresentOutcome::TimedOut);
+        }
+        SurfaceAcquire::Occluded => {
+            host.return_unused_slot(prepared.into_frame());
+            return Ok(PresentOutcome::Occluded);
+        }
+        SurfaceAcquire::Outdated => {
+            host.return_unused_slot(prepared.into_frame());
+            host.drain_gpu_discard()?;
+            host.reconfigure();
+            return Ok(PresentOutcome::Skipped);
+        }
+        SurfaceAcquire::Lost => {
+            host.return_unused_slot(prepared.into_frame());
+            host.drain_gpu_discard()?;
+            host.recreate_surface()?;
+            return Ok(PresentOutcome::Skipped);
+        }
+        SurfaceAcquire::Validation => {
+            host.return_unused_slot(prepared.into_frame());
+            return Err(render_err(
+                "wgpu surface acquisition failed with a validation error",
+            ));
+        }
+    };
+    let (tw, th) = tex.dimensions();
+    if tw != w || th != h {
+        drop(tex);
+        host.return_unused_slot(prepared.into_frame());
+        host.drain_gpu_discard()?;
+        host.reconfigure();
+        return Ok(PresentOutcome::Skipped);
+    }
+
+    host.dispatch(
+        prepared,
+        payload,
+        tex,
+        reconfigure_after,
+        sample_start,
+        prep_ms,
+        pre_sample_wait_ms,
+    )?;
+    Ok(PresentOutcome::Presented)
+}
+
+struct OverlappedGpuPresentAdapter<'a, H: Send + 'static, M> {
+    gpu: &'a mut OverlappedGpuState<H>,
+    on_metrics: &'a mut M,
+}
+
+impl<H: Send + 'static, M: FnMut(OverlappedFrameMetrics)> OverlappedPresentHost<H>
+    for OverlappedGpuPresentAdapter<'_, H, M>
+{
+    type SurfaceTex = wgpu::SurfaceTexture;
+
+    fn wait_pacing_budget(&mut self) -> Result<f64, Error> {
+        let mut needs_reconfigure = false;
+        let window = &self.gpu.window;
+        let queue = &self.gpu.queue;
+        let on_metrics = &mut *self.on_metrics;
+        let waited = self.gpu.pipeline.wait_pacing_budget(|target, metrics| {
+            finish_swapchain_present(
+                window,
+                queue,
+                target,
+                metrics,
+                &mut needs_reconfigure,
+                on_metrics,
+            );
+        })?;
+        if needs_reconfigure {
+            self.gpu.drain_before_surface_change()?;
+            self.gpu.reconfigure();
+        }
+        Ok(waited)
+    }
+
+    fn take_slot(&mut self) -> Result<Frame, Error> {
+        self.gpu.pipeline.take_slot()
+    }
+
+    fn return_unused_slot(&mut self, frame: Frame) {
+        self.gpu.pipeline.return_unused_slot(frame);
+    }
+
+    fn drain_in_flight_and_present(&mut self) -> Result<(), Error> {
+        let mut needs_reconfigure = false;
+        let window = &self.gpu.window;
+        let queue = &self.gpu.queue;
+        let on_metrics = &mut *self.on_metrics;
+        self.gpu.pipeline.drain_in_flight(|target, metrics| {
+            finish_swapchain_present(
+                window,
+                queue,
+                target,
+                metrics,
+                &mut needs_reconfigure,
+                on_metrics,
+            );
+        })?;
+        if needs_reconfigure {
+            self.gpu.drain_before_surface_change()?;
+            self.gpu.reconfigure();
+        }
+        Ok(())
+    }
+
+    fn drain_gpu_discard(&mut self) -> Result<(), Error> {
+        self.gpu.drain_before_surface_change()
+    }
+
+    fn surface_size(&self) -> (u32, u32) {
+        (self.gpu.surface_cfg.width, self.gpu.surface_cfg.height)
+    }
+
+    fn has_surface(&self) -> bool {
+        self.gpu.surface.is_some()
+    }
+
+    fn is_configured(&self) -> bool {
+        self.gpu.configured
+    }
+
+    fn reconfigure(&mut self) {
+        self.gpu.reconfigure();
+    }
+
+    fn recreate_surface(&mut self) -> Result<(), Error> {
+        self.gpu.recreate_surface()
+    }
+
+    fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>> {
+        let surface = self.gpu.surface.as_ref()?;
+        Some(SurfaceAcquire::from_wgpu(surface.get_current_texture()))
+    }
+
+    fn dispatch(
+        &mut self,
+        prepared: OwnedPreparedFrame,
+        payload: H,
+        tex: Self::SurfaceTex,
+        reconfigure_after: bool,
+        sample_start: Instant,
+        prep_ms: f64,
+        pre_sample_wait_ms: f64,
+    ) -> Result<(), Error> {
+        let target = SwapchainTarget {
+            tex,
+            format: self.gpu.surface_cfg.format,
+            width: self.gpu.surface_cfg.width,
+            height: self.gpu.surface_cfg.height,
+            reconfigure_after,
+        };
+        self.gpu.pipeline.dispatch(
+            prepared,
+            payload,
+            target,
+            sample_start,
+            prep_ms,
+            pre_sample_wait_ms,
+        )
+    }
+}
+
+struct OverlappedDesktopApp<F, O, T, M, H: Send + 'static> {
+    cfg: PlatformConfig,
+    overlap_cfg: OverlapConfig,
+    session: LiveSession,
+    extract: F,
+    overlay: Option<O>,
+    on_tick: T,
+    on_metrics: M,
+    gpu: Option<OverlappedGpuState<H>>,
+    last_frame: Instant,
+    last_cursor: Option<(f64, f64)>,
+    retry_at: Option<Instant>,
+    resumed_from_hidden: bool,
+    error: Option<Error>,
+}
+
+impl<F, O, T, M, H> OverlappedDesktopApp<F, O, T, M, H>
+where
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
+    O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    T: FnMut(&Sim) + 'static,
+    M: FnMut(OverlappedFrameMetrics) + 'static,
+    H: Send + 'static,
+{
+    fn fail(&mut self, event_loop: &ActiveEventLoop, err: Error) {
+        if let Some(gpu) = &mut self.gpu {
+            let _ = gpu.drain_before_surface_change();
+        }
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+        event_loop.exit();
+    }
+
+    fn dispatch_event(&mut self, event_loop: &ActiveEventLoop, event: PlatformEvent) {
+        if let Err(err) = self.session.handle_event(event) {
+            self.fail(event_loop, err);
+        }
+    }
+}
+
+impl<F, O, T, M, H> ApplicationHandler for OverlappedDesktopApp<F, O, T, M, H>
+where
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
+    O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    T: FnMut(&Sim) + 'static,
+    M: FnMut(OverlappedFrameMetrics) + 'static,
+    H: Send + 'static,
+{
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+        let Some(overlay) = self.overlay.take() else {
+            self.fail(
+                event_loop,
+                render_err("overlapped desktop overlay callback was already consumed"),
+            );
+            return;
+        };
+        match OverlappedGpuState::new(event_loop, &self.cfg, self.overlap_cfg, overlay) {
+            Ok(gpu) => {
+                let sz = gpu.window.inner_size();
+                self.dispatch_event(
+                    event_loop,
+                    PlatformEvent::Resized {
+                        width: sz.width,
+                        height: sz.height,
+                    },
+                );
+                self.last_frame = Instant::now();
+                self.retry_at = None;
+                self.resumed_from_hidden = false;
+                if self.session.clock().accumulator_s() > 0.0 {
+                    self.session.clock_mut().reset_accumulator();
+                }
+                if self.session.should_render() {
+                    gpu.window.request_redraw();
+                }
+                self.gpu = Some(gpu);
+            }
+            Err(err) => self.fail(event_loop, err),
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(gpu) = &mut self.gpu
+                    && let Err(err) = gpu.drain_before_surface_change()
+                {
+                    self.fail(event_loop, err);
+                }
+                self.dispatch_event(event_loop, PlatformEvent::CloseRequested);
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                let was_renderable = self.session.should_render();
+                self.dispatch_event(
+                    event_loop,
+                    PlatformEvent::Resized {
+                        width: size.width,
+                        height: size.height,
+                    },
+                );
+                if self.error.is_some() {
+                    return;
+                }
+                if let Some(gpu) = &mut self.gpu {
+                    let resized = match gpu.resize(size.width, size.height) {
+                        Ok(resized) => resized,
+                        Err(err) => {
+                            self.fail(event_loop, err);
+                            return;
+                        }
+                    };
+                    if !was_renderable && self.session.should_render() {
+                        self.last_frame = Instant::now();
+                        self.retry_at = None;
+                        self.session.clock_mut().reset_accumulator();
+                        self.resumed_from_hidden = true;
+                        gpu.window.request_redraw();
+                    } else if resized && self.retry_at.is_none() && self.session.should_render() {
+                        gpu.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.last_cursor = None;
+                }
+                self.dispatch_event(event_loop, PlatformEvent::Focused(focused));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.last_cursor = None;
+            }
+            WindowEvent::Occluded(occluded) => {
+                let was_occluded = self.session.occluded();
+                if occluded
+                    && let Some(gpu) = &mut self.gpu
+                    && let Err(err) = gpu.drain_before_surface_change()
+                {
+                    self.fail(event_loop, err);
+                    return;
+                }
+                self.dispatch_event(event_loop, PlatformEvent::Occluded(occluded));
+                if was_occluded
+                    && !occluded
+                    && let Some(gpu) = &self.gpu
+                {
+                    self.last_frame = Instant::now();
+                    self.retry_at = None;
+                    self.session.clock_mut().reset_accumulator();
+                    self.resumed_from_hidden = true;
+                    if self.session.should_render() {
+                        gpu.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                if let Some(key) = translate_physical_key(event.physical_key) {
+                    self.dispatch_event(
+                        event_loop,
+                        PlatformEvent::Key {
+                            key,
+                            down: event.state == ElementState::Pressed,
+                        },
+                    );
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(button) = translate_mouse_button(button) {
+                    self.dispatch_event(
+                        event_loop,
+                        PlatformEvent::MouseButton {
+                            button,
+                            down: state == ElementState::Pressed,
+                        },
+                    );
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if !position.x.is_finite() || !position.y.is_finite() {
+                    return;
+                }
+                let (dx, dy) = match self.last_cursor {
+                    Some((px, py)) => ((position.x - px) as f32, (position.y - py) as f32),
+                    None => (0.0, 0.0),
+                };
+                self.last_cursor = Some((position.x, position.y));
+                let pos = (position.x as f32, position.y as f32);
+                if pos.0.is_finite() && pos.1.is_finite() && dx.is_finite() && dy.is_finite() {
+                    self.dispatch_event(
+                        event_loop,
+                        PlatformEvent::MouseMove {
+                            pos,
+                            delta: (dx, dy),
+                        },
+                    );
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some((dx, dy)) = translate_scroll_delta(delta) {
+                    self.dispatch_event(event_loop, PlatformEvent::Wheel { dx, dy });
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.retry_at = None;
+                let outcome = match &mut self.gpu {
+                    Some(gpu) => {
+                        let mut host = OverlappedGpuPresentAdapter {
+                            gpu,
+                            on_metrics: &mut self.on_metrics,
+                        };
+                        drive_overlapped_redraw(
+                            &mut host,
+                            &mut self.session,
+                            &mut self.last_frame,
+                            &mut self.resumed_from_hidden,
+                            &mut self.on_tick,
+                            &mut self.extract,
+                            None,
+                        )
+                    }
+                    None => return,
+                };
+                match outcome {
+                    Ok(PresentOutcome::Presented | PresentOutcome::Skipped) => {
+                        if self.session.should_render()
+                            && !self.session.close_requested()
+                            && let Some(gpu) = &self.gpu
+                        {
+                            gpu.window.request_redraw();
+                        }
+                    }
+                    Ok(PresentOutcome::TimedOut) => {
+                        self.retry_at = Some(Instant::now() + TIMEOUT_BACKOFF);
+                    }
+                    Ok(PresentOutcome::Occluded) => {
+                        if let Some(gpu) = &mut self.gpu
+                            && let Err(err) = gpu.drain_before_surface_change()
+                        {
+                            self.fail(event_loop, err);
+                            return;
+                        }
+                        self.dispatch_event(event_loop, PlatformEvent::Occluded(true));
+                    }
+                    Err(err) => self.fail(event_loop, err),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.error.is_some() || self.session.close_requested() {
+            event_loop.exit();
+            return;
+        }
+        if !self.session.should_render() {
+            self.retry_at = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if let Some(deadline) = self.retry_at {
+            if Instant::now() >= deadline {
+                self.retry_at = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+fn noop_snapshot_overlay<H>(_: &SnapshotOverlayContext<'_, H>) -> Result<(), Error> {
+    Ok(())
+}
+
+fn noop_metrics_observer(_: OverlappedFrameMetrics) {}
+
+#[allow(clippy::too_many_arguments)]
+fn run_overlapped_desktop_inner<F, O, T, M, H>(
+    sim: Sim,
+    bindings: Bindings,
+    cfg: PlatformConfig,
+    overlap_cfg: OverlapConfig,
+    extract: F,
+    overlay: O,
+    on_tick: T,
+    on_metrics: M,
+) -> Result<InputRecord, Error>
+where
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
+    O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    T: FnMut(&Sim) + 'static,
+    M: FnMut(OverlappedFrameMetrics) + 'static,
+    H: Send + 'static,
+{
+    overlap_cfg.validate()?;
+    let session = LiveSession::new(sim, bindings, &cfg)?;
+    let event_loop = EventLoop::new()
+        .map_err(|e| render_err(format!("failed to create desktop event loop: {e}")))?;
+
+    let mut app = OverlappedDesktopApp {
+        cfg,
+        overlap_cfg,
+        session,
+        extract,
+        overlay: Some(overlay),
+        on_tick,
+        on_metrics,
+        gpu: None,
+        last_frame: Instant::now(),
+        last_cursor: None,
+        retry_at: None,
+        resumed_from_hidden: false,
+        error: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| render_err(format!("desktop event loop failed: {e}")))?;
+
+    if let Some(err) = app.error {
+        return Err(err);
+    }
+    Ok(app.session.record())
+}
+
+/// Composable opt-in builder for a bounded 2-slot overlapped desktop window
+/// session (Issue #218).
+///
+/// Serial presentation on [`DesktopRunner`] remains the default for GPU-bound
+/// scenes and lowest input-to-submit latency. Opt into [`OverlappedDesktopRunner`]
+/// on CPU-bound scenes where preparing Frame `N + 1` (`extract` +
+/// `OwnedPreparedFrame::prepare`) overlaps profitably with GPU encoding and
+/// submission of Frame `N` on a single render worker thread.
+///
+/// # Ownership & Frame-Matched HUD Guarantee
+/// - The main thread strictly owns `EventLoop`, `Window`, `Surface`, `Sim`,
+///   `Bindings`, `LiveSession`, `extract`, `on_tick`, `on_metrics`,
+///   `get_current_texture()`, `pre_present_notify()`, `queue.present()`, and
+///   swapchain reconfiguration (`surface.configure` / surface recreation).
+/// - Every `extract(&ExtractContext<'_>, &mut Frame) -> Result<H, Error>` call
+///   receives a recycled `&mut Frame` slot (pre-reset via `Frame::reset_from_sim`,
+///   retaining `Vec` capacities) and returns an owned, immutable overlay payload
+///   `H: Send + 'static` captured from the exact same tick and presentation fraction.
+/// - The single render worker owns `Renderer`, `FramePacer`, and `overlay`,
+///   invoking `overlay(&SnapshotOverlayContext<'_, H>)` with the exact payload
+///   paired with that `Frame` so HUD overlays never read Frame `N + 1`'s state.
+#[must_use = "call `.run()` to launch the overlapped desktop window"]
+pub struct OverlappedDesktopRunner<
+    F,
+    H = (),
+    O = fn(&SnapshotOverlayContext<'_, H>) -> Result<(), Error>,
+    T = fn(&Sim),
+    M = fn(OverlappedFrameMetrics),
+> {
+    sim: Sim,
+    bindings: Bindings,
+    cfg: PlatformConfig,
+    overlap_cfg: OverlapConfig,
+    extract: F,
+    overlay: O,
+    on_tick: T,
+    on_metrics: M,
+    _marker: std::marker::PhantomData<fn() -> H>,
+}
+
+impl<F, H> OverlappedDesktopRunner<F, H>
+where
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
+    H: Send + 'static,
+{
+    /// Creates an opt-in overlapped desktop runner whose `extract` callback
+    /// populates a recycled `&mut Frame` slot and returns an owned, immutable
+    /// overlay snapshot `H` matching that frame.
+    pub fn new(
+        sim: Sim,
+        bindings: Bindings,
+        cfg: PlatformConfig,
+        overlap_cfg: OverlapConfig,
+        extract: F,
+    ) -> Self {
+        Self {
+            sim,
+            bindings,
+            cfg,
+            overlap_cfg,
+            extract,
+            overlay: noop_snapshot_overlay::<H>,
+            on_tick: noop_tick_observer,
+            on_metrics: noop_metrics_observer,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<F, H, O, T, M> OverlappedDesktopRunner<F, H, O, T, M>
+where
+    F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
+    H: Send + 'static,
+    O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    T: FnMut(&Sim) + 'static,
+    M: FnMut(OverlappedFrameMetrics) + 'static,
+{
+    /// Attaches a `Send` post-tonemap presentation `overlay` callback executed on
+    /// the render worker with [`SnapshotOverlayContext`] carrying the immutable
+    /// payload `H` captured alongside the rendered `Frame`.
+    pub fn with_overlay<O2>(self, overlay: O2) -> OverlappedDesktopRunner<F, H, O2, T, M>
+    where
+        O2: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    {
+        OverlappedDesktopRunner {
+            sim: self.sim,
+            bindings: self.bindings,
+            cfg: self.cfg,
+            overlap_cfg: self.overlap_cfg,
+            extract: self.extract,
+            overlay,
+            on_tick: self.on_tick,
+            on_metrics: self.on_metrics,
+            _marker: self._marker,
+        }
+    }
+
+    /// Attaches a read-only post-tick observer invoked on the main thread once
+    /// after each committed fixed simulation tick (identical contract to
+    /// [`DesktopRunner::with_tick_observer`]).
+    pub fn with_tick_observer<T2>(self, on_tick: T2) -> OverlappedDesktopRunner<F, H, O, T2, M>
+    where
+        T2: FnMut(&Sim) + 'static,
+    {
+        OverlappedDesktopRunner {
+            sim: self.sim,
+            bindings: self.bindings,
+            cfg: self.cfg,
+            overlap_cfg: self.overlap_cfg,
+            extract: self.extract,
+            overlay: self.overlay,
+            on_tick,
+            on_metrics: self.on_metrics,
+            _marker: self._marker,
+        }
+    }
+
+    /// Attaches a main-thread observer receiving [`OverlappedFrameMetrics`]
+    /// (prep time, render+pace time, pre-sample wait, and sample-to-submit age)
+    /// as each presented overlapped frame completes.
+    pub fn with_metrics_observer<M2>(
+        self,
+        on_metrics: M2,
+    ) -> OverlappedDesktopRunner<F, H, O, T, M2>
+    where
+        M2: FnMut(OverlappedFrameMetrics) + 'static,
+    {
+        OverlappedDesktopRunner {
+            sim: self.sim,
+            bindings: self.bindings,
+            cfg: self.cfg,
+            overlap_cfg: self.overlap_cfg,
+            extract: self.extract,
+            overlay: self.overlay,
+            on_tick: self.on_tick,
+            on_metrics,
+            _marker: self._marker,
+        }
+    }
+
+    /// Launches the interactive overlapped desktop window and returns the
+    /// session's lossless [`InputRecord`] when the user closes the window.
+    pub fn run(self) -> Result<InputRecord, Error> {
+        run_overlapped_desktop_inner(
+            self.sim,
+            self.bindings,
+            self.cfg,
+            self.overlap_cfg,
+            self.extract,
+            self.overlay,
+            self.on_tick,
+            self.on_metrics,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2581,5 +3588,734 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         .unwrap()
         .unwrap();
         assert_eq!(f_p1.ir_hash().unwrap(), f_p2.ir_hash().unwrap());
+    }
+
+    struct FakeOverlappedHost {
+        size: (u32, u32),
+        has_surface: bool,
+        configured: bool,
+        acquires: std::collections::VecDeque<Option<SurfaceAcquire<FakeTex>>>,
+        free_slots: Vec<Frame>,
+        in_flight: Option<(OwnedPreparedFrame, u64, bool)>,
+        log: Vec<String>,
+        presented: Vec<(u64, u64, bool)>,
+        dispatched_prep_ms: Vec<f64>,
+        fail_wait: Option<Error>,
+        fail_drain_present: Option<Error>,
+        fail_recreate: Option<Error>,
+        complete_during_wait: bool,
+        wait_return_ms: f64,
+    }
+
+    impl FakeOverlappedHost {
+        fn new(w: u32, h: u32) -> Self {
+            Self {
+                size: (w, h),
+                has_surface: true,
+                configured: true,
+                acquires: std::collections::VecDeque::new(),
+                free_slots: vec![Frame::default(), Frame::default()],
+                in_flight: None,
+                log: Vec::new(),
+                presented: Vec::new(),
+                dispatched_prep_ms: Vec::new(),
+                fail_wait: None,
+                fail_drain_present: None,
+                fail_recreate: None,
+                complete_during_wait: false,
+                wait_return_ms: 0.0,
+            }
+        }
+    }
+
+    impl OverlappedPresentHost<u64> for FakeOverlappedHost {
+        type SurfaceTex = FakeTex;
+
+        fn wait_pacing_budget(&mut self) -> Result<f64, Error> {
+            self.log.push("wait".into());
+            if let Some(err) = self.fail_wait.take() {
+                return Err(err);
+            }
+            if self.complete_during_wait
+                && let Some((prep, payload, reconf)) = self.in_flight.take()
+            {
+                let tick = prep.frame().tick;
+                self.free_slots.push(prep.into_frame());
+                self.presented.push((tick, payload, reconf));
+                if reconf {
+                    self.log.push("wait_drain_gpu_discard".into());
+                    self.log.push("wait_reconfigure".into());
+                    self.configured = true;
+                }
+            }
+            Ok(self.wait_return_ms)
+        }
+
+        fn take_slot(&mut self) -> Result<Frame, Error> {
+            self.log.push("take_slot".into());
+            let mut slot = self
+                .free_slots
+                .pop()
+                .ok_or_else(|| render_err("no free overlapped slot"))?;
+            slot.clear_for_reuse();
+            Ok(slot)
+        }
+
+        fn return_unused_slot(&mut self, mut frame: Frame) {
+            self.log.push("return_slot".into());
+            frame.clear_for_reuse();
+            self.free_slots.push(frame);
+        }
+
+        fn drain_in_flight_and_present(&mut self) -> Result<(), Error> {
+            self.log.push("drain_present".into());
+            if let Some(err) = self.fail_drain_present.take() {
+                if let Some((prep, _, _)) = self.in_flight.take() {
+                    self.free_slots.push(prep.into_frame());
+                }
+                return Err(err);
+            }
+            if let Some((prep, payload, reconf)) = self.in_flight.take() {
+                let tick = prep.frame().tick;
+                self.free_slots.push(prep.into_frame());
+                self.presented.push((tick, payload, reconf));
+                if reconf {
+                    self.log.push("drain_gpu_discard".into());
+                    self.log.push("reconfigure".into());
+                    self.configured = true;
+                }
+            }
+            Ok(())
+        }
+
+        fn drain_gpu_discard(&mut self) -> Result<(), Error> {
+            self.log.push("drain_gpu_discard".into());
+            if let Some((prep, _, _)) = self.in_flight.take() {
+                self.free_slots.push(prep.into_frame());
+            }
+            Ok(())
+        }
+
+        fn surface_size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        fn has_surface(&self) -> bool {
+            self.has_surface
+        }
+
+        fn is_configured(&self) -> bool {
+            self.configured
+        }
+
+        fn reconfigure(&mut self) {
+            self.log.push("reconfigure".into());
+            self.configured = self.has_surface && self.size.0 > 0 && self.size.1 > 0;
+        }
+
+        fn recreate_surface(&mut self) -> Result<(), Error> {
+            self.log.push("recreate_surface".into());
+            if let Some(err) = self.fail_recreate.take() {
+                return Err(err);
+            }
+            self.has_surface = true;
+            self.reconfigure();
+            Ok(())
+        }
+
+        fn acquire_texture(&mut self) -> Option<SurfaceAcquire<Self::SurfaceTex>> {
+            self.log.push("acquire".into());
+            self.acquires.pop_front().flatten()
+        }
+
+        fn dispatch(
+            &mut self,
+            prepared: OwnedPreparedFrame,
+            payload: u64,
+            _tex: Self::SurfaceTex,
+            reconfigure_after: bool,
+            _sample_start: Instant,
+            prep_ms: f64,
+            _pre_sample_wait_ms: f64,
+        ) -> Result<(), Error> {
+            self.log
+                .push(format!("dispatch({})", prepared.frame().tick));
+            self.dispatched_prep_ms.push(prep_ms);
+            assert!(
+                self.in_flight.is_none(),
+                "dispatch called while prior frame was still in flight"
+            );
+            self.in_flight = Some((prepared, payload, reconfigure_after));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn overlapped_redraw_handles_all_swapchain_states_and_conserves_slots() {
+        use scrim_core::{App, Config};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let cfg = PlatformConfig::default();
+        let mut session = LiveSession::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            &cfg,
+        )
+        .unwrap();
+        let mut host = FakeOverlappedHost::new(640, 360);
+        let mut last_frame = Instant::now();
+        let mut resumed = false;
+        let mut extract_ok = |ctx: &ExtractContext<'_>, frame: &mut Frame| -> Result<u64, Error> {
+            assert_eq!(frame.tick, ctx.sim().tick());
+            Ok(ctx.sim().tick())
+        };
+
+        // 1) Normal Success followed by Suboptimal: Frame 1 is presented before Frame 2 dispatches,
+        //    and Suboptimal triggers drain_gpu_discard + reconfigure on completion.
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Suboptimal(FakeTex(640, 360))));
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        assert_eq!(host.free_slots.len(), 1);
+        assert_eq!(host.presented, Vec::<(u64, u64, bool)>::new());
+
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        // Frame 1 was drained & presented before Frame 2 was dispatched; slot count stays 1 free + 1 in-flight.
+        assert_eq!(host.presented, vec![(1, 1, false)]);
+        assert_eq!(host.free_slots.len(), 1);
+
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        // Suboptimal Frame 2 presented and triggered drain + reconfigure before Frame 3 acquired!
+        assert_eq!(host.presented, vec![(1, 1, false), (2, 2, true)]);
+        assert!(host.log.contains(&"reconfigure".to_string()));
+        assert_eq!(host.free_slots.len(), 1);
+
+        // 2) Timeout, Occluded, Outdated, Lost, Dimension Mismatch, 0x0, and Validation
+        //    all conserve both Frame slots and drain GPU before surface mutation.
+        host.log.clear();
+        host.acquires.push_back(Some(SurfaceAcquire::Timeout));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::TimedOut
+        );
+        // Frame 3 was drained & presented, Frame 4's slot was returned -> both slots free!
+        assert_eq!(host.presented.len(), 3);
+        assert_eq!(host.free_slots.len(), 2);
+
+        host.acquires.push_back(Some(SurfaceAcquire::Occluded));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Occluded
+        );
+        assert_eq!(host.free_slots.len(), 2);
+
+        host.log.clear();
+        host.acquires.push_back(Some(SurfaceAcquire::Outdated));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(host.free_slots.len(), 2);
+        let d_pos = host
+            .log
+            .iter()
+            .position(|s| s == "drain_gpu_discard")
+            .unwrap();
+        let r_pos = host.log.iter().position(|s| s == "reconfigure").unwrap();
+        assert!(
+            d_pos < r_pos,
+            "must drain GPU before reconfigure on Outdated"
+        );
+
+        host.log.clear();
+        host.acquires.push_back(Some(SurfaceAcquire::Lost));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(host.free_slots.len(), 2);
+        let d_pos = host
+            .log
+            .iter()
+            .position(|s| s == "drain_gpu_discard")
+            .unwrap();
+        let rec_pos = host
+            .log
+            .iter()
+            .position(|s| s == "recreate_surface")
+            .unwrap();
+        assert!(
+            d_pos < rec_pos,
+            "must drain GPU before recreate_surface on Lost"
+        );
+
+        host.log.clear();
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(320, 180))));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(host.free_slots.len(), 2);
+        assert!(host.log.contains(&"reconfigure".to_string()));
+
+        host.acquires.push_back(Some(SurfaceAcquire::Validation));
+        let err = drive_overlapped_redraw(
+            &mut host,
+            &mut session,
+            &mut last_frame,
+            &mut resumed,
+            &mut |_| {},
+            &mut extract_ok,
+            Some(0.0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert_eq!(host.free_slots.len(), 2);
+
+        // 0x0 surface size skips and returns the slot cleanly.
+        host.size = (0, 0);
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(host.free_slots.len(), 2);
+        host.size = (640, 360);
+
+        // Missing surface & unconfigured surface recover cleanly after draining GPU.
+        host.has_surface = false;
+        host.configured = false;
+        host.log.clear();
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut extract_ok,
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        assert!(host.has_surface && host.configured);
+        assert_eq!(host.free_slots.len(), 1);
+
+        // 3) Extraction error, invalid Frame (prepare_or_return error), and in-flight worker error
+        //    all return slots and drain pending GPU work cleanly.
+        let err = drive_overlapped_redraw(
+            &mut host,
+            &mut session,
+            &mut last_frame,
+            &mut resumed,
+            &mut |_| {},
+            &mut |_ctx: &ExtractContext<'_>, _frame: &mut Frame| -> Result<u64, Error> {
+                Err(Error::new("E-EXTRACT", "synthetic extract failure"))
+            },
+            Some(0.0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-EXTRACT");
+        assert!(host.in_flight.is_none());
+        assert_eq!(host.free_slots.len(), 2);
+
+        let err = drive_overlapped_redraw(
+            &mut host,
+            &mut session,
+            &mut last_frame,
+            &mut resumed,
+            &mut |_| {},
+            &mut |_ctx: &ExtractContext<'_>, frame: &mut Frame| -> Result<u64, Error> {
+                frame.elapsed_s = -1.0; // invalid Frame rejected by OwnedPreparedFrame::prepare_or_return
+                Ok(0)
+            },
+            Some(0.0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        assert_eq!(host.free_slots.len(), 2);
+
+        host.fail_drain_present = Some(Error::new("E-OVERLAY", "synthetic worker failure"));
+        let err = drive_overlapped_redraw(
+            &mut host,
+            &mut session,
+            &mut last_frame,
+            &mut resumed,
+            &mut |_| {},
+            &mut extract_ok,
+            Some(0.0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-OVERLAY");
+        assert_eq!(host.free_slots.len(), 2);
+
+        // 4) Pause (Time::paused = true) pins alpha == 1.0, and minimize/restore preserves
+        //    `resumed_from_hidden` across skipped draws and delivers `time_dropped == true` once.
+        session
+            .sim_mut()
+            .world
+            .try_resource_mut::<scrim_core::Time>()
+            .unwrap()
+            .paused = true;
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+        let mut saw_paused = false;
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut |ctx: &ExtractContext<'_>, _frame: &mut Frame| -> Result<u64, Error> {
+                    assert!(ctx.paused());
+                    assert_eq!(ctx.alpha(), 1.0);
+                    saw_paused = true;
+                    Ok(ctx.sim().tick())
+                },
+                Some(0.5 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        assert!(saw_paused);
+        assert_eq!(host.free_slots.len(), 1);
+
+        // Minimizing (0x0) drains pending GPU work, skips extract, and keeps resumed_from_hidden set.
+        resumed = true;
+        session
+            .handle_event(PlatformEvent::Resized {
+                width: 0,
+                height: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut |_ctx: &ExtractContext<'_>, _frame: &mut Frame| -> Result<u64, Error> {
+                    panic!("extract must not run while minimized");
+                },
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert!(resumed, "minimized draw must preserve resumed_from_hidden");
+        assert!(host.in_flight.is_none());
+        assert_eq!(host.free_slots.len(), 2);
+
+        // Restoring non-zero size delivers `time_dropped == true` once and clears the flag.
+        session
+            .handle_event(PlatformEvent::Resized {
+                width: 640,
+                height: 360,
+            })
+            .unwrap();
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+        let mut saw_drop = false;
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut |ctx: &ExtractContext<'_>, _frame: &mut Frame| -> Result<u64, Error> {
+                    saw_drop = ctx.time_dropped();
+                    Ok(ctx.sim().tick())
+                },
+                Some(0.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        assert!(saw_drop);
+        assert!(!resumed);
+
+        // Error during wait_pacing_budget aborts cleanly without extracting.
+        host.fail_wait = Some(Error::new("E-WAIT", "synthetic pacing worker failure"));
+        let err = drive_overlapped_redraw(
+            &mut host,
+            &mut session,
+            &mut last_frame,
+            &mut resumed,
+            &mut |_| {},
+            &mut |_ctx: &ExtractContext<'_>, _frame: &mut Frame| -> Result<u64, Error> {
+                panic!("extract must not run if wait_pacing_budget errored");
+            },
+            Some(0.0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-WAIT");
+    }
+
+    #[test]
+    fn overlapped_desktop_runner_composes_hooks_and_validates_config_fast() {
+        use scrim_core::{App, Config};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let cfg = PlatformConfig::default();
+
+        // Invalid OverlapConfig fails fast with E-RENDER before creating an OS event loop.
+        let bad_overlap = OverlapConfig {
+            max_in_flight: 0,
+            ..OverlapConfig::default()
+        };
+        let err = OverlappedDesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            bad_overlap,
+            |ctx, _frame| Ok(ctx.sim().tick()),
+        )
+        .run()
+        .unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+
+        // Verify builder composes capturing extractors, Send overlays, tick observers, and
+        // metrics observers in any order without opening a window.
+        let mut tick_log = Vec::<u64>::new();
+        let mut metric_log = Vec::<OverlappedFrameMetrics>::new();
+        let mut worker_ticks = Vec::<u64>::new();
+        let r1 = OverlappedDesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg.clone(),
+            OverlapConfig::default(),
+            |ctx, frame| {
+                assert_eq!(frame.tick, ctx.sim().tick());
+                Ok(ctx.sim().tick())
+            },
+        )
+        .with_overlay(move |ctx| {
+            worker_ticks.push(*ctx.payload);
+            Ok(())
+        })
+        .with_tick_observer(move |sim| tick_log.push(sim.tick()))
+        .with_metrics_observer(move |m| metric_log.push(m));
+
+        let r2 = OverlappedDesktopRunner::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            cfg,
+            OverlapConfig::default(),
+            |ctx, _frame| Ok(ctx.sim().tick()),
+        )
+        .with_metrics_observer(|_| {})
+        .with_tick_observer(|_| {})
+        .with_overlay(|_| Ok(()));
+
+        drop((r1, r2));
+    }
+
+    #[test]
+    fn should_reconfigure_on_resize_skips_noop_and_clamped_unchanged_events() {
+        // Configured matching size is a no-op (must NOT drain GPU or discard in-flight frame).
+        assert_eq!(
+            should_reconfigure_on_resize((640, 360), true, (640, 360), 8192),
+            None
+        );
+        // HiDPI sizes above MAX_SURFACE_DIMENSION that clamp to the same (4096, 2160) are no-ops.
+        assert_eq!(
+            should_reconfigure_on_resize((4096, 2160), true, (5120, 2160), 8192),
+            None
+        );
+        // Repeated minimized (0, 0) while already unconfigured is a no-op.
+        assert_eq!(
+            should_reconfigure_on_resize((0, 0), false, (0, 720), 8192),
+            None
+        );
+        // Unconfigured non-zero surface MUST reconfigure even if dimensions match.
+        assert_eq!(
+            should_reconfigure_on_resize((640, 360), false, (640, 360), 8192),
+            Some((640, 360))
+        );
+        // Genuine size change and minimize transition MUST drain & reconfigure.
+        assert_eq!(
+            should_reconfigure_on_resize((640, 360), true, (800, 600), 8192),
+            Some((800, 600))
+        );
+        assert_eq!(
+            should_reconfigure_on_resize((640, 360), true, (0, 0), 8192),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn overlapped_redraw_prep_ms_includes_sim_step_and_wait_handles_suboptimal_reconfigure() {
+        use scrim_core::{App, Config};
+
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let cfg = PlatformConfig::default();
+        let mut session = LiveSession::new(
+            app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            &cfg,
+        )
+        .unwrap();
+        let mut host = FakeOverlappedHost::new(640, 360);
+        let mut last_frame = Instant::now();
+        let mut resumed = false;
+
+        // Dispatch a Suboptimal frame with a 6ms on_tick sim cost and assert prep_ms captures it!
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Suboptimal(FakeTex(640, 360))));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {
+                    std::thread::sleep(Duration::from_millis(6));
+                },
+                &mut |ctx, _frame| Ok(ctx.sim().tick()),
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        assert!(
+            host.dispatched_prep_ms[0] >= 4.5,
+            "prep_ms must include step_frame_observing/on_tick work, got {} ms",
+            host.dispatched_prep_ms[0]
+        );
+
+        // Next redraw completes the Suboptimal frame inside wait_pacing_budget before acquiring!
+        host.log.clear();
+        host.complete_during_wait = true;
+        host.acquires
+            .push_back(Some(SurfaceAcquire::Success(FakeTex(640, 360))));
+        assert_eq!(
+            drive_overlapped_redraw(
+                &mut host,
+                &mut session,
+                &mut last_frame,
+                &mut resumed,
+                &mut |_| {},
+                &mut |ctx, _frame| Ok(ctx.sim().tick()),
+                Some(1.0 / 60.0),
+            )
+            .unwrap(),
+            PresentOutcome::Presented
+        );
+        let wait_rec = host
+            .log
+            .iter()
+            .position(|s| s == "wait_reconfigure")
+            .expect("Suboptimal frame completing in wait_pacing_budget must reconfigure");
+        let acq = host
+            .log
+            .iter()
+            .position(|s| s == "acquire")
+            .expect("next frame acquire must follow");
+        assert!(wait_rec < acq);
+        assert_eq!(host.presented, vec![(1, 1, true)]);
+        assert_eq!(host.free_slots.len(), 1);
     }
 }
