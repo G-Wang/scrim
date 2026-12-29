@@ -750,6 +750,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrim-kit"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "scrim-anim",
+ "scrim-core",
+ "scrim-math",
+ "scrim-physics",
+ "scrim-render",
+ "scrim-render-ir",
+]
+
+[[package]]
 name = "scrim-math"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1384,6 +1396,7 @@ dependencies = [
  "scrim-audio",
  "scrim-core",
  "scrim-gltf",
+ "scrim-kit",
  "scrim-math",
  "scrim-nav",
  "scrim-physics",

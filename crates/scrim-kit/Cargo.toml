@@ -1,0 +1,40 @@
+[package]
+name = "scrim-kit"
+description = "Opt-in Tier-3 companion toolkit for Scrim: deformed-vertex SDF QA, pose-to-physics handoff, rig landmark checks, and validated WGSL SurfaceShader presets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Minimal default so consumers pull only the exact Tier-1/Tier-2 IR modules they need.
+default = []
+qa = ["dep:scrim-render-ir"]
+physics-handoff = ["dep:scrim-anim", "dep:scrim-physics"]
+rig-helpers = ["dep:scrim-anim"]
+surface-presets = ["dep:scrim-render-ir"]
+full = ["qa", "physics-handoff", "rig-helpers", "surface-presets"]
+
+# Pure CPU-only companion crate: zero GPU, windowing, or audio-device runtime deps; wasm32-clean.
+[dependencies]
+scrim-anim = { version = "0.1.0-alpha.1", path = "../scrim-anim", optional = true }
+scrim-core = { version = "0.1.0-alpha.1", path = "../scrim-core" }
+scrim-math = { version = "0.1.0-alpha.1", path = "../scrim-math" }
+scrim-physics = { version = "0.1.0-alpha.1", path = "../scrim-physics", optional = true }
+scrim-render-ir = { version = "0.1.0-alpha.1", path = "../scrim-render-ir", optional = true }
+
+[dev-dependencies]
+scrim-render = { path = "../scrim-render" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "qa_and_handoff"
+required-features = ["qa", "physics-handoff", "rig-helpers"]
+
+[[test]]
+name = "surface_presets_gpu"
+required-features = ["surface-presets"]
