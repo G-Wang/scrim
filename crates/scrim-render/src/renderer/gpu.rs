@@ -49,12 +49,15 @@ pub(super) struct FrameUniformsGpu {
     pub(super) sun_filter_v_row: [f32; 4],
     pub(super) sun_filter_t_row: [f32; 4],
     pub(super) sun_filter_params: [f32; 4],
+    pub(super) surface_field_u_row: [f32; 4],
+    pub(super) surface_field_v_row: [f32; 4],
+    pub(super) surface_field_params: [f32; 4],
 }
 
 pub(super) const LIGHT_VIEW_PROJ_OFFSET: u64 =
     std::mem::offset_of!(FrameUniformsGpu, light_view_proj) as u64;
 const _: () = assert!(LIGHT_VIEW_PROJ_OFFSET == 64);
-const _: () = assert!(size_of::<FrameUniformsGpu>() == 1568);
+const _: () = assert!(size_of::<FrameUniformsGpu>() == 1616);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -594,6 +597,18 @@ pub(super) fn resolve_sun_light_filter(
         .map(|proj| Some((filter.texture, proj)))
 }
 
+pub(super) fn resolve_surface_field(
+    frame: &Frame,
+) -> Option<(u64, crate::ir::SurfaceFieldProjection)> {
+    let field = frame.surface_field?;
+    let tex = frame.textures.get(&field.texture)?;
+    if tex.color_space() != crate::ir::TextureColorSpace::Linear {
+        return None;
+    }
+    let proj = field.projection_rows().ok()?;
+    Some((field.texture, proj))
+}
+
 pub(super) fn build_frame_uniforms(
     frame: &Frame,
     camera: &Camera,
@@ -678,6 +693,12 @@ pub(super) fn build_frame_uniforms(
             None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
         };
 
+    let (surface_field_u_row, surface_field_v_row, surface_field_params) =
+        match resolve_surface_field(frame) {
+            Some((_, proj)) => (proj.u_row, proj.v_row, [1.0, 0.0, 0.0, 0.0]),
+            None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+        };
+
     FrameUniformsGpu {
         view_proj: view_proj.to_cols_array_2d(),
         light_view_proj: sun_shadow.light_vp.to_cols_array_2d(),
@@ -750,6 +771,9 @@ pub(super) fn build_frame_uniforms(
         sun_filter_v_row,
         sun_filter_t_row,
         sun_filter_params,
+        surface_field_u_row,
+        surface_field_v_row,
+        surface_field_params,
     }
 }
 

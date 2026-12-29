@@ -34,6 +34,9 @@ struct FrameUniforms {
     sun_filter_v_row: vec4<f32>,
     sun_filter_t_row: vec4<f32>,
     sun_filter_params: vec4<f32>,
+    surface_field_u_row: vec4<f32>,
+    surface_field_v_row: vec4<f32>,
+    surface_field_params: vec4<f32>,
 }
 
 struct InstanceGpu {

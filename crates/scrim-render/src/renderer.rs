@@ -70,6 +70,8 @@ mod shadow;
 mod skin;
 #[cfg(test)]
 mod skin_tests;
+#[cfg(test)]
+mod surface_field_tests;
 mod surface_shader;
 mod surface_shader_splice;
 #[cfg(test)]
@@ -101,7 +103,7 @@ use gpu::{
     FrameUniformsGpu, GpuMesh, InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, RunEmitter,
     SurfacePipelineResolver, build_frame_uniforms, build_instance_gpu, diff_instance_span,
     needs_world_overflow_check, primitive_cache_key, resolve_sun_light_filter,
-    upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
+    resolve_surface_field, upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
 };
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
@@ -147,8 +149,7 @@ pub struct Renderer {
     shadow_atlas_dims: [u32; 2],
     sun_cascade_vp_staging_buf: Option<wgpu::Buffer>,
     shadow_sampler: wgpu::Sampler,
-    sss_lut_view: wgpu::TextureView,
-    ltc_lut_view: wgpu::TextureView,
+    pbr_lut_view: wgpu::TextureView,
     area_light_uniform_buf: wgpu::Buffer,
     area_light_active_last_frame: bool,
     point_shadow_fallback_view: wgpu::TextureView,
@@ -160,6 +161,7 @@ pub struct Renderer {
     reflection_probe_fallback_view: wgpu::TextureView,
     reflection_probe_cache: Option<reflection_probe::ReflectionProbeGpuCache>,
     bound_sun_filter_upload_id: Option<u64>,
+    bound_surface_field_upload_id: Option<u64>,
     readback_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
     primitive_cache: BTreeMap<String, GpuMesh>,

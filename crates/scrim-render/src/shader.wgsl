@@ -34,6 +34,9 @@ struct FrameUniforms {
     sun_filter_v_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_v_row) -> aperture v in [0, 1]
     sun_filter_t_row: vec4<f32>,    // dot(vec4(world_pos, 1.0), sun_filter_t_row) -> ray distance t toward sun
     sun_filter_params: vec4<f32>,   // x = active (0/1), y = one_sided (0/1), zw = 0
+    surface_field_u_row: vec4<f32>, // dot(vec4(world_pos, 1.0), surface_field_u_row) -> field u in [0, 1]
+    surface_field_v_row: vec4<f32>, // dot(vec4(world_pos, 1.0), surface_field_v_row) -> field v in [0, 1]
+    surface_field_params: vec4<f32>,// x = active (0/1), yzw = 0
 }
 
 struct InstanceGpu {
@@ -84,7 +87,7 @@ var shadow_map: texture_depth_2d;
 var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(2)
-var sss_lut_tex: texture_2d<f32>;
+var pbr_lut_tex: texture_2d<f32>;
 
 @group(1) @binding(3)
 var point_shadow_atlas: texture_depth_2d;
@@ -109,7 +112,7 @@ struct AreaLightUniforms {
 }
 
 @group(1) @binding(6)
-var ltc_lut_tex: texture_2d<f32>;
+var surface_field_tex: texture_2d<f32>;
 
 @group(1) @binding(7)
 var<uniform> area_lights: AreaLightUniforms;
@@ -471,24 +474,24 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
     return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-// Exact ClampToEdge 4-tap bilinear lookup into the 129x65 Rgba16Float pre-integrated
-// skin SSS delta LUT using textureLoad (zero extra sampler, valid in non-uniform flow,
-// works identically regardless of Rgba16Float hardware filterability).
+// Exact ClampToEdge 4-tap bilinear lookup into rows [0, 65) x cols [0, 129) of the
+// packed 129x193 Rgba16Float PBR LUT (pre-integrated skin SSS delta) using textureLoad
+// (zero extra sampler, valid in non-uniform flow, works identically regardless of f16 filterability).
 fn sample_sss_delta(n_dot_l: f32, curvature: f32) -> vec3<f32> {
-    let dims = vec2<i32>(textureDimensions(sss_lut_tex, 0));
-    let max_i = max(dims - vec2<i32>(1), vec2<i32>(0));
-    let u = clamp(n_dot_l * 0.5 + 0.5, 0.0, 1.0) * f32(max_i.x);
-    let v = clamp(curvature, 0.0, 1.0) * f32(max_i.y);
-    let x0 = clamp(i32(floor(u)), 0, max_i.x);
-    let y0 = clamp(i32(floor(v)), 0, max_i.y);
-    let x1 = min(x0 + 1, max_i.x);
-    let y1 = min(y0 + 1, max_i.y);
+    let max_x = 128;
+    let max_y = 64;
+    let u = clamp(n_dot_l * 0.5 + 0.5, 0.0, 1.0) * f32(max_x);
+    let v = clamp(curvature, 0.0, 1.0) * f32(max_y);
+    let x0 = clamp(i32(floor(u)), 0, max_x);
+    let y0 = clamp(i32(floor(v)), 0, max_y);
+    let x1 = min(x0 + 1, max_x);
+    let y1 = min(y0 + 1, max_y);
     let fx = clamp(u - f32(x0), 0.0, 1.0);
     let fy = clamp(v - f32(y0), 0.0, 1.0);
-    let c00 = textureLoad(sss_lut_tex, vec2<i32>(x0, y0), 0).rgb;
-    let c10 = textureLoad(sss_lut_tex, vec2<i32>(x1, y0), 0).rgb;
-    let c01 = textureLoad(sss_lut_tex, vec2<i32>(x0, y1), 0).rgb;
-    let c11 = textureLoad(sss_lut_tex, vec2<i32>(x1, y1), 0).rgb;
+    let c00 = textureLoad(pbr_lut_tex, vec2<i32>(x0, y0), 0).rgb;
+    let c10 = textureLoad(pbr_lut_tex, vec2<i32>(x1, y0), 0).rgb;
+    let c01 = textureLoad(pbr_lut_tex, vec2<i32>(x0, y1), 0).rgb;
+    let c11 = textureLoad(pbr_lut_tex, vec2<i32>(x1, y1), 0).rgb;
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
@@ -691,6 +694,26 @@ fn sample_sun_light_filter(world_pos: vec3<f32>) -> vec3<f32> {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
+}
+
+// Opt-in world-space linear simulation field exposed via `SurfaceInput.field` (Issue #224).
+// Returns `vec4(0.0)` when inactive (`surface_field_params.x < 0.5`) or on non-finite UVs;
+// otherwise projects `world_pos` orthogonally onto the planar domain and samples
+// `@group(1) @binding(6)` with bilinear `ClampToEdge` filtering (`lightmap_sampler`).
+fn sample_surface_field(world_pos: vec3<f32>) -> vec4<f32> {
+    if frame.surface_field_params.x < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let p = vec4<f32>(world_pos, 1.0);
+    let u = dot(p, frame.surface_field_u_row);
+    let v = dot(p, frame.surface_field_v_row);
+    let u_fin = (bitcast<u32>(u) & 0x7F800000u) != 0x7F800000u;
+    let v_fin = (bitcast<u32>(v) & 0x7F800000u) != 0x7F800000u;
+    if !(u_fin && v_fin) {
+        return vec4<f32>(0.0);
+    }
+    let uv = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
+    return textureSampleLevel(surface_field_tex, lightmap_sampler, uv, 0.0);
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
@@ -995,10 +1018,11 @@ fn ltc_safe_unit(v: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 0.0, 1.0), s / max(len, 1e-6), len > 1e-6);
 }
 
-// Manual ClampToEdge 4-tap bilinear fetch within one 64x64 band of the 64x128 Rgba16Float LTC LUT
-// (`band_y = 0` for M^-1 [m00, m02, m20, m22]; `band_y = 64` for [norm, fresnel, 0, 1]).
-// Uses `textureLoad` so it needs zero extra samplers, works in non-uniform control flow (zero
-// fetches when `area_lights.params.x == 0`), and stays identical regardless of f16 filterability.
+// Manual ClampToEdge 4-tap bilinear fetch within one 64x64 band of the packed 129x193
+// Rgba16Float PBR LUT (`band_y = 65` for M^-1 [m00, m02, m20, m22]; `band_y = 129`
+// for [norm, fresnel, 0, 1]). Uses `textureLoad` so it needs zero extra samplers, works
+// in non-uniform control flow (zero fetches when `area_lights.params.x == 0`), and stays
+// identical regardless of f16 filterability.
 fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
     let u = clamp((roughness - 0.04) / 0.96, 0.0, 1.0) * 63.0;
     let v = sqrt(clamp(1.0 - clamp(n_dot_v, 0.0, 1.0), 0.0, 1.0)) * 63.0;
@@ -1008,10 +1032,10 @@ fn sample_ltc_band(roughness: f32, n_dot_v: f32, band_y: i32) -> vec4<f32> {
     let y1 = min(y0 + 1, 63);
     let fx = clamp(u - f32(x0), 0.0, 1.0);
     let fy = clamp(v - f32(y0), 0.0, 1.0);
-    let c00 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y0), 0);
-    let c10 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y0), 0);
-    let c01 = textureLoad(ltc_lut_tex, vec2<i32>(x0, band_y + y1), 0);
-    let c11 = textureLoad(ltc_lut_tex, vec2<i32>(x1, band_y + y1), 0);
+    let c00 = textureLoad(pbr_lut_tex, vec2<i32>(x0, band_y + y0), 0);
+    let c10 = textureLoad(pbr_lut_tex, vec2<i32>(x1, band_y + y0), 0);
+    let c01 = textureLoad(pbr_lut_tex, vec2<i32>(x0, band_y + y1), 0);
+    let c11 = textureLoad(pbr_lut_tex, vec2<i32>(x1, band_y + y1), 0);
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
@@ -1714,8 +1738,8 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let al_count = u32(clamp(area_lights.params.x + 0.5, 0.0, 8.0));
     if al_count > 0u {
         let al_ndv = max(dot(n, v), 0.0);
-        let m_inv = sample_ltc_band(roughness, al_ndv, 0);
-        let ltc2 = sample_ltc_band(roughness, al_ndv, 64);
+        let m_inv = sample_ltc_band(roughness, al_ndv, 65);
+        let ltc2 = sample_ltc_band(roughness, al_ndv, 129);
         let v_tan = v - n * dot(v, n);
         let v_tan_sq = dot(v_tan, v_tan);
         let t1 = select(

@@ -195,6 +195,9 @@ impl Frame {
         if let Some(filter) = self.sun.light_filter {
             report["sun"]["light_filter"] = json!(filter);
         }
+        if let Some(field) = self.surface_field {
+            report["surface_field"] = json!(field);
+        }
         if let Some(cue) = &self.occluded_highlight {
             report["occluded_highlight"] = json!(cue);
         }

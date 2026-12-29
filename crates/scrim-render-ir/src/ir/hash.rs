@@ -580,6 +580,15 @@ impl Frame {
             hash_vec3(&mut h, filter.v_axis);
             h.write_bool(filter.one_sided);
         }
+
+        // Gated Issue #224 shared world-space linear surface field block (preserves all 44 prior golden digests when None).
+        if let Some(field) = self.surface_field {
+            h.write_str("scrim-render-ir-surface-field-v1");
+            h.write_u64(field.texture);
+            hash_vec3(&mut h, field.origin);
+            hash_vec3(&mut h, field.u_axis);
+            hash_vec3(&mut h, field.v_axis);
+        }
         format!("{:016x}", h.finish())
     }
 }

@@ -24,12 +24,12 @@ pub(super) fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     // The shadow pass is depth-only. Sky and geometry share one RGBA target.
     // Both shader stages read the same instance buffer with no dynamic offset.
     // Three samplers (comparison, repeating material, and ClampToEdge lightmap)
-    // and fifteen sampled textures total (shadow + sss_lut + point_shadow_atlas +
-    // planar_reflection_tex + ltc_lut_tex + reflection_probe_tex + opaque_color_tex +
-    // opaque_depth_tex + sun_light_filter_tex in group 1; base_color, normal,
-    // metallic_roughness, emissive, micro_detail, lightmap in group 2) plus three
-    // fragment UBOs (frame in group 0; point_shadows + area_lights in group 1).
-    // Neither requires a storage texture.
+    // and up to fifteen sampled textures total across spliced SurfaceShader pipelines
+    // (shadow + pbr_lut [packed SSS + LTC] + point_shadow_atlas + planar_reflection_tex +
+    // surface_field_tex + reflection_probe_tex + opaque_color_tex + opaque_depth_tex +
+    // sun_light_filter_tex in group 1; base_color, normal, metallic_roughness, emissive,
+    // micro_detail, lightmap in group 2) plus three fragment UBOs (frame in group 0;
+    // point_shadows + area_lights in group 1). Neither requires a storage texture.
     wgpu::Limits {
         max_color_attachments: 1,
         max_color_attachment_bytes_per_sample: 8, // Rgba8Unorm target cost in WebGPU
@@ -42,6 +42,80 @@ pub(super) fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
         max_storage_textures_in_fragment_stage: 0,
         ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.clone())
     }
+}
+
+/// Width of the packed static `Rgba16Float` PBR LUT (`max(SSS_LUT_WIDTH=129, LTC_LUT_WIDTH=64)`).
+pub(super) const PBR_LUT_WIDTH: u32 = crate::sss_lut::SSS_LUT_WIDTH;
+/// Vertical offset where the `64 × 128` GGX LTC bands begin inside `pbr_lut_tex`.
+pub(super) const PBR_LUT_LTC_Y_OFFSET: u32 = crate::sss_lut::SSS_LUT_HEIGHT;
+/// Total height of the packed static `Rgba16Float` PBR LUT (`65 + 128 = 193`).
+pub(super) const PBR_LUT_HEIGHT: u32 =
+    crate::sss_lut::SSS_LUT_HEIGHT + crate::ltc_lut::LTC_LUT_HEIGHT;
+
+const _: () = assert!(crate::sss_lut::SSS_LUT_WIDTH >= crate::ltc_lut::LTC_LUT_WIDTH);
+const _: () = assert!(PBR_LUT_WIDTH == 129);
+const _: () = assert!(PBR_LUT_LTC_Y_OFFSET == 65);
+const _: () = assert!(PBR_LUT_HEIGHT == 193);
+
+/// Packs the deterministic `129 × 65` skin SSS LUT (rows `0..65`, cols `0..129`)
+/// and `64 × 128` GGX LTC LUT (rows `65..193`, cols `0..64`, Band 0 at `y = 65..129`,
+/// Band 1 at `y = 129..193`) into a single `129 × 193` `Rgba16Float` atlas.
+///
+/// Unused texels in rows `65..193`, cols `64..129` are zero-initialized so uploaded
+/// VRAM is deterministic on every driver.
+pub(super) fn build_pbr_lut_rgba16f() -> Vec<u8> {
+    let sss_bytes = crate::sss_lut::build_sss_lut_rgba16f();
+    let ltc_bytes = crate::ltc_lut::build_ltc_lut_rgba16f();
+    let dst_row_bytes = (PBR_LUT_WIDTH as usize) * 8;
+    let ltc_row_bytes = (crate::ltc_lut::LTC_LUT_WIDTH as usize) * 8;
+    let mut out = vec![0u8; dst_row_bytes * (PBR_LUT_HEIGHT as usize)];
+    debug_assert_eq!(
+        sss_bytes.len(),
+        dst_row_bytes * (crate::sss_lut::SSS_LUT_HEIGHT as usize)
+    );
+    out[..sss_bytes.len()].copy_from_slice(&sss_bytes);
+    for y in 0..(crate::ltc_lut::LTC_LUT_HEIGHT as usize) {
+        let src_off = y * ltc_row_bytes;
+        let dst_off = ((PBR_LUT_LTC_Y_OFFSET as usize) + y) * dst_row_bytes;
+        out[dst_off..dst_off + ltc_row_bytes]
+            .copy_from_slice(&ltc_bytes[src_off..src_off + ltc_row_bytes]);
+    }
+    out
+}
+
+/// Uploads the unified static `129 × 193` `Rgba16Float` PBR LUT (SSS + GGX LTC) once at startup.
+pub(super) fn create_pbr_lut_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> wgpu::TextureView {
+    let bytes = build_pbr_lut_rgba16f();
+    let size = wgpu::Extent3d {
+        width: PBR_LUT_WIDTH,
+        height: PBR_LUT_HEIGHT,
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scrim-pbr-lut"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(PBR_LUT_WIDTH * 8),
+            rows_per_image: Some(PBR_LUT_HEIGHT),
+        },
+        size,
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 pub(super) fn should_label_passes(info: &wgpu::AdapterInfo) -> bool {
@@ -57,11 +131,11 @@ pub(super) fn create_shadow_bind_group(
     shadow_bgl: &wgpu::BindGroupLayout,
     shadow_view: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
-    sss_lut_view: &wgpu::TextureView,
+    pbr_lut_view: &wgpu::TextureView,
     point_shadow_view: &wgpu::TextureView,
     point_shadow_uniform_buf: &wgpu::Buffer,
     planar_refl_view: &wgpu::TextureView,
-    ltc_lut_view: &wgpu::TextureView,
+    surface_field_view: &wgpu::TextureView,
     area_light_uniform_buf: &wgpu::Buffer,
     reflection_probe_view: &wgpu::TextureView,
     opaque_color_view: &wgpu::TextureView,
@@ -82,7 +156,7 @@ pub(super) fn create_shadow_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(sss_lut_view),
+                resource: wgpu::BindingResource::TextureView(pbr_lut_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -98,7 +172,7 @@ pub(super) fn create_shadow_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 6,
-                resource: wgpu::BindingResource::TextureView(ltc_lut_view),
+                resource: wgpu::BindingResource::TextureView(surface_field_view),
             },
             wgpu::BindGroupEntry {
                 binding: 7,
@@ -496,11 +570,11 @@ impl Renderer {
         // @group(1) ABI (shared across static, skinned, SDR, and HDR main passes):
         //   0: directional shadow map (`texture_depth_2d`)
         //   1: comparison sampler (`sampler_comparison`, shared with point-light atlas)
-        //   2: pre-integrated skin SSS LUT (`texture_2d<f32>`, non-filterable)
+        //   2: packed 129x193 Rgba16Float PBR LUT (rows 0..65 = skin SSS, rows 65..193 = GGX LTC, non-filterable)
         //   3: point-light 6-face cube shadow atlas (`texture_depth_2d`, Issue #64)
         //   4: point-light shadow uniforms (`PointShadowUniformsGpu`, Issue #64)
         //   5: planar reflection color texture (`texture_2d<f32>`, non-filterable, Issue #66)
-        //   6: GGX LTC 64x128 2-band LUT (`texture_2d<f32>`, non-filterable, Issue #114)
+        //   6: shared world-space linear surface field (`texture_2d<f32>`, filterable, Issue #224)
         //   7: rectangular area-light uniforms (`AreaLightUniformsGpu`, Issue #114)
         //   8: baked 2D octahedral HDR reflection probe (`texture_2d<f32>`, non-filterable, Issue #146)
         //   9: opaque-scene linear HDR color snapshot (`texture_2d<f32>`, non-filterable, Issue #168)
@@ -571,7 +645,7 @@ impl Renderer {
                     binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -860,35 +934,7 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..wgpu::SamplerDescriptor::default()
         });
-        let sss_lut_bytes = crate::sss_lut::build_sss_lut_rgba16f();
-        let sss_lut_size = wgpu::Extent3d {
-            width: crate::sss_lut::SSS_LUT_WIDTH,
-            height: crate::sss_lut::SSS_LUT_HEIGHT,
-            depth_or_array_layers: 1,
-        };
-        let sss_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scrim-sss-lut"),
-            size: sss_lut_size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            sss_lut_tex.as_image_copy(),
-            &sss_lut_bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(crate::sss_lut::SSS_LUT_WIDTH * 8),
-                rows_per_image: Some(crate::sss_lut::SSS_LUT_HEIGHT),
-            },
-            sss_lut_size,
-        );
-        let sss_lut_view = sss_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let ltc_lut_view = area_light::create_ltc_lut_texture(&device, &queue);
+        let pbr_lut_view = create_pbr_lut_texture(&device, &queue);
         let area_light_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-area-light-uniforms"),
             size: size_of::<area_light::AreaLightUniformsGpu>() as u64,
@@ -923,11 +969,11 @@ impl Renderer {
             &shadow_bgl,
             &shadow_view,
             &shadow_sampler,
-            &sss_lut_view,
+            &pbr_lut_view,
             &point_shadow_fallback_view,
             &point_shadow_uniform_buf,
             &planar_refl_fallback_view,
-            &ltc_lut_view,
+            textures.black_linear_view(),
             &area_light_uniform_buf,
             &reflection_probe_fallback_view,
             &planar_refl_fallback_view,
@@ -987,8 +1033,7 @@ impl Renderer {
             shadow_atlas_dims,
             sun_cascade_vp_staging_buf: None,
             shadow_sampler,
-            sss_lut_view,
-            ltc_lut_view,
+            pbr_lut_view,
             area_light_uniform_buf,
             area_light_active_last_frame: false,
             point_shadow_fallback_view,
@@ -1000,6 +1045,7 @@ impl Renderer {
             reflection_probe_fallback_view,
             reflection_probe_cache: None,
             bound_sun_filter_upload_id: None,
+            bound_surface_field_upload_id: None,
             readback_buf,
             padded_bytes_per_row,
             primitive_cache: BTreeMap::new(),
@@ -1028,7 +1074,11 @@ impl Renderer {
         true
     }
 
-    pub(super) fn rebuild_shadow_bind_groups(&mut self, sun_filter_tex: Option<u64>) {
+    pub(super) fn rebuild_shadow_bind_groups(
+        &mut self,
+        sun_filter_tex: Option<u64>,
+        surface_field_tex: Option<u64>,
+    ) {
         let point_view = self
             .point_shadow_atlas
             .as_ref()
@@ -1042,16 +1092,18 @@ impl Renderer {
             .as_ref()
             .map_or(&self.reflection_probe_fallback_view, |c| &c.view);
         let (sun_filter_view, sun_filter_upload_id) = self.textures.view_and_id(sun_filter_tex);
+        let (surface_field_view, surface_field_upload_id) =
+            self.textures.view_and_id_or_black(surface_field_tex);
         self.shadow_bind_group = create_shadow_bind_group(
             &self.device,
             &self.shadow_bgl,
             &self.shadow_view,
             &self.shadow_sampler,
-            &self.sss_lut_view,
+            &self.pbr_lut_view,
             point_view,
             &self.point_shadow_uniform_buf,
             refl_view,
-            &self.ltc_lut_view,
+            surface_field_view,
             &self.area_light_uniform_buf,
             probe_view,
             &self.planar_refl_fallback_view,
@@ -1070,11 +1122,11 @@ impl Renderer {
                 &self.shadow_bgl,
                 &self.shadow_view,
                 &self.shadow_sampler,
-                &self.sss_lut_view,
+                &self.pbr_lut_view,
                 point_view,
                 &self.point_shadow_uniform_buf,
                 refl_view,
-                &self.ltc_lut_view,
+                surface_field_view,
                 &self.area_light_uniform_buf,
                 probe_view,
                 refr_color,
@@ -1084,18 +1136,18 @@ impl Renderer {
         });
         if let Some(refl) = self.planar_reflection.as_mut() {
             // Pass 0r ALWAYS binds @binding(5) and @binding(9..10) to 1x1 fallback textures to
-            // prevent read/write hazards, while binding the read-only reflection probe at @binding(8)
-            // and the read-only directional sun light filter at @binding(11).
+            // prevent read/write hazards, while binding the read-only surface field at @binding(6),
+            // reflection probe at @binding(8), and directional sun light filter at @binding(11).
             refl.reflection_pass_shadow_bg = create_shadow_bind_group(
                 &self.device,
                 &self.shadow_bgl,
                 &self.shadow_view,
                 &self.shadow_sampler,
-                &self.sss_lut_view,
+                &self.pbr_lut_view,
                 point_view,
                 &self.point_shadow_uniform_buf,
                 &self.planar_refl_fallback_view,
-                &self.ltc_lut_view,
+                surface_field_view,
                 &self.area_light_uniform_buf,
                 probe_view,
                 &self.planar_refl_fallback_view,
@@ -1104,6 +1156,7 @@ impl Renderer {
             );
         }
         self.bound_sun_filter_upload_id = sun_filter_upload_id;
+        self.bound_surface_field_upload_id = surface_field_upload_id;
         if let Some(hdr) = self.hdr.as_mut() {
             hdr.rebuild_sun_shadow_bg(&self.device, &self.shadow_view, &self.shadow_sampler);
         }
