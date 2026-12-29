@@ -14,10 +14,14 @@ use crate::{
     MAX_NODES, MAX_PRIMITIVES, MAX_SKINS, MAX_TEXTURES, asset_err,
 };
 
+pub(crate) const KHR_MESH_QUANTIZATION: &str = "KHR_mesh_quantization";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GltfRoot {
     pub asset: AssetDoc,
+    #[serde(default)]
+    pub extensions_used: Vec<String>,
     #[serde(default)]
     pub extensions_required: Vec<String>,
     #[serde(default)]
@@ -138,6 +142,8 @@ pub(crate) struct PrimitiveDoc {
     pub material: Option<usize>,
     #[serde(default)]
     pub mode: Option<u32>,
+    #[serde(default)]
+    pub targets: Vec<BTreeMap<String, usize>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,11 +278,55 @@ impl GltfRoot {
                 "unsupported glTF asset.minVersion `{min_v}` (only \"2.0\" is supported)"
             )));
         }
-        if !self.extensions_required.is_empty() {
+        const MAX_EXTENSIONS: usize = 64;
+        if self.extensions_used.len() > MAX_EXTENSIONS {
             return Err(asset_err(format!(
-                "unsupported glTF extensionsRequired: {:?}",
-                self.extensions_required
+                "glTF extensionsUsed count {} exceeds maximum {MAX_EXTENSIONS}",
+                self.extensions_used.len()
             )));
+        }
+        if self.extensions_required.len() > MAX_EXTENSIONS {
+            return Err(asset_err(format!(
+                "glTF extensionsRequired count {} exceeds maximum {MAX_EXTENSIONS}",
+                self.extensions_required.len()
+            )));
+        }
+        let unsupported_required: Vec<&str> = self
+            .extensions_required
+            .iter()
+            .map(String::as_str)
+            .filter(|ext| *ext != KHR_MESH_QUANTIZATION)
+            .collect();
+        if !unsupported_required.is_empty() {
+            return Err(asset_err(format!(
+                "unsupported glTF extensionsRequired: {unsupported_required:?} (only `{KHR_MESH_QUANTIZATION}` for quantized `TANGENT` on unquantized geometry is supported)"
+            )));
+        }
+        let mut used_set = std::collections::BTreeSet::new();
+        for ext in &self.extensions_used {
+            if ext.is_empty() {
+                return Err(asset_err(
+                    "glTF extensionsUsed must not contain empty extension names",
+                ));
+            }
+            if !used_set.insert(ext.as_str()) {
+                return Err(asset_err(format!(
+                    "glTF extensionsUsed contains duplicate entry `{ext}`"
+                )));
+            }
+        }
+        let mut req_set = std::collections::BTreeSet::new();
+        for ext in &self.extensions_required {
+            if !req_set.insert(ext.as_str()) {
+                return Err(asset_err(format!(
+                    "glTF extensionsRequired contains duplicate entry `{ext}`"
+                )));
+            }
+            if !used_set.contains(ext.as_str()) {
+                return Err(asset_err(format!(
+                    "glTF extensionsRequired entry `{ext}` must also be listed in extensionsUsed (glTF 2.0 §3.8)"
+                )));
+            }
         }
         if self.buffers.len() > MAX_BUFFERS {
             return Err(asset_err(format!(
@@ -312,6 +362,18 @@ impl GltfRoot {
         if total_prims > MAX_PRIMITIVES {
             return Err(asset_err(format!(
                 "glTF primitive count {total_prims} exceeds MAX_PRIMITIVES={MAX_PRIMITIVES}"
+            )));
+        }
+        const MAX_MORPH_TARGETS: usize = 4_096;
+        let total_targets: usize = self
+            .meshes
+            .iter()
+            .flat_map(|m| m.primitives.iter())
+            .map(|p| p.targets.len())
+            .sum();
+        if total_targets > MAX_MORPH_TARGETS {
+            return Err(asset_err(format!(
+                "glTF morph target count {total_targets} exceeds maximum {MAX_MORPH_TARGETS}"
             )));
         }
         if self.textures.len() > MAX_TEXTURES || self.images.len() > MAX_TEXTURES {

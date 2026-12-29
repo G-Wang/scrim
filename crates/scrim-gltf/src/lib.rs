@@ -2,14 +2,21 @@
 //! for **Scrim**.
 //!
 //! # Features & Decoupling
-//! - `render` (enabled by default): imports static/skinned [`scrim_render_ir::MeshData`],
-//!   [`scrim_render_ir::SkinInfluenceData`] (compressing 5–8 bone influences via
-//!   [`scrim_render_ir::compress_best_four`]), PBR [`scrim_render_ir::Material`]s, and
-//!   bounded PNG [`scrim_render_ir::TextureData`] via CPU-only `scrim-render-ir`
+//! - `render` (enabled by default): imports static/skinned `scrim_render_ir::MeshData`,
+//!   `scrim_render_ir::SkinInfluenceData` (compressing 5–8 bone influences via
+//!   `scrim_render_ir::compress_best_four`), PBR `scrim_render_ir::Material`s, and
+//!   bounded PNG `scrim_render_ir::TextureData` via CPU-only `scrim-render-ir`
 //!   (re-exported identically from `scrim-render`, with zero GPU/window deps).
-//! - `anim` (enabled by default): imports topologically sorted [`scrim_anim::Skeleton`]s
+//! - `anim` (enabled by default): imports topologically sorted `scrim_anim::Skeleton`s
 //!   preserving validated glTF `inverseBindMatrices` and converts `LINEAR`, `STEP`, and
-//!   `CUBICSPLINE` animation channels into deterministic [`scrim_anim::AnimClip`]s.
+//!   `CUBICSPLINE` animation channels into deterministic `scrim_anim::AnimClip`s.
+//! - Narrow `KHR_mesh_quantization` support: enforces glTF 2.0 §3.8
+//!   `extensionsRequired ⊆ extensionsUsed` and unconditional core attribute validation across
+//!   all feature sets, accepting `"KHR_mesh_quantization"` strictly when listed in both
+//!   `extensionsUsed` and `extensionsRequired` and every quantized attribute in the asset is
+//!   a `TANGENT` stream (`VEC4`, `normalized = true`, `BYTE (5120)` or `SHORT (5122)`) on
+//!   otherwise unquantized core geometry (validating 4-byte alignment, vertex count, finite
+//!   XYZ, and exact ±1.0 handedness `w` and logging a bounded [`GltfAsset::warnings`] entry).
 //! - Neither `scrim-anim` nor `scrim-render-ir` / `scrim-render` depends on `scrim-gltf` or on each other.
 //! - All validation, container, URI, codec, and DoS failures return prescriptive
 //!   `E-ASSET` errors.
@@ -23,6 +30,7 @@ mod container;
 #[cfg(feature = "render")]
 mod geometry;
 mod node_dag;
+mod quantization;
 mod schema;
 
 use std::collections::BTreeMap;
@@ -69,6 +77,19 @@ pub const MAX_TEXTURES: usize = 256;
 pub const MAX_IMAGE_DIM: u32 = 4_096;
 /// Maximum total decompressed RGBA8 image bytes (64 MiB).
 pub const MAX_DECOMPRESSED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum diagnostic warnings retained in [`GltfAsset::warnings`] before a truncation sentinel.
+pub(crate) const MAX_WARNINGS: usize = 256;
+
+/// Appends a bounded diagnostic warning to `warnings` (capped at [`MAX_WARNINGS`]).
+pub(crate) fn push_warning(warnings: &mut Vec<String>, msg: String) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(msg);
+    } else if warnings.len() == MAX_WARNINGS {
+        warnings.push(format!(
+            "additional import warnings truncated at MAX_WARNINGS={MAX_WARNINGS}"
+        ));
+    }
+}
 
 /// Constructs a prescriptive `E-ASSET` error.
 #[inline]
@@ -223,6 +244,9 @@ fn import_doc(
     #[cfg(not(feature = "render"))]
     let _ = buffer_bytes;
 
+    let mut warnings = Vec::new();
+    quantization::validate_mesh_quantization(&doc, &buffers, &mut warnings)?;
+
     let nodes = build_nodes(&doc)?;
     for (si, scene) in doc.scenes.iter().enumerate() {
         let mut seen = std::collections::BTreeSet::new();
@@ -263,8 +287,6 @@ fn import_doc(
         remaining_after_buffers,
     )?;
 
-    #[allow(unused_mut)]
-    let mut warnings = Vec::new();
     #[cfg(feature = "anim")]
     let clips = anim::build_animations(&doc, &buffers, &nodes, config, &mut warnings)?;
 
