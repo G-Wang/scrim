@@ -1,6 +1,8 @@
-# When does changing the collision sweep pay off?
+# Fencepost Sweep
 
 Experimental work for [#220](https://github.com/G-Wang/scrim/issues/220) on the `lean` branch. Lean is optional. The engine builds without it.
+
+**Fencepost Sweep** is our working name for a guard on adaptive single-axis sweep-and-prune. Before taking an alternate sweep, check the first neighbor beyond the permitted count in each sorted row. One strict gap there certifies that all later neighbors are out of reach. The name refers to that test and the fallback rule. The underlying collision algorithm is well established.
 
 For 1,024 unit boxes in a straight lane along Z, every X interval shares a point. The X sweep reaches the remaining-axis checks **523,776 times**. With centers a unit apart, a Z sweep reaches those checks **1,023 times**. The faces that just touch still count. Both sorts, allocation, the terminating gap comparisons and the entire contact solver still cost time.
 
@@ -10,6 +12,24 @@ For 1,024 unit boxes in a straight lane along Z, every X interval shares a point
 
 With `n` entries, set `k = min(16, floor(n / 256))`. The final guard compares each box with its **(k+1)th successor** in Z order, if present. Any touch or overlap sends the batch back to X before emitting any pair. Each accepted row can reach at most two later candidates at 512 boxes, four at 1,024 and sixteen from 4,096 onward. A large static collider can therefore veto an otherwise useful change of axis. The heuristics can miss a good workload or spend time sorting twice. Either path emits the same canonically sorted entity pairs on valid inputs.
 
+### Why the name
+
+Suppose a row may visit at most two later boxes. Compare the current right endpoint with the **third** later left endpoint. In the second case below the third box touches the endpoint, so taking a shortcut could violate the limit.
+
+```text
+Current interval   Later starts, sorted     Decision for this row
+[0, 10]            2    7    11    12       10 < 11   pass
+[0, 10]            2    7    10    12       10 = 10   fall back
+```
+
+One failed row vetoes the whole switch. The engine never truncates a list of potential contacts.
+
+### Prior work and portability
+
+[Single-axis box pruning and persistent sweep-and-prune](https://www.codercorner.com/SAP.pdf) are established techniques. [Cannon.js](https://schteppe.github.io/cannon.js/docs/files/src_collision_SAPBroadphase.js.html) offers an axis selector based on position variance. [MuJoCo](https://mujoco.readthedocs.io/en/stable/computation/index.html#collision-detection) uses the direction of greatest spread of geometry centers. A large spread can coexist with two dense clusters. The guard here directly limits how many interval starts a row can reach. These references give context. There is no claim of priority or a measured advantage over those implementations.
+
+Any engine rebuilding a sorted interval list could try the same check with its own axes and budget. The guard costs one linear pass **after** sorting. An incremental system must also consider the value of the order it already maintains. A [dynamic tree such as Box2D’s](https://box2d.org/documentation/group__tree.html) needs a different approach. The optimization changes how candidate contacts are found. It leaves the physics equations, integration step and contact solver alone.
+
 ## What Lean establishes
 
 [The model](Broadphase.lean) uses ranks of finite endpoints and entity keys. Equal numeric coordinates have the same rank, including signed zeros. Rust’s `total_cmp` can refine those ties while preserving nondecreasing numeric order.
@@ -18,6 +38,15 @@ With `n` entries, set `k = min(16, floor(n / 256))`. The final guard compares ea
 2. `sweep_exact` gives the exhaustive list for that traversal order. `exhaustive_perm` shows that reordering the input preserves all canonical pairs, including multiplicities.
 3. `same_ordered_pairs` gives **equality of ordered output lists** for X and Z given the permutation and ordering contracts of the two sorts. Order matters to the sequential solver.
 4. `bounded_row` bounds the length of the prefix before the first gap for any limit `k`. Suffix index `k` is the (k+1)th successor. `emitted_le_candidates` connects this prefix to the modeled sweep. `bounded_output` proves a guarded batch emits at most `n × k` pairs before sorting. It puts no bound on timing.
+5. `row_visits` expresses the row result as applying the remaining-axis predicate to that prefix. `visits_x` counts every pair when all X intervals meet. `visits_z` bounds the corresponding count by `n × k` under the guard.
+
+### The portable claim
+
+[`visit_reduction`](Broadphase.lean) proves **`511 × visitsZ ≤ 4 × visitsX`** for a permutation of the same boxes when X has a common point, every Z row passes its guard, `n ≥ 512` and `k ≤ floor(n/256)`. Thus at most **0.783%** as many pairs reach the other-axis checks on an accepted batch.
+
+The arithmetic is short. X reaches `n(n−1)/2` pairs. Z reaches at most `nk ≤ n²/256`. Divide to obtain `n / (128(n−1))`, which is largest at `n = 512` and equals `4/511` there. For 1,024 boxes the bound is 4,096 visits, and the unit lane has only 1,023.
+
+This counts modeled entries into the remaining-axis predicate. **The final overlap list stays identical** by the separate `same_ordered_pairs` theorem under the sort contracts above. The work bound alone would still hold for some unsorted inputs that miss contacts. Costs for the gap comparisons, sampling, guard, sorting, allocations, contacts and simulation are outside the bound. Rejected batches can cost extra. The number of candidates can still be quadratic in the number of boxes for dense X sweeps, with final ordering costs on top.
 
 Lean checks the interval model. The finite-float correspondence, Rust implementation, sort contracts, entity-to-index mapping and solver behavior still need separate checks. The Rust [differential tests](../crates/scrim-physics/src/solver/broadphase_tests.rs) compare actual index lists for both axes against an all-pairs `Aabb3::overlaps` oracle. They cover signed zero, touching, ties, generation keys, 128 seeded scenes, selector boundaries and the dense regression. Invalid inputs retain the old X path.
 
@@ -92,7 +121,7 @@ cargo test --release --locked -p scrim-physics --lib broadphase_cost -- --ignore
 cargo xtask verify
 ```
 
-Lean prints the axioms of three theorems. The timing test emits `sap,layout,count,pair,x_ns,adaptive_ns`. To compare full ticks, compile the same integration test against the archived baseline and the current checkout. Use separate target directories. The following assumes a full clone, POSIX shell, Python 3.11+ and the pinned Rust toolchain.
+Lean prints the axioms of five theorems. The timing test emits `sap,layout,count,pair,x_ns,adaptive_ns`. To compare full ticks, compile the same integration test against the archived baseline and the current checkout. Use separate target directories. The following assumes a full clone, POSIX shell, Python 3.11+ and the pinned Rust toolchain.
 
 ```sh
 set -eu

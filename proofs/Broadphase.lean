@@ -135,36 +135,46 @@ theorem same_ordered_pairs (xs zs : List Body) (outX outZ : List Pair)
   unfold lex at ab ba
   apply Prod.ext <;> omega
 
--- The sorted window check rules out position k in a zero-based suffix.
--- Count candidates before the first strict gap, including touching intervals.
-def candidates (a : Body) (bs : List Body) : List Body :=
-  bs.takeWhile (fun b => decide (b.z.lo ≤ a.z.hi))
+-- Stop just before the first strict gap. This list includes touching boxes.
+def prefixBeforeGap (axis : Axis) (a : Body) (bs : List Body) : List Body :=
+  bs.takeWhile (fun b => decide ((primary axis b).lo ≤ (primary axis a).hi))
 
+theorem row_visits (axis : Axis) (a : Body) (bs : List Body) :
+    row axis a bs = (prefixBeforeGap axis a bs).flatMap (visit axis a) := by
+  induction bs with
+  | nil => rfl
+  | cons b bs ih =>
+    unfold prefixBeforeGap at *
+    by_cases h : (primary axis a).hi < (primary axis b).lo
+    · simp [row, h, Nat.not_le_of_lt h]
+    · simp [row, h, Nat.le_of_not_gt h, ih]
+
+-- The sorted window check rules out position k in a zero-based suffix.
 theorem bounded_row (a : Body) (bs : List Body) (k : Nat)
     (guard : ∀ h : k < bs.length, a.z.hi < bs[k].z.lo) :
-    (candidates a bs).length ≤ k := by
+    (prefixBeforeGap .z a bs).length ≤ k := by
   induction bs generalizing k with
-  | nil => simp [candidates]
+  | nil => simp [prefixBeforeGap]
   | cons b bs ih =>
     cases k with
     | zero =>
       have gap : a.z.hi < b.z.lo := guard (by simp)
-      simp [candidates, Nat.not_le_of_lt gap]
+      simp [prefixBeforeGap, primary, Nat.not_le_of_lt gap]
     | succ k =>
       have tail := ih k (by
         intro h
         have bound := guard (by simpa using h)
         simpa using bound)
-      unfold candidates at *
+      simp only [prefixBeforeGap, primary] at *
       by_cases h : b.z.lo ≤ a.z.hi <;> simp [h, tail]
 
 -- An active candidate yields either zero or one pair.
 theorem emitted_le_candidates (a : Body) (bs : List Body) :
-    (row .z a bs).length ≤ (candidates a bs).length := by
+    (row .z a bs).length ≤ (prefixBeforeGap .z a bs).length := by
   induction bs with
-  | nil => simp [row, candidates]
+  | nil => simp [row, prefixBeforeGap]
   | cons b bs ih =>
-    unfold candidates at *
+    simp only [prefixBeforeGap, primary] at *
     by_cases h : a.z.hi < b.z.lo
     · simp [row, primary, h]
     · have activeZ := Nat.le_of_not_gt h
@@ -188,6 +198,61 @@ theorem bounded_output (xs : List Body) (k : Nat) (valid : guarded k xs) :
     rw [sweep, List.length_append, List.length_cons, Nat.succ_mul, Nat.add_comm (bs.length * k)]
     exact Nat.add_le_add (Nat.le_trans (emitted_le_candidates a bs) (bounded_row a bs k h)) (ih rest)
 
+-- Count only the pairs that reach the remaining-axis checks. A failed
+-- primary-axis test stops the row and is excluded on both paths.
+def visits (axis : Axis) : List Body → Nat
+  | [] => 0
+  | a :: bs => (prefixBeforeGap axis a bs).length + visits axis bs
+
+theorem visits_z (xs : List Body) (k : Nat) (valid : guarded k xs) :
+    visits .z xs ≤ xs.length * k := by
+  induction xs with
+  | nil => simp [visits]
+  | cons a bs ih =>
+    obtain ⟨h, rest⟩ := valid
+    rw [visits, List.length_cons, Nat.succ_mul, Nat.add_comm (bs.length * k)]
+    exact Nat.add_le_add (bounded_row a bs k h) (ih rest)
+
+theorem visits_x (xs : List Body) (p : Nat)
+    (common : ∀ a ∈ xs, a.x.lo ≤ p ∧ p ≤ a.x.hi) :
+    2 * visits .x xs + xs.length = xs.length * xs.length := by
+  induction xs with
+  | nil => simp [visits]
+  | cons a bs ih =>
+    have inside := (common a (by simp)).2
+    have tail : ∀ b ∈ bs, b.x.lo ≤ p ∧ p ≤ b.x.hi :=
+      fun b hb => common b (List.mem_cons_of_mem a hb)
+    have full : bs.takeWhile (fun b => decide (b.x.lo ≤ a.x.hi)) = bs := by
+      have ok : ∀ b ∈ bs, decide (b.x.lo ≤ a.x.hi) = true :=
+        fun b hb => decide_eq_true (Nat.le_trans (tail b hb).1 inside)
+      simpa using List.takeWhile_append_of_pos (l₂ := [])
+        (p := fun (b : Body) => decide (b.x.lo ≤ a.x.hi)) ok
+    specialize ih tail
+    rw [visits]
+    change 2 * ((bs.takeWhile (fun b => decide (b.x.lo ≤ a.x.hi))).length + visits .x bs)
+      + (a :: bs).length = (a :: bs).length * (a :: bs).length
+    rw [full]
+    simp only [List.length_cons, Nat.succ_mul, Nat.mul_succ]
+    omega
+
+-- For the selector's least favorable accepted size, 512 entries, the bound
+-- limits the Z visits to 4 / 511 of the X visits.
+theorem visit_reduction (xs zs : List Body) (p k : Nat)
+    (same : xs.Perm zs) (common : ∀ a ∈ xs, a.x.lo ≤ p ∧ p ≤ a.x.hi)
+    (valid : guarded k zs) (large : 512 ≤ xs.length) (limit : k ≤ xs.length / 256) :
+    511 * visits .z zs ≤ 4 * visits .x xs := by
+  have x := visits_x xs p common
+  have z := visits_z zs k valid
+  rw [← same.length_eq] at z
+  have hk : k * 256 ≤ xs.length := by omega
+  have cap := Nat.mul_le_mul_left xs.length hk
+  rw [← Nat.mul_assoc] at cap
+  have size := Nat.mul_le_mul_left xs.length large
+  rw [Nat.mul_comm xs.length 512] at size
+  omega
+
+#print axioms row_visits
+#print axioms visit_reduction
 #print axioms bounded_row
 #print axioms bounded_output
 #print axioms same_ordered_pairs
