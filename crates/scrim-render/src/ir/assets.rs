@@ -1,0 +1,778 @@
+//! Registered frame asset streams: RGBA8 textures, skinning palettes/influences, and lightmap UVs.
+
+use super::{
+    MAX_CUSTOM_MESHES, MAX_FRAME_LIGHTMAP_UV_BYTES, MAX_FRAME_SKIN_INFLUENCE_BYTES,
+    MAX_FRAME_SKIN_MATRICES, MAX_SKIN_PALETTES, render_err,
+};
+use crate::mesh::skin::{
+    MAX_SKIN_BONES, SkinInfluence, validate_and_bounds_skinned, validate_skin_influences,
+    validate_skin_palette,
+};
+use crate::mesh::{Aabb, MAX_VERTICES_PER_MESH, MeshData};
+use scrim_core::Error;
+use scrim_math::hash::Fnv1a64;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Per-image limits for tightly packed RGBA8 data (`Srgb` or `Linear`).
+pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
+/// 64 MiB, including the linear alpha channel.
+pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum registered images, including those unused by this view.
+pub const MAX_TEXTURES: usize = 256;
+/// Logical byte cap across all registered keys, even shared or unused images.
+pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+/// Absolute limit on a texture scale, offset or sampled source UV. This leaves
+/// headroom for interpolation, affine transforms and the sampler's derivatives.
+pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
+/// Maximum distinct texture keys referenced across all material slots in one frame.
+pub const MAX_FRAME_TEXTURES: usize = 128;
+/// Maximum total bytes of distinct images used by one frame.
+pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Color-space interpretation for RGBA8 pixels stored in [`TextureData`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureColorSpace {
+    /// sRGB RGB with straight linear alpha (`base_color_texture`, `emissive_texture`).
+    #[default]
+    Srgb,
+    /// Linear RGBA data without gamma decoding (`normal_texture`, `metallic_roughness_texture`).
+    Linear,
+}
+
+/// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
+/// The game is responsible for decoding. Color maps use [`TextureColorSpace::Srgb`]
+/// (sRGB RGB + straight linear alpha) and data maps use [`TextureColorSpace::Linear`].
+/// Cloning shares storage. Neither validation nor hashing a frame scans the pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureData {
+    width: u32,
+    height: u32,
+    color_space: TextureColorSpace,
+    rgba: std::sync::Arc<[u8]>,
+    content_hash: [u64; 2],
+    has_alpha: bool,
+}
+
+impl TextureData {
+    /// Creates an sRGB color texture (base color, emissive) from tightly packed RGBA8 pixels.
+    pub fn from_rgba_srgb(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Srgb)
+    }
+
+    /// Creates a linear data texture (normal map, metallic-roughness map) from tightly packed RGBA8 pixels.
+    pub fn from_rgba_linear(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+    ) -> Result<Self, Error> {
+        Self::from_rgba_with_space(width, height, rgba, TextureColorSpace::Linear)
+    }
+
+    fn from_rgba_with_space(
+        width: u32,
+        height: u32,
+        rgba: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+        color_space: TextureColorSpace,
+    ) -> Result<Self, Error> {
+        // Reject invalid borrowed lengths before allocating an owned copy.
+        // A custom Into implementation can differ, so check the stored bytes too.
+        Self::check_size(width, height, rgba.as_ref().len())?;
+        let rgba = rgba.into();
+        Self::check_size(width, height, rgba.len())?;
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x8422_2325_cbf2_9ce4);
+        a.write_bytes(&rgba);
+        b.write_bytes(&rgba);
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+        Ok(Self {
+            width,
+            height,
+            color_space,
+            rgba,
+            has_alpha,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    pub(super) fn check_size(w: u32, h: u32, len: usize) -> Result<(), Error> {
+        if !(1..=MAX_TEXTURE_DIMENSION).contains(&w) || !(1..=MAX_TEXTURE_DIMENSION).contains(&h) {
+            return Err(render_err(format!(
+                "texture dimensions {w}x{h} must each be in 1..={MAX_TEXTURE_DIMENSION}"
+            )));
+        }
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4));
+        if bytes != Some(len) || len > MAX_TEXTURE_BYTES {
+            return Err(render_err(format!(
+                "texture {w}x{h} requires {} tightly packed RGBA bytes, got {len}",
+                u64::from(w) * u64::from(h) * 4
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn color_space(&self) -> TextureColorSpace {
+        self.color_space
+    }
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+    pub fn byte_size(&self) -> usize {
+        self.rgba.len()
+    }
+    pub fn has_alpha(&self) -> bool {
+        self.has_alpha
+    }
+    /// Two FNV-1a lanes over the pixel bytes. Dimensions and color space are separate cache inputs.
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for TextureData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let field_count = if self.color_space == TextureColorSpace::Srgb {
+            3
+        } else {
+            4
+        };
+        let mut fields = s.serialize_struct("TextureData", field_count)?;
+        fields.serialize_field("width", &self.width)?;
+        fields.serialize_field("height", &self.height)?;
+        fields.serialize_field("rgba", self.rgba())?;
+        if self.color_space != TextureColorSpace::Srgb {
+            fields.serialize_field("color_space", &self.color_space)?;
+        }
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TextureData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "TextureData", deny_unknown_fields)]
+        struct Pixels {
+            width: u32,
+            height: u32,
+            #[serde(deserialize_with = "bounded_rgba")]
+            rgba: Vec<u8>,
+            #[serde(default)]
+            color_space: TextureColorSpace,
+        }
+        let p = Pixels::deserialize(d)?;
+        Self::from_rgba_with_space(p.width, p.height, p.rgba, p.color_space)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+// A caller can provide JSON directly. Do not allocate an arbitrary BTreeMap
+// before validation, or silently replace a duplicate key with its last value.
+pub(super) fn bounded_textures<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, TextureData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<u64, TextureData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique texture keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut images = BTreeMap::new();
+            let mut remaining = MAX_REGISTERED_TEXTURE_BYTES;
+            while let Some(key) = map.next_key::<u64>()? {
+                if images.len() == MAX_TEXTURES {
+                    return Err(serde::de::Error::custom("textures exceed MAX_TEXTURES"));
+                }
+                if images.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate texture key {key}"
+                    )));
+                }
+                let image = map.next_value::<TextureData>()?;
+                remaining = remaining.checked_sub(image.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom("textures exceed MAX_REGISTERED_TEXTURE_BYTES")
+                })?;
+                images.insert(key, image);
+            }
+            Ok(images)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
+// Enforce the byte limit even for an untrusted sequence without a size hint.
+fn bounded_rgba<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    struct Bytes;
+    impl<'de> serde::de::Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("tightly packed RGBA8 pixels")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(b) = seq.next_element()? {
+                if bytes.len() == MAX_TEXTURE_BYTES {
+                    return Err(serde::de::Error::custom(
+                        "RGBA8 texture exceeds MAX_TEXTURE_BYTES",
+                    ));
+                }
+                bytes.push(b);
+            }
+            Ok(bytes)
+        }
+    }
+    d.deserialize_seq(Bytes)
+}
+
+/// Immutable, validated column-major skinning matrix palette (`1..=MAX_SKIN_BONES`).
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the matrices once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinPaletteData {
+    matrices: std::sync::Arc<[[f32; 16]]>,
+    content_hash: [u64; 2],
+}
+
+impl SkinPaletteData {
+    /// Validates and stores a column-major joint matrix palette (`model * inv_bind`).
+    pub fn new(
+        matrices: impl AsRef<[[f32; 16]]> + Into<std::sync::Arc<[[f32; 16]]>>,
+    ) -> Result<Self, Error> {
+        validate_skin_palette(matrices.as_ref())?;
+        let matrices = matrices.into();
+        validate_skin_palette(&matrices)?;
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x9e37_79b9_7f4a_7c15);
+        a.write_u64(matrices.len() as u64);
+        b.write_u64(matrices.len() as u64);
+        for mat in matrices.iter() {
+            for &v in mat {
+                a.write_f32(v);
+                b.write_f32(v);
+            }
+        }
+        Ok(Self {
+            matrices,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    /// Column-major 4×4 skinning matrices (`model * inv_bind`).
+    #[inline]
+    pub fn matrices(&self) -> &[[f32; 16]] {
+        &self.matrices
+    }
+
+    /// Number of bones (`1..=MAX_SKIN_BONES`).
+    #[inline]
+    pub fn bone_count(&self) -> usize {
+        self.matrices.len()
+    }
+
+    /// Tightly packed byte size (`bone_count * 64`).
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.matrices.len() * 64
+    }
+
+    /// Two FNV-1a lanes over canonicalized matrix float values.
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for SkinPaletteData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("SkinPaletteData", 1)?;
+        fields.serialize_field("matrices", self.matrices())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SkinPaletteData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "SkinPaletteData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_skin_matrices")]
+            matrices: Vec<[f32; 16]>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.matrices).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_skin_matrices<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<[f32; 16]>, D::Error> {
+    struct Mats;
+    impl<'de> serde::de::Visitor<'de> for Mats {
+        type Value = Vec<[f32; 16]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of column-major 4x4 skin matrices")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(m) = seq.next_element::<[f32; 16]>()? {
+                if out.len() == MAX_SKIN_BONES {
+                    return Err(serde::de::Error::custom(
+                        "skin palette exceeds MAX_SKIN_BONES",
+                    ));
+                }
+                out.push(m);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Mats)
+}
+
+pub(super) fn bounded_skin_palettes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, SkinPaletteData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<u64, SkinPaletteData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique skin palette keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut palettes = BTreeMap::new();
+            let mut remaining = MAX_FRAME_SKIN_MATRICES;
+            while let Some(key) = map.next_key::<u64>()? {
+                if palettes.len() == MAX_SKIN_PALETTES {
+                    return Err(serde::de::Error::custom(
+                        "skin_palettes exceed MAX_SKIN_PALETTES",
+                    ));
+                }
+                if palettes.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate skin palette key {key}"
+                    )));
+                }
+                let palette = map.next_value::<SkinPaletteData>()?;
+                remaining = remaining.checked_sub(palette.bone_count()).ok_or_else(|| {
+                    serde::de::Error::custom("skin_palettes exceed MAX_FRAME_SKIN_MATRICES")
+                })?;
+                palettes.insert(key, palette);
+            }
+            Ok(palettes)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
+// Test-only, scoped to one influence stream (and its clones). Counting
+// across a whole operation catches accidental revalidation by consumers.
+#[cfg(all(test, feature = "gpu"))]
+#[derive(Debug, Default, Clone)]
+struct BoundsWalks(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(all(test, feature = "gpu"))]
+impl PartialEq for BoundsWalks {
+    fn eq(&self, _: &Self) -> bool {
+        true // Observations are never part of value equality.
+    }
+}
+
+/// Immutable, validated per-vertex [`SkinInfluence`] stream paired with a custom mesh key.
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the influences once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinInfluenceData {
+    #[cfg(all(test, feature = "gpu"))]
+    walks: BoundsWalks,
+    influences: std::sync::Arc<[SkinInfluence]>,
+    content_hash: [u64; 2],
+}
+
+impl SkinInfluenceData {
+    /// Validates and stores a per-vertex [`SkinInfluence`] stream (joints `< MAX_SKIN_BONES`,
+    /// weights finite, nonnegative, summing to `1.0 ± 1e-3`).
+    pub fn new(
+        influences: impl AsRef<[SkinInfluence]> + Into<std::sync::Arc<[SkinInfluence]>>,
+    ) -> Result<Self, Error> {
+        validate_skin_influences(influences.as_ref(), MAX_SKIN_BONES)?;
+        let influences = influences.into();
+        validate_skin_influences(&influences, MAX_SKIN_BONES)?;
+        let byte_size = influences
+            .len()
+            .checked_mul(std::mem::size_of::<SkinInfluence>())
+            .ok_or_else(|| render_err("skin influence stream byte size overflow"))?;
+        if byte_size > MAX_FRAME_SKIN_INFLUENCE_BYTES {
+            return Err(render_err(format!(
+                "skin influence stream ({byte_size} bytes) exceeds {MAX_FRAME_SKIN_INFLUENCE_BYTES}"
+            )));
+        }
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x517c_c1b7_2722_0a95);
+        a.write_u64(influences.len() as u64);
+        b.write_u64(influences.len() as u64);
+        for inf in influences.iter() {
+            for &j in &inf.joints {
+                a.write_u32(u32::from(j));
+                b.write_u32(u32::from(j));
+            }
+            for &w in &inf.weights {
+                a.write_f32(w);
+                b.write_f32(w);
+            }
+        }
+        Ok(Self {
+            #[cfg(all(test, feature = "gpu"))]
+            walks: BoundsWalks::default(),
+            influences,
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    pub(super) fn posed_bounds(
+        &self,
+        mesh: &MeshData,
+        palette: &SkinPaletteData,
+    ) -> Result<Aabb, Error> {
+        #[cfg(all(test, feature = "gpu"))]
+        self.walks
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        validate_and_bounds_skinned(&mesh.vertices, self.influences(), palette.matrices())
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn count_walks<T>(&self, count: &mut usize, f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = self.walks.0.load(Relaxed);
+        let result = f();
+        *count += self.walks.0.load(Relaxed) - before;
+        result
+    }
+
+    /// Validated per-vertex skin influences.
+    #[inline]
+    pub fn influences(&self) -> &[SkinInfluence] {
+        &self.influences
+    }
+
+    /// Number of vertices in this influence stream.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.influences.len()
+    }
+
+    /// Returns `true` if empty (always `false` for validated streams).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.influences.is_empty()
+    }
+
+    /// Tightly packed byte size (`len * 24`).
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.influences.len() * std::mem::size_of::<SkinInfluence>()
+    }
+
+    /// Two FNV-1a lanes over canonicalized joint indices and weights.
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for SkinInfluenceData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("SkinInfluenceData", 1)?;
+        fields.serialize_field("influences", self.influences())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SkinInfluenceData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "SkinInfluenceData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_skin_influence_vec")]
+            influences: Vec<SkinInfluence>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.influences).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_skin_influence_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SkinInfluence>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<SkinInfluence>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of SkinInfluence entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let max_len = MAX_VERTICES_PER_MESH
+                .min(MAX_FRAME_SKIN_INFLUENCE_BYTES / std::mem::size_of::<SkinInfluence>());
+            let mut out = Vec::new();
+            while let Some(inf) = seq.next_element::<SkinInfluence>()? {
+                if out.len() == max_len {
+                    return Err(serde::de::Error::custom(
+                        "skin influence stream exceeds MAX_VERTICES_PER_MESH or byte cap",
+                    ));
+                }
+                out.push(inf);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+pub(super) fn bounded_skin_influences<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, SkinInfluenceData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<String, SkinInfluenceData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique custom mesh skin influence streams")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut streams = BTreeMap::new();
+            let mut remaining = MAX_FRAME_SKIN_INFLUENCE_BYTES;
+            while let Some(key) = map.next_key::<String>()? {
+                if streams.len() == MAX_CUSTOM_MESHES {
+                    return Err(serde::de::Error::custom(
+                        "skin_influences exceed MAX_CUSTOM_MESHES",
+                    ));
+                }
+                if streams.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate skin_influences key {key:?}"
+                    )));
+                }
+                let data = map.next_value::<SkinInfluenceData>()?;
+                remaining = remaining.checked_sub(data.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom(
+                        "skin_influences exceed MAX_FRAME_SKIN_INFLUENCE_BYTES",
+                    )
+                })?;
+                streams.insert(key, data);
+            }
+            Ok(streams)
+        }
+    }
+    d.deserialize_map(Registry)
+}
+
+/// Immutable, validated per-vertex independent lightmap UV stream (`UV1`) paired with a custom mesh key.
+///
+/// Cloning shares storage (`Arc`). Neither `Frame::ir_hash` nor repeated frame builds
+/// re-scan the UVs once constructed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightmapUvData {
+    uvs: std::sync::Arc<[[f32; 2]]>,
+    content_hash: [u64; 2],
+}
+
+impl LightmapUvData {
+    /// Validates and stores a per-vertex lightmap UV stream (non-empty, `<= MAX_VERTICES_PER_MESH`,
+    /// byte size `<= MAX_FRAME_LIGHTMAP_UV_BYTES`, finite coordinates with `|u|, |v| <= MAX_UV_MAGNITUDE`).
+    /// Canonicalizes `-0.0 -> +0.0` for bit-exact hashing and GPU uploads.
+    pub fn new(uvs: impl AsRef<[[f32; 2]]>) -> Result<Self, Error> {
+        let slice = uvs.as_ref();
+        if slice.is_empty() {
+            return Err(render_err("lightmap UV stream must not be empty"));
+        }
+        if slice.len() > MAX_VERTICES_PER_MESH {
+            return Err(render_err(format!(
+                "lightmap UV stream length {} exceeds MAX_VERTICES_PER_MESH ({MAX_VERTICES_PER_MESH})",
+                slice.len()
+            )));
+        }
+        let byte_size = slice
+            .len()
+            .checked_mul(std::mem::size_of::<[f32; 2]>())
+            .ok_or_else(|| render_err("lightmap UV stream byte size overflow"))?;
+        if byte_size > MAX_FRAME_LIGHTMAP_UV_BYTES {
+            return Err(render_err(format!(
+                "lightmap UV stream ({byte_size} bytes) exceeds {MAX_FRAME_LIGHTMAP_UV_BYTES}"
+            )));
+        }
+        let mut canonical = Vec::with_capacity(slice.len());
+        let mut a = Fnv1a64::new();
+        let mut b = Fnv1a64::from_seed(0x9e37_79b9_7f4a_7c15);
+        a.write_u64(slice.len() as u64);
+        b.write_u64(slice.len() as u64);
+        for (i, &[u, v]) in slice.iter().enumerate() {
+            if !u.is_finite()
+                || !v.is_finite()
+                || u.abs() > MAX_UV_MAGNITUDE
+                || v.abs() > MAX_UV_MAGNITUDE
+            {
+                return Err(render_err(format!(
+                    "lightmap_uvs[{i}] = [{u}, {v}] must be finite with magnitude <= {MAX_UV_MAGNITUDE}"
+                )));
+            }
+            let cu = if u == 0.0 { 0.0 } else { u };
+            let cv = if v == 0.0 { 0.0 } else { v };
+            canonical.push([cu, cv]);
+            a.write_f32(cu);
+            a.write_f32(cv);
+            b.write_f32(cu);
+            b.write_f32(cv);
+        }
+        Ok(Self {
+            uvs: std::sync::Arc::from(canonical),
+            content_hash: [a.finish(), b.finish()],
+        })
+    }
+
+    #[inline]
+    pub fn uvs(&self) -> &[[f32; 2]] {
+        &self.uvs
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.uvs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.uvs.is_empty()
+    }
+
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.uvs.len() * std::mem::size_of::<[f32; 2]>()
+    }
+
+    #[inline]
+    pub fn content_hash(&self) -> [u64; 2] {
+        self.content_hash
+    }
+}
+
+impl Serialize for LightmapUvData {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = s.serialize_struct("LightmapUvData", 1)?;
+        fields.serialize_field("uvs", self.uvs())?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LightmapUvData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "LightmapUvData", deny_unknown_fields)]
+        struct Raw {
+            #[serde(deserialize_with = "bounded_lightmap_uv_vec")]
+            uvs: Vec<[f32; 2]>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Self::new(raw.uvs).map_err(serde::de::Error::custom)
+    }
+}
+
+fn bounded_lightmap_uv_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<[f32; 2]>, D::Error> {
+    struct Stream;
+    impl<'de> serde::de::Visitor<'de> for Stream {
+        type Value = Vec<[f32; 2]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence of per-vertex lightmap UV pairs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(uv) = seq.next_element::<[f32; 2]>()? {
+                if out.len() == MAX_VERTICES_PER_MESH {
+                    return Err(serde::de::Error::custom(
+                        "lightmap UV stream exceeds MAX_VERTICES_PER_MESH",
+                    ));
+                }
+                out.push(uv);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Stream)
+}
+
+pub(super) fn bounded_lightmap_uvs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, LightmapUvData>, D::Error> {
+    struct Registry;
+    impl<'de> serde::de::Visitor<'de> for Registry {
+        type Value = BTreeMap<String, LightmapUvData>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of unique custom mesh lightmap UV streams")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut streams = BTreeMap::new();
+            let mut remaining = MAX_FRAME_LIGHTMAP_UV_BYTES;
+            while let Some(key) = map.next_key::<String>()? {
+                if streams.len() == MAX_CUSTOM_MESHES {
+                    return Err(serde::de::Error::custom(
+                        "lightmap_uvs exceed MAX_CUSTOM_MESHES",
+                    ));
+                }
+                if streams.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate lightmap_uvs key {key:?}"
+                    )));
+                }
+                let data = map.next_value::<LightmapUvData>()?;
+                remaining = remaining.checked_sub(data.byte_size()).ok_or_else(|| {
+                    serde::de::Error::custom("lightmap_uvs exceed MAX_FRAME_LIGHTMAP_UV_BYTES")
+                })?;
+                streams.insert(key, data);
+            }
+            Ok(streams)
+        }
+    }
+    d.deserialize_map(Registry)
+}

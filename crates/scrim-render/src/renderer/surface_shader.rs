@@ -7,11 +7,9 @@
 //! evicting or perturbing prior cached pipelines.
 
 use super::skin;
+use super::surface_shader_splice::{remap_spliced_line, splice_surface_shader_wgsl};
 use crate::ir::{Frame, Instance, render_err};
-use crate::surface_shader::{
-    SurfaceDiagnosticSpan, SurfaceDiagnosticSpanRole, SurfaceShaderData, remap_spliced_line,
-    splice_surface_shader_wgsl,
-};
+use crate::surface_shader::{SurfaceDiagnosticSpan, SurfaceDiagnosticSpanRole, SurfaceShaderData};
 use scrim_core::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
