@@ -354,8 +354,38 @@ pub struct FrameRenderStats {
     pub instance_uploaded_bytes: usize,
     /// Number of skin palette buffer uploads for this submission (`0` or `1`).
     pub skin_uploads: usize,
+    /// Number of `SurfaceShader` WGSL shader modules compiled on cache miss for this submission (`0` on warm cache).
+    #[serde(default)]
+    pub surface_shader_module_misses: usize,
+    /// Number of `SurfaceShader` render pipeline variants compiled on cache miss for this submission (`0` on warm cache).
+    #[serde(default)]
+    pub surface_shader_pipeline_misses: usize,
     /// Per-view draw breakdown in camera order (`per_view.len() == views`).
     pub per_view: Vec<ViewRenderStats>,
+}
+
+/// Deterministic cache-warming report returned by [`Renderer::warm_surface_shaders`]
+/// and [`Renderer::warm_surface_shaders_prepared`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SurfaceShaderWarmStats {
+    /// Distinct referenced `SurfaceShader` modules required by the representative frame.
+    pub referenced_modules: usize,
+    /// Distinct `(shader, target, blend, skinned, reflection_cw)` pipeline variants required.
+    pub referenced_pipelines: usize,
+    /// Newly compiled `SurfaceShader` WGSL shader modules (`0` when already resident).
+    pub compiled_modules: usize,
+    /// Newly compiled `SurfaceShader` render pipeline variants (`0` when already resident).
+    pub compiled_pipelines: usize,
+    /// Pipeline variants that exceeded [`super::MAX_SURFACE_SHADER_CACHE_PIPELINES`] in this
+    /// call and could not remain resident in the persistent LRU cache (`0` normally; when
+    /// warming across multiple batches, compare [`Self::cached_pipelines`] against the total
+    /// distinct variants warmed to detect cross-batch LRU eviction).
+    pub overflow_pipelines: usize,
+    /// Total `SurfaceShader` shader modules resident in the renderer's LRU cache after warming.
+    pub cached_modules: usize,
+    /// Total `SurfaceShader` render pipelines resident in the renderer's LRU cache after warming.
+    pub cached_pipelines: usize,
 }
 
 #[derive(Clone, Debug)]

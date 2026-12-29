@@ -86,11 +86,11 @@ mod timing_tests;
 pub use config::{
     AdapterSummary, BackendPref, FramePacer, FrameRenderStats, FrameRenderingTelemetry,
     MAX_CACHED_PRIMITIVES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MIN_SHADOW_SIZE, RenderConfig, SunShadowSplitDiagnostics, ViewRenderStats,
-    ViewShadowDiagnostics,
+    MIN_SHADOW_SIZE, RenderConfig, SunShadowSplitDiagnostics, SurfaceShaderWarmStats,
+    ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
-pub use surface_shader::MAX_SURFACE_SHADER_CACHE_PIPELINES;
+pub use surface_shader::{MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES};
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
 pub use timing::{
     CpuTimingBreakdown, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
@@ -395,6 +395,45 @@ impl Renderer {
     #[inline]
     pub fn cached_custom_mesh_bytes(&self) -> u64 {
         self.custom_mesh_cache.bytes()
+    }
+
+    /// Pre-compiles and caches every `SurfaceShader` WGSL module and render pipeline
+    /// variant referenced by `frame` without submitting a GPU render pass, polling the
+    /// queue, or mutating [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`],
+    /// or [`Self::last_frame_timing`].
+    ///
+    /// Uses the exact same variant key selection as [`Self::render`] and
+    /// [`Self::render_to_view`] across HDR/SDR target format, opaque/translucent/
+    /// transparent-background blend mode, static/skinned vertex layout, and Pass 0r
+    /// mirrored planar-reflection winding.
+    ///
+    /// Build a single representative `Frame` containing dummy instances covering every
+    /// `(surface_shader, blend/opacity, skinned, planar_reflection)` combination your
+    /// scene uses (within [`crate::MAX_FRAME_SURFACE_SHADERS`] per call; call repeatedly
+    /// if warming more distinct shaders across passes) and pass it here before frame 0
+    /// so subsequent live frames hit `0` module and pipeline misses. Up to
+    /// [`MAX_SURFACE_SHADER_CACHE_PIPELINES`] (`64`) compiled pipelines remain resident
+    /// without recompiling evicted [`MAX_SURFACE_SHADER_CACHE_MODULES`] (`32`) shader
+    /// modules (requesting a brand-new variant for a shader whose module was evicted
+    /// past `32` distinct shaders recompiles its module on demand). Note that
+    /// [`Self::bake_reflection_probe`] selects HDR iff `hdr_caps.supported &&
+    /// hdr_caps.copy_src_hdr` (otherwise SDR), so warming a frame whose `hdr_pipeline`
+    /// flag differs from the probe-bake target warms main passes rather than probe-bake
+    /// variants.
+    ///
+    /// On validation or WGSL compilation failure, returns `Err` (`E-RENDER`) with
+    /// snippet-relative line/column diagnostics without mutating the existing cache.
+    pub fn warm_surface_shaders(&mut self, frame: &Frame) -> Result<SurfaceShaderWarmStats, Error> {
+        frame.validate()?;
+        self.warm_surface_shaders_inner(frame)
+    }
+
+    /// Like [`Self::warm_surface_shaders`], reusing an already-validated [`PreparedFrame`].
+    pub fn warm_surface_shaders_prepared(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+    ) -> Result<SurfaceShaderWarmStats, Error> {
+        self.warm_surface_shaders_inner(prepared.frame())
     }
 
     /// Submit shadow, sky and scene passes to a host-owned target without polling

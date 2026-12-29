@@ -9,17 +9,18 @@ use super::{
     CpuTimingBreakdown, DrawItem, FrameRenderStats, FrameTimingReport, FrameUniformsGpu, GpuMesh,
     InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, MAX_CACHED_PRIMITIVES, MAX_TEXTURE_CACHE_BYTES,
     NearCascadePlan, RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver,
-    ViewRenderStats, ViewShadowDiagnostics, area_light, build_frame_uniforms, build_instance_gpu,
-    build_near_cascade_projection, build_sun_shadow_projection, collect_shadow_runs,
-    cull_shadow_runs_into, cull_view_instances, diff_instance_span, filter_shadow_runs_for_light,
-    frustum, needs_world_overflow_check, planar_reflection, point_shadow, post_fx,
-    primitive_cache_key, reflection_probe, resolve_sun_light_filter, resolve_surface_field,
-    same_shadow_run, skin, surface_shader, texture, timing, upload_mesh,
+    SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics, area_light,
+    build_frame_uniforms, build_instance_gpu, build_near_cascade_projection,
+    build_sun_shadow_projection, collect_shadow_runs, cull_shadow_runs_into, cull_view_instances,
+    diff_instance_span, filter_shadow_runs_for_light, frustum, needs_world_overflow_check,
+    planar_reflection, point_shadow, post_fx, primitive_cache_key, reflection_probe,
+    resolve_sun_light_filter, resolve_surface_field, same_shadow_run, skin, surface_shader,
+    texture, timing, upload_mesh,
 };
 use crate::image::RenderedImage;
 use crate::ir::{
-    Camera, Instance, OccludedHighlightConfig, PlanarReflectionConfig, PreparedFrame, Primitive,
-    render_err,
+    Camera, Frame, Instance, OccludedHighlightConfig, PlanarReflectionConfig, PreparedFrame,
+    Primitive, render_err,
 };
 use crate::mesh::{Aabb, generate_primitive};
 use bytemuck::Zeroable;
@@ -46,6 +47,78 @@ impl Renderer {
         }
     }
 
+    fn validate_pipeline_mode(&self, frame: &Frame) -> Result<(bool, bool), Error> {
+        let transparent_bg = frame.environment.transparent_background;
+        let use_hdr = frame.post_fx.hdr_pipeline;
+        if transparent_bg && use_hdr {
+            return Err(render_err(
+                "environment.transparent_background cannot be combined with post_fx.hdr_pipeline",
+            ));
+        }
+        if use_hdr && !self.hdr_caps.supported {
+            return Err(render_err(format!(
+                "post_fx.hdr_pipeline is not supported on this device: {}",
+                self.hdr_caps.reason
+            )));
+        }
+        Ok((transparent_bg, use_hdr))
+    }
+
+    pub(super) fn warm_surface_shaders_inner(
+        &mut self,
+        frame: &Frame,
+    ) -> Result<SurfaceShaderWarmStats, Error> {
+        let (transparent_bg, use_hdr) = self.validate_pipeline_mode(frame)?;
+        let has_refl_receiver = frame
+            .instances
+            .iter()
+            .any(|inst| inst.material.reflection_strength > 0.0);
+        let refl_active =
+            frame.planar_reflection.is_some() && self.hdr_caps.supported && has_refl_receiver;
+        let needs_skinned = frame
+            .instances
+            .iter()
+            .any(|inst| inst.material.surface_shader.is_some() && inst.skin_palette.is_some());
+        let staged_skin_bgl = if needs_skinned && self.skin_bgl.is_none() {
+            Some(skin::create_skin_bgl(&self.device))
+        } else {
+            None
+        };
+        let skin_bgl_ref = self.skin_bgl.as_ref().or(staged_skin_bgl.as_ref());
+        let surface_stage = self.surface_shaders.stage(
+            &self.device,
+            &self.main_pl,
+            &self.frame_bgl,
+            &self.shadow_bgl,
+            &self.textures.layout,
+            skin_bgl_ref,
+            self.target_format,
+            frame,
+            &frame.instances,
+            use_hdr,
+            transparent_bg,
+            refl_active,
+        )?;
+        let referenced_modules = surface_stage.referenced_modules();
+        let referenced_pipelines = surface_stage.referenced_pipelines();
+        let compiled_modules = surface_stage.compiled_modules();
+        let compiled_pipelines = surface_stage.compiled_pipelines();
+        if let Some(bgl) = staged_skin_bgl {
+            self.skin_bgl = Some(bgl);
+        }
+        let overflow_pipelines = self.surface_shaders.commit(surface_stage).len();
+        let (cached_modules, cached_pipelines) = self.surface_shaders.cached_counts();
+        Ok(SurfaceShaderWarmStats {
+            referenced_modules,
+            referenced_pipelines,
+            compiled_modules,
+            compiled_pipelines,
+            overflow_pipelines,
+            cached_modules,
+            cached_pipelines,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_views(
         &mut self,
@@ -64,19 +137,7 @@ impl Renderer {
         };
         let frame = prepared.frame();
         debug_assert!(!cameras.is_empty() && (target.is_none() || cameras.len() == 1));
-        let transparent_bg = frame.environment.transparent_background;
-        let use_hdr = frame.post_fx.hdr_pipeline;
-        if transparent_bg && use_hdr {
-            return Err(render_err(
-                "environment.transparent_background cannot be combined with post_fx.hdr_pipeline",
-            ));
-        }
-        if use_hdr && !self.hdr_caps.supported {
-            return Err(render_err(format!(
-                "post_fx.hdr_pipeline is not supported on this device: {}",
-                self.hdr_caps.reason
-            )));
-        }
+        let (transparent_bg, use_hdr) = self.validate_pipeline_mode(frame)?;
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
         if let Some(probe_cfg) = frame
             .reflection_probe
@@ -321,6 +382,8 @@ impl Renderer {
         if let Some(bgl) = staged_skin_bgl {
             self.skin_bgl = Some(bgl);
         }
+        let surface_shader_module_misses = surface_stage.compiled_modules();
+        let surface_shader_pipeline_misses = surface_stage.compiled_pipelines();
         let ephemeral_surface_pipelines = self.surface_shaders.commit(surface_stage);
         if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
             let live: BTreeSet<&str> = draw_items
@@ -714,6 +777,8 @@ impl Renderer {
             instance_uploads,
             instance_uploaded_bytes,
             skin_uploads: usize::from(skin_upload.is_some()),
+            surface_shader_module_misses,
+            surface_shader_pipeline_misses,
             per_view: Vec::with_capacity(cameras.len()),
             ..FrameRenderStats::default()
         };

@@ -25,14 +25,16 @@
 //!   callback (`OverlayContext`) invoked between `Renderer::render_to_view` and
 //!   swapchain presentation without depending on `scrim-ui`. `DesktopRunner`
 //!   composes opt-in context-aware frame extraction (`DesktopRunner::with_context`
-//!   passing [`ExtractContext`]), optional post-tonemap overlays, and read-only
+//!   passing [`ExtractContext`]), optional post-tonemap overlays, read-only
 //!   post-tick `FnMut(&Sim)` observers (invoked once after each committed fixed
 //!   tick, matching [`LiveSession::step_frame_observing`] and
-//!   [`LiveSession::step_with_timed_events_observing`]). Under their read-only
-//!   contract (without mutating reflected `Sim::world` state; draining
+//!   [`LiveSession::step_with_timed_events_observing`]), and one-shot
+//!   `with_renderer_init` startup hooks (e.g. `Renderer::warm_surface_shaders`
+//!   before frame 0, also available on `OverlappedDesktopRunner`). Under their
+//!   read-only contract (without mutating reflected `Sim::world` state; draining
 //!   hash-invisible `World` host observers is safe), desktop extractors,
-//!   overlays, and post-tick observers never affect `Sim::hash`, snapshots,
-//!   or the returned [`scrim_core::InputRecord`], and ordinary offline
+//!   overlays, init hooks, and post-tick observers never affect `Sim::hash`,
+//!   snapshots, or the returned [`scrim_core::InputRecord`], and ordinary offline
 //!   `Renderer::render` / `scrim clip` captures do not execute desktop overlays.
 //! - **Opt-in `scrim-ui` overlay bridge (`ui` feature):** `ui_overlay` exposes
 //!   `UiOverlayRenderer` and pure-CPU `composite_ui_on_image` /

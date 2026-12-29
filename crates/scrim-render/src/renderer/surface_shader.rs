@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// renderer's persistent deterministic LRU cache.
 pub const MAX_SURFACE_SHADER_CACHE_PIPELINES: usize = 64;
 
-const MAX_SURFACE_SHADER_CACHE_MODULES: usize = 32;
+/// Maximum number of compiled `SurfaceShader` [`wgpu::ShaderModule`] entries retained in the
+/// renderer's persistent deterministic LRU cache.
+pub const MAX_SURFACE_SHADER_CACHE_MODULES: usize = 32;
 
 /// Target color attachment format class for a cached `SurfaceShader` pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +82,26 @@ impl SurfaceShaderStage {
             compiled_pipelines: 0,
         }
     }
+
+    #[inline]
+    pub(super) fn referenced_modules(&self) -> usize {
+        self.needed_shaders.len()
+    }
+
+    #[inline]
+    pub(super) fn referenced_pipelines(&self) -> usize {
+        self.needed_keys.len()
+    }
+
+    #[inline]
+    pub(super) fn compiled_modules(&self) -> usize {
+        self.compiled_modules
+    }
+
+    #[inline]
+    pub(super) fn compiled_pipelines(&self) -> usize {
+        self.compiled_pipelines
+    }
 }
 
 /// Persistent deterministic `BTreeMap` LRU cache of compiled `SurfaceShader` modules
@@ -111,6 +133,11 @@ impl SurfaceShaderCache {
             #[cfg(test)]
             total_pipeline_compiles: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn cached_counts(&self) -> (usize, usize) {
+        (self.modules.len(), self.pipelines.len())
     }
 
     #[cfg(test)]
@@ -210,9 +237,18 @@ impl SurfaceShaderCache {
             return Ok(SurfaceShaderStage::empty());
         }
 
+        // Only compile missing ShaderModules for shaders that actually have at least one
+        // uncached RenderPipeline variant — already-built RenderPipelines stay valid in wgpu
+        // after their ShaderModule LRU entry is evicted past MAX_SURFACE_SHADER_CACHE_MODULES,
+        // so resident pipelines must not trigger spurious module recompiles or false misses.
+        let missing_pipeline_shaders: BTreeSet<[u64; 2]> = needed_keys
+            .iter()
+            .filter(|k| !self.pipelines.contains_key(k))
+            .map(|k| k.shader_hash)
+            .collect();
         let mut new_modules = BTreeMap::new();
         for (&hash, &(shader_key, shader)) in &needed_shaders {
-            if !self.modules.contains_key(&hash) {
+            if missing_pipeline_shaders.contains(&hash) && !self.modules.contains_key(&hash) {
                 let module = compile_surface_shader_module(device, shader_key, shader)?;
                 new_modules.insert(hash, module);
             }
@@ -305,10 +341,6 @@ impl SurfaceShaderCache {
         {
             self.total_module_compiles += stage.compiled_modules;
             self.total_pipeline_compiles += stage.compiled_pipelines;
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (stage.compiled_modules, stage.compiled_pipelines);
         }
 
         self.use_seq = self.use_seq.saturating_add(1);

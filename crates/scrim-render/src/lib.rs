@@ -142,8 +142,11 @@
 //! and planar-reflection color passes; directional/point shadow maps and occluded-highlight
 //! silhouettes test `alpha_cutoff` against base `albedo[3] * base_color_texture.a` (set
 //! `cast_shadow = false` for procedural dissolve effects). Unreferenced registered entries
-//! incur zero WGSL compilation or pipeline overhead; frames with empty `surface_shaders`
-//! preserve `Frame::ir_hash` bit-for-bit.
+//! incur zero WGSL compilation or pipeline overhead; call `Renderer::warm_surface_shaders`
+//! (or `warm_surface_shaders_prepared`) before frame 0 to pre-compile expected pipeline
+//! variants and inspect per-frame misses via `FrameRenderStats::surface_shader_module_misses`
+//! and `surface_shader_pipeline_misses`. Frames with empty `surface_shaders` preserve
+//! `Frame::ir_hash` bit-for-bit.
 
 #![forbid(unsafe_code)]
 
@@ -227,8 +230,9 @@ pub use renderer::{
     FrameRenderingTelemetry, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
     MAX_CACHED_CUSTOM_MESHES, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
     MAX_CUSTOM_MESH_CACHE_BYTES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, RenderConfig,
-    Renderer, SunShadowSplitDiagnostics, ViewRenderStats, ViewShadowDiagnostics,
+    MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES,
+    MIN_SHADOW_SIZE, RenderConfig, Renderer, SunShadowSplitDiagnostics, SurfaceShaderWarmStats,
+    ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,
