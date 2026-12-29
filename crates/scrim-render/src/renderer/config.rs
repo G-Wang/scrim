@@ -1,0 +1,538 @@
+//! Public renderer configuration, adapter summary, telemetry, per-frame stats,
+//! and bounded host-target submission pacing (`FramePacer`).
+
+#[cfg(doc)]
+use super::Renderer;
+use super::{area_light, planar_reflection, point_shadow, post_fx};
+use crate::ir::{Frame, render_err};
+use scrim_core::Error;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, VecDeque};
+
+/// Maximum offscreen viewport width or height.
+pub const MAX_DIMENSION: u32 = 4096;
+/// Minimum shadow map resolution.
+pub const MIN_SHADOW_SIZE: u32 = 128;
+/// Maximum number of distinct procedural primitive GPU meshes retained across frames.
+pub const MAX_CACHED_PRIMITIVES: usize = 512;
+/// Maximum aggregate vertex + index + skin-influence bytes uploaded for custom meshes in a single frame (128 MiB).
+pub const MAX_CUSTOM_MESH_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum bounded in-flight frame window supported by [`FramePacer::new`].
+pub const MAX_IN_FLIGHT_FRAMES: usize = 64;
+
+/// Adapter selection preference for [`Renderer::new`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendPref {
+    /// Prefer a hardware GPU if available; fall back cleanly to software (Lavapipe).
+    #[default]
+    Auto,
+    /// Require a non-CPU hardware GPU (`DiscreteGpu`, `IntegratedGpu`, or `VirtualGpu`).
+    Hardware,
+    /// Force software fallback adapter (e.g., Mesa Lavapipe CPU Vulkan for CI parity).
+    Software,
+}
+
+/// Configuration for a [`Renderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub shadow_size: u32,
+    pub backend: BackendPref,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 360,
+            shadow_size: 1024,
+            backend: BackendPref::Auto,
+        }
+    }
+}
+
+impl RenderConfig {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.width == 0 || self.width > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "render width {} must be in 1..={MAX_DIMENSION}",
+                self.width
+            )));
+        }
+        if self.height == 0 || self.height > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "render height {} must be in 1..={MAX_DIMENSION}",
+                self.height
+            )));
+        }
+        if self.shadow_size < MIN_SHADOW_SIZE || self.shadow_size > MAX_DIMENSION {
+            return Err(render_err(format!(
+                "shadow_size {} must be in {MIN_SHADOW_SIZE}..={MAX_DIMENSION}",
+                self.shadow_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Machine-readable summary of the active `wgpu` GPU/software adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterSummary {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver: String,
+    pub driver_info: String,
+}
+
+impl From<wgpu::AdapterInfo> for AdapterSummary {
+    fn from(info: wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver,
+            driver_info: info.driver_info,
+        }
+    }
+}
+
+/// Per-frame active-path and fallback rendering telemetry emitted by [`Renderer::frame_rendering_telemetry`]
+/// and embedded in `scrim clip` JSON.
+///
+/// Clean-room Rust design adapted from `georgevibing/raysynapse` (`docs/agent-json.md`,
+/// MIT License, Copyright (c) 2026 georgevibing and contributors, commit `c28623ab58b2402c139b2c2873ba525537c9f0d1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRenderingTelemetry {
+    /// Active graphics backend (`Vulkan`, `Metal`, `Dx12`, etc.).
+    pub backend: String,
+    /// `true` when the linear HDR (`Rgba16Float`) + sampleable `Depth32Float` pipeline executed.
+    pub hdr_active: bool,
+    /// Human-readable reason HDR is unavailable on this adapter, or `None` when supported.
+    pub hdr_fallback_reason: Option<String>,
+    /// `true` when the HDR bloom pyramid executed.
+    pub bloom: bool,
+    /// `true` when 15-tap depth-buffer contact AO executed.
+    pub contact_ao: bool,
+    /// `true` when 10-tap screen-space indirect bounce executed.
+    pub ssgi: bool,
+    /// `true` when 12-tap Vogel bokeh depth-of-field executed.
+    pub dof: bool,
+    /// `true` when single-pass edge-aware spatial AA executed.
+    pub spatial_aa: bool,
+    /// `true` when monochrome TPDF ±1-LSB quantization dithering executed.
+    pub dither: bool,
+    /// `true` when at least one instance sampled the pre-integrated skin SSS LUT (`sss_strength > 0`).
+    pub sss_lut: bool,
+    /// `true` when directional shadow mapping executed (`frame.sun.casts_shadow`).
+    pub shadows: bool,
+    /// `true` when the sky dome pass was skipped and the target cleared to transparent `(0, 0, 0, 0)`.
+    pub transparent_background: bool,
+    /// Number of point lights with `casts_shadow == true` (`0..=MAX_SHADOWED_POINT_LIGHTS`).
+    #[serde(default)]
+    pub point_shadow_lights: usize,
+    /// Per-face resolution of the 6-face point-light shadow atlas (`0` when `point_shadow_lights == 0`).
+    #[serde(default)]
+    pub point_shadow_face_size: u32,
+    /// `true` when horizontal planar reflections are configured and valid for this frame
+    /// (individual camera views still skip Pass 0r when no reflective receiver is visible;
+    /// see [`FrameRenderStats::reflection_passes`]).
+    #[serde(default)]
+    pub planar_reflection_active: bool,
+    /// Width in pixels of the planar reflection target (`0` when inactive).
+    #[serde(default)]
+    pub planar_reflection_width: u32,
+    /// Height in pixels of the planar reflection target (`0` when inactive).
+    #[serde(default)]
+    pub planar_reflection_height: u32,
+    /// Number of roughness-filtered downsample mip levels generated below mip 0 (`0` when disabled or inactive).
+    #[serde(default)]
+    pub planar_reflection_filter_mips: u32,
+    /// Human-readable reason planar reflections fell back to inactive, or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planar_reflection_fallback_reason: Option<String>,
+    /// Number of active depth-clipped local fog volumes evaluated in the HDR composite pass (`0` when HDR is inactive).
+    #[serde(default)]
+    pub local_fog_volumes: usize,
+    /// Number of shadowed sun-shaft raymarch steps executed in the HDR composite pass (`0` when inactive).
+    #[serde(default)]
+    pub sun_shaft_steps: u32,
+    /// Number of active rectangular LTC area lights evaluated in the main pass (`0..=MAX_AREA_LIGHTS`).
+    #[serde(default)]
+    pub area_lights: usize,
+    /// Number of distinct opt-in `SurfaceShader` (`eval_surface`) hooks referenced by instances in this frame.
+    #[serde(default)]
+    pub surface_shaders: usize,
+    /// Number of distinct active baked diffuse lightmap textures referenced by instances in this frame.
+    #[serde(default)]
+    pub lightmaps: usize,
+    /// Number of instances supplying opt-in per-instance L1 directional diffuse irradiance.
+    #[serde(default)]
+    pub diffuse_irradiance_instances: usize,
+}
+
+/// Per-view draw and instance counts recorded for the most recent completed render.
+///
+/// `main_draws` equals `opaque_draws + translucent_draws` and counts only 3D geometry
+/// draw calls (excluding the fullscreen sky backdrop). Because `scrim-render` coalesces
+/// contiguous identical `(mesh, material_textures, skin_palette)` runs without reordering
+/// the caller's instance slice (differing scalar material parameters already coalesce
+/// when texture bindings match), grouping disjoint opaque instances by
+/// `(mesh, material, skin_palette)` collapses fragmented batches (`main_draws` and
+/// `shadow_draws`) with identical pixels. Preserve caller order for overlapping
+/// alpha-cutout geometry and translucent geometry (the renderer already sorts
+/// translucent instances back-to-front per view).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ViewRenderStats {
+    /// Number of scene instances supplied for this view (`visible_instances + culled_instances`).
+    pub instance_count: usize,
+    /// Number of instances that survived per-view frustum culling and entered the main pass.
+    #[serde(default)]
+    pub visible_instances: usize,
+    /// Number of instances rejected by per-view frustum culling in the main pass
+    /// (shadow casters still participate in Pass 0 directional shadows).
+    #[serde(default)]
+    pub culled_instances: usize,
+    /// Total 3D geometry draw calls in the main pass (`opaque_draws + translucent_draws`,
+    /// excluding the fullscreen sky backdrop).
+    pub main_draws: usize,
+    /// Opaque 3D geometry draw calls in the main pass.
+    pub opaque_draws: usize,
+    /// Translucent 3D geometry draw calls in the main pass.
+    pub translucent_draws: usize,
+    /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
+    /// views that reuse view 0's directional shadow map, or when `sun.casts_shadow == false`).
+    pub shadow_draws: usize,
+    /// Planar reflection geometry draw calls executed on this view (`0` when inactive or when
+    /// no reflective receiver is visible in this view).
+    #[serde(default)]
+    pub reflection_draws: usize,
+}
+
+/// Aggregate and per-view draw and upload counts for the most recent completed
+/// [`Renderer::render`], [`Renderer::render_to_view`], or [`crate::MultiviewCapture::capture_frame`].
+///
+/// Counts reset on every successful render and remain unchanged when a frame is rejected
+/// before completion. These diagnostics never affect IR hashes or simulation determinism.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FrameRenderStats {
+    /// Number of camera views rendered in this submission (`1` for `render` / `render_to_view`).
+    pub views: usize,
+    /// Number of scene instances rendered per view in this submission.
+    pub instance_count: usize,
+    /// Total 3D geometry draw calls across all views (`opaque_draws + translucent_draws`,
+    /// excluding the fullscreen sky backdrop).
+    pub main_draws: usize,
+    /// Total opaque 3D geometry draw calls across all views.
+    pub opaque_draws: usize,
+    /// Total translucent 3D geometry draw calls across all views.
+    pub translucent_draws: usize,
+    /// Total shadow-map geometry draw calls across all views.
+    pub shadow_draws: usize,
+    /// Number of directional shadow depth passes executed (`1` per frame submission, shared across
+    /// multiview cameras; `shadow_draws` is `0` when `sun.casts_shadow` is `false`).
+    pub shadow_passes: usize,
+    /// Number of point-light cube-atlas depth passes executed (`0` when no point light casts
+    /// shadows, shared across multiview cameras on view 0; cube faces with zero casters in
+    /// light range and face frustum are skipped, falling back to a single clear pass when every
+    /// face is empty).
+    #[serde(default)]
+    pub point_shadow_passes: usize,
+    /// Number of horizontal planar reflection passes executed across all views (`0` when inactive
+    /// or when every camera view culls all reflective receivers).
+    #[serde(default)]
+    pub reflection_passes: usize,
+    /// Total planar reflection geometry draw calls across all views (`0` when inactive or when
+    /// every camera view culls all reflective receivers).
+    #[serde(default)]
+    pub reflection_draws: usize,
+    /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
+    pub mesh_uploads: usize,
+    /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
+    pub custom_mesh_cache_hits: usize,
+    /// Number of distinct referenced custom meshes that missed the renderer cache and required GPU upload
+    /// (including skin-only influence upgrades; `custom_mesh_cache_hits + custom_mesh_cache_misses`
+    /// equals the number of distinct custom meshes referenced by this submission).
+    pub custom_mesh_cache_misses: usize,
+    /// Total resident GPU bytes currently held by the renderer's custom mesh cache after this submission.
+    pub custom_mesh_cache_bytes: u64,
+    /// Raw vertex + index bytes hashed by `mesh_content_hash` during custom-mesh cache
+    /// lookup for this submission (`0` on warm `PreparedFrame` or `PreparedMesh` hits).
+    #[serde(default)]
+    pub custom_mesh_rehash_bytes: u64,
+    /// Number of instance storage buffer uploads for this submission (`0` when unchanged, `1` when dirty).
+    pub instance_uploads: usize,
+    /// Number of bytes written to the persistent instance storage buffer for this submission (`0` when unchanged).
+    pub instance_uploaded_bytes: usize,
+    /// Number of skin palette buffer uploads for this submission (`0` or `1`).
+    pub skin_uploads: usize,
+    /// Per-view draw breakdown in camera order (`per_view.len() == views`).
+    pub per_view: Vec<ViewRenderStats>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PacerQueue<T> {
+    max_in_flight: usize,
+    in_flight: VecDeque<T>,
+}
+
+impl<T: Clone> PacerQueue<T> {
+    pub(super) fn new(max_in_flight: usize) -> Result<Self, Error> {
+        if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_FRAMES {
+            return Err(render_err(format!(
+                "FramePacer max_in_flight={max_in_flight} must be in 1..={MAX_IN_FLIGHT_FRAMES}"
+            )));
+        }
+        Ok(Self {
+            max_in_flight,
+            in_flight: VecDeque::with_capacity(max_in_flight),
+        })
+    }
+
+    #[inline]
+    pub(super) fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    #[inline]
+    pub(super) fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub(super) fn pace_with(
+        &mut self,
+        submission: Option<T>,
+        mut wait: impl FnMut(T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let Some(idx) = submission {
+            self.in_flight.push_back(idx);
+        }
+        while self.in_flight.len() >= self.max_in_flight {
+            let Some(oldest) = self.in_flight.front().cloned() else {
+                break;
+            };
+            wait(oldest)?;
+            self.in_flight.pop_front();
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_with(
+        &mut self,
+        mut wait: impl FnMut(T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(latest) = self.in_flight.back().cloned() else {
+            return Ok(());
+        };
+        wait(latest)?;
+        self.in_flight.clear();
+        Ok(())
+    }
+}
+
+/// Bounded in-flight GPU submission pacer for host-owned targets paired with
+/// [`Renderer::render_to_view_paced`].
+///
+/// With `max_in_flight == 2`, submitting frame `N` allows frames `N - 1` and `N`
+/// to overlap on the GPU while waiting only on the older submission before frame
+/// `N + 1` is prepared, instead of flushing the entire queue every two frames.
+/// When a backend does not expose submission indices (e.g. WebGPU, where
+/// [`Renderer::render_to_view_paced`] returns `Ok(None)`), [`FramePacer::pace`]
+/// and [`FramePacer::drain`] cleanly no-op without blocking or leaking stale tokens.
+///
+/// Each `FramePacer` instance must be paired exclusively with a single [`wgpu::Device`]
+/// and submission indices created by that device's queue; `wgpu::SubmissionIndex` does
+/// not carry an owning-device tag. Timing and pacing never enter simulation state or IR hashes.
+#[derive(Clone, Debug)]
+pub struct FramePacer {
+    inner: PacerQueue<wgpu::SubmissionIndex>,
+}
+
+impl FramePacer {
+    /// Creates a pacer permitting at most `max_in_flight` (`1..=MAX_IN_FLIGHT_FRAMES`)
+    /// concurrent GPU submissions.
+    pub fn new(max_in_flight: usize) -> Result<Self, Error> {
+        Ok(Self {
+            inner: PacerQueue::new(max_in_flight)?,
+        })
+    }
+
+    /// Maximum number of submissions allowed in flight simultaneously.
+    #[inline]
+    pub fn max_in_flight(&self) -> usize {
+        self.inner.max_in_flight()
+    }
+
+    /// Number of tracked submissions currently outstanding.
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.inner.in_flight()
+    }
+
+    /// Records the optional submission index returned by [`Renderer::render_to_view_paced`]
+    /// and waits only on the oldest submission whenever the in-flight window reaches
+    /// [`Self::max_in_flight`].
+    pub fn pace(
+        &mut self,
+        device: &wgpu::Device,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) -> Result<(), Error> {
+        self.inner.pace_with(submission, |idx| {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: None,
+                })
+                .map(|_| ())
+                .map_err(|e| render_err(format!("wgpu device poll failed while pacing frame: {e}")))
+        })
+    }
+
+    /// Waits for all remaining tracked submissions to complete (e.g. at end of a benchmark
+    /// run or before tearing down host-owned render targets).
+    pub fn drain(&mut self, device: &wgpu::Device) -> Result<(), Error> {
+        self.inner.drain_with(|idx| {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: None,
+                })
+                .map(|_| ())
+                .map_err(|e| {
+                    render_err(format!(
+                        "wgpu device poll failed while draining frames: {e}"
+                    ))
+                })
+        })
+    }
+}
+
+pub(super) fn compute_frame_rendering_telemetry(
+    backend: &str,
+    hdr_caps: post_fx::HdrCaps,
+    max_texture_dimension_2d: u32,
+    view_width: u32,
+    view_height: u32,
+    frame: &Frame,
+) -> FrameRenderingTelemetry {
+    let p = &frame.post_fx;
+    let hdr_active = hdr_caps.supported && p.hdr_pipeline;
+    let point_shadow_lights = frame
+        .point_lights
+        .iter()
+        .filter(|pl| pl.casts_shadow)
+        .count();
+    let point_shadow_face_size = if point_shadow_lights > 0 {
+        point_shadow::choose_face_size(max_texture_dimension_2d).unwrap_or(0)
+    } else {
+        0
+    };
+    let has_refl_receiver = frame
+        .instances
+        .iter()
+        .any(|inst| inst.material.reflection_strength > 0.0);
+    let (
+        planar_reflection_active,
+        planar_reflection_width,
+        planar_reflection_height,
+        planar_reflection_filter_mips,
+        planar_reflection_fallback_reason,
+    ) = match frame.planar_reflection {
+        None => (false, 0, 0, 0, None),
+        Some(_) if !hdr_caps.supported => (false, 0, 0, 0, Some(hdr_caps.reason.to_string())),
+        Some(_) if !has_refl_receiver => (false, 0, 0, 0, None),
+        Some(refl_cfg) => {
+            let main_vp = frame.camera.view_projection(view_width, view_height);
+            match planar_reflection::validate_mirrored_camera(
+                &frame.camera,
+                refl_cfg.plane_y,
+                main_vp,
+            ) {
+                Err(reason) => (false, 0, 0, 0, Some(reason.to_string())),
+                Ok(_) => {
+                    let (rw, rh) = planar_reflection::reflection_target_dims(
+                        view_width,
+                        view_height,
+                        refl_cfg.resolution_scale,
+                        max_texture_dimension_2d,
+                    );
+                    let mips =
+                        planar_reflection::effective_filter_mips(rw, rh, refl_cfg.filter_mips);
+                    (true, rw, rh, mips, None)
+                }
+            }
+        }
+    };
+    let local_fog_volumes = if hdr_active {
+        frame
+            .local_fog_volumes
+            .iter()
+            .filter(|vol| vol.density > 0.0)
+            .count()
+            .min(crate::ir::MAX_LOCAL_FOG_VOLUMES)
+    } else {
+        0
+    };
+    let sun_shaft_steps = if hdr_active
+        && p.sun_shafts.enabled
+        && p.sun_shafts.intensity > 0.0
+        && p.sun_shafts.density > 0.0
+        && frame.sun.casts_shadow
+        && frame.sun.intensity > 0.0
+    {
+        p.sun_shafts.steps.min(crate::ir::MAX_SUN_SHAFT_STEPS)
+    } else {
+        0
+    };
+    let active_surface_shaders: BTreeSet<u64> = frame
+        .instances
+        .iter()
+        .filter_map(|inst| inst.material.surface_shader)
+        .filter(|key| frame.surface_shaders.contains_key(key))
+        .collect();
+    let active_lightmaps: BTreeSet<u64> = frame
+        .instances
+        .iter()
+        .filter(|inst| inst.material.lightmap_intensity > 0.0)
+        .filter_map(|inst| inst.material.lightmap_texture)
+        .filter(|key| frame.textures.contains_key(key))
+        .collect();
+    FrameRenderingTelemetry {
+        backend: backend.to_string(),
+        hdr_active,
+        hdr_fallback_reason: (!hdr_caps.supported).then(|| hdr_caps.reason.to_string()),
+        bloom: hdr_active && p.bloom.enabled && p.bloom.intensity > 0.0 && p.bloom.mip_levels > 0,
+        contact_ao: hdr_active && p.contact_ao.enabled && p.contact_ao.strength > 0.0,
+        ssgi: hdr_active && p.ssgi.enabled && p.ssgi.intensity > 0.0,
+        dof: hdr_active && p.dof.enabled && p.dof.max_blur_px > 0.0,
+        spatial_aa: hdr_active && p.spatial_aa.enabled && p.spatial_aa.strength > 0.0,
+        dither: hdr_active && p.dither,
+        sss_lut: frame
+            .instances
+            .iter()
+            .any(|inst| inst.material.sss_strength > 0.0),
+        shadows: frame.sun.casts_shadow,
+        transparent_background: frame.environment.transparent_background && !p.hdr_pipeline,
+        point_shadow_lights,
+        point_shadow_face_size,
+        planar_reflection_active,
+        planar_reflection_width,
+        planar_reflection_height,
+        planar_reflection_filter_mips,
+        planar_reflection_fallback_reason,
+        local_fog_volumes,
+        sun_shaft_steps,
+        area_lights: area_light::active_area_light_count(&frame.area_lights),
+        surface_shaders: active_surface_shaders.len(),
+        lightmaps: active_lightmaps.len(),
+        diffuse_irradiance_instances: frame
+            .instances
+            .iter()
+            .filter(|inst| inst.diffuse_irradiance.is_some())
+            .count(),
+    }
+}
