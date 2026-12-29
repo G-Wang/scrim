@@ -272,6 +272,7 @@ jobs:
         run: |
           node --input-type=module --check < examples/web-three/instance_stream.js
           node --input-type=module --check < examples/web-three/viewer.js
+          node --test examples/web-three/instance_stream.test.mjs
           cargo fmt --manifest-path examples/web-three/wasm/Cargo.toml -- --check
       - name: Lint and test examples/web-three/wasm natively
         run: |

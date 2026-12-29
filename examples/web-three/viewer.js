@@ -20,7 +20,14 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { decodeTypedFrameEnvelope } from './instance_stream.js';
+import {
+  assertCustomSurfaceMatchesFrameShaders,
+  countCustomSurfaceInstances,
+  decodeTypedFrameEnvelope,
+  summarizeCustomSurfaceForInspector,
+  validateMaterialExtEntry,
+  validateSurfaceParams4x4,
+} from './instance_stream.js';
 
 const WASM_URL = './scrim_web_three_wasm.wasm';
 const MAX_POINT_LIGHTS = 32;
@@ -781,6 +788,8 @@ class ThreeFrameView {
 
       entry.meta = inst;
       entry.mesh.userData.scrimInstance = inst;
+      entry.mesh.userData.scrimRecordIndex = idx;
+      entry.mesh.userData.scrimNodeKey = idStr;
       entry.mesh.position.set(inst.position[0], inst.position[1], inst.position[2]);
       tmpQuat.set(inst.rotation[0], inst.rotation[1], inst.rotation[2], inst.rotation[3]);
       if (tmpQuat.lengthSq() > 1e-12) {
@@ -912,7 +921,13 @@ class ThreeFrameView {
     this.raycaster.setFromCamera(ndc, this.camera);
     const hits = this.raycaster.intersectObjects(this.root.children, false);
     if (hits.length === 0) return null;
-    return hits[0].object.userData.scrimInstance || null;
+    const ud = hits[0].object.userData;
+    if (!ud || !ud.scrimInstance) return null;
+    return {
+      instance: ud.scrimInstance,
+      recordIndex: ud.scrimRecordIndex,
+      nodeKey: ud.scrimNodeKey,
+    };
   }
 
   render() {
@@ -1043,6 +1058,36 @@ function validateOfflineFrameEntry(entry, frameIdx) {
       }
     }
   }
+  if (frame.surface_shaders !== undefined) {
+    if (!frame.surface_shaders || typeof frame.surface_shaders !== 'object' || Array.isArray(frame.surface_shaders)) {
+      throw new Error(`${ctx}: surface_shaders must be an object when present`);
+    }
+    for (const [key, entryVal] of Object.entries(frame.surface_shaders)) {
+      if (!/^(0|[1-9]\d*)$/.test(key) || BigInt(key) > U64_MAX) {
+        throw new Error(`${ctx}.surface_shaders["${key}"]: key must be a canonical base-10 u64 string`);
+      }
+      if (!entryVal || typeof entryVal !== 'object' || Array.isArray(entryVal)) {
+        throw new Error(`${ctx}.surface_shaders["${key}"]: expected object`);
+      }
+      const entryKeys = Object.keys(entryVal);
+      const isSourceOnly =
+        entryKeys.length === 1 && entryKeys[0] === 'source' && typeof entryVal.source === 'string';
+      const isMetaOnly =
+        entryKeys.length === 2 &&
+        Object.prototype.hasOwnProperty.call(entryVal, 'byte_size') &&
+        Object.prototype.hasOwnProperty.call(entryVal, 'content_hash') &&
+        typeof entryVal.byte_size === 'number' &&
+        Number.isSafeInteger(entryVal.byte_size) &&
+        entryVal.byte_size >= 0 &&
+        typeof entryVal.content_hash === 'string' &&
+        /^[0-9a-f]{32}$/.test(entryVal.content_hash);
+      if (!isSourceOnly && !isMetaOnly) {
+        throw new Error(
+          `${ctx}.surface_shaders["${key}"]: expected exact { source } or { byte_size, content_hash }`,
+        );
+      }
+    }
+  }
   if (!Array.isArray(frame.instances)) {
     throw new Error(`${ctx}: missing instances array`);
   }
@@ -1066,6 +1111,41 @@ function validateOfflineFrameEntry(entry, frameIdx) {
       !isFiniteNum(inst.material.roughness)
     ) {
       throw new Error(`${ctx}.instances[${i}]: missing required mesh/transform/material fields`);
+    }
+    const hasExt = inst.material.ext !== undefined;
+    const hasRawSurface =
+      inst.material.surface_shader !== undefined || inst.material.surface_params !== undefined;
+    if (hasExt && hasRawSurface) {
+      throw new Error(
+        `${ctx}.instances[${i}].material: cannot specify both material.ext and raw surface_shader/surface_params`,
+      );
+    }
+    if (hasExt) {
+      const validatedExt = validateMaterialExtEntry(
+        inst.material.ext,
+        `${ctx}.instances[${i}].material.ext`,
+      );
+      assertCustomSurfaceMatchesFrameShaders(
+        validatedExt.custom_surface,
+        frame.surface_shaders,
+        `${ctx}.instances[${i}].material.ext`,
+      );
+    }
+    if (inst.material.surface_shader !== undefined && inst.material.surface_shader !== null) {
+      const ss = inst.material.surface_shader;
+      const validStr = typeof ss === 'string' && /^(0|[1-9]\d*)$/.test(ss) && BigInt(ss) <= U64_MAX;
+      const validNum = typeof ss === 'number' && Number.isSafeInteger(ss) && ss >= 0;
+      if (!validStr && !validNum) {
+        throw new Error(
+          `${ctx}.instances[${i}].material.surface_shader: expected canonical u64 string or non-negative safe integer`,
+        );
+      }
+    }
+    if (inst.material.surface_params !== undefined && inst.material.surface_params !== null) {
+      validateSurfaceParams4x4(
+        inst.material.surface_params,
+        `${ctx}.instances[${i}].material.surface_params`,
+      );
     }
   }
 }
@@ -1118,6 +1198,7 @@ const dom = {
   seedInput: document.getElementById('seed-input'),
   entriesVal: document.getElementById('entries-val'),
   scrubber: document.getElementById('scrubber'),
+  surfaceNotice: document.getElementById('surface-notice'),
   inspector: document.getElementById('inspector'),
   replayCmd: document.getElementById('replay-cmd'),
   btnPlay: document.getElementById('btn-play'),
@@ -1151,7 +1232,7 @@ const state = {
   playing: true,
   useTypedStream: new URLSearchParams(window.location.search).get('stream') === 'typed',
   lastEnvelope: null,
-  selectedInstance: null,
+  selectedPick: null,
   lastTickMs: 0,
   accumMs: 0,
   heldKeys: new Set(),
@@ -1203,10 +1284,134 @@ function updateHud(env) {
   refreshInspector();
 }
 
+function currentFrameObject() {
+  const env = state.lastEnvelope;
+  if (!env) return null;
+  return env.frame && typeof env.frame === 'object' ? env.frame : env;
+}
+
+function resolveSelectedInFrame(frame, pick) {
+  if (!frame || !Array.isArray(frame.instances) || !pick) return null;
+  const instances = frame.instances;
+  const idCounts = new Map();
+  for (let idx = 0; idx < instances.length; idx += 1) {
+    const inst = instances[idx];
+    const baseId = String(inst.id);
+    const occ = idCounts.get(baseId) || 0;
+    idCounts.set(baseId, occ + 1);
+    const nodeKey = occ === 0 ? baseId : `${baseId}#${occ}`;
+    if (nodeKey === pick.nodeKey) {
+      return { instance: inst, recordIndex: idx, nodeKey };
+    }
+  }
+  if (
+    Number.isInteger(pick.recordIndex) &&
+    pick.recordIndex >= 0 &&
+    pick.recordIndex < instances.length &&
+    String(instances[pick.recordIndex].id) === String(pick.id)
+  ) {
+    return {
+      instance: instances[pick.recordIndex],
+      recordIndex: pick.recordIndex,
+      nodeKey: pick.nodeKey,
+    };
+  }
+  return null;
+}
+
+function formatCustomSurfaceNotice(summary) {
+  const lines = [];
+  if (summary.shader_missing) {
+    lines.push('NATIVE-ONLY WGSL SURFACE — MISSING SHADER KEY (WebGL shows base PBR fallback)');
+  } else {
+    lines.push('NATIVE-ONLY WGSL SURFACE (WebGL shows base PBR fallback)');
+  }
+  const keyText = summary.surface_shader !== null ? `key=${summary.surface_shader}` : 'key=none (params only)';
+  const hashText =
+    summary.content_hash !== null
+      ? `hash=${summary.content_hash.slice(0, 12)}…`
+      : summary.source_bytes !== undefined
+        ? `source=${summary.source_bytes}B`
+        : 'hash=null';
+  lines.push(`shader: ${keyText}  ${hashText}`);
+  if (summary.non_zero_params.length === 0) {
+    lines.push('params: all 16 lanes = 0');
+  } else {
+    const shown = summary.non_zero_params
+      .slice(0, 6)
+      .map((p) => `${p.slot}=${p.value}`)
+      .join(', ');
+    const more = summary.non_zero_params.length > 6 ? ` (+${summary.non_zero_params.length - 6})` : '';
+    lines.push(`params: ${shown}${more}`);
+  }
+  for (const peer of summary.shared_shader_peers.slice(0, 3)) {
+    const tag = peer.label ? `#${peer.record_index} (${peer.label})` : `#${peer.record_index}`;
+    if (peer.identical_params) {
+      lines.push(`vs ${tag}: identical params`);
+    } else {
+      const diffs = peer.param_deltas
+        .slice(0, 3)
+        .map((d) => `${d.slot} ${d.delta >= 0 ? '+' : ''}${Number(d.delta.toPrecision(5))}`)
+        .join(', ');
+      const extra = peer.param_deltas.length > 3 ? ` (+${peer.param_deltas.length - 3})` : '';
+      lines.push(`vs ${tag}: Δ ${diffs}${extra}`);
+    }
+  }
+  if (summary.shared_shader_peers.length > 3) {
+    lines.push(`…and ${summary.shared_shader_peers.length - 3} more peer(s) in JSON below`);
+  }
+  return lines.join('\n');
+}
+
+function updateSurfaceNotice(frame, selectedSummary) {
+  const el = dom.surfaceNotice;
+  if (!el) return;
+  if (selectedSummary) {
+    el.textContent = formatCustomSurfaceNotice(selectedSummary);
+    el.classList.remove('hidden');
+    el.classList.toggle('err', Boolean(selectedSummary.shader_missing));
+    return;
+  }
+  if (frame) {
+    const counts = countCustomSurfaceInstances(frame);
+    if (counts.total > 0) {
+      const shaderWord = counts.unique_shaders.length === 1 ? 'shader' : 'shaders';
+      const danglingNote = counts.dangling > 0 ? `, ${counts.dangling} missing key` : '';
+      el.textContent =
+        `Frame contains ${counts.total} native-only WGSL draw(s) ` +
+        `(${counts.unique_shaders.length} ${shaderWord}${danglingNote}). ` +
+        `WebGL renders base PBR fallback — click an instance to inspect surface_shader & surface_params.`;
+      el.classList.remove('hidden');
+      el.classList.toggle('err', counts.dangling > 0);
+      return;
+    }
+  }
+  el.textContent = '';
+  el.classList.add('hidden');
+  el.classList.remove('err');
+}
+
 function refreshInspector() {
-  const inst = state.selectedInstance;
-  if (!inst) return;
-  const payload = { instance: inst };
+  const frame = currentFrameObject();
+  const resolved = resolveSelectedInFrame(frame, state.selectedPick);
+  if (!resolved) {
+    updateSurfaceNotice(frame, null);
+    if (state.selectedPick) {
+      dom.inspector.textContent = 'Selected instance is not present in the current frame.';
+    }
+    return;
+  }
+  const inst = resolved.instance;
+  const customSurface = summarizeCustomSurfaceForInspector(frame, resolved.recordIndex);
+  updateSurfaceNotice(frame, customSurface);
+
+  const payload = {
+    record_index: resolved.recordIndex,
+    instance: inst,
+  };
+  if (customSurface) {
+    payload.custom_surface = customSurface;
+  }
   if (state.bridge && !state.offlineFrames && inst.entity_index !== null && inst.entity_index !== undefined) {
     try {
       payload.sim_entity = state.bridge.entityJson(inst.entity_index);
@@ -1386,13 +1591,17 @@ dom.scrubber.addEventListener('input', () => {
   }
 });
 
+const DEFAULT_INSPECTOR_HINT =
+  'Click an instance in the viewport to inspect its Render IR fields and live reflected Sim components.';
+
 dom.btnResetSim.addEventListener('click', () => {
   if (!state.bridge) return;
   try {
     const seed = parseU64Decimal(dom.seedInput.value);
     state.bridge.create(seed, 60);
     state.offlineFrames = null;
-    state.selectedInstance = null;
+    state.selectedPick = null;
+    dom.inspector.textContent = DEFAULT_INSPECTOR_HINT;
     state.accumMs = 0;
     dom.scrubber.max = '600';
     dom.modeVal.textContent = wasmModeLabel('live');
@@ -1429,8 +1638,11 @@ dom.copyIrHash.addEventListener('click', () => {
 
 dom.canvas.addEventListener('click', (ev) => {
   const hit = view.pick(ev.clientX, ev.clientY);
-  state.selectedInstance = hit;
+  state.selectedPick = hit
+    ? { recordIndex: hit.recordIndex, nodeKey: hit.nodeKey, id: hit.instance.id }
+    : null;
   if (!hit) {
+    updateSurfaceNotice(currentFrameObject(), null);
     dom.inspector.textContent = 'No instance hit. Click any 3D mesh to inspect it.';
     return;
   }
@@ -1473,7 +1685,8 @@ dom.fileRecord.addEventListener('change', async () => {
     // Atomic: if createFromRecord throws, previous session & offline mode remain untouched.
     state.bridge.createFromRecord(text);
     state.offlineFrames = null;
-    state.selectedInstance = null;
+    state.selectedPick = null;
+    dom.inspector.textContent = DEFAULT_INSPECTOR_HINT;
     state.accumMs = 0;
     dom.scrubber.max = '600';
     dom.modeVal.textContent = wasmModeLabel('replay');
@@ -1510,7 +1723,8 @@ dom.fileFrame.addEventListener('change', async () => {
     }
     state.offlineFrames = frames;
     state.offlineIdx = 0;
-    state.selectedInstance = null;
+    state.selectedPick = null;
+    dom.inspector.textContent = DEFAULT_INSPECTOR_HINT;
     state.accumMs = 0;
     state.playing = false;
     dom.btnPlay.textContent = 'Play';

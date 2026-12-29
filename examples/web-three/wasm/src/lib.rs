@@ -24,6 +24,7 @@ use scrim_render::{
     Camera, DirectionalLight, Environment, Frame, Instance, Material, MeshData, PointLight,
     Primitive, TextureData, Vertex,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
@@ -897,9 +898,10 @@ impl Session {
 
         let live_indices = collect_live_indices(&self.sim);
         let (tex_meta, custom_mesh_names) = build_frame_shared_meta(&frame);
-        let instances = pack_frame_instances_json(&frame, &live_indices);
+        let surface_shaders_meta = pack_frame_surface_shaders_meta(&frame);
+        let instances = pack_frame_instances_json(&frame, &live_indices)?;
 
-        let envelope = json!({
+        let mut envelope = json!({
             "format": "scrim-frame-v1",
             "seed": self.seed.to_string(),
             "tick_hz": self.tick_hz,
@@ -920,6 +922,14 @@ impl Session {
                 "instances": instances,
             }
         });
+        if !surface_shaders_meta.is_empty()
+            && let Some(frame_obj) = envelope["frame"].as_object_mut()
+        {
+            frame_obj.insert(
+                "surface_shaders".to_string(),
+                Value::Object(surface_shaders_meta),
+            );
+        }
 
         let text = serde_json::to_string(&envelope)
             .map_err(|e| Error::path(format!("serialize frame envelope: {e}")))?;
@@ -932,7 +942,8 @@ impl Session {
     /// binary stream (`self.instances_bin_bytes()`, `"SCRI"` v1, 32-byte header + 128-byte
     /// records), caches `last_frame`, and returns the compact `scrim-frame-typed-v1` JSON
     /// metadata envelope (omitting per-instance JSON while preserving exact `ir_hash`,
-    /// `sim_hash`, dictionaries, full 64-bit `u64` IDs, repeated IDs, and instance order).
+    /// `sim_hash`, dictionaries, optional sparse `material_ext` sidecar, full 64-bit `u64`
+    /// IDs, repeated IDs, and instance order).
     ///
     /// Strictly atomic on error: neither `last_frame` nor `instances_bin_buf` is modified if
     /// extraction, hashing, packing, or JSON serialization fails.
@@ -944,11 +955,12 @@ impl Session {
 
         let live_indices = collect_live_indices(&self.sim);
         let (tex_meta, custom_mesh_names) = build_frame_shared_meta(&frame);
+        let surface_shaders_meta = pack_frame_surface_shaders_meta(&frame);
 
         let dicts =
             pack_frame_instances_stream(&frame, &live_indices, &mut self.instances_bin_scratch)?;
 
-        let envelope = json!({
+        let mut envelope = json!({
             "format": "scrim-frame-typed-v1",
             "seed": self.seed.to_string(),
             "tick_hz": self.tick_hz,
@@ -975,6 +987,20 @@ impl Session {
                 "texture_key_dict": dicts.texture_key_dict,
             }
         });
+        if let Some(frame_obj) = envelope["frame"].as_object_mut() {
+            if !surface_shaders_meta.is_empty() {
+                frame_obj.insert(
+                    "surface_shaders".to_string(),
+                    Value::Object(surface_shaders_meta),
+                );
+            }
+            if !dicts.material_ext.is_empty() {
+                frame_obj.insert(
+                    "material_ext".to_string(),
+                    Value::Object(pack_material_ext_json(&dicts.material_ext)?),
+                );
+            }
+        }
 
         let text = serde_json::to_string(&envelope)
             .map_err(|e| Error::path(format!("serialize typed frame envelope: {e}")))?;
@@ -1084,12 +1110,142 @@ impl Session {
     }
 }
 
-/// Deduplicated dictionaries accompanying a packed `scrim-frame-typed-v1` binary instance stream.
-#[derive(Clone, Debug, PartialEq)]
+/// Inspector metadata for an instance using `Material::surface_shader` and/or
+/// non-zero `Material::surface_params`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomSurfaceMeta {
+    /// Decimal `u64` key into `Frame::surface_shaders` (string-encoded to avoid
+    /// JS `2^53` precision loss), or `None` when only non-zero `surface_params`
+    /// are populated without a bound shader key.
+    pub surface_shader: Option<String>,
+    /// 32-character lowercase hex 128-bit FNV-1a fingerprint from
+    /// `SurfaceShaderData::content_hash()` when `surface_shader` resolves in
+    /// `Frame::surface_shaders`, or `None` (`null` on wire) when dangling/unbound.
+    pub content_hash: Option<String>,
+    /// All four `vec4<f32>` parameter rows (`[[f32; 4]; 4]`, 16 floats) passed to
+    /// `SurfaceInput.params[0..4]` in native `scrim-render`.
+    pub surface_params: [[f32; 4]; 4],
+}
+
+/// Generally-named optional extended material metadata carried beyond the fixed
+/// 128-byte `"SCRI"` v1 instance record (keyed sparsely by record index in `material_ext`).
+///
+/// Designed as a single extensible sidecar container so future PBR v2+ inspector
+/// metadata fields can sit alongside `custom_surface` without fragmenting envelopes
+/// across bespoke sidecars.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialExtMeta {
+    /// Present whenever the instance sets `Material::surface_shader` or any
+    /// non-zero `Material::surface_params` lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_surface: Option<CustomSurfaceMeta>,
+}
+
+fn canonicalize_f32_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn is_zero_surface_params(params: &[[f32; 4]; 4]) -> bool {
+    params.iter().all(|row| row.iter().all(|&v| v == 0.0))
+}
+
+fn is_canonical_u64_decimal(s: &str) -> bool {
+    let Ok(parsed) = s.parse::<u64>() else {
+        return false;
+    };
+    s == parsed.to_string()
+}
+
+fn is_lower_hex_128(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl MaterialExtMeta {
+    /// Returns `true` when no optional extended material fields are populated.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.custom_surface.is_none()
+    }
+
+    /// Strictly validates all populated fields and rejects empty or malformed entries.
+    pub fn validate(&self, rec_idx: usize) -> Result<(), Error> {
+        if self.is_empty() {
+            return Err(Error::path(format!(
+                "material_ext[{rec_idx}] must not be empty"
+            )));
+        }
+        if let Some(cs) = &self.custom_surface {
+            if let Some(key) = &cs.surface_shader
+                && !is_canonical_u64_decimal(key)
+            {
+                return Err(Error::path(format!(
+                    "material_ext[{rec_idx}].custom_surface.surface_shader `{key}` is not a canonical base-10 u64 string"
+                )));
+            }
+            if let Some(hash) = &cs.content_hash {
+                if cs.surface_shader.is_none() {
+                    return Err(Error::path(format!(
+                        "material_ext[{rec_idx}].custom_surface.content_hash cannot be set when surface_shader is null"
+                    )));
+                }
+                if !is_lower_hex_128(hash) {
+                    return Err(Error::path(format!(
+                        "material_ext[{rec_idx}].custom_surface.content_hash `{hash}` must be a 32-char lowercase hex digest"
+                    )));
+                }
+            }
+            for (r, row) in cs.surface_params.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(Error::path(format!(
+                            "material_ext[{rec_idx}].custom_surface.surface_params[{r}][{c}] must be finite"
+                        )));
+                    }
+                }
+            }
+            if cs.surface_shader.is_none() && is_zero_surface_params(&cs.surface_params) {
+                return Err(Error::path(format!(
+                    "material_ext[{rec_idx}].custom_surface has null surface_shader and all-zero surface_params"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn canonicalized(&self) -> Self {
+        Self {
+            custom_surface: self.custom_surface.as_ref().map(|cs| {
+                let mut params = cs.surface_params;
+                for row in &mut params {
+                    for v in row.iter_mut() {
+                        *v = canonicalize_f32_zero(*v);
+                    }
+                }
+                CustomSurfaceMeta {
+                    surface_shader: cs.surface_shader.clone(),
+                    content_hash: cs.content_hash.clone(),
+                    surface_params: params,
+                }
+            }),
+        }
+    }
+}
+
+/// Deduplicated dictionaries and optional sparse record-index-keyed extended material
+/// metadata accompanying a packed `scrim-frame-typed-v1` binary instance stream.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InstanceStreamDicts {
     pub mesh_dict: Vec<Primitive>,
     pub label_dict: Vec<String>,
     pub texture_key_dict: Vec<String>,
+    /// Optional sparse sidecar keyed by instance record index (`0..instance_count`) for
+    /// extended material fields beyond the fixed 128-byte `"SCRI"` v1 binary record.
+    /// Empty when all instances use only the base v1 PBR fields.
+    pub material_ext: BTreeMap<u32, MaterialExtMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1174,6 +1330,75 @@ fn build_frame_shared_meta(frame: &Frame) -> (Map<String, Value>, Vec<String>) {
     (tex_meta, custom_mesh_names)
 }
 
+/// Builds frame-level metadata (`byte_size`, 128-bit lowercase hex `content_hash`)
+/// for every registered [`Frame::surface_shaders`] entry keyed by decimal `u64` string.
+pub fn pack_frame_surface_shaders_meta(frame: &Frame) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (&key, shader) in &frame.surface_shaders {
+        let h = shader.content_hash();
+        out.insert(
+            key.to_string(),
+            json!({
+                "byte_size": shader.byte_size(),
+                "content_hash": format!("{:016x}{:016x}", h[0], h[1]),
+            }),
+        );
+    }
+    out
+}
+
+/// Serializes a sparse record-index-keyed `material_ext` map into canonical JSON
+/// object form (`"<record_index>": MaterialExtMeta`) after validating every entry.
+pub fn pack_material_ext_json(
+    material_ext: &BTreeMap<u32, MaterialExtMeta>,
+) -> Result<Map<String, Value>, Error> {
+    let mut out = Map::new();
+    for (&rec_idx, ext) in material_ext {
+        ext.validate(rec_idx as usize)?;
+        let val = serde_json::to_value(ext.canonicalized())
+            .map_err(|e| Error::path(format!("serialize material_ext[{rec_idx}]: {e}")))?;
+        out.insert(rec_idx.to_string(), val);
+    }
+    Ok(out)
+}
+
+fn extract_material_ext_checked(
+    frame: &Frame,
+    inst: &Instance,
+    rec_idx: usize,
+) -> Result<Option<MaterialExtMeta>, Error> {
+    let m = &inst.material;
+    if !m.has_surface_shader_state() {
+        return Ok(None);
+    }
+    let mut params = [[0.0_f32; 4]; 4];
+    for (r, row) in m.surface_params.iter().enumerate() {
+        for (c, &v) in row.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(Error::path(format!(
+                    "instances[{rec_idx}].material.surface_params[{r}][{c}] must be finite"
+                )));
+            }
+            params[r][c] = canonicalize_f32_zero(v);
+        }
+    }
+    let surface_shader = m.surface_shader.map(|k| k.to_string());
+    let content_hash = m
+        .surface_shader
+        .and_then(|k| frame.surface_shaders.get(&k))
+        .map(|shader| {
+            let h = shader.content_hash();
+            format!("{:016x}{:016x}", h[0], h[1])
+        });
+    Ok(Some(MaterialExtMeta {
+        custom_surface: Some(CustomSurfaceMeta {
+            surface_shader,
+            content_hash,
+            surface_params: params,
+        }),
+    }))
+}
+
 fn resolve_entity_index(inst_id: u64, live_indices: &BTreeMap<u32, ()>) -> Option<u32> {
     if inst_id >= ORB_ID_BASE {
         u32::try_from(inst_id - ORB_ID_BASE)
@@ -1189,38 +1414,52 @@ fn resolve_entity_index(inst_id: u64, live_indices: &BTreeMap<u32, ()>) -> Optio
 }
 
 /// Serializes all instances in `frame` into the canonical `scrim-frame-v1` JSON array
-/// representation (decimal-string `u64` IDs and texture keys).
-pub fn pack_frame_instances_json(frame: &Frame, live_indices: &BTreeMap<u32, ()>) -> Vec<Value> {
-    frame
-        .instances
-        .iter()
-        .map(|inst| {
-            json!({
-                "id": inst.id.to_string(),
-                "entity_index": resolve_entity_index(inst.id, live_indices),
-                "label": inst.label,
-                "mesh": inst.mesh,
-                "position": inst.position.to_array(),
-                "rotation": inst.rotation.to_array(),
-                "scale": inst.scale.to_array(),
-                "material": {
-                    "albedo": inst.material.albedo,
-                    "metallic": inst.material.metallic,
-                    "roughness": inst.material.roughness,
-                    "emissive": inst.material.emissive,
-                    "checker_scale": inst.material.checker_scale,
-                    "base_color_texture": inst.material.base_color_texture.map(|k| k.to_string()),
-                    "uv_scale": inst.material.uv_scale,
-                    "uv_offset": inst.material.uv_offset,
-                },
-                "cast_shadow": inst.cast_shadow,
-            })
-        })
-        .collect()
+/// representation (decimal-string `u64` IDs, texture keys, and optional `material.ext`).
+///
+/// Rejects non-finite `surface_params` lanes cleanly with `Error::path` (matching
+/// [`pack_frame_instances_stream`]) rather than emitting schema-invalid JSON `null`s.
+pub fn pack_frame_instances_json(
+    frame: &Frame,
+    live_indices: &BTreeMap<u32, ()>,
+) -> Result<Vec<Value>, Error> {
+    let mut out = Vec::with_capacity(frame.instances.len());
+    for (rec_idx, inst) in frame.instances.iter().enumerate() {
+        let mut material = json!({
+            "albedo": inst.material.albedo,
+            "metallic": inst.material.metallic,
+            "roughness": inst.material.roughness,
+            "emissive": inst.material.emissive,
+            "checker_scale": inst.material.checker_scale,
+            "base_color_texture": inst.material.base_color_texture.map(|k| k.to_string()),
+            "uv_scale": inst.material.uv_scale,
+            "uv_offset": inst.material.uv_offset,
+        });
+        if let Some(ext) = extract_material_ext_checked(frame, inst, rec_idx)? {
+            let ext_val = serde_json::to_value(&ext)
+                .map_err(|e| Error::path(format!("serialize material_ext[{rec_idx}]: {e}")))?;
+            if let Some(mat_obj) = material.as_object_mut() {
+                mat_obj.insert("ext".to_string(), ext_val);
+            }
+        }
+        out.push(json!({
+            "id": inst.id.to_string(),
+            "entity_index": resolve_entity_index(inst.id, live_indices),
+            "label": inst.label,
+            "mesh": inst.mesh,
+            "position": inst.position.to_array(),
+            "rotation": inst.rotation.to_array(),
+            "scale": inst.scale.to_array(),
+            "material": material,
+            "cast_shadow": inst.cast_shadow,
+        }));
+    }
+    Ok(out)
 }
 
 /// Packs all instances in `frame` into a versioned little-endian binary stream (`"SCRI"` v1)
-/// with 32-byte header and fixed 128-byte per-instance records.
+/// with 32-byte header and fixed 128-byte per-instance records, plus sparse record-index-keyed
+/// [`InstanceStreamDicts::material_ext`] for extended material metadata (such as custom WGSL
+/// `surface_shader` keys, fingerprints, and 4×4 `surface_params`).
 ///
 /// # Binary Layout (all little-endian)
 /// - Header (`32` bytes, 8-byte aligned):
@@ -1276,6 +1515,15 @@ pub fn pack_frame_instances_stream(
         .ok_or_else(|| Error::path("typed instance stream byte size overflow"))?;
     u32::try_from(total_bytes)
         .map_err(|_| Error::path("typed instance stream byte size exceeds u32::MAX"))?;
+
+    // Pre-extract and validate sparse material_ext before mutating `out` so non-finite
+    // `surface_params` errors leave the caller's output buffer untouched.
+    let mut material_ext: BTreeMap<u32, MaterialExtMeta> = BTreeMap::new();
+    for (rec_idx, inst) in frame.instances.iter().enumerate() {
+        if let Some(ext) = extract_material_ext_checked(frame, inst, rec_idx)? {
+            material_ext.insert(rec_idx as u32, ext);
+        }
+    }
 
     let mut mesh_map: BTreeMap<MeshDictKey<'_>, u32> = BTreeMap::new();
     let mut mesh_dict: Vec<Primitive> = Vec::new();
@@ -1401,11 +1649,13 @@ pub fn pack_frame_instances_stream(
         mesh_dict,
         label_dict,
         texture_key_dict,
+        material_ext,
     })
 }
 
-/// Decodes a `scrim-frame-typed-v1` binary instance buffer + dictionaries back into the
-/// exact JSON instance representation emitted by [`Session::frame_envelope_json`].
+/// Decodes a `scrim-frame-typed-v1` binary instance buffer + dictionaries (and optional
+/// sparse `material_ext` sidecar) back into the exact JSON instance representation emitted
+/// by [`Session::frame_envelope_json`].
 pub fn unpack_frame_instances_stream(
     dicts: &InstanceStreamDicts,
     bytes: &[u8],
@@ -1479,6 +1729,15 @@ pub fn unpack_frame_instances_stream(
             bytes.len()
         )));
     }
+    for (&rec_idx, ext) in &dicts.material_ext {
+        let idx = rec_idx as usize;
+        if idx >= count {
+            return Err(Error::path(format!(
+                "material_ext record index {rec_idx} out of bounds for instance_count {count}"
+            )));
+        }
+        ext.validate(idx)?;
+    }
 
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -1513,6 +1772,28 @@ pub fn unpack_frame_instances_stream(
                 .ok_or_else(|| Error::path(format!("typed instance {i}: tex_idx {tex_raw} OOB")))?;
             Some(key.clone())
         };
+        let mut material = json!({
+            "albedo": [
+                read_f32(base + 72),
+                read_f32(base + 76),
+                read_f32(base + 80),
+                read_f32(base + 84),
+            ],
+            "metallic": read_f32(base + 88),
+            "roughness": read_f32(base + 92),
+            "emissive": [read_f32(base + 96), read_f32(base + 100), read_f32(base + 104)],
+            "checker_scale": read_f32(base + 108),
+            "base_color_texture": base_color_texture,
+            "uv_scale": [read_f32(base + 112), read_f32(base + 116)],
+            "uv_offset": [read_f32(base + 120), read_f32(base + 124)],
+        });
+        if let Some(ext) = dicts.material_ext.get(&(i as u32)) {
+            let ext_val = serde_json::to_value(ext.canonicalized())
+                .map_err(|e| Error::path(format!("serialize material_ext[{i}]: {e}")))?;
+            if let Some(mat_obj) = material.as_object_mut() {
+                mat_obj.insert("ext".to_string(), ext_val);
+            }
+        }
         out.push(json!({
             "id": id.to_string(),
             "entity_index": entity_index,
@@ -1526,21 +1807,7 @@ pub fn unpack_frame_instances_stream(
                 read_f32(base + 56),
             ],
             "scale": [read_f32(base + 60), read_f32(base + 64), read_f32(base + 68)],
-            "material": {
-                "albedo": [
-                    read_f32(base + 72),
-                    read_f32(base + 76),
-                    read_f32(base + 80),
-                    read_f32(base + 84),
-                ],
-                "metallic": read_f32(base + 88),
-                "roughness": read_f32(base + 92),
-                "emissive": [read_f32(base + 96), read_f32(base + 100), read_f32(base + 104)],
-                "checker_scale": read_f32(base + 108),
-                "base_color_texture": base_color_texture,
-                "uv_scale": [read_f32(base + 112), read_f32(base + 116)],
-                "uv_offset": [read_f32(base + 120), read_f32(base + 124)],
-            },
+            "material": material,
             "cast_shadow": (flags & INSTANCE_FLAG_CAST_SHADOW) != 0,
         }));
     }
@@ -2223,10 +2490,19 @@ mod tests {
 
     fn parse_dicts(typed_env: &Value) -> InstanceStreamDicts {
         let f = &typed_env["frame"];
+        let mut material_ext = BTreeMap::new();
+        if let Some(ext_obj) = f.get("material_ext").and_then(Value::as_object) {
+            for (k, v) in ext_obj {
+                let idx: u32 = k.parse().unwrap();
+                let meta: MaterialExtMeta = serde_json::from_value(v.clone()).unwrap();
+                material_ext.insert(idx, meta);
+            }
+        }
         InstanceStreamDicts {
             mesh_dict: serde_json::from_value(f["mesh_dict"].clone()).unwrap(),
             label_dict: serde_json::from_value(f["label_dict"].clone()).unwrap(),
             texture_key_dict: serde_json::from_value(f["texture_key_dict"].clone()).unwrap(),
+            material_ext,
         }
     }
 
@@ -2244,6 +2520,15 @@ mod tests {
 
         assert_eq!(env_json["format"], "scrim-frame-v1");
         assert_eq!(env_typed["format"], "scrim-frame-typed-v1");
+        assert!(
+            env_json["frame"].get("surface_shaders").is_none(),
+            "base PBR demo frame should omit empty surface_shaders"
+        );
+        assert!(
+            env_typed["frame"].get("surface_shaders").is_none()
+                && env_typed["frame"].get("material_ext").is_none(),
+            "base PBR demo typed envelope should omit empty surface_shaders and material_ext"
+        );
         for key in [
             "seed",
             "tick_hz",
@@ -2378,7 +2663,7 @@ mod tests {
         assert!(empty_dicts.texture_key_dict.is_empty());
         assert_eq!(
             unpack_frame_instances_stream(&empty_dicts, &reusable_buf).unwrap(),
-            pack_frame_instances_json(&empty, &live_indices)
+            pack_frame_instances_json(&empty, &live_indices).unwrap()
         );
 
         // 2. Populated frame covering u64 > 2^53, u64::MAX, repeated IDs, all Primitive variants,
@@ -2515,7 +2800,7 @@ mod tests {
 
         let dicts = pack_frame_instances_stream(&frame, &live_indices, &mut reusable_buf).unwrap();
         let unpacked = unpack_frame_instances_stream(&dicts, &reusable_buf).unwrap();
-        let expected = pack_frame_instances_json(&frame, &live_indices);
+        let expected = pack_frame_instances_json(&frame, &live_indices).unwrap();
         assert_eq!(unpacked, expected);
         assert_eq!(
             dicts
@@ -2564,7 +2849,7 @@ mod tests {
         );
         assert_eq!(
             unpack_frame_instances_stream(&dicts_ins, &reusable_buf).unwrap(),
-            pack_frame_instances_json(&frame, &live_indices)
+            pack_frame_instances_json(&frame, &live_indices).unwrap()
         );
 
         // Remove 5 instances (leaving 6) and ensure reusable buffer trims cleanly with zero residue.
@@ -2577,7 +2862,7 @@ mod tests {
         );
         assert_eq!(
             unpack_frame_instances_stream(&dicts_rem, &reusable_buf).unwrap(),
-            pack_frame_instances_json(&frame, &live_indices)
+            pack_frame_instances_json(&frame, &live_indices).unwrap()
         );
     }
 
@@ -2643,7 +2928,7 @@ mod tests {
                 ));
             }
 
-            let json_instances = pack_frame_instances_json(&frame, &live_indices);
+            let json_instances = pack_frame_instances_json(&frame, &live_indices).unwrap();
             let json_bytes = serde_json::to_string(&json_instances).unwrap().len();
 
             let dicts = pack_frame_instances_stream(&frame, &live_indices, &mut bin_buf).unwrap();
