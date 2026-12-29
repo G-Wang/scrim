@@ -2,6 +2,7 @@ use super::{BackendPref, MAX_SURFACE_SHADER_CACHE_PIPELINES, RenderConfig, Rende
 use crate::ir::{
     AreaLight, BloomConfig, Camera, DirectionalLight, Environment, Frame, Instance, Material,
     PlanarReflectionConfig, PostFxConfig, Primitive, SkinInfluenceData, SkinPaletteData,
+    TextureData,
 };
 use crate::mesh::{SkinInfluence, build_cube};
 use crate::surface_shader::{MAX_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS, SurfaceShaderData};
@@ -1023,4 +1024,281 @@ fn surface_shader_single_frame_overflow_renders_all_variants_via_ephemeral_fallb
         cached_pipes <= 2 && cached_mods <= 2,
         "persistent cache caps must remain bounded after ephemeral overflow: mods={cached_mods} pipes={cached_pipes}"
     );
+}
+
+#[derive(Clone, Copy)]
+enum OverlapProbeLayout {
+    DenseOverlap64,
+    Separated16,
+}
+
+#[derive(Clone, Copy)]
+enum OverlapProbeMaterial {
+    SurfaceShader(&'static str),
+    StockDefault,
+    StockNormalTexture,
+    StockMicroDetailTexture,
+}
+
+struct OverlapProbeCase {
+    name: &'static str,
+    layout: OverlapProbeLayout,
+    material: OverlapProbeMaterial,
+    derivative_free: bool,
+}
+
+fn make_overlap_probe_texture() -> TextureData {
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for i in 0..256usize {
+        let r = if i % 4 < 2 { 180 } else { 76 };
+        let g = if (i / 32) % 2 == 0 { 60 } else { 196 };
+        rgba.extend_from_slice(&[r, g, 222, 255]);
+    }
+    TextureData::from_rgba_linear(16, 16, rgba).expect("16x16 linear probe texture is valid")
+}
+
+fn build_overlap_probe_base_frame() -> Frame {
+    let mut frame = Frame {
+        camera: Camera {
+            eye: Vec3::new(0.53, 2.98, 6.87),
+            target: Vec3::new(0.02, 0.82, -1.53),
+            fov_y_deg: 48.6,
+            near: 0.052,
+            far: 42.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    frame.sun.casts_shadow = false;
+    frame.sun.direction = Vec3::new(0.49, -0.22, -0.81).normalize();
+    frame
+}
+
+fn build_overlap_probe_frame(case: &OverlapProbeCase) -> Frame {
+    let mut frame = build_overlap_probe_base_frame();
+    let material = match case.material {
+        OverlapProbeMaterial::SurfaceShader(body) => {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ var o = surface_output_from_input(in); let p = in.world_pos; {body} return o; }}"
+            );
+            frame
+                .surface_shaders
+                .insert(1, SurfaceShaderData::new(&src).expect("probe shader valid"));
+            Material {
+                surface_shader: Some(1),
+                ..Default::default()
+            }
+        }
+        OverlapProbeMaterial::StockDefault => Material::default(),
+        OverlapProbeMaterial::StockNormalTexture => {
+            frame.textures.insert(1, make_overlap_probe_texture());
+            Material::default().with_normal_texture(1, 1.0)
+        }
+        OverlapProbeMaterial::StockMicroDetailTexture => {
+            frame.textures.insert(1, make_overlap_probe_texture());
+            Material::default().with_micro_detail_texture(1, 4.0, 1.0)
+        }
+    };
+
+    match case.layout {
+        OverlapProbeLayout::DenseOverlap64 => {
+            for i in 0..64usize {
+                let x = if i % 16 < 8 { -3.15 } else { 3.15 };
+                let z = 2.5 - (i / 16) as f32 * 1.65;
+                let angle = std::f32::consts::TAU * (i % 8) as f32 / 8.0;
+                let offset = spatial::quat_rotate_vec3(
+                    spatial::quat_from_rotation_y(angle),
+                    Vec3::Z * 0.207,
+                );
+                let mut inst = Instance::new(
+                    i as u64 + 1,
+                    "reed",
+                    Primitive::cylinder(1.0, 0.5),
+                    Vec3::new(x, 1.629, z) + offset,
+                    material,
+                );
+                inst.scale = Vec3::new(0.044, 2.485, 0.044);
+                frame.instances.push(inst);
+            }
+        }
+        OverlapProbeLayout::Separated16 => {
+            for i in 0..16usize {
+                let x = -3.0 + 0.4 * (i as f32);
+                let mut inst = Instance::new(
+                    i as u64 + 1,
+                    "reed_sep",
+                    Primitive::cylinder(1.0, 0.5),
+                    Vec3::new(x, 1.629, 0.0),
+                    material,
+                );
+                inst.scale = Vec3::new(0.044, 2.485, 0.044);
+                frame.instances.push(inst);
+            }
+        }
+    }
+    frame
+}
+
+fn run_dense_overlap_derivative_probe(
+    renderer: &mut Renderer,
+    repeats: usize,
+    enforce_separated_exact_on_metal: bool,
+    log_output: bool,
+) {
+    const STRIPE_AA_BODY: &str = "let h = abs(fract(p.y * 27.0) - 0.5); let r = max(fwidth(p.y) * 13.5, 0.001); o.albedo = vec3f(smoothstep(0.12 - r, 0.12 + r, h));";
+    const CASES: &[OverlapProbeCase] = &[
+        OverlapProbeCase {
+            name: "overlap_static",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::SurfaceShader("o.albedo = vec3f(0.18);"),
+            derivative_free: true,
+        },
+        OverlapProbeCase {
+            name: "overlap_world",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::SurfaceShader("o.albedo = fract(p * 512.0);"),
+            derivative_free: true,
+        },
+        OverlapProbeCase {
+            name: "overlap_stock_default",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::StockDefault,
+            derivative_free: true,
+        },
+        OverlapProbeCase {
+            name: "separated_stripe_aa",
+            layout: OverlapProbeLayout::Separated16,
+            material: OverlapProbeMaterial::SurfaceShader(STRIPE_AA_BODY),
+            derivative_free: false,
+        },
+        OverlapProbeCase {
+            name: "overlap_stripe_aa",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::SurfaceShader(STRIPE_AA_BODY),
+            derivative_free: false,
+        },
+        OverlapProbeCase {
+            name: "overlap_fwidth_width",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::SurfaceShader(
+                "o.albedo = clamp(fwidth(p) * 11.0, vec3f(0.0), vec3f(1.0));",
+            ),
+            derivative_free: false,
+        },
+        OverlapProbeCase {
+            name: "overlap_stock_normal",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::StockNormalTexture,
+            derivative_free: false,
+        },
+        OverlapProbeCase {
+            name: "overlap_stock_micro_detail",
+            layout: OverlapProbeLayout::DenseOverlap64,
+            material: OverlapProbeMaterial::StockMicroDetailTexture,
+            derivative_free: false,
+        },
+    ];
+
+    let adapter = renderer.adapter_summary().clone();
+    let is_metal = adapter.backend == "Metal";
+    if log_output {
+        eprintln!("[issue #139 probe] adapter={adapter:?}");
+    }
+
+    let empty_img = renderer
+        .render(&build_overlap_probe_base_frame())
+        .expect("empty probe frame must render");
+
+    for case in CASES {
+        let frame = build_overlap_probe_frame(case);
+        let ir_hash = frame.ir_hash().expect("probe frame must validate & hash");
+        let first = renderer.render(&frame).expect("probe initial render");
+        let vis = first
+            .diff(&empty_img)
+            .expect("visibility diff against empty frame");
+        assert!(
+            vis.diff_pixels > 0,
+            "case `{}` rendered blank (0 pixels different from empty scene)",
+            case.name
+        );
+
+        let (_, _, mod_compiles_after_first, pipe_compiles_after_first) =
+            renderer.surface_shader_cache_stats();
+        let mut changed_repeats = 0usize;
+        let mut max_diff_pixels = 0u64;
+        let mut max_channel_diff = 0u8;
+        let mut max_diff_fraction = 0.0_f64;
+
+        for r in 0..repeats {
+            assert_eq!(
+                frame.ir_hash().expect("repeat IR hash"),
+                ir_hash,
+                "case `{}` repeat {r}: IR hash must stay bit-exact",
+                case.name
+            );
+            let next = renderer.render(&frame).expect("probe repeat render");
+            let (_, _, mod_compiles_now, pipe_compiles_now) = renderer.surface_shader_cache_stats();
+            assert_eq!(
+                (mod_compiles_now, pipe_compiles_now),
+                (mod_compiles_after_first, pipe_compiles_after_first),
+                "case `{}` repeat {r}: identical Frame triggered unexpected shader recompile",
+                case.name
+            );
+            let d = first.diff(&next).expect("repeat image diff");
+            if d.diff_pixels > 0 {
+                changed_repeats += 1;
+            }
+            max_diff_pixels = max_diff_pixels.max(d.diff_pixels);
+            max_channel_diff = max_channel_diff.max(d.max_channel_diff);
+            if d.diff_fraction > max_diff_fraction {
+                max_diff_fraction = d.diff_fraction;
+            }
+        }
+
+        if log_output {
+            eprintln!(
+                "[issue #139 probe] case={:<26} ir={ir_hash} vis_px={:<6} changed={changed_repeats}/{repeats} max_px={max_diff_pixels} max_ch={max_channel_diff}",
+                case.name, vis.diff_pixels
+            );
+        }
+
+        let require_exact_on_metal = case.derivative_free
+            || (enforce_separated_exact_on_metal
+                && matches!(case.layout, OverlapProbeLayout::Separated16));
+        if require_exact_on_metal || !is_metal {
+            assert_eq!(
+                max_diff_pixels, 0,
+                "case `{}` on backend `{}` expected 0 changed pixels across {repeats} repeats (changed={changed_repeats}/{repeats}, max_px={max_diff_pixels}, max_ch={max_channel_diff})",
+                case.name, adapter.backend
+            );
+        } else {
+            assert!(
+                max_diff_fraction < 0.01,
+                "case `{}` on Metal exceeded 1% dense-overlap derivative variance bound (max_px={max_diff_pixels}, frac={max_diff_fraction:.6})",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_overlap_derivative_probe_controls_and_cache_invariants() {
+    // At 160x90, even separated 20-segment cylinders are ~1.25 px wide (many facets per 2x2 quad),
+    // so only derivative-free controls require strict 0-diff on Metal here; the verified 960x540
+    // separated control is strictly enforced in `metal_dense_overlap_derivative_probe_on_hardware`.
+    let mut renderer = headless_renderer(160, 90);
+    run_dense_overlap_derivative_probe(&mut renderer, 2, false, false);
+}
+
+#[test]
+#[ignore = "requires a hardware GPU; diagnostic probe for Metal dense-overlap quad derivatives (#139)"]
+fn metal_dense_overlap_derivative_probe_on_hardware() {
+    let mut renderer = Renderer::new(RenderConfig {
+        width: 960,
+        height: 540,
+        shadow_size: 512,
+        backend: BackendPref::Hardware,
+    })
+    .expect("hardware renderer should initialize");
+    run_dense_overlap_derivative_probe(&mut renderer, 12, true, true);
 }

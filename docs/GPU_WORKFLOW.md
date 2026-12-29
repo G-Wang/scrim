@@ -45,6 +45,18 @@ cargo test --locked -p scrim-render --lib hardware -- --ignored --test-threads=1
 
 In [#129](https://github.com/G-Wang/scrim/issues/129), a separate three-test hardware fixture failed in 2 of 24 parallel runs and 0 of 12 serial runs on Ubuntu 20.04 (glibc 2.31, NVIDIA 535.183.01). The cause is unconfirmed. If it recurs, include the driver, loader and glibc versions, backtrace and serial result in the issue. A serial pass only checks that configuration.
 
+## Apple Silicon / Metal Dense-Overlap Derivative Caveat
+
+On Apple Silicon Metal GPUs, repeating an identical frozen `Frame` containing densely overlapping thin primitives (such as tight rings of thin cylinders) can change a handful of silhouette/overlap pixels across consecutive submits whenever the fragment shader evaluates screen-space quad derivatives (`fwidth` / `fwidthFine` / `fwidthCoarse` / `dpdx` / `dpdy` in a custom `SurfaceShader`, or built-in `Material::normal_texture` and `Material::micro_detail_texture` sampling in stock `shader.wgsl`). In [#139](https://github.com/G-Wang/scrim/issues/139), `Frame::ir_hash()`, derivative-free controls (`0/12`), separated non-overlapping cylinders at `960×540` (`0/120`), and discrete NVIDIA Vulkan (`0/960`) all stayed strictly bit-exact, while densely overlapping cylinders on Metal varied by a few dozen edge pixels even with zero `SurfaceShader`s.
+
+- **Keep strict exactness on simulation, IR, and render telemetry invariants:** Always assert exact `Sim::hash()`, `Frame::ir_hash()`, shader diagnostics, and `FrameRenderingTelemetry::surface_shaders` (plus `#[cfg(test)] pub(crate) Renderer::surface_shader_cache_stats()` inside in-crate `scrim-render` unit tests) independently of image diffs; never relax simulation or Render IR gates.
+- **Keep Metal visual gates clean without driver hacks:** Use derivative-free controls (e.g. constant or `in.world_pos`-only shaders) or separated geometry for strict `--exact` within-device pixel-repeatability checks on Metal. For derivative-driven visual gates on Metal, report exact `ImageDiff` separately and bound with `img-diff` thresholds (`--tolerance`, `--max-diff-fraction`, `--max-contiguous-pixels`) rather than `--exact`.
+- **Re-check on future macOS / Metal driver updates** with the opt-in hardware probe:
+
+```sh
+cargo test --locked -p scrim-render --lib metal_dense_overlap_derivative_probe_on_hardware -- --ignored --nocapture
+```
+
 ## Safety & Security Guardrails
 
 - **Strict single-instance isolation:** `up` acquires an exclusive lockfile before renting and writes ONLY its own rented `instance_id` to a gitignored `0600` receipt at `.scrim-out/vast-receipt.json` (never committed, never containing API keys or tokens). `down` destroys **only** that recorded `instance_id` and polls Vast.ai (with strict JSON response validation) until the instance disappears — it will never touch any other Vast.ai instance on your account.
