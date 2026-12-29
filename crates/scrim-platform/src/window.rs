@@ -16,11 +16,11 @@ use scrim_render::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowAttributes, WindowId};
 
 const _: () = assert!(MAX_SURFACE_DIMENSION == MAX_DIMENSION);
 const _: () = assert!(MIN_SHADOW_SIZE == RENDER_MIN_SHADOW_SIZE);
@@ -230,14 +230,15 @@ struct GpuState {
     window: Arc<Window>,
 }
 
+fn initial_window_attributes(cfg: &PlatformConfig) -> WindowAttributes {
+    Window::default_attributes()
+        .with_title(cfg.title.clone())
+        .with_inner_size(PhysicalSize::new(cfg.initial_size.0, cfg.initial_size.1))
+}
+
 impl GpuState {
     fn new(event_loop: &ActiveEventLoop, cfg: &PlatformConfig) -> Result<Self, Error> {
-        let attrs = Window::default_attributes()
-            .with_title(cfg.title.clone())
-            .with_inner_size(LogicalSize::new(
-                f64::from(cfg.initial_size.0),
-                f64::from(cfg.initial_size.1),
-            ));
+        let attrs = initial_window_attributes(cfg);
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -997,6 +998,25 @@ mod tests {
     use crate::session::{ALL_MOUSE_BUTTONS, ALL_PLATFORM_KEYS};
     use std::collections::BTreeSet;
     use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn initial_window_size_keeps_the_configured_pixel_budget_at_any_scale() {
+        // Exercise the actual winit request without opening a window in CI.
+        for (width, height) in [(960, 540), (901, 507), (4096, 1)] {
+            let cfg = PlatformConfig {
+                initial_size: (width, height),
+                ..PlatformConfig::default()
+            };
+            let request = initial_window_attributes(&cfg).inner_size.unwrap();
+            for scale in [1.0, 1.25, 2.0] {
+                assert_eq!(
+                    request.to_physical::<u32>(scale),
+                    PhysicalSize::new(width, height),
+                    "scale factor {scale}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn pick_surface_format_prefers_srgb_and_rejects_unsupported() {

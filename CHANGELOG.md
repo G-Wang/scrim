@@ -119,6 +119,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Optional Warm Vast.ai GPU Rendering Helper (`scripts/vast_gpu.py`, `docs/GPU_WORKFLOW.md`):**
   - On-demand hardware Vulkan rendering lifecycle helper (`offers`, `up`, `status`, `render`, `down`) with isolated instance-receipt safety, secret-excluding `rsync`, and offline unit tests in CI.
 
+### Fixed
+- `scrim-platform` now requests `PlatformConfig::initial_size` in physical pixels. On a 2× display the desktop runner previously requested twice the width and height, quadrupling the initial pixel count.
+
 ## [0.1.0-alpha.1] - 2026-12-26
 
 ### Added
