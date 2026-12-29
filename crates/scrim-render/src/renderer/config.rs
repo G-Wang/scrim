@@ -177,6 +177,12 @@ pub struct FrameRenderingTelemetry {
     /// Split 0 would not refine Split 1 are reported by `Renderer::last_shadow_diagnostics()`).
     #[serde(default)]
     pub sun_shadow_cascades: u32,
+    /// `true` when an opt-in baked 2D octahedral reflection probe is active (`intensity > 0.0`).
+    #[serde(default)]
+    pub reflection_probe_active: bool,
+    /// Base mip-0 dimension in texels of the active baked reflection probe (`0` when inactive).
+    #[serde(default)]
+    pub reflection_probe_size: u32,
 }
 
 /// Per-split directional shadow projection diagnostics for a single rendered view.
@@ -547,6 +553,10 @@ pub(super) fn compute_frame_rendering_telemetry(
         .filter_map(|inst| inst.material.lightmap_texture)
         .filter(|key| frame.textures.contains_key(key))
         .collect();
+    let active_probe = frame
+        .reflection_probe
+        .as_ref()
+        .filter(|p| p.intensity > 0.0);
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -587,5 +597,7 @@ pub(super) fn compute_frame_rendering_telemetry(
         } else {
             1
         },
+        reflection_probe_active: active_probe.is_some(),
+        reflection_probe_size: active_probe.map_or(0, |p| p.data.base_size()),
     }
 }

@@ -50,7 +50,7 @@ fn device_limits_fit_small_adapters_and_preserve_required_bindings() {
         );
         assert!(required.max_bind_groups >= 4);
         assert!(required.max_uniform_buffers_per_shader_stage >= 3);
-        assert!(required.max_sampled_textures_per_shader_stage >= 11);
+        assert!(required.max_sampled_textures_per_shader_stage >= 12);
         assert!(required.max_samplers_per_shader_stage >= 3);
         assert!(required.max_vertex_buffers >= 3);
         assert!(required.max_vertex_attributes >= 6);
@@ -122,7 +122,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             name: "shader.wgsl",
             src: include_str!("../shader.wgsl"),
             groups: 4,
-            group_counts: [2, 8, 8, 1],
+            group_counts: [2, 9, 8, 1],
             vs: StageUsage {
                 sampled_textures: 0,
                 storage_textures: 0,
@@ -131,7 +131,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                 storage_buffers: 1,
             },
             fs: StageUsage {
-                sampled_textures: 11,
+                sampled_textures: 12,
                 storage_textures: 0,
                 samplers: 3,
                 ubos: 3,
@@ -353,6 +353,55 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
             );
         }
     }
+
+    // Verify every module-scope global, function, entry point, named struct, and named constant
+    // in `shader.wgsl` is listed in `RESERVED_SCRIM_SYMBOLS` so `SurfaceShader` snippets can
+    // never access internal bindings/helpers or shadow top-level declarations.
+    let scene_module =
+        wgsl::parse_str(include_str!("../shader.wgsl")).expect("parse shader.wgsl for symbols");
+    let reserved: BTreeSet<&str> = crate::surface_shader::RESERVED_SCRIM_SYMBOLS
+        .iter()
+        .copied()
+        .collect();
+    let mut missing_reserved = Vec::new();
+    for (_, gv) in scene_module.global_variables.iter() {
+        if let Some(name) = gv.name.as_deref()
+            && !reserved.contains(name)
+        {
+            missing_reserved.push(format!("var {name}"));
+        }
+    }
+    for (_, f) in scene_module.functions.iter() {
+        if let Some(name) = f.name.as_deref()
+            && !reserved.contains(name)
+        {
+            missing_reserved.push(format!("fn {name}"));
+        }
+    }
+    for ep in &scene_module.entry_points {
+        if !reserved.contains(ep.name.as_str()) {
+            missing_reserved.push(format!("entry_point {}", ep.name));
+        }
+    }
+    for (_, c) in scene_module.constants.iter() {
+        if let Some(name) = c.name.as_deref()
+            && !reserved.contains(name)
+        {
+            missing_reserved.push(format!("const {name}"));
+        }
+    }
+    for (_, ty) in scene_module.types.iter() {
+        if let Some(name) = ty.name.as_deref()
+            && matches!(ty.inner, TypeInner::Struct { .. })
+            && !reserved.contains(name)
+        {
+            missing_reserved.push(format!("struct {name}"));
+        }
+    }
+    assert!(
+        missing_reserved.is_empty(),
+        "shader.wgsl module-scope symbols missing from surface_shader::RESERVED_SCRIM_SYMBOLS: {missing_reserved:?}"
+    );
 }
 
 #[test]
@@ -422,6 +471,7 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
     let unsupported = post_fx::HdrCaps {
         supported: false,
         filterable_hdr: false,
+        copy_src_hdr: false,
         reason: "Rgba16Float render attachment is unsupported on this adapter",
     };
     let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, 320, 180, &frame);
@@ -455,6 +505,7 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
     let supported = post_fx::HdrCaps {
         supported: true,
         filterable_hdr: true,
+        copy_src_hdr: true,
         reason: "",
     };
     let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &frame);

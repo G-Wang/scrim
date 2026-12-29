@@ -9,11 +9,12 @@ use super::{
     CpuTimingBreakdown, DrawItem, FrameRenderStats, FrameTimingReport, FrameUniformsGpu, GpuMesh,
     InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, MAX_CACHED_PRIMITIVES, MAX_TEXTURE_CACHE_BYTES,
     NearCascadePlan, RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver,
-    ViewRenderStats, ViewShadowDiagnostics, area_light, build_frame_uniforms,
+    ViewRenderStats, ViewShadowDiagnostics, area_light, build_frame_uniforms, build_instance_gpu,
     build_near_cascade_projection, build_sun_shadow_projection, collect_shadow_runs,
     cull_shadow_runs_into, cull_view_instances, diff_instance_span, filter_shadow_runs_for_light,
     frustum, needs_world_overflow_check, planar_reflection, point_shadow, post_fx,
-    primitive_cache_key, same_shadow_run, skin, surface_shader, texture, timing, upload_mesh,
+    primitive_cache_key, reflection_probe, same_shadow_run, skin, surface_shader, texture, timing,
+    upload_mesh,
 };
 use crate::image::RenderedImage;
 use crate::ir::{
@@ -77,6 +78,19 @@ impl Renderer {
             )));
         }
         texture::device_sizes(frame, self.device.limits().max_texture_dimension_2d)?;
+        if let Some(probe_cfg) = frame
+            .reflection_probe
+            .as_ref()
+            .filter(|p| p.intensity > 0.0)
+        {
+            let max_tex = self.device.limits().max_texture_dimension_2d;
+            if probe_cfg.data.base_size() > max_tex {
+                return Err(render_err(format!(
+                    "reflection_probe base_size={} exceeds device limit max_texture_dimension_2d={max_tex}",
+                    probe_cfg.data.base_size()
+                )));
+            }
+        }
 
         let bounds_sw = timing_on.then(scrim_core::time::StopWatch::start);
         // Compute world AABBs once via PreparedFrame (reusing cached posed local bounds).
@@ -248,107 +262,7 @@ impl Renderer {
                 .surface_shader
                 .and_then(|key| frame.surface_shaders.get(&key))
                 .map(crate::surface_shader::SurfaceShaderData::content_hash);
-            let translucent_flag = if translucent { 1.0 } else { 0.0 };
-            let lightmap_intensity = if inst.material.lightmap_texture.is_some() {
-                inst.material.lightmap_intensity
-            } else {
-                0.0
-            };
-            let has_lightmap_uv1 = lightmap_intensity > 0.0
-                && matches!(
-                    &inst.mesh,
-                    Primitive::Custom(name) if frame.lightmap_uvs.contains_key(name.as_str())
-                );
-            instance_gpu.push(InstanceGpu {
-                model: inst.model_matrix().to_cols_array_2d(),
-                normal_mat: inst.normal_matrix().to_cols_array_2d(),
-                albedo: inst.material.albedo,
-                uv_transform: [
-                    inst.material.uv_scale[0],
-                    inst.material.uv_scale[1],
-                    inst.material.uv_offset[0],
-                    inst.material.uv_offset[1],
-                ],
-                pbr: [
-                    inst.material.metallic,
-                    inst.material.roughness,
-                    inst.material.checker_scale,
-                    if inst.material.micro_detail_texture.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ],
-                emissive: [
-                    inst.material.emissive[0],
-                    inst.material.emissive[1],
-                    inst.material.emissive[2],
-                    inst.material.reflection_strength,
-                ],
-                pbr_ext: [
-                    inst.material.normal_scale,
-                    inst.material.alpha_cutoff.unwrap_or(-1.0),
-                    if inst.material.normal_texture.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    if inst.material.has_uv_texture() || surface_shader.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ],
-                surface_sss: [
-                    inst.material.sss_strength,
-                    inst.material.sss_curvature,
-                    inst.material.micro_detail_scale,
-                    inst.material.micro_detail_strength,
-                ],
-                surface_fuzz: [
-                    inst.material.fuzz_color[0],
-                    inst.material.fuzz_color[1],
-                    inst.material.fuzz_color[2],
-                    inst.material.fuzz_strength,
-                ],
-                contact_shading: [
-                    inst.material.contact_shading.blanch_intensity,
-                    inst.material.contact_shading.shear_norm,
-                    inst.material.contact_shading.crease_darkening,
-                    inst.material.contact_shading.motion_fold_slope,
-                ],
-                contact_shading_ext: [
-                    inst.material.contact_shading.contact_ao_weight,
-                    inst.material.contact_shading.tension_norm,
-                    inst.material.contact_shading.subcutaneous_contrast,
-                    inst.material.contact_shading.fold_frequency,
-                ],
-                billboard: match inst.mesh {
-                    Primitive::Billboard { half_extents: h } => [
-                        1.0,
-                        h.x * inst.scale.x.abs(),
-                        h.y * inst.scale.y.abs(),
-                        translucent_flag,
-                    ],
-                    _ => [0.0, 0.0, 0.0, translucent_flag],
-                },
-                surface_params: inst.material.surface_params,
-                lightmap_uv_transform: [
-                    inst.material.lightmap_uv_scale[0],
-                    inst.material.lightmap_uv_scale[1],
-                    inst.material.lightmap_uv_offset[0],
-                    inst.material.lightmap_uv_offset[1],
-                ],
-                lightmap_params: [
-                    lightmap_intensity,
-                    if has_lightmap_uv1 { 1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
-                ],
-                diffuse_irradiance_r: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.r),
-                diffuse_irradiance_g: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.g),
-                diffuse_irradiance_b: inst.diffuse_irradiance.map_or([0.0; 4], |irr| irr.b),
-            });
+            instance_gpu.push(build_instance_gpu(frame, inst, surface_shader, translucent));
             draw_items.push(DrawItem {
                 idx: idx as u32,
                 key: match &inst.mesh {
@@ -662,6 +576,26 @@ impl Renderer {
             self.area_light_active_last_frame = false;
         }
 
+        if let Some(probe_cfg) = frame
+            .reflection_probe
+            .as_ref()
+            .filter(|p| p.intensity > 0.0)
+        {
+            let matches = self
+                .reflection_probe_cache
+                .as_ref()
+                .is_some_and(|c| c.matches(&probe_cfg.data));
+            if !matches {
+                self.reflection_probe_cache =
+                    Some(reflection_probe::ReflectionProbeGpuCache::upload(
+                        &self.device,
+                        &self.queue,
+                        &probe_cfg.data,
+                    ));
+                need_shadow_bg_rebuild = true;
+            }
+        }
+
         if let Some(refl_cfg) = refl_enabled {
             let max_tex = self.device.limits().max_texture_dimension_2d;
             let (refl_w, refl_h) = planar_reflection::reflection_target_dims(
@@ -687,6 +621,10 @@ impl Renderer {
                     .point_shadow_atlas
                     .as_ref()
                     .map_or(&self.point_shadow_fallback_view, |a| &a.view);
+                let probe_view = self
+                    .reflection_probe_cache
+                    .as_ref()
+                    .map_or(&self.reflection_probe_fallback_view, |c| &c.view);
                 let refl_shadow_bg = create_shadow_bind_group(
                     &self.device,
                     &self.shadow_bgl,
@@ -698,6 +636,7 @@ impl Renderer {
                     &self.planar_refl_fallback_view,
                     &self.ltc_lut_view,
                     &self.area_light_uniform_buf,
+                    probe_view,
                 );
                 self.planar_reflection = Some(planar_reflection::PlanarReflectionState::new(
                     &self.device,
@@ -1064,7 +1003,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_sun_shadow_pass(
+    pub(super) fn encode_sun_shadow_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
@@ -1187,7 +1126,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_point_shadow_passes(
+    pub(super) fn encode_point_shadow_passes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
@@ -1677,7 +1616,7 @@ impl Renderer {
 
     // Native wgpu-core can reject a submit under a validation error scope.
     // Check before queuing timestamps or mapping a previous frame's bytes.
-    fn submit_encoder(
+    pub(super) fn submit_encoder(
         &self,
         encoder: wgpu::CommandEncoder,
     ) -> Result<Option<wgpu::SubmissionIndex>, Error> {
@@ -2018,7 +1957,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_scene_draws<'a>(
+    pub(super) fn encode_scene_draws<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'a>,
         opaque_pipe: &'a wgpu::RenderPipeline,

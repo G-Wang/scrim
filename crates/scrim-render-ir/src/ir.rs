@@ -72,6 +72,7 @@ mod lights;
 mod material;
 mod post_fx;
 mod prepared_mesh;
+mod reflection_probe;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -93,4 +94,12 @@ pub use self::post_fx::{
     SsgiConfig, SunShaftsConfig, TonemapMode,
 };
 pub use self::prepared_mesh::PreparedMesh;
+pub use self::reflection_probe::{
+    CUBE_FACE_BASES, MAX_REFLECTION_PROBE_BYTES, MAX_REFLECTION_PROBE_FACE_SIZE,
+    MAX_REFLECTION_PROBE_INTENSITY, MAX_REFLECTION_PROBE_MIPS, MAX_REFLECTION_PROBE_SIZE,
+    MIN_REFLECTION_PROBE_FACE_SIZE, MIN_REFLECTION_PROBE_MIP_SIZE, MIN_REFLECTION_PROBE_SIZE,
+    ReflectionProbeBakeSpec, ReflectionProbeConfig, ReflectionProbeData, cube_face_cameras,
+    f16_bits_to_f32, f32_to_f16_nonneg_bits, octahedral_decode, octahedral_encode,
+    octahedral_wrap_texel,
+};
 pub use self::scene::{DiffuseIrradianceL1, Instance, Primitive};

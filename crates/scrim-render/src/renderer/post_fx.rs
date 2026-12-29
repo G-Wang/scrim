@@ -12,6 +12,7 @@ use bytemuck::{Pod, Zeroable};
 pub(super) struct HdrCaps {
     pub(super) supported: bool,
     pub(super) filterable_hdr: bool,
+    pub(super) copy_src_hdr: bool,
     pub(super) reason: &'static str,
 }
 
@@ -32,6 +33,7 @@ impl HdrCaps {
         Self {
             supported: true,
             filterable_hdr: base.filterable_hdr && adapter_caps.filterable_hdr,
+            copy_src_hdr: base.copy_src_hdr && adapter_caps.copy_src_hdr,
             reason: "",
         }
     }
@@ -44,6 +46,7 @@ impl HdrCaps {
             return Self {
                 supported: false,
                 filterable_hdr: false,
+                copy_src_hdr: false,
                 reason: "device color attachment limits cannot host an Rgba16Float (8 B/sample) target",
             };
         }
@@ -54,6 +57,7 @@ impl HdrCaps {
             return Self {
                 supported: false,
                 filterable_hdr: false,
+                copy_src_hdr: false,
                 reason: "device bind-group, texture, or sampler limits are insufficient for HDR composite",
             };
         }
@@ -77,6 +81,7 @@ impl HdrCaps {
             return Self {
                 supported: false,
                 filterable_hdr: false,
+                copy_src_hdr: false,
                 reason: "Rgba16Float lacks RENDER_ATTACHMENT, TEXTURE_BINDING, COPY_DST, or BLENDABLE support",
             };
         }
@@ -84,15 +89,18 @@ impl HdrCaps {
             return Self {
                 supported: false,
                 filterable_hdr: false,
+                copy_src_hdr: false,
                 reason: "Depth32Float lacks RENDER_ATTACHMENT or TEXTURE_BINDING support",
             };
         }
         let filterable_hdr = hdr_f
             .flags
             .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        let copy_src_hdr = hdr_f.allowed_usages.contains(wgpu::TextureUsages::COPY_SRC);
         Self {
             supported: true,
             filterable_hdr,
+            copy_src_hdr,
             reason: "",
         }
     }

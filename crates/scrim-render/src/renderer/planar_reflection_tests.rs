@@ -649,6 +649,7 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
     let supported = post_fx::HdrCaps {
         supported: true,
         filterable_hdr: true,
+        copy_src_hdr: true,
         reason: "",
     };
     let mut overflow_frame = frame.clone();

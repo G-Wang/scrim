@@ -589,6 +589,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_sun_shadow_cascade_hash".to_string(),
         case_m8_render_ir_sun_shadow_cascade_hash(),
     );
+    cases.insert(
+        "m8::render_ir_reflection_probe_hash".to_string(),
+        case_m8_render_ir_reflection_probe_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -7914,6 +7918,137 @@ fn case_m8_render_ir_sun_shadow_cascade_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic Render IR gate for opt-in stateless baked 2D octahedral HDR reflection probes (`#146`):
+/// CPU Hammersley GGX prefiltering, 6-face shared basis projection, octahedral border wrapping,
+/// `f16` `-0.0` canonicalization, box-projection config, serde round-trip, conditional `to_inspect_json`,
+/// and `E-RENDER` rejections.
+fn case_m8_render_ir_reflection_probe_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        Aabb, Frame, Instance, Material, Primitive, ReflectionProbeBakeSpec, ReflectionProbeConfig,
+        ReflectionProbeData, octahedral_wrap_texel,
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-reflection-probe-v1");
+
+    let mut base = Frame::default();
+    base.instances.push(Instance::new(
+        1,
+        "curved_brass",
+        Primitive::Sphere {
+            radius: 0.8,
+            segments: 24,
+            rings: 16,
+        },
+        Vec3::new(0.0, 0.8, 0.0),
+        Material::metal(0.88, 0.88, 0.88, 0.065),
+    ));
+    let h_base = base.ir_hash().unwrap();
+    let inspect_base = base.to_inspect_json(640, 360).unwrap();
+    assert!(inspect_base.get("reflection_probe").is_none());
+    h.write_str(&h_base);
+
+    // 1. Deterministic CPU GGX prefiltered octahedral HDR probe (32x32, 4 mips).
+    let env_probe = ReflectionProbeData::from_linear_env_fn(32, 4, |d| {
+        if d.x > 0.88 && d.y.abs() < 0.45 && d.z.abs() < 0.45 {
+            [6.0, 0.38, 0.05]
+        } else if d.y > 0.0 {
+            [0.12, 0.18, 0.32]
+        } else {
+            [0.05, 0.04, 0.04]
+        }
+    })
+    .unwrap();
+    for word in env_probe.content_hash() {
+        h.write_u64(word);
+    }
+    let sharp = env_probe.sample_linear(Vec3::X, 0.04);
+    let rough = env_probe.sample_linear(Vec3::X, 0.85);
+    assert!(sharp[0] > rough[0] && rough[0] > 0.05);
+    for c in sharp.into_iter().chain(rough) {
+        h.write_f32(c);
+    }
+
+    // 2. Deterministic 6-face projection with shared basis table.
+    let face_px = 16usize * 16usize;
+    let faces = [
+        vec![[4.0_f32, 0.5, 0.1]; face_px],
+        vec![[0.1_f32, 0.2, 0.8]; face_px],
+        vec![[0.3_f32, 0.4, 0.6]; face_px],
+        vec![[0.05_f32, 0.05, 0.05]; face_px],
+        vec![[0.2_f32, 0.6, 0.2]; face_px],
+        vec![[0.5_f32, 0.2, 0.5]; face_px],
+    ];
+    let face_refs: [&[[f32; 3]]; 6] = [
+        &faces[0], &faces[1], &faces[2], &faces[3], &faces[4], &faces[5],
+    ];
+    let cube_probe = ReflectionProbeData::from_cube_faces_linear(16, &face_refs, 16, 3).unwrap();
+    for word in cube_probe.content_hash() {
+        h.write_u64(word);
+    }
+    let (wx, wy) = octahedral_wrap_texel(-1, -1, 16);
+    h.write_u32(wx);
+    h.write_u32(wy);
+
+    // 3. Unbounded vs box-projected ReflectionProbeConfig, -0.0 canonicalization, serde, inspect JSON.
+    let room = Aabb {
+        min: Vec3::new(-7.0, 0.0, -6.0),
+        max: Vec3::new(7.0, 4.0, 6.0),
+    };
+    let mut probed = base.clone();
+    probed.reflection_probe = Some(
+        ReflectionProbeConfig::new(Vec3::new(0.0, 0.8, 0.0), env_probe.clone())
+            .with_box_bounds(room)
+            .with_intensity(1.25),
+    );
+    let h_probed = probed.ir_hash().unwrap();
+    assert_ne!(h_probed, h_base);
+    h.write_str(&h_probed);
+
+    let rt: Frame = serde_json::from_str(&serde_json::to_string(&probed).unwrap()).unwrap();
+    assert_eq!(rt.ir_hash().unwrap(), h_probed);
+
+    let inspect_probed = probed.to_inspect_json(640, 360).unwrap();
+    assert_eq!(inspect_probed["reflection_probe"]["base_size"], json!(32));
+    h.write_str(&serde_json::to_string(&inspect_probed).unwrap());
+
+    let mut zero_pos = base.clone();
+    zero_pos.reflection_probe =
+        Some(ReflectionProbeConfig::new(Vec3::ZERO, cube_probe.clone()).with_intensity(0.0));
+    let mut zero_neg = base.clone();
+    zero_neg.reflection_probe =
+        Some(ReflectionProbeConfig::new(Vec3::ZERO, cube_probe).with_intensity(-0.0));
+    let h_zero = zero_pos.ir_hash().unwrap();
+    assert_eq!(h_zero, zero_neg.ir_hash().unwrap());
+    assert_ne!(h_zero, h_base);
+    h.write_str(&h_zero);
+
+    // 4. E-RENDER negative boundary checks (NaN f16, position outside box, invalid bake spec).
+    let mut nan_bytes = vec![0u8; 16 * 16 * 8];
+    nan_bytes[0] = 0x00;
+    nan_bytes[1] = 0x7E;
+    let err_nan = ReflectionProbeData::from_rgba16f_mips(16, 1, nan_bytes).unwrap_err();
+    assert_eq!(err_nan.code, "E-RENDER");
+    h.write_str(err_nan.code);
+
+    let err_outside = ReflectionProbeConfig::new(Vec3::new(9.0, 1.0, 0.0), env_probe)
+        .with_box_bounds(room)
+        .validate()
+        .unwrap_err();
+    assert_eq!(err_outside.code, "E-RENDER");
+    h.write_str(err_outside.code);
+
+    let err_spec = ReflectionProbeBakeSpec::new(Vec3::ZERO)
+        .with_face_size(8)
+        .validate()
+        .unwrap_err();
+    assert_eq!(err_spec.code, "E-RENDER");
+    h.write_str(err_spec.code);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -8255,7 +8390,11 @@ mod tests {
             report.cases.get("m8::render_ir_sun_shadow_cascade_hash"),
             Some(&0xed9d_4053_aacd_da09)
         );
-        assert_eq!(report.aggregate_hash, 0x33b9_7697_5313_9b16);
+        assert_eq!(
+            report.cases.get("m8::render_ir_reflection_probe_hash"),
+            Some(&0xd913_ca4f_bb4b_c450)
+        );
+        assert_eq!(report.aggregate_hash, 0xaa2f_3d62_1e00_781e);
     }
 
     #[test]

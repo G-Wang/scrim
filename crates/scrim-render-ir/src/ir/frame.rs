@@ -14,8 +14,8 @@ use super::{
     MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES, MAX_POINT_LIGHTS,
     MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_TEXTURES,
     MAX_UV_MAGNITUDE, OccludedHighlightConfig, PlanarReflectionConfig, PointLight, PostFxConfig,
-    PreparedMesh, Primitive, SkinInfluenceData, SkinPaletteData, TextureColorSpace, TextureData,
-    render_err,
+    PreparedMesh, Primitive, ReflectionProbeConfig, SkinInfluenceData, SkinPaletteData,
+    TextureColorSpace, TextureData, render_err,
 };
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{MAX_SURFACE_SHADERS, SurfaceShaderData};
@@ -104,6 +104,10 @@ pub struct Frame {
         deserialize_with = "bounded_surface_shaders"
     )]
     pub surface_shaders: BTreeMap<u64, SurfaceShaderData>,
+    /// Opt-in stateless baked 2D octahedral HDR reflection probe for local specular IBL
+    /// with optional box-projected parallax correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbeConfig>,
 }
 
 fn bounded_surface_shaders<'de, D: serde::Deserializer<'de>>(
@@ -162,6 +166,7 @@ impl Default for Frame {
             local_fog_volumes: Vec::new(),
             area_lights: Vec::new(),
             surface_shaders: BTreeMap::new(),
+            reflection_probe: None,
         }
     }
 }
@@ -423,6 +428,9 @@ impl Frame {
         }
         if let Some(refl) = self.planar_reflection {
             refl.validate()?;
+        }
+        if let Some(probe) = &self.reflection_probe {
+            probe.validate()?;
         }
         if self.local_fog_volumes.len() > MAX_LOCAL_FOG_VOLUMES {
             return Err(render_err(format!(

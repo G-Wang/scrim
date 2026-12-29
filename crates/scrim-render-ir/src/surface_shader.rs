@@ -415,7 +415,8 @@ const FORBIDDEN_ADDRESS_SPACES: &[&str] = &[
 
 /// Scrim internal module-scope bindings, types, constants, and functions in `shader.wgsl`.
 /// Snippets may neither reference these directly nor redeclare them.
-const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
+#[doc(hidden)]
+pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     // Bindings / globals
     "frame",
     "instances",
@@ -427,6 +428,7 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "planar_reflection_tex",
     "ltc_lut_tex",
     "area_lights",
+    "reflection_probe_tex",
     "base_color_tex",
     "material_sampler",
     "normal_tex",
@@ -451,6 +453,7 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "BillboardBasis",
     "SkyOut",
     "MainOut",
+    "ShadowTileEval",
     "LtcClippedPentagon",
     "LtcClipAccum",
     // Entry points & internal helpers
@@ -479,10 +482,16 @@ const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "eval_brdf",
     "eval_light_with_sss",
     "perturb_normal",
+    "eval_shadow_tile_pcf",
     "sample_shadow_pcf",
     "sample_point_shadow_pcf",
     "sample_planar_reflection_mip",
     "sample_planar_reflection",
+    "oct_encode",
+    "oct_wrap_texel",
+    "box_project_probe_dir",
+    "sample_reflection_probe_mip",
+    "sample_reflection_probe",
     "duff_tangent_x",
     "ltc_safe_unit",
     "sample_ltc_band",
@@ -860,6 +869,26 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             (
                 "const_assert false; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
                 "const_assert",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = sample_reflection_probe(in.world_normal, 0.2); return o; }",
+                "sample_reflection_probe",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); let d = box_project_probe_dir(in.world_pos, in.world_normal); o.albedo = d; return o; }",
+                "box_project_probe_dir",
+            ),
+            (
+                "fn oct_encode(v: vec3<f32>) -> vec2<f32> { return v.xy; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "oct_encode",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = reflection_probe_tex; return surface_output_from_input(in); }",
+                "reflection_probe_tex",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = eval_shadow_tile_pcf; return surface_output_from_input(in); }",
+                "eval_shadow_tile_pcf",
             ),
         ];
         for (src, needle) in cases {
