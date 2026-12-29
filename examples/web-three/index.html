@@ -162,6 +162,25 @@
       max-height: 280px;
       overflow: auto;
     }
+    .notice {
+      margin: 0 0 6px 0;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: rgba(251, 191, 36, 0.12);
+      border: 1px solid var(--warn);
+      color: var(--warn);
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .notice.err {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: var(--err);
+      color: var(--err);
+    }
+    .notice.hidden { display: none; }
     footer {
       grid-column: 1 / -1;
       display: flex;
@@ -236,6 +255,7 @@
 
       <div>
         <div class="section-title">Inspector (Click Any 3D Object)</div>
+        <div id="surface-notice" class="notice hidden"></div>
         <pre id="inspector">Click an instance in the viewport to inspect its Render IR fields and live reflected Sim components.</pre>
       </div>
     </aside>

@@ -74,7 +74,8 @@ For dense scenes (1k–4k+ instances), callers can opt into the versioned little
     - `108..112`: `checker_scale: f32`
     - `112..120`: `uv_scale: [f32; 2]`
     - `120..128`: `uv_offset: [f32; 2]`
-- **Alignment & WASM linear-memory lifetime:** All offsets within the stream are naturally aligned (`u64` at 8-byte boundaries, `u32`/`f32` at 4-byte boundaries), while the backing Rust `Vec<u8>` guarantees 1-byte base alignment inside WASM linear memory and any subsequent WASM call may grow memory and detach views over `memory.buffer`. Copy out immediately via `new Uint8Array(memory.buffer, ptr, len).slice()` (which returns a detached-safe, 8-byte aligned `ArrayBuffer` usable with `DataView`, `BigUint64Array`, `Uint32Array`, and `Float32Array`), or decode synchronously with `DataView` before calling another WASM export. See `instance_stream.js` (`readInstanceHeader`, `decodeInstancesBin`, `decodeTypedFrameEnvelope`) and `WasmBridge.frameTypedRaw()`.
+- **Optional sparse extended material metadata (`frame.material_ext` & `material.ext`):** The fixed 128-byte `"SCRI"` v1 record layout is unchanged. When any instance uses extended material fields beyond the v1 base PBR subset — such as a custom WGSL `Material::surface_shader` or non-zero `Material::surface_params` (`[[f32; 4]; 4]`, 16 floats) — `scrim-frame-typed-v1` attaches a sparse `frame.material_ext` object keyed by **record index** (`"0"`, `"1"`, ..., avoiding repeated `Instance::id` collisions), and `scrim-frame-v1` / `decodeInstancesBin` expose the same entry at `instance.material.ext` (`{ custom_surface: { surface_shader, content_hash, surface_params } }`, with decimal-string `u64` keys and `content_hash: null` when a shader key is missing from `frame.surface_shaders`). Both `frame.material_ext` and `frame.surface_shaders` (`{ byte_size, content_hash }`) are omitted when empty so base PBR envelopes remain byte-identical. Three.js continues to render the base PBR fallback (never executing arbitrary WGSL in WebGL) while the inspector flags native-only WGSL draws, displays all four `surface_params` vectors, and reports per-slot deltas against peer instances sharing the same shader key (including offline raw Rust `Frame` JSON dumps).
+- **Alignment & WASM linear-memory lifetime:** All offsets within the stream are naturally aligned (`u64` at 8-byte boundaries, `u32`/`f32` at 4-byte boundaries), while the backing Rust `Vec<u8>` guarantees 1-byte base alignment inside WASM linear memory and any subsequent WASM call may grow memory and detach views over `memory.buffer`. Copy out immediately via `new Uint8Array(memory.buffer, ptr, len).slice()` (which returns a detached-safe, 8-byte aligned `ArrayBuffer` usable with `DataView`, `BigUint64Array`, `Uint32Array`, and `Float32Array`), or decode synchronously with `DataView` before calling another WASM export. See `instance_stream.js` (`readInstanceHeader`, `decodeInstancesBin`, `decodeTypedFrameEnvelope`, `summarizeCustomSurfaceForInspector`) and `WasmBridge.frameTypedRaw()`.
 
 ## Verification
 
@@ -82,11 +83,12 @@ For dense scenes (1k–4k+ instances), callers can opt into the versioned little
 # Verify clippy determinism bans match root
 diff -u clippy.toml examples/web-three/wasm/clippy.toml
 
-# Syntax-check ES modules (portable across Node 18/20/22+)
+# Syntax-check ES modules and run pure-JS stream & custom-surface inspector tests (Node 18/20/22+)
 node --input-type=module --check < examples/web-three/instance_stream.js
 node --input-type=module --check < examples/web-three/viewer.js
+node --test examples/web-three/instance_stream.test.mjs
 
-# Format, determinism clippy, and native Session/replay/typed-stream parity unit tests
+# Format, determinism clippy, and native Session/replay/typed-stream/surface-transport tests
 cargo fmt --manifest-path examples/web-three/wasm/Cargo.toml -- --check
 cargo clippy --manifest-path examples/web-three/wasm/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path examples/web-three/wasm/Cargo.toml --locked
