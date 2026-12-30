@@ -198,6 +198,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 
 ## Documentation
 
+- [Mesh cache keys](docs/MESH_KEYS.md) — Measure CPU work for changing geometry and check the byte order used by the cache.
 - [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
 - [`skills/scrim-steward/SKILL.md`](skills/scrim-steward/SKILL.md) — Engine stewardship mantra, triage rubric, and adversarial PR review playbook for engine maintainers.
 - [`AGENTS.md`](AGENTS.md) — Repository engineering contract, stewardship mantra, and verification workflow.
