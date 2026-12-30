@@ -243,6 +243,44 @@ impl<'a> Ctx<'a> {
         Arc::downgrade(&self.world.event_timeline)
     }
 
+    /// Returns `true` iff reflected store `T` (component, resource, or event) is
+    /// registered in this world and this system has read permission on it — via
+    /// [`crate::SystemDecl::reads`], [`crate::SystemDecl::reads_if_registered`], or
+    /// implied by write/emit access ([`crate::SystemDecl::writes`],
+    /// [`crate::SystemDecl::writes_if_registered`], [`crate::SystemDecl::emits`], or
+    /// [`crate::SystemDecl::emits_if_registered`]).
+    ///
+    /// Matches [`Self::read`], [`Self::res`], [`Self::events`],
+    /// [`Self::observe_events`], and [`Self::event_tick_start`] permission checks
+    /// (returns `false` for unregistered types and [`crate::Kind::Opaque`] stores,
+    /// which are accessed via [`Self::opaque`] / [`Self::opaque_mut`] instead;
+    /// startup systems obey the same declared [`Access`] checks as tick systems).
+    #[inline]
+    pub fn can_read<T: Reflect>(&self) -> bool {
+        self.world.index_of(TypeId::of::<T>()).is_some_and(|idx| {
+            self.world.info()[idx].kind != crate::world::Kind::Opaque
+                && (self.access.reads.contains(&idx) || self.access.writes.contains(&idx))
+        })
+    }
+
+    /// Returns `true` iff reflected store `T` (component, resource, or event) is
+    /// registered in this world and this system has write permission on it — via
+    /// [`crate::SystemDecl::writes`], [`crate::SystemDecl::writes_if_registered`],
+    /// [`crate::SystemDecl::emits`], or [`crate::SystemDecl::emits_if_registered`].
+    ///
+    /// Matches [`Self::write`], [`Self::res_mut`], [`Self::insert`], and
+    /// [`Self::send`] permission checks (returns `false` for unregistered types and
+    /// [`crate::Kind::Opaque`] stores, which are accessed via [`Self::opaque`] /
+    /// [`Self::opaque_mut`] instead; write access implies [`Self::can_read`], and
+    /// startup systems obey the same declared [`Access`] checks as tick systems).
+    #[inline]
+    pub fn can_write<T: Reflect>(&self) -> bool {
+        self.world.index_of(TypeId::of::<T>()).is_some_and(|idx| {
+            self.world.info()[idx].kind != crate::world::Kind::Opaque
+                && self.access.writes.contains(&idx)
+        })
+    }
+
     /// Returns `true` iff event store `T` is registered in this world as an event and
     /// this system has write/emit access to it (e.g., via [`crate::SystemDecl::emits`] or
     /// [`crate::SystemDecl::emits_if_registered`]).

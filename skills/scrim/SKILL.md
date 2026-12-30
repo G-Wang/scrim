@@ -234,9 +234,9 @@ fn main() -> std::process::ExitCode {
 ```
 
 ### Important `App`, `Ctx`, and `scrim_math` Quick Reference
-- **Manifest access:** Every system must declare `.reads::<T>()`, `.writes::<T>()`, `.reads_opaque::<T>()`, `.writes_opaque::<T>()`, `.emits::<T>()`, or `.spawns()` matching what it accesses in `Ctx` (`.writes::<T>()` implies read access and `ctx.insert` requires `.writes::<T>()`). Startup systems may spawn automatically; tick systems calling `ctx.spawn()` or `ctx.despawn()` MUST declare `.spawns()`.
+- **Manifest access:** Every system must declare `.reads::<T>()`, `.writes::<T>()`, `.reads_opaque::<T>()`, `.writes_opaque::<T>()`, `.emits::<T>()`, their conditional reflected counterparts (`.reads_if_registered::<T>()`, `.writes_if_registered::<T>()`, `.emits_if_registered::<T>()`), or `.spawns()` matching what it accesses in `Ctx` (`.writes::<T>()` implies read access and `ctx.insert` requires `.writes::<T>()`). Startup systems may spawn automatically; tick systems calling `ctx.spawn()` or `ctx.despawn()` MUST declare `.spawns()`.
 - **`Ctx` read/write API:**
-  - Components & resources: `ctx.read::<C>()`, `ctx.write::<C>()`, `ctx.res::<R>()`, `ctx.res_mut::<R>()`, `ctx.opaque::<T>()`, `ctx.opaque_mut::<T>()`
+  - Components & resources: `ctx.read::<C>()`, `ctx.write::<C>()`, `ctx.res::<R>()`, `ctx.res_mut::<R>()`, `ctx.opaque::<T>()`, `ctx.opaque_mut::<T>()`, plus permission probes `ctx.can_read::<T>()`, `ctx.can_write::<T>()`, `ctx.can_emit::<E>()` (`reads_if_registered` / `writes_if_registered` and `can_read` / `can_write` cover **reflected stores only**: `false` for unregistered types, `Command`s, and `Kind::Opaque`; `reads_if_registered`/`writes_if_registered` reject `Kind::Opaque` with `E-SCHEDULE` — use `reads_opaque`/`writes_opaque` for opaque stores)
   - Entities: `ctx.spawn()`, `ctx.insert(e, comp)`, `ctx.despawn(e)`, `ctx.is_alive(e)`
   - Events & commands: `ctx.events::<E>()` (reads events since this system's last run), `ctx.send(ev)`, `ctx.commands::<Cmd>()`
   - Actions & timing: `ctx.action(name) -> f32`, `ctx.pressed(name) -> u32`, `ctx.released(name) -> u32`, `ctx.dt() -> f32`, `ctx.fixed_dt() -> f32`, `ctx.elapsed() -> f64`, `ctx.every(period_s, key) -> bool`, `ctx.tick() -> u64`
@@ -643,7 +643,7 @@ To enable deterministic UI in a CLI/scenario game, add `&scrim_ui::PLUGIN` to `G
 | `E-RUNNER` | Delegated `runner` missing, failed to build, symlink-escaped game dir, or looped (`SCRIM_DELEGATE_DEPTH`) |
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
 | `E-RANGE` | Value outside field's `[lo..=hi]` range — clamp via `scrim_math::dmath::clamp` or widen the declared range |
-| `E-ACCESS` | System accessed a store not declared in `.reads::<T>()` / `.writes::<T>()` / `.reads_opaque::<T>()` / `.writes_opaque::<T>()` / `.emits::<T>()` / `.spawns()` |
+| `E-ACCESS` | System accessed a store not declared in `.reads::<T>()` / `.writes::<T>()` / `.reads_if_registered::<T>()` / `.writes_if_registered::<T>()` / `.reads_opaque::<T>()` / `.writes_opaque::<T>()` / `.emits::<T>()` / `.emits_if_registered::<T>()` / `.spawns()` |
 | `E-SCHEDULE` | Unknown system in schedule, dependency cycle, or parallel read/write/spawn conflict — add `after = [...]` or fix access |
 | `E-SNAPSHOT` | Truncated/corrupt/mismatched snapshot or `DecodeLimits` exceeded |
 | `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, `diff`, or a render extractor perturbed `Sim::hash()` — inspect `first`, `first_world_diff`, and `sections` |
