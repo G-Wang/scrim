@@ -208,28 +208,139 @@ impl WorldShape {
         }
     }
 
-    /// Returns the lowest Y coordinate of the shape and its representative bottom contact point.
+    /// Returns the lowest Y coordinate of the shape (`min_y`, matching [`Self::aabb`]'s `min.y`
+    /// bit-for-bit) and its representative bottom contact point.
     ///
-    /// Precondition: any `WorldShape::Box::rotation` or `WorldShape::Cylinder::rotation` is a unit quaternion.
+    /// When a face, edge, or segment lies flush with horizontal (`|sin(tilt)| <= 1e-3` and
+    /// vertical span `<= 1e-4 m`), the horizontal `(x, z)` coordinate is projected from the
+    /// shape center onto the flush support patch (yielding exact `(center.x, center.z)` whenever
+    /// the center's plumb line lies within the support face/segment, eliminating both corner
+    /// lever arms and small-tilt inverted-pendulum drift on `90°`-rotated or resting shapes on
+    /// `PhysicsConfig::floor_y` under `ANGULAR_PLUGIN`), while genuinely tilted corners/edges and
+    /// overhanging slender shapes retain their exact lever arm. Note that projection is relative
+    /// to the shape's geometric center (`WorldShape::from_pose` shifts `center` by
+    /// `Collider::offset`, so a resting body with non-zero horizontal `Collider::offset` retains
+    /// the torque from its offset).
+    ///
+    /// Preconditions:
+    /// - Any `WorldShape::Box::rotation` or `WorldShape::Cylinder::rotation` is a unit quaternion.
+    /// - All shape extents (`half_extents` components, `radius`, `half_height`) are non-negative
+    ///   and finite.
     pub fn lowest_point(&self) -> Vec3 {
         match *self {
-            Self::Sphere { center, radius } => Vec3::new(center.x, center.y - radius, center.z),
+            Self::Sphere { center, radius } => Vec3::new(
+                crate::angular::canon_f32(center.x),
+                center.y - radius,
+                crate::angular::canon_f32(center.z),
+            ),
             Self::Box {
                 center,
                 half_extents: he,
                 rotation: rot,
             } => {
-                let ax = spatial::quat_rotate_vec3(rot, Vec3::X);
-                let ay = spatial::quat_rotate_vec3(rot, Vec3::Y);
-                let az = spatial::quat_rotate_vec3(rot, Vec3::Z);
-                let sx = if ax.y >= 0.0 { -he.x } else { he.x };
-                let sy = if ay.y >= 0.0 { -he.y } else { he.y };
-                let sz = if az.y >= 0.0 { -he.z } else { he.z };
-                center + ax * sx + ay * sy + az * sz
+                let axes = [
+                    spatial::quat_rotate_vec3(rot, Vec3::X),
+                    spatial::quat_rotate_vec3(rot, Vec3::Y),
+                    spatial::quat_rotate_vec3(rot, Vec3::Z),
+                ];
+                let ext = [he.x, he.y, he.z];
+                let min_y = center.y
+                    - (axes[0].y.abs() * ext[0]
+                        + axes[1].y.abs() * ext[1]
+                        + axes[2].y.abs() * ext[2]);
+                let is_flat = [
+                    is_floor_axis_flat(axes[0].y, ext[0]),
+                    is_floor_axis_flat(axes[1].y, ext[1]),
+                    is_floor_axis_flat(axes[2].y, ext[2]),
+                ];
+                let flat_count = (is_flat[0] as u8) + (is_flat[1] as u8) + (is_flat[2] as u8);
+                let (px, pz) = match flat_count {
+                    2 => {
+                        let f = if !is_flat[0] {
+                            0
+                        } else if !is_flat[1] {
+                            1
+                        } else {
+                            2
+                        };
+                        let u = (f + 1) % 3;
+                        let v = (f + 2) % 3;
+                        let sf = if axes[f].y > 0.0 { -ext[f] } else { ext[f] };
+                        let denom = axes[f].y.abs();
+                        if denom > 1e-7 {
+                            let t = ext[f] / denom;
+                            let raw_u = -t * axes[u].y;
+                            let raw_v = -t * axes[v].y;
+                            if raw_u.abs() <= ext[u] && raw_v.abs() <= ext[v] {
+                                (center.x, center.z)
+                            } else {
+                                let su = dmath::clamp(raw_u, -ext[u], ext[u]);
+                                let sv = dmath::clamp(raw_v, -ext[v], ext[v]);
+                                let local_p = (axes[f] * sf + axes[u] * su) + axes[v] * sv;
+                                let p = center + local_p;
+                                (p.x, p.z)
+                            }
+                        } else {
+                            (center.x, center.z)
+                        }
+                    }
+                    1 => {
+                        let u = if is_flat[0] {
+                            0
+                        } else if is_flat[1] {
+                            1
+                        } else {
+                            2
+                        };
+                        let f1 = (u + 1) % 3;
+                        let f2 = (u + 2) % 3;
+                        let s1 = if axes[f1].y > 0.0 { -ext[f1] } else { ext[f1] };
+                        let s2 = if axes[f2].y > 0.0 { -ext[f2] } else { ext[f2] };
+                        let d_fixed = axes[f1] * s1 + axes[f2] * s2;
+                        let au = axes[u];
+                        let horiz_sq = au.x * au.x + au.z * au.z;
+                        let su = if horiz_sq > 1e-7 {
+                            let raw_u = -(d_fixed.x * au.x + d_fixed.z * au.z) / horiz_sq;
+                            dmath::clamp(raw_u, -ext[u], ext[u])
+                        } else {
+                            0.0
+                        };
+                        let local_p = d_fixed + au * su;
+                        let p = center + local_p;
+                        (p.x, p.z)
+                    }
+                    3 => (center.x, center.z),
+                    _ => {
+                        let s0 = if axes[0].y > 0.0 { -ext[0] } else { ext[0] };
+                        let s1 = if axes[1].y > 0.0 { -ext[1] } else { ext[1] };
+                        let s2 = if axes[2].y > 0.0 { -ext[2] } else { ext[2] };
+                        let local_p = (axes[0] * s0 + axes[1] * s1) + axes[2] * s2;
+                        let p = center + local_p;
+                        (p.x, p.z)
+                    }
+                };
+                Vec3::new(
+                    crate::angular::canon_f32(px),
+                    min_y,
+                    crate::angular::canon_f32(pz),
+                )
             }
             Self::Capsule { a, b, radius } => {
-                let lo = if a.y <= b.y { a } else { b };
-                Vec3::new(lo.x, lo.y - radius, lo.z)
+                let min_y = dmath::min(a.y, b.y) - radius;
+                let dy = (a.y - b.y).abs();
+                let seg_len = vec3_len(b - a);
+                let (x, z) = if dy <= FLOOR_FLAT_HEIGHT_EPS && dy <= FLOOR_FLAT_SIN_EPS * seg_len {
+                    (a.x * 0.5 + b.x * 0.5, a.z * 0.5 + b.z * 0.5)
+                } else if a.y < b.y {
+                    (a.x, a.z)
+                } else {
+                    (b.x, b.z)
+                };
+                Vec3::new(
+                    crate::angular::canon_f32(x),
+                    min_y,
+                    crate::angular::canon_f32(z),
+                )
             }
             Self::Cylinder {
                 center,
@@ -239,6 +350,17 @@ impl WorldShape {
             } => crate::cylinder::cylinder_lowest_point(center, half_height, radius, rotation),
         }
     }
+}
+
+/// Vertical span tolerance (`m`) for treating a face, edge, or segment as flush with horizontal.
+pub(crate) const FLOOR_FLAT_HEIGHT_EPS: f32 = 1e-4;
+/// Dimensionless `|sin(tilt)|` tolerance so tiny shapes tilted sharply are never classified as flush.
+pub(crate) const FLOOR_FLAT_SIN_EPS: f32 = 1e-3;
+
+#[inline]
+fn is_floor_axis_flat(axis_y: f32, half_extent: f32) -> bool {
+    let ay = axis_y.abs();
+    ay <= FLOOR_FLAT_SIN_EPS && 2.0 * ay * half_extent <= FLOOR_FLAT_HEIGHT_EPS
 }
 
 // ---------------------------------------------------------------------------

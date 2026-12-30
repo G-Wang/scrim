@@ -770,3 +770,926 @@ fn paused_static_and_duplicate_plugin_guards_behave_cleanly() {
         "registering both PLUGIN and ANGULAR_PLUGIN must fail loudly"
     );
 }
+
+#[test]
+fn issue_277_stationary_level_shapes_have_zero_spin_on_analytic_floor() {
+    use scrim_math::spatial::{
+        quat_from_rotation_x, quat_from_rotation_y, quat_from_rotation_z, quat_mul,
+    };
+    use scrim_physics::{WorldShape, collide_shape_floor};
+
+    // 1. Exact #277 reproducer matrix: thin box and cube on analytic floor vs static cuboid
+    // across substeps {2, 4, 8, 16} at 30 Hz (skip 300 ticks, measure next 300 ticks).
+    for (steps, plane, wide) in [
+        (4, false, false),
+        (4, true, false),
+        (4, false, true),
+        (4, true, true),
+        (2, true, false),
+        (8, true, false),
+        (16, true, false),
+    ] {
+        let cfg = PhysicsConfig {
+            substeps: steps,
+            floor_y: if plane { Some(0.0) } else { None },
+            ..PhysicsConfig::default()
+        };
+        let mut sim = build_angular_sim(277, 30, cfg);
+        if !plane {
+            let g = sim.world.spawn();
+            sim.world
+                .insert(g, Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)));
+            sim.world.insert(g, Collider::cuboid(5.0, 0.5, 5.0));
+            sim.world.insert(g, RigidBody::static_body());
+        }
+        let h = if wide {
+            Vec3::splat(0.14)
+        } else {
+            Vec3::new(0.17, 0.025, 0.04)
+        };
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::Y * h.y));
+        sim.world.insert(e, Collider::cuboid(h.x, h.y, h.z));
+        sim.world.insert(e, RigidBody::dynamic(0.4));
+        sim.world.insert(e, AngularBody::solid_box(0.4, h));
+
+        sim.steps(300).expect("warmup 300 ticks");
+        let mut lateral = 0.0_f32;
+        let mut peak_spin = 0.0_f32;
+        let mut mean_spin = 0.0_f32;
+        let mut peak_speed = 0.0_f32;
+        for _ in 0..300 {
+            sim.step().expect("measure tick");
+            let q = tf_of(&sim, e).translation;
+            let w = ang_of(&sim, e).angular_velocity.length();
+            let v = rb_of(&sim, e).velocity.length();
+            lateral = dmath::max(lateral, (q.x * q.x + q.z * q.z).sqrt());
+            mean_spin += w / 300.0;
+            peak_spin = dmath::max(peak_spin, w);
+            peak_speed = dmath::max(peak_speed, v);
+        }
+        assert_eq!(
+            peak_spin, 0.0,
+            "substeps={steps} plane={plane} cube={wide}: expected zero spin, got mean={mean_spin} max={peak_spin} lateral={lateral} peak_speed={peak_speed}"
+        );
+        assert_eq!(
+            lateral, 0.0,
+            "substeps={steps} plane={plane} cube={wide}: expected zero lateral drift, got {lateral}"
+        );
+        assert_eq!(
+            peak_speed, 0.0,
+            "substeps={steps} plane={plane} cube={wide}: expected zero linear speed, got {peak_speed}"
+        );
+    }
+
+    // 2. Yaw-rotated (37°), 90°-rolled, 90°-pitched, and 180°-flipped boxes (where f32 cos(pi/2) = -4.37e-8 != 0)
+    // must remain dead still on the analytic floor with zero inverted-pendulum drift over 20 s (600 ticks).
+    let box_he = Vec3::new(0.17, 0.025, 0.04);
+    let box_cases = [
+        (
+            "yaw_37",
+            normalize4(quat_from_rotation_y(0.645_771_8)),
+            box_he.y,
+        ),
+        (
+            "roll_90",
+            normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2)),
+            box_he.x,
+        ),
+        (
+            "pitch_90",
+            normalize4(quat_from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            box_he.z,
+        ),
+        (
+            "flip_180",
+            normalize4(quat_from_rotation_x(std::f32::consts::PI)),
+            box_he.y,
+        ),
+    ];
+    for (label, rot, rest_y) in box_cases {
+        let mut sim = build_angular_sim(
+            278,
+            30,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(0.5, rest_y, -0.3),
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world
+            .insert(e, Collider::cuboid(box_he.x, box_he.y, box_he.z));
+        sim.world.insert(e, RigidBody::dynamic(0.4));
+        sim.world.insert(e, AngularBody::solid_box(0.4, box_he));
+
+        sim.steps(600).expect("600 ticks stationary rotated box");
+        let ang = ang_of(&sim, e);
+        let tf = tf_of(&sim, e);
+        assert_eq!(
+            ang.angular_velocity,
+            Vec3::ZERO,
+            "{label}: rotated level box developed spin {:?}",
+            ang.angular_velocity
+        );
+        assert!(
+            (tf.translation.x - 0.5).abs() == 0.0 && (tf.translation.z + 0.3).abs() == 0.0,
+            "{label}: rotated level box drifted laterally to {:?}",
+            tf.translation
+        );
+    }
+
+    // 3. Horizontal resting Capsule (axis-aligned & yawed), upright (0° & 180°) and sideways
+    // horizontal (90° & yawed) Cylinder must all stay dead still with zero lateral drift over 600 ticks.
+    {
+        let mut sim = build_angular_sim(
+            279,
+            30,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let cap_r = 0.05_f32;
+        let cap_hh = 0.2_f32;
+        let yaw_37 = normalize4(quat_from_rotation_y(0.645_771_8));
+        let roll_90 = normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2));
+
+        let cap = sim.world.spawn();
+        sim.world.insert(
+            cap,
+            Transform {
+                translation: Vec3::new(-4.0, cap_r, 0.25),
+                rotation: roll_90,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(cap, Collider::capsule(cap_r, cap_hh));
+        sim.world.insert(cap, RigidBody::dynamic(0.5));
+        sim.world
+            .insert(cap, AngularBody::solid_cylinder_y(0.5, cap_r, cap_hh));
+
+        let cap_yaw = sim.world.spawn();
+        sim.world.insert(
+            cap_yaw,
+            Transform {
+                translation: Vec3::new(-2.0, cap_r, -0.5),
+                rotation: normalize4(quat_mul(yaw_37, roll_90)),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(cap_yaw, Collider::capsule(cap_r, cap_hh));
+        sim.world.insert(cap_yaw, RigidBody::dynamic(0.5));
+        sim.world
+            .insert(cap_yaw, AngularBody::solid_cylinder_y(0.5, cap_r, cap_hh));
+
+        let cyl_r = 0.08_f32;
+        let cyl_hh = 0.12_f32;
+        let cyl_up_0 = sim.world.spawn();
+        sim.world.insert(
+            cyl_up_0,
+            Transform {
+                translation: Vec3::new(0.0, cyl_hh, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world
+            .insert(cyl_up_0, Collider::cylinder(cyl_r, cyl_hh));
+        sim.world.insert(cyl_up_0, RigidBody::dynamic(0.5));
+        sim.world
+            .insert(cyl_up_0, AngularBody::solid_cylinder_y(0.5, cyl_r, cyl_hh));
+
+        let cyl_up_180 = sim.world.spawn();
+        sim.world.insert(
+            cyl_up_180,
+            Transform {
+                translation: Vec3::new(2.0, cyl_hh, 0.3),
+                rotation: normalize4(quat_from_rotation_x(std::f32::consts::PI)),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world
+            .insert(cyl_up_180, Collider::cylinder(cyl_r, cyl_hh));
+        sim.world.insert(cyl_up_180, RigidBody::dynamic(0.5));
+        sim.world.insert(
+            cyl_up_180,
+            AngularBody::solid_cylinder_y(0.5, cyl_r, cyl_hh),
+        );
+
+        let cyl_side = sim.world.spawn();
+        sim.world.insert(
+            cyl_side,
+            Transform {
+                translation: Vec3::new(4.0, cyl_r, -0.2),
+                rotation: roll_90,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world
+            .insert(cyl_side, Collider::cylinder(cyl_r, cyl_hh));
+        sim.world.insert(cyl_side, RigidBody::dynamic(0.5));
+        sim.world
+            .insert(cyl_side, AngularBody::solid_cylinder_y(0.5, cyl_r, cyl_hh));
+
+        let cyl_side_yaw = sim.world.spawn();
+        sim.world.insert(
+            cyl_side_yaw,
+            Transform {
+                translation: Vec3::new(6.0, cyl_r, 0.4),
+                rotation: normalize4(quat_mul(yaw_37, roll_90)),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world
+            .insert(cyl_side_yaw, Collider::cylinder(cyl_r, cyl_hh));
+        sim.world.insert(cyl_side_yaw, RigidBody::dynamic(0.5));
+        sim.world.insert(
+            cyl_side_yaw,
+            AngularBody::solid_cylinder_y(0.5, cyl_r, cyl_hh),
+        );
+
+        sim.steps(600).expect("600 ticks capsules & cylinders");
+        for (label, ent, exp_x, exp_z) in [
+            ("cap_90", cap, -4.0_f32, 0.25_f32),
+            ("cap_yaw_90", cap_yaw, -2.0, -0.5),
+            ("cyl_up_0", cyl_up_0, 0.0, 0.0),
+            ("cyl_up_180", cyl_up_180, 2.0, 0.3),
+            ("cyl_side_90", cyl_side, 4.0, -0.2),
+            ("cyl_side_yaw_90", cyl_side_yaw, 6.0, 0.4),
+        ] {
+            assert_eq!(
+                ang_of(&sim, ent).angular_velocity,
+                Vec3::ZERO,
+                "{label}: developed spin {:?}",
+                ang_of(&sim, ent).angular_velocity
+            );
+            let pos = tf_of(&sim, ent).translation;
+            assert!(
+                (pos.x - exp_x).abs() == 0.0 && (pos.z - exp_z).abs() == 0.0,
+                "{label}: drifted laterally from ({exp_x}, {exp_z}) to {pos:?}"
+            );
+        }
+    }
+
+    // 4. Capsule `(a, b)` swap symmetry and scale-safe non-flat thresholds.
+    let cap_a = WorldShape::Capsule {
+        a: Vec3::new(-0.3, 0.1, 0.2),
+        b: Vec3::new(0.7, 0.1, -0.4),
+        radius: 0.05,
+    };
+    let cap_b = WorldShape::Capsule {
+        a: Vec3::new(0.7, 0.1, -0.4),
+        b: Vec3::new(-0.3, 0.1, 0.2),
+        radius: 0.05,
+    };
+    assert_eq!(cap_a.lowest_point(), cap_b.lowest_point());
+    assert!(
+        (cap_a.lowest_point() - Vec3::new(0.2, 0.05, -0.1)).length() < 1e-6,
+        "got {:?}",
+        cap_a.lowest_point()
+    );
+
+    // Tiny capsule (5e-5 m) tilted 45° must NOT be classified as flat.
+    let tiny_cap = WorldShape::Capsule {
+        a: Vec3::new(0.0, 0.0, 0.0),
+        b: Vec3::new(3.5e-5, 3.5e-5, 0.0),
+        radius: 1e-5,
+    };
+    assert_eq!(tiny_cap.lowest_point().x, 0.0);
+
+    // Huge capsule (100 m) tilted 0.0005 rad (5 cm drop) must NOT be classified as flat.
+    let huge_cap = WorldShape::Capsule {
+        a: Vec3::new(-50.0, 1.0, 0.0),
+        b: Vec3::new(50.0, 1.05, 0.0),
+        radius: 0.5,
+    };
+    assert_eq!(huge_cap.lowest_point().x, -50.0);
+
+    // 5. Bit-exact `lowest_point().y == aabb().min.y` parity and `-0.0` (x, z) canonicalization
+    // across all shapes and orientations (including upright_flat Cylinder, non-flat Capsule, and min_y == -0.0).
+    let parity_shapes = [
+        WorldShape::Sphere {
+            center: Vec3::new(-0.0, 0.3, -0.0),
+            radius: 0.3,
+        },
+        WorldShape::Box {
+            center: Vec3::new(-0.0, 0.025, -0.0),
+            half_extents: Vec3::new(0.17, 0.025, 0.04),
+            rotation: Quat::IDENTITY,
+        },
+        WorldShape::Box {
+            center: Vec3::new(1.0, 0.2, -0.5),
+            half_extents: Vec3::new(0.17, 0.025, 0.04),
+            rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2)),
+        },
+        WorldShape::Box {
+            center: Vec3::new(1.0, 0.2, -0.5),
+            half_extents: Vec3::new(0.17, 0.025, 0.04),
+            rotation: normalize4(quat_from_axis_angle(
+                Vec3::new(1.0, 2.0, -0.5).normalize(),
+                0.73,
+            )),
+        },
+        WorldShape::Capsule {
+            a: Vec3::new(-0.3, 0.1, 0.2),
+            b: Vec3::new(0.7, 0.10002, -0.4),
+            radius: 0.05,
+        },
+        WorldShape::Capsule {
+            a: Vec3::new(-0.0, 0.05, -0.0),
+            b: Vec3::new(0.5, 0.85, 0.3),
+            radius: 0.05,
+        },
+        WorldShape::Cylinder {
+            center: Vec3::new(-0.0, 0.12, -0.0),
+            half_height: 0.12,
+            radius: 0.08,
+            rotation: Quat::IDENTITY,
+        },
+        WorldShape::Cylinder {
+            center: Vec3::new(0.4, 0.1, -0.8),
+            half_height: 0.12,
+            radius: 0.08,
+            rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2)),
+        },
+        WorldShape::Cylinder {
+            center: Vec3::new(0.4, 0.1, -0.8),
+            half_height: 0.12,
+            radius: 0.08,
+            rotation: normalize4(quat_from_axis_angle(
+                Vec3::new(0.3, -0.7, 1.0).normalize(),
+                0.42,
+            )),
+        },
+    ];
+    for (idx, s) in parity_shapes.iter().enumerate() {
+        let lp = s.lowest_point();
+        assert_eq!(
+            lp.y.to_bits(),
+            s.aabb().min.y.to_bits(),
+            "shape {idx}: lowest_point().y must match aabb().min.y bit-for-bit"
+        );
+        assert_ne!(
+            lp.x.to_bits(),
+            (-0.0_f32).to_bits(),
+            "shape {idx}: lowest_point().x must canonicalize -0.0"
+        );
+        assert_ne!(
+            lp.z.to_bits(),
+            (-0.0_f32).to_bits(),
+            "shape {idx}: lowest_point().z must canonicalize -0.0"
+        );
+    }
+
+    // 6. Scale-safe Box & Cylinder thresholds: tiny shapes tilted sharply and large shapes tilted
+    // shallowly must retain exact corner/rim lever arms (NOT flattened), while small-tilt
+    // upright_flat / sideways_flat cylinders stay centered.
+    let tiny_box_off45 = WorldShape::Box {
+        center: Vec3::ZERO,
+        half_extents: Vec3::splat(2.5e-5),
+        rotation: normalize4(quat_from_rotation_z(0.5)),
+    };
+    assert_eq!(
+        tiny_box_off45.lowest_point().y.to_bits(),
+        tiny_box_off45.aabb().min.y.to_bits()
+    );
+    assert!(
+        tiny_box_off45.lowest_point().x < -5.0e-6,
+        "tiny 0.5 rad cube must retain corner lever arm, got {:?}",
+        tiny_box_off45.lowest_point()
+    );
+    let tiny_box_asym = WorldShape::Box {
+        center: Vec3::ZERO,
+        half_extents: Vec3::new(4.0e-5, 1.0e-5, 2.0e-5),
+        rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_4)),
+    };
+    assert!(
+        tiny_box_asym.lowest_point().x.abs() > 1.5e-5,
+        "tiny 45° rectangular box must retain corner lever arm, got {:?}",
+        tiny_box_asym.lowest_point()
+    );
+    let huge_slab = WorldShape::Box {
+        center: Vec3::ZERO,
+        half_extents: Vec3::new(50.0, 0.5, 50.0),
+        rotation: normalize4(quat_from_rotation_z(0.0005)),
+    };
+    assert!(
+        huge_slab.lowest_point().x < -49.0,
+        "100 m slab tilted 0.0005 rad (5 cm drop) must retain corner contact, got {:?}",
+        huge_slab.lowest_point()
+    );
+
+    // Cylinder scale-safety & large-radius near-vertical rim regression (P1 #1: no 1e-7 cliff or sign flip!).
+    let tiny_cyl = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 2.5e-5,
+        radius: 2.5e-5,
+        rotation: normalize4(quat_from_rotation_z(0.5)),
+    };
+    assert!(
+        tiny_cyl.lowest_point().x < -5.0e-6,
+        "tiny tilted cylinder must retain rim lever arm, got {:?}",
+        tiny_cyl.lowest_point()
+    );
+    let wide_cyl = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 0.5,
+        radius: 50.0,
+        rotation: normalize4(quat_from_rotation_z(5.0e-4)),
+    };
+    assert!(
+        wide_cyl.lowest_point().x < -49.0,
+        "wide cylinder tilted 5e-4 rad (5 cm drop) must retain rim lever arm, got {:?}",
+        wide_cyl.lowest_point()
+    );
+    let long_side_cyl = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 50.0,
+        radius: 0.5,
+        rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2 + 5.0e-4)),
+    };
+    assert!(
+        long_side_cyl.lowest_point().x < -49.0,
+        "long sideways cylinder tilted 5e-4 rad (5 cm drop) must retain end-rim lever arm, got {:?}",
+        long_side_cyl.lowest_point()
+    );
+    let giant_cyl_5e8 = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 1.0,
+        radius: 10_000.0,
+        rotation: normalize4(quat_from_rotation_z(5.0e-8)),
+    };
+    assert!(
+        giant_cyl_5e8.lowest_point().x < -9_999.0,
+        "10 km cylinder tilted 5e-8 rad (~0.5 mm drop) must keep exact rim lever arm, got {:?}",
+        giant_cyl_5e8.lowest_point()
+    );
+    assert_eq!(
+        giant_cyl_5e8.lowest_point().y.to_bits(),
+        giant_cyl_5e8.aabb().min.y.to_bits()
+    );
+    let km_cyl_8e8 = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 1.0,
+        radius: 1_000.0,
+        rotation: normalize4(quat_from_rotation_z(8.0e-8)),
+    };
+    assert!(
+        km_cyl_8e8.lowest_point().x < -999.0,
+        "1 km cylinder tilted 8e-8 rad must keep exact rim lever arm, got {:?}",
+        km_cyl_8e8.lowest_point()
+    );
+    // Tiny-angle (5e-9 rad) cancellation-free AABB + lowest_point check.
+    let giant_cyl_5e9 = WorldShape::Cylinder {
+        center: Vec3::ZERO,
+        half_height: 1.0,
+        radius: 10_000.0,
+        rotation: normalize4(quat_from_rotation_z(5.0e-9)),
+    };
+    assert_eq!(
+        giant_cyl_5e9.lowest_point().y.to_bits(),
+        giant_cyl_5e9.aabb().min.y.to_bits()
+    );
+    assert!(
+        giant_cyl_5e9.lowest_point().y < -1.00004,
+        "5e-9 rad tilt on 10 km cylinder must not cancel sin(tilt) to 0, got {:?}",
+        giant_cyl_5e9.lowest_point()
+    );
+    // Non-zero tiny-tilt upright_flat and sideways_flat cylinders stay exactly centered under COM.
+    let upright_tiny_tilt = WorldShape::Cylinder {
+        center: Vec3::new(1.2, 0.12, -0.7),
+        half_height: 0.12,
+        radius: 0.08,
+        rotation: normalize4(quat_from_rotation_z(2.0e-4)),
+    };
+    assert_eq!(upright_tiny_tilt.lowest_point().x, 1.2);
+    assert_eq!(upright_tiny_tilt.lowest_point().z, -0.7);
+    let sideways_tiny_tilt = WorldShape::Cylinder {
+        center: Vec3::new(1.2, 0.08, -0.7),
+        half_height: 0.12,
+        radius: 0.08,
+        rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2 + 2.0e-4)),
+    };
+    assert_eq!(sideways_tiny_tilt.lowest_point().x, 1.2);
+    assert_eq!(sideways_tiny_tilt.lowest_point().z, -0.7);
+
+    // 7. Overhanging slender shapes inside the flat angle tolerance (including large coordinates
+    // and dual-axis / single-axis clamping) must clamp to their edge/rim with exact lever arm.
+    let needle_box = WorldShape::Box {
+        center: Vec3::new(0.0, 10.0, 0.0),
+        half_extents: Vec3::new(0.001, 10.0, 0.001),
+        rotation: normalize4(quat_from_rotation_z(5.0e-4)),
+    };
+    assert!(
+        needle_box.lowest_point().x > 3.0e-3,
+        "overhanging needle box must clamp to edge with outward lever arm, got {:?}",
+        needle_box.lowest_point()
+    );
+    // Large-coordinate local-offset grouping regression: center.x = 10_000.0 preserves accurate
+    // +0.004 m lever arm without pre-cancellation against center.
+    let needle_box_far = WorldShape::Box {
+        center: Vec3::new(10_000.0, 10.0, 0.0),
+        half_extents: Vec3::new(0.001, 10.0, 0.001),
+        rotation: normalize4(quat_from_rotation_z(5.0e-4)),
+    };
+    let far_dx = needle_box_far.lowest_point().x - 10_000.0;
+    assert!(
+        (far_dx - 0.004).abs() < 1.0e-3,
+        "large-coord overhanging needle box lever arm must stay accurate, got dx={far_dx}"
+    );
+    let needle_cyl = WorldShape::Cylinder {
+        center: Vec3::new(0.0, 10.0, 0.0),
+        half_height: 10.0,
+        radius: 0.001,
+        rotation: normalize4(quat_from_rotation_z(5.0e-4)),
+    };
+    assert!(
+        needle_cyl.lowest_point().x > 3.0e-3,
+        "overhanging needle cylinder must clamp to rim with outward lever arm, got {:?}",
+        needle_cyl.lowest_point()
+    );
+    let giant_needle_cyl = WorldShape::Cylinder {
+        center: Vec3::new(0.0, 10_000.0, 0.0),
+        half_height: 10_000.0,
+        radius: 1.0e-4,
+        rotation: normalize4(quat_from_rotation_z(5.0e-8)),
+    };
+    assert!(
+        giant_needle_cyl.lowest_point().x > 3.0e-4,
+        "overhanging 10 km needle cylinder at 5e-8 rad must keep outward lever arm, got {:?}",
+        giant_needle_cyl.lowest_point()
+    );
+    let razor_disk = WorldShape::Cylinder {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        half_height: 1.0e-4,
+        radius: 1.0,
+        rotation: normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2 + 5.0e-4)),
+    };
+    assert!(
+        razor_disk.lowest_point().x > 3.0e-4,
+        "overhanging razor-thin sideways disk must clamp to end rim with outward lever arm, got {:?}",
+        razor_disk.lowest_point()
+    );
+
+    // Dual-axis tiny-tilt Box (`flat_count == 2`): centered when inside face, and single-axis
+    // clamped when overhanging only along X while staying centered along Z.
+    let dual_rot = normalize4(quat_mul(
+        quat_from_rotation_x(3.0e-4),
+        quat_from_rotation_z(4.0e-4),
+    ));
+    let dual_centered = WorldShape::Box {
+        center: Vec3::new(2.0, 0.5, -1.5),
+        half_extents: Vec3::new(0.05, 0.05, 0.05),
+        rotation: dual_rot,
+    };
+    assert_eq!(dual_centered.lowest_point().x, 2.0);
+    assert_eq!(dual_centered.lowest_point().z, -1.5);
+    let dual_single_clamped = WorldShape::Box {
+        center: Vec3::new(0.0, 10.0, 0.0),
+        half_extents: Vec3::new(0.001, 10.0, 0.05),
+        rotation: dual_rot,
+    };
+    let dsc_lp = dual_single_clamped.lowest_point();
+    assert!(
+        dsc_lp.x > 2.0e-3,
+        "single-axis clamped box must retain outward tipping arm on X, got {dsc_lp:?}"
+    );
+    assert!(
+        dsc_lp.z.abs() < 1.0e-4,
+        "single-axis clamped box must stay centered on unclamped Z axis, got {dsc_lp:?}"
+    );
+
+    // 8. Flush-edge 45° rectangular box (`flat_count == 1`): exact 45° around X, 90°-yawed,
+    // plus slight tilt (`5e-4 rad`) along the flush edge axis `au` (both centered and overhanging).
+    let edge_rot = normalize4(quat_from_rotation_x(std::f32::consts::FRAC_PI_4));
+    let edge_box = WorldShape::Box {
+        center: Vec3::new(0.0, 0.14, 0.0),
+        half_extents: Vec3::new(0.2, 0.05, 0.15),
+        rotation: edge_rot,
+    };
+    let edge_lp = edge_box.lowest_point();
+    assert!(
+        edge_lp.x.abs() < 1e-6,
+        "flush edge must have zero X lever arm, got {edge_lp:?}"
+    );
+    assert!(
+        edge_lp.z.abs() > 0.06,
+        "flush edge on asymmetric box must keep real Z tipping lever arm, got {edge_lp:?}"
+    );
+    let edge_floor = collide_shape_floor(edge_box, 0.0).expect("flush edge hits floor");
+    assert!(edge_floor.point.x.abs() < 1e-6 && edge_floor.point.z.abs() > 0.06);
+
+    // 90°-yawed flush-edge box: flush edge now lies along Z, tipping arm along X.
+    let edge_rot_yaw90 = normalize4(quat_mul(
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_2),
+        edge_rot,
+    ));
+    let edge_box_yaw90 = WorldShape::Box {
+        center: Vec3::new(0.0, 0.14, 0.0),
+        half_extents: Vec3::new(0.2, 0.05, 0.15),
+        rotation: edge_rot_yaw90,
+    };
+    let edge_yaw_lp = edge_box_yaw90.lowest_point();
+    assert!(
+        edge_yaw_lp.z.abs() < 1e-6,
+        "90°-yawed flush edge must have zero Z lever arm, got {edge_yaw_lp:?}"
+    );
+    assert!(
+        edge_yaw_lp.x.abs() > 0.06,
+        "90°-yawed flush edge must keep real X tipping lever arm, got {edge_yaw_lp:?}"
+    );
+
+    // `flat_count == 1` with slight 5e-4 rad tilt along the flush axis `au`:
+    // centered when `|raw_u| <= ext[u]`, and clamped with real outward lever arm when overhanging.
+    let edge_slight_rot = normalize4(quat_mul(quat_from_rotation_z(5.0e-4), edge_rot));
+    let edge_slight_centered = WorldShape::Box {
+        center: Vec3::ZERO,
+        half_extents: Vec3::new(0.08, 0.05, 0.15),
+        rotation: edge_slight_rot,
+    };
+    assert!(
+        edge_slight_centered.lowest_point().x.abs() < 1e-6,
+        "slightly tilted flush edge inside extent must cancel X lever arm, got {:?}",
+        edge_slight_centered.lowest_point()
+    );
+    let edge_slight_overhang = WorldShape::Box {
+        center: Vec3::ZERO,
+        half_extents: Vec3::new(0.0005, 5.0, 5.0),
+        rotation: edge_slight_rot,
+    };
+    assert!(
+        edge_slight_overhang.lowest_point().x > 2.5e-3,
+        "overhanging slightly tilted flush edge must clamp with outward X lever arm, got {:?}",
+        edge_slight_overhang.lowest_point()
+    );
+}
+
+#[test]
+fn issue_277_tilted_shapes_keep_real_torque_and_settle_calmly_on_analytic_floor() {
+    use scrim_math::spatial::quat_from_rotation_z;
+
+    // 1. Genuinely tilted boxes (1° and 15°) retain corner lever arms and receive real
+    // restoring gravity torque (negative omega.z for positive tilt around +Z).
+    // Sample at 240 Hz (1 tick = 4.17 ms) so the 1° thin box (|alpha_z| ≈ 170 rad/s^2)
+    // is measured strictly before slamming past level (~14 ms) onto its opposite corner.
+    let he = Vec3::new(0.17, 0.025, 0.04);
+    for tilt_deg in [1.0_f32, 15.0_f32] {
+        let tilt = tilt_deg.to_radians();
+        let rot = normalize4(quat_from_rotation_z(tilt));
+        let start_y = he.x * dmath::sin(tilt) + he.y * dmath::cos(tilt);
+        let mut sim = build_angular_sim(
+            280,
+            240,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(0.0, start_y, 0.0),
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e, Collider::cuboid(he.x, he.y, he.z));
+        sim.world
+            .insert(e, RigidBody::dynamic(0.4).with_restitution(0.0));
+        sim.world.insert(e, AngularBody::solid_box(0.4, he));
+
+        sim.step().expect("initial tilted tick");
+        let w = ang_of(&sim, e).angular_velocity;
+        assert!(
+            w.z < -0.1,
+            "tilt={tilt_deg}° box must receive real restoring torque (omega.z < -0.1), got {w:?}"
+        );
+        assert!(
+            w.x.abs() < 1e-5 && w.y.abs() < 1e-5,
+            "tilt={tilt_deg}° box should have zero off-axis spurious wobble, got {w:?}"
+        );
+    }
+
+    // 2. Genuinely tilted cylinder (15°) retains rim lever arm and develops real restoring torque.
+    {
+        let r = 0.08_f32;
+        let hh = 0.02_f32;
+        let tilt = 15.0_f32.to_radians();
+        let rot = normalize4(quat_from_rotation_z(tilt));
+        let start_y = hh * dmath::cos(tilt) + r * dmath::sin(tilt);
+        let mut sim = build_angular_sim(
+            281,
+            60,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(0.0, start_y, 0.0),
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e, Collider::cylinder(r, hh));
+        sim.world
+            .insert(e, RigidBody::dynamic(0.4).with_restitution(0.0));
+        sim.world
+            .insert(e, AngularBody::solid_cylinder_y(0.4, r, hh));
+
+        sim.steps(3).expect("tilted cylinder ticks");
+        let w = ang_of(&sim, e).angular_velocity;
+        assert!(
+            w.z < -0.1,
+            "15°-tilted cylinder must receive real restoring torque (omega.z < -0.1), got {w:?}"
+        );
+    }
+
+    // 3. Dropped level boxes (0° and 90°-rolled), horizontal capsule, and upright/sideways
+    // cylinders all land and rest on the analytic floor with exact zero spin.
+    for (label, rot) in [
+        ("drop_box_0", Quat::IDENTITY),
+        (
+            "drop_box_roll_90",
+            normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2)),
+        ),
+    ] {
+        let mut sim = build_angular_sim(
+            282,
+            60,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(0.0, 0.35, 0.0),
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e, Collider::cuboid(he.x, he.y, he.z));
+        sim.world.insert(
+            e,
+            RigidBody::dynamic(0.4)
+                .with_restitution(0.2)
+                .with_friction(0.6),
+        );
+        sim.world.insert(e, AngularBody::solid_box(0.4, he));
+
+        sim.steps(180).expect("drop and settle box 3 seconds");
+        assert_eq!(
+            ang_of(&sim, e).angular_velocity,
+            Vec3::ZERO,
+            "{label}: level dropped box must acquire zero spin upon impact and rest"
+        );
+    }
+    {
+        let mut sim = build_angular_sim(
+            284,
+            60,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: Some(0.0),
+                ..PhysicsConfig::default()
+            },
+        );
+        let roll_90 = normalize4(quat_from_rotation_z(std::f32::consts::FRAC_PI_2));
+        let cap = sim.world.spawn();
+        sim.world.insert(
+            cap,
+            Transform {
+                translation: Vec3::new(-1.5, 0.35, 0.0),
+                rotation: roll_90,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(cap, Collider::capsule(0.05, 0.2));
+        sim.world
+            .insert(cap, RigidBody::dynamic(0.5).with_restitution(0.2));
+        sim.world
+            .insert(cap, AngularBody::solid_cylinder_y(0.5, 0.05, 0.2));
+
+        let cyl_up = sim.world.spawn();
+        sim.world.insert(
+            cyl_up,
+            Transform {
+                translation: Vec3::new(0.0, 0.35, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(cyl_up, Collider::cylinder(0.08, 0.12));
+        sim.world
+            .insert(cyl_up, RigidBody::dynamic(0.5).with_restitution(0.2));
+        sim.world
+            .insert(cyl_up, AngularBody::solid_cylinder_y(0.5, 0.08, 0.12));
+
+        let cyl_side = sim.world.spawn();
+        sim.world.insert(
+            cyl_side,
+            Transform {
+                translation: Vec3::new(1.5, 0.35, 0.0),
+                rotation: roll_90,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(cyl_side, Collider::cylinder(0.08, 0.12));
+        sim.world
+            .insert(cyl_side, RigidBody::dynamic(0.5).with_restitution(0.2));
+        sim.world
+            .insert(cyl_side, AngularBody::solid_cylinder_y(0.5, 0.08, 0.12));
+
+        sim.steps(180)
+            .expect("drop and settle capsule & cylinders 3 seconds");
+        assert_eq!(ang_of(&sim, cap).angular_velocity, Vec3::ZERO);
+        assert_eq!(ang_of(&sim, cyl_up).angular_velocity, Vec3::ZERO);
+        assert_eq!(ang_of(&sim, cyl_side).angular_velocity, Vec3::ZERO);
+    }
+
+    // 4. Dropped 10°-tilted box levels out onto the analytic floor at least as calmly as on a
+    // wide static cuboid (no regression against box-vs-box face contact).
+    let mut plane_peak = 0.0_f32;
+    let mut cuboid_peak = 0.0_f32;
+    for plane in [false, true] {
+        let tilt = 10.0_f32.to_radians();
+        let rot = normalize4(quat_from_rotation_z(tilt));
+        let mut sim = build_angular_sim(
+            283,
+            60,
+            PhysicsConfig {
+                substeps: 4,
+                floor_y: if plane { Some(0.0) } else { None },
+                ..PhysicsConfig::default()
+            },
+        );
+        if !plane {
+            let g = sim.world.spawn();
+            sim.world
+                .insert(g, Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)));
+            sim.world.insert(g, Collider::cuboid(5.0, 0.5, 5.0));
+            sim.world.insert(g, RigidBody::static_body());
+        }
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform {
+                translation: Vec3::new(0.0, 0.15, 0.0),
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e, Collider::cuboid(he.x, he.y, he.z));
+        sim.world.insert(
+            e,
+            RigidBody::dynamic(0.4)
+                .with_restitution(0.0)
+                .with_friction(0.6)
+                .with_damping(0.2),
+        );
+        sim.world
+            .insert(e, AngularBody::solid_box(0.4, he).with_angular_damping(2.0));
+
+        sim.steps(240).expect("settle 4 seconds");
+        let mut peak_spin = 0.0_f32;
+        for _ in 0..60 {
+            sim.step().expect("post-settle tick");
+            peak_spin = dmath::max(peak_spin, ang_of(&sim, e).angular_velocity.length());
+        }
+        let final_rot = tf_of(&sim, e).rotation;
+        assert!(
+            final_rot.z.abs() < 0.01,
+            "plane={plane}: dropped 10° box should level out, got rot={final_rot:?}"
+        );
+        if plane {
+            plane_peak = peak_spin;
+        } else {
+            cuboid_peak = peak_spin;
+        }
+    }
+    assert!(
+        plane_peak <= cuboid_peak + 0.05,
+        "analytic floor post-settle spin ({plane_peak}) should not exceed static cuboid ({cuboid_peak})"
+    );
+}
