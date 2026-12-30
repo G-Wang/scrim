@@ -8,6 +8,10 @@ use crate::pipeline::{
     OverlapConfig, OverlappedFrameMetrics, OverlappedRenderPipeline, OverlappedTarget,
     SnapshotOverlayContext,
 };
+use crate::pointer_capture::{CursorHost, PointerInputController};
+pub use crate::pointer_capture::{
+    PointerCapture, PointerCaptureError, PointerCaptureMode, PointerCaptureStatus, PointerGrabMode,
+};
 use crate::scene_scale::{
     SceneBlitter, resolve_scene_size, validate_blit_target, validate_scene_scale,
 };
@@ -24,7 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -729,12 +735,163 @@ struct DesktopApp<F, O, T> {
     overlay: O,
     on_tick: T,
     renderer_init: Option<RendererInitFn>,
+    pointer: PointerInputController,
     gpu: Option<GpuState>,
     last_frame: Instant,
-    last_cursor: Option<(f64, f64)>,
     retry_at: Option<Instant>,
     resumed_from_hidden: bool,
+    window_occluded: bool,
     error: Option<Error>,
+}
+
+impl<F, O, T> Drop for DesktopApp<F, O, T> {
+    fn drop(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            self.pointer.release_on_exit(gpu.window.as_ref());
+        }
+    }
+}
+
+macro_rules! impl_runner_ptr {
+    () => {
+        fn sync_pointer(&mut self) {
+            if let Some(gpu) = &self.gpu {
+                self.pointer.sync(gpu.window.as_ref(), self.session.sim());
+            }
+        }
+        fn reset_clock(&mut self) {
+            self.last_frame = Instant::now();
+            self.retry_at = None;
+            self.session.clock_mut().reset_accumulator();
+            self.resumed_from_hidden = true;
+        }
+        fn apply_redraw(&mut self, el: &ActiveEventLoop, res: Result<bool, Error>, reset: bool) {
+            match res {
+                Ok(true) => {
+                    if reset {
+                        self.reset_clock();
+                    }
+                    if let Some(gpu) = &self.gpu {
+                        gpu.window.request_redraw();
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => self.fail(el, err),
+            }
+        }
+        fn finish_resume(&mut self, el: &ActiveEventLoop, focus: bool, sz: PhysicalSize<u32>) {
+            self.last_frame = Instant::now();
+            self.retry_at = None;
+            self.resumed_from_hidden = false;
+            self.window_occluded = self.session.occluded();
+            if self.session.clock().accumulator_s() > 0.0 {
+                self.session.clock_mut().reset_accumulator();
+            }
+            let min = sz.width == 0 || sz.height == 0;
+            if let Some(gpu) = &self.gpu
+                && let Err(err) = init_pointer_on_resume(
+                    &mut self.pointer,
+                    &mut self.session,
+                    focus,
+                    min,
+                    gpu.window.as_ref(),
+                )
+            {
+                return self.fail(el, err);
+            }
+            if self.session.should_render()
+                && let Some(gpu) = &self.gpu
+            {
+                gpu.window.request_redraw();
+            }
+        }
+        fn on_focused(&mut self, el: &ActiveEventLoop, foc: bool) {
+            if !foc {
+                self.pointer.reset_baseline();
+            }
+            if let Err(e) = self.session.handle_event(PlatformEvent::Focused(foc)) {
+                return self.fail(el, e);
+            }
+            if let Some(gpu) = &self.gpu {
+                let r = if foc {
+                    maybe_clear_swapchain_occlusion(
+                        &self.pointer,
+                        self.window_occluded,
+                        &mut self.session,
+                    )
+                } else {
+                    Ok(false)
+                };
+                if r.is_ok() {
+                    self.pointer
+                        .on_focus_changed(foc, gpu.window.as_ref(), self.session.sim());
+                }
+                self.apply_redraw(el, r, true);
+            } else {
+                self.pointer.set_focused_without_host(foc);
+            }
+        }
+        fn on_occluded(&mut self, el: &ActiveEventLoop, occ: bool, was_occ: bool) {
+            if let Err(e) = self.session.handle_event(PlatformEvent::Occluded(occ)) {
+                return self.fail(el, e);
+            }
+            if was_occ && !occ && self.gpu.is_some() {
+                self.reset_clock();
+                if self.session.should_render()
+                    && let Some(gpu) = &self.gpu
+                {
+                    gpu.window.request_redraw();
+                }
+            }
+            if let Some(gpu) = &self.gpu {
+                self.pointer
+                    .on_occluded_changed(occ, gpu.window.as_ref(), self.session.sim());
+            }
+        }
+        fn finish_present(&mut self, el: &ActiveEventLoop, outcome: Result<PresentOutcome, Error>) {
+            let k = match outcome {
+                Ok(k) => k,
+                Err(e) => return self.fail(el, e),
+            };
+            if k == PresentOutcome::TimedOut {
+                self.retry_at = Some(Instant::now() + TIMEOUT_BACKOFF);
+            }
+            let Some(gpu) = &self.gpu else { return };
+            let h = gpu.window.as_ref();
+            let res = match k {
+                PresentOutcome::Presented => {
+                    self.pointer.on_frame_presented(h, self.session.sim());
+                    Ok(true)
+                }
+                PresentOutcome::Skipped | PresentOutcome::TimedOut => {
+                    self.sync_pointer();
+                    Ok(k != PresentOutcome::TimedOut)
+                }
+                PresentOutcome::Occluded => {
+                    on_swapchain_occluded(&mut self.pointer, &mut self.session, h).map(|()| false)
+                }
+            };
+            let ok =
+                res.map(|go| go && self.session.should_render() && !self.session.close_requested());
+            self.apply_redraw(el, ok, false);
+        }
+    };
+}
+
+macro_rules! impl_device_motion {
+    () => {
+        fn device_event(&mut self, el: &ActiveEventLoop, _: DeviceId, ev: DeviceEvent) {
+            if self.error.is_some() || self.session.close_requested() {
+                return;
+            }
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = ev
+                && let Some(e) = self.pointer.on_device_mouse_motion(dx, dy)
+                && let Err(err) = self.session.handle_event(e)
+            {
+                self.fail(el, err);
+            }
+        }
+    };
 }
 
 impl<F, O, T> DesktopApp<F, O, T>
@@ -744,17 +901,69 @@ where
     T: FnMut(&Sim) + 'static,
 {
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: Error) {
+        if let Some(gpu) = &self.gpu {
+            self.pointer.release_on_exit(gpu.window.as_ref());
+        }
         if self.error.is_none() {
             self.error = Some(err);
         }
         event_loop.exit();
     }
-
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, event: PlatformEvent) {
         if let Err(err) = self.session.handle_event(event) {
             self.fail(event_loop, err);
         }
     }
+    impl_runner_ptr!();
+}
+
+fn init_pointer_on_resume<H: CursorHost + ?Sized>(
+    ptr: &mut PointerInputController,
+    s: &mut LiveSession,
+    focus: bool,
+    min: bool,
+    host: &H,
+) -> Result<(), Error> {
+    if ptr.has_capture() && s.focused() != focus {
+        s.handle_event(PlatformEvent::Focused(focus))?;
+    }
+    ptr.init_from_window(focus, s.occluded(), min, host, s.sim());
+    Ok(())
+}
+
+fn on_swapchain_occluded<H: CursorHost + ?Sized>(
+    ptr: &mut PointerInputController,
+    s: &mut LiveSession,
+    h: &H,
+) -> Result<(), Error> {
+    s.handle_event(PlatformEvent::Occluded(true))?;
+    ptr.on_swapchain_occluded(h, s.sim());
+    Ok(())
+}
+
+fn maybe_clear_swapchain_occlusion(
+    ptr: &PointerInputController,
+    win_occ: bool,
+    s: &mut LiveSession,
+) -> Result<bool, Error> {
+    if !ptr.is_swapchain_occluded() || win_occ {
+        return Ok(false);
+    }
+    s.handle_event(PlatformEvent::Occluded(false))?;
+    Ok(s.should_render())
+}
+
+fn handle_resize_pointer<H: CursorHost + ?Sized>(
+    ptr: &mut PointerInputController,
+    s: &mut LiveSession,
+    win_occ: bool,
+    min: bool,
+    was_ok: bool,
+    h: &H,
+) -> Result<bool, Error> {
+    let cleared = !min && maybe_clear_swapchain_occlusion(ptr, win_occ, s)?;
+    ptr.on_surface_resized(min, h, s.sim());
+    Ok((!was_ok && s.should_render()) || cleared)
 }
 
 impl<F, O, T> ApplicationHandler for DesktopApp<F, O, T>
@@ -784,6 +993,8 @@ where
                     return;
                 }
                 let sz = gpu.window.inner_size();
+                let has_focus = gpu.window.has_focus();
+                self.gpu = Some(gpu);
                 // Keep unclamped physical window size in LiveSession so `CursorMoved`
                 // physical coordinates normalize cleanly to [0, 1] on 5K+ HiDPI displays,
                 // while GpuState independently clamps the swapchain to MAX_SURFACE_DIMENSION.
@@ -794,20 +1005,15 @@ where
                         height: sz.height,
                     },
                 );
-                self.last_frame = Instant::now();
-                self.retry_at = None;
-                self.resumed_from_hidden = false;
-                if self.session.clock().accumulator_s() > 0.0 {
-                    self.session.clock_mut().reset_accumulator();
+                if self.error.is_none() {
+                    self.finish_resume(event_loop, has_focus, sz);
                 }
-                if self.session.should_render() {
-                    gpu.window.request_redraw();
-                }
-                self.gpu = Some(gpu);
             }
             Err(err) => self.fail(event_loop, err),
         }
     }
+
+    impl_device_motion!();
 
     fn window_event(
         &mut self,
@@ -815,17 +1021,20 @@ where
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.session.close_requested() {
             event_loop.exit();
             return;
         }
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(gpu) = &self.gpu {
+                    self.pointer.release_on_exit(gpu.window.as_ref());
+                }
                 self.dispatch(event_loop, PlatformEvent::CloseRequested);
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                let was_renderable = self.session.should_render();
+                let was_ok = self.session.should_render();
                 // Retain unclamped physical window size for cursor normalization.
                 self.dispatch(
                     event_loop,
@@ -834,41 +1043,33 @@ where
                         height: size.height,
                     },
                 );
-                if let Some(gpu) = &mut self.gpu {
+                if self.error.is_some() {
+                    return;
+                }
+                let redraw = if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
-                    if !was_renderable && self.session.should_render() {
-                        self.last_frame = Instant::now();
-                        self.retry_at = None;
-                        self.session.clock_mut().reset_accumulator();
-                        self.resumed_from_hidden = true;
-                        gpu.window.request_redraw();
-                    }
-                }
+                    let min = size.width == 0 || size.height == 0;
+                    handle_resize_pointer(
+                        &mut self.pointer,
+                        &mut self.session,
+                        self.window_occluded,
+                        min,
+                        was_ok,
+                        gpu.window.as_ref(),
+                    )
+                } else {
+                    Ok(false)
+                };
+                self.apply_redraw(event_loop, redraw, true);
             }
-            WindowEvent::Focused(focused) => {
-                if !focused {
-                    self.last_cursor = None;
-                }
-                self.dispatch(event_loop, PlatformEvent::Focused(focused));
-            }
+            WindowEvent::Focused(focused) => self.on_focused(event_loop, focused),
             WindowEvent::CursorLeft { .. } => {
-                self.last_cursor = None;
+                self.pointer.reset_baseline();
             }
             WindowEvent::Occluded(occluded) => {
                 let was_occluded = self.session.occluded();
-                self.dispatch(event_loop, PlatformEvent::Occluded(occluded));
-                if was_occluded
-                    && !occluded
-                    && let Some(gpu) = &self.gpu
-                {
-                    self.last_frame = Instant::now();
-                    self.retry_at = None;
-                    self.session.clock_mut().reset_accumulator();
-                    self.resumed_from_hidden = true;
-                    if self.session.should_render() {
-                        gpu.window.request_redraw();
-                    }
-                }
+                self.window_occluded = occluded;
+                self.on_occluded(event_loop, occluded, was_occluded);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.repeat {
@@ -882,6 +1083,9 @@ where
                             down: event.state == ElementState::Pressed,
                         },
                     );
+                    if self.error.is_none() {
+                        self.sync_pointer();
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -893,26 +1097,14 @@ where
                             down: state == ElementState::Pressed,
                         },
                     );
+                    if self.error.is_none() {
+                        self.sync_pointer();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if !position.x.is_finite() || !position.y.is_finite() {
-                    return;
-                }
-                let (dx, dy) = match self.last_cursor {
-                    Some((px, py)) => ((position.x - px) as f32, (position.y - py) as f32),
-                    None => (0.0, 0.0),
-                };
-                self.last_cursor = Some((position.x, position.y));
-                let pos = (position.x as f32, position.y as f32);
-                if pos.0.is_finite() && pos.1.is_finite() && dx.is_finite() && dy.is_finite() {
-                    self.dispatch(
-                        event_loop,
-                        PlatformEvent::MouseMove {
-                            pos,
-                            delta: (dx, dy),
-                        },
-                    );
+                if let Some(ev) = self.pointer.on_cursor_moved(position.x, position.y) {
+                    self.dispatch(event_loop, ev);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -934,7 +1126,10 @@ where
                     &mut self.extract,
                 ) {
                     Ok(Some(frame)) => frame,
-                    Ok(None) => return,
+                    Ok(None) => {
+                        self.sync_pointer();
+                        return;
+                    }
                     Err(err) => {
                         self.fail(event_loop, err);
                         return;
@@ -945,23 +1140,7 @@ where
                     Some(gpu) => gpu.present_frame(&frame, sim, &mut self.overlay),
                     None => return,
                 };
-                match outcome {
-                    Ok(PresentOutcome::Presented | PresentOutcome::Skipped) => {
-                        if self.session.should_render()
-                            && !self.session.close_requested()
-                            && let Some(gpu) = &self.gpu
-                        {
-                            gpu.window.request_redraw();
-                        }
-                    }
-                    Ok(PresentOutcome::TimedOut) => {
-                        self.retry_at = Some(Instant::now() + TIMEOUT_BACKOFF);
-                    }
-                    Ok(PresentOutcome::Occluded) => {
-                        self.dispatch(event_loop, PlatformEvent::Occluded(true));
-                    }
-                    Err(err) => self.fail(event_loop, err),
-                }
+                self.finish_present(event_loop, outcome);
             }
             _ => {}
         }
@@ -1011,6 +1190,7 @@ fn run_desktop_inner<F, O, T>(
     overlay: O,
     on_tick: T,
     renderer_init: Option<RendererInitFn>,
+    pointer_capture: Option<PointerCapture>,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&ExtractContext<'_>) -> Result<Frame, Error> + 'static,
@@ -1030,18 +1210,19 @@ where
         overlay,
         on_tick,
         renderer_init,
+        pointer: PointerInputController::new(pointer_capture),
         gpu: None,
         last_frame: Instant::now(),
-        last_cursor: None,
         retry_at: None,
         resumed_from_hidden: false,
+        window_occluded: false,
         error: None,
     };
     event_loop
         .run_app(&mut app)
         .map_err(|e| render_err(format!("desktop event loop failed: {e}")))?;
 
-    if let Some(err) = app.error {
+    if let Some(err) = app.error.take() {
         return Err(err);
     }
     Ok(app.session.record())
@@ -1051,13 +1232,14 @@ where
 /// context-aware presentation extraction ([`Self::with_context`]), post-tonemap
 /// presentation overlays ([`Self::with_overlay`]), read-only post-tick
 /// observers ([`Self::with_tick_observer`]), one-shot renderer initialization
-/// ([`Self::with_renderer_init`]), and lower-resolution 3D rendering
-/// ([`Self::with_scene_scale`]).
+/// ([`Self::with_renderer_init`]), lower-resolution 3D rendering
+/// ([`Self::with_scene_scale`]), and runtime-switchable relative pointer capture
+/// ([`Self::with_pointer_capture`]).
 ///
 /// Use [`DesktopRunner`] when combining hooks (such as sub-tick pose interpolation,
-/// HUD overlay blitting, `SurfaceShader` pre-warming, and per-tick audio/telemetry/
-/// haptics observation) without duplicating the window event loop or adding audio/UI
-/// crate dependencies to `scrim-platform`.
+/// HUD overlay blitting, `SurfaceShader` pre-warming, relative mouse-look capture,
+/// and per-tick audio/telemetry/haptics observation) without duplicating the window
+/// event loop or adding audio/UI crate dependencies to `scrim-platform`.
 #[must_use = "call `.run()` to launch the desktop window"]
 pub struct DesktopRunner<
     F = BoxedContextExtractor,
@@ -1072,6 +1254,7 @@ pub struct DesktopRunner<
     overlay: O,
     on_tick: T,
     renderer_init: Option<RendererInitFn>,
+    pointer_capture: Option<PointerCapture>,
 }
 
 impl DesktopRunner {
@@ -1090,6 +1273,7 @@ impl DesktopRunner {
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
             renderer_init: None,
+            pointer_capture: None,
         }
     }
 }
@@ -1115,6 +1299,7 @@ where
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
             renderer_init: None,
+            pointer_capture: None,
         }
     }
 }
@@ -1143,6 +1328,7 @@ where
             overlay,
             on_tick: self.on_tick,
             renderer_init: self.renderer_init,
+            pointer_capture: self.pointer_capture,
         }
     }
 
@@ -1173,6 +1359,7 @@ where
             overlay: self.overlay,
             on_tick,
             renderer_init: self.renderer_init,
+            pointer_capture: self.pointer_capture,
         }
     }
 
@@ -1238,6 +1425,20 @@ where
         self
     }
 
+    /// Attaches (or replaces) an opt-in, runtime-switchable relative pointer
+    /// capture policy ([`PointerCapture`]).
+    ///
+    /// Attempts `Locked -> Confined -> None` grab fallback when focused,
+    /// unoccluded, and non-minimized; routes `DeviceEvent::MouseMotion` as the
+    /// sole source of [`PlatformEvent::MouseMove`] deltas while captured; resets
+    /// the absolute cursor baseline across transitions; and releases grab and
+    /// restores cursor visibility automatically on mode switch, focus loss,
+    /// occlusion, `0×0` minimize, window close, and `Drop`.
+    pub fn with_pointer_capture(mut self, capture: PointerCapture) -> Self {
+        self.pointer_capture = Some(capture);
+        self
+    }
+
     /// Launches the interactive desktop window and returns the session's lossless
     /// [`InputRecord`] when the user closes the window.
     pub fn run(self) -> Result<InputRecord, Error> {
@@ -1250,6 +1451,7 @@ where
             self.overlay,
             self.on_tick,
             self.renderer_init,
+            self.pointer_capture,
         )
     }
 }
@@ -1853,12 +2055,21 @@ struct OverlappedDesktopApp<F, O, T, M, H: Send + 'static> {
     on_tick: T,
     on_metrics: M,
     renderer_init: Option<RendererInitFn>,
+    pointer: PointerInputController,
     gpu: Option<OverlappedGpuState<H>>,
     last_frame: Instant,
-    last_cursor: Option<(f64, f64)>,
     retry_at: Option<Instant>,
     resumed_from_hidden: bool,
+    window_occluded: bool,
     error: Option<Error>,
+}
+
+impl<F, O, T, M, H: Send + 'static> Drop for OverlappedDesktopApp<F, O, T, M, H> {
+    fn drop(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            self.pointer.release_on_exit(gpu.window.as_ref());
+        }
+    }
 }
 
 impl<F, O, T, M, H> OverlappedDesktopApp<F, O, T, M, H>
@@ -1870,6 +2081,9 @@ where
     H: Send + 'static,
 {
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: Error) {
+        if let Some(gpu) = &self.gpu {
+            self.pointer.release_on_exit(gpu.window.as_ref());
+        }
         if let Some(gpu) = &mut self.gpu {
             let _ = gpu.drain_before_surface_change();
         }
@@ -1884,6 +2098,8 @@ where
             self.fail(event_loop, err);
         }
     }
+
+    impl_runner_ptr!();
 }
 
 impl<F, O, T, M, H> ApplicationHandler for OverlappedDesktopApp<F, O, T, M, H>
@@ -1922,6 +2138,8 @@ where
         ) {
             Ok(gpu) => {
                 let sz = gpu.window.inner_size();
+                let has_focus = gpu.window.has_focus();
+                self.gpu = Some(gpu);
                 self.dispatch_event(
                     event_loop,
                     PlatformEvent::Resized {
@@ -1929,20 +2147,15 @@ where
                         height: sz.height,
                     },
                 );
-                self.last_frame = Instant::now();
-                self.retry_at = None;
-                self.resumed_from_hidden = false;
-                if self.session.clock().accumulator_s() > 0.0 {
-                    self.session.clock_mut().reset_accumulator();
+                if self.error.is_none() {
+                    self.finish_resume(event_loop, has_focus, sz);
                 }
-                if self.session.should_render() {
-                    gpu.window.request_redraw();
-                }
-                self.gpu = Some(gpu);
             }
             Err(err) => self.fail(event_loop, err),
         }
     }
+
+    impl_device_motion!();
 
     fn window_event(
         &mut self,
@@ -1950,12 +2163,15 @@ where
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.session.close_requested() {
             event_loop.exit();
             return;
         }
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(gpu) = &self.gpu {
+                    self.pointer.release_on_exit(gpu.window.as_ref());
+                }
                 if let Some(gpu) = &mut self.gpu
                     && let Err(err) = gpu.drain_before_surface_change()
                 {
@@ -1965,7 +2181,7 @@ where
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                let was_renderable = self.session.should_render();
+                let was_ok = self.session.should_render();
                 self.dispatch_event(
                     event_loop,
                     PlatformEvent::Resized {
@@ -1976,7 +2192,7 @@ where
                 if self.error.is_some() {
                     return;
                 }
-                if let Some(gpu) = &mut self.gpu {
+                let (resized, redraw) = if let Some(gpu) = &mut self.gpu {
                     let resized = match gpu.resize(size.width, size.height) {
                         Ok(resized) => resized,
                         Err(err) => {
@@ -1984,28 +2200,32 @@ where
                             return;
                         }
                     };
-                    if !was_renderable && self.session.should_render() {
-                        self.last_frame = Instant::now();
-                        self.retry_at = None;
-                        self.session.clock_mut().reset_accumulator();
-                        self.resumed_from_hidden = true;
-                        gpu.window.request_redraw();
-                    } else if resized && self.retry_at.is_none() && self.session.should_render() {
-                        gpu.window.request_redraw();
-                    }
-                }
+                    let min = size.width == 0 || size.height == 0;
+                    let r = handle_resize_pointer(
+                        &mut self.pointer,
+                        &mut self.session,
+                        self.window_occluded,
+                        min,
+                        was_ok,
+                        gpu.window.as_ref(),
+                    );
+                    (resized, r)
+                } else {
+                    (false, Ok(false))
+                };
+                let reset = matches!(redraw, Ok(true));
+                let r = redraw.map(|ok| {
+                    ok || (resized && self.retry_at.is_none() && self.session.should_render())
+                });
+                self.apply_redraw(event_loop, r, reset);
             }
-            WindowEvent::Focused(focused) => {
-                if !focused {
-                    self.last_cursor = None;
-                }
-                self.dispatch_event(event_loop, PlatformEvent::Focused(focused));
-            }
+            WindowEvent::Focused(focused) => self.on_focused(event_loop, focused),
             WindowEvent::CursorLeft { .. } => {
-                self.last_cursor = None;
+                self.pointer.reset_baseline();
             }
             WindowEvent::Occluded(occluded) => {
                 let was_occluded = self.session.occluded();
+                self.window_occluded = occluded;
                 if occluded
                     && let Some(gpu) = &mut self.gpu
                     && let Err(err) = gpu.drain_before_surface_change()
@@ -2013,19 +2233,7 @@ where
                     self.fail(event_loop, err);
                     return;
                 }
-                self.dispatch_event(event_loop, PlatformEvent::Occluded(occluded));
-                if was_occluded
-                    && !occluded
-                    && let Some(gpu) = &self.gpu
-                {
-                    self.last_frame = Instant::now();
-                    self.retry_at = None;
-                    self.session.clock_mut().reset_accumulator();
-                    self.resumed_from_hidden = true;
-                    if self.session.should_render() {
-                        gpu.window.request_redraw();
-                    }
-                }
+                self.on_occluded(event_loop, occluded, was_occluded);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.repeat {
@@ -2039,6 +2247,9 @@ where
                             down: event.state == ElementState::Pressed,
                         },
                     );
+                    if self.error.is_none() {
+                        self.sync_pointer();
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -2050,26 +2261,14 @@ where
                             down: state == ElementState::Pressed,
                         },
                     );
+                    if self.error.is_none() {
+                        self.sync_pointer();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if !position.x.is_finite() || !position.y.is_finite() {
-                    return;
-                }
-                let (dx, dy) = match self.last_cursor {
-                    Some((px, py)) => ((position.x - px) as f32, (position.y - py) as f32),
-                    None => (0.0, 0.0),
-                };
-                self.last_cursor = Some((position.x, position.y));
-                let pos = (position.x as f32, position.y as f32);
-                if pos.0.is_finite() && pos.1.is_finite() && dx.is_finite() && dy.is_finite() {
-                    self.dispatch_event(
-                        event_loop,
-                        PlatformEvent::MouseMove {
-                            pos,
-                            delta: (dx, dy),
-                        },
-                    );
+                if let Some(ev) = self.pointer.on_cursor_moved(position.x, position.y) {
+                    self.dispatch_event(event_loop, ev);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -2097,29 +2296,14 @@ where
                     }
                     None => return,
                 };
-                match outcome {
-                    Ok(PresentOutcome::Presented | PresentOutcome::Skipped) => {
-                        if self.session.should_render()
-                            && !self.session.close_requested()
-                            && let Some(gpu) = &self.gpu
-                        {
-                            gpu.window.request_redraw();
-                        }
-                    }
-                    Ok(PresentOutcome::TimedOut) => {
-                        self.retry_at = Some(Instant::now() + TIMEOUT_BACKOFF);
-                    }
-                    Ok(PresentOutcome::Occluded) => {
-                        if let Some(gpu) = &mut self.gpu
-                            && let Err(err) = gpu.drain_before_surface_change()
-                        {
-                            self.fail(event_loop, err);
-                            return;
-                        }
-                        self.dispatch_event(event_loop, PlatformEvent::Occluded(true));
-                    }
-                    Err(err) => self.fail(event_loop, err),
+                if matches!(outcome, Ok(PresentOutcome::Occluded))
+                    && let Some(gpu) = &mut self.gpu
+                    && let Err(err) = gpu.drain_before_surface_change()
+                {
+                    self.fail(event_loop, err);
+                    return;
                 }
+                self.finish_present(event_loop, outcome);
             }
             _ => {}
         }
@@ -2169,6 +2353,7 @@ fn run_overlapped_desktop_inner<F, O, T, M, H>(
     on_tick: T,
     on_metrics: M,
     renderer_init: Option<RendererInitFn>,
+    pointer_capture: Option<PointerCapture>,
 ) -> Result<InputRecord, Error>
 where
     F: FnMut(&ExtractContext<'_>, &mut Frame) -> Result<H, Error> + 'static,
@@ -2193,18 +2378,19 @@ where
         on_tick,
         on_metrics,
         renderer_init,
+        pointer: PointerInputController::new(pointer_capture),
         gpu: None,
         last_frame: Instant::now(),
-        last_cursor: None,
         retry_at: None,
         resumed_from_hidden: false,
+        window_occluded: false,
         error: None,
     };
     event_loop
         .run_app(&mut app)
         .map_err(|e| render_err(format!("desktop event loop failed: {e}")))?;
 
-    if let Some(err) = app.error {
+    if let Some(err) = app.error.take() {
         return Err(err);
     }
     Ok(app.session.record())
@@ -2249,6 +2435,7 @@ pub struct OverlappedDesktopRunner<
     on_tick: T,
     on_metrics: M,
     renderer_init: Option<RendererInitFn>,
+    pointer_capture: Option<PointerCapture>,
     _marker: std::marker::PhantomData<fn() -> H>,
 }
 
@@ -2278,6 +2465,7 @@ where
             on_tick: noop_tick_observer,
             on_metrics: noop_metrics_observer,
             renderer_init: None,
+            pointer_capture: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -2309,6 +2497,7 @@ where
             on_tick: self.on_tick,
             on_metrics: self.on_metrics,
             renderer_init: self.renderer_init,
+            pointer_capture: self.pointer_capture,
             _marker: self._marker,
         }
     }
@@ -2331,6 +2520,7 @@ where
             on_tick,
             on_metrics: self.on_metrics,
             renderer_init: self.renderer_init,
+            pointer_capture: self.pointer_capture,
             _marker: self._marker,
         }
     }
@@ -2356,6 +2546,7 @@ where
             on_tick: self.on_tick,
             on_metrics,
             renderer_init: self.renderer_init,
+            pointer_capture: self.pointer_capture,
             _marker: self._marker,
         }
     }
@@ -2403,6 +2594,15 @@ where
         self
     }
 
+    /// Attaches (or replaces) an opt-in, runtime-switchable relative pointer
+    /// capture policy ([`PointerCapture`]), sharing the exact contract documented
+    /// on [`DesktopRunner::with_pointer_capture`] and keeping cursor grab/release
+    /// strictly on the main thread alongside `Window` and `LiveSession`.
+    pub fn with_pointer_capture(mut self, capture: PointerCapture) -> Self {
+        self.pointer_capture = Some(capture);
+        self
+    }
+
     /// Launches the interactive overlapped desktop window and returns the
     /// session's lossless [`InputRecord`] when the user closes the window.
     pub fn run(self) -> Result<InputRecord, Error> {
@@ -2417,6 +2617,7 @@ where
             self.on_tick,
             self.on_metrics,
             self.renderer_init,
+            self.pointer_capture,
         )
     }
 }
@@ -5173,5 +5374,197 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             assert_eq!(bl.target_size(), None);
         }
         assert!(sim.hash().unwrap() == sim_hash && hdr.ir_hash().unwrap() == hdr_ir_hash);
+    }
+
+    #[test]
+    fn pointer_capture_builders_compose_and_preserve_policy() {
+        use scrim_core::{App, Bindings, Config};
+        use std::{cell::Cell, rc::Rc};
+        let sim = || {
+            let mut app = App::new();
+            app.tick_hz = 60;
+            app.build(&Config::default()).unwrap()
+        };
+        let bi = || Bindings::parse("").unwrap();
+        let (cfg, ov, called) = (
+            PlatformConfig::default(),
+            OverlapConfig::default(),
+            Rc::new(Cell::new(0u32)),
+        );
+        let cap = |bit: u32, m: PointerCaptureMode| {
+            let c = called.clone();
+            PointerCapture::new(move |_| {
+                c.set(c.get() | bit);
+                m
+            })
+            .with_status_observer(|_| {})
+        };
+        use PointerCaptureMode::{Absolute as A, Relative as R};
+        let mut d1 = DesktopRunner::new(sim(), bi(), cfg.clone(), |_| Ok(Frame::default()))
+            .with_pointer_capture(cap(1, R))
+            .with_overlay(|_| Ok(()))
+            .with_tick_observer(|_| {})
+            .with_renderer_init(|_, _| Ok(()))
+            .with_scene_scale(0.75);
+        let mut d2 =
+            DesktopRunner::with_context(sim(), bi(), cfg.clone(), |_| Ok(Frame::default()))
+                .with_scene_scale(0.5)
+                .with_tick_observer(|_| {})
+                .with_overlay(|_| Ok(()))
+                .with_renderer_init(|_, _| Ok(()))
+                .with_pointer_capture(cap(2, A));
+        let mut o1 = OverlappedDesktopRunner::new(sim(), bi(), cfg.clone(), ov, |_, _| Ok(()))
+            .with_pointer_capture(cap(4, R))
+            .with_overlay(|_| Ok(()))
+            .with_tick_observer(|_| {})
+            .with_metrics_observer(|_| {})
+            .with_renderer_init(|_, _| Ok(()))
+            .with_scene_scale(0.75);
+        let mut o2 = OverlappedDesktopRunner::new(sim(), bi(), cfg, ov, |_, _| Ok(()))
+            .with_scene_scale(0.5)
+            .with_renderer_init(|_, _| Ok(()))
+            .with_metrics_observer(|_| {})
+            .with_tick_observer(|_| {})
+            .with_overlay(|_| Ok(()))
+            .with_pointer_capture(cap(8, A));
+        let p = sim();
+        let got = [
+            d1.pointer_capture.as_mut().unwrap().eval_policy(&p),
+            d2.pointer_capture.as_mut().unwrap().eval_policy(&p),
+            o1.pointer_capture.as_mut().unwrap().eval_policy(&p),
+            o2.pointer_capture.as_mut().unwrap().eval_policy(&p),
+        ];
+        assert!(got == [R, A, R, A] && called.get() == 0b1111);
+        assert!(
+            d1.scene_scale == 0.75
+                && d2.scene_scale == 0.5
+                && o1.scene_scale == 0.75
+                && o2.scene_scale == 0.5
+        );
+    }
+
+    #[test]
+    fn pointer_capture_resume_and_swapchain_occlusion_helpers() {
+        use {
+            crate::pointer_capture::test_rig,
+            PlatformEvent as PE,
+            PointerCaptureMode::Relative as Rel,
+            PointerGrabMode as PG,
+            scrim_core::Sink,
+            winit::window::CursorGrabMode::{Locked as Lk, None as No},
+        };
+        let mk = || {
+            let (s, _, log, h, p) = test_rig(Rel, Ok(()), Ok(()));
+            (s, log, h, p)
+        };
+        let (mut s, log, h, mut p) = mk();
+        init_pointer_on_resume(&mut p, &mut s, false, false, &h).unwrap();
+        let st = log.borrow().last().unwrap().clone();
+        assert!(
+            !s.focused()
+                && st.requested == Rel
+                && st.active_grab == PG::None
+                && st.cursor_visible
+                && !st.relative_active
+                && st.error.is_none()
+        );
+        h.is(&[], &[]);
+        if let Some(ev) = p.on_cursor_moved(200.0, 120.0) {
+            s.handle_event(ev).unwrap();
+        }
+        assert!(p.on_device_mouse_motion(40.0, 0.0).is_none());
+        s.handle_event(PE::Key {
+            key: PlatformKey::Space,
+            down: true,
+        })
+        .unwrap();
+        s.handle_event(PE::MouseButton {
+            button: PlatformMouseButton::Left,
+            down: true,
+        })
+        .unwrap();
+        assert!(
+            s.sim().level("cursor_x") == 0.0
+                && s.sim().action("look_x") == 0.0
+                && s.sim().level("fire") == 0.0
+        );
+        s.handle_event(PE::Focused(true)).unwrap();
+        p.on_focus_changed(true, &h, s.sim());
+        assert!(s.focused());
+        h.is(&[Lk], &[false]);
+        let ev = p.on_device_mouse_motion(25.0, 0.0).unwrap();
+        s.handle_event(ev).unwrap();
+        assert!(s.sim().action("look_x") == 25.0 && s.sim().level("cursor_x") == 0.0);
+        let (mut ps, _, ph, _) = mk();
+        let mut plain = PointerInputController::new(None);
+        init_pointer_on_resume(&mut plain, &mut ps, false, false, &ph).unwrap();
+        assert!(ps.focused() && plain.on_cursor_moved(10.0, 20.0).is_some());
+        let (mut os, olog, oh, mut op) = mk();
+        os.handle_event(PE::Occluded(true)).unwrap();
+        init_pointer_on_resume(&mut op, &mut os, true, false, &oh).unwrap();
+        oh.is(&[], &[]);
+        assert!(olog.borrow().last().unwrap().cursor_visible);
+        os.handle_event(PE::Occluded(false)).unwrap();
+        op.on_occluded_changed(false, &oh, os.sim());
+        oh.is(&[Lk], &[false]);
+        let (mut fs, _, fh, mut fp) = mk();
+        fs.handle_event(PE::Focused(false)).unwrap();
+        fp.set_focused_without_host(false);
+        init_pointer_on_resume(&mut fp, &mut fs, true, false, &fh).unwrap();
+        assert!(fs.focused());
+        fh.is(&[Lk], &[false]);
+        fs.handle_event(fp.on_device_mouse_motion(11.0, 0.0).unwrap())
+            .unwrap();
+        assert_eq!(fs.sim().action("look_x"), 11.0);
+        for (win_occ, resize) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut s, plog, h, mut p) = mk();
+            init_pointer_on_resume(&mut p, &mut s, true, false, &h).unwrap();
+            h.is(&[Lk], &[false]);
+            on_swapchain_occluded(&mut p, &mut s, &h).unwrap();
+            assert!(s.occluded() && p.is_swapchain_occluded());
+            h.is(&[No], &[true]);
+            if win_occ {
+                s.handle_event(PE::Occluded(true)).unwrap();
+                p.on_occluded_changed(true, &h, s.sim());
+            }
+            let r = if resize {
+                s.handle_event(PE::Resized {
+                    width: 800,
+                    height: 600,
+                })
+                .unwrap();
+                handle_resize_pointer(&mut p, &mut s, win_occ, false, false, &h).unwrap()
+            } else {
+                s.handle_event(PE::Focused(true)).unwrap();
+                let r = maybe_clear_swapchain_occlusion(&p, win_occ, &mut s).unwrap();
+                p.on_focus_changed(true, &h, s.sim());
+                r
+            };
+            let st = plog.borrow().last().unwrap().clone();
+            assert!(
+                r == !win_occ
+                    && s.occluded() == win_occ
+                    && st.active_grab == PG::None
+                    && st.cursor_visible
+            );
+            h.is(&[], &[]);
+            if !win_occ {
+                p.on_frame_presented(&h, s.sim());
+                h.is(&[Lk], &[false]);
+                assert!(!p.is_swapchain_occluded());
+            }
+        }
+        let (mut ms, _, mh, mut mp) = mk();
+        init_pointer_on_resume(&mut mp, &mut ms, true, false, &mh).unwrap();
+        on_swapchain_occluded(&mut mp, &mut ms, &mh).unwrap();
+        mh.is(&[Lk, No], &[false, true]);
+        ms.handle_event(PE::Resized {
+            width: 0,
+            height: 0,
+        })
+        .unwrap();
+        assert!(!handle_resize_pointer(&mut mp, &mut ms, false, true, false, &mh).unwrap());
+        assert!(ms.occluded() && mp.is_swapchain_occluded());
+        mh.is(&[], &[]);
     }
 }
