@@ -31,7 +31,7 @@ type EphemeralSurfacePipelines = BTreeMap<surface_shader::SurfacePipelineKey, wg
 
 impl Renderer {
     #[inline]
-    fn lookup_mesh<'a>(
+    pub(super) fn lookup_mesh<'a>(
         &'a self,
         item: &DrawItem,
         pending: &'a BTreeMap<String, GpuMesh>,
@@ -356,7 +356,7 @@ impl Renderer {
             self.ensure_sun_shadow_pass(desired_shadow_dims, two_split_active, &mut setup_rec);
         let mut need_resource_bg_rebuild = false;
         if use_hdr {
-            if self.ensure_hdr_pass(cfg, &frame.post_fx, &mut setup_rec) {
+            if self.ensure_hdr_pass(cfg, &frame.post_fx, refl_enabled.is_some(), &mut setup_rec) {
                 need_builtin_bg_rebuild = true;
             }
         } else {
@@ -713,6 +713,7 @@ impl Renderer {
 
             let mut view_shadow_draws = 0usize;
             let mut view_refl_draws = 0usize;
+            let mut reflection_prime_draws = 0;
 
             // Pass 0a: Directional sun shadow map (view 0 always populates Split 1; under 2-split
             // CSM, secondary views only re-render when they have an active camera-fitted Split 0,
@@ -755,10 +756,11 @@ impl Renderer {
 
             // Pass 0r: Per-camera horizontal planar reflection into lazy Rgba16Float target
             if let (Some(refl_cfg), Some(plan)) = (refl_enabled, refl_plan.as_ref()) {
-                let (refl_draws, refl_passes) = self.encode_planar_reflection_pass(
+                let (refl_draws, primed, refl_passes) = self.encode_planar_reflection_pass(
                     &mut encoder,
                     &mut gpu_rec,
                     view,
+                    use_hdr,
                     refl_cfg,
                     plan,
                     &draw_items,
@@ -769,7 +771,8 @@ impl Renderer {
                     &ephemeral_surface_pipelines,
                     instances,
                 );
-                view_refl_draws += refl_draws;
+                view_refl_draws += refl_draws + primed;
+                reflection_prime_draws = primed;
                 frame_stats.reflection_passes += refl_passes;
             }
 
@@ -779,8 +782,8 @@ impl Renderer {
 
             // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
             // (split into Pass 1a opaque -> color+depth snapshot -> Pass 1b refraction when active).
-            let (view_opaque_draws, view_translucent_draws, view_refraction_passes) = self
-                .encode_main_scene_pass(
+            let (color_draws, view_translucent_draws, depth_prime_draws, view_refraction_passes) =
+                self.encode_main_scene_pass(
                     &mut encoder,
                     &mut gpu_rec,
                     view,
@@ -797,9 +800,11 @@ impl Renderer {
                     instances,
                     camera.eye,
                     &visible_mask,
+                    &world_aabbs,
                 );
             frame_stats.refraction_passes += view_refraction_passes;
 
+            let view_opaque_draws = color_draws + depth_prime_draws;
             let view_main_draws = view_opaque_draws + view_translucent_draws;
             #[cfg(test)]
             {
@@ -879,6 +884,8 @@ impl Renderer {
             frame_stats.translucent_draws += view_translucent_draws;
             frame_stats.shadow_draws += view_shadow_draws;
             frame_stats.reflection_draws += view_refl_draws;
+            frame_stats.depth_prime_draws += depth_prime_draws;
+            frame_stats.reflection_prime_draws += reflection_prime_draws;
             frame_stats.per_view.push(ViewRenderStats {
                 instance_count: instances.len(),
                 visible_instances: view_visible,
@@ -888,6 +895,8 @@ impl Renderer {
                 translucent_draws: view_translucent_draws,
                 shadow_draws: view_shadow_draws,
                 reflection_draws: view_refl_draws,
+                depth_prime_draws,
+                reflection_prime_draws,
             });
             shadow_diagnostics.push(ViewShadowDiagnostics {
                 active_cascades: if !frame.sun.casts_shadow {
@@ -1221,6 +1230,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
         view: usize,
+        use_hdr: bool,
         refl_cfg: PlanarReflectionConfig,
         plan: &planar_reflection::MirroredCameraPlan,
         draw_items: &[DrawItem],
@@ -1230,9 +1240,9 @@ impl Renderer {
         skin_upload: Option<&skin::SkinFrameUpload>,
         ephemeral_surface_pipelines: &EphemeralSurfacePipelines,
         instances: &[Instance],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let Some(refl) = self.planar_reflection.as_ref() else {
-            return (0, 0);
+            return (0, 0, 0);
         };
         let uniform_bytes = size_of::<FrameUniformsGpu>() as u64;
         encoder.copy_buffer_to_buffer(
@@ -1275,6 +1285,7 @@ impl Renderer {
             ),
             None => (None, None),
         };
+        let primed;
         let refl_draws = {
             let timestamp_writes = gpu_rec
                 .as_mut()
@@ -1306,6 +1317,22 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_bg, &[]);
             pass.draw(0..3, 0..1);
 
+            primed = if use_hdr {
+                self.prime_depth(
+                    &mut pass,
+                    draw_items,
+                    refl_visible_mask,
+                    pending,
+                    world_aabbs,
+                    Some(super::depth_priming::Mirror {
+                        plane_y: refl_cfg.plane_y,
+                        side: plan.clip_side,
+                        bias: refl_cfg.clip_bias,
+                    }),
+                )
+            } else {
+                0
+            };
             let (ro, rt) = self.encode_scene_draws(
                 &mut pass,
                 &refl.opaque_pipeline,
@@ -1335,7 +1362,7 @@ impl Renderer {
             0,
             uniform_bytes,
         );
-        (refl_draws, 1)
+        (refl_draws, primed, 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1357,7 +1384,8 @@ impl Renderer {
         instances: &[Instance],
         camera_eye: Vec3,
         visible_mask: &[bool],
-    ) -> (usize, usize, usize) {
+        world_aabbs: &[Option<Aabb>],
+    ) -> (usize, usize, usize, usize) {
         let hdr_state = if use_hdr { self.hdr.as_ref() } else { None };
         let (main_color_view, main_depth_view, sky_pipe, opaque_pipe, translucent_pipe) =
             if let Some(hdr) = hdr_state {
@@ -1436,6 +1464,7 @@ impl Renderer {
             )
         {
             // Pass 1a: Sky backdrop + Opaque PBR into linear HDR scene color + depth targets.
+            let primed;
             let (opaque_draws, mut translucent_order) = {
                 let timestamp_writes = gpu_rec
                     .as_mut()
@@ -1470,6 +1499,14 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
 
+                primed = self.prime_depth(
+                    &mut pass,
+                    draw_items,
+                    visible_mask,
+                    pending,
+                    world_aabbs,
+                    None,
+                );
                 self.encode_opaque_draws(
                     &mut pass,
                     opaque_pipe,
@@ -1550,7 +1587,7 @@ impl Renderer {
                     skin_upload,
                 )
             };
-            return (opaque_draws, translucent_draws, 1);
+            return (opaque_draws, translucent_draws, primed, 1);
         }
 
         let timestamp_writes = gpu_rec
@@ -1587,6 +1624,18 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
 
+        let primed = if use_hdr {
+            self.prime_depth(
+                &mut pass,
+                draw_items,
+                visible_mask,
+                pending,
+                world_aabbs,
+                None,
+            )
+        } else {
+            0
+        };
         let (opaque_draws, translucent_draws) = self.encode_scene_draws(
             &mut pass,
             opaque_pipe,
@@ -1605,7 +1654,7 @@ impl Renderer {
             camera_eye,
             visible_mask,
         );
-        (opaque_draws, translucent_draws, 0)
+        (opaque_draws, translucent_draws, primed, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2071,24 +2120,8 @@ impl Renderer {
                 continue;
             }
             let start = item.idx;
-            let mut end = start + 1;
-            let mut j = i + 1;
-            while j < draw_items.len() {
-                let next = &draw_items[j];
-                if !visible_mask[next.idx as usize]
-                    || next.translucent
-                    || next.idx != end
-                    || next.is_custom != item.is_custom
-                    || next.key != item.key
-                    || next.skin_palette != item.skin_palette
-                    || next.surface_shader != item.surface_shader
-                    || next.mat_key != item.mat_key
-                {
-                    break;
-                }
-                end += 1;
-                j += 1;
-            }
+            let j = super::depth_priming::opaque_end(draw_items, visible_mask, i);
+            let end = draw_items[j - 1].idx + 1;
             if let Some(m) = self.lookup_mesh(item, pending) {
                 opaque.emit(
                     pass,

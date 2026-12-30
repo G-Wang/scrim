@@ -117,6 +117,8 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 | [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer (with native-only WGSL custom-surface key/hash/`surface_params` inspector & deltas) + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, bit-exact `InputRecord` replay parity |
 | [`xtask`](xtask) | Unified workspace gate (`verify`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + cross-arch canonical digest diffing |
 
+**Optional HDR depth priming.** [Headroom Z](docs/HEADROOM_Z.md) can reduce hidden shading in scenes with heavy overdraw. It starts off everywhere. After profiling, desktop games can call `renderer.set_depth_priming_enabled(true)` in `with_renderer_init` before warming. Check sparse scenes and compare final images too.
+
 ## Quickstart
 
 ### Prerequisites

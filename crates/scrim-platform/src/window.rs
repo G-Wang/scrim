@@ -1134,6 +1134,10 @@ where
     /// with the window's initial physical target size and locked swapchain format)
     /// and before frame 0 is extracted, rendered, or timed.
     ///
+    /// HDR depth priming starts off on every adapter. For a profiled,
+    /// overdraw-heavy game, call `renderer.set_depth_priming_enabled(true)`
+    /// here before warming. Extra geometry can slow down sparse scenes.
+    ///
     /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
     /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
     /// enable opt-in renderer timing before the first live frame so first-use setup
@@ -2255,6 +2259,10 @@ where
     /// (already configured with the window's initial physical target size and locked
     /// swapchain format) and before handing it to the overlapped render worker thread
     /// (and before frame 0 is extracted, rendered, or timed).
+    ///
+    /// HDR depth priming starts off on every adapter. For a profiled,
+    /// overdraw-heavy game, call `renderer.set_depth_priming_enabled(true)`
+    /// here before warming. Extra geometry can slow down sparse scenes.
     ///
     /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
     /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
@@ -4634,7 +4642,11 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             calls_hook.fetch_add(1, Ordering::Relaxed);
             assert_eq!(s.tick(), 0);
             r.set_timing_enabled(true);
+            assert!(!r.depth_priming_enabled());
+            r.set_depth_priming_enabled(true);
+            assert!(r.depth_priming_enabled());
             let pass_stats = r.warm_passes(&warm_for_hook)?;
+            assert_eq!(pass_stats.counts.depth_prime_pipelines_built, 2);
             assert_eq!(pass_stats.target_size, [w, h]);
             assert_eq!(pass_stats.counts.hdr_pipelines_built, 1);
             assert_eq!(pass_stats.counts.hdr_targets_resized, 1);
@@ -4676,6 +4688,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let st = renderer.last_render_stats().unwrap();
         assert!(st.pass_setup.is_empty(), "{:?}", st.pass_setup);
         assert_eq!(st.reflection_passes, 1);
+        assert!(st.depth_prime_draws > 0 && st.reflection_prime_draws > 0);
         assert_eq!(st.surface_shader_module_misses, 0);
         assert_eq!(st.surface_shader_pipeline_misses, 0);
         let timing = renderer.last_frame_timing().unwrap();
@@ -4695,7 +4708,9 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let warm_for_overlap = warm_frame.clone();
         let mut overlap_hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
             assert_eq!(s.tick(), 0);
+            assert!(!r.depth_priming_enabled());
             let pass_stats = r.warm_passes(&warm_for_overlap)?;
+            assert_eq!(pass_stats.counts.depth_prime_pipelines_built, 0);
             assert!(!pass_stats.is_noop());
             let stats = r.warm_surface_shaders(&warm_for_overlap)?;
             assert_eq!(stats.compiled_modules, 1);

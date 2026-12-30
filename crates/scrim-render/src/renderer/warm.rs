@@ -215,8 +215,27 @@ impl Renderer {
         &mut self,
         cfg: RenderConfig,
         post_fx: &PostFxConfig,
+        with_reflection: bool,
         rec: &mut PassSetupRecorder,
     ) -> bool {
+        // Prepare by pass family, independent of culling. An object entering
+        // the view later must not trigger hidden pipeline compilation.
+        if self.priming.enabled
+            && (self.priming.main.is_none() || (with_reflection && self.priming.mirror.is_none()))
+        {
+            let sw = rec.start_timer();
+            if self.priming.main.is_none() {
+                self.priming.main = Some(self.depth_bound_pipeline(false));
+                rec.counts.depth_prime_pipelines_built += 1;
+            }
+            if with_reflection && self.priming.mirror.is_none() {
+                self.priming.mirror = Some(self.depth_bound_pipeline(true));
+                rec.counts.depth_prime_pipelines_built += 1;
+            }
+            if let Some(sw) = sw {
+                rec.timings.hdr_ms += sw.elapsed_ms();
+            }
+        }
         if let Some(hdr) = self.hdr.as_mut() {
             let sw = rec.start_timer();
             let change = hdr.ensure_targets(&self.device, cfg.width, cfg.height, post_fx);
@@ -660,7 +679,7 @@ impl Renderer {
             &mut rec,
         );
         if use_hdr {
-            if self.ensure_hdr_pass(cfg, &frame.post_fx, &mut rec) {
+            if self.ensure_hdr_pass(cfg, &frame.post_fx, refl_enabled.is_some(), &mut rec) {
                 need_builtin_bg_rebuild = true;
             }
         } else {
