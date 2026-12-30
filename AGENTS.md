@@ -3,6 +3,8 @@
 This repository is built for coding agents and maintained with coding agents.
 Keep every change small, verifiable, deterministic, and clean-room.
 
+For proof-guided performance work, see [Scrim Lean Performance](skills/scrim-lean-perf/SKILL.md). It covers profiling a game, deriving a cheaper algorithm, testing the translation and measuring a full replay.
+
 ## Core Invariants (Non-Negotiable)
 
 1. **Bit-exact cross-arch determinism (`x86_64` == `arm64`):**

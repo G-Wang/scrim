@@ -11,6 +11,8 @@ Scrim is a bit-exact, cross-architecture (`x86_64 == arm64`, `dev == release`) d
 - **stdout (pretty JSON, or NDJSON on live streaming commands):** Standard commands emit pretty JSON — both `"ok": true` (exit `0`) and check/determinism/diff/fuzz failures with `"ok": false` and `"code": "E-INVARIANT" | "E-DETERMINISM" | ...` (exit `1`). Live streaming commands (`run --serve`, `run --mcp`, `attach`) emit strict single-line NDJSON frames with zero trailing pretty JSON on exit.
 - **stderr (JSON):** CLI usage, I/O, schema, control, runner, and setup errors as `{"ok": false, "code": "E-*", "error": "..."}` (exit `1`).
 
+For proof-guided performance experiments, use [Scrim Lean Performance](../scrim-lean-perf/SKILL.md). It includes worked examples, translation checks and a paired measurement sheet.
+
 ## 1. Golden Rules (Non-Negotiable)
 
 1. **Zero nondeterminism in simulation code:**
