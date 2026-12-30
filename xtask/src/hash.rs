@@ -637,6 +637,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::physics_distance_constraint_hash".to_string(),
         case_m8_physics_distance_constraint_hash(),
     );
+    cases.insert(
+        "m8::anim_paired_socket_ik_hash".to_string(),
+        case_m8_anim_paired_socket_ik_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -10260,6 +10264,253 @@ fn case_m8_physics_distance_constraint_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic gate for `solve_two_bone_paired_socket_ik` and `TwoSocketIkResult` (Issue #246):
+/// covers the two-hand 292 mm 1-active outer rigid-grip shift, 0-active parity with
+/// `solve_two_bone_socket_ik`, 1-active inner cavity, non-collinear 2-active outer-outer (Heron +
+/// BAC-CAB), collinear 2-active outer-inner tie, disjoint separated-outer / nested-cavity /
+/// concentric (`D == 0`) midpoints, binding `WristTwistLimit` residual reporting, and bit-exact
+/// `(a, b) <-> (b, a)` order symmetry.
+fn case_m8_anim_paired_socket_ik_hash() -> u64 {
+    use scrim_anim::{
+        Bone, LocalPose, ModelPose, Skeleton, SocketIkTarget, Trs, WristTwistLimit,
+        solve_two_bone_paired_socket_ik, solve_two_bone_socket_ik,
+    };
+    let bits = |t: &Trs| {
+        let (p, q, s) = (
+            t.translation.to_array(),
+            t.rotation.to_array(),
+            t.scale.to_array(),
+        );
+        [p[0], p[1], p[2], q[0], q[1], q[2], q[3], s[0], s[1], s[2]].map(f32::to_bits)
+    };
+    let h_trs = |h: &mut Fnv1a64, t: &Trs| bits(t).into_iter().for_each(|b| h.write_u32(b));
+    let h_sr = |h: &mut Fnv1a64, r: &scrim_anim::SocketIkResult| {
+        h_trs(h, &r.reachable_socket);
+        [r.position_error, r.angle_error_rad, r.stretch_error]
+            .into_iter()
+            .for_each(|v| h.write_f32(v));
+        h.write_u8(u8::from(r.reach_limited));
+        h.write_u8(u8::from(r.twist_limited));
+    };
+    let eq_p = |a: &[Trs], b: &[Trs]| {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(bits(x), bits(y), "bone {i}");
+        }
+    };
+    let mut h = Fnv1a64::new();
+    let mut sym = |s: &Skeleton,
+                   bl: &LocalPose,
+                   bm: &ModelPose,
+                   ea,
+                   ta: &SocketIkTarget,
+                   eb,
+                   tb: &SocketIkTarget| {
+        let (mut la, mut ma, mut lb, mut mb) = (bl.clone(), bm.clone(), bl.clone(), bm.clone());
+        let rab = solve_two_bone_paired_socket_ik(s, &mut la, &mut ma, ea, ta, eb, tb).expect("ab");
+        let rba = solve_two_bone_paired_socket_ik(s, &mut lb, &mut mb, eb, tb, ea, ta).expect("ba");
+        for v in rab
+            .common_translation
+            .to_array()
+            .into_iter()
+            .chain([rab.reach_gap_m, rab.spacing_error_m])
+        {
+            assert!(v.is_finite() && v.to_bits() != (-0.0_f32).to_bits());
+        }
+        assert_eq!(
+            rab.common_translation.to_array().map(f32::to_bits),
+            rba.common_translation.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            (
+                rab.reach_sets_intersect,
+                rab.reach_gap_m.to_bits(),
+                rab.spacing_error_m.to_bits()
+            ),
+            (
+                rba.reach_sets_intersect,
+                rba.reach_gap_m.to_bits(),
+                rba.spacing_error_m.to_bits()
+            )
+        );
+        assert_eq!((rab.first, rab.second), (rba.second, rba.first));
+        eq_p(&la.bones, &lb.bones);
+        eq_p(&ma.bones, &mb.bones);
+        rab.common_translation
+            .to_array()
+            .into_iter()
+            .for_each(|v| h.write_f32(v));
+        h.write_u8(u8::from(rab.reach_sets_intersect));
+        h.write_f32(rab.reach_gap_m);
+        h.write_f32(rab.spacing_error_m);
+        h_sr(&mut h, &rab.first);
+        h_sr(&mut h, &rab.second);
+        ma.bones.iter().for_each(|b| h_trs(&mut h, b));
+        rab
+    };
+    let st = |socket_local, target_model, pole_model, twist_limit| SocketIkTarget {
+        socket_local,
+        target_model,
+        pole_model,
+        pos_weight: 1.0,
+        rot_weight: 1.0,
+        max_stretch: 1.0,
+        twist_limit,
+    };
+    let s = Skeleton::humanoid_biped("handle");
+    let (bl, mut bm) = (s.bind_local_pose(), ModelPose::default());
+    s.eval_model_pose(&bl, &mut bm);
+    let (pl, pr, z) = (
+        Vec3::new(0.56, 1.0, 0.0),
+        Vec3::new(-0.56, 1.0, 0.0),
+        [0.0; 3],
+    );
+    let (palm, half) = (Vec3::Z * 0.082, Vec3::X * 0.146);
+    let p0 = Trs::from_translation(palm);
+    // 1. Reachable 1-active outer rigid-grip shift (two-hand 292 mm handle repro).
+    let mid = (bm.bones[6].translation + bm.bones[9].translation) * 0.5
+        + Vec3::new(0.265, -0.1, 0.491)
+        + palm;
+    let r1 = sym(
+        &s,
+        &bl,
+        &bm,
+        8,
+        &st(p0, Trs::from_translation(mid + half), pl, None),
+        11,
+        &st(p0, Trs::from_translation(mid - half), pr, None),
+    );
+    assert!(r1.reach_sets_intersect && r1.reach_gap_m.to_bits() == 0 && r1.spacing_error_m < 1e-4);
+    assert!(r1.common_translation.length() > 0.03 && r1.common_translation.length() < 0.04);
+    assert!(r1.first.position_error < 1e-4 && r1.second.position_error < 1e-4);
+    assert!(r1.first.stretch_error < 1e-5 && r1.second.stretch_error < 1e-5);
+    assert!(
+        (r1.first
+            .reachable_socket
+            .translation
+            .distance(r1.second.reachable_socket.translation)
+            - 0.292)
+            .abs()
+            < 1e-4
+    );
+    // 2. 0-active feasible pose: zero shift and bit-exact parity with socket IK.
+    let tf = |x, y, z, q| Trs::from_tr(Vec3::new(x, y, z), q);
+    let tz_a = st(
+        Trs::from_tr(palm, quat_from_rotation_z(0.21)),
+        tf(0.146, 1.22, 0.313, quat_from_rotation_x(-0.17)),
+        pl,
+        None,
+    );
+    let tz_b = st(
+        Trs::from_tr(palm, quat_from_rotation_z(-0.19)),
+        tf(-0.146, 1.22, 0.313, quat_from_rotation_x(-0.17)),
+        pr,
+        None,
+    );
+    let r0 = sym(&s, &bl, &bm, 8, &tz_a, 11, &tz_b);
+    assert!(r0.reach_sets_intersect && r0.spacing_error_m < 1e-5);
+    assert_eq!(r0.common_translation.to_array().map(f32::to_bits), [0; 3]);
+    let (mut il, mut im) = (bl.clone(), bm.clone());
+    assert_eq!(
+        r0.first,
+        solve_two_bone_socket_ik(&s, &mut il, &mut im, 8, &tz_a).expect("a")
+    );
+    assert_eq!(
+        r0.second,
+        solve_two_bone_socket_ik(&s, &mut il, &mut im, 11, &tz_b).expect("b")
+    );
+    // 3. Binding WristTwistLimit reports honest post-solve residuals.
+    let lim = Some(WristTwistLimit {
+        axis_local: Vec3::NEG_Y,
+        max_angle_rad: 0.24,
+        preferred_angle_rad: 0.06,
+    });
+    let tw = sym(
+        &s,
+        &bl,
+        &bm,
+        8,
+        &st(p0, tf(0.18, 1.32, 0.48, quat_from_rotation_y(1.6)), pl, lim),
+        11,
+        &st(
+            p0,
+            tf(-0.14, 1.32, 0.48, quat_from_rotation_y(-1.6)),
+            pr,
+            lim,
+        ),
+    );
+    assert!(tw.first.twist_limited || tw.second.twist_limited);
+    let mut rp = |d: [f32; 4], pa: [f32; 3], pb: [f32; 3], pole: Vec3| {
+        let b = |n, p, y| Bone::new(n, p, Trs::from_translation(Vec3::new(0.0, y, 0.0)));
+        let sk = Skeleton::new(
+            "g",
+            vec![
+                b("r", None, 0.0),
+                b("ua", Some(0), 0.0),
+                b("ma", Some(1), -d[0]),
+                b("ea", Some(2), -d[1]),
+                b("ub", Some(0), 0.0),
+                b("mb", Some(4), -d[2]),
+                b("eb", Some(5), -d[3]),
+            ],
+        )
+        .expect("sk");
+        let (l, mut m) = (sk.bind_local_pose(), ModelPose::default());
+        sk.eval_model_pose(&l, &mut m);
+        let (ta, tb) = (
+            st(Trs::IDENTITY, Trs::from_translation(pa.into()), pole, None),
+            st(Trs::IDENTITY, Trs::from_translation(pb.into()), pole, None),
+        );
+        sym(&sk, &l, &m, 3, &ta, 6, &tb)
+    };
+    // 4. 2-active outer-outer (Heron + BAC-CAB), 5. outer-inner tie, 6. 1-active inner cavity.
+    let oo = rp(
+        [0.35, 0.15, 0.35, 0.15],
+        [0.55, 0.0, 0.0],
+        [0.0, 0.55, 0.0],
+        Vec3::Y,
+    );
+    assert!(oo.reach_sets_intersect && oo.spacing_error_m < 1e-4);
+    assert!(((Vec3::new(0.55, 0.0, 0.0) + oo.common_translation).length() - 0.4999).abs() < 1e-5);
+    assert!(((Vec3::new(0.0, 0.55, 0.0) + oo.common_translation).length() - 0.4999).abs() < 1e-5);
+    let oi = rp(
+        [0.55, 0.05, 0.25, 0.05],
+        [-0.1, 0.0, 0.0],
+        [-0.5, 0.0, 0.0],
+        Vec3::Y,
+    );
+    assert!(oi.reach_sets_intersect && oi.spacing_error_m < 1e-4);
+    assert!(((Vec3::new(-0.1, 0.0, 0.0) + oi.common_translation).length() - 0.5001).abs() < 1e-5);
+    assert!(((Vec3::new(-0.5, 0.0, 0.0) + oi.common_translation).length() - 0.2999).abs() < 1e-5);
+    let ri = rp(
+        [0.4, 0.2, 0.4, 0.4],
+        [0.0, 0.0, 0.05],
+        [0.0, 0.0, 0.4],
+        Vec3::Z,
+    );
+    assert!(
+        ri.reach_sets_intersect
+            && ri.common_translation.distance(Vec3::new(0.0, 0.0, 0.1501)) < 1e-5
+    );
+    // 7. Disjoint separated-outer, 8. nested inner cavity & D == 0 concentric.
+    for (d, pa, pb, g, c) in [
+        ([0.1, 0.1, 0.2, 0.2], z, [1.0, 0.0, 0.0], 0.4002, false),
+        ([0.1, 0.1, 0.7, 0.1], [0.1, 0.0, 0.0], z, 0.3002, false),
+        ([0.1, 0.1, 0.7, 0.1], z, z, 0.4002, true),
+    ] {
+        let r = rp(d, pa, pb, Vec3::Z);
+        assert!(!r.reach_sets_intersect && r.reach_gap_m > 0.0 && (r.reach_gap_m - g).abs() < 1e-5);
+        assert!(
+            (r.first.position_error - 0.5 * g).abs() < 1e-4
+                && (r.second.position_error - 0.5 * g).abs() < 1e-4
+        );
+        if c {
+            assert!((r.spacing_error_m - g).abs() < 1e-4);
+        }
+    }
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -10651,7 +10902,11 @@ mod tests {
             report.cases.get("m8::physics_distance_constraint_hash"),
             Some(&0x3510_3714_fcf4_b85f)
         );
-        assert_eq!(report.aggregate_hash, 0x8d91_a1a6_b009_45ce);
+        assert_eq!(
+            report.cases.get("m8::anim_paired_socket_ik_hash"),
+            Some(&0xf6c3_5ceb_bf3d_d6dd)
+        );
+        assert_eq!(report.aggregate_hash, 0x9793_8096_4161_6f96);
     }
 
     #[test]
