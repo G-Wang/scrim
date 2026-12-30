@@ -83,6 +83,11 @@ pub(super) struct SkinState {
     pub(super) hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) refl_hdr_opaque_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) refl_hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) msaa_opaque_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) msaa_translucent_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) msaa_transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) msaa_hdr_opaque_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) msaa_hdr_translucent_pipeline: Option<wgpu::RenderPipeline>,
 }
 
 impl SkinState {
@@ -199,6 +204,7 @@ impl SkinState {
             target_format,
             wgpu::FrontFace::Ccw,
             "scrim-skin",
+            1,
         );
 
         Self {
@@ -212,6 +218,11 @@ impl SkinState {
             hdr_translucent_pipeline: None,
             refl_hdr_opaque_pipeline: None,
             refl_hdr_translucent_pipeline: None,
+            msaa_opaque_pipeline: None,
+            msaa_translucent_pipeline: None,
+            msaa_transparent_translucent_pipeline: None,
+            msaa_hdr_opaque_pipeline: None,
+            msaa_hdr_translucent_pipeline: None,
         }
     }
 
@@ -245,6 +256,7 @@ impl SkinState {
             wgpu::FrontFace::Ccw,
             "scrim-skin-transparent",
             true,
+            1,
         ));
         true
     }
@@ -270,6 +282,7 @@ impl SkinState {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::FrontFace::Ccw,
             "scrim-hdr-skin",
+            1,
         );
         self.hdr_opaque_pipeline = Some(opaque);
         self.hdr_translucent_pipeline = Some(translucent);
@@ -297,9 +310,102 @@ impl SkinState {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::FrontFace::Cw,
             "scrim-refl-skin",
+            1,
         );
         self.refl_hdr_opaque_pipeline = Some(opaque);
         self.refl_hdr_translucent_pipeline = Some(translucent);
+        true
+    }
+
+    pub(super) fn ensure_msaa_sdr_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        if self.msaa_opaque_pipeline.is_some() {
+            return false;
+        }
+        let (opaque, translucent) = create_main_skin_pipelines(
+            device,
+            scene_shader,
+            frame_bgl,
+            shadow_bgl,
+            material_bgl,
+            &self.bgl,
+            target_format,
+            wgpu::FrontFace::Ccw,
+            "scrim-msaa4-skin",
+            4,
+        );
+        self.msaa_opaque_pipeline = Some(opaque);
+        self.msaa_translucent_pipeline = Some(translucent);
+        true
+    }
+
+    pub(super) fn ensure_msaa_transparent_translucent_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        if self.msaa_transparent_translucent_pipeline.is_some() {
+            return false;
+        }
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scrim-msaa4-skin-transparent-main-layout"),
+            bind_group_layouts: &[
+                Some(frame_bgl),
+                Some(shadow_bgl),
+                Some(material_bgl),
+                Some(&self.bgl),
+            ],
+            immediate_size: 0,
+        });
+        self.msaa_transparent_translucent_pipeline = Some(create_skin_translucent_pipeline(
+            device,
+            &main_pl,
+            scene_shader,
+            target_format,
+            wgpu::FrontFace::Ccw,
+            "scrim-msaa4-skin-transparent",
+            true,
+            4,
+        ));
+        true
+    }
+
+    pub(super) fn ensure_msaa_hdr_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+    ) -> bool {
+        if self.msaa_hdr_opaque_pipeline.is_some() {
+            return false;
+        }
+        let (opaque, translucent) = create_main_skin_pipelines(
+            device,
+            scene_shader,
+            frame_bgl,
+            shadow_bgl,
+            material_bgl,
+            &self.bgl,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::FrontFace::Ccw,
+            "scrim-msaa4-hdr-skin",
+            4,
+        );
+        self.msaa_hdr_opaque_pipeline = Some(opaque);
+        self.msaa_hdr_translucent_pipeline = Some(translucent);
         true
     }
 }
@@ -315,6 +421,7 @@ fn create_main_skin_pipelines(
     format: wgpu::TextureFormat,
     front_face: wgpu::FrontFace,
     prefix: &str,
+    sample_count: u32,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let buffers = [
         Some(vertex_layout_base()),
@@ -356,7 +463,7 @@ fn create_main_skin_pipelines(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: super::msaa::multisample_state(sample_count),
         fragment: Some(wgpu::FragmentState {
             module: scene_shader,
             entry_point: Some("fs_main"),
@@ -379,6 +486,7 @@ fn create_main_skin_pipelines(
         front_face,
         prefix,
         false,
+        sample_count,
     );
 
     (opaque, translucent)
@@ -393,6 +501,7 @@ fn create_skin_translucent_pipeline(
     front_face: wgpu::FrontFace,
     prefix: &str,
     transparent_background: bool,
+    sample_count: u32,
 ) -> wgpu::RenderPipeline {
     let buffers = [
         Some(vertex_layout_base()),
@@ -437,7 +546,7 @@ fn create_skin_translucent_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: super::msaa::multisample_state(sample_count),
         fragment: Some(wgpu::FragmentState {
             module: scene_shader,
             entry_point: Some("fs_main"),

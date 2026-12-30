@@ -655,11 +655,24 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
         copy_src_depth: true,
         reason: "",
     };
+    let msaa_supported = msaa::MsaaCaps {
+        hdr_supported: true,
+        hdr_reason: "",
+        sdr_supported: true,
+        sdr_reason: "",
+    };
     let mut overflow_frame = frame.clone();
     overflow_frame.camera.eye.y = 3.0e38;
     overflow_frame.planar_reflection = Some(PlanarReflectionConfig::new(-3.0e38));
-    let overflow_tele =
-        compute_frame_rendering_telemetry("Vulkan", supported, 2048, 128, 96, &overflow_frame);
+    let overflow_tele = compute_frame_rendering_telemetry(
+        "Vulkan",
+        supported,
+        msaa_supported,
+        2048,
+        128,
+        96,
+        &overflow_frame,
+    );
     assert!(!overflow_tele.planar_reflection_active);
     assert_eq!(overflow_tele.planar_reflection_width, 0);
     assert!(overflow_tele.planar_reflection_fallback_reason.is_some());
@@ -674,8 +687,15 @@ fn planar_reflection_works_across_hdr_skinned_point_shadows_host_view_and_multiv
 
     let mut nan_frame = frame.clone();
     nan_frame.camera.eye.y = f32::NAN;
-    let nan_tele =
-        compute_frame_rendering_telemetry("Vulkan", supported, 2048, 128, 96, &nan_frame);
+    let nan_tele = compute_frame_rendering_telemetry(
+        "Vulkan",
+        supported,
+        msaa_supported,
+        2048,
+        128,
+        96,
+        &nan_frame,
+    );
     assert!(!nan_tele.planar_reflection_active);
     assert!(nan_tele.planar_reflection_fallback_reason.is_some());
 }

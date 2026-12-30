@@ -85,7 +85,11 @@ impl Renderer {
     /// scenes. Derivative-dependent shading may vary on Metal. Simulation and
     /// frame IR are unchanged. Set this before [`Self::warm_passes`] to
     /// prepare the pipelines outside the first frame. Disable for reference
-    /// captures or if profiling shows a regression.
+    /// captures or if profiling shows a regression. Pass 1 depth priming is
+    /// automatically skipped while `msaa_samples == 4` is active (because
+    /// pixel-center `@builtin(frag_depth)` cannot safely upper-bound sloped
+    /// per-subsample depths), while `1×` Pass 0r planar reflection priming
+    /// still runs.
     pub fn set_depth_priming_enabled(&mut self, enabled: bool) {
         self.priming.enabled = enabled;
     }

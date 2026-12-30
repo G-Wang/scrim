@@ -7,8 +7,8 @@ use super::GpuTimingStatus;
 use super::PassCounts;
 use super::{
     AdapterSummary, BackendPref, FrameUniformsGpu, InstanceGpu, RenderConfig, Renderer, area_light,
-    mesh_cache, planar_reflection, point_shadow, post_fx, reflection_probe, skin, surface_shader,
-    texture, timing,
+    mesh_cache, msaa, planar_reflection, point_shadow, post_fx, reflection_probe, skin,
+    surface_shader, texture, timing,
 };
 use crate::ir::render_err;
 use crate::mesh::Vertex;
@@ -320,12 +320,125 @@ pub(super) fn create_frame_bind_group(
     })
 }
 
+pub(super) fn create_sky_pipeline(
+    device: &wgpu::Device,
+    sky_pl: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
+    let label = if sample_count > 1 {
+        "scrim-sky-msaa4-pipeline"
+    } else {
+        "scrim-sky-pipeline"
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(sky_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_sky"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: msaa::multisample_state(sample_count),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_sky"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(super) fn create_opaque_pipeline(
+    device: &wgpu::Device,
+    main_pl: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+        ],
+    };
+    let label = if sample_count > 1 {
+        "scrim-opaque-msaa4-pipeline"
+    } else {
+        "scrim-opaque-pipeline"
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(main_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout), Some(skin::vertex_layout_lightmap_uv())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: msaa::multisample_state(sample_count),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 pub(super) fn create_translucent_pipeline(
     device: &wgpu::Device,
     main_pl: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
     transparent_background: bool,
+    sample_count: u32,
 ) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
@@ -338,7 +451,11 @@ pub(super) fn create_translucent_pipeline(
     };
     let (label, alpha_blend) = if transparent_background {
         (
-            "scrim-transparent-translucent-pipeline",
+            if sample_count > 1 {
+                "scrim-transparent-translucent-msaa4-pipeline"
+            } else {
+                "scrim-transparent-translucent-pipeline"
+            },
             wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -347,7 +464,11 @@ pub(super) fn create_translucent_pipeline(
         )
     } else {
         (
-            "scrim-translucent-pipeline",
+            if sample_count > 1 {
+                "scrim-translucent-msaa4-pipeline"
+            } else {
+                "scrim-translucent-pipeline"
+            },
             wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Zero,
                 dst_factor: wgpu::BlendFactor::One,
@@ -380,7 +501,7 @@ pub(super) fn create_translucent_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: msaa::multisample_state(sample_count),
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
@@ -450,6 +571,11 @@ impl Renderer {
         })?;
 
         let hdr_caps = post_fx::HdrCaps::from_adapter_and_device(&adapter, &device);
+        let msaa_caps = msaa::MsaaCaps::from_adapter_and_device(
+            &adapter,
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
         Self::from_device_with_caps(
             device,
             queue,
@@ -457,6 +583,7 @@ impl Renderer {
             wgpu::TextureFormat::Rgba8Unorm,
             cfg,
             hdr_caps,
+            msaa_caps,
         )
     }
 
@@ -480,7 +607,16 @@ impl Renderer {
         cfg: RenderConfig,
     ) -> Result<Self, Error> {
         let hdr_caps = post_fx::HdrCaps::from_device(&device);
-        Self::from_device_with_caps(device, queue, adapter_summary, target_format, cfg, hdr_caps)
+        let msaa_caps = msaa::MsaaCaps::from_device(&device, target_format);
+        Self::from_device_with_caps(
+            device,
+            queue,
+            adapter_summary,
+            target_format,
+            cfg,
+            hdr_caps,
+            msaa_caps,
+        )
     }
 
     fn from_device_with_caps(
@@ -490,6 +626,7 @@ impl Renderer {
         target_format: wgpu::TextureFormat,
         cfg: RenderConfig,
         hdr_caps: post_fx::HdrCaps,
+        msaa_caps: msaa::MsaaCaps,
     ) -> Result<Self, Error> {
         cfg.validate()?;
         if !matches!(
@@ -756,42 +893,7 @@ impl Renderer {
             cache: None,
         });
 
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scrim-sky-pipeline"),
-            layout: Some(&shadow_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let sky_pipeline = create_sky_pipeline(&device, &shadow_pl, &shader, target_format, 1);
 
         let textures = texture::TextureCache::new(&device, &queue);
         let shadow_mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -848,52 +950,11 @@ impl Renderer {
             bind_group_layouts: &[Some(&frame_bgl), Some(&shadow_bgl), Some(&textures.layout)],
             immediate_size: 0,
         });
-        let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scrim-opaque-pipeline"),
-            layout: Some(&main_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(vertex_layout.clone()),
-                    Some(skin::vertex_layout_lightmap_uv()),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let opaque_pipeline = create_opaque_pipeline(&device, &main_pl, &shader, target_format, 1);
 
         // Translucent pass: depth test on, depth write off, preserve opaque destination alpha (= 1.0).
         let translucent_pipeline =
-            create_translucent_pipeline(&device, &main_pl, &shader, target_format, false);
+            create_translucent_pipeline(&device, &main_pl, &shader, target_format, false, 1);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scrim-frame-uniforms"),
@@ -1014,6 +1075,7 @@ impl Renderer {
             shadow_bgl,
             shadow_bind_group,
             refraction_shadow_bind_group: None,
+            sky_pl: shadow_pl,
             main_pl,
             shadow_pipeline,
             shadow_mask_pipeline,
@@ -1021,6 +1083,7 @@ impl Renderer {
             opaque_pipeline,
             translucent_pipeline,
             transparent_translucent_pipeline: None,
+            msaa_sdr: None,
             uniform_buf,
             inst_buf,
             inst_buf_cap,
@@ -1056,6 +1119,8 @@ impl Renderer {
             textures,
             hdr_caps,
             hdr: None,
+            msaa_caps,
+            msaa: None,
             skin_bgl: None,
             skin: None,
             surface_shaders: surface_shader::SurfaceShaderCache::new(),

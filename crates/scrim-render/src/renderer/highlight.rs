@@ -5,8 +5,15 @@ use crate::OccludedHighlightConfig;
 
 pub(super) struct Highlight {
     pub selected: wgpu::TextureView,
+    /// Retained while `msaa_samples == 4` even when `occluded_highlight` flips `Some -> None`
+    /// (matching `selected`) until `msaa_samples` reverts to `1` and calls
+    /// [`Self::release_msaa_targets`].
+    pub selected_msaa: Option<(u32, u32, wgpu::TextureView)>,
+    pub selected_msaa_resolve_bg: Option<wgpu::BindGroup>,
     pub rigid: wgpu::RenderPipeline,
     pub skinned: Option<wgpu::RenderPipeline>,
+    pub rigid_msaa: Option<wgpu::RenderPipeline>,
+    pub skinned_msaa: Option<wgpu::RenderPipeline>,
     composite: wgpu::RenderPipeline,
     params: wgpu::Buffer,
 }
@@ -15,6 +22,7 @@ impl Renderer {
     fn silhouette_pipeline(
         &self,
         skin_layout: Option<&wgpu::BindGroupLayout>,
+        sample_count: u32,
     ) -> wgpu::RenderPipeline {
         let mut groups = vec![
             Some(&self.frame_bgl),
@@ -30,16 +38,24 @@ impl Renderer {
             "vs_main"
         };
         buffers.push(Some(skin::vertex_layout_lightmap_uv()));
+        let (layout_label, pipeline_label) = if sample_count == 4 {
+            (
+                "scrim-highlight-depth-msaa4-layout",
+                "scrim-highlight-depth-msaa4",
+            )
+        } else {
+            ("scrim-highlight-depth-layout", "scrim-highlight-depth")
+        };
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("scrim-highlight-depth-layout"),
+                label: Some(layout_label),
                 bind_group_layouts: &groups,
                 immediate_size: 0,
             });
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scrim-highlight-depth"),
+                label: Some(pipeline_label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &self.scene_shader,
@@ -58,7 +74,7 @@ impl Renderer {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: Default::default(),
+                multisample: super::msaa::multisample_state(sample_count),
                 fragment: Some(wgpu::FragmentState {
                     module: &self.scene_shader,
                     entry_point: Some("fs_selected_depth"),
@@ -70,7 +86,12 @@ impl Renderer {
             })
     }
 
-    pub(super) fn prepare_highlight(&mut self, cfg: RenderConfig, skin: bool) -> (usize, usize) {
+    pub(super) fn prepare_highlight(
+        &mut self,
+        cfg: RenderConfig,
+        skin: bool,
+        msaa_active: bool,
+    ) -> (usize, usize) {
         let mut pipelines_built = 0usize;
         let mut targets_resized = 0usize;
         if self.highlight.is_none() {
@@ -109,8 +130,12 @@ impl Renderer {
                 });
             self.highlight = Some(Highlight {
                 selected: make_sampleable_depth(&self.device, cfg.width, cfg.height),
-                rigid: self.silhouette_pipeline(None),
+                selected_msaa: None,
+                selected_msaa_resolve_bg: None,
+                rigid: self.silhouette_pipeline(None, 1),
                 skinned: None,
+                rigid_msaa: None,
+                skinned_msaa: None,
                 composite,
                 params: self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("scrim-highlight-params"),
@@ -122,11 +147,58 @@ impl Renderer {
             pipelines_built += 1;
             targets_resized += 1;
         }
-        let skinned = if skin
+        let skinned = if !msaa_active
+            && skin
             && let Some(skin_state) = self.skin.as_ref()
             && self.highlight.as_ref().is_some_and(|h| h.skinned.is_none())
         {
-            Some(self.silhouette_pipeline(Some(&skin_state.bgl)))
+            Some(self.silhouette_pipeline(Some(&skin_state.bgl), 1))
+        } else {
+            None
+        };
+        let rigid_msaa = if msaa_active
+            && self
+                .highlight
+                .as_ref()
+                .is_some_and(|h| h.rigid_msaa.is_none())
+        {
+            Some(self.silhouette_pipeline(None, 4))
+        } else {
+            None
+        };
+        let skinned_msaa = if msaa_active
+            && skin
+            && let Some(skin_state) = self.skin.as_ref()
+            && self
+                .highlight
+                .as_ref()
+                .is_some_and(|h| h.skinned_msaa.is_none())
+        {
+            Some(self.silhouette_pipeline(Some(&skin_state.bgl), 4))
+        } else {
+            None
+        };
+        let need_msaa_target = msaa_active
+            && self.highlight.as_ref().is_some_and(|h| {
+                h.selected_msaa_resolve_bg.is_none()
+                    || !h
+                        .selected_msaa
+                        .as_ref()
+                        .is_some_and(|(w, ht, _)| *w == cfg.width && *ht == cfg.height)
+            });
+        let new_msaa_target = if need_msaa_target {
+            let view = super::msaa::make_msaa4_depth_view(
+                &self.device,
+                "scrim-highlight-selected-msaa4",
+                cfg.width,
+                cfg.height,
+            );
+            let bg = self
+                .msaa
+                .as_ref()
+                .expect("msaa state initialized before highlight")
+                .create_depth_resolve_bg(&self.device, "scrim-highlight-depth-resolve-bg", &view);
+            Some(((cfg.width, cfg.height, view), bg))
         } else {
             None
         };
@@ -135,11 +207,28 @@ impl Renderer {
                 h.skinned = Some(pipe);
                 pipelines_built += 1;
             }
+            if let Some(pipe) = rigid_msaa {
+                h.rigid_msaa = Some(pipe);
+                pipelines_built += 1;
+            }
+            if let Some(pipe) = skinned_msaa {
+                h.skinned_msaa = Some(pipe);
+                pipelines_built += 1;
+            }
             if (h.selected.texture().width(), h.selected.texture().height())
                 != (cfg.width, cfg.height)
             {
                 h.selected = make_sampleable_depth(&self.device, cfg.width, cfg.height);
                 targets_resized += 1;
+            }
+            if msaa_active {
+                if let Some((target, bg)) = new_msaa_target {
+                    h.selected_msaa = Some(target);
+                    h.selected_msaa_resolve_bg = Some(bg);
+                    targets_resized += 1;
+                }
+            } else {
+                h.release_msaa_targets();
             }
         }
         (pipelines_built, targets_resized)
@@ -147,6 +236,18 @@ impl Renderer {
 }
 
 impl Highlight {
+    pub(super) fn release_msaa_targets(&mut self) -> bool {
+        let had_any = self.selected_msaa.is_some() || self.selected_msaa_resolve_bg.is_some();
+        self.selected_msaa = None;
+        self.selected_msaa_resolve_bg = None;
+        had_any
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_msaa_targets(&self) -> bool {
+        self.selected_msaa.is_some() || self.selected_msaa_resolve_bg.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn composite(
         &self,
