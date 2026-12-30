@@ -1100,8 +1100,8 @@ struct LtcClippedPentagon {
     valid: u32,
 }
 
-// Unrolled, array-free 16-case bitmask horizon clipper for a planar quad against z > 0
-// (avoids dynamic indexable arrays that trigger DXC/Naga register spills).
+// Horizon Ring. Rotate the visible run of a quad clipped against z > 0.
+// Preserve the directed cuts and the final repeats used by both LTC integrals.
 fn clip_quad_horizon_unrolled(
     q0: vec3<f32>,
     q1: vec3<f32>,
@@ -1123,108 +1123,34 @@ fn clip_quad_horizon_unrolled(
         );
     }
 
-    var v0 = q0;
-    var v1 = q1;
-    var v2 = q2;
-    var v3 = q3;
-    var v4 = q3;
-
-    switch mask {
-        case 1u: {
-            v0 = q0;
-            v1 = ltc_clip_horizon_edge(q0, q1);
-            v2 = ltc_clip_horizon_edge(q3, q0);
-            v3 = v2;
-            v4 = v2;
-        }
-        case 2u: {
-            v0 = q1;
-            v1 = ltc_clip_horizon_edge(q1, q2);
-            v2 = ltc_clip_horizon_edge(q0, q1);
-            v3 = v2;
-            v4 = v2;
-        }
-        case 3u: {
-            v0 = q0;
-            v1 = q1;
-            v2 = ltc_clip_horizon_edge(q1, q2);
-            v3 = ltc_clip_horizon_edge(q3, q0);
-            v4 = v3;
-        }
-        case 4u: {
-            v0 = q2;
-            v1 = ltc_clip_horizon_edge(q2, q3);
-            v2 = ltc_clip_horizon_edge(q1, q2);
-            v3 = v2;
-            v4 = v2;
-        }
-        case 6u: {
-            v0 = q1;
-            v1 = q2;
-            v2 = ltc_clip_horizon_edge(q2, q3);
-            v3 = ltc_clip_horizon_edge(q0, q1);
-            v4 = v3;
-        }
-        case 7u: {
-            v0 = q0;
-            v1 = q1;
-            v2 = q2;
-            v3 = ltc_clip_horizon_edge(q2, q3);
-            v4 = ltc_clip_horizon_edge(q3, q0);
-        }
-        case 8u: {
-            v0 = q3;
-            v1 = ltc_clip_horizon_edge(q3, q0);
-            v2 = ltc_clip_horizon_edge(q2, q3);
-            v3 = v2;
-            v4 = v2;
-        }
-        case 9u: {
-            v0 = q3;
-            v1 = q0;
-            v2 = ltc_clip_horizon_edge(q0, q1);
-            v3 = ltc_clip_horizon_edge(q2, q3);
-            v4 = v3;
-        }
-        case 11u: {
-            v0 = q3;
-            v1 = q0;
-            v2 = q1;
-            v3 = ltc_clip_horizon_edge(q1, q2);
-            v4 = ltc_clip_horizon_edge(q2, q3);
-        }
-        case 12u: {
-            v0 = q2;
-            v1 = q3;
-            v2 = ltc_clip_horizon_edge(q3, q0);
-            v3 = ltc_clip_horizon_edge(q1, q2);
-            v4 = v3;
-        }
-        case 13u: {
-            v0 = q2;
-            v1 = q3;
-            v2 = q0;
-            v3 = ltc_clip_horizon_edge(q0, q1);
-            v4 = ltc_clip_horizon_edge(q1, q2);
-        }
-        case 14u: {
-            v0 = q1;
-            v1 = q2;
-            v2 = q3;
-            v3 = ltc_clip_horizon_edge(q3, q0);
-            v4 = ltc_clip_horizon_edge(q0, q1);
-        }
-        default: {
-            // mask == 15u: all 4 vertices strictly above horizon
-            v0 = q0;
-            v1 = q1;
-            v2 = q2;
-            v3 = q3;
-            v4 = q3;
-        }
+    if mask == 15u {
+        return LtcClippedPentagon(q0, q1, q2, q3, q3, 1u);
     }
 
-    return LtcClippedPentagon(v0, v1, v2, v3, v4, 1u);
+    // The four bitsets encode a two-stage rotation and the visible run length.
+    // Derive them from the original directed cases in proofs/HorizonRing.lean.
+    let bit = 1u << mask;
+    let by_two = (bit & 15120u) != 0u;
+    let by_one = (bit & 19268u) != 0u;
+    let single = (bit & 278u) != 0u;
+    let triple = (bit & 26752u) != 0u;
+    let r0 = select(q0, q2, by_two);
+    let r1 = select(q1, q3, by_two);
+    let r2 = select(q2, q0, by_two);
+    let r3 = select(q3, q1, by_two);
+    let a = select(r0, r1, by_one);
+    let b = select(r1, r2, by_one);
+    let c = select(r2, r3, by_one);
+    let d = select(r3, r0, by_one);
+
+    let entry = ltc_clip_horizon_edge(d, a);
+    let src = select(select(b, c, triple), a, single);
+    let dst = select(select(c, d, triple), b, single);
+    let leave = ltc_clip_horizon_edge(src, dst);
+    return LtcClippedPentagon(
+        a, select(b, leave, single), select(select(leave, c, triple), entry, single),
+        select(entry, leave, triple), entry, 1u,
+    );
 }
 
 fn eval_ltc_pentagon_unclipped(
@@ -1274,21 +1200,17 @@ fn ltc_accum_clip_edge(acc: LtcClipAccum, a: vec3<f32>, b: vec3<f32>) -> LtcClip
     let in_a = a.z > 0.0;
     let in_b = b.z > 0.0;
     var out = acc;
-    if in_a {
-        if in_b {
-            out = ltc_accum_push(out, b);
-        } else {
-            out = ltc_accum_push(out, ltc_clip_horizon_edge(a, b));
-        }
-    } else if in_b {
+    if in_a != in_b {
         out = ltc_accum_push(out, ltc_clip_horizon_edge(a, b));
+    }
+    if in_b {
         out = ltc_accum_push(out, b);
     }
     return out;
 }
 
 // Streaming, array-free Sutherland-Hodgman clipper for a 3..5 vertex convex polygon against q.z > 0
-// (handles up to 6 clipped vertices in M^-1-warped cosine space with zero dynamic arrays).
+// No fixed output buffer. Arbitrary rounded signs can emit seven vertices.
 fn eval_ltc_pentagon_clipped(
     q0: vec3<f32>,
     q1: vec3<f32>,
@@ -1344,7 +1266,7 @@ fn eval_ltc_area_light(
     let l2 = vec3<f32>(dot(d2, t1), dot(d2, t2), dot(d2, n));
     let l3 = vec3<f32>(dot(d3, t1), dot(d3, t2), dot(d3, n));
 
-    // Clip to the physical surface upper hemisphere (l.z >= 0) BEFORE applying M^-1 so
+    // Clip to the physical surface upper hemisphere (l.z > 0) BEFORE applying M^-1 so
     // underground light geometry can never leak into specular when m20 < 0.
     let clipped = clip_quad_horizon_unrolled(l0, l1, l2, l3);
     if clipped.valid == 0u {
@@ -1361,7 +1283,7 @@ fn eval_ltc_area_light(
     );
 
     // Apply sparse inverse LTC matrix M^-1 = [[m00, 0, m02], [0, 1, 0], [m20, 0, m22]]
-    // to the surface-clipped polygon, then clip against the warped cosine horizon (q.z >= 0).
+    // to the surface-clipped polygon, then clip against the warped cosine horizon (q.z > 0).
     let p0 = clipped.v0;
     let p1 = clipped.v1;
     let p2 = clipped.v2;

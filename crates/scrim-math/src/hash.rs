@@ -19,7 +19,8 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
     fnv64_extend(FNV_OFFSET, bytes)
 }
 
-// proofs/TwinFold.lean checks the source of fnv64_extend, write_bytes and write_u8.
+// The optional proofs/TwinFold.lean guard matches the exact function text.
+// Formatting changes and inline comments inside the body also require a guard update.
 /// Extends an existing FNV-1a 64-bit hash `h` over `bytes`.
 ///
 /// Satisfies `fnv64(a ++ b) == fnv64_extend(fnv64(a), b)`.
@@ -64,12 +65,14 @@ impl Fnv1a64 {
         Self(state)
     }
 
+    // proofs/TwinFold.lean also checks this function verbatim.
     /// Mixes raw `bytes` into the digest.
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         self.0 = fnv64_extend(self.0, bytes);
     }
 
+    // proofs/TwinFold.lean also checks this function verbatim.
     /// Mixes a single byte.
     #[inline]
     pub fn write_u8(&mut self, v: u8) {

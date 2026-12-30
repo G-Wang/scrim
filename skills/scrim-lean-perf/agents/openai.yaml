@@ -1,4 +1,0 @@
-interface:
-  display_name: "Scrim Lean Performance"
-  short_description: "Prove Scrim optimizations and measure gameplay costs"
-  default_prompt: "Use $scrim-lean-perf to find a measured Scrim bottleneck, prove which work is safe to skip, and compare real gameplay."

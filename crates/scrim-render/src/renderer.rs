@@ -43,6 +43,8 @@ mod highlight;
 #[cfg(test)]
 mod highlight_tests;
 #[cfg(test)]
+mod horizon_ring_tests;
+#[cfg(test)]
 mod light_filter_tests;
 mod mesh_cache;
 #[cfg(test)]

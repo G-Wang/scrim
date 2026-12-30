@@ -3,8 +3,6 @@
 This repository is built for coding agents and maintained with coding agents.
 Keep every change small, verifiable, deterministic, and clean-room.
 
-For proof-guided performance work, see [Scrim Lean Performance](skills/scrim-lean-perf/SKILL.md). It covers profiling a game, deriving a cheaper algorithm, testing the translation and measuring a full replay.
-
 ## Core Invariants (Non-Negotiable)
 
 1. **Bit-exact cross-arch determinism (`x86_64` == `arm64`):**
@@ -65,3 +63,9 @@ Every engine agent reviewing PRs, triaging `[agent-friction]` issues, or scoping
 - Never push directly to `main`. Use a focused branch (`feat/...`, `fix/...`, `ci/...`, `docs/...`, `chore/...`) and open a PR sized for clean human review (target 300–1,500 LOC).
 - **Mandatory Adversarial Review Gate:** Before pushing a PR or completing any medium-to-large change, run a fresh, independent adversarial review pass (human reviewer or frontier-model coding agent) to attack the diff for nondeterminism, edge-case bugs, missing negative tests, agent-ergonomics traps, and clean-room violations. Fix every `P0`/`P1` finding with a regression test before pushing.
 - **Mandatory PR Proof Block:** Every PR must state what changed, tests/invariants added, determinism hash impact, and adversarial review findings resolved.
+
+## Skills
+
+- [Build games](skills/scrim/SKILL.md) with the engine, CLI and scenarios.
+- [Maintain Scrim](skills/scrim-steward/SKILL.md) when triaging requests or reviewing engine changes.
+- [Optimize with Lean](skills/scrim-lean-perf/SKILL.md) when an engine bottleneck calls for a cheaper algorithm or higher fidelity at a fixed cost.

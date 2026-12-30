@@ -33,9 +33,12 @@ It cannot infer whether the hardware runs an expensive shader early.
 
 ## A search small enough to exhaust
 
-In `crates/scrim-render/src/shader.wgsl`, follow `ltc_accum_clip_edge`
-and `ltc_clip_horizon_edge`. For a directed polygon edge, label the endpoints inside if `z > 0`.
-Freeze the ordered reference output before optimizing.
+In `crates/scrim-render/src/shader.wgsl`, `ltc_accum_clip_edge` emits the
+vertices for each edge of a polygon. It calls `ltc_clip_horizon_edge` for a cut.
+The two-guard solution below is already in that path. Rectangles first go
+through `clip_quad_horizon_unrolled` (Horizon Ring, see `docs/HORIZON_RING.md`).
+Keep these two operations distinct. For the edge problem label endpoints
+inside if `z > 0` and freeze this ordered reference output.
 
 | Start | End | Emissions in order |
 | --- | --- | --- |
@@ -66,6 +69,29 @@ when every prepared field is invariant until the end of the solve.
 Keep live impulses and velocities, contact order and arithmetic unchanged.
 Rebuild the plan whenever positions or other dependencies can change.
 
+On revisions with `CONSTRAINTS_PLUGIN`, an enabled `DistanceConstraint`
+puts both the linear and angular physics plugins on the joint `f64` path.
+A pin can push a stationary body downward just after a quiet floor contact.
+Check both the floor impulse and the **final velocity**. One sweep with
+a skipped pin can give the right impulse and the wrong velocity. Repeat
+with each physics plugin. Inspect contact impulses in `ContactImpulseTrace`
+and joint responses in `ConstraintTrace`. These public traces report
+substep results at `f32` precision. To check internal `f64` parity, compare
+both solvers before narrowing in a separate differential test. With
+`SUBSTEP_CONTACTS_PLUGIN`, `SubstepContactEvent` includes pre-impulse
+motion. Keep additional instrumentation outside the timed comparison.
+
+Name the class of faults before calling a test redundant. Show that every
+member passing the remaining checks also passes the proposed removal.
+For a gap, exhibit one wrong result that the whole suite misses. Recheck
+after each removal. Two individually removable tests can cover each other.
+
+For a strict cutoff, test equality and the very next representable value.
+A nondecreasing yes/no decision is pinned by the last rejection and the
+first acceptance. Construct inputs that actually reach both values after
+rounding. A dropout above the cutoff can pass both checks. Keep the wider
+suite unless the monotonicity assumption is justified.
+
 Test a chain of shared bodies, late friction, sensors and a second substep.
 Deliberately cache a live velocity or reverse the contact order in a scratch
 build. Compare every velocity and impulse, including internal precision.
@@ -77,8 +103,8 @@ In each sweep the floor brings the lower body to rest, then the pair shares
 its remaining downward speed equally. With no bounce, separation bias,
 warm start or lateral motion, speed after `n` sweeps is `2⁻ⁿ` m/s in exact
 arithmetic. Six to ten sweeps reduces this residual by 16×. Compare the
-actual elapsed cost before claiming a fixed-budget improvement. This is
-neither a 16× speedup nor a guarantee for a higher stack. Extra iterations
+actual elapsed cost before claiming a fixed-budget improvement. Report wall time
+separately and repeat the experiment on taller stacks. Extra iterations
 can change simulation hashes and require a separate behavioral decision.
 
 Suppose a cached six-sweep solve gets faster. Ten cached sweeps fit the

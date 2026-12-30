@@ -10,7 +10,8 @@ got cheaper, which outcomes stayed the same, what changed for players, and
 where the technique loses. A failed experiment can eliminate a whole line
 of work.
 
-Read the current checkout's `AGENTS.md` and the affected code and tests.
+Read the checkout's `AGENTS.md`, the relevant code and tests, and the
+[engine stewardship guide](../scrim-steward/SKILL.md) in `skills/scrim-steward/`.
 Follow the user's scope. For an audit, inspect existing evidence first.
 Treat running jobs, using paid hardware and publishing as separate decisions.
 
@@ -30,6 +31,17 @@ Treat running jobs, using paid hardware and publishing as separate decisions.
   to reach 60 FPS. Even eliminating 3 ms of serial work cannot do that.
   Choose a repeated operation large enough to matter for the stated goal.
   For CPU simulation throughput, measure ticks directly.
+
+Check the budget before designing a shortcut.
+
+- Count fragment textures on the **spliced** `SurfaceShader` path. It already
+  uses 15 of 16 sampled textures under `wgpu::Limits::downlevel_defaults()`
+  on this revision. Recount on the target branch. Keep `Renderer` stateless
+  from `Frame` to image. Never hide frame history in a cache.
+- Preserve `#![forbid(unsafe_code)]` and isolated simulations. Use ordered
+  data without `HashMap`, `HashSet` or `thread_local!`. Check `clippy.toml`
+  for banned floating-point operations including `mul_add`, platform math
+  and native float `min`, `max` and `clamp`. Use `scrim-math`.
 
 ## 2. Make the theorem choose the algorithm
 
@@ -77,7 +89,8 @@ concrete proof obligations and negative controls.
    the implementation alone. Pick an input where this changes a known
    answer. Verify the original passes, the mutation fails for the expected
    reason and the restored program passes. A missed counterexample exposes
-   a blind spot. Never publish the mutant.
+   a blind spot. Check the build actually took the changed branch. Test
+   a threshold at equality and on both sides. Never publish the mutant.
 5. Test beyond the kernel. Compare all relevant replay ticks, state and
    Render IR, plus separate image or physical checks. Re-render unchanged
    controls. Investigate repeatable pixel differences even inside the noise

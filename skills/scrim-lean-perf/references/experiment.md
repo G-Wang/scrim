@@ -28,8 +28,13 @@ A quick headless smoke test in the public sandbox is
 ```sh
 cargo run --locked --release -p scrim-sandbox -- clip \
   examples/sandbox/scenarios/courtyard.toml --frames 4 --width 320 --height 180 \
-  --backend auto --timings --check not_blank --check motion
+  --backend hardware --timings --check not_blank --check motion
 ```
+
+Run the clip from the workspace root. Pin `--backend hardware` or
+`--backend software` for repeatable comparisons. Record the selected
+adapter too. The manual `headroom_cost` probe hardcodes `BackendPref::Hardware`.
+Use `--test-threads=1` for GPU tests on Linux Lavapipe.
 
 Check the backend, active effects, `sim_hash`, `ir_hash` and `pixel_hash`
 for each capture. Read GPU measurements only for `status = ready` and flag
@@ -48,8 +53,26 @@ buffered timing reports from #247, check the changes in
 `gpu_timing_dropped_count()` and `gpu_timing_skipped_count()`. Report
 unmatched frames, timeouts and unsupported timestamps explicitly. Older
 versions can silently lose samples when the renderer reuses slots.
+Call `set_timing_enabled(false)` for final paired shipping measurements
+and restore the production constructor and frame loop.
 
 ## Paired test
+
+For simulation comparisons within one game binary, use `perf run` to
+establish a baseline and `perf ab` to interleave configurations in AB/BA
+order. Inspect the paired deltas, Wilcoxon test, bootstrap interval and
+Cliff's delta. Use `scrim metrics compare` for compatible saved reports.
+In `perf ab`, A is the baseline and B is the candidate. The unit is the
+whole batch of ticks. A negative `comparison.paired_median_delta_ms`
+(median of B − A) favors B. The field `median_delta_ms` subtracts
+the arm medians and `median_ratio` divides median B by median A when
+defined. Check `lane` and the comparison's `verdict`, `power_sufficient`
+and `reason`. Hash checks alone can set `judged` to true. Only the
+`strict` lane enforces timing.
+
+Use an external paired harness for separate binaries. The frame measurements
+below report **savings**, reversing the sign and ratio convention. Measure
+rendering on the actual frame path.
 
 1. Pin inputs and build each revision in an isolated target directory.
    Record which engine the game actually links. Confirm the changed path is
@@ -95,9 +118,11 @@ on the relevant adapter. Keep timing out of correctness assertions.
 ```sh
 (
 set -eu
+root=$(git rev-parse --show-toplevel)
+cd "$root"
 lean +leanprover/lean4:v4.36.0 -DwarningAsError=true proofs/Headroom.lean
-cargo test --locked --release -p scrim-render --lib depth_priming
-cargo test --locked --release -p scrim-render --lib headroom_cost -- --ignored --nocapture
+cargo test --locked --release -p scrim-render --lib depth_priming -- --test-threads=1
+cargo test --locked --release -p scrim-render --lib headroom_cost -- --ignored --nocapture --test-threads=1
 )
 ```
 
@@ -108,20 +133,34 @@ each clean worktree using different output paths for base and candidate.
 ```sh
 (
 set -eu
+root=$(git rev-parse --show-toplevel)
+cd "$root"
 mkdir -p .scrim-out
-d=$(mktemp -d .scrim-out/lean-check.XXXXXXXX)
-cargo xtask hash --out "$d/dev.json"
+d=$(mktemp -d "$root/.scrim-out/lean-check.XXXXXXXX")
+cargo run --locked --package xtask -- hash --out "$d/dev.json"
 cargo run --locked --release -p xtask -- hash --out "$d/release.json"
-cargo xtask hash-diff "$d/dev.json" "$d/release.json"
+cargo run --locked --package xtask -- hash-diff "$d/dev.json" "$d/release.json"
 echo "Checked $d"
 )
 ```
 
-Use `cargo xtask hash-diff` again between revisions. Inspect the cases,
-especially any that changed intentionally. Same-host checks leave
+Use `cargo run --locked --package xtask -- hash-diff` on the two revisions'
+output paths as well. Inspect any cases that changed. Same-host checks leave
 cross-architecture parity unverified until independently exercised. Follow
 the current repository rules for new cases, docs, clean-room checks and
 review. An optional Lean check remains separate from the ordinary build.
+
+Check the current gate list in `xtask` and `.github/workflows/ci.yml`.
+Run the additional checks for the layers your change reaches.
+
+- For WebAssembly, run the locked form of `cargo xtask wasm-check` with
+  `cargo run --locked --package xtask -- wasm-check`.
+- For the standalone desktop workspace, start with
+  `cargo test --locked --manifest-path crates/scrim-platform/Cargo.toml`.
+  Its default features are display-free. Check any affected feature
+  combinations separately.
+- For the renderer, include `cargo test --locked -p scrim-render --no-default-features`
+  and the relevant `cli` and `gpu` configurations.
 
 ## Hand off the decision
 
