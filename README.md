@@ -117,6 +117,8 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 | [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer (with native-only WGSL custom-surface key/hash/`surface_params` inspector & deltas) + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, bit-exact `InputRecord` replay parity |
 | [`xtask`](xtask) | Unified workspace gate (`verify`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + cross-arch canonical digest diffing |
 
+**Desktop HDR performance.** Both desktop runners enable [Headroom Z depth priming](docs/HEADROOM_Z.md) on integrated Apple Silicon Metal GPUs. It can reduce hidden shading and add work in sparse scenes. The guide covers the opt-out, timing controls and image differences. Standalone renderers start with it off.
+
 ## Quickstart
 
 ### Prerequisites

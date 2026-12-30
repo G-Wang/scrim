@@ -34,6 +34,7 @@ mod atmosphere_tests;
 #[cfg(test)]
 mod billboard_tests;
 mod config;
+mod depth_priming;
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
@@ -124,6 +125,7 @@ pub struct Renderer {
     cfg: RenderConfig,
     adapter_summary: AdapterSummary,
     label_passes: bool,
+    priming: depth_priming::Priming,
     device: wgpu::Device,
     queue: wgpu::Queue,
     scene_shader: wgpu::ShaderModule,
@@ -444,7 +446,8 @@ impl Renderer {
     /// (`self.config().width × self.config().height`, locked `self.target_format()`).
     ///
     /// Covers every lazy built-in pass family without conflating custom `SurfaceShader`
-    /// counters: linear HDR + post-FX (`HdrState`, bloom pyramid, SSGI), HDR Pass 1b
+    /// counters: linear HDR + post-FX (`HdrState`, bloom pyramid, SSGI), optional
+    /// camera and mirror depth priming pipelines, HDR Pass 1b
     /// screen-space refraction targets, horizontal planar reflections (`PlanarReflectionState`
     /// and optional roughness filter-mip blur pipeline), 2-split directional sun shadow CSM
     /// atlas, point-light cube shadow atlas, built-in skinned render pipelines, SDR

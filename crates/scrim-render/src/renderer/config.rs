@@ -279,6 +279,12 @@ pub struct ViewRenderStats {
     pub main_draws: usize,
     /// Opaque 3D geometry draw calls in the main pass.
     pub opaque_draws: usize,
+    /// Depth-only draws included in `opaque_draws` when priming is enabled.
+    #[serde(default)]
+    pub depth_prime_draws: usize,
+    /// Depth-only draws included in `reflection_draws` when priming is enabled.
+    #[serde(default)]
+    pub reflection_prime_draws: usize,
     /// Translucent 3D geometry draw calls in the main pass.
     pub translucent_draws: usize,
     /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
@@ -307,6 +313,12 @@ pub struct FrameRenderStats {
     pub main_draws: usize,
     /// Total opaque 3D geometry draw calls across all views.
     pub opaque_draws: usize,
+    /// Depth-only draws included in `opaque_draws` when priming is enabled.
+    #[serde(default)]
+    pub depth_prime_draws: usize,
+    /// Depth-only draws included in `reflection_draws` when priming is enabled.
+    #[serde(default)]
+    pub reflection_prime_draws: usize,
     /// Total translucent 3D geometry draw calls across all views.
     pub translucent_draws: usize,
     /// Total shadow-map geometry draw calls across all views.
@@ -382,6 +394,9 @@ pub struct BuiltInPassSetupCounts {
     /// Number of times the built-in linear HDR + post-FX pipeline bundle (`HdrState`) was compiled (`0` or `1`).
     #[serde(default)]
     pub hdr_pipelines_built: usize,
+    /// Number of HDR depth priming pipelines compiled (camera and mirror, up to two).
+    #[serde(default)]
+    pub depth_prime_pipelines_built: usize,
     /// Number of times HDR scene, depth, bloom, or SSGI targets were allocated or resized (`0` or `1`).
     #[serde(default)]
     pub hdr_targets_resized: usize,
@@ -427,6 +442,7 @@ impl BuiltInPassSetupCounts {
     #[must_use]
     pub const fn total_pipelines_built(&self) -> usize {
         self.hdr_pipelines_built
+            + self.depth_prime_pipelines_built
             + self.planar_reflection_pipelines_built
             + self.skin_pipelines_built
             + self.highlight_pipelines_built
@@ -465,7 +481,7 @@ impl BuiltInPassSetupCounts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BuiltInPassSetupTimings {
-    /// CPU time spent compiling `HdrState` pipelines and allocating/resizing HDR/bloom/SSGI targets.
+    /// CPU time spent compiling `HdrState` and depth priming pipelines and allocating/resizing HDR/bloom/SSGI targets.
     #[serde(default)]
     pub hdr_ms: f64,
     /// CPU time spent allocating or resizing HDR Pass 1b opaque-snapshot refraction targets
