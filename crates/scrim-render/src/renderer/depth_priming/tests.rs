@@ -176,6 +176,31 @@ fn warm_and_draw_share_camera_and_mirror_pipelines() {
 }
 
 #[test]
+fn hidden_card_highlight_survives_primed_hdr_post_processing() {
+    let mut r = renderer(127, 119);
+    assert!(!r.depth_priming_enabled());
+    let mut f = cards();
+    f.post_fx.contact_ao.enabled = true;
+    f.post_fx.outline.enabled = true;
+    f.post_fx.depth_fog = true;
+    f.environment.fog_density = 0.05;
+    let plain = r.render(&f).unwrap();
+    assert_eq!(r.last_render_stats().unwrap().depth_prime_draws, 0);
+    let passes = r.passes.highlight_passes;
+    f.occluded_highlight = Some(crate::OccludedHighlightConfig {
+        ids: vec![1],
+        color: [0.0, 1.0, 0.0],
+        opacity: 1.0,
+        depth_threshold: 0.0,
+    });
+    let highlighted = compare(&mut r, &f, 1);
+    assert_eq!(r.passes.highlight_passes, passes + 4);
+    assert_ne!(plain.pixel(63, 59), highlighted.pixel(63, 59));
+    assert_eq!(highlighted.pixel(63, 59), Some([0, 255, 0, 255]));
+    assert_eq!(plain.pixel(0, 0), highlighted.pixel(0, 0));
+}
+
+#[test]
 fn same_color_order_and_ties_then_sdr_transparent_background() {
     let mut r = renderer(128, 96);
     let mut f = cards();
@@ -662,16 +687,16 @@ fn custom_surface_cutoff_multiview_and_probe_bake() {
         .with_mip_levels(3);
     // Equal probe colors would also pass if we primed a bake successfully.
     // Evict the lazy camera pipeline and verify the bake uses neither path.
-    assert!(r.priming.enabled);
+    assert!(r.depth_priming_enabled());
     assert!(r.priming.main.take().is_some());
     assert!(r.priming.mirror.is_none());
     let on = r.bake_reflection_probe(&f, &spec).unwrap();
-    assert!(r.priming.enabled);
+    assert!(r.depth_priming_enabled());
     assert!(r.priming.main.is_none());
     assert!(r.priming.mirror.is_none());
     r.set_depth_priming_enabled(false);
     let off = r.bake_reflection_probe(&f, &spec).unwrap();
-    assert!(!r.priming.enabled);
+    assert!(!r.depth_priming_enabled());
     assert_eq!(on.content_hash(), off.content_hash());
     assert_eq!(r.last_render_stats(), Some(&stats));
 }

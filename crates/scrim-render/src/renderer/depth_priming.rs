@@ -69,10 +69,15 @@ fn eligible(batch: &[DrawItem], bounds: &[Option<Aabb>], mirror: Option<Mirror>)
 }
 
 impl Renderer {
+    /// Whether guarded depth priming is enabled. Defaults to false on all adapters.
+    /// Eligible HDR geometry and the camera determine whether a draw is issued.
+    pub fn depth_priming_enabled(&self) -> bool {
+        self.priming.enabled
+    }
+
     /// Toggle guarded depth priming for HDR camera and planar reflection
-    /// passes. A standalone renderer starts with it off. The desktop runners
-    /// enable it on integrated Apple Silicon Metal adapters before calling
-    /// `with_renderer_init`. Excludes skinned, translucent and cutout
+    /// passes. Both desktop runners and standalone renderers start with it
+    /// disabled. Excludes skinned, translucent and cutout
     /// batches, plus billboards with a custom surface shader.
     ///
     /// Try this for expensive fragment shading with substantial overdraw. It
@@ -95,7 +100,11 @@ impl Renderer {
             });
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scrim-depth-bound"),
+                label: Some(if mirrored {
+                    "scrim-depth-bound-mirror"
+                } else {
+                    "scrim-depth-bound"
+                }),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     // Identical @invariant positions, culling and depth convention.

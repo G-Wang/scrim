@@ -4,28 +4,30 @@ Depth priming can save expensive shading when several opaque surfaces cover the
 same pixels. It costs another geometry draw per eligible batch. Check frame time
 on a representative route, especially in sparse scenes or with heavy vertex work.
 
-## Desktop gameplay
+## Opt in after profiling
 
-`DesktopRunner` and `OverlappedDesktopRunner` enable priming for HDR on macOS
-arm64 with an integrated Metal GPU. The renderer switch is applied before the
-one-shot initialization hook. Standalone `Renderer::new` and `Renderer::from_device`
-start with priming off, as do desktop runners on other adapters. SDR, shadows,
+`DesktopRunner`, `OverlappedDesktopRunner`, `Renderer::new` and
+`Renderer::from_device` all default to priming off on every adapter. This keeps
+reference captures and ordinary gameplay on the same path. SDR, shadows,
 probe bakes and the choice to use HDR are unchanged.
 
-For reference captures or workloads that slow down, apply this to the runner
-before starting it. If you already have an initialization hook, put the setter
-at the beginning of that hook, before `warm_passes`.
+For a game with substantial opaque overdraw, test an explicit opt-in on
+representative hardware. If you already have an initialization hook, put
+the setter at its beginning, before `warm_passes`. Leave it off for reference
+captures and any scene where the extra geometry costs more than it saves.
 
 ```rust
 let runner = runner.with_renderer_init(|renderer, _sim| {
-    renderer.set_depth_priming_enabled(false);
+    renderer.set_depth_priming_enabled(true);
     Ok(())
 });
 ```
 
-A standalone host can call the same setter with `true`. Warming an enabled HDR
-frame prepares one camera pipeline and a second pipeline if the frame uses
-planar reflections. `pass_setup.depth_prime_pipelines_built` counts builds.
+A standalone host can call the same setter. `renderer.depth_priming_enabled()`
+reports the requested setting. Draw counters show whether it was used.
+Warming an enabled HDR frame prepares one camera pipeline and a second
+pipeline if the frame uses planar reflections.
+`pass_setup.depth_prime_pipelines_built` counts builds.
 Setup time is included in `hdr_ms`. Frame and per-view `depth_prime_draws` and
 `reflection_prime_draws` are subsets of `opaque_draws` and `reflection_draws`
 respectively. The totals include this extra work even with zero pixels saved.

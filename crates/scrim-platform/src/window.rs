@@ -225,28 +225,6 @@ fn initial_window_attributes(cfg: &PlatformConfig) -> WindowAttributes {
         .with_inner_size(PhysicalSize::new(cfg.initial_size.0, cfg.initial_size.1))
 }
 
-// Limit the gameplay default to the adapter family measured in the HDR replays.
-// Leave standalone renderers (including reference captures) unchanged.
-fn desktop_depth_priming(backend: wgpu::Backend, kind: wgpu::DeviceType) -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && backend == wgpu::Backend::Metal
-        && kind == wgpu::DeviceType::IntegratedGpu
-}
-
-fn desktop_renderer(
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
-    cfg: RenderConfig,
-) -> Result<Renderer, Error> {
-    let info = device.adapter_info();
-    let prime = desktop_depth_priming(info.backend, info.device_type);
-    let mut renderer =
-        Renderer::from_device(device, queue, AdapterSummary::from(info), format, cfg)?;
-    renderer.set_depth_priming_enabled(prime);
-    Ok(renderer)
-}
-
 impl GpuState {
     fn new(event_loop: &ActiveEventLoop, cfg: &PlatformConfig) -> Result<Self, Error> {
         let attrs = initial_window_attributes(cfg);
@@ -280,6 +258,7 @@ impl GpuState {
                 adapter_info.name, adapter_info.backend
             ))
         })?;
+        let adapter_summary = AdapterSummary::from(device.adapter_info());
 
         let caps = surface.get_capabilities(&adapter);
         let format = pick_surface_format(&caps.formats)?;
@@ -306,7 +285,13 @@ impl GpuState {
             shadow_size,
             backend: BackendPref::Auto,
         };
-        let renderer = desktop_renderer(device.clone(), queue.clone(), format, render_cfg)?;
+        let renderer = Renderer::from_device(
+            device.clone(),
+            queue.clone(),
+            adapter_summary,
+            format,
+            render_cfg,
+        )?;
 
         let surface_cfg = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1149,9 +1134,9 @@ where
     /// with the window's initial physical target size and locked swapchain format)
     /// and before frame 0 is extracted, rendered, or timed.
     ///
-    /// Integrated Apple Silicon Metal adapters start with HDR depth priming
-    /// enabled. For reference captures or sparse scenes, call
-    /// `renderer.set_depth_priming_enabled(false)` before warming.
+    /// HDR depth priming starts off on every adapter. For a profiled,
+    /// overdraw-heavy game, call `renderer.set_depth_priming_enabled(true)`
+    /// here before warming. Extra geometry can slow down sparse scenes.
     ///
     /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
     /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
@@ -2275,9 +2260,9 @@ where
     /// swapchain format) and before handing it to the overlapped render worker thread
     /// (and before frame 0 is extracted, rendered, or timed).
     ///
-    /// Integrated Apple Silicon Metal adapters start with HDR depth priming
-    /// enabled. For reference captures or sparse scenes, call
-    /// `renderer.set_depth_priming_enabled(false)` before warming.
+    /// HDR depth priming starts off on every adapter. For a profiled,
+    /// overdraw-heavy game, call `renderer.set_depth_priming_enabled(true)`
+    /// here before warming. Extra geometry can slow down sparse scenes.
     ///
     /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
     /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
@@ -4539,24 +4524,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
 
     #[test]
-    fn desktop_depth_priming_is_limited_to_integrated_apple_silicon_metal() {
-        use wgpu::{Backend, DeviceType};
-        assert_eq!(
-            desktop_depth_priming(Backend::Metal, DeviceType::IntegratedGpu),
-            cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        );
-        assert!(!desktop_depth_priming(
-            Backend::Vulkan,
-            DeviceType::IntegratedGpu
-        ));
-        assert!(!desktop_depth_priming(
-            Backend::Metal,
-            DeviceType::DiscreteGpu
-        ));
-        assert!(!desktop_depth_priming(Backend::Metal, DeviceType::Cpu));
-    }
-
-    #[test]
     fn renderer_init_warms_surface_shaders_before_frame_zero_and_preserves_sim_hash() {
         use crate::pipeline::OffscreenTarget;
         use scrim_core::glam::Vec3;
@@ -4592,9 +4559,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             ..wgpu::DeviceDescriptor::default()
         }))
         .expect("device");
-        let info = device.adapter_info();
-        let prime = desktop_depth_priming(info.backend, info.device_type);
-        let summary = AdapterSummary::from(info);
+        let summary = AdapterSummary::from(device.adapter_info());
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let (w, h) = (64u32, 64u32);
         let render_cfg = RenderConfig {
@@ -4662,8 +4627,14 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         // 1. Direct desktop path: run_renderer_init warms built-in HDR/planar passes + custom
         //    shaders once, preserves Sim::hash & tick 0, leaves last-frame stats/timings None,
         //    and frame 0 executes with 0 built-in pass setup and 0 shader misses.
-        let mut renderer =
-            desktop_renderer(device.clone(), queue.clone(), format, render_cfg).unwrap();
+        let mut renderer = Renderer::from_device(
+            device.clone(),
+            queue.clone(),
+            summary.clone(),
+            format,
+            render_cfg,
+        )
+        .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = calls.clone();
         let warm_for_hook = warm_frame.clone();
@@ -4671,13 +4642,13 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             calls_hook.fetch_add(1, Ordering::Relaxed);
             assert_eq!(s.tick(), 0);
             r.set_timing_enabled(true);
+            assert!(!r.depth_priming_enabled());
+            r.set_depth_priming_enabled(true);
+            assert!(r.depth_priming_enabled());
             let pass_stats = r.warm_passes(&warm_for_hook)?;
+            assert_eq!(pass_stats.counts.depth_prime_pipelines_built, 2);
             assert_eq!(pass_stats.target_size, [w, h]);
             assert_eq!(pass_stats.counts.hdr_pipelines_built, 1);
-            assert_eq!(
-                pass_stats.counts.depth_prime_pipelines_built,
-                2 * usize::from(prime)
-            );
             assert_eq!(pass_stats.counts.hdr_targets_resized, 1);
             assert_eq!(pass_stats.counts.planar_reflection_pipelines_built, 1);
             assert_eq!(pass_stats.counts.planar_reflection_targets_resized, 1);
@@ -4717,8 +4688,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let st = renderer.last_render_stats().unwrap();
         assert!(st.pass_setup.is_empty(), "{:?}", st.pass_setup);
         assert_eq!(st.reflection_passes, 1);
-        assert_eq!(st.depth_prime_draws > 0, prime);
-        assert_eq!(st.reflection_prime_draws > 0, prime);
+        assert!(st.depth_prime_draws > 0 && st.reflection_prime_draws > 0);
         assert_eq!(st.surface_shader_module_misses, 0);
         assert_eq!(st.surface_shader_pipeline_misses, 0);
         let timing = renderer.last_frame_timing().unwrap();
@@ -4727,13 +4697,18 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         assert_eq!(timing.cpu.surface_shader_compile_ms, 0.0);
 
         // 2. Overlapped path: warm before OverlappedRenderPipeline::new handoff, then submit frame 0.
-        let mut overlap_renderer =
-            desktop_renderer(device.clone(), queue.clone(), format, render_cfg).unwrap();
+        let mut overlap_renderer = Renderer::from_device(
+            device.clone(),
+            queue.clone(),
+            summary.clone(),
+            format,
+            render_cfg,
+        )
+        .unwrap();
         let warm_for_overlap = warm_frame.clone();
         let mut overlap_hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
             assert_eq!(s.tick(), 0);
-            // The hook can override the platform default before the worker starts.
-            r.set_depth_priming_enabled(false);
+            assert!(!r.depth_priming_enabled());
             let pass_stats = r.warm_passes(&warm_for_overlap)?;
             assert_eq!(pass_stats.counts.depth_prime_pipelines_built, 0);
             assert!(!pass_stats.is_noop());
