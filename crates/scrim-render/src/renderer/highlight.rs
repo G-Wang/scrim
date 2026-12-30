@@ -70,7 +70,9 @@ impl Renderer {
             })
     }
 
-    pub(super) fn prepare_highlight(&mut self, cfg: RenderConfig, skin: bool) {
+    pub(super) fn prepare_highlight(&mut self, cfg: RenderConfig, skin: bool) -> (usize, usize) {
+        let mut pipelines_built = 0usize;
+        let mut targets_resized = 0usize;
         if self.highlight.is_none() {
             let shader = self
                 .device
@@ -117,6 +119,8 @@ impl Renderer {
                     mapped_at_creation: false,
                 }),
             });
+            pipelines_built += 1;
+            targets_resized += 1;
         }
         let skinned = if skin
             && let Some(skin_state) = self.skin.as_ref()
@@ -129,13 +133,16 @@ impl Renderer {
         if let Some(h) = self.highlight.as_mut() {
             if let Some(pipe) = skinned {
                 h.skinned = Some(pipe);
+                pipelines_built += 1;
             }
             if (h.selected.texture().width(), h.selected.texture().height())
                 != (cfg.width, cfg.height)
             {
                 h.selected = make_sampleable_depth(&self.device, cfg.width, cfg.height);
+                targets_resized += 1;
             }
         }
+        (pipelines_built, targets_resized)
     }
 }
 

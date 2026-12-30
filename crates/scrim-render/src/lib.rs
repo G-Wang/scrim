@@ -142,11 +142,16 @@
 //! and planar-reflection color passes; directional/point shadow maps and occluded-highlight
 //! silhouettes test `alpha_cutoff` against base `albedo[3] * base_color_texture.a` (set
 //! `cast_shadow = false` for procedural dissolve effects). Unreferenced registered entries
-//! incur zero WGSL compilation or pipeline overhead; call `Renderer::warm_surface_shaders`
-//! (or `warm_surface_shaders_prepared`) before frame 0 to pre-compile expected pipeline
-//! variants and inspect per-frame misses via `FrameRenderStats::surface_shader_module_misses`
-//! and `surface_shader_pipeline_misses`. Frames with empty `surface_shaders` preserve
-//! `Frame::ir_hash` bit-for-bit.
+//! incur zero WGSL compilation or pipeline overhead; call `Renderer::warm_passes`
+//! (or `warm_passes_for_size` / `*_prepared`) before frame 0 to pre-build built-in
+//! HDR/post-FX, refraction, planar-reflection, shadow-atlas, skinning, SDR
+//! `transparent_background`, and `occluded_highlight` pipelines/targets, and pair
+//! with `Renderer::warm_surface_shaders` (or `warm_surface_shaders_prepared`) to
+//! pre-compile custom `SurfaceShader` variants. Inspect live per-frame setup and
+//! compile activity via `FrameRenderStats::{pass_setup, surface_shader_module_misses,
+//! surface_shader_pipeline_misses}` and `CpuTimingBreakdown::{pass_setup_ms,
+//! surface_shader_compile_ms, pass_setup_breakdown}`. Frames with empty
+//! `surface_shaders` preserve `Frame::ir_hash` bit-for-bit.
 
 #![forbid(unsafe_code)]
 
@@ -226,13 +231,14 @@ pub use multiview::{
 pub use multiview::{MultiviewCapture, MultiviewOutput, ViewMetadata};
 #[cfg(feature = "gpu")]
 pub use renderer::{
-    AdapterSummary, BackendPref, CpuTimingBreakdown, FramePacer, FrameRenderStats,
-    FrameRenderingTelemetry, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
-    MAX_CACHED_CUSTOM_MESHES, MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES,
-    MAX_CUSTOM_MESH_CACHE_BYTES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
+    AdapterSummary, BackendPref, BuiltInPassSetupCounts, BuiltInPassSetupTimings,
+    CpuTimingBreakdown, FramePacer, FrameRenderStats, FrameRenderingTelemetry, FrameTimingReport,
+    GpuPassTiming, GpuTimingReport, GpuTimingStatus, MAX_CACHED_CUSTOM_MESHES,
+    MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES, MAX_CUSTOM_MESH_CACHE_BYTES,
+    MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
     MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES,
-    MIN_SHADOW_SIZE, RenderConfig, Renderer, SunShadowSplitDiagnostics, SurfaceShaderWarmStats,
-    ViewRenderStats, ViewShadowDiagnostics,
+    MIN_SHADOW_SIZE, PassWarmStats, RenderConfig, Renderer, SunShadowSplitDiagnostics,
+    SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use sss_lut::{
     SSS_LUT_BYTES, SSS_LUT_HEIGHT, SSS_LUT_WIDTH, build_sss_lut_rgba16f, eval_sss_delta,

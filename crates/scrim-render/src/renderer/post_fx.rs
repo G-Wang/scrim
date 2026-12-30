@@ -158,6 +158,13 @@ pub(super) struct PostFxUniformsGpu {
 }
 const _: () = assert!(size_of::<PostFxUniformsGpu>() == 736);
 
+/// Outcome of [`HdrState::ensure_targets`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HdrTargetChange {
+    pub(super) targets_changed: bool,
+    pub(super) refraction_cleared: bool,
+}
+
 /// Lazily initialized HDR render targets, bloom pyramid, and post-FX pipelines.
 pub(super) struct HdrState {
     pub(super) hdr_sky_pipeline: wgpu::RenderPipeline,
@@ -743,18 +750,20 @@ impl HdrState {
     }
 
     /// Resizes HDR scene/post-FX targets when dimensions or PostFx settings change.
-    /// Returns `true` if previously allocated refraction snapshot targets were cleared
-    /// by a resize so the caller can rebuild `@group(1)` bind groups.
+    /// Reports whether any GPU target was allocated/resized and whether previously
+    /// allocated refraction snapshot targets were cleared by a resize.
     pub(super) fn ensure_targets(
         &mut self,
         device: &wgpu::Device,
         width: u32,
         height: u32,
         post_fx: &PostFxConfig,
-    ) -> bool {
+    ) -> HdrTargetChange {
+        let mut targets_changed = false;
         let mut refraction_cleared = false;
         let size_changed = self.width != width || self.height != height;
         if size_changed {
+            targets_changed = true;
             self.width = width;
             self.height = height;
             self.scene_hdr_view = make_hdr_target_with_copy(
@@ -778,6 +787,7 @@ impl HdrState {
         if need_bloom {
             if self.bloom_mips.is_empty() || self.bloom_requested_levels != post_fx.bloom.mip_levels
             {
+                targets_changed = true;
                 self.bloom_mips = build_bloom_mips(device, width, height, post_fx.bloom.mip_levels);
                 self.bloom_requested_levels = post_fx.bloom.mip_levels;
             }
@@ -788,6 +798,7 @@ impl HdrState {
         let need_ssgi = post_fx.ssgi.enabled && post_fx.ssgi.intensity > 0.0;
         if need_ssgi {
             if self.ssgi_view.is_none() {
+                targets_changed = true;
                 let ssgi_w = width.div_ceil(2);
                 let ssgi_h = height.div_ceil(2);
                 self.ssgi_view = Some(make_hdr_target(device, ssgi_w, ssgi_h, "scrim-ssgi-gather"));
@@ -795,7 +806,10 @@ impl HdrState {
         } else if self.ssgi_view.is_some() {
             self.ssgi_view = None;
         }
-        refraction_cleared
+        HdrTargetChange {
+            targets_changed,
+            refraction_cleared,
+        }
     }
 
     /// Lazily allocates full-resolution `Rgba16Float` + `Depth32Float` opaque-scene

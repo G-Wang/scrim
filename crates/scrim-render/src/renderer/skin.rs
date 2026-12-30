@@ -223,9 +223,9 @@ impl SkinState {
         shadow_bgl: &wgpu::BindGroupLayout,
         material_bgl: &wgpu::BindGroupLayout,
         target_format: wgpu::TextureFormat,
-    ) {
+    ) -> bool {
         if self.transparent_translucent_pipeline.is_some() {
-            return;
+            return false;
         }
         let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scrim-skin-transparent-main-layout"),
@@ -246,6 +246,7 @@ impl SkinState {
             "scrim-skin-transparent",
             true,
         ));
+        true
     }
 
     pub(super) fn ensure_hdr_pipelines(
@@ -255,9 +256,9 @@ impl SkinState {
         frame_bgl: &wgpu::BindGroupLayout,
         shadow_bgl: &wgpu::BindGroupLayout,
         material_bgl: &wgpu::BindGroupLayout,
-    ) {
+    ) -> bool {
         if self.hdr_opaque_pipeline.is_some() {
-            return;
+            return false;
         }
         let (opaque, translucent) = create_main_skin_pipelines(
             device,
@@ -272,6 +273,7 @@ impl SkinState {
         );
         self.hdr_opaque_pipeline = Some(opaque);
         self.hdr_translucent_pipeline = Some(translucent);
+        true
     }
 
     pub(super) fn ensure_reflection_pipelines(
@@ -281,9 +283,9 @@ impl SkinState {
         frame_bgl: &wgpu::BindGroupLayout,
         shadow_bgl: &wgpu::BindGroupLayout,
         material_bgl: &wgpu::BindGroupLayout,
-    ) {
+    ) -> bool {
         if self.refl_hdr_opaque_pipeline.is_some() {
-            return;
+            return false;
         }
         let (opaque, translucent) = create_main_skin_pipelines(
             device,
@@ -298,6 +300,7 @@ impl SkinState {
         );
         self.refl_hdr_opaque_pipeline = Some(opaque);
         self.refl_hdr_translucent_pipeline = Some(translucent);
+        true
     }
 }
 

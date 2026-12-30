@@ -14,6 +14,7 @@
 //!   merged union of sorted `[begin_ms, end_ms]` intervals so overlapping Metal
 //!   passes are never double-counted.
 
+use super::BuiltInPassSetupTimings;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
 
@@ -27,10 +28,13 @@ const RESOLVE_BUFFER_BYTES: u64 = (QUERIES_PER_SLOT as u64) * 8;
 /// Host CPU wall-clock breakdown for one render invocation (milliseconds).
 ///
 /// `total_wall_ms` is measured from the outer entry-to-exit wall clock of the
-/// render call — never computed by summing individual sub-spans. `readback_ms`
-/// covers the full synchronous readback phase (including `wait_ms`), while
-/// `wait_ms` isolates the host poll wait; both are `0.0` on host-surface
-/// `render_to_view*` calls.
+/// render call — never computed by summing individual sub-spans. `upload_prep_ms`
+/// covers the full resource-staging phase (including any first-use built-in
+/// `pass_setup_ms` and custom `surface_shader_compile_ms`, which are isolated
+/// separately so callers can distinguish cold setup from routine per-frame
+/// uploads). `readback_ms` covers the full synchronous readback phase (including
+/// `wait_ms`), while `wait_ms` isolates the host poll wait; both are `0.0` on
+/// host-surface `render_to_view*` calls.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CpuTimingBreakdown {
@@ -38,8 +42,21 @@ pub struct CpuTimingBreakdown {
     pub validate_ms: f64,
     /// World AABB union, shadow frustum fit, point-shadow planning, and per-view frustum culling.
     pub bounds_and_cull_ms: f64,
-    /// Skin upload plan, custom/primitive mesh staging, texture cache, and instance/uniform writes.
+    /// Skin upload plan, custom/primitive mesh staging, texture cache, instance/uniform writes,
+    /// plus any first-use `pass_setup_ms` and `surface_shader_compile_ms`.
     pub upload_prep_ms: f64,
+    /// First-use built-in pass pipeline compilation and render-target allocation/resize
+    /// sub-span within [`Self::upload_prep_ms`] (`0.0` when all built-in passes are already warm;
+    /// equals `pass_setup_breakdown.total_ms`).
+    #[serde(default)]
+    pub pass_setup_ms: f64,
+    /// Custom `SurfaceShader` WGSL module and pipeline compilation sub-span within
+    /// [`Self::upload_prep_ms`] (`0.0` when all referenced custom shaders hit cache).
+    #[serde(default)]
+    pub surface_shader_compile_ms: f64,
+    /// Per-family breakdown of [`Self::pass_setup_ms`] (`0.0` for any pass family that did no setup).
+    #[serde(default)]
+    pub pass_setup_breakdown: BuiltInPassSetupTimings,
     /// Command encoder creation and GPU render-pass command recording across views.
     pub encode_ms: f64,
     /// `wgpu::Queue::submit` host overhead.

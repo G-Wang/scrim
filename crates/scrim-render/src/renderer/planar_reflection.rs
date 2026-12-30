@@ -410,6 +410,13 @@ impl PlanarBlurResources {
     }
 }
 
+/// Outcome of [`PlanarReflectionState::ensure_size`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlanarResizeChange {
+    pub(super) targets_resized: bool,
+    pub(super) blur_pipeline_built: bool,
+}
+
 /// Lazily initialized GPU targets, mirrored `FrontFace::Cw` pipelines, staging buffer,
 /// and optional roughness-filter mip chain for horizontal planar reflections (`Issue #66`, `#159`).
 pub(super) struct PlanarReflectionState {
@@ -639,8 +646,8 @@ impl PlanarReflectionState {
     }
 
     /// Resizes reflection color/depth attachments or rebuilds the mip chain if
-    /// `(width, height, mip_levels)` changed. Returns `true` when targets were
-    /// recreated (requiring shadow bind group refresh).
+    /// `(width, height, mip_levels)` changed. Reports whether targets were recreated
+    /// (requiring shadow bind-group refresh) and whether the lazy blur pipeline was built.
     pub(super) fn ensure_size(
         &mut self,
         device: &wgpu::Device,
@@ -648,10 +655,13 @@ impl PlanarReflectionState {
         height: u32,
         mip_levels: u32,
         filterable_hdr: bool,
-    ) -> bool {
+    ) -> PlanarResizeChange {
         let mip_levels = mip_levels.max(1);
         if self.width == width && self.height == height && self.mip_levels == mip_levels {
-            return false;
+            return PlanarResizeChange {
+                targets_resized: false,
+                blur_pipeline_built: false,
+            };
         }
         let targets = create_reflection_targets(device, width, height, mip_levels);
         self.width = width;
@@ -662,15 +672,21 @@ impl PlanarReflectionState {
         self.color_mip_views = targets.color_mip_views;
         self._depth_tex = targets.depth_tex;
         self.depth_view = targets.depth_view;
+        let mut blur_pipeline_built = false;
         if mip_levels > 1 {
-            let blur = self
-                .blur
-                .get_or_insert_with(|| PlanarBlurResources::new(device, filterable_hdr));
+            if self.blur.is_none() {
+                self.blur = Some(PlanarBlurResources::new(device, filterable_hdr));
+                blur_pipeline_built = true;
+            }
+            let blur = self.blur.as_ref().expect("just initialized blur");
             self.mip_src_bgs = blur.build_mip_bind_groups(device, &self.color_mip_views);
         } else {
             self.mip_src_bgs.clear();
         }
-        true
+        PlanarResizeChange {
+            targets_resized: true,
+            blur_pipeline_built,
+        }
     }
 
     /// Encodes progressive 13-tap Jimenez downsample passes for mips `1..mip_levels`
