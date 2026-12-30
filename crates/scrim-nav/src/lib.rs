@@ -21,8 +21,14 @@
 //!   custom area/cost volumes), erodes by `agent_radius`, and merges into
 //!   T-junction-free convex polygons (`<= 16` vertices).
 //! - **Deterministic queries & pathfinding ([`query`]):** [`nearest_point`],
-//!   [`raycast_nav`], [`move_along_surface`], and [`find_path`] (admissible A*
-//!   with total-order tie-breaking + exact `O(N)` Lee–Preparata deque funnel string-pulling).
+//!   [`raycast_nav`], [`move_along_surface`], and [`find_path`] (deterministic A*
+//!   with total-order tie-breaking + exact `O(N)` Lee–Preparata deque funnel
+//!   string-pulling when obstacle-free, and bounded portal-keyed obstacle-aware A*
+//!   retaining up to `8` widest clipped portal gaps (`>= max(1e-3 m, 1e-6 * portal_len)`
+//!   when obstacles clip a shared edge—including stepped multi-level risers) with
+//!   `48`-candidate intra-polygon detour legs, fan-surface checks on non-planar
+//!   polygons, wall-sealing across multi-polygon floors, and coplanar/surface-verified
+//!   shortcutting when active blocking obstacles overlap the mesh).
 //! - **Steering & local avoidance ([`steering`]):** Budgeted per-tick replanning,
 //!   smooth arrival braking, reciprocal predictive peer avoidance with right-hand
 //!   symmetry breaking, dynamic obstacle avoidance, and optional surface clamping.
