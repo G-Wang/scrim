@@ -35,10 +35,13 @@
 //!   `OverlappedDesktopRunner`, and `OverlappedRenderPipeline`, keeping the
 //!   default 1:1 path allocation-free and keeping `OverlayContext` /
 //!   `SnapshotOverlayContext` / `LiveSession` input normalization at native
-//!   surface resolution). Under their
+//!   surface resolution), and opt-in runtime-switchable relative pointer capture
+//!   (`with_pointer_capture` / `PointerCapture` with `Locked -> Confined -> None`
+//!   grab fallback, single-source `DeviceEvent::MouseMotion` routing, and automatic
+//!   focus/occlusion/minimize/close/`Drop` release). Under their
 //!   read-only contract (without mutating reflected `Sim::world` state; draining
 //!   hash-invisible `World` host observers is safe), desktop extractors,
-//!   overlays, init hooks, and post-tick observers never affect `Sim::hash`,
+//!   overlays, init hooks, pointer-capture policies, and post-tick observers never affect `Sim::hash`,
 //!   snapshots, or the returned [`scrim_core::InputRecord`], and ordinary offline
 //!   `Renderer::render` / `scrim clip` captures do not execute desktop overlays.
 //! - **Opt-in `scrim-ui` overlay bridge (`ui` feature):** `ui_overlay` exposes
@@ -70,6 +73,8 @@
 
 #[cfg(any(feature = "window", feature = "ui"))]
 pub mod pipeline;
+#[cfg(feature = "window")]
+mod pointer_capture;
 #[cfg(any(feature = "window", feature = "ui"))]
 mod scene_scale;
 pub mod session;
@@ -124,7 +129,8 @@ pub use ui_overlay::{
 
 #[cfg(feature = "window")]
 pub use window::{
-    DesktopRunner, OverlappedDesktopRunner, OverlayContext, clamp_surface_size,
+    DesktopRunner, OverlappedDesktopRunner, OverlayContext, PointerCapture, PointerCaptureError,
+    PointerCaptureMode, PointerCaptureStatus, PointerGrabMode, clamp_surface_size,
     pick_surface_format, run_desktop, run_desktop_with_overlay, translate_mouse_button,
     translate_physical_key, translate_scroll_delta,
 };
