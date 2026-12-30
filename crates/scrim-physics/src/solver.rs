@@ -4,6 +4,8 @@
 //! Zero `HashMap`/`HashSet`, zero mutable globals, strictly canonical `Entity`
 //! and `f32::total_cmp` ordering for `x86_64 == arm64` bit-exact parity.
 
+mod contact_plan;
+
 use crate::angular::{
     self, ZERO_MAT3, add3, clamp_len3, cross3, dot3, f64_to_quat, f64_to_v3,
     integrate_dynamic_angular_substep, mat3_mul_vec3, point_velocity_f64, quat_exp_step_f64,
@@ -473,6 +475,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
     let emit_substep_contacts = ctx.can_emit::<SubstepContactEvent>();
     let mut substep_contacts: Vec<SubstepContactEvent> = Vec::new();
     let mut last_broadphase_pairs = 0u32;
+    let mut contact_plan = Vec::new();
 
     // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
     for step_idx in 0..substeps {
@@ -723,118 +726,13 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             // so linear velocity and angular velocity share identical f64 precision across all
             // PGS iterations (avoiding sub-ULP f32 linear loss on fast light props).
             let mut vel_f64: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.vel)).collect();
-            for _ in 0..cfg.solver_iterations {
-                for c in &mut contacts {
-                    if c.sensor {
-                        continue;
-                    }
-                    let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
-                    let inv_mb = c.idx_b.map_or(0.0, |ib| f64::from(bodies[ib].inv_mass));
-                    let inv_ia = bodies[c.idx_a].inv_inertia_world;
-                    let inv_ib = c.idx_b.map_or(ZERO_MAT3, |ib| bodies[ib].inv_inertia_world);
-
-                    let n = v3_to_f64(c.normal);
-                    let p = v3_to_f64(c.point);
-                    let ra = sub3(p, v3_to_f64(bodies[c.idx_a].pos));
-                    let rb = c
-                        .idx_b
-                        .map_or([0.0; 3], |ib| sub3(p, v3_to_f64(bodies[ib].pos)));
-
-                    let rn_a = cross3(ra, n);
-                    let rn_b = cross3(rb, n);
-                    let k_n = inv_ma
-                        + inv_mb
-                        + dot3(rn_a, mat3_mul_vec3(inv_ia, rn_a))
-                        + dot3(rn_b, mat3_mul_vec3(inv_ib, rn_b));
-                    if k_n <= 0.0 {
-                        continue;
-                    }
-
-                    let va = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
-                    let vb = c.idx_b.map_or([0.0; 3], |ib| {
-                        point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
-                    });
-                    let vn = dot3(sub3(va, vb), n);
-                    let dj = (f64::from(c.bounce_bias) - vn) / k_n;
-                    let new_j = dmath::max_f64(c.acc_normal_f64 + dj, 0.0);
-                    let delta_j = new_j - c.acc_normal_f64;
-                    c.acc_normal_f64 = new_j;
-                    c.acc_normal_impulse = angular::canon_f32(new_j as f32);
-
-                    if delta_j != 0.0 {
-                        let imp_n = scale3(n, delta_j);
-                        vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(imp_n, inv_ma));
-                        bodies[c.idx_a].omega = add3(
-                            bodies[c.idx_a].omega,
-                            mat3_mul_vec3(inv_ia, cross3(ra, imp_n)),
-                        );
-                        if let Some(ib) = c.idx_b {
-                            vel_f64[ib] = sub3(vel_f64[ib], scale3(imp_n, inv_mb));
-                            bodies[ib].omega =
-                                sub3(bodies[ib].omega, mat3_mul_vec3(inv_ib, cross3(rb, imp_n)));
-                        }
-                    }
-
-                    if c.friction > 0.0
-                        && (c.acc_normal_f64 > 0.0
-                            || dot3(c.acc_tangent_f64, c.acc_tangent_f64) > 0.0)
-                    {
-                        let (t1, t2) = tangent_basis_f64(n);
-                        let va2 = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
-                        let vb2 = c.idx_b.map_or([0.0; 3], |ib| {
-                            point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
-                        });
-                        let rv2 = sub3(va2, vb2);
-                        let vt1 = dot3(rv2, t1);
-                        let vt2 = dot3(rv2, t2);
-
-                        let rt1_a = cross3(ra, t1);
-                        let rt2_a = cross3(ra, t2);
-                        let rt1_b = cross3(rb, t1);
-                        let rt2_b = cross3(rb, t2);
-                        let inv_m_sum = inv_ma + inv_mb;
-                        let a00 = inv_m_sum
-                            + dot3(rt1_a, mat3_mul_vec3(inv_ia, rt1_a))
-                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt1_b));
-                        let a11 = inv_m_sum
-                            + dot3(rt2_a, mat3_mul_vec3(inv_ia, rt2_a))
-                            + dot3(rt2_b, mat3_mul_vec3(inv_ib, rt2_b));
-                        let a01 = dot3(rt1_a, mat3_mul_vec3(inv_ia, rt2_a))
-                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt2_b));
-                        let det = a00 * a11 - a01 * a01;
-
-                        let (dj1, dj2) = if det > 1.0e-24 {
-                            (
-                                -(a11 * vt1 - a01 * vt2) / det,
-                                -(-a01 * vt1 + a00 * vt2) / det,
-                            )
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let cand_t =
-                            add3(c.acc_tangent_f64, add3(scale3(t1, dj1), scale3(t2, dj2)));
-                        let max_t = f64::from(c.friction) * c.acc_normal_f64;
-                        let clamped_t = clamp_len3(cand_t, max_t);
-                        let delta_t = sub3(clamped_t, c.acc_tangent_f64);
-                        c.acc_tangent_f64 = clamped_t;
-
-                        if dot3(delta_t, delta_t) > 0.0 {
-                            vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(delta_t, inv_ma));
-                            bodies[c.idx_a].omega = add3(
-                                bodies[c.idx_a].omega,
-                                mat3_mul_vec3(inv_ia, cross3(ra, delta_t)),
-                            );
-                            if let Some(ib) = c.idx_b {
-                                vel_f64[ib] = sub3(vel_f64[ib], scale3(delta_t, inv_mb));
-                                bodies[ib].omega = sub3(
-                                    bodies[ib].omega,
-                                    mat3_mul_vec3(inv_ib, cross3(rb, delta_t)),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            contact_plan::sweep_contacts(
+                &mut bodies,
+                &mut contacts,
+                &mut vel_f64,
+                cfg.solver_iterations,
+                &mut contact_plan,
+            );
             for (b, v) in bodies.iter_mut().zip(vel_f64) {
                 if b.kind == BodyKind::Dynamic {
                     b.vel = f64_to_v3(v);
