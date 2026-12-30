@@ -645,6 +645,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::core_plugin_order_edge_hash".to_string(),
         case_m8_core_plugin_order_edge_hash(),
     );
+    cases.insert(
+        "m8::render_ir_texture_mips_hash".to_string(),
+        case_m8_render_ir_texture_mips_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -10672,6 +10676,95 @@ fn case_m8_core_plugin_order_edge_hash() -> u64 {
     h.finish()
 }
 
+/// Issue #256 golden determinism gate: exercises opt-in `TextureData::with_mips(true)`,
+/// exact `mip_level_count()` & `resident_byte_size()` across 1D/NPOT/1x1 textures,
+/// backward-compatible serde round-tripping, gated `Frame::ir_hash()` separation,
+/// `Frame::texture_budget()` resident-byte accounting, and conditional `to_inspect_json()` fields.
+fn case_m8_render_ir_texture_mips_hash() -> u64 {
+    use scrim_math::glam::Vec3;
+    use scrim_render::{Frame, Instance, Material, Primitive, TextureData};
+
+    let mut stripe_rgba = Vec::with_capacity(512 * 4);
+    for x in 0..512u32 {
+        let v = if x % 2 == 0 { 255u8 } else { 0u8 };
+        stripe_rgba.extend_from_slice(&[v, v, v, 255]);
+    }
+    let stripe_off = TextureData::from_rgba_srgb(512, 1, stripe_rgba).expect("512x1 sRGB");
+    let stripe_on = stripe_off.clone().with_mips(true);
+    assert_eq!(stripe_off.mip_level_count(), 1);
+    assert_eq!(stripe_off.resident_byte_size(), 2_048);
+    assert_eq!(stripe_on.mip_level_count(), 10);
+    assert_eq!(stripe_on.resident_byte_size(), 4_092);
+
+    let npot_lin = TextureData::from_rgba_linear(3, 5, vec![128; 3 * 5 * 4])
+        .expect("3x5 linear")
+        .with_mips(true);
+    assert_eq!(npot_lin.mip_level_count(), 3);
+    assert_eq!(npot_lin.resident_byte_size(), 72);
+
+    let dot_on = TextureData::from_rgba_srgb(1, 1, [188, 188, 188, 255])
+        .expect("1x1 sRGB")
+        .with_mips(true);
+    assert_eq!(dot_on.mip_level_count(), 1);
+    assert_eq!(dot_on.resident_byte_size(), 4);
+
+    let mut f_off = Frame::default();
+    f_off.textures.insert(1, stripe_off);
+    f_off.instances.push(Instance::new(
+        1,
+        "plane",
+        Primitive::plane(2.0, 2.0),
+        Vec3::ZERO,
+        Material::matte(1.0, 1.0, 1.0, 0.9).with_base_color_texture(1, [1.0; 2], [0.0; 2]),
+    ));
+    let ir_off = f_off.ir_hash().expect("unmipped ir_hash");
+    let insp_off = f_off.to_inspect_json(64, 64).expect("unmipped inspect");
+    assert!(insp_off["textures"][0].get("generate_mips").is_none());
+
+    let mut f_on = f_off;
+    f_on.textures.insert(1, stripe_on);
+    f_on.textures.insert(2, npot_lin);
+    f_on.textures.insert(3, dot_on);
+    f_on.instances[0].material = f_on.instances[0].material.with_normal_texture(2, 1.0);
+    let ir_on = f_on.ir_hash().expect("mipped ir_hash");
+    assert_ne!(ir_on, ir_off);
+
+    let budget = f_on.texture_budget();
+    assert!(budget.is_within_limits());
+    assert_eq!(budget.registered_count, 3);
+    assert_eq!(budget.registered_bytes, 4_092 + 72 + 4);
+    assert_eq!(budget.referenced_count, 2);
+    assert_eq!(budget.referenced_bytes, 4_092 + 72);
+    assert_eq!(budget.largest_referenced[0].key, 1);
+    assert_eq!(budget.largest_referenced[0].bytes, 4_092);
+    assert_eq!(budget.largest_referenced[1].key, 2);
+    assert_eq!(budget.largest_referenced[1].bytes, 72);
+
+    let rt: Frame = serde_json::from_str(&serde_json::to_string(&f_on).expect("ser")).expect("de");
+    assert_eq!(rt, f_on);
+    assert_eq!(rt.ir_hash().expect("rt ir_hash"), ir_on);
+
+    let insp_on = f_on.to_inspect_json(64, 64).expect("mipped inspect");
+    assert_eq!(insp_on["textures"][0]["generate_mips"], true);
+    assert_eq!(insp_on["textures"][0]["mip_level_count"], 10);
+    assert_eq!(insp_on["textures"][0]["resident_byte_size"], 4_092);
+    assert_eq!(insp_on["textures"][1]["mip_level_count"], 3);
+    assert_eq!(insp_on["textures"][1]["resident_byte_size"], 72);
+    assert_eq!(insp_on["textures"][2]["mip_level_count"], 1);
+    assert_eq!(insp_on["textures"][2]["resident_byte_size"], 4);
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::render_ir_texture_mips_hash");
+    h.write_str(&ir_off);
+    h.write_str(&ir_on);
+    h.write_u64(budget.registered_bytes);
+    h.write_u64(budget.referenced_bytes);
+    h.write_u32(f_on.textures[&1].mip_level_count());
+    h.write_u32(f_on.textures[&2].mip_level_count());
+    h.write_u32(f_on.textures[&3].mip_level_count());
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -11072,7 +11165,11 @@ mod tests {
             report.cases.get("m8::core_plugin_order_edge_hash"),
             Some(&0xe5f1_4857_5fe8_a820)
         );
-        assert_eq!(report.aggregate_hash, 0x1516_cdbe_64b8_648a);
+        assert_eq!(
+            report.cases.get("m8::render_ir_texture_mips_hash"),
+            Some(&0xa625_34a7_5b16_b525)
+        );
+        assert_eq!(report.aggregate_hash, 0xbac2_687e_ec12_478d);
     }
 
     #[test]

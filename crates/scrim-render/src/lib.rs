@@ -37,7 +37,7 @@
 //! (`normal_texture`, `metallic_roughness_texture`) — and clone it into
 //! [`Frame::textures`] by a stable numeric key. Cloning shares pixels. The
 //! renderer binds only referenced keys and replaces an upload when dimensions,
-//! color space, or pixel content change.
+//! color space, mipmap flag, or pixel content change.
 //!
 //! ```
 //! use scrim_render::{Frame, Material, TextureData};
@@ -55,11 +55,24 @@
 //!
 //! Without `alpha_cutoff`, even a single non-opaque pixel in `base_color_texture`
 //! routes the instance through sorted blending without shadow casting or depth writes.
-//! Sampling is bilinear with repeat addressing. The first row maps to V=0,
+//! Sampling is bilinear (or isotropic trilinear when a [`TextureData`] opts in via
+//! [`TextureData::with_mips`]`(true)`) with repeat addressing. When `with_mips(true)`
+//! is enabled, the renderer deterministically generates a full CPU mip chain down to
+//! `1×1` using an exact NPOT polyphase separable box filter (premultiplied linear light
+//! for `Srgb`, per-channel independent for `Linear`), budgets full
+//! [`TextureData::resident_byte_size`] against [`MAX_REGISTERED_TEXTURE_BYTES`] /
+//! [`MAX_FRAME_TEXTURE_BYTES`], and filters implicit-derivative material slots
+//! (`base_color`, `normal`, `metallic_roughness`, `emissive`, plus cutout shadow /
+//! occluded-highlight `base_color`); explicit-LOD `0.0` slots (`micro_detail`,
+//! `lightmap`, `sun.light_filter`, `surface_field`) remain mip-0-only (enabling
+//! `with_mips(true)` on them or on unreferenced textures still charges full
+//! `resident_byte_size()` and uploads the full chain when referenced), anisotropy stays
+//! isotropic (`1×`), and alpha-coverage preservation for `alpha_cutoff` cutouts and
+//! Toksvig/renormalized normal mips are not performed. The first row maps to V=0,
 //! which runs along the *bottom* of a cube side. To stand an upright image
 //! there use scale `[1., -1.]`, offset `[0., 1.]`. The scale and offset apply
 //! before wrapping. Each component and each textured input UV is bounded by
-//! [`MAX_UV_MAGNITUDE`]. Mipmapping is outside this slice.
+//! [`MAX_UV_MAGNITUDE`].
 //!
 //! Existing constructors and serialized frames default to neutral fallbacks,
 //! unchanged UVs and an empty registry. When migrating exhaustive `Frame` or

@@ -3209,4 +3209,432 @@ mod highlight_ir_tests {
         assert_ne!(h_clean, h_stale);
         assert_ne!(clean_json, stale_json);
     }
+
+    #[test]
+    fn issue_256_texture_mips_ir_budget_serde_and_inspect() {
+        // 1. Exact mip_level_count() and resident_byte_size() across PoT, 1D, NPOT, odd/even, 1x1, 4095, and 4K.
+        let cases: &[(u32, u32, u32, usize)] = &[
+            (1, 1, 1, 4),
+            (2, 1, 2, 12),
+            (1, 2, 2, 12),
+            (2, 3, 2, 28),
+            (3, 2, 2, 28),
+            (4, 4, 3, 84),
+            (3, 5, 3, 72),
+            (5, 3, 3, 72),
+            (7, 13, 4, 452),
+            (512, 1, 10, 4_092),
+            (1, 512, 10, 4_092),
+        ];
+        for &(w, h, expected_levels, expected_resident) in cases {
+            let unmipped = TextureData::from_rgba_srgb(w, h, vec![128; (w * h * 4) as usize])
+                .expect("valid texture");
+            assert!(!unmipped.generate_mips());
+            assert_eq!(unmipped.mip_level_count(), 1);
+            assert_eq!(unmipped.resident_byte_size(), unmipped.byte_size());
+
+            let mipped = unmipped.clone().with_mips(true);
+            assert!(mipped.generate_mips());
+            assert_eq!(mipped.mip_level_count(), expected_levels, "{w}x{h}");
+            assert_eq!(mipped.resident_byte_size(), expected_resident, "{w}x{h}");
+            assert_eq!(mipped.byte_size(), (w * h * 4) as usize, "{w}x{h}");
+            assert_ne!(mipped, unmipped);
+            assert_eq!(mipped.with_mips(false), unmipped);
+        }
+
+        // Odd max-minus-1 4095x4095 exact resident_byte_size (12 levels, 89,413,008 B).
+        let tex_4095 = TextureData::from_rgba_srgb(4095, 4095, vec![0; 4095 * 4095 * 4])
+            .expect("4095x4095 texture")
+            .with_mips(true);
+        assert_eq!(tex_4095.mip_level_count(), 12);
+        assert_eq!(tex_4095.resident_byte_size(), 89_413_008);
+        drop(tex_4095);
+
+        // 4096x4096 exact resident_byte_size (13 levels, 89,478,484 B <= 128 MiB).
+        let tex_4k_unmipped = TextureData::from_rgba_srgb(
+            MAX_TEXTURE_DIMENSION,
+            MAX_TEXTURE_DIMENSION,
+            vec![0; MAX_TEXTURE_BYTES],
+        )
+        .expect("4k texture");
+        let tex_4k_mipped = tex_4k_unmipped.clone().with_mips(true);
+        assert_eq!(tex_4k_mipped.mip_level_count(), 13);
+        assert_eq!(tex_4k_mipped.byte_size(), 67_108_864);
+        assert_eq!(tex_4k_mipped.resident_byte_size(), 89_478_484);
+
+        // 2. Serde backward compatibility: generate_mips omitted when false, preserved when true,
+        //    legacy JSON without generate_mips defaults to false, deny_unknown_fields stays enforced.
+        let stripe_srgb = TextureData::from_rgba_srgb(512, 1, vec![255; 512 * 4]).unwrap();
+        let stripe_srgb_val = serde_json::to_value(&stripe_srgb).unwrap();
+        assert!(
+            stripe_srgb_val.get("generate_mips").is_none(),
+            "unmipped texture must omit generate_mips on wire"
+        );
+        assert!(stripe_srgb_val.get("color_space").is_none());
+        let stripe_srgb_back: TextureData = serde_json::from_value(stripe_srgb_val).unwrap();
+        assert_eq!(stripe_srgb_back, stripe_srgb);
+
+        let stripe_mipped = stripe_srgb.clone().with_mips(true);
+        let stripe_mipped_val = serde_json::to_value(&stripe_mipped).unwrap();
+        assert_eq!(stripe_mipped_val["generate_mips"], true);
+        assert!(stripe_mipped_val.get("color_space").is_none());
+        assert_eq!(
+            serde_json::from_value::<TextureData>(stripe_mipped_val).unwrap(),
+            stripe_mipped
+        );
+
+        let npot_lin = TextureData::from_rgba_linear(3, 5, vec![64; 3 * 5 * 4])
+            .unwrap()
+            .with_mips(true);
+        let npot_lin_val = serde_json::to_value(&npot_lin).unwrap();
+        assert_eq!(npot_lin_val["generate_mips"], true);
+        assert_eq!(npot_lin_val["color_space"], "linear");
+        assert_eq!(
+            serde_json::from_value::<TextureData>(npot_lin_val.clone()).unwrap(),
+            npot_lin
+        );
+
+        let mut forged = npot_lin_val;
+        forged["mip_level_count"] = json!(3);
+        assert!(
+            serde_json::from_value::<TextureData>(forged).is_err(),
+            "deny_unknown_fields must still reject derived mip_level_count on input"
+        );
+
+        // 3. ir_hash() invariance when false and separation when true (including 1x1 and unreferenced).
+        let mut f = Frame::default();
+        f.instances.push(Instance::new(
+            1,
+            "strip",
+            Primitive::plane(2.0, 2.0),
+            Vec3::ZERO,
+            Material::matte(1.0, 1.0, 1.0, 0.9).with_base_color_texture(10, [1.0; 2], [0.0; 2]),
+        ));
+        f.textures.insert(10, stripe_srgb.clone());
+        let h_unmipped = f.ir_hash().unwrap();
+        f.textures.insert(10, stripe_srgb.clone().with_mips(false));
+        assert_eq!(f.ir_hash().unwrap(), h_unmipped);
+        f.textures.insert(10, stripe_mipped.clone());
+        let h_mipped = f.ir_hash().unwrap();
+        assert_ne!(h_mipped, h_unmipped);
+
+        // Even a 1x1 texture with generate_mips == true changes ir_hash (explicit IR flag).
+        let dot_unmipped = TextureData::from_rgba_srgb(1, 1, [200, 100, 50, 255]).unwrap();
+        let dot_mipped = dot_unmipped.clone().with_mips(true);
+        let mut f1 = Frame::default();
+        f1.textures.insert(1, dot_unmipped);
+        let h1_off = f1.ir_hash().unwrap();
+        f1.textures.insert(1, dot_mipped);
+        let h1_on = f1.ir_hash().unwrap();
+        assert_ne!(h1_off, h1_on);
+
+        // Moving generate_mips between two registered keys produces distinct hashes.
+        let mut fa = Frame::default();
+        fa.textures.insert(1, stripe_mipped.clone());
+        fa.textures.insert(2, stripe_srgb.clone());
+        let mut fb = Frame::default();
+        fb.textures.insert(1, stripe_srgb.clone());
+        fb.textures.insert(2, stripe_mipped.clone());
+        assert_ne!(fa.ir_hash().unwrap(), fb.ir_hash().unwrap());
+
+        // 4. Conditional to_inspect_json metadata (omitted when false, populated when true).
+        let insp_mix = fa.to_inspect_json(64, 64).unwrap();
+        let t1 = &insp_mix["textures"][0];
+        let t2 = &insp_mix["textures"][1];
+        assert_eq!(t1["key"], 1);
+        assert_eq!(t1["byte_size"], 2_048);
+        assert_eq!(t1["generate_mips"], true);
+        assert_eq!(t1["mip_level_count"], 10);
+        assert_eq!(t1["resident_byte_size"], 4_092);
+        assert_eq!(t2["key"], 2);
+        assert_eq!(t2["byte_size"], 2_048);
+        assert!(t2.get("generate_mips").is_none());
+        assert!(t2.get("mip_level_count").is_none());
+        assert!(t2.get("resident_byte_size").is_none());
+
+        // 5. Resident byte budgeting in Frame::texture_budget() and Frame::validate():
+        //    - Single 4096x4096 mipped texture fits MAX_FRAME_TEXTURE_BYTES (89.48 MiB <= 128 MiB).
+        //    - Two 4096x4096 unmipped textures fit MAX_FRAME_TEXTURE_BYTES (128 MiB == 128 MiB),
+        //      whereas two 4096x4096 mipped textures (178.96 MiB > 128 MiB) fail validate() cleanly.
+        let mut single_4k = Frame::default();
+        single_4k.textures.insert(1, tex_4k_mipped.clone());
+        single_4k.instances.push(Instance::new(
+            1,
+            "k1",
+            Primitive::cube(1.0, 1.0, 1.0),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(1, [1.0; 2], [0.0; 2]),
+        ));
+        single_4k.validate().expect("single 4k mipped fits 128 MiB");
+        let b1 = single_4k.texture_budget();
+        assert!(b1.is_within_limits());
+        assert_eq!(b1.registered_bytes, 89_478_484);
+        assert_eq!(b1.referenced_bytes, 89_478_484);
+        assert_eq!(b1.largest_referenced[0].bytes, 89_478_484);
+
+        let mut two_unmipped = Frame::default();
+        for k in 1..=2u64 {
+            two_unmipped.textures.insert(k, tex_4k_unmipped.clone());
+            two_unmipped.instances.push(Instance::new(
+                k,
+                "u",
+                Primitive::cube(1.0, 1.0, 1.0),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        two_unmipped
+            .validate()
+            .expect("two unmipped 4k textures == 128 MiB");
+
+        let mut two_mipped = two_unmipped;
+        two_mipped.textures.insert(1, tex_4k_mipped.clone());
+        two_mipped.textures.insert(2, tex_4k_mipped.clone());
+        let b2 = two_mipped.texture_budget();
+        assert!(!b2.is_within_limits());
+        assert_eq!(b2.referenced_bytes, 2 * 89_478_484);
+        assert_eq!(
+            b2.over_budget_bytes(),
+            2 * 89_478_484 - MAX_FRAME_TEXTURE_BYTES as u64
+        );
+        let err2 = two_mipped.validate().unwrap_err();
+        assert_eq!(err2.code, "E-RENDER");
+        assert!(
+            err2.message.contains("over byte limit by 44739240 bytes"),
+            "{}",
+            err2.message
+        );
+
+        // 3 mipped 4K textures = 268,435,452 B (4 B under MAX_REGISTERED_TEXTURE_BYTES = 268,435,456 B);
+        // adding one 2x1 unmipped texture (8 B) overflows MAX_REGISTERED_TEXTURE_BYTES by 4 B.
+        let mut reg_3 = Frame::default();
+        for k in 1..=3u64 {
+            reg_3.textures.insert(k, tex_4k_mipped.clone());
+        }
+        reg_3
+            .validate()
+            .expect("3 registered 4k mipped fit 256 MiB with 4 B to spare");
+        assert_eq!(reg_3.texture_budget().remaining_registered_bytes(), 4);
+        reg_3
+            .textures
+            .insert(4, TextureData::from_rgba_srgb(2, 1, [255; 8]).unwrap());
+        let reg_err = reg_3.validate().unwrap_err();
+        assert_eq!(reg_err.code, "E-RENDER");
+        assert!(
+            reg_err.message.contains("over byte limit by 4 bytes"),
+            "{}",
+            reg_err.message
+        );
+        drop(reg_3);
+        drop(single_4k);
+        drop(two_mipped);
+        drop(tex_4k_unmipped);
+        drop(tex_4k_mipped);
+
+        // 6. Direct `bounded_textures` deserialization resident-byte boundary enforcement:
+        //    3 × 4096×4096 mipped (268,435,452 B resident, only 192 MiB mip-0!) + 1×1 (4 B)
+        //    equals exact MAX_REGISTERED_TEXTURE_BYTES (268,435,456 B) and succeeds, while
+        //    replacing the trailing 1×1 with 2×1 (8 B) overflows by 4 B and fails cleanly.
+        #[derive(Clone, Copy)]
+        struct TexSpec {
+            key: u64,
+            width: u32,
+            height: u32,
+            generate_mips: bool,
+        }
+        struct ZeroSeq(usize);
+        impl<'de> serde::de::SeqAccess<'de> for ZeroSeq {
+            type Error = serde::de::value::Error;
+            fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                if self.0 == 0 {
+                    return Ok(None);
+                }
+                self.0 -= 1;
+                seed.deserialize(serde::de::IntoDeserializer::<Self::Error>::into_deserializer(0u8))
+                    .map(Some)
+            }
+        }
+        struct ZeroSeqDe(usize);
+        impl<'de> serde::Deserializer<'de> for ZeroSeqDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(ZeroSeq(self.0))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        struct TexMapAccess {
+            spec: TexSpec,
+            field: u8,
+        }
+        impl<'de> serde::de::MapAccess<'de> for TexMapAccess {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                let name = match self.field {
+                    0 => "width",
+                    1 => "height",
+                    2 => "rgba",
+                    3 if self.spec.generate_mips => "generate_mips",
+                    _ => return Ok(None),
+                };
+                self.field += 1;
+                seed.deserialize(
+                    serde::de::IntoDeserializer::<Self::Error>::into_deserializer(name),
+                )
+                .map(Some)
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.field - 1 {
+                    0 => seed.deserialize(
+                        serde::de::IntoDeserializer::<Self::Error>::into_deserializer(
+                            self.spec.width,
+                        ),
+                    ),
+                    1 => seed.deserialize(
+                        serde::de::IntoDeserializer::<Self::Error>::into_deserializer(
+                            self.spec.height,
+                        ),
+                    ),
+                    2 => seed.deserialize(ZeroSeqDe(
+                        self.spec.width as usize * self.spec.height as usize * 4,
+                    )),
+                    3 => seed.deserialize(
+                        serde::de::IntoDeserializer::<Self::Error>::into_deserializer(
+                            self.spec.generate_mips,
+                        ),
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        struct TexDe(TexSpec);
+        impl<'de> serde::Deserializer<'de> for TexDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(TexMapAccess {
+                    spec: self.0,
+                    field: 0,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        struct RegistryAccess<'a> {
+            specs: &'a [TexSpec],
+            idx: usize,
+        }
+        impl<'de> serde::de::MapAccess<'de> for RegistryAccess<'_> {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                if self.idx >= self.specs.len() {
+                    return Ok(None);
+                }
+                let key = self.specs[self.idx].key;
+                seed.deserialize(serde::de::IntoDeserializer::<Self::Error>::into_deserializer(key))
+                    .map(Some)
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let spec = self.specs[self.idx];
+                self.idx += 1;
+                seed.deserialize(TexDe(spec))
+            }
+        }
+        struct RegistryDe<'a>(&'a [TexSpec]);
+        impl<'de> serde::Deserializer<'de> for RegistryDe<'_> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(RegistryAccess {
+                    specs: self.0,
+                    idx: 0,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let exact_cap_specs = [
+            TexSpec {
+                key: 1,
+                width: 4096,
+                height: 4096,
+                generate_mips: true,
+            },
+            TexSpec {
+                key: 2,
+                width: 4096,
+                height: 4096,
+                generate_mips: true,
+            },
+            TexSpec {
+                key: 3,
+                width: 4096,
+                height: 4096,
+                generate_mips: true,
+            },
+            TexSpec {
+                key: 4,
+                width: 1,
+                height: 1,
+                generate_mips: false,
+            },
+        ];
+        let ok_map = crate::ir::assets::bounded_textures(RegistryDe(&exact_cap_specs))
+            .expect("3x 4K mipped + 1x1 == exact MAX_REGISTERED_TEXTURE_BYTES");
+        assert_eq!(ok_map.len(), 4);
+        assert!(ok_map[&1].generate_mips());
+        assert!(!ok_map[&4].generate_mips());
+        drop(ok_map);
+
+        let over_cap_specs = [
+            exact_cap_specs[0],
+            exact_cap_specs[1],
+            exact_cap_specs[2],
+            TexSpec {
+                key: 4,
+                width: 2,
+                height: 1,
+                generate_mips: false,
+            },
+        ];
+        let de_err = crate::ir::assets::bounded_textures(RegistryDe(&over_cap_specs))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            de_err.contains("MAX_REGISTERED_TEXTURE_BYTES"),
+            "bounded_textures must reject resident_byte_size overflow: {de_err}"
+        );
+    }
 }

@@ -184,15 +184,23 @@ impl Frame {
             "skin_influence_count": self.skin_influences.len(),
             "lightmap_uv_count": self.lightmap_uvs.len(),
             "texture_count": self.textures.len(),
-            "textures": self.textures.iter().map(|(key, tex)| json!({
-                "key": key,
-                "width": tex.width(),
-                "height": tex.height(),
-                "byte_size": tex.byte_size(),
-                "color_space": tex.color_space(),
-                "has_alpha": tex.has_alpha(),
-                "content_hash": format!("{:016x}{:016x}", tex.content_hash()[0], tex.content_hash()[1]),
-            })).collect::<Vec<_>>(),
+            "textures": self.textures.iter().map(|(key, tex)| {
+                let mut entry = json!({
+                    "key": key,
+                    "width": tex.width(),
+                    "height": tex.height(),
+                    "byte_size": tex.byte_size(),
+                    "color_space": tex.color_space(),
+                    "has_alpha": tex.has_alpha(),
+                    "content_hash": format!("{:016x}{:016x}", tex.content_hash()[0], tex.content_hash()[1]),
+                });
+                if tex.generate_mips() {
+                    entry["generate_mips"] = json!(true);
+                    entry["mip_level_count"] = json!(tex.mip_level_count());
+                    entry["resident_byte_size"] = json!(tex.resident_byte_size());
+                }
+                entry
+            }).collect::<Vec<_>>(),
             "instance_count": self.instances.len(),
             "visible_instance_count": visible_count,
             "scene_aabb": {
