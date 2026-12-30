@@ -275,6 +275,12 @@ pub struct ViewRenderStats {
     pub main_draws: usize,
     /// Opaque 3D geometry draw calls in the main pass.
     pub opaque_draws: usize,
+    /// Depth-only draws included in `opaque_draws` when priming is enabled.
+    #[serde(default)]
+    pub depth_prime_draws: usize,
+    /// Depth-only draws included in `reflection_draws` when priming is enabled.
+    #[serde(default)]
+    pub reflection_prime_draws: usize,
     /// Translucent 3D geometry draw calls in the main pass.
     pub translucent_draws: usize,
     /// Shadow-map geometry draw calls executed on this view (`0` on secondary multiview
@@ -303,6 +309,12 @@ pub struct FrameRenderStats {
     pub main_draws: usize,
     /// Total opaque 3D geometry draw calls across all views.
     pub opaque_draws: usize,
+    /// Depth-only draws included in `opaque_draws` when priming is enabled.
+    #[serde(default)]
+    pub depth_prime_draws: usize,
+    /// Depth-only draws included in `reflection_draws` when priming is enabled.
+    #[serde(default)]
+    pub reflection_prime_draws: usize,
     /// Total translucent 3D geometry draw calls across all views.
     pub translucent_draws: usize,
     /// Total shadow-map geometry draw calls across all views.

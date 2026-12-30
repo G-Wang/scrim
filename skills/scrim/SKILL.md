@@ -375,6 +375,8 @@ You can also invoke every command in-process in Rust tests via `scrim::exec(&GAM
 
 ## 6. Visual Verification & 3D Rendering (`scrim-render`)
 
+**Experimental branch · Headroom Z** ([notes and proof](../../proofs/Headroom.md)). For an HDR scene with expensive opaque overdraw, compare the same replay with `renderer.set_depth_priming_enabled(false)` and `true` after warming both. Default off. Check wall time, depth via GPU capture or the [in-crate tests](../../crates/scrim-render/src/renderer/depth_priming/tests.rs), final pixels against repeated controls, and the extra `depth_prime_draws` / `reflection_prime_draws` in `last_render_stats()`. Both are already included in the draw totals. Sparse scenes can regress. Shading can vary on Metal. Preserve the unprimed path for exact comparisons.
+
 Scrim enforces a strict `sim -> view` boundary: rendering takes an immutable `&Sim` and produces a strongly-typed Rust [`Frame`] (never mutating simulation state or `Sim::hash()`).
 
 > **Build-speed tip:** The first cold compile of a standalone workspace linking `scrim-render` (`wgpu`/`naga`/`ash` at `opt-level = 3`) takes ~2 minutes; subsequent incremental builds and Lavapipe clip captures take ~1 second. Sharing `CARGO_TARGET_DIR` across standalone workspaces eliminates repeat cold builds.

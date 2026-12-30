@@ -34,6 +34,7 @@ mod atmosphere_tests;
 #[cfg(test)]
 mod billboard_tests;
 mod config;
+mod depth_priming;
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
@@ -121,6 +122,7 @@ pub struct Renderer {
     cfg: RenderConfig,
     adapter_summary: AdapterSummary,
     label_passes: bool,
+    priming: depth_priming::Priming,
     device: wgpu::Device,
     queue: wgpu::Queue,
     scene_shader: wgpu::ShaderModule,

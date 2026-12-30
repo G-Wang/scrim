@@ -1,5 +1,7 @@
 # Fencepost Sweep
 
+For the separate HDR rendering experiment, see [Headroom Z](Headroom.md).
+
 Experimental work for [#220](https://github.com/G-Wang/scrim/issues/220) on the `lean` branch. Lean is optional. The engine builds without it.
 
 **Fencepost Sweep** is our working name for a guard on adaptive single-axis sweep-and-prune. Before taking an alternate sweep, check the first neighbor beyond the permitted count in each sorted row. One strict gap there certifies that all later neighbors are out of reach. The name refers to that test and the fallback rule. The underlying collision algorithm is well established.

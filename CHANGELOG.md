@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
+- **Experiment [#220](https://github.com/G-Wang/scrim/issues/220)** · Add [Headroom Z](proofs/Headroom.md), optional depth priming for HDR opaque draws and planar reflections. Enable with `Renderer::set_depth_priming_enabled(true)`. The new `depth_prime_draws` and `reflection_prime_draws` counters are included in the existing draw totals. Defaults off. Extra geometry can regress sparse scenes and some Metal pixels can change.
 - **Experiment [#220](https://github.com/G-Wang/scrim/issues/220)** · Let the physics broadphase sweep on Z for large batches that overlap on X and are sparse on Z. Both paths retain canonical pair order. See the [optional Lean model and local measurements](proofs/README.md).
 - **`O(1)` Point-Light Shadow Slot Lookup in Main Pass (`scrim-render`, closes #223):**
   - Replaced the per-point-light `0..ps_count` UBO table scan over `point_shadows.lights[s].params.x` in `crates/scrim-render/src/shader.wgsl` with a direct 16-byte `PointShadowUniformsGpu::slot_table: [u32; 4]` (`x` = 32-bit shadow presence bitmask loaded once into a uniform scalar register before the point-light loop; `y` / `z` = packed 2-bit atlas slot indices for lights `0..16` and `16..32`; `PointShadowUniformsGpu` `1,680 -> 1,696 B`, `+0` bindings/samplers/passes, zero IR or golden hash changes), so unshadowed fill lights skip shadow-table UBO reads entirely on both Metal and Vulkan.

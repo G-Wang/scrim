@@ -475,6 +475,7 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
     "vs_main_skin",
     "fs_main",
     "fs_selected_depth",
+    "scrim_hook_fs_bound",
     "safe_normalize_xz",
     "eval_upright_billboard",
     "sanitize_hdr",

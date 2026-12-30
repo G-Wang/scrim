@@ -770,6 +770,29 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>) -> f32 {
     return select(1.0, far_eval.visibility, far_eval.in_bounds);
 }
 
+// Headroom Z. Prime only unmasked, opaque geometry. Mirror clipping must
+// use the actual interpolated height like fs_main. A CPU world bound can
+// lose the scale of cancelling terms in the model transform. Skip marginal
+// fragments as well, including the scale of the inputs in the safety gap.
+@fragment
+fn scrim_hook_fs_bound(in: MainOut) -> @builtin(frag_depth) f32 {
+    if abs(frame.refl_params.z) > 0.5 {
+        let signed_dist = (in.world_pos.y - frame.refl_params.x) * frame.refl_params.z;
+        let model = instances[in.inst_idx].model;
+        let row = vec4<f32>(model[0].y, model[1].y, model[2].y, model[3].y);
+        let scale = dot(abs(row), vec4<f32>(abs(in.local_pos), 1.0)) +
+            abs(in.world_pos.y) + abs(frame.refl_params.x);
+        if !(signed_dist + frame.refl_params.y > 0.0001 + 0.000008 * scale) {
+            return 1.0;
+        }
+    }
+    // A tie would fail the original strict Less test. Leave the depth at
+    // clear if rounding eats the gap. See proofs/Headroom.lean.
+    let z = in.clip_pos.z;
+    let trial = min(1.0, z + 0.00001);
+    return select(1.0, trial, z >= 0.0 && trial > z);
+}
+
 // Same coverage and vertex path as the opaque pass. There is no
 // lighting or color attachment when resolving a selected silhouette.
 @fragment

@@ -1005,6 +1005,7 @@ impl Renderer {
             cfg,
             adapter_summary,
             label_passes,
+            priming: Default::default(),
             device,
             queue,
             scene_shader: shader,
