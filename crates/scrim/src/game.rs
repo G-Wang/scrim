@@ -418,6 +418,7 @@ impl GameFile {
             || !self.schedule.replace.is_empty()
             || !self.schedule.add.is_empty()
             || !self.schedule.substeps.is_empty()
+            || !self.schedule.order.is_empty()
     }
 }
 

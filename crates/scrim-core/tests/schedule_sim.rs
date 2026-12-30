@@ -3079,3 +3079,460 @@ fn ctx_can_read_and_can_write_truth_table() {
     sim.step().unwrap();
     assert_eq!(sim.world.opaque::<TOpaque>().v, 1);
 }
+
+#[test]
+fn order_edges_compose_plugins_without_bridge_and_match_inline_after() {
+    use scrim_core::OrderEdge;
+
+    fn alpha_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let mut score = ctx.res_mut::<GameScore>()?;
+        score.log_order.push(1);
+        let mut xfs = ctx.write::<Transform>()?;
+        for (_, mut xf) in xfs.iter_mut() {
+            xf.translation.x += 2.0;
+        }
+        Ok(())
+    }
+
+    fn beta_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let seen_x = ctx
+            .read::<Transform>()?
+            .iter()
+            .next()
+            .map_or(0.0, |(_, xf)| xf.translation.x);
+        let mut score = ctx.res_mut::<GameScore>()?;
+        score.log_order.push(2);
+        score.score = (seen_x * 10.0) as u32;
+        Ok(())
+    }
+
+    fn gamma_step(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        ctx.res_mut::<GameScore>()?.log_order.push(3);
+        Ok(())
+    }
+
+    fn alpha_alt(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        ctx.res_mut::<GameScore>()?.log_order.push(11);
+        let mut xfs = ctx.write::<Transform>()?;
+        for (_, mut xf) in xfs.iter_mut() {
+            xf.translation.x += 5.0;
+        }
+        Ok(())
+    }
+
+    fn beta_alt(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let seen_x = ctx
+            .read::<Transform>()?
+            .iter()
+            .next()
+            .map_or(0.0, |(_, xf)| xf.translation.x);
+        let mut score = ctx.res_mut::<GameScore>()?;
+        score.log_order.push(22);
+        score.score = (seen_x * 10.0) as u32;
+        Ok(())
+    }
+
+    static ALPHA: Plugin = Plugin {
+        name: "alpha",
+        doc: "Writes Transform",
+        build: |app| {
+            app.resource(GameScore::default());
+            app.system("alpha::step", alpha_step)
+                .writes::<Transform>()
+                .writes::<GameScore>();
+            app.schedule("[[tick]]\nname = \"alpha::step\"\n").unwrap();
+        },
+        methods: &[],
+        assertions: &[],
+    };
+
+    static BETA: Plugin = Plugin {
+        name: "beta",
+        doc: "Reads Transform",
+        build: |app| {
+            app.system("beta::step", beta_step)
+                .reads::<Transform>()
+                .writes::<GameScore>();
+            app.schedule("[[tick]]\nname = \"beta::step\"\n").unwrap();
+        },
+        methods: &[],
+        assertions: &[],
+    };
+
+    let seed_entity = |sim: &mut Sim| {
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::default());
+    };
+
+    // 1. Unordered fails with prescriptive E-SCHEDULE pointing to [[order]] / order_tick.
+    let mut app_unord = App::new();
+    app_unord.plugin(&ALPHA).plugin(&BETA);
+    let err = app_unord.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("[[order]]"), "{}", err.message);
+    assert!(err.message.contains("order_tick"), "{}", err.message);
+    assert!(
+        err.message.contains("[[schedule.order]]"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("[[sim.schedule.order]]"),
+        "{}",
+        err.message
+    );
+
+    // 2. Re-declaring a plugin's [[tick]] entry still fails loudly.
+    let mut app_dup = App::new();
+    app_dup.plugin(&ALPHA).plugin(&BETA);
+    app_dup
+        .schedule("[[tick]]\nname = \"beta::step\"\nafter = [\"alpha::step\"]\n")
+        .unwrap();
+    let err = app_dup.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(
+        err.message.contains("in the tick schedule twice"),
+        "{}",
+        err.message
+    );
+
+    // 3. Inline `after = [...]` baseline for bit-exact parity.
+    let mut app_inline = App::new();
+    app_inline.resource(GameScore::default());
+    app_inline
+        .system("alpha::step", alpha_step)
+        .writes::<Transform>()
+        .writes::<GameScore>();
+    app_inline
+        .system("beta::step", beta_step)
+        .reads::<Transform>()
+        .writes::<GameScore>();
+    app_inline
+        .schedule(
+            r#"
+            [[tick]]
+            name = "alpha::step"
+            [[tick]]
+            name = "beta::step"
+            after = ["alpha::step"]
+            "#,
+        )
+        .unwrap();
+    let mut sim_inline = app_inline.build(&Config::default()).unwrap();
+    seed_entity(&mut sim_inline);
+    sim_inline.steps(3).unwrap();
+    let inline_hash = sim_inline.state_hash().unwrap();
+    assert_eq!(
+        sim_inline.world.resource::<GameScore>().log_order,
+        vec![1, 2, 1, 2, 1, 2]
+    );
+    assert_eq!(sim_inline.world.resource::<GameScore>().score, 60);
+
+    // 4. `[[order]]` (with duplicate edge dedup), `Overrides::order`, and `App::order_tick`
+    //    all produce bit-identical state_hash(), schedule length, `describe()`, and execution order.
+    let mut app_toml = App::new();
+    app_toml.plugin(&ALPHA).plugin(&BETA);
+    app_toml
+        .schedule(
+            r#"
+            [[order]]
+            first = "alpha::step"
+            then = "beta::step"
+            [[order]]
+            first = "alpha::step"
+            then = "beta::step"
+            "#,
+        )
+        .unwrap();
+
+    let mut app_api = App::new();
+    app_api.plugin(&ALPHA).plugin(&BETA);
+    app_api.order_tick("alpha::step", "beta::step");
+
+    let mut app_ov = App::new();
+    app_ov.plugin(&ALPHA).plugin(&BETA);
+    let cfg_ov = Config {
+        overrides: Overrides {
+            order: vec![
+                OrderEdge {
+                    first: "alpha::step".into(),
+                    then: "beta::step".into(),
+                },
+                OrderEdge {
+                    first: "alpha::step".into(),
+                    then: "beta::step".into(),
+                },
+            ],
+            ..Overrides::default()
+        },
+        ..Config::default()
+    };
+
+    for (label, app, cfg) in [
+        ("toml", &app_toml, Config::default()),
+        ("api", &app_api, Config::default()),
+        ("override", &app_ov, cfg_ov),
+    ] {
+        let desc = app.describe(&cfg.overrides).unwrap();
+        assert_eq!(desc["schedule"]["tick"].as_array().unwrap().len(), 2);
+        assert_eq!(desc["schedule"]["tick"][0]["name"], "alpha::step");
+        assert_eq!(desc["schedule"]["tick"][1]["name"], "beta::step");
+        assert_eq!(
+            desc["schedule"]["tick"][1]["after"],
+            json!(["alpha::step"]),
+            "{label} describe"
+        );
+        let mut sim = app.build(&cfg).unwrap();
+        assert_eq!(sim.schedule(), desc["schedule"]);
+        seed_entity(&mut sim);
+        sim.steps(3).unwrap();
+        assert_eq!(sim.state_hash().unwrap(), inline_hash, "{label} hash");
+        assert_eq!(
+            sim.world.resource::<GameScore>().log_order,
+            vec![1, 2, 1, 2, 1, 2],
+            "{label} trace"
+        );
+        assert_eq!(sim.world.resource::<GameScore>().score, 60, "{label} score");
+    }
+
+    // 5. Idempotency alongside inline `after = [...]` (no duplicate predecessor in JSON).
+    app_inline.order_tick("alpha::step", "beta::step");
+    let sim_idem = app_inline.build(&Config::default()).unwrap();
+    assert_eq!(
+        sim_idem.schedule()["tick"][1]["after"],
+        json!(["alpha::step"])
+    );
+
+    // 6. Reverse order works and changes observed Transform on tick 1.
+    let mut app_rev = App::new();
+    app_rev.plugin(&ALPHA).plugin(&BETA);
+    app_rev.order_tick("beta::step", "alpha::step");
+    let mut sim_rev = app_rev.build(&Config::default()).unwrap();
+    seed_entity(&mut sim_rev);
+    sim_rev.steps(3).unwrap();
+    assert_eq!(
+        sim_rev.world.resource::<GameScore>().log_order,
+        vec![2, 1, 2, 1, 2, 1]
+    );
+    assert_eq!(sim_rev.world.resource::<GameScore>().score, 40);
+
+    // 7. `ov.replace` redirects endpoints; `ov.add` entries can be ordered via `order`.
+    let mut app_rep = App::new();
+    app_rep.plugin(&ALPHA).plugin(&BETA);
+    app_rep
+        .system("alpha::alt", alpha_alt)
+        .writes::<Transform>()
+        .writes::<GameScore>();
+    app_rep
+        .system("beta::alt", beta_alt)
+        .reads::<Transform>()
+        .writes::<GameScore>();
+    app_rep
+        .system("gamma::step", gamma_step)
+        .writes::<GameScore>();
+    let cfg_rep = Config {
+        overrides: Overrides {
+            replace: BTreeMap::from([
+                ("alpha::step".into(), "alpha::alt".into()),
+                ("beta::step".into(), "beta::alt".into()),
+            ]),
+            add: vec![scrim_core::Entry {
+                name: "gamma::step".into(),
+                after: vec![],
+                before: vec![],
+                substeps: None,
+            }],
+            order: vec![
+                OrderEdge {
+                    first: "alpha::step".into(),
+                    then: "beta::step".into(),
+                },
+                OrderEdge {
+                    first: "beta::alt".into(),
+                    then: "gamma::step".into(),
+                },
+            ],
+            ..Overrides::default()
+        },
+        ..Config::default()
+    };
+    let mut sim_rep = app_rep.build(&cfg_rep).unwrap();
+    seed_entity(&mut sim_rep);
+    sim_rep.step().unwrap();
+    assert_eq!(
+        sim_rep.world.resource::<GameScore>().log_order,
+        vec![11, 22, 3]
+    );
+    assert_eq!(sim_rep.world.resource::<GameScore>().score, 50);
+
+    // 8. `ov.disable` preserves transitive `A -> disabled -> B`.
+    let mut app_dis = App::new();
+    app_dis.plugin(&ALPHA).plugin(&BETA);
+    app_dis.system("mid::step", noop_sys);
+    app_dis
+        .schedule("[[tick]]\nname = \"mid::step\"\n")
+        .unwrap();
+    app_dis
+        .order_tick("alpha::step", "mid::step")
+        .order_tick("mid::step", "beta::step");
+    let cfg_dis = Config {
+        overrides: Overrides {
+            disable: vec!["mid::step".into()],
+            ..Overrides::default()
+        },
+        ..Config::default()
+    };
+    let mut sim_dis = app_dis.build(&cfg_dis).unwrap();
+    seed_entity(&mut sim_dis);
+    sim_dis.step().unwrap();
+    assert_eq!(sim_dis.schedule()["disabled"], json!(["mid::step"]));
+    assert_eq!(sim_dis.world.resource::<GameScore>().log_order, vec![1, 2]);
+
+    // 9. Structural `.spawns()` conflict message points to [[order]] / order_tick,
+    //    and [[order]] resolves it cleanly.
+    let mut app_sp = App::new();
+    app_sp.system("sp::a", spawn_noop).spawns();
+    app_sp.system("sp::b", liveness_only_sys);
+    app_sp
+        .schedule("[[tick]]\nname = \"sp::a\"\n[[tick]]\nname = \"sp::b\"\n")
+        .unwrap();
+    let sp_err = app_sp.build(&Config::default()).unwrap_err();
+    assert_eq!(sp_err.code, "E-SCHEDULE");
+    assert!(sp_err.message.contains("[[order]]"), "{}", sp_err.message);
+    assert!(sp_err.message.contains("order_tick"), "{}", sp_err.message);
+    app_sp
+        .schedule("[[order]]\nfirst = \"sp::a\"\nthen = \"sp::b\"\n")
+        .unwrap();
+    let mut sim_sp = app_sp.build(&Config::default()).unwrap();
+    sim_sp.steps(2).unwrap();
+    assert_eq!(sim_sp.schedule()["tick"][1]["after"], json!(["sp::a"]));
+}
+
+#[test]
+fn order_edges_reject_invalid_endpoints_self_edges_cycles_and_unknown_fields() {
+    use scrim_core::OrderEdge;
+
+    let base_app = || {
+        let mut app = App::new();
+        app.system("t::init", noop_sys);
+        app.system("t::unsched", noop_sys);
+        app.system("t::a", noop_sys);
+        app.system("t::b", noop_sys);
+        app.system("t::c", noop_sys);
+        app.schedule(
+            r#"
+            startup = ["t::init"]
+            [[tick]]
+            name = "t::a"
+            [[tick]]
+            name = "t::b"
+            [[tick]]
+            name = "t::c"
+            "#,
+        )
+        .unwrap();
+        app
+    };
+
+    // Unknown `first`, unknown `then`, unscheduled registered system, empty strings.
+    for (first, then) in [
+        ("t::missing", "t::b"),
+        ("t::a", "t::missing"),
+        ("t::unsched", "t::b"),
+        ("t::a", "t::unsched"),
+        ("", "t::b"),
+        ("t::a", ""),
+    ] {
+        let mut app = base_app();
+        app.order_tick(first, then);
+        let err = app.build(&Config::default()).unwrap_err();
+        assert_eq!(err.code, "E-SCHEDULE", "({first}, {then})");
+        assert!(
+            err.message.contains("not in the tick schedule"),
+            "({first}, {then}): {}",
+            err.message
+        );
+    }
+
+    // Startup-only `first` and `then` emit explicit startup-only phase hint.
+    for (first, then) in [("t::init", "t::a"), ("t::a", "t::init")] {
+        let mut app = base_app();
+        app.order_tick(first, then);
+        let err = app.build(&Config::default()).unwrap_err();
+        assert_eq!(err.code, "E-SCHEDULE");
+        assert!(err.message.contains("startup-only"), "{}", err.message);
+    }
+
+    // Direct self-edge rejected.
+    let mut app_self = base_app();
+    app_self.order_tick("t::a", "t::a");
+    let err = app_self.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("before itself"), "{}", err.message);
+
+    // Post-`ov.replace` self-edge rejected with original endpoint names.
+    let app_rep_self = base_app();
+    let cfg_rep_self = Config {
+        overrides: Overrides {
+            replace: BTreeMap::from([("t::a".into(), "t::unsched".into())]),
+            order: vec![OrderEdge {
+                first: "t::a".into(),
+                then: "t::unsched".into(),
+            }],
+            ..Overrides::default()
+        },
+        ..Config::default()
+    };
+    let err = app_rep_self.build(&cfg_rep_self).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("before itself"), "{}", err.message);
+    assert!(err.message.contains("t::a"), "{}", err.message);
+
+    // Reverse-edge cycle against existing `after`.
+    let mut app_rev_cyc = base_app();
+    app_rev_cyc
+        .schedule("[[tick]]\nname = \"t::d\"\nafter = [\"t::a\"]\n")
+        .unwrap();
+    app_rev_cyc.system("t::d", noop_sys);
+    app_rev_cyc.order_tick("t::d", "t::a");
+    let err = app_rev_cyc.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("cycle"), "{}", err.message);
+
+    // Multi-hop cycle (a -> b -> c -> a).
+    let mut app_3cyc = base_app();
+    app_3cyc
+        .order_tick("t::a", "t::b")
+        .order_tick("t::b", "t::c")
+        .order_tick("t::c", "t::a");
+    let err = app_3cyc.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("cycle"), "{}", err.message);
+
+    // `auto_schedule` conflict cycle.
+    let mut app_auto_cyc = App::new();
+    app_auto_cyc.component::<BodyPos>();
+    app_auto_cyc
+        .system("ac::base", writer_sys)
+        .writes::<BodyPos>();
+    app_auto_cyc
+        .system("ac::auto", reader_sys)
+        .reads::<BodyPos>()
+        .auto_schedule();
+    app_auto_cyc
+        .schedule("[[tick]]\nname = \"ac::base\"\n")
+        .unwrap();
+    app_auto_cyc.order_tick("ac::auto", "ac::base");
+    let err = app_auto_cyc.build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("cycle"), "{}", err.message);
+
+    // Unknown field on `[[order]]` rejected by `deny_unknown_fields`.
+    let mut app_bad_toml = base_app();
+    let err = app_bad_toml
+        .schedule("[[order]]\nfirst = \"t::a\"\nthen = \"t::b\"\nextra = true\n")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("unknown field"), "{}", err.message);
+}

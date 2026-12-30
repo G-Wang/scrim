@@ -2637,3 +2637,160 @@ fn command_help_round_trips_through_a_real_runner() {
     let bad = exec(&Game::ENGINE, &s(&["help", "nope", "--game", p])).unwrap_err();
     assert_eq!(bad.code, "E-USAGE");
 }
+
+#[test]
+fn schedule_order_has_runtime_settings_merges_and_repro_preserves_without_dup() {
+    use scrim::load_scenario;
+    use scrim_core::OrderEdge;
+
+    let dir = TempDir::new("sched_order");
+    let game_toml = dir.0.join("game.toml");
+    fs::write(
+        &game_toml,
+        r#"
+name = "rover_order"
+plugins = ["rover"]
+
+[[schedule.add]]
+name = "rover::pre_game"
+
+[[schedule.order]]
+first = "rover::pre_game"
+then = "rover::step"
+"#,
+    )
+    .unwrap();
+    let gf = load_game(&game_toml).unwrap();
+    assert!(
+        gf.has_runtime_settings(),
+        "[[schedule.order]] alone must mark has_runtime_settings() == true"
+    );
+
+    // Also verify `[[schedule.order]]` alone (without `add`) sets `has_runtime_settings()`.
+    let order_only_toml = dir.0.join("order_only.toml");
+    fs::write(
+        &order_only_toml,
+        r#"
+name = "order_only"
+plugins = ["rover"]
+
+[[schedule.order]]
+first = "rover::pre_game"
+then = "rover::step"
+"#,
+    )
+    .unwrap();
+    assert!(load_game(&order_only_toml).unwrap().has_runtime_settings());
+
+    let sc = dir.0.join("sc.toml");
+    fs::write(
+        &sc,
+        r#"
+name = "order_bug"
+[sim]
+game = "game.toml"
+ticks = 240
+
+[[sim.schedule.add]]
+name = "rover::pre_sc"
+
+[[sim.schedule.order]]
+first = "rover::pre_game"
+then = "rover::step"
+
+[[sim.schedule.order]]
+first = "rover::pre_sc"
+then = "rover::step"
+
+[sim.set]
+"mission.fault" = true
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = -5.0
+"#,
+    )
+    .unwrap();
+
+    // `merge_overrides` combines game.toml + scenario.toml and deduplicates exact matches.
+    let loaded = load_scenario(&sc).unwrap();
+    assert_eq!(
+        loaded.schedule.order,
+        vec![
+            OrderEdge {
+                first: "rover::pre_game".into(),
+                then: "rover::step".into(),
+            },
+            OrderEdge {
+                first: "rover::pre_sc".into(),
+                then: "rover::step".into(),
+            },
+        ]
+    );
+
+    // `fuzz --out-repro` preserves scenario-local `[[sim.schedule.order]]` without duplicating
+    // `game.toml`'s `[[schedule.order]]`.
+    let sc_nodup = dir.0.join("sc_nodup.toml");
+    fs::write(
+        &sc_nodup,
+        r#"
+name = "order_bug_nodup"
+[sim]
+game = "game.toml"
+ticks = 240
+
+[[sim.schedule.add]]
+name = "rover::pre_sc"
+
+[[sim.schedule.order]]
+first = "rover::pre_sc"
+then = "rover::step"
+
+[sim.set]
+"mission.fault" = true
+
+[[sim.invariant]]
+kind = "above_floor"
+path = "rover[*].pos[1]"
+min = -5.0
+"#,
+    )
+    .unwrap();
+
+    let repro = dir.0.join("repro.toml");
+    let fuzz_out = exec(
+        &ROVER_GAME,
+        &s(&[
+            "fuzz",
+            sc_nodup.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "--rate",
+            "12.0",
+            "--out-repro",
+            repro.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(fuzz_out["ok"], false, "{fuzz_out}");
+    let repro_text = fs::read_to_string(&repro).unwrap();
+    let repro_loaded = load_scenario(&repro).unwrap();
+    assert_eq!(
+        repro_loaded.raw_schedule.order,
+        vec![OrderEdge {
+            first: "rover::pre_sc".into(),
+            then: "rover::step".into(),
+        }],
+        "repro.toml must keep only scenario-local [[sim.schedule.order]]:\n{repro_text}"
+    );
+    assert!(
+        !repro_text.contains("rover::pre_game"),
+        "game.toml [[schedule.order]] must not be duplicated into repro.toml:\n{repro_text}"
+    );
+    assert_eq!(repro_loaded.schedule.order.len(), 2);
+
+    let run_repro = exec(&ROVER_GAME, &s(&["run", repro.to_str().unwrap()])).unwrap();
+    assert_eq!(run_repro["ok"], false, "{run_repro}");
+    assert_eq!(run_repro["code"], "E-INVARIANT");
+}

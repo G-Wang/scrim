@@ -6,19 +6,22 @@
 //! `.reads_if_registered::<T>()`, `.writes_if_registered::<T>()`,
 //! `.emits_if_registered::<T>()`, `.reads_opaque::<T>()`,
 //! `.writes_opaque::<T>()`, `.spawns()`), while execution order is declared in
-//! TOML (`startup = [...]`, `[[tick]] name, after, before, substeps`).
+//! TOML (`startup = [...]`, `[[tick]] name, after, before, substeps`, and
+//! `[[order]] first, then` for already-scheduled systems).
 //!
 //! # Conflict Rules (Determinism Guarantee)
 //! Every pair of live tick systems `(A, B)` must have a direct or transitive
-//! ordering edge (`after`/`before`) whenever **either**:
+//! ordering edge (`after`/`before`/`[[order]]`) whenever **either**:
 //! 1. **Data conflict:** both touch the same store and at least one writes it; or
 //! 2. **Structural conflict:** either system declares `.spawns()` (since
 //!    `despawn` mutates every component store and any zero-store system can call
 //!    `Ctx::is_alive`).
 //!
 //! Unordered conflicting pairs are rejected at build time with a prescriptive
-//! `E-SCHEDULE` naming both systems and both valid edge placements. Startup
-//! systems run sequentially in their declared list order.
+//! `E-SCHEDULE` naming both systems and recommending `[[order]]` /
+//! `App::order_tick` (or `[[schedule.order]]` / `[[sim.schedule.order]]`, or
+//! `after = [...]` on a system's own `[[tick]]` entry). Startup systems run
+//! sequentially in their declared list order.
 
 use crate::Error;
 use crate::ctx::Ctx;
@@ -178,7 +181,15 @@ pub struct Entry {
     pub substeps: Option<u32>,
 }
 
-/// Parsed schedule file (`startup = [...]` and `[[tick]]`).
+/// One `[[order]]` edge requiring `first` to execute before `then` in the tick schedule.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OrderEdge {
+    pub first: String,
+    pub then: String,
+}
+
+/// Parsed schedule file (`startup = [...]`, `[[tick]]`, and `[[order]]`).
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleFile {
@@ -186,9 +197,11 @@ pub struct ScheduleFile {
     pub startup: Vec<String>,
     #[serde(default)]
     pub tick: Vec<Entry>,
+    #[serde(default)]
+    pub order: Vec<OrderEdge>,
 }
 
-/// Scenario-level schedule overrides (`disable`, `replace`, `add`, `substeps`).
+/// Scenario-level schedule overrides (`disable`, `replace`, `add`, `substeps`, `order`).
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
@@ -204,6 +217,9 @@ pub struct Overrides {
     /// pre-replace or post-replace names).
     #[serde(default)]
     pub substeps: BTreeMap<String, u32>,
+    /// Additional tick ordering edges (`[[schedule.order]]` / `[[sim.schedule.order]]`).
+    #[serde(default)]
+    pub order: Vec<OrderEdge>,
 }
 
 /// Resolved store indices a single system is permitted to read and write.
@@ -497,6 +513,47 @@ pub fn resolve(
         }
     }
 
+    // Apply explicit `[[order]]` / `Overrides::order` edges after duplicate and
+    // `auto_schedule` handling, and BEFORE building `reach` / filtering disabled
+    // systems so transitive chains through disabled entries stay intact.
+    for edge in file.order.iter().chain(&ov.order) {
+        let first = rename(&edge.first);
+        let then = rename(&edge.then);
+        let lookup = |raw: &String, target: &String| -> Result<usize, Error> {
+            if let Some(idx) = slot(&entries, target) {
+                return Ok(idx);
+            }
+            if file.startup.iter().any(|s| rename(s) == *target) {
+                return Err(Error::schedule(format!(
+                    "order edge (`first = \"{}\"`, `then = \"{}\"`) names startup-only system `{raw}` (order edges apply only to `[[tick]]` systems)",
+                    edge.first, edge.then
+                )));
+            }
+            Err(Error::schedule(format!(
+                "order edge (`first = \"{}\"`, `then = \"{}\"`) names `{raw}`, which is not in the tick schedule",
+                edge.first, edge.then
+            )))
+        };
+        let _first_idx = lookup(&edge.first, &first)?;
+        let then_idx = lookup(&edge.then, &then)?;
+        if first == then {
+            let detail = if edge.first != first || edge.then != then {
+                format!(
+                    " (from `first = \"{}\"`, `then = \"{}\"`)",
+                    edge.first, edge.then
+                )
+            } else {
+                String::new()
+            };
+            return Err(Error::schedule(format!(
+                "order edge cannot order `{first}` before itself{detail}"
+            )));
+        }
+        if !entries[then_idx].after.contains(&first) {
+            entries[then_idx].after.push(first);
+        }
+    }
+
     // Build reachability matrix (`reach[a][b]` <=> `a` runs before `b`).
     // Transitive closure runs BEFORE removing disabled entries so `A -> disabled -> B`
     // continues to order `A` before `B`.
@@ -580,28 +637,18 @@ pub fn resolve(
                 } else {
                     (j, i)
                 };
+                let (a_name, b_name) = (&entries[i].name, &entries[j].name);
+                let (s_name, o_name) = (&entries[spawner].name, &entries[other].name);
                 ambiguous.push(format!(
-                    "`{}` and `{}` have no order between them and `{}` spawns/despawns entities (structural changes affect every tick system): add `after = [\"{}\"]` to `{}` (or `after = [\"{}\"]` to `{}`)",
-                    entries[i].name,
-                    entries[j].name,
-                    entries[spawner].name,
-                    entries[other].name,
-                    entries[spawner].name,
-                    entries[spawner].name,
-                    entries[other].name
+                    "`{a_name}` and `{b_name}` have no order between them and `{s_name}` spawns/despawns entities (structural changes affect every tick system): add `[[order]]` (`first = \"{o_name}\"`, `then = \"{s_name}\"`) or `app.order_tick(\"{o_name}\", \"{s_name}\")` (or reverse; use `[[schedule.order]]` / `[[sim.schedule.order]]` in TOML overrides, or `after = [\"{o_name}\"]` on `{s_name}` / `after = [\"{s_name}\"]` on `{o_name}` when editing a system's own `[[tick]]` entry)"
                 ));
             } else if let Some((s, who)) = Access::conflict(&acc[a], &acc[b]) {
                 let (w, o) = if who == 0 { (i, j) } else { (j, i) };
                 let store = &world.info()[s].name;
+                let (a_name, b_name) = (&entries[i].name, &entries[j].name);
+                let (w_name, o_name) = (&entries[w].name, &entries[o].name);
                 ambiguous.push(format!(
-                    "`{}` and `{}` have no order between them and both touch `{store}` (`{}` writes it): add `after = [\"{}\"]` to `{}` (or `after = [\"{}\"]` to `{}`)",
-                    entries[i].name,
-                    entries[j].name,
-                    entries[w].name,
-                    entries[o].name,
-                    entries[w].name,
-                    entries[w].name,
-                    entries[o].name
+                    "`{a_name}` and `{b_name}` have no order between them and both touch `{store}` (`{w_name}` writes it): add `[[order]]` (`first = \"{o_name}\"`, `then = \"{w_name}\"`) or `app.order_tick(\"{o_name}\", \"{w_name}\")` (or reverse; use `[[schedule.order]]` / `[[sim.schedule.order]]` in TOML overrides, or `after = [\"{o_name}\"]` on `{w_name}` / `after = [\"{w_name}\"]` on `{o_name}` when editing a system's own `[[tick]]` entry)"
                 ));
             }
         }

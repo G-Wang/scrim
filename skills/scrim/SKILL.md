@@ -247,6 +247,11 @@ fn main() -> std::process::ExitCode {
 - **Store names are `snake_case`:** `struct Agent` → `"agent"`, `struct Economy` → `"economy"`, `struct TradeEvent` → `"trade_event"`, `struct OrderCmd` → `"order_cmd"`. Use `app.component_in::<T>("ns")` / `app.command_in::<T>("ns", doc)` when disambiguating across plugins (`"ns::agent"`).
 - **Drop resource guards before borrowing other stores** if the same system later borrows the same resource again (`drop(econ);`).
 - **Verify `game.toml` in a unit test:** `scrim::Host::new(&GAME).check_game_file(Path::new("game.toml"), Some("my-sim")).unwrap();`.
+- **Ordering already-scheduled plugins (no bridge system):** When two plugins both self-schedule `[[tick]]` entries touching a shared store (e.g., `nav::step` writing `Transform` and `stream::step` reading `Transform`), do **not** re-declare either `[[tick]]` entry (duplicates fail with `E-SCHEDULE`). Add an ordering edge instead:
+  - In Rust: `app.plugin(&scrim_nav::PLUGIN).plugin(&scrim_stream::PLUGIN).order_tick("nav::step", "stream::step");`
+  - In a schedule fragment: `[[order]]` with `first = "nav::step"` and `then = "stream::step"`
+  - In `game.toml` / scenario overrides: `[[schedule.order]]` / `[[sim.schedule.order]]` with `first` and `then` (also marks `GameFile::has_runtime_settings() == true`, deduplicates across game + scenario, and is preserved by `fuzz --out-repro`).
+  - Order edges apply only to `[[tick]]` systems (startup-only systems emit a phase hint; unknown/unscheduled names, self-edges direct or post-`replace`, and cycles fail with `E-SCHEDULE`), redirect across `replace`, preserve transitive chains across `disable`, and produce bit-identical `Sim::state_hash()` to inline `after = [...]`.
 
 **Pause for equipment.** Run `cargo run -p scrim-core --example paused_equipment` for local previews, frozen combat and replayable typed commits. A pause requested this tick applies to the next one.
 See `crates/scrim-platform/tests/paused_equipment.rs` for held controls and clock reset. Paused ticks consume taps and age the two-tick event window. Include them in replay length.
@@ -647,7 +652,7 @@ To enable deterministic UI in a CLI/scenario game, add `&scrim_ui::PLUGIN` to `G
 | `E-PATH` | Typo in store/field/channel/command name or type mismatch — run `describe --game game.toml` to inspect exact names |
 | `E-RANGE` | Value outside field's `[lo..=hi]` range — clamp via `scrim_math::dmath::clamp` or widen the declared range |
 | `E-ACCESS` | System accessed a store not declared in `.reads::<T>()` / `.writes::<T>()` / `.reads_if_registered::<T>()` / `.writes_if_registered::<T>()` / `.reads_opaque::<T>()` / `.writes_opaque::<T>()` / `.emits::<T>()` / `.emits_if_registered::<T>()` / `.spawns()` |
-| `E-SCHEDULE` | Unknown system in schedule, dependency cycle, or parallel read/write/spawn conflict — add `after = [...]` or fix access |
+| `E-SCHEDULE` | Unknown system in schedule, dependency cycle, or parallel read/write/spawn conflict — add `[[order]]` (`first`, `then`) / `app.order_tick(...)` (or `[[schedule.order]]` / `[[sim.schedule.order]]`), `after = [...]` on a system's own `[[tick]]` entry, or fix access |
 | `E-SNAPSHOT` | Truncated/corrupt/mismatched snapshot or `DecodeLimits` exceeded |
 | `E-DETERMINISM` | State diverged across rates, serial/parallel, replay, snapshot, `diff`, or a render extractor perturbed `Sim::hash()` — inspect `first`, `first_world_diff`, and `sections` |
 | `E-INVARIANT` | Invariant, detector, expect, assertion, fuzz check, visual `--check`, or `img-diff` threshold failed (check `samples == 0`, `first_failed_tick`, and `detail` / `why`) |

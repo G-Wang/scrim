@@ -205,11 +205,18 @@ fn merge_overrides(base: &Overrides, overlay: &Overrides) -> Overrides {
     for (k, &v) in &overlay.substeps {
         substeps.insert(k.clone(), v);
     }
+    let mut order = Vec::new();
+    for edge in base.order.iter().chain(&overlay.order) {
+        if !order.contains(edge) {
+            order.push(edge.clone());
+        }
+    }
     Overrides {
         disable,
         replace,
         add,
         substeps,
+        order,
     }
 }
 

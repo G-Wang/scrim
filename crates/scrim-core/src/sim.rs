@@ -9,7 +9,9 @@ use crate::core_types::Time;
 use crate::ctx::Ctx;
 use crate::events::{EventCursor, MAX_EVENT_TIME_S, Sent, Tail};
 use crate::reflect::{Field, Reflect};
-use crate::schedule::{Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve};
+use crate::schedule::{
+    OrderEdge, Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve,
+};
 use crate::time::{StopWatch, Timing};
 use crate::world::{Entity, Kind, LoadFn, SaveFn, World, validate_scoped_name};
 use crate::{Error, Value};
@@ -303,13 +305,26 @@ impl App {
         self.systems.last_mut().expect("just pushed system")
     }
 
-    /// Appends a TOML schedule fragment (`startup = [...]`, `[[tick]]`) to this app.
+    /// Appends a TOML schedule fragment (`startup = [...]`, `[[tick]]`, `[[order]]`) to this app.
     pub fn schedule(&mut self, toml_text: &str) -> Result<&mut Self, Error> {
         let fragment: ScheduleFile = toml::from_str(toml_text)
             .map_err(|e| Error::schedule(format!("schedule TOML: {e}")))?;
         self.schedule.startup.extend(fragment.startup);
         self.schedule.tick.extend(fragment.tick);
+        self.schedule.order.extend(fragment.order);
         Ok(self)
+    }
+
+    /// Declares a tick ordering edge requiring `first` to execute before `then`.
+    ///
+    /// Equivalent to adding `[[order]]` (`first = "..."`, `then = "..."`) via
+    /// [`Self::schedule`]; validated when building or describing the schedule.
+    pub fn order_tick(&mut self, first: &str, then: &str) -> &mut Self {
+        self.schedule.order.push(OrderEdge {
+            first: first.to_string(),
+            then: then.to_string(),
+        });
+        self
     }
 
     /// Constructs a fresh [`World`] containing all registered stores (zero entities).

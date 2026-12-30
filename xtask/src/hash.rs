@@ -641,6 +641,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_paired_socket_ik_hash".to_string(),
         case_m8_anim_paired_socket_ik_hash(),
     );
+    cases.insert(
+        "m8::core_plugin_order_edge_hash".to_string(),
+        case_m8_core_plugin_order_edge_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -10511,6 +10515,163 @@ fn case_m8_anim_paired_socket_ik_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_core_plugin_order_edge_hash() -> u64 {
+    use scrim_nav::{NavAgent, NavBuildConfig, NavMesh, NavMeshBuilder, NavTelemetry};
+    use scrim_stream::{CellId, StreamAnchor, StreamConfig, StreamStore, StreamTelemetry};
+
+    const TICKS: u64 = 6;
+
+    let mut builder = NavMeshBuilder::new(NavBuildConfig {
+        cell_size: 0.5,
+        cell_height: 0.1,
+        agent_radius: 0.4,
+        agent_height: 1.8,
+        max_climb: 0.45,
+        max_slope_deg: 45.0,
+        max_cells: 16_384,
+    });
+    builder
+        .add_ground_plane(0.0, 20.0, 0.0, 10.0, 0.0)
+        .expect("ground");
+    let mesh = builder.build().expect("build navmesh");
+
+    let base_app = || {
+        let mut app = App::new();
+        app.tick_hz = 20;
+        app.plugin(&scrim_nav::PLUGIN).plugin(&scrim_stream::PLUGIN);
+        app
+    };
+
+    // 1. Unordered fails with prescriptive E-SCHEDULE pointing to [[order]] / order_tick.
+    let err = base_app().build(&Config::default()).unwrap_err();
+    assert_eq!(err.code, "E-SCHEDULE");
+    assert!(err.message.contains("[[order]]"), "{}", err.message);
+    assert!(err.message.contains("order_tick"), "{}", err.message);
+
+    // 2. Duplicate [[tick]] still fails loudly.
+    let mut dup_app = base_app();
+    dup_app
+        .schedule("[[tick]]\nname = \"stream::step\"\nafter = [\"nav::step\"]\n")
+        .unwrap();
+    let dup_err = dup_app.build(&Config::default()).unwrap_err();
+    assert_eq!(dup_err.code, "E-SCHEDULE");
+    assert!(
+        dup_err.message.contains("in the tick schedule twice"),
+        "{}",
+        dup_err.message
+    );
+
+    let run_with = |app: &App| -> (u64, u64, bool, Vec<String>) {
+        let mut sim = app.build(&Config::default()).expect("build ordered sim");
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .expect("nav mesh")
+            .replace(mesh.clone());
+        *sim.world
+            .try_resource_mut::<StreamConfig>()
+            .expect("stream cfg") = StreamConfig {
+            cell_size_m: 10.0,
+            visible_radius_m: 1.0,
+            prefetch_radius_m: 1.0,
+            evict_radius_m: 2.0,
+            velocity_lookahead_s: 0.0,
+            ..StreamConfig::default()
+        };
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(8.95, 0.0, 5.0)));
+        sim.world.insert(
+            e,
+            NavAgent {
+                max_accel: 200.0,
+                ..NavAgent::new(0.4, 10.0)
+            }
+            .with_target(Vec3::new(14.0, 0.0, 5.0)),
+        );
+        sim.world.insert(e, StreamAnchor::new());
+
+        let names: Vec<String> = sim.schedule()["tick"]
+            .as_array()
+            .expect("tick array")
+            .iter()
+            .map(|row| row["name"].as_str().expect("name").to_string())
+            .collect();
+
+        sim.step().expect("tick 1");
+        let h1 = sim.state_hash().expect("hash tick 1");
+        let saw_cell_1_0 = sim
+            .world
+            .try_opaque::<StreamStore>()
+            .expect("stream store")
+            .pending_requests()
+            .iter()
+            .any(|req| req.cell == CellId { x: 1, z: 0 });
+        assert!(
+            sim.world
+                .try_column::<Transform>()
+                .expect("xfs")
+                .get(e)
+                .expect("xf")
+                .translation
+                .x
+                > 9.0,
+            "agent must cross x=9.0 on tick 1"
+        );
+
+        sim.steps(TICKS - 1).expect("remaining ticks");
+        let h_end = sim.state_hash().expect("hash end");
+        assert_eq!(
+            sim.world.try_resource::<NavTelemetry>().expect("nav").steps,
+            TICKS
+        );
+        assert_eq!(
+            sim.world
+                .try_resource::<StreamTelemetry>()
+                .expect("stream")
+                .steps,
+            TICKS
+        );
+        (h1, h_end, saw_cell_1_0, names)
+    };
+
+    // 3. `app.order_tick` and `[[order]]` produce bit-identical state and same-tick observation.
+    let mut api_app = base_app();
+    api_app.order_tick("nav::step", "stream::step");
+    let (api_h1, api_hend, api_saw, api_names) = run_with(&api_app);
+
+    let mut toml_app = base_app();
+    toml_app
+        .schedule("[[order]]\nfirst = \"nav::step\"\nthen = \"stream::step\"\n")
+        .unwrap();
+    let (toml_h1, toml_hend, toml_saw, toml_names) = run_with(&toml_app);
+
+    assert_eq!(api_names, vec!["nav::step", "stream::step"]);
+    assert_eq!(toml_names, api_names);
+    assert_eq!(api_h1, toml_h1);
+    assert_eq!(api_hend, toml_hend);
+    assert!(
+        api_saw && toml_saw,
+        "stream::step must observe post-nav::step Transform on tick 1"
+    );
+
+    // 4. Reverse order does NOT see cell (1, 0) on tick 1 (proving causal ordering).
+    let mut rev_app = base_app();
+    rev_app.order_tick("stream::step", "nav::step");
+    let (rev_h1, _rev_hend, rev_saw, rev_names) = run_with(&rev_app);
+    assert_eq!(rev_names, vec!["stream::step", "nav::step"]);
+    assert!(
+        !rev_saw,
+        "stream::step before nav::step must see pre-move x=8.95 on tick 1"
+    );
+    assert_ne!(api_h1, rev_h1);
+
+    let mut h = Fnv1a64::new();
+    h.write_u64(api_h1);
+    h.write_u64(api_hend);
+    h.write_u64(rev_h1);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -10906,7 +11067,11 @@ mod tests {
             report.cases.get("m8::anim_paired_socket_ik_hash"),
             Some(&0xf6c3_5ceb_bf3d_d6dd)
         );
-        assert_eq!(report.aggregate_hash, 0x9793_8096_4161_6f96);
+        assert_eq!(
+            report.cases.get("m8::core_plugin_order_edge_hash"),
+            Some(&0xe5f1_4857_5fe8_a820)
+        );
+        assert_eq!(report.aggregate_hash, 0x96f7_86be_ddfa_7c62);
     }
 
     #[test]

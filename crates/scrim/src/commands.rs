@@ -2528,6 +2528,19 @@ fn overrides_to_toml(ov: &Overrides) -> Option<toml::Table> {
         }
         tbl.insert("substeps".into(), toml::Value::Table(sub));
     }
+    if !ov.order.is_empty() {
+        let edges: Vec<toml::Value> = ov
+            .order
+            .iter()
+            .map(|edge| {
+                let mut et = toml::Table::new();
+                et.insert("first".into(), toml::Value::String(edge.first.clone()));
+                et.insert("then".into(), toml::Value::String(edge.then.clone()));
+                toml::Value::Table(et)
+            })
+            .collect();
+        tbl.insert("order".into(), toml::Value::Array(edges));
+    }
     (!tbl.is_empty()).then_some(tbl)
 }
 
@@ -2664,7 +2677,8 @@ fn format_repro_scenario_toml(
         sim_tbl.insert("tick_hz".into(), toml::Value::Integer(i64::from(hz)));
     }
     // When `sim.game` is emitted, write only the scenario-local `[sim.schedule]`
-    // so `load_scenario` doesn't duplicate `game.toml`'s `[[schedule.add]]` entries.
+    // so `load_scenario` doesn't duplicate `game.toml`'s `[[schedule.add]]` or
+    // `[[schedule.order]]` entries.
     let sched_to_emit = if scenario.game_toml.is_some() {
         &scenario.raw_schedule
     } else {
