@@ -770,24 +770,40 @@ fn headroom_cost() {
 }
 
 #[test]
-fn custom_billboard_can_change_vertex_coverage() {
+fn custom_billboard_rejects_builtin_shadowing_and_skips_depth_priming() {
     use crate::surface_shader::SurfaceShaderData;
     let mut f = cards();
     let mut r = renderer(128, 96);
     f.instances.truncate(2);
-    // A valid user helper can shadow the builtin that computes the
-    // billboard basis in the spliced vertex entry point. The base module
-    // would still draw a full rectangle above the blue background.
-    f.surface_shaders.insert(1, SurfaceShaderData::new(
+
+    // Preflight must reject module-scope shadowing of WGSL built-ins such as `inverseSqrt`,
+    // preventing user snippets from hijacking `vs_main`'s billboard basis calculation.
+    let err = SurfaceShaderData::new(
         "fn inverseSqrt(x: f32) -> f32 { return 0.0; }
-         fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }"
-    ).unwrap());
+         fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+    )
+    .expect_err("module-scope shadowing of WGSL built-in inverseSqrt must be rejected");
+    assert_eq!(err.code, "E-RENDER");
+    assert!(
+        err.message.contains("inverseSqrt"),
+        "expected error mentioning inverseSqrt, got {:?}",
+        err.message
+    );
+
+    // A valid custom-shaded billboard skips depth priming (`draws == 1`) and still renders red.
+    f.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+        )
+        .unwrap(),
+    );
     f.instances[1].mesh = Primitive::billboard(1.0, 1.0);
     f.instances[1].material.surface_shader = Some(1);
     let img = compare(&mut r, &f, 1);
-    assert!(img.rgba()[(48 * 128 + 64) * 4 + 2] > 180);
+    assert!(img.rgba()[(48 * 128 + 64) * 4] > 180);
 
-    // Reuse the instance slot and cached mesh without the user helper.
+    // Reuse the instance slot and cached mesh without the custom shader (`draws == 2`).
     f.instances[1].material.surface_shader = None;
     let regular = compare(&mut r, &f, 2);
     assert!(regular.rgba()[(48 * 128 + 64) * 4] > 180);

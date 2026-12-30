@@ -142,6 +142,17 @@ impl Default for ContactAoConfig {
 }
 
 /// Depth-buffer screen-space indirect bounce (`bounced` SSGI) settings (`post_fx.wgsl`).
+///
+/// Runs a half-resolution 12-tap IGN-rotated golden-angle Vogel disk gather (`eval_ssgi_at` in
+/// `post_fx.wgsl`, reading full-res scene color and depth via discrete nearest-texel `textureLoad`
+/// taps at `round(rot_dir * radius_px)` offsets to avoid bleeding color across depth
+/// discontinuities), followed by a continuous `R = 2.0` depth-bilateral tent upsample in
+/// `fs_composite_ssgi` (with an inline full-res `eval_ssgi_at` fallback for depth-rejected orphan
+/// pixels). Because each rotated tap snaps to integer texel offsets via `round()` (even for integer
+/// `radius_px`), slowly sweeping `radius_px` or thin high-contrast emitters across texel boundaries
+/// can exhibit discrete 1-texel steps, and upper-20% scalar-peak trimming can transition when
+/// distinct hues cross in peak radiance; keep `radius_px` fixed or use broader emitters when smooth
+/// sub-pixel bounce sweeps are required.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SsgiConfig {

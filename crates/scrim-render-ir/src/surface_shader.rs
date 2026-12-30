@@ -19,8 +19,9 @@
 //!
 //! Snippets cannot declare bindings (`@group`/`@binding`), entry points
 //! (`@vertex`/`@fragment`/`@compute`), module-scope `var` state, textures,
-//! samplers, extensions, or `discard`, and cannot reference Scrim's internal
-//! shader globals or pipeline helper functions.
+//! samplers, extensions, or `discard`, cannot reference Scrim's internal
+//! shader globals or pipeline helper functions, and cannot declare module-scope
+//! `fn`/`struct`/`const` items that shadow WGSL/Naga predeclared built-ins or types.
 //!
 //! # Pass Scope
 //!
@@ -218,7 +219,13 @@ impl SurfaceShaderData {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                 || matches!(
                     c,
-                    '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+                    '\u{000B}'
+                        | '\u{000C}'
+                        | '\u{0085}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
                 )
         }) {
             return Err(render_err(format!(
@@ -435,7 +442,7 @@ fn tokenize_wgsl(src: &str) -> Result<Vec<Token>, Error> {
             i += 1;
             continue;
         }
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || matches!(ch, '\u{200E}' | '\u{200F}') {
             i += 1;
             continue;
         }
@@ -611,31 +618,328 @@ pub const RESERVED_SCRIM_SYMBOLS: &[&str] = &[
 ];
 
 fn is_forbidden_texture_builtin(ident: &str) -> bool {
-    ident.starts_with("texture_")
-        || matches!(
-            ident,
-            "textureSample"
-                | "textureSampleBias"
-                | "textureSampleCompare"
-                | "textureSampleCompareLevel"
-                | "textureSampleGrad"
-                | "textureSampleLevel"
-                | "textureSampleBaseClampToEdge"
-                | "textureLoad"
-                | "textureStore"
-                | "textureDimensions"
-                | "textureGather"
-                | "textureGatherCompare"
-                | "textureNumLayers"
-                | "textureNumLevels"
-                | "textureNumSamples"
-        )
+    matches!(
+        ident,
+        // WGSL 1.0 sampled, multisampled, depth, storage, and external texture types
+        "texture_1d"
+            | "texture_2d"
+            | "texture_2d_array"
+            | "texture_3d"
+            | "texture_cube"
+            | "texture_cube_array"
+            | "texture_multisampled_2d"
+            | "texture_depth_2d"
+            | "texture_depth_2d_array"
+            | "texture_depth_cube"
+            | "texture_depth_cube_array"
+            | "texture_depth_multisampled_2d"
+            | "texture_storage_1d"
+            | "texture_storage_2d"
+            | "texture_storage_2d_array"
+            | "texture_storage_3d"
+            | "texture_external"
+            // WGSL 1.0 + Naga texture built-in functions
+            | "textureSample"
+            | "textureSampleBias"
+            | "textureSampleCompare"
+            | "textureSampleCompareLevel"
+            | "textureSampleGrad"
+            | "textureSampleLevel"
+            | "textureSampleBaseClampToEdge"
+            | "textureLoad"
+            | "textureStore"
+            | "textureDimensions"
+            | "textureGather"
+            | "textureGatherCompare"
+            | "textureNumLayers"
+            | "textureNumLevels"
+            | "textureNumSamples"
+            | "textureAtomicMin"
+            | "textureAtomicMax"
+            | "textureAtomicAdd"
+            | "textureAtomicAnd"
+            | "textureAtomicOr"
+            | "textureAtomicXor"
+    )
 }
 
 fn is_forbidden_subgroup_builtin(ident: &str) -> bool {
-    ident.starts_with("subgroup")
-        || ident.starts_with("quadBroadcast")
-        || ident.starts_with("quadSwap")
+    matches!(
+        ident,
+        "subgroupAdd"
+            | "subgroupAll"
+            | "subgroupAnd"
+            | "subgroupAny"
+            | "subgroupBallot"
+            | "subgroupBarrier"
+            | "subgroupBroadcast"
+            | "subgroupBroadcastFirst"
+            | "subgroupElect"
+            | "subgroupExclusiveAdd"
+            | "subgroupExclusiveMul"
+            | "subgroupInclusiveAdd"
+            | "subgroupInclusiveMul"
+            | "subgroupMax"
+            | "subgroupMin"
+            | "subgroupMul"
+            | "subgroupOr"
+            | "subgroupShuffle"
+            | "subgroupShuffleDown"
+            | "subgroupShuffleUp"
+            | "subgroupShuffleXor"
+            | "subgroupXor"
+            | "quadBroadcast"
+            | "quadSwapDiagonal"
+            | "quadSwapX"
+            | "quadSwapY"
+    )
+}
+
+fn is_forbidden_atomic_builtin(ident: &str) -> bool {
+    matches!(
+        ident,
+        "atomicAdd"
+            | "atomicAnd"
+            | "atomicCompareExchangeWeak"
+            | "atomicExchange"
+            | "atomicLoad"
+            | "atomicMax"
+            | "atomicMin"
+            | "atomicOr"
+            | "atomicStore"
+            | "atomicSub"
+            | "atomicXor"
+    )
+}
+
+/// Strictly lexicographically sorted W3C WGSL 1.0 and WebGPU/Naga extension predeclared
+/// built-in functions, types, type-generators, predeclared aliases, access modes, address
+/// spaces, and texel formats that a spliced `SurfaceShader` module-scope declaration must
+/// never shadow (preventing user `fn`/`struct`/`const` declarations from hijacking calls
+/// inside Scrim's `vs_main`/`fs_main` entry points, such as `inverseSqrt` in
+/// `eval_upright_billboard`).
+const WGSL_PREDECLARED_BUILTINS: &[&str] = &[
+    "RayDesc",
+    "RayIntersection",
+    "abs",
+    "acceleration_structure",
+    "acos",
+    "acosh",
+    "all",
+    "any",
+    "array",
+    "arrayLength",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "atomic",
+    "bgra8unorm",
+    "binding_array",
+    "bitcast",
+    "bool",
+    "ceil",
+    "clamp",
+    "coop_mat16x16",
+    "coop_mat8x8",
+    "cos",
+    "cosh",
+    "countLeadingZeros",
+    "countOneBits",
+    "countTrailingZeros",
+    "cross",
+    "degrees",
+    "determinant",
+    "distance",
+    "dot",
+    "dot4I8Packed",
+    "dot4U8Packed",
+    "dpdx",
+    "dpdxCoarse",
+    "dpdxFine",
+    "dpdy",
+    "dpdyCoarse",
+    "dpdyFine",
+    "exp",
+    "exp2",
+    "extractBits",
+    "f16",
+    "f32",
+    "f64",
+    "faceForward",
+    "firstLeadingBit",
+    "firstTrailingBit",
+    "floor",
+    "fma",
+    "fract",
+    "frexp",
+    "function",
+    "fwidth",
+    "fwidthCoarse",
+    "fwidthFine",
+    "hit_object",
+    "i16",
+    "i32",
+    "i64",
+    "immediate",
+    "incoming_ray_payload",
+    "insertBits",
+    "inverseSqrt",
+    "ldexp",
+    "length",
+    "log",
+    "log2",
+    "mat2x2",
+    "mat2x2f",
+    "mat2x2h",
+    "mat2x3",
+    "mat2x3f",
+    "mat2x3h",
+    "mat2x4",
+    "mat2x4f",
+    "mat2x4h",
+    "mat3x2",
+    "mat3x2f",
+    "mat3x2h",
+    "mat3x3",
+    "mat3x3f",
+    "mat3x3h",
+    "mat3x4",
+    "mat3x4f",
+    "mat3x4h",
+    "mat4x2",
+    "mat4x2f",
+    "mat4x2h",
+    "mat4x3",
+    "mat4x3f",
+    "mat4x3h",
+    "mat4x4",
+    "mat4x4f",
+    "mat4x4h",
+    "max",
+    "min",
+    "mix",
+    "modf",
+    "normalize",
+    "pack2x16float",
+    "pack2x16snorm",
+    "pack2x16unorm",
+    "pack4x8snorm",
+    "pack4x8unorm",
+    "pack4xI8",
+    "pack4xI8Clamp",
+    "pack4xU8",
+    "pack4xU8Clamp",
+    "pow",
+    "private",
+    "ptr",
+    "push_constant",
+    "quantizeToF16",
+    "r16float",
+    "r16sint",
+    "r16snorm",
+    "r16uint",
+    "r16unorm",
+    "r32float",
+    "r32sint",
+    "r32uint",
+    "r64uint",
+    "r8sint",
+    "r8snorm",
+    "r8uint",
+    "r8unorm",
+    "radians",
+    "ray_payload",
+    "ray_query",
+    "read",
+    "read_write",
+    "reflect",
+    "refract",
+    "reverseBits",
+    "rg11b10ufloat",
+    "rg16float",
+    "rg16sint",
+    "rg16snorm",
+    "rg16uint",
+    "rg16unorm",
+    "rg32float",
+    "rg32sint",
+    "rg32uint",
+    "rg8sint",
+    "rg8snorm",
+    "rg8uint",
+    "rg8unorm",
+    "rgb10a2uint",
+    "rgb10a2unorm",
+    "rgba16float",
+    "rgba16sint",
+    "rgba16snorm",
+    "rgba16uint",
+    "rgba16unorm",
+    "rgba32float",
+    "rgba32sint",
+    "rgba32uint",
+    "rgba8sint",
+    "rgba8snorm",
+    "rgba8uint",
+    "rgba8unorm",
+    "round",
+    "sampler",
+    "sampler_comparison",
+    "saturate",
+    "select",
+    "sign",
+    "sin",
+    "sinh",
+    "smoothstep",
+    "sqrt",
+    "step",
+    "storage",
+    "storageBarrier",
+    "tan",
+    "tanh",
+    "task_payload",
+    "textureBarrier",
+    "transpose",
+    "trunc",
+    "u16",
+    "u32",
+    "u64",
+    "uniform",
+    "unpack2x16float",
+    "unpack2x16snorm",
+    "unpack2x16unorm",
+    "unpack4x8snorm",
+    "unpack4x8unorm",
+    "unpack4xI8",
+    "unpack4xU8",
+    "vec2",
+    "vec2f",
+    "vec2h",
+    "vec2i",
+    "vec2u",
+    "vec3",
+    "vec3f",
+    "vec3h",
+    "vec3i",
+    "vec3u",
+    "vec4",
+    "vec4f",
+    "vec4h",
+    "vec4i",
+    "vec4u",
+    "workgroup",
+    "workgroupBarrier",
+    "workgroupUniformLoad",
+    "write",
+];
+
+fn is_wgsl_predeclared_builtin(ident: &str) -> bool {
+    WGSL_PREDECLARED_BUILTINS.binary_search(&ident).is_ok()
+        || is_forbidden_texture_builtin(ident)
+        || is_forbidden_subgroup_builtin(ident)
+        || is_forbidden_atomic_builtin(ident)
 }
 
 /// Deterministic comment-aware preflight check enforcing Scrim's pure `SurfaceShader` boundary.
@@ -744,7 +1048,7 @@ pub(crate) fn preflight_validate_wgsl(normalized_src: &str) -> Result<(), Error>
                         "surface shader line {line}: subgroup operation '{ident}' is forbidden in SurfaceShader"
                     )));
                 }
-                if !prev_is_dot && ident.starts_with("atomic") {
+                if !prev_is_dot && is_forbidden_atomic_builtin(ident) {
                     return Err(render_err(format!(
                         "surface shader line {line}: atomic operation '{ident}' is forbidden in SurfaceShader"
                     )));
@@ -784,29 +1088,39 @@ pub(crate) fn preflight_validate_wgsl(normalized_src: &str) -> Result<(), Error>
                     )));
                 }
 
-                // Prevent redeclaring the fixed ABI structs or helper constructor.
-                if brace_depth == 0 && !prev_is_dot {
-                    if ident == "struct"
-                        && let Some(TokenKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind)
-                        && matches!(name.as_str(), "SurfaceInput" | "SurfaceOutput")
-                    {
+                // Prevent module-scope declarations (`fn`/`struct`/`const`; `override`, `alias`,
+                // and module-scope `var` are rejected above) from shadowing WGSL/Naga predeclared
+                // built-ins or redeclaring Scrim's fixed SurfaceShader ABI symbols.
+                if brace_depth == 0
+                    && !prev_is_dot
+                    && matches!(ident.as_str(), "fn" | "struct" | "const")
+                    && let Some(TokenKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind)
+                {
+                    if matches!(name.as_str(), "SurfaceInput" | "SurfaceOutput") {
                         return Err(render_err(format!(
-                            "surface shader line {line}: cannot redeclare built-in struct '{name}'"
+                            "surface shader line {line}: cannot declare '{ident} {name}' (shadows built-in struct '{name}')"
+                        )));
+                    }
+                    if name == "surface_output_from_input" {
+                        return Err(render_err(format!(
+                            "surface shader line {line}: cannot declare '{ident} surface_output_from_input' (shadows built-in helper 'surface_output_from_input')"
+                        )));
+                    }
+                    if name == "eval_surface" && ident != "fn" {
+                        return Err(render_err(format!(
+                            "surface shader line {line}: cannot declare '{ident} eval_surface' (reserved for 'fn eval_surface')"
+                        )));
+                    }
+                    if is_wgsl_predeclared_builtin(name) {
+                        return Err(render_err(format!(
+                            "surface shader line {line}: module-scope '{ident} {name}' cannot shadow WGSL built-in '{name}' in SurfaceShader"
                         )));
                     }
                     if ident == "fn"
-                        && let Some(TokenKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind)
+                        && name == "eval_surface"
+                        && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokenKind::LParen))
                     {
-                        if name == "surface_output_from_input" {
-                            return Err(render_err(format!(
-                                "surface shader line {line}: cannot redeclare built-in helper 'surface_output_from_input'"
-                            )));
-                        }
-                        if name == "eval_surface"
-                            && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokenKind::LParen))
-                        {
-                            eval_surface_count += 1;
-                        }
+                        eval_surface_count += 1;
                     }
                 }
             }
@@ -1059,5 +1373,304 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn wgsl_predeclared_builtins_table_is_strictly_sorted_and_unique() {
+        for pair in WGSL_PREDECLARED_BUILTINS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "WGSL_PREDECLARED_BUILTINS must be strictly sorted and unique: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for sym in [
+            "inverseSqrt",
+            "normalize",
+            "clamp",
+            "mix",
+            "smoothstep",
+            "step",
+            "dot",
+            "cross",
+            "fwidth",
+            "dpdxFine",
+            "select",
+            "bitcast",
+            "pack4x8unorm",
+            "vec3f",
+            "mat4x4f",
+            "f32",
+            "array",
+            "textureSample",
+            "texture_2d",
+            "subgroupAdd",
+            "atomicAdd",
+        ] {
+            assert!(
+                is_wgsl_predeclared_builtin(sym),
+                "expected {sym:?} to be recognized as a WGSL predeclared built-in"
+            );
+        }
+        assert!(!is_wgsl_predeclared_builtin("PI"));
+        assert!(!is_wgsl_predeclared_builtin("eval_surface"));
+        assert!(!is_wgsl_predeclared_builtin("band_mask"));
+    }
+
+    #[test]
+    fn preflight_rejects_module_scope_wgsl_builtin_shadowing_and_abi_redecl() {
+        let cases = [
+            (
+                "fn inverseSqrt(x: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'inverseSqrt'",
+            ),
+            (
+                "fn /* comment */ dot(a: vec3<f32>, b: vec3<f32>) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'dot'",
+            ),
+            (
+                "fn normalize(v: vec3<f32>) -> vec3<f32> { return v; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'normalize'",
+            ),
+            (
+                "fn fwidth(x: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'fwidth'",
+            ),
+            (
+                "fn select(a: f32, b: f32, c: bool) -> f32 { return a; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'select'",
+            ),
+            (
+                "fn bitcast(x: u32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'bitcast'",
+            ),
+            (
+                "fn pack4x8unorm(v: vec4<f32>) -> u32 { return 0u; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'pack4x8unorm'",
+            ),
+            (
+                "struct vec3f { x: f32 } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'vec3f'",
+            ),
+            (
+                "struct mat4x4f { x: f32 } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'mat4x4f'",
+            ),
+            (
+                "struct f32 { x: f32 } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'f32'",
+            ),
+            (
+                "const sin: f32 = 1.0; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'sin'",
+            ),
+            (
+                "const abs = 2.0; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'abs'",
+            ),
+            (
+                "const read: i32 = 0; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'read'",
+            ),
+            (
+                "fn /* outer /* inner */ tail */ inverseSqrt(x: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'inverseSqrt'",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); } fn inverseSqrt(x: f32) -> f32 { return 0.0; }",
+                "WGSL built-in 'inverseSqrt'",
+            ),
+            (
+                "fn\u{200E}inverseSqrt(x: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "U+200E",
+            ),
+            (
+                "const\u{200F}eval_surface: i32 = 1; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "U+200F",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var\u{200E}<private> x: f32 = 1.0; return surface_output_from_input(in); }",
+                "U+200E",
+            ),
+            (
+                "const SurfaceInput: i32 = 1; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "const SurfaceInput",
+            ),
+            (
+                "fn SurfaceOutput() -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "fn SurfaceOutput",
+            ),
+            (
+                "struct surface_output_from_input { x: f32 } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "struct surface_output_from_input",
+            ),
+            (
+                "const eval_surface: i32 = 1; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "const eval_surface",
+            ),
+            (
+                "struct eval_surface { x: f32 } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "struct eval_surface",
+            ),
+        ];
+        for (src, needle) in cases {
+            let err =
+                SurfaceShaderData::new(src).expect_err(&format!("expected rejection for: {src}"));
+            assert_eq!(err.code, "E-RENDER");
+            assert!(
+                err.message.contains(needle),
+                "expected error containing {needle:?}, got {:?}",
+                err.message
+            );
+        }
+
+        // Defense in depth: even calling `preflight_validate_wgsl` directly must treat
+        // WGSL §3.1 bidi blankspace (U+200E / U+200F) as whitespace so keyword-adjacency
+        // checks still reject shadowing and `var<...>` declarations.
+        for (src, needle) in [
+            (
+                "fn\u{200E}inverseSqrt(x: f32) -> f32 { return 0.0; } fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "WGSL built-in 'inverseSqrt'",
+            ),
+            (
+                "const\u{200F}eval_surface: i32 = 1; fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return surface_output_from_input(in); }",
+                "const eval_surface",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var\u{200E}<private> x: f32 = 1.0; return surface_output_from_input(in); }",
+                "var<private>",
+            ),
+        ] {
+            let err = preflight_validate_wgsl(src)
+                .expect_err(&format!("expected direct preflight rejection for: {src:?}"));
+            assert!(
+                err.message.contains(needle),
+                "expected direct preflight error containing {needle:?}, got {:?}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_allows_local_names_params_struct_fields_and_const_pi() {
+        let src = r#"
+const PI: f32 = 3.14159265;
+const TAU: f32 = 6.28318530;
+
+struct LocalCfg {
+    min: f32,
+    step: f32,
+    length: f32,
+    normalize: f32,
+}
+
+fn helper(min: f32, step: f32) -> f32 {
+    let inverseSqrt = min + step;
+    const clamp: f32 = 1.0;
+    var dot: f32 = inverseSqrt * clamp;
+    return dot;
+}
+
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    let cfg = LocalCfg(0.1, 0.2, 0.3, 0.4);
+    let v = helper(cfg.min, cfg.step) + cfg.length + cfg.normalize + PI + TAU;
+    out.albedo = clamp(in.base_albedo * v, vec3<f32>(0.0), vec3<f32>(1.0));
+    return out;
+}
+"#;
+        let data = SurfaceShaderData::new(src)
+            .expect("locals, params, struct fields, and const PI must remain allowed");
+        assert!(data.source().contains("const PI"));
+    }
+
+    #[test]
+    fn preflight_allows_ordinary_texture_atomic_subgroup_prefixed_identifiers() {
+        // Exact Issue #267 reproduction plus renamed controls.
+        let issue_267 = r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    let texture_weight = 0.5;
+    out.roughness = texture_weight;
+    return out;
+}
+"#;
+        SurfaceShaderData::new(issue_267)
+            .expect("ordinary scalar local named `texture_weight` must be allowed (Issue #267)");
+
+        let controls_and_siblings = r#"
+const texture_weight: f32 = 0.5;
+
+fn texture_blend(local_weight: f32, weight_texture: f32) -> f32 {
+    let atomic_weight = 0.25;
+    let subgroup_weight = 0.125;
+    let quadSwap_bias = 0.05;
+    return clamp(local_weight + weight_texture + atomic_weight + subgroup_weight + quadSwap_bias, 0.0, 1.0);
+}
+
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var out = surface_output_from_input(in);
+    out.roughness = texture_blend(texture_weight, 0.25);
+    return out;
+}
+"#;
+        SurfaceShaderData::new(controls_and_siblings).expect(
+            "ordinary identifiers prefixed with texture_/atomic/subgroup/quadSwap must be allowed",
+        );
+
+        // Actual WGSL/Naga texture types, texture functions, atomic built-ins, and subgroup/quad
+        // built-ins must still be rejected.
+        for (src, needle) in [
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x: texture_2d<f32>; return surface_output_from_input(in); }",
+                "texture_2d",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x: texture_depth_2d; return surface_output_from_input(in); }",
+                "texture_depth_2d",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x: texture_storage_2d<rgba8unorm, write>; return surface_output_from_input(in); }",
+                "texture_storage_2d",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x: texture_external; return surface_output_from_input(in); }",
+                "texture_external",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = textureLoad(0, vec2<i32>(0), 0); return surface_output_from_input(in); }",
+                "textureLoad",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = textureAtomicAdd(0, vec2<i32>(0), 1u); return surface_output_from_input(in); }",
+                "textureAtomicAdd",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = atomicLoad(0); return surface_output_from_input(in); }",
+                "atomicLoad",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = subgroupAdd(1.0); return surface_output_from_input(in); }",
+                "subgroupAdd",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = quadBroadcast(1.0, 0u); return surface_output_from_input(in); }",
+                "quadBroadcast",
+            ),
+            (
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { let x = quadSwapX(1.0); return surface_output_from_input(in); }",
+                "quadSwapX",
+            ),
+        ] {
+            let err =
+                SurfaceShaderData::new(src).expect_err(&format!("expected rejection for: {src}"));
+            assert_eq!(err.code, "E-RENDER");
+            assert!(
+                err.message.contains(needle),
+                "expected error containing {needle:?}, got {:?}",
+                err.message
+            );
+        }
     }
 }
