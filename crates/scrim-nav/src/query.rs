@@ -106,6 +106,247 @@ impl ObstacleFootprint {
             && self.max_y.is_finite()
     }
 
+    /// Provably sound `f64` fast-reject for horizontal point containment against this obstacle's
+    /// inflated open footprint (`f32`-derived coordinate domain: all finite inputs lie in
+    /// `[-f32::MAX, f32::MAX]`, so intermediate `f64` products stay well below `f64::MAX`).
+    /// Returns `true` ONLY when `(px, pz)` is strictly outside the inflated open footprint (or
+    /// when an input is non-finite / has negative half-extents / zero-thickness with `r == 0`,
+    /// which also yields `None` in the exact fallback). Never trusts `bound_radius_xz` or assumes
+    /// unit / orthogonal axes.
+    #[inline]
+    fn fast_reject_xz_point(&self, px: f64, pz: f64, r_raw: f64) -> bool {
+        // Sound even if `r_raw` is `NaN`: `dmath::max_f64(NaN, 0.0) == 0.0`, and any `true`
+        // fast-reject returns `None`, matching the exact fallback's non-finite -> `None` contract.
+        let r = dmath::max_f64(r_raw, 0.0);
+        match self.kind {
+            ObstacleShape::Cylinder => {
+                let hr = self.half_extents.x as f64;
+                if hr < 0.0 || (hr == 0.0 && r == 0.0) {
+                    return true;
+                }
+                let dx = px - self.center.x as f64;
+                let dz = pz - self.center.z as f64;
+                let r_hi = (hr + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                if dx.abs() > r_hi || dz.abs() > r_hi {
+                    return true;
+                }
+                r_hi >= 1e-150 && dx * dx + dz * dz > r_hi * r_hi * (1.0 + 1e-12)
+            }
+            ObstacleShape::Box => {
+                let hx = self.half_extents.x as f64;
+                let hz = self.half_extents.z as f64;
+                if hx < 0.0 || hz < 0.0 || (r == 0.0 && (hx == 0.0 || hz == 0.0)) {
+                    return true;
+                }
+                // Sound binary64 forward error bound (no FMA, `f32`-derived domain):
+                // `|lx* - lx| <= 5*u*(|px_u| + |pz_u|) + 5*η << 1e-12*(|px_u| + |pz_u|) + f64::MIN_POSITIVE`.
+                let ox = px - self.center.x as f64;
+                let oz = pz - self.center.z as f64;
+                let px_u = ox * (self.axis_x.x as f64);
+                let pz_u = oz * (self.axis_x.z as f64);
+                let lx = px_u + pz_u;
+                let ex = 1e-12 * (px_u.abs() + pz_u.abs()) + f64::MIN_POSITIVE;
+                let hx_hi = (hx + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                let lx_lo = lx.abs() - ex;
+                if lx_lo > hx_hi {
+                    return true;
+                }
+                let px_w = ox * (self.axis_z.x as f64);
+                let pz_w = oz * (self.axis_z.z as f64);
+                let lz = px_w + pz_w;
+                let ez = 1e-12 * (px_w.abs() + pz_w.abs()) + f64::MIN_POSITIVE;
+                let hz_hi = (hz + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                let lz_lo = lz.abs() - ez;
+                if lz_lo > hz_hi {
+                    return true;
+                }
+                if r > 0.0 {
+                    let dx_lo = lx_lo - (hx * (1.0 + 1e-12) + f64::MIN_POSITIVE);
+                    let dz_lo = lz_lo - (hz * (1.0 + 1e-12) + f64::MIN_POSITIVE);
+                    if dx_lo > 0.0 && dz_lo > 0.0 {
+                        let r_hi = r * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                        if r_hi >= 1e-150
+                            && dx_lo * dx_lo + dz_lo * dz_lo > r_hi * r_hi * (1.0 + 1e-12)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Provably sound `f64` fast-reject for horizontal segment `[(sa_x, sa_z), (sb_x, sb_z)]`
+    /// against this obstacle's inflated open footprint (`f32`-derived coordinate domain, including
+    /// post-`clip_y_plane` `f64` endpoints bounded in `[-f32::MAX, f32::MAX]`). Returns `true`
+    /// ONLY when every point on the segment is strictly outside the inflated open footprint (or
+    /// when an input is non-finite / has negative half-extents / zero-thickness with `r == 0`,
+    /// which also yields `None` in the exact fallback). Never trusts `bound_radius_xz` or assumes
+    /// unit / orthogonal axes.
+    #[inline]
+    fn fast_reject_xz_segment(
+        &self,
+        sa_x: f64,
+        sa_z: f64,
+        sb_x: f64,
+        sb_z: f64,
+        r_raw: f64,
+    ) -> bool {
+        // Sound even if any input is `NaN`: `dmath::{min_f64, max_f64}` suppressing a single `NaN`
+        // can only cause `true` (early `None`), which agrees with the exact fallback's non-finite
+        // -> `None` contract.
+        let r = dmath::max_f64(r_raw, 0.0);
+        match self.kind {
+            ObstacleShape::Cylinder => {
+                let hr = self.half_extents.x as f64;
+                if hr < 0.0 || (hr == 0.0 && r == 0.0) {
+                    return true;
+                }
+                let cx = self.center.x as f64;
+                let cz = self.center.z as f64;
+                // Stage 1: Sound AABB slab reject (`r_hi >= hr + r` in real arithmetic, and every
+                // `1e-12 * sum + f64::MIN_POSITIVE` below exceeds `10*u * sum + 10*η` with no FMA).
+                let r_hi = (hr + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                let min_x = dmath::min_f64(sa_x, sb_x);
+                let max_x = dmath::max_f64(sa_x, sb_x);
+                if min_x - cx > r_hi || max_x - cx < -r_hi {
+                    return true;
+                }
+                let min_z = dmath::min_f64(sa_z, sb_z);
+                let max_z = dmath::max_f64(sa_z, sb_z);
+                if min_z - cz > r_hi || max_z - cz < -r_hi {
+                    return true;
+                }
+                // Stage 2: Sound Cauchy-Schwarz separating-normal reject for diagonal off-route
+                // segments whose AABB overlaps the cylinder.
+                let fx = sa_x - cx;
+                let fz = sa_z - cz;
+                let ex = sb_x - cx;
+                let ez = sb_z - cz;
+                let vx = sb_x - sa_x;
+                let vz = sb_z - sa_z;
+                let vv = vx * vx + vz * vz;
+                if vv > 0.0 && vv.is_finite() {
+                    let t = dmath::clamp_f64(-(fx * vx + fz * vz) / vv, 0.0, 1.0);
+                    let nx = fx + t * vx;
+                    let nz = fz + t * vz;
+                    let n_len_sq = nx * nx + nz * nz;
+                    if n_len_sq > 0.0 && n_len_sq.is_finite() {
+                        let n_len = n_len_sq.sqrt();
+                        let ux = nx / n_len;
+                        let uz = nz / n_len;
+                        let u_len_hi =
+                            (ux * ux + uz * uz).sqrt() * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                        let rhs = r_hi * u_len_hi;
+                        let da_p = fx * ux;
+                        let da_q = fz * uz;
+                        let da_lo =
+                            (da_p + da_q) - (1e-12 * (da_p.abs() + da_q.abs()) + f64::MIN_POSITIVE);
+                        let db_p = ex * ux;
+                        let db_q = ez * uz;
+                        let db_lo =
+                            (db_p + db_q) - (1e-12 * (db_p.abs() + db_q.abs()) + f64::MIN_POSITIVE);
+                        if rhs.is_finite() && da_lo > rhs && db_lo > rhs {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            ObstacleShape::Box => {
+                let hx = self.half_extents.x as f64;
+                let hz = self.half_extents.z as f64;
+                if hx < 0.0 || hz < 0.0 || (r == 0.0 && (hx == 0.0 || hz == 0.0)) {
+                    return true;
+                }
+                let cx = self.center.x as f64;
+                let cz = self.center.z as f64;
+                let ux = self.axis_x.x as f64;
+                let uz = self.axis_x.z as f64;
+
+                let dax = sa_x - cx;
+                let daz = sa_z - cz;
+                let dbx = sb_x - cx;
+                let dbz = sb_z - cz;
+
+                // Stage 1: Sound local X slab reject (works for arbitrary finite axes; forward error
+                // bound `|l* - l| <= 5*u*(|p_x| + |p_z|) + 5*η << 1e-12*(|p_x| + |p_z|) + MIN_POSITIVE`).
+                let pa_ux = dax * ux;
+                let pa_uz = daz * uz;
+                let lxa = pa_ux + pa_uz;
+                let ex_a = 1e-12 * (pa_ux.abs() + pa_uz.abs()) + f64::MIN_POSITIVE;
+                let pb_ux = dbx * ux;
+                let pb_uz = dbz * uz;
+                let lxb = pb_ux + pb_uz;
+                let ex_b = 1e-12 * (pb_ux.abs() + pb_uz.abs()) + f64::MIN_POSITIVE;
+                let hx_hi = (hx + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                if (lxa - ex_a > hx_hi && lxb - ex_b > hx_hi)
+                    || (lxa + ex_a < -hx_hi && lxb + ex_b < -hx_hi)
+                {
+                    return true;
+                }
+
+                // Stage 2: Sound local Z slab reject.
+                let wx = self.axis_z.x as f64;
+                let wz = self.axis_z.z as f64;
+                let pa_wx = dax * wx;
+                let pa_wz = daz * wz;
+                let lza = pa_wx + pa_wz;
+                let ez_a = 1e-12 * (pa_wx.abs() + pa_wz.abs()) + f64::MIN_POSITIVE;
+                let pb_wx = dbx * wx;
+                let pb_wz = dbz * wz;
+                let lzb = pb_wx + pb_wz;
+                let ez_b = 1e-12 * (pb_wx.abs() + pb_wz.abs()) + f64::MIN_POSITIVE;
+                let hz_hi = (hz + r) * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                if (lza - ez_a > hz_hi && lzb - ez_b > hz_hi)
+                    || (lza + ez_a < -hz_hi && lzb + ez_b < -hz_hi)
+                {
+                    return true;
+                }
+
+                // Stage 3: Sound Minkowski support-function reject along the local segment normal
+                // (`h(n) = hx*|nx| + hz*|nz| + r*||n||`) for diagonal off-route segments whose
+                // local X and Z slabs both overlap the rounded box.
+                let dvx = lxb - lxa;
+                let dvz = lzb - lza;
+                let dv_sq = dvx * dvx + dvz * dvz;
+                if dv_sq > 0.0 && dv_sq.is_finite() {
+                    let dv_len = dv_sq.sqrt();
+                    let nx = -dvz / dv_len;
+                    let nz = dvx / dv_len;
+                    let n_len_hi = (nx * nx + nz * nz).sqrt() * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+                    let h_raw = (hx * nx.abs() + hz * nz.abs()) + r * n_len_hi;
+                    let h_hi = h_raw * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+
+                    let sa_x_n = lxa * nx;
+                    let sa_z_n = lza * nz;
+                    let sa_dot = sa_x_n + sa_z_n;
+                    let sa_err = (ex_a * nx.abs() + ez_a * nz.abs()) * (1.0 + 1e-12)
+                        + 1e-12 * (sa_x_n.abs() + sa_z_n.abs())
+                        + f64::MIN_POSITIVE;
+
+                    let sb_x_n = lxb * nx;
+                    let sb_z_n = lzb * nz;
+                    let sb_dot = sb_x_n + sb_z_n;
+                    let sb_err = (ex_b * nx.abs() + ez_b * nz.abs()) * (1.0 + 1e-12)
+                        + 1e-12 * (sb_x_n.abs() + sb_z_n.abs())
+                        + f64::MIN_POSITIVE;
+
+                    if h_hi.is_finite()
+                        && sa_err.is_finite()
+                        && sb_err.is_finite()
+                        && ((sa_dot - sa_err > h_hi && sb_dot - sb_err > h_hi)
+                            || (sa_dot + sa_err < -h_hi && sb_dot + sb_err < -h_hi))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Computes exact horizontal penetration of circle `(point, radius)` against this obstacle,
     /// returning `Some((outward_unit_normal_xz, penetration_depth))` if strictly overlapping
     /// (depth is computed cancellation-free as `(R² - d²) / (R + d)` for disk/rounded-corner
@@ -115,162 +356,194 @@ impl ObstacleFootprint {
     /// Negative radii are clamped to `0.0` (matching [`Self::blocked_interval_on_segment`]);
     /// non-finite inputs, negative horizontal half-extents, or inverted `min_y > max_y`
     /// return `None`.
+    #[inline]
     pub fn push_out_xz(&self, point: Vec3, radius: f32) -> Option<(Vec3, f32)> {
+        let y_lo = self.min_y as f64 - 0.5;
+        let y_hi = self.max_y as f64 + 0.5;
+        let py = point.y as f64;
+        if py < y_lo || py > y_hi {
+            return None;
+        }
+        if self.fast_reject_xz_point(point.x as f64, point.z as f64, radius as f64) {
+            return None;
+        }
+        self.push_out_xz_exact(point, radius)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_out_xz_exact(&self, point: Vec3, radius: f32) -> Option<(Vec3, f32)> {
         if !point.is_finite() || !radius.is_finite() || !self.is_finite_footprint() {
             return None;
         }
         if !self.overlaps_y(point.y, 0.5) {
             return None;
         }
-        self.push_out_xz_unchecked_y(point.x, point.z, radius)
-    }
-
-    fn push_out_xz_unchecked_y(&self, x: f32, z: f32, radius: f32) -> Option<(Vec3, f32)> {
         let r = dmath::max_f64(radius as f64, 0.0);
         match self.kind {
-            ObstacleShape::Cylinder => {
-                let hr = self.half_extents.x as f64;
-                if hr < 0.0 {
-                    return None;
-                }
-                let r_exp = Exp::from_two_sum(hr, r);
-                if r_exp.sign() <= 0 {
-                    return None;
-                }
-                let dx = Exp::from_two_sum(x as f64, -(self.center.x as f64));
-                let dz = Exp::from_two_sum(z as f64, -(self.center.z as f64));
-                let (neg_margin, shift_r) = exp_open_disk_margin(&dx, &dz, &r_exp)?;
-                if let Some((dnx, dnz, shift_d)) = Exp::normalize_pair(&dx, &dz) {
-                    let fx = dnx.approx();
-                    let fz = dnz.approx();
-                    let dist_n = (fx * fx + fz * fz).sqrt();
-                    let dist = scale_by_pow2(dist_n, shift_d);
-                    let normal = if dist > 1e-9 {
-                        Vec3::new((fx / dist_n) as f32, 0.0, (fz / dist_n) as f32)
-                    } else {
-                        Vec3::X
-                    };
-                    let denom = r_exp.approx() + dist;
-                    let depth = if denom > 0.0 {
-                        dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
-                    } else {
-                        0.0
-                    };
-                    Some((normal, depth as f32))
-                } else {
-                    Some((Vec3::X, r_exp.approx() as f32))
-                }
+            ObstacleShape::Cylinder => self.push_out_cylinder_exact(point.x, point.z, r),
+            ObstacleShape::Box => self.push_out_box_exact(point.x, point.z, r),
+        }
+    }
+
+    #[inline]
+    fn push_out_xz_unchecked_y(&self, x: f32, z: f32, radius: f32) -> Option<(Vec3, f32)> {
+        if self.fast_reject_xz_point(x as f64, z as f64, radius as f64) {
+            return None;
+        }
+        let r = dmath::max_f64(radius as f64, 0.0);
+        match self.kind {
+            ObstacleShape::Cylinder => self.push_out_cylinder_exact(x, z, r),
+            ObstacleShape::Box => self.push_out_box_exact(x, z, r),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_out_cylinder_exact(&self, x: f32, z: f32, r: f64) -> Option<(Vec3, f32)> {
+        let hr = self.half_extents.x as f64;
+        if hr < 0.0 {
+            return None;
+        }
+        let r_exp = Exp::from_two_sum(hr, r);
+        if r_exp.sign() <= 0 {
+            return None;
+        }
+        let dx = Exp::from_two_sum(x as f64, -(self.center.x as f64));
+        let dz = Exp::from_two_sum(z as f64, -(self.center.z as f64));
+        let (neg_margin, shift_r) = exp_open_disk_margin(&dx, &dz, &r_exp)?;
+        if let Some((dnx, dnz, shift_d)) = Exp::normalize_pair(&dx, &dz) {
+            let fx = dnx.approx();
+            let fz = dnz.approx();
+            let dist_n = (fx * fx + fz * fz).sqrt();
+            let dist = scale_by_pow2(dist_n, shift_d);
+            let normal = if dist > 1e-9 {
+                Vec3::new((fx / dist_n) as f32, 0.0, (fz / dist_n) as f32)
+            } else {
+                Vec3::X
+            };
+            let denom = r_exp.approx() + dist;
+            let depth = if denom > 0.0 {
+                dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
+            } else {
+                0.0
+            };
+            Some((normal, depth as f32))
+        } else {
+            Some((Vec3::X, r_exp.approx() as f32))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_out_box_exact(&self, x: f32, z: f32, r: f64) -> Option<(Vec3, f32)> {
+        let hx = self.half_extents.x as f64;
+        let hz = self.half_extents.z as f64;
+        if hx < 0.0 || hz < 0.0 {
+            return None;
+        }
+        let ux = self.axis_x.x as f64;
+        let uz = self.axis_x.z as f64;
+        let wx = self.axis_z.x as f64;
+        let wz = self.axis_z.z as f64;
+        let max_axis = dmath::max_f64(
+            dmath::max_f64(ux.abs(), uz.abs()),
+            dmath::max_f64(wx.abs(), wz.abs()),
+        );
+        let shift_a = if max_axis == 0.0 {
+            0
+        } else {
+            unbiased_exp_f64(max_axis).clamp(-450, 450)
+        };
+        let ux_s = scale_by_pow2(ux, -shift_a);
+        let uz_s = scale_by_pow2(uz, -shift_a);
+        let wx_s = scale_by_pow2(wx, -shift_a);
+        let wz_s = scale_by_pow2(wz, -shift_a);
+        let hx_s = scale_by_pow2(hx, -shift_a);
+        let hz_s = scale_by_pow2(hz, -shift_a);
+        let r_s = scale_by_pow2(r, -shift_a);
+
+        let ox = two_sum(x as f64, -(self.center.x as f64));
+        let oz = two_sum(z as f64, -(self.center.z as f64));
+        let lx = Exp::dot2_pairs(ox, ux_s, oz, uz_s);
+        let lz = Exp::dot2_pairs(ox, wx_s, oz, wz_s);
+
+        let mut lx_over = lx;
+        lx_over.add_scalar(-hx_s);
+        lx_over.compress();
+        let mut lx_under = lx.negated();
+        lx_under.add_scalar(-hx_s);
+        lx_under.compress();
+        let mut lz_over = lz;
+        lz_over.add_scalar(-hz_s);
+        lz_over.compress();
+        let mut lz_under = lz.negated();
+        lz_under.add_scalar(-hz_s);
+        lz_under.compress();
+
+        let dx_out = if lx_over.sign() > 0 {
+            lx_over
+        } else if lx_under.sign() > 0 {
+            lx_under.negated()
+        } else {
+            Exp::zero()
+        };
+        let dz_out = if lz_over.sign() > 0 {
+            lz_over
+        } else if lz_under.sign() > 0 {
+            lz_under.negated()
+        } else {
+            Exp::zero()
+        };
+
+        if !dx_out.is_zero() || !dz_out.is_zero() {
+            let r_exp = Exp::from_scalar(r_s);
+            let (neg_margin, shift_r) = exp_open_disk_margin(&dx_out, &dz_out, &r_exp)?;
+            let (dnx, dnz, shift_d) = Exp::normalize_pair(&dx_out, &dz_out)?;
+            let fx = dnx.approx();
+            let fz = dnz.approx();
+            let dist_n = (fx * fx + fz * fz).sqrt();
+            let ln_x = fx / dist_n;
+            let ln_z = fz / dist_n;
+            let wn = Vec3::new(
+                (ux * ln_x + wx * ln_z) as f32,
+                0.0,
+                (uz * ln_x + wz * ln_z) as f32,
+            );
+            let wn = try_normalize_xz(wn).unwrap_or(self.axis_x);
+            let dist_s = scale_by_pow2(dist_n, shift_d);
+            let denom = r_s + dist_s;
+            let depth_s = if denom > 0.0 {
+                dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
+            } else {
+                0.0
+            };
+            Some((wn, scale_by_pow2(depth_s, shift_a) as f32))
+        } else {
+            // Point center lies inside or on the core box `[-hx, hx] × [-hz, hz]`.
+            let pen_x = if lx.sign() >= 0 {
+                lx_over.negated()
+            } else {
+                lx_under.negated()
+            };
+            let pen_z = if lz.sign() >= 0 {
+                lz_over.negated()
+            } else {
+                lz_under.negated()
+            };
+            if r == 0.0 && (pen_x.sign() <= 0 || pen_z.sign() <= 0) {
+                return None;
             }
-            ObstacleShape::Box => {
-                let hx = self.half_extents.x as f64;
-                let hz = self.half_extents.z as f64;
-                if hx < 0.0 || hz < 0.0 {
-                    return None;
-                }
-                let ux = self.axis_x.x as f64;
-                let uz = self.axis_x.z as f64;
-                let wx = self.axis_z.x as f64;
-                let wz = self.axis_z.z as f64;
-                let max_axis = dmath::max_f64(
-                    dmath::max_f64(ux.abs(), uz.abs()),
-                    dmath::max_f64(wx.abs(), wz.abs()),
-                );
-                let shift_a = if max_axis == 0.0 {
-                    0
-                } else {
-                    unbiased_exp_f64(max_axis).clamp(-450, 450)
-                };
-                let ux_s = scale_by_pow2(ux, -shift_a);
-                let uz_s = scale_by_pow2(uz, -shift_a);
-                let wx_s = scale_by_pow2(wx, -shift_a);
-                let wz_s = scale_by_pow2(wz, -shift_a);
-                let hx_s = scale_by_pow2(hx, -shift_a);
-                let hz_s = scale_by_pow2(hz, -shift_a);
-                let r_s = scale_by_pow2(r, -shift_a);
-
-                let ox = two_sum(x as f64, -(self.center.x as f64));
-                let oz = two_sum(z as f64, -(self.center.z as f64));
-                let lx = Exp::dot2_pairs(ox, ux_s, oz, uz_s);
-                let lz = Exp::dot2_pairs(ox, wx_s, oz, wz_s);
-
-                let mut lx_over = lx;
-                lx_over.add_scalar(-hx_s);
-                lx_over.compress();
-                let mut lx_under = lx.negated();
-                lx_under.add_scalar(-hx_s);
-                lx_under.compress();
-                let mut lz_over = lz;
-                lz_over.add_scalar(-hz_s);
-                lz_over.compress();
-                let mut lz_under = lz.negated();
-                lz_under.add_scalar(-hz_s);
-                lz_under.compress();
-
-                let dx_out = if lx_over.sign() > 0 {
-                    lx_over
-                } else if lx_under.sign() > 0 {
-                    lx_under.negated()
-                } else {
-                    Exp::zero()
-                };
-                let dz_out = if lz_over.sign() > 0 {
-                    lz_over
-                } else if lz_under.sign() > 0 {
-                    lz_under.negated()
-                } else {
-                    Exp::zero()
-                };
-
-                if !dx_out.is_zero() || !dz_out.is_zero() {
-                    let r_exp = Exp::from_scalar(r_s);
-                    let (neg_margin, shift_r) = exp_open_disk_margin(&dx_out, &dz_out, &r_exp)?;
-                    let (dnx, dnz, shift_d) = Exp::normalize_pair(&dx_out, &dz_out)?;
-                    let fx = dnx.approx();
-                    let fz = dnz.approx();
-                    let dist_n = (fx * fx + fz * fz).sqrt();
-                    let ln_x = fx / dist_n;
-                    let ln_z = fz / dist_n;
-                    let wn = Vec3::new(
-                        (ux * ln_x + wx * ln_z) as f32,
-                        0.0,
-                        (uz * ln_x + wz * ln_z) as f32,
-                    );
-                    let wn = try_normalize_xz(wn).unwrap_or(self.axis_x);
-                    let dist_s = scale_by_pow2(dist_n, shift_d);
-                    let denom = r_s + dist_s;
-                    let depth_s = if denom > 0.0 {
-                        dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
-                    } else {
-                        0.0
-                    };
-                    Some((wn, scale_by_pow2(depth_s, shift_a) as f32))
-                } else {
-                    // Point center lies inside or on the core box `[-hx, hx] × [-hz, hz]`.
-                    let pen_x = if lx.sign() >= 0 {
-                        lx_over.negated()
-                    } else {
-                        lx_under.negated()
-                    };
-                    let pen_z = if lz.sign() >= 0 {
-                        lz_over.negated()
-                    } else {
-                        lz_under.negated()
-                    };
-                    if r == 0.0 && (pen_x.sign() <= 0 || pen_z.sign() <= 0) {
-                        return None;
-                    }
-                    let mut pen_diff = pen_x;
-                    pen_diff.sub_exp(&pen_z);
-                    if pen_diff.sign() <= 0 {
-                        let sign = if lx.sign() >= 0 { 1.0 } else { -1.0 };
-                        let depth = scale_by_pow2(pen_x.approx() + r_s, shift_a);
-                        Some((self.axis_x * sign, depth as f32))
-                    } else {
-                        let sign = if lz.sign() >= 0 { 1.0 } else { -1.0 };
-                        let depth = scale_by_pow2(pen_z.approx() + r_s, shift_a);
-                        Some((self.axis_z * sign, depth as f32))
-                    }
-                }
+            let mut pen_diff = pen_x;
+            pen_diff.sub_exp(&pen_z);
+            if pen_diff.sign() <= 0 {
+                let sign = if lx.sign() >= 0 { 1.0 } else { -1.0 };
+                let depth = scale_by_pow2(pen_x.approx() + r_s, shift_a);
+                Some((self.axis_x * sign, depth as f32))
+            } else {
+                let sign = if lz.sign() >= 0 { 1.0 } else { -1.0 };
+                let depth = scale_by_pow2(pen_z.approx() + r_s, shift_a);
+                Some((self.axis_z * sign, depth as f32))
             }
         }
     }
@@ -282,13 +555,72 @@ impl ObstacleFootprint {
     /// Returns `None` when any input is non-finite, horizontal half-extents are negative,
     /// `min_y > max_y`, or the segment is disjoint from or only grazes the boundary of the
     /// inflated obstacle (matching [`Self::push_out_xz`]'s open-interior contract; negative
-    /// radii are clamped to `0.0`, sloped Y-band clipping runs in `f64`, horizontal open-interior
-    /// predicates use error-free binary64 expansion arithmetic — exact whenever intermediate
-    /// products stay in normal `f64` range, e.g. per-query dynamic range `<= 2^160` for cylinders
-    /// including post-`clip_y_plane` `f64` endpoints and `<= 2^64` for rotated boxes including
-    /// small `axis_x`/`axis_z` components — and returned `f32` bounds round outward to enclose
-    /// the `f64` crossing with strict `0.0 <= t0 < t1 <= 1.0`).
+    /// radii are clamped to `0.0`, sloped Y-band clipping runs in `f64`, clearly disjoint
+    /// queries reject early via a sound `f64` separating-slab / support-function filter,
+    /// ambiguous and intersecting queries fall back to error-free binary64 expansion
+    /// arithmetic — exact whenever intermediate products stay in normal `f64` range, e.g.
+    /// per-query dynamic range `<= 2^160` for cylinders including post-`clip_y_plane` `f64`
+    /// endpoints and `<= 2^64` for rotated boxes including small `axis_x`/`axis_z` components —
+    /// and returned `f32` bounds round outward to enclose the `f64` crossing with strict
+    /// `0.0 <= t0 < t1 <= 1.0`).
+    #[inline]
     pub fn blocked_interval_on_segment(&self, a: Vec3, b: Vec3, radius: f32) -> Option<(f32, f32)> {
+        let y_lo = self.min_y as f64 - 0.5;
+        let y_hi = self.max_y as f64 + 0.5;
+        let ay = a.y as f64;
+        let by = b.y as f64;
+        if (ay > y_hi && by > y_hi) || (ay < y_lo && by < y_lo) {
+            return None;
+        }
+        // When both endpoints lie inside the vertical band, `clip_y_plane` is bypassed (`sa == a`,
+        // `sb == b` bit-for-bit), so any sound XZ fast-reject returning `None` matches exact
+        // behavior (including on non-finite fields, `min_y > max_y`, or negative half-extents).
+        if ay >= y_lo
+            && ay <= y_hi
+            && by >= y_lo
+            && by <= y_hi
+            && self.fast_reject_xz_segment(
+                a.x as f64,
+                a.z as f64,
+                b.x as f64,
+                b.z as f64,
+                radius as f64,
+            )
+        {
+            return None;
+        }
+        self.blocked_interval_on_segment_exact(a, b, radius)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn blocked_interval_on_segment_exact(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    ) -> Option<(f32, f32)> {
+        self.blocked_interval_on_segment_core(a, b, radius, true)
+    }
+
+    #[cfg(test)]
+    fn blocked_interval_on_segment_unfiltered(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    ) -> Option<(f32, f32)> {
+        self.blocked_interval_on_segment_core(a, b, radius, false)
+    }
+
+    #[inline(always)]
+    fn blocked_interval_on_segment_core(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+        use_fast_reject: bool,
+    ) -> Option<(f32, f32)> {
         if !a.is_finite() || !b.is_finite() || !radius.is_finite() || !self.is_finite_footprint() {
             return None;
         }
@@ -300,15 +632,16 @@ impl ObstacleFootprint {
         let ay = a.y as f64;
         let by = b.y as f64;
         let dy = by - ay;
-        let (yt0, sa_x, sa_z, yt1, sb_x, sb_z) = if dy == 0.0 {
+        let (yt0, sa_x, sa_z, yt1, sb_x, sb_z, y_clipped) = if dy == 0.0 {
             if ay < y_lo || ay > y_hi {
                 return None;
             }
-            (0.0_f64, ax, az, 1.0_f64, bx, bz)
+            (0.0_f64, ax, az, 1.0_f64, bx, bz, false)
         } else {
             if (ay > y_hi && by > y_hi) || (ay < y_lo && by < y_lo) {
                 return None;
             }
+            let clipped = ay < y_lo || ay > y_hi || by < y_lo || by > y_hi;
             let (mut t0, mut x0, mut z0) = if dy > 0.0 && ay < y_lo {
                 clip_y_plane([ax, az], [bx, bz], y_lo - ay, by - y_lo, dy)
             } else if dy < 0.0 && ay > y_hi {
@@ -334,108 +667,28 @@ impl ObstacleFootprint {
             } else if t0 == t1 && !y_enters_open {
                 return None;
             }
-            (t0, x0, z0, t1, x1, z1)
+            (t0, x0, z0, t1, x1, z1, clipped)
         };
 
         let r = dmath::max_f64(radius as f64, 0.0);
         if ax == bx && az == bz {
-            return self
-                .push_out_xz_unchecked_y(a.x, a.z, radius)
-                .map(|_| round_interval_outward_f32(yt0, yt1));
+            let hit = if use_fast_reject {
+                self.push_out_xz_unchecked_y(a.x, a.z, radius).is_some()
+            } else {
+                match self.kind {
+                    ObstacleShape::Cylinder => self.push_out_cylinder_exact(a.x, a.z, r).is_some(),
+                    ObstacleShape::Box => self.push_out_box_exact(a.x, a.z, r).is_some(),
+                }
+            };
+            return hit.then(|| round_interval_outward_f32(yt0, yt1));
+        }
+        if use_fast_reject && y_clipped && self.fast_reject_xz_segment(sa_x, sa_z, sb_x, sb_z, r) {
+            return None;
         }
 
         let sub_iv = match self.kind {
-            ObstacleShape::Cylinder => {
-                let hr = self.half_extents.x as f64;
-                if hr < 0.0 {
-                    return None;
-                }
-                if hr == 0.0 && r == 0.0 {
-                    return None;
-                }
-                let cx = self.center.x as f64;
-                let cz = self.center.z as f64;
-                let seg = Segment2dExp {
-                    px: Exp::from_scalar(sa_x),
-                    pz: Exp::from_scalar(sa_z),
-                    qx: Exp::from_scalar(sb_x),
-                    qz: Exp::from_scalar(sb_z),
-                    vx: Exp::from_two_sum(sb_x, -sa_x),
-                    vz: Exp::from_two_sum(sb_z, -sa_z),
-                };
-                exact_exp_open_disk_interval(&seg, [cx, cz], [hr, r])
-            }
-            ObstacleShape::Box => {
-                // Transform the clipped segment into the box's horizontal local frame
-                // `(axis_x, axis_z)` using exact binary64 expansions so `sa - center` and
-                // rotation dot products never pre-round before open-interior SAT or disk checks.
-                // For `r > 0`, the open Minkowski sum `int([-hx, hx]×[-hz, hz] ⊕ Disk(r))` is
-                // identically the convex union of the two open padded rectangles and the four
-                // open corner disks of radius `r`.
-                let hx = self.half_extents.x as f64;
-                let hz = self.half_extents.z as f64;
-                if hx < 0.0 || hz < 0.0 {
-                    return None;
-                }
-                let cx = self.center.x as f64;
-                let cz = self.center.z as f64;
-                let ux = self.axis_x.x as f64;
-                let uz = self.axis_x.z as f64;
-                let wx = self.axis_z.x as f64;
-                let wz = self.axis_z.z as f64;
-                let max_axis = dmath::max_f64(
-                    dmath::max_f64(ux.abs(), uz.abs()),
-                    dmath::max_f64(wx.abs(), wz.abs()),
-                );
-                let shift_a = if max_axis == 0.0 {
-                    0
-                } else {
-                    unbiased_exp_f64(max_axis).clamp(-450, 450)
-                };
-                let ux_s = scale_by_pow2(ux, -shift_a);
-                let uz_s = scale_by_pow2(uz, -shift_a);
-                let wx_s = scale_by_pow2(wx, -shift_a);
-                let wz_s = scale_by_pow2(wz, -shift_a);
-                let hx_s = scale_by_pow2(hx, -shift_a);
-                let hz_s = scale_by_pow2(hz, -shift_a);
-                let r_s = scale_by_pow2(r, -shift_a);
-
-                let dx_a = two_sum(sa_x, -cx);
-                let dz_a = two_sum(sa_z, -cz);
-                let dx_b = two_sum(sb_x, -cx);
-                let dz_b = two_sum(sb_z, -cz);
-                let dx_v = two_sum(sb_x, -sa_x);
-                let dz_v = two_sum(sb_z, -sa_z);
-
-                let seg = Segment2dExp {
-                    px: Exp::dot2_pairs(dx_a, ux_s, dz_a, uz_s),
-                    pz: Exp::dot2_pairs(dx_a, wx_s, dz_a, wz_s),
-                    qx: Exp::dot2_pairs(dx_b, ux_s, dz_b, uz_s),
-                    qz: Exp::dot2_pairs(dx_b, wx_s, dz_b, wz_s),
-                    vx: Exp::dot2_pairs(dx_v, ux_s, dz_v, uz_s),
-                    vz: Exp::dot2_pairs(dx_v, wx_s, dz_v, wz_s),
-                };
-
-                if r == 0.0 {
-                    exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, 0.0])
-                } else {
-                    let mut union: Option<(f64, f64)> = None;
-                    let mut merge = |iv: Option<(f64, f64)>| {
-                        if let Some((a0, a1)) = iv {
-                            union = Some(match union {
-                                None => (a0, a1),
-                                Some((u0, u1)) => (dmath::min_f64(u0, a0), dmath::max_f64(u1, a1)),
-                            });
-                        }
-                    };
-                    merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [r_s, 0.0]));
-                    merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, r_s]));
-                    for &(kx, kz) in &[(-hx_s, -hz_s), (hx_s, -hz_s), (hx_s, hz_s), (-hx_s, hz_s)] {
-                        merge(exact_exp_open_disk_interval(&seg, [kx, kz], [r_s, 0.0]));
-                    }
-                    union
-                }
-            }
+            ObstacleShape::Cylinder => self.blocked_cylinder_exact(sa_x, sa_z, sb_x, sb_z, r),
+            ObstacleShape::Box => self.blocked_box_exact(sa_x, sa_z, sb_x, sb_z, r),
         }?;
         let span = yt1 - yt0;
         let mut t0 = if sub_iv.0 == 0.0 {
@@ -464,6 +717,114 @@ impl ObstacleFootprint {
             Some(round_interval_outward_f32(t0, t1))
         } else {
             None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn blocked_cylinder_exact(
+        &self,
+        sa_x: f64,
+        sa_z: f64,
+        sb_x: f64,
+        sb_z: f64,
+        r: f64,
+    ) -> Option<(f64, f64)> {
+        let hr = self.half_extents.x as f64;
+        if hr < 0.0 || (hr == 0.0 && r == 0.0) {
+            return None;
+        }
+        let cx = self.center.x as f64;
+        let cz = self.center.z as f64;
+        let seg = Segment2dExp {
+            px: Exp::from_scalar(sa_x),
+            pz: Exp::from_scalar(sa_z),
+            qx: Exp::from_scalar(sb_x),
+            qz: Exp::from_scalar(sb_z),
+            vx: Exp::from_two_sum(sb_x, -sa_x),
+            vz: Exp::from_two_sum(sb_z, -sa_z),
+        };
+        exact_exp_open_disk_interval(&seg, [cx, cz], [hr, r])
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn blocked_box_exact(
+        &self,
+        sa_x: f64,
+        sa_z: f64,
+        sb_x: f64,
+        sb_z: f64,
+        r: f64,
+    ) -> Option<(f64, f64)> {
+        // Transform the clipped segment into the box's horizontal local frame
+        // `(axis_x, axis_z)` using exact binary64 expansions so `sa - center` and
+        // rotation dot products never pre-round before open-interior SAT or disk checks.
+        // For `r > 0`, the open Minkowski sum `int([-hx, hx]×[-hz, hz] ⊕ Disk(r))` is
+        // identically the convex union of the two open padded rectangles and the four
+        // open corner disks of radius `r`.
+        let hx = self.half_extents.x as f64;
+        let hz = self.half_extents.z as f64;
+        if hx < 0.0 || hz < 0.0 {
+            return None;
+        }
+        let cx = self.center.x as f64;
+        let cz = self.center.z as f64;
+        let ux = self.axis_x.x as f64;
+        let uz = self.axis_x.z as f64;
+        let wx = self.axis_z.x as f64;
+        let wz = self.axis_z.z as f64;
+        let max_axis = dmath::max_f64(
+            dmath::max_f64(ux.abs(), uz.abs()),
+            dmath::max_f64(wx.abs(), wz.abs()),
+        );
+        let shift_a = if max_axis == 0.0 {
+            0
+        } else {
+            unbiased_exp_f64(max_axis).clamp(-450, 450)
+        };
+        let ux_s = scale_by_pow2(ux, -shift_a);
+        let uz_s = scale_by_pow2(uz, -shift_a);
+        let wx_s = scale_by_pow2(wx, -shift_a);
+        let wz_s = scale_by_pow2(wz, -shift_a);
+        let hx_s = scale_by_pow2(hx, -shift_a);
+        let hz_s = scale_by_pow2(hz, -shift_a);
+        let r_s = scale_by_pow2(r, -shift_a);
+
+        let dx_a = two_sum(sa_x, -cx);
+        let dz_a = two_sum(sa_z, -cz);
+        let dx_b = two_sum(sb_x, -cx);
+        let dz_b = two_sum(sb_z, -cz);
+        let dx_v = two_sum(sb_x, -sa_x);
+        let dz_v = two_sum(sb_z, -sa_z);
+
+        let seg = Segment2dExp {
+            px: Exp::dot2_pairs(dx_a, ux_s, dz_a, uz_s),
+            pz: Exp::dot2_pairs(dx_a, wx_s, dz_a, wz_s),
+            qx: Exp::dot2_pairs(dx_b, ux_s, dz_b, uz_s),
+            qz: Exp::dot2_pairs(dx_b, wx_s, dz_b, wz_s),
+            vx: Exp::dot2_pairs(dx_v, ux_s, dz_v, uz_s),
+            vz: Exp::dot2_pairs(dx_v, wx_s, dz_v, wz_s),
+        };
+
+        if r == 0.0 {
+            exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, 0.0])
+        } else {
+            let mut union: Option<(f64, f64)> = None;
+            let mut merge = |iv: Option<(f64, f64)>| {
+                if let Some((a0, a1)) = iv {
+                    union = Some(match union {
+                        None => (a0, a1),
+                        Some((u0, u1)) => (dmath::min_f64(u0, a0), dmath::max_f64(u1, a1)),
+                    });
+                }
+            };
+            merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [r_s, 0.0]));
+            merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, r_s]));
+            for &(kx, kz) in &[(-hx_s, -hz_s), (hx_s, -hz_s), (hx_s, hz_s), (-hx_s, hz_s)] {
+                merge(exact_exp_open_disk_interval(&seg, [kx, kz], [r_s, 0.0]));
+            }
+            union
         }
     }
 
@@ -894,15 +1255,50 @@ struct Segment2dExp {
     vz: Exp,
 }
 
+#[inline]
+fn orient2d_sign_fast(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> Option<i8> {
+    let vx = q[0] - p[0];
+    let vz = q[1] - p[1];
+    let dx = c[0] - p[0];
+    let dz = c[1] - p[1];
+    let lhs = vx * dz;
+    let rhs = vz * dx;
+    let det = lhs - rhs;
+    let det_sum = lhs.abs() + rhs.abs();
+    // Sound binary64 forward error bound (no FMA):
+    // `|D_exact - det| <= 8*u * det_sum + 17*η <= 1e-12 * det_sum + f64::MIN_POSITIVE`
+    // whenever `det_sum` is finite (which also guarantees all differences/products are finite).
+    if det_sum.is_finite() {
+        let err = 1e-12 * det_sum + f64::MIN_POSITIVE;
+        if det > err {
+            return Some(1);
+        }
+        if det < -err {
+            return Some(-1);
+        }
+    }
+    None
+}
+
 /// Exact real-number sign (`-1`, `0`, `+1`) of the 2D determinant
 /// `(q.x - p.x) * (c.z - p.z) - (q.z - p.z) * (c.x - p.x)` (opposite in sign to the `+Y`
-/// cross-product component `mesh::tri_area_xz`) via exact `TwoSum` differences, per-vector
-/// power-of-two normalization, and Dekker `TwoProd` / Shewchuk expansion summation (zero FMA,
-/// zero `unsafe`, bit-exact across platforms).
+/// cross-product component `mesh::tri_area_xz`) using a provably sound `f64` adaptive filter
+/// with exact `TwoSum` / Dekker `TwoProd` / Shewchuk expansion fallback on near-collinear or
+/// extreme-scale inputs (zero FMA, zero `unsafe`, bit-exact across platforms).
 ///
 /// Precondition: callers pass finite coordinates bounded so `q - p` and `c - p` stay finite
 /// (satisfied for all finite `f32`-derived inputs).
+#[inline]
 pub(crate) fn orient2d_sign(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> i8 {
+    if let Some(sign) = orient2d_sign_fast(p, q, c) {
+        return sign;
+    }
+    orient2d_sign_exact(p, q, c)
+}
+
+#[cold]
+#[inline(never)]
+fn orient2d_sign_exact(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> i8 {
     let vx = Exp::from_two_sum(q[0], -p[0]);
     let vz = Exp::from_two_sum(q[1], -p[1]);
     let dx = Exp::from_two_sum(c[0], -p[0]);
@@ -2847,5 +3243,675 @@ mod tests {
             .expect("Pass 13 D=2^110 rotated box (rev) must block");
         assert!(0.0 <= p13_b_fwd.0 && p13_b_fwd.0 < p13_b_fwd.1 && p13_b_fwd.1 <= 1.0);
         assert!(0.0 <= p13_b_rev.0 && p13_b_rev.0 < p13_b_rev.1 && p13_b_rev.1 <= 1.0);
+    }
+
+    #[test]
+    fn adaptive_f64_filters_match_unfiltered_exact_exp_bit_for_bit() {
+        use super::{ObstacleFootprint, ObstacleShape, Quat, Vec3, dmath, scale_by_pow2};
+        use scrim_math::spatial::quat_from_yaw;
+
+        // Deterministic SplitMix64 generator (zero external crate deps, bit-exact across platforms).
+        struct SplitMix(u64);
+        impl SplitMix {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn next_unit(&mut self) -> f64 {
+                ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+            }
+            fn next_signed(&mut self, scale: f64) -> f64 {
+                (2.0 * self.next_unit() - 1.0) * scale
+            }
+        }
+        let mut rng = SplitMix(0x5c21_9d3a_7f4b_10e9);
+
+        // 1. `orient2d_sign` vs `orient2d_sign_exact`: general, near-collinear, exact zero, `-0.0`,
+        //    subnormal / `f64::MIN_POSITIVE`, `det_sum` overflow (`2^511`, `2^512`, `f64::MAX`),
+        //    and adversarial triples straddling the `1e-12 * det_sum + f64::MIN_POSITIVE` threshold.
+        for case in 0..1000 {
+            let scale = match case % 4 {
+                0 => 10.0,
+                1 => 100_000.0,
+                2 => scale_by_pow2(1.0, 40),
+                _ => scale_by_pow2(1.0, -40),
+            };
+            let p = [rng.next_signed(scale), rng.next_signed(scale)];
+            let q = [rng.next_signed(scale), rng.next_signed(scale)];
+            let c = if case % 3 == 0 {
+                let t = rng.next_unit();
+                let mut cx = p[0] + t * (q[0] - p[0]);
+                let mut cz = p[1] + t * (q[1] - p[1]);
+                match case % 5 {
+                    1 => cx = cx.next_up(),
+                    2 => cx = cx.next_down(),
+                    3 => cz = cz.next_up(),
+                    4 => cz = cz.next_down(),
+                    _ => {}
+                }
+                [cx, cz]
+            } else {
+                [rng.next_signed(scale), rng.next_signed(scale)]
+            };
+            assert_eq!(
+                super::orient2d_sign(p, q, c),
+                super::orient2d_sign_exact(p, q, c),
+                "orient2d_sign filter mismatch at case {case}: p={p:?} q={q:?} c={c:?}"
+            );
+        }
+        let p_m1050 = scale_by_pow2(1.0, -1050);
+        let p_511 = scale_by_pow2(1.0, 511);
+        let p_512 = scale_by_pow2(1.0, 512);
+        let orient_edges: [([f64; 2], [f64; 2], [f64; 2]); 15] = [
+            // Exact collinearity and signed zero
+            ([0.0, 0.0], [10.0, 10.0], [5.0, 5.0]),
+            ([-0.0, -0.0], [1.0, -0.0], [0.5, 0.0]),
+            // Subnormals and `f64::MIN_POSITIVE`
+            (
+                [0.0, 0.0],
+                [f64::MIN_POSITIVE, 0.0],
+                [0.0, f64::MIN_POSITIVE],
+            ),
+            ([0.0, 0.0], [p_m1050, 0.0], [0.0, p_m1050]),
+            ([0.0, 0.0], [f64::MIN_POSITIVE, 0.0], [0.0, 2.0]),
+            ([0.0, 0.0], [f64::MIN_POSITIVE, 0.0], [0.0, -2.0]),
+            // Huge coordinates: near-overflow (`2^1022`), `det_sum`-only overflow (both with
+            // finite `det` and overflowing `det`), and product overflow (`2^512`, `MAX`)
+            ([0.0, 0.0], [p_511, 0.0], [0.0, p_511]),
+            (
+                [0.0, 0.0],
+                [1.5 * p_511, 1.5 * p_511],
+                [1.25 * p_511, 1.5 * p_511],
+            ),
+            (
+                [0.0, 0.0],
+                [1.5 * p_511, 1.5 * p_511],
+                [1.5 * p_511, -1.5 * p_511],
+            ),
+            ([0.0, 0.0], [p_512, 0.0], [0.0, p_512]),
+            ([0.0, 0.0], [f64::MAX, 0.0], [0.0, f64::MAX]),
+            // Straddling `det = ±(1e-12 * det_sum + f64::MIN_POSITIVE)` on `p=(0,0), q=(1,1)`
+            ([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 + 1.5e-12]),
+            ([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 - 1.5e-12]),
+            ([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 + 2.5e-12]),
+            ([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 - 2.5e-12]),
+        ];
+        for (p, q, c) in orient_edges {
+            assert_eq!(
+                super::orient2d_sign(p, q, c),
+                super::orient2d_sign_exact(p, q, c),
+                "orient2d_sign edge mismatch: p={p:?} q={q:?} c={c:?}"
+            );
+        }
+
+        // 2. Full `push_out_xz` (including Y-band precheck) and `blocked_interval_on_segment`
+        //    (flat, sloped `dy != 0.0` crossing `y_lo`/`y_hi`, and degenerate `ax==bx && az==bz`)
+        //    against their unfiltered exact oracles across cylinders, rotated boxes, mutated
+        //    non-unit/sheared/zero axes (2/3 of boxes), stale `bound_radius_xz = 0.0`, and
+        //    zero/tiny/large radii.
+        for case in 0..600 {
+            let kind = if case % 2 == 0 {
+                ObstacleShape::Cylinder
+            } else {
+                ObstacleShape::Box
+            };
+            let scale = match case % 5 {
+                0 => 8.0,
+                1 => 1000.0,
+                2 => 90_000.0,
+                3 => 1e-4,
+                _ => 25.0,
+            };
+            let cx = rng.next_signed(scale) as f32;
+            let cz = rng.next_signed(scale) as f32;
+            let hx = (rng.next_unit() * scale * 0.25) as f32;
+            let hz = (rng.next_unit() * scale * 0.25) as f32;
+            let angle = (rng.next_unit() * std::f64::consts::TAU) as f32;
+            let mut obs = ObstacleFootprint::from_pose(
+                Vec3::new(cx, 0.0, cz),
+                quat_from_yaw(angle),
+                kind,
+                Vec3::new(hx, 2.0, hz),
+                true,
+            );
+            // Deliberately poison `bound_radius_xz` to prove filters never depend on it.
+            obs.bound_radius_xz = 0.0;
+            // Mutate axes on 2/3 of boxes (`case % 2 == 1` with `case % 6 in {1, 3}`) to test
+            // non-unit, sheared, and zero-axis soundness.
+            if kind == ObstacleShape::Box && case % 6 == 1 {
+                obs.axis_x = Vec3::new(
+                    rng.next_signed(3.0) as f32,
+                    0.0,
+                    rng.next_signed(3.0) as f32,
+                );
+                obs.axis_z = Vec3::new(
+                    rng.next_signed(3.0) as f32,
+                    0.0,
+                    rng.next_signed(3.0) as f32,
+                );
+            } else if kind == ObstacleShape::Box && case % 6 == 3 {
+                obs.axis_x = Vec3::ZERO;
+                obs.axis_z = Vec3::ZERO;
+            }
+            let r_f32 = match case % 7 {
+                0 => 0.0,
+                1 => f32::MIN_POSITIVE,
+                2 => -0.25,
+                _ => (rng.next_unit() * scale * 0.1) as f32,
+            };
+            let r_f64 = dmath::max_f64(r_f32 as f64, 0.0);
+
+            // `push_out_xz` vs unfiltered `push_out_xz_exact` across Y inside/boundary/outside band.
+            for pt_idx in 0..4 {
+                let (px, py, pz) = match pt_idx {
+                    0 => (
+                        rng.next_signed(scale) as f32,
+                        0.0,
+                        rng.next_signed(scale) as f32,
+                    ),
+                    1 => {
+                        let reach = hx as f64 + r_f64;
+                        let px = (cx as f64 + (rng.next_unit() * 2.2 - 1.1) * reach) as f32;
+                        let pz = (cz as f64 + (rng.next_unit() * 2.2 - 1.1) * reach) as f32;
+                        let py = if case % 2 == 0 { -2.5 } else { 2.5 }; // exact y_lo / y_hi
+                        (px, py, pz)
+                    }
+                    2 => {
+                        let reach = (hx as f64 + r_f64) as f32;
+                        (cx + obs.axis_x.x * reach, 0.0, cz + obs.axis_x.z * reach)
+                    }
+                    _ => (cx, 3.5, cz), // outside Y band
+                };
+                let pt = Vec3::new(px, py, pz);
+                assert_eq!(
+                    obs.push_out_xz(pt, r_f32),
+                    obs.push_out_xz_exact(pt, r_f32),
+                    "push_out_xz filter mismatch at case {case} pt {pt_idx}: obs={obs:?} pt={pt:?} r={r_f32}"
+                );
+            }
+
+            // `blocked_interval_on_segment` vs `blocked_interval_on_segment_unfiltered`:
+            // flat, near-field, rotated corner/tangent skim, sloped Y-clipping, and vertical/point.
+            for seg_idx in 0..5 {
+                let (a, b) = match seg_idx {
+                    0 => (
+                        Vec3::new(
+                            rng.next_signed(scale) as f32,
+                            0.0,
+                            rng.next_signed(scale) as f32,
+                        ),
+                        Vec3::new(
+                            rng.next_signed(scale) as f32,
+                            0.0,
+                            rng.next_signed(scale) as f32,
+                        ),
+                    ),
+                    1 => {
+                        let reach = dmath::max_f64(hx as f64, hz as f64) + r_f64 + 1e-6 * scale;
+                        let ax = (cx as f64 + (rng.next_unit() * 4.0 - 2.0) * reach) as f32;
+                        let az = (cz as f64 + (rng.next_unit() * 4.0 - 2.0) * reach) as f32;
+                        let bx = (cx as f64 + (rng.next_unit() * 4.0 - 2.0) * reach) as f32;
+                        let bz = (cz as f64 + (rng.next_unit() * 4.0 - 2.0) * reach) as f32;
+                        (Vec3::new(ax, 0.0, az), Vec3::new(bx, 0.0, bz))
+                    }
+                    2 => {
+                        // Rotated segment aligned with `obs.axis_x` skimming the `+axis_z` face/corner.
+                        let off_z = (hz as f64 + r_f64) as f32;
+                        let span_x = ((hx as f64 + r_f64) * 2.0 + 1e-3) as f32;
+                        let center_pt = Vec3::new(cx, 0.0, cz) + obs.axis_z * off_z;
+                        (
+                            center_pt - obs.axis_x * span_x,
+                            center_pt + obs.axis_x * span_x,
+                        )
+                    }
+                    3 => {
+                        // Sloped segment (`dy != 0.0`) crossing both `y_lo` and `y_hi`.
+                        let reach = (dmath::max_f64(hx as f64, hz as f64) + r_f64) as f32;
+                        let ax = cx - reach * 1.5;
+                        let az = cz - reach * 0.5;
+                        let bx = cx + reach * 1.5;
+                        let bz = cz + reach * 0.5;
+                        let (ay, by) = match case % 3 {
+                            0 => (-5.0, 5.0),
+                            1 => (4.0, -4.0),
+                            _ => (3.0, 6.0), // strictly above Y band
+                        };
+                        (Vec3::new(ax, ay, az), Vec3::new(bx, by, bz))
+                    }
+                    _ => {
+                        // Degenerate zero-length XZ segment (`ax == bx && az == bz`, vertical sweep).
+                        let px = (cx as f64 + (rng.next_unit() - 0.5) * (hx as f64 + r_f64)) as f32;
+                        let pz = (cz as f64 + (rng.next_unit() - 0.5) * (hz as f64 + r_f64)) as f32;
+                        (Vec3::new(px, -3.5, pz), Vec3::new(px, 3.5, pz))
+                    }
+                };
+                assert_eq!(
+                    obs.blocked_interval_on_segment(a, b, r_f32),
+                    obs.blocked_interval_on_segment_unfiltered(a, b, r_f32),
+                    "blocked_interval_on_segment filter mismatch at case {case} seg {seg_idx}: obs={obs:?} a={a:?} b={b:?} r={r_f32}"
+                );
+            }
+        }
+
+        // 3. Explicit post-`clip_y_plane` fast-reject coverage (both symmetric two-plane and
+        //    asymmetric single-plane sloped clips, plus converse hits) for Cylinder, axis-aligned
+        //    Box, and 45-degree rotated Box (`min_y = 3.0, max_y = 4.0` -> `y_lo = 2.5, y_hi = 4.5`).
+        let sloped_shapes = [
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 3.5, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0, 0.5, 1.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 3.5, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(1.0, 0.5, 1.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 3.5, 0.0),
+                quat_from_yaw(std::f32::consts::FRAC_PI_4),
+                ObstacleShape::Box,
+                Vec3::new(1.0, 0.5, 1.0),
+                true,
+            ),
+        ];
+        for obs in sloped_shapes {
+            // Unclipped XZ crosses `(0, 0)`, while post-`clip_y_plane` `[sa, sb]` lands at
+            // `x in [2.5, 4.5]` (two-plane) or `[2.5, 3.5]` (single-plane), strictly outside `1.4`.
+            for (a, b, post_x0, post_x1) in [
+                (
+                    Vec3::new(-5.0, -5.0, 0.0),
+                    Vec3::new(5.0, 5.0, 0.0),
+                    2.5,
+                    4.5,
+                ),
+                (
+                    Vec3::new(-5.0, -5.0, 0.0),
+                    Vec3::new(3.5, 3.5, 0.0),
+                    2.5,
+                    3.5,
+                ),
+            ] {
+                assert!(
+                    !obs.fast_reject_xz_segment(
+                        a.x as f64, a.z as f64, b.x as f64, b.z as f64, 0.4
+                    ),
+                    "unclipped XZ crosses origin and must not pre-reject: obs={obs:?}"
+                );
+                assert!(
+                    obs.fast_reject_xz_segment(post_x0, 0.0, post_x1, 0.0, 0.4),
+                    "post-clip_y_plane sub-segment must trigger fast_reject_xz_segment: obs={obs:?}"
+                );
+                assert_eq!(obs.blocked_interval_on_segment(a, b, 0.4), None);
+                assert_eq!(obs.blocked_interval_on_segment_unfiltered(a, b, 0.4), None);
+                assert_eq!(obs.blocked_interval_on_segment(b, a, 0.4), None);
+                assert_eq!(obs.blocked_interval_on_segment_unfiltered(b, a, 0.4), None);
+            }
+            // Converse sloped clips where post-`clip_y_plane` `[sa, sb]` lands at `x in [-1.0, 1.0]`
+            // (two-plane) or `[-1.0, 0.0]` (single-plane), strictly inside the obstacle.
+            for (a, b, post_x0, post_x1) in [
+                (
+                    Vec3::new(-5.0, -1.5, 0.0),
+                    Vec3::new(5.0, 8.5, 0.0),
+                    -1.0,
+                    1.0,
+                ),
+                (
+                    Vec3::new(-5.0, -1.5, 0.0),
+                    Vec3::new(0.0, 3.5, 0.0),
+                    -1.0,
+                    0.0,
+                ),
+            ] {
+                assert!(
+                    !obs.fast_reject_xz_segment(post_x0, 0.0, post_x1, 0.0, 0.4),
+                    "post-clip_y_plane interior sub-segment must NOT fast-reject: obs={obs:?}"
+                );
+                let fwd = obs.blocked_interval_on_segment(a, b, 0.4);
+                assert!(fwd.is_some());
+                assert_eq!(fwd, obs.blocked_interval_on_segment_unfiltered(a, b, 0.4));
+                let rev = obs.blocked_interval_on_segment(b, a, 0.4);
+                assert!(rev.is_some());
+                assert_eq!(rev, obs.blocked_interval_on_segment_unfiltered(b, a, 0.4));
+            }
+        }
+
+        // 4. Explicit adversarial matrix: NaN, ±Inf across every footprint field, negative extents,
+        //    inverted `min_y > max_y` (including `min_y = 1.0, max_y = 0.5` where `y_lo <= y_hi`),
+        //    `f32::MAX`, `-f32::MAX`, subnormal `f32::from_bits(1)`, zero-thickness boxes (both
+        //    `hx == 0` and `hz == 0`), and extreme mutated Box axes.
+        let sub_f32 = f32::from_bits(1);
+        let base_cyl = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(1.0, 1.0, 1.0),
+            true,
+        );
+        let base_box = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.0, 1.0),
+            true,
+        );
+        let mut adversarial_obs = Vec::new();
+        for mut o in [base_cyl, base_box] {
+            // Inverted Y band where `min_y - 0.5 <= max_y + 0.5`!
+            let mut inv_y = o;
+            inv_y.min_y = 1.0;
+            inv_y.max_y = 0.5;
+            adversarial_obs.push(inv_y);
+
+            // Negative half-extents and zero-thickness shapes (`hx == 0` and `hz == 0`)
+            let mut neg_h = o;
+            neg_h.half_extents = Vec3::new(-0.5, 1.0, 1.0);
+            adversarial_obs.push(neg_h);
+            let mut zero_hx = o;
+            zero_hx.half_extents = Vec3::new(0.0, 1.0, 1.0);
+            adversarial_obs.push(zero_hx);
+            let mut zero_hz = o;
+            zero_hz.half_extents = Vec3::new(1.0, 1.0, 0.0);
+            adversarial_obs.push(zero_hz);
+
+            // Non-finite values (`NaN`, `+Inf`, `-Inf`) in every footprint field
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bad_cx = o;
+                bad_cx.center.x = bad;
+                adversarial_obs.push(bad_cx);
+                let mut bad_cy = o;
+                bad_cy.center.y = bad;
+                adversarial_obs.push(bad_cy);
+                let mut bad_cz = o;
+                bad_cz.center.z = bad;
+                adversarial_obs.push(bad_cz);
+                let mut bad_miny = o;
+                bad_miny.min_y = bad;
+                adversarial_obs.push(bad_miny);
+                let mut bad_maxy = o;
+                bad_maxy.max_y = bad;
+                adversarial_obs.push(bad_maxy);
+                let mut bad_hx = o;
+                bad_hx.half_extents.x = bad;
+                adversarial_obs.push(bad_hx);
+                let mut bad_hy = o;
+                bad_hy.half_extents.y = bad;
+                adversarial_obs.push(bad_hy);
+                let mut bad_hz = o;
+                bad_hz.half_extents.z = bad;
+                adversarial_obs.push(bad_hz);
+                let mut bad_axx = o;
+                bad_axx.axis_x.x = bad;
+                adversarial_obs.push(bad_axx);
+                let mut bad_axy = o;
+                bad_axy.axis_x.y = bad;
+                adversarial_obs.push(bad_axy);
+                let mut bad_axz = o;
+                bad_axz.axis_x.z = bad;
+                adversarial_obs.push(bad_axz);
+                let mut bad_azx = o;
+                bad_azx.axis_z.x = bad;
+                adversarial_obs.push(bad_azx);
+                let mut bad_azy = o;
+                bad_azy.axis_z.y = bad;
+                adversarial_obs.push(bad_azy);
+                let mut bad_azz = o;
+                bad_azz.axis_z.z = bad;
+                adversarial_obs.push(bad_azz);
+                let mut bad_br = o;
+                bad_br.bound_radius_xz = bad;
+                adversarial_obs.push(bad_br);
+            }
+
+            // Extreme finite coordinates, Y-band extremes, & subnormals
+            let mut huge_o = o;
+            huge_o.center = Vec3::new(f32::MAX, 0.0, -f32::MAX);
+            huge_o.half_extents = Vec3::new(f32::MAX, 1.0, sub_f32);
+            adversarial_obs.push(huge_o);
+            let mut max_y_o = o;
+            max_y_o.min_y = f32::MAX;
+            max_y_o.max_y = f32::MAX;
+            adversarial_obs.push(max_y_o);
+            let mut min_y_o = o;
+            min_y_o.min_y = -f32::MAX;
+            min_y_o.max_y = -f32::MAX;
+            adversarial_obs.push(min_y_o);
+            let mut tiny_o = o;
+            tiny_o.half_extents = Vec3::new(sub_f32, 1.0, sub_f32);
+            adversarial_obs.push(tiny_o);
+
+            // Extreme mutated Box axes (`f32::MAX`, subnormal, mixed)
+            if o.kind == ObstacleShape::Box {
+                o.axis_x = Vec3::new(f32::MAX, 0.0, sub_f32);
+                o.axis_z = Vec3::new(sub_f32, 0.0, f32::MAX);
+                adversarial_obs.push(o);
+            }
+        }
+        let segs = [
+            (Vec3::new(-5.0, 0.75, 0.0), Vec3::new(5.0, 0.75, 0.0)),
+            (Vec3::new(-5.0, 0.75, 2.0), Vec3::new(5.0, 0.75, -2.0)),
+            (Vec3::new(-5.0, -2.0, 0.0), Vec3::new(5.0, 2.0, 0.0)),
+            (Vec3::new(0.0, 0.75, 0.0), Vec3::new(0.0, 0.75, 0.0)),
+            (
+                Vec3::new(f32::MAX, 0.0, 0.0),
+                Vec3::new(-f32::MAX, 0.0, 0.0),
+            ),
+            (Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, f32::NAN)),
+            (Vec3::new(0.0, f32::INFINITY, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            // Straddling `y_lo = -1.5` and `y_hi = 1.5` of `base_cyl`/`base_box` (`min_y=-1, max_y=1`)
+            (
+                Vec3::new(-2.0, -1.5_f32.next_down(), 0.0),
+                Vec3::new(2.0, -1.5_f32.next_up(), 0.0),
+            ),
+            (
+                Vec3::new(-2.0, 1.5_f32.next_down(), 0.0),
+                Vec3::new(2.0, 1.5_f32.next_up(), 0.0),
+            ),
+        ];
+        for obs in &adversarial_obs {
+            for r in [
+                0.0,
+                -1.0,
+                sub_f32,
+                0.4,
+                f32::MAX,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                for &(a, b) in &segs {
+                    assert_eq!(
+                        obs.push_out_xz(a, r),
+                        obs.push_out_xz_exact(a, r),
+                        "adversarial push_out_xz mismatch: obs={obs:?} a={a:?} r={r}"
+                    );
+                    assert_eq!(
+                        obs.blocked_interval_on_segment(a, b, r),
+                        obs.blocked_interval_on_segment_unfiltered(a, b, r),
+                        "adversarial blocked_interval mismatch: obs={obs:?} a={a:?} b={b:?} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_f64_filters_actually_reject_each_fast_path_stage() {
+        use super::{ObstacleFootprint, ObstacleShape, Quat, Vec3, scale_by_pow2};
+        use scrim_math::spatial::quat_from_yaw;
+
+        // 1. `orient2d_sign_fast` directly fires on clear triangles and falls back on ambiguous/overflow.
+        assert_eq!(
+            super::orient2d_sign_fast([0.0, 0.0], [4.0, 0.0], [2.0, 3.0]),
+            Some(1)
+        );
+        assert_eq!(
+            super::orient2d_sign_fast([0.0, 0.0], [4.0, 0.0], [2.0, -3.0]),
+            Some(-1)
+        );
+        assert_eq!(
+            super::orient2d_sign_fast([0.0, 0.0], [4.0, 4.0], [2.0, 2.0]),
+            None,
+            "collinear triple must fall back to exact"
+        );
+        assert_eq!(
+            super::orient2d_sign_fast([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 + 1e-13]),
+            None,
+            "positive within 1e-12 error margin must fall back to exact"
+        );
+        assert_eq!(
+            super::orient2d_sign_fast([0.0, 0.0], [1.0, 1.0], [1.0, 1.0 - 1e-13]),
+            None,
+            "negative within 1e-12 error margin must fall back to exact"
+        );
+        let p_511 = scale_by_pow2(1.0, 511);
+        assert_eq!(
+            super::orient2d_sign_fast(
+                [0.0, 0.0],
+                [1.5 * p_511, 1.5 * p_511],
+                [1.25 * p_511, 1.5 * p_511],
+            ),
+            None,
+            "det_sum-only overflow with finite lhs/rhs/det must fall back to exact"
+        );
+        assert_eq!(
+            super::orient2d_sign_fast(
+                [0.0, 0.0],
+                [1.5 * p_511, 1.5 * p_511],
+                [1.5 * p_511, -1.5 * p_511],
+            ),
+            None,
+            "det_sum overflow with finite lhs/rhs and overflowing det must fall back to exact"
+        );
+        assert_eq!(
+            super::orient2d_sign_fast(
+                [0.0, 0.0],
+                [scale_by_pow2(1.0, 512), 0.0],
+                [0.0, scale_by_pow2(1.0, 512)],
+            ),
+            None,
+            "product-overflowing det_sum must fall back to exact"
+        );
+
+        // 2. Cylinder fast-reject stages (with poisoned `bound_radius_xz = 0.0`).
+        let mut cyl = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(1.0, 1.0, 1.0),
+            true,
+        );
+        cyl.bound_radius_xz = 0.0;
+        // Stage 1 isolated from Stage 2 (`vv == 0.0` skips Stage 2): all four AABB sides (`±X`, `±Z`).
+        assert!(cyl.fast_reject_xz_segment(5.0, 0.0, 5.0, 0.0, 0.4));
+        assert!(cyl.fast_reject_xz_segment(-5.0, 0.0, -5.0, 0.0, 0.4));
+        assert!(cyl.fast_reject_xz_segment(0.0, 5.0, 0.0, 5.0, 0.4));
+        assert!(cyl.fast_reject_xz_segment(0.0, -5.0, 0.0, -5.0, 0.4));
+        // Stage 2 (Cauchy-Schwarz separating normal) on BOTH sides: AABB `[-5, 5]×[-5, 5]`
+        // overlaps cylinder `[-1.4, 1.4]^2`, yet the diagonal segment stays `~2.12 m > 1.4 m` away.
+        assert!(cyl.fast_reject_xz_segment(-5.0, -2.0, 2.0, 5.0, 0.4));
+        assert!(cyl.fast_reject_xz_segment(5.0, 2.0, -2.0, -5.0, 0.4));
+        // Exact boundary graze and strict interior must NOT be fast-rejected (must defer to exact).
+        assert!(!cyl.fast_reject_xz_segment(-5.0, 1.4, 5.0, 1.4, 0.4));
+        assert!(!cyl.fast_reject_xz_segment(-5.0, 0.0, 5.0, 0.0, 0.4));
+        // Cylinder point filter: AABB slab reject (`±X`/`±Z`) and AABB-corner squared-distance reject.
+        assert!(cyl.fast_reject_xz_point(5.0, 0.0, 0.4));
+        assert!(cyl.fast_reject_xz_point(0.0, -5.0, 0.4));
+        assert!(cyl.fast_reject_xz_point(1.2, 1.2, 0.4)); // corner of AABB: dist=1.697 > 1.4
+        assert!(!cyl.fast_reject_xz_point(1.4, 0.0, 0.4)); // exact rim graze -> exact fallback
+        // Zero-radius cylinder with `r == 0.0` fast-rejects immediately.
+        let zero_cyl = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.0, 1.0, 0.0),
+            true,
+        );
+        assert!(zero_cyl.fast_reject_xz_point(0.0, 0.0, 0.0));
+        assert!(zero_cyl.fast_reject_xz_segment(-1.0, 0.0, 1.0, 0.0, 0.0));
+
+        // 3. Rotated Box fast-reject stages (45-degree box, poisoned `bound_radius_xz = 0.0`).
+        let mut rbox = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            quat_from_yaw(std::f32::consts::FRAC_PI_4),
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.0, 1.0),
+            true,
+        );
+        rbox.bound_radius_xz = 0.0;
+        let ax = rbox.axis_x;
+        let az = rbox.axis_z;
+        // Stage 1 isolated from Stage 2 (`lz == 0`) & Stage 3 (`n = (0, ±1)` => `dot == 0`):
+        // radial segments strictly outside `+axis_x` and `-axis_x` slabs.
+        for sign in [1.0_f32, -1.0_f32] {
+            let p0 = ax * (3.0 * sign);
+            let p1 = ax * (5.0 * sign);
+            assert!(rbox.fast_reject_xz_segment(
+                p0.x as f64,
+                p0.z as f64,
+                p1.x as f64,
+                p1.z as f64,
+                0.4,
+            ));
+            assert!(rbox.fast_reject_xz_point(p0.x as f64, p0.z as f64, 0.4));
+        }
+        // Stage 2 isolated from Stage 1 (`lx == 0`) & Stage 3 (`n = (±1, 0)` => `dot == 0`):
+        // radial segments strictly outside `+axis_z` and `-axis_z` slabs.
+        for sign in [1.0_f32, -1.0_f32] {
+            let p0 = az * (3.0 * sign);
+            let p1 = az * (5.0 * sign);
+            assert!(rbox.fast_reject_xz_segment(
+                p0.x as f64,
+                p0.z as f64,
+                p1.x as f64,
+                p1.z as f64,
+                0.4,
+            ));
+            assert!(rbox.fast_reject_xz_point(p0.x as f64, p0.z as f64, 0.4));
+        }
+        // Stage 3 (Minkowski support function) on BOTH `+h_hi` and `-h_hi` branches across opposite
+        // quadrants: in local coords, `(0, 3) -> (3, 0)` and `(0, -3) -> (-3, 0)` give `dot = +3/√2 > +h_hi`,
+        // while reversing the segment direction (`(3, 0) -> (0, 3)` and `(-3, 0) -> (0, -3)`) flips `n`
+        // without flipping position, giving `dot = -3/√2 < -h_hi` (directly exercising the `-h_hi` branch).
+        let d_a = az * 3.0;
+        let d_b = ax * 3.0;
+        for (p0, p1) in [(d_a, d_b), (d_b, d_a), (-d_a, -d_b), (-d_b, -d_a)] {
+            assert!(rbox.fast_reject_xz_segment(
+                p0.x as f64,
+                p0.z as f64,
+                p1.x as f64,
+                p1.z as f64,
+                0.4,
+            ));
+        }
+        // Rounded-corner exterior point (`lx = 1.35, lz = 1.35`, both inside `hx+r = 1.4`,
+        // `dx_lo = 0.35, dz_lo = 0.35`, corner dist `~0.495 > 0.4`) must fast-reject!
+        let corner_out = ax * 1.35 + az * 1.35;
+        assert!(rbox.fast_reject_xz_point(corner_out.x as f64, corner_out.z as f64, 0.4));
+        // Interior / face graze must NOT fast-reject.
+        let face_graze = ax * 1.4;
+        assert!(!rbox.fast_reject_xz_point(face_graze.x as f64, face_graze.z as f64, 0.4));
+        assert!(!rbox.fast_reject_xz_segment(-3.0, 0.0, 3.0, 0.0, 0.4));
+
+        // Zero-thickness boxes (`hx == 0` and `hz == 0`) with `r == 0.0` fast-reject immediately.
+        for half_extents in [Vec3::new(0.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.0)] {
+            let thin_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                half_extents,
+                true,
+            );
+            assert!(thin_box.fast_reject_xz_point(0.0, 0.0, 0.0));
+            assert!(thin_box.fast_reject_xz_segment(-1.0, 0.0, 1.0, 0.0, 0.0));
+        }
     }
 }
