@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Continuous Spatial AA Directional Transition Across Curvature Ties (`scrim-render`, closes #238):**
+  - Replaced the discontinuous `select(..., vert_edge > horiz_edge)` directional branch in `crates/scrim-render/src/post_fx.wgsl` with a symmetric `C¹` normalized transition (`dir_denom = max(vert_edge + horiz_edge, max(contrast * 0.25, 1e-6))`, `dir_diff = clamp((vert_edge - horiz_edge) / dir_denom, -1.0, 1.0)`, `w_lr = smoothstep(-0.25, 0.25, dir_diff)`), eliminating both the 48-level monochrome jump across a `1/4096` half-float emissive step and near-zero-curvature chromatic-cross flips, removing exact-tie directional bias, and preserving 100% pure directional smoothing on clear edges (`>= 5:3` score ratio) with zero new uniforms, bindings, or Render IR/hash changes.
+  - Added live Lavapipe GPU regression coverage in `crates/scrim-render/src/renderer/pr4a_tests.rs` spanning the exact `#238` `1365 -> 1366` repro, full `1344..=1386` sweeps across horizontal, swapped vertical (asserting symmetry), and 3-bright-1-dark configurations, bright HDR ties (`64.0`), near-zero-curvature equal-sum chromatic crosses, and pure plus `2:1` directional edge preservation.
+
 ### Changed
 - **Early Zero-Coverage Blended Fragment Exit & Deferred Explicit-LOD Shadow PCF (`scrim-render`, closes #229):**
   - Added an exact zero-coverage `discard` (`inst.billboard.w > 0.5 && inst.pbr_ext.y < 0.0 && t_factor <= 0.0 && alpha <= 0.0`) in `crates/scrim-render/src/shader.wgsl` strictly after all implicit-derivative operations (`textureSample`, `dpdx`/`dpdy`/`fwidth`) and spliced `eval_surface` hooks, and deferred explicit-LOD `sample_shadow_pcf` (`textureSampleCompareLevel`) below early discards.

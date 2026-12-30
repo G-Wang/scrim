@@ -1129,7 +1129,14 @@ fn composite_post(
         if contrast > thresh {
             let horiz_edge = abs(lu + ld - 2.0 * lc);
             let vert_edge = abs(ll + lr - 2.0 * lc);
-            let neighbor_avg = select((rgb_u + rgb_d) * 0.5, (rgb_l + rgb_r) * 0.5, vert_edge > horiz_edge);
+            // Smooth C¹ transition near equal directional scores (5:3 ratio = ±0.25) with
+            // a contrast-scaled denominator floor prevents discontinuous tie flips on both
+            // monochrome crosses and near-zero-curvature chromatic crosses while keeping
+            // clear edges (>= 5:3) purely directional (#238).
+            let dir_denom = max(vert_edge + horiz_edge, max(contrast * 0.25, 1e-6));
+            let dir_diff = clamp((vert_edge - horiz_edge) / dir_denom, -1.0, 1.0);
+            let w_lr = smoothstep(-0.25, 0.25, dir_diff);
+            let neighbor_avg = mix((rgb_u + rgb_d) * 0.5, (rgb_l + rgb_r) * 0.5, w_lr);
             let blend = smoothstep(thresh, thresh * 2.0, contrast) * post.aa_params.x * 0.5;
             ldr = mix(ldr, neighbor_avg, blend);
         }

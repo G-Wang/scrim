@@ -1866,3 +1866,232 @@ fn ssgi_gather_hardware_timing_probe() {
         }
     }
 }
+
+#[test]
+fn spatial_aa_transitions_continuously_across_directional_ties_and_preserves_clear_edges() {
+    // Issue #238 regression: a 1/4096 emissive step crossing the horizontal/vertical
+    // curvature tie previously flipped the center pixel by 48 sRGB levels (158 -> 110).
+    let (w, h) = (65u32, 65u32);
+    let mut r = test_renderer(w, h);
+
+    let make_five_tile_frame = |tiles: [(f32, f32, f32); 5], aa_enabled: bool| -> Frame {
+        let mut f = Frame::default();
+        f.camera.eye = Vec3::new(0.0, 0.0, 32.5);
+        f.camera.target = Vec3::ZERO;
+        f.camera.fov_y_deg = 90.0;
+        f.sun.casts_shadow = false;
+        f.sun.intensity = 0.0;
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f.post_fx.hdr_pipeline = true;
+        f.post_fx.tonemap = TonemapMode::Reinhard;
+        f.post_fx.spatial_aa = SpatialAaConfig {
+            enabled: aa_enabled,
+            ..SpatialAaConfig::default()
+        };
+        for (i, (x, y, v)) in tiles.into_iter().enumerate() {
+            f.instances.push(Instance::new(
+                i as u64 + 1,
+                format!("tile_{i}"),
+                Primitive::cube(0.94, 0.94, 0.1),
+                Vec3::new(x, y, 0.0),
+                Material::emissive(1.0, 1.0, 1.0, v),
+            ));
+        }
+        f
+    };
+
+    let center_rgb = |img: &RenderedImage| -> [u8; 3] {
+        let i = (32 * w as usize + 32) * 4;
+        [img.rgba()[i], img.rgba()[i + 1], img.rgba()[i + 2]]
+    };
+
+    // 1. Exact Issue #238 repro at n = 1365 vs 1366 (AA off vs AA on).
+    let lr_bright = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 1.0, 0.0),
+    ];
+    let mut f_off = make_five_tile_frame(lr_bright, false);
+    f_off.instances[0].material.emissive = [1365.0 / 4096.0; 3];
+    let off_1365 = center_rgb(&r.render(&f_off).unwrap());
+    f_off.instances[0].material.emissive = [1366.0 / 4096.0; 3];
+    let off_1366 = center_rgb(&r.render(&f_off).unwrap());
+    assert_eq!(off_1365, [137, 137, 137]);
+    assert_eq!(off_1366, [137, 137, 137]);
+
+    let mut f_lr = make_five_tile_frame(lr_bright, true);
+    f_lr.instances[0].material.emissive = [1365.0 / 4096.0; 3];
+    let on_1365 = center_rgb(&r.render(&f_lr).unwrap());
+    f_lr.instances[0].material.emissive = [1366.0 / 4096.0; 3];
+    let on_1366 = center_rgb(&r.render(&f_lr).unwrap());
+    assert_eq!(on_1365[0], on_1365[1]);
+    assert_eq!(on_1365[1], on_1365[2]);
+    assert_eq!(on_1366[0], on_1366[1]);
+    assert_eq!(on_1366[1], on_1366[2]);
+    assert!(
+        on_1365[0].abs_diff(on_1366[0]) <= 1,
+        "Issue #238 adjacent f16 step must not jump: n=1365 -> {on_1365:?}, n=1366 -> {on_1366:?}"
+    );
+
+    // 2. Full n = 1344..=1386 unit-step sweep: horizontal bright pair, swapped vertical bright
+    //    pair (asserting exact tie-break symmetry), and 3-bright-1-dark asymmetric case.
+    let ud_bright = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, -1.0, 1.0),
+        (0.0, 1.0, 1.0),
+    ];
+    let three_bright = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (0.0, -1.0, 1.0),
+        (0.0, 1.0, 0.0),
+    ];
+    let mut f_ud = make_five_tile_frame(ud_bright, true);
+    let mut f_three = make_five_tile_frame(three_bright, true);
+    let mut prev_lr: Option<u8> = None;
+    let mut prev_ud: Option<u8> = None;
+    let mut prev_three: Option<u8> = None;
+    for n in 1344..=1386u32 {
+        let e = n as f32 / 4096.0;
+        f_lr.instances[0].material.emissive = [e; 3];
+        f_ud.instances[0].material.emissive = [e; 3];
+        f_three.instances[0].material.emissive = [e; 3];
+        let c_lr = center_rgb(&r.render(&f_lr).unwrap())[0];
+        let c_ud = center_rgb(&r.render(&f_ud).unwrap())[0];
+        let c_three = center_rgb(&r.render(&f_three).unwrap())[0];
+        assert_eq!(
+            c_lr, c_ud,
+            "horizontal and vertical tie configurations must be symmetric at n={n}: lr={c_lr} ud={c_ud}"
+        );
+        if let Some(p) = prev_lr {
+            assert!(
+                c_lr.abs_diff(p) <= 1,
+                "lr sweep jumped by {} at n={n} ({p} -> {c_lr})",
+                c_lr.abs_diff(p)
+            );
+        }
+        if let Some(p) = prev_ud {
+            assert!(
+                c_ud.abs_diff(p) <= 1,
+                "ud sweep jumped by {} at n={n} ({p} -> {c_ud})",
+                c_ud.abs_diff(p)
+            );
+        }
+        if let Some(p) = prev_three {
+            assert!(
+                c_three.abs_diff(p) <= 1,
+                "3-bright sweep jumped by {} at n={n} ({p} -> {c_three})",
+                c_three.abs_diff(p)
+            );
+        }
+        prev_lr = Some(c_lr);
+        prev_ud = Some(c_ud);
+        prev_three = Some(c_three);
+    }
+
+    // 3. Bright HDR tie sweep (neighbors = 64.0 -> Reinhard = 64/65, midpoint = 32/65 -> emissive = 32/33).
+    let hdr_tie = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 64.0),
+        (1.0, 0.0, 64.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 1.0, 0.0),
+    ];
+    let mut f_hdr = make_five_tile_frame(hdr_tie, true);
+    let mut prev_hdr: Option<u8> = None;
+    for k in 1978..=1994u32 {
+        let e = k as f32 / 2048.0;
+        f_hdr.instances[0].material.emissive = [e; 3];
+        let c = center_rgb(&r.render(&f_hdr).unwrap())[0];
+        if let Some(p) = prev_hdr {
+            assert!(
+                c.abs_diff(p) <= 1,
+                "HDR tie sweep jumped by {} at k={k} ({p} -> {c})",
+                c.abs_diff(p)
+            );
+        }
+        prev_hdr = Some(c);
+    }
+
+    // 4. Clear directional edge preservation: pure horizontal edge (L=R=C=0, U=0, D=1)
+    //    must blend purely with avg_ud (0.25 -> Reinhard/sRGB), and pure vertical edge
+    //    (U=D=C=0, L=0, R=1) must blend purely with avg_lr and match it identically.
+    let pure_h = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 1.0, 1.0),
+    ];
+    let pure_v = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 1.0, 0.0),
+    ];
+    let ch_off = center_rgb(&r.render(&make_five_tile_frame(pure_h, false)).unwrap())[0];
+    let ch_on = center_rgb(&r.render(&make_five_tile_frame(pure_h, true)).unwrap())[0];
+    let cv_on = center_rgb(&r.render(&make_five_tile_frame(pure_v, true)).unwrap())[0];
+    assert_eq!(ch_off, 0, "pure edge center with AA off must be black");
+    // Expected: avg = 0.25, blend = 0.375 -> linear = 0.09375 -> sRGB ~ 86.
+    assert!(
+        (83..=89).contains(&ch_on),
+        "pure horizontal edge must retain full directional AA smoothing (got {ch_on})"
+    );
+    assert_eq!(
+        ch_on, cv_on,
+        "pure horizontal and vertical edges must produce identical smoothing: h={ch_on} v={cv_on}"
+    );
+
+    // 5. P1-1 regression: near-zero-curvature equal-sum chromatic cross (L=0, R=white 64.0,
+    //    U=D=isoluminant green with lu+ld ≈ ll+lr ≈ 1.0) stepping center across luma 0.5 in
+    //    1/2048 steps must remain continuous across all RGB channels (previously jumped +28 levels).
+    let mut f_chroma = make_five_tile_frame(lr_bright, true);
+    f_chroma.instances[1].material.emissive = [0.0, 0.0, 0.0]; // left: black (ll = 0)
+    f_chroma.instances[2].material.emissive = [64.0, 64.0, 64.0]; // right: white (lr ≈ 0.9846)
+    // Green whose Reinhard output is ~0.6992 -> luma ≈ 0.7152 * 0.6992 ≈ 0.500 (lu+ld ≈ 1.0).
+    let green_e = 0.699_218_75_f32 / (1.0 - 0.699_218_75_f32);
+    f_chroma.instances[3].material.emissive = [0.0, green_e, 0.0]; // down
+    f_chroma.instances[4].material.emissive = [0.0, green_e, 0.0]; // up
+    let mut prev_chroma: Option<[u8; 3]> = None;
+    for k in 2010..=2060u32 {
+        // Sweep center gray emissive across Reinhard = 0.4923..0.5015 (e = 0.97..1.006).
+        let e = k as f32 / 2048.0;
+        f_chroma.instances[0].material.emissive = [e; 3];
+        let rgb = center_rgb(&r.render(&f_chroma).unwrap());
+        if let Some(p) = prev_chroma {
+            for ch in 0..3 {
+                assert!(
+                    rgb[ch].abs_diff(p[ch]) <= 1,
+                    "chromatic cross jumped by {} on channel {ch} at k={k} ({p:?} -> {rgb:?})",
+                    rgb[ch].abs_diff(p[ch])
+                );
+            }
+        }
+        prev_chroma = Some(rgb);
+    }
+
+    // 6. P2-1 regression: non-trivial 2:1 asymmetric edge (dir_diff = -1/3 < -0.25) retains
+    //    100% pure directional smoothing (no horizontal bleed from L/R).
+    //    Choose Reinhard lumas: lc = 0.0, ll = 0.0, lr = 0.25 (e = 1/3) -> vert_edge = 0.25;
+    //    lu = 0.0, ld = 0.5 (e = 1.0) -> horiz_edge = 0.50; ratio = 2:1, dir_diff = -1/3 <= -0.25.
+    let asym_2_to_1 = [
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0 / 3.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 1.0, 1.0),
+    ];
+    let c_asym = center_rgb(&r.render(&make_five_tile_frame(asym_2_to_1, true)).unwrap())[0];
+    assert_eq!(
+        c_asym, ch_on,
+        "2:1 asymmetric edge must saturate to pure directional avg_ud (got {c_asym}, pure_h={ch_on})"
+    );
+}
