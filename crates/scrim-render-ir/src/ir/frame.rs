@@ -2,6 +2,7 @@
 
 use super::assets::{
     bounded_lightmap_uvs, bounded_skin_influences, bounded_skin_palettes, bounded_textures,
+    budget_byte_size,
 };
 use super::helpers::{aabb_finite, mat4_finite, vec4_finite};
 use super::lights::bounded_area_lights;
@@ -12,10 +13,12 @@ use super::{
     MAX_AREA_LIGHTS, MAX_CUSTOM_MESHES, MAX_FRAME_LIGHTMAP_UV_BYTES,
     MAX_FRAME_SKIN_INFLUENCE_BYTES, MAX_FRAME_SKIN_MATRICES, MAX_FRAME_TEXTURE_BYTES,
     MAX_FRAME_TEXTURES, MAX_INSTANCES, MAX_LOCAL_FOG_VOLUMES, MAX_POINT_LIGHTS,
-    MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES, MAX_TEXTURES,
+    MAX_REGISTERED_TEXTURE_BYTES, MAX_SHADOWED_POINT_LIGHTS, MAX_SKIN_PALETTES,
+    MAX_TEXTURE_BUDGET_LARGEST_KEYS, MAX_TEXTURE_BUDGET_MISSING_KEYS, MAX_TEXTURES,
     MAX_UV_MAGNITUDE, OccludedHighlightConfig, PlanarReflectionConfig, PointLight, PostFxConfig,
     PreparedMesh, Primitive, ReflectionProbeConfig, SkinInfluenceData, SkinPaletteData,
-    SurfaceFieldConfig, TextureColorSpace, TextureData, render_err,
+    SurfaceFieldConfig, TextureBudget, TextureBudgetEntry, TextureColorSpace, TextureData,
+    render_err,
 };
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{
@@ -659,6 +662,89 @@ impl Frame {
         }
     }
 
+    /// Computes a read-only CPU summary of registered vs. distinct referenced [`TextureData`]
+    /// entries across all eight texture slot sources (`sun.light_filter`, `surface_field`, and
+    /// all six `Material` texture slots), plus bounded missing-key telemetry and the top
+    /// [`MAX_TEXTURE_BUDGET_LARGEST_KEYS`] largest referenced textures sorted deterministically
+    /// by `(bytes DESC, key ASC)`.
+    ///
+    /// Safe to call before [`Frame::validate`] — including on unvalidated, missing-key,
+    /// wrong-color-space, or over-budget frames — without mutating the frame or affecting
+    /// [`Frame::ir_hash`].
+    #[must_use]
+    pub fn texture_budget(&self) -> TextureBudget {
+        let mut referenced = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        let mut record_key = |key: u64| {
+            if self.textures.contains_key(&key) {
+                referenced.insert(key);
+            } else {
+                missing.insert(key);
+            }
+        };
+        if let Some(filter) = self.sun.light_filter {
+            record_key(filter.texture);
+        }
+        if let Some(field) = self.surface_field {
+            record_key(field.texture);
+        }
+        for inst in &self.instances {
+            for key in inst.material.texture_keys().into_iter().flatten() {
+                record_key(key);
+            }
+        }
+
+        let mut registered_bytes = 0u64;
+        for tex in self.textures.values() {
+            registered_bytes = registered_bytes.saturating_add(budget_byte_size(tex) as u64);
+        }
+
+        let mut referenced_bytes = 0u64;
+        let mut largest_referenced = Vec::with_capacity(MAX_TEXTURE_BUDGET_LARGEST_KEYS + 1);
+        for &key in &referenced {
+            if let Some(tex) = self.textures.get(&key) {
+                let bytes = budget_byte_size(tex) as u64;
+                referenced_bytes = referenced_bytes.saturating_add(bytes);
+                let entry = TextureBudgetEntry {
+                    key,
+                    width: tex.width(),
+                    height: tex.height(),
+                    color_space: tex.color_space(),
+                    bytes,
+                };
+                let pos = largest_referenced.partition_point(|e: &TextureBudgetEntry| {
+                    e.bytes > entry.bytes || (e.bytes == entry.bytes && e.key < entry.key)
+                });
+                if pos < MAX_TEXTURE_BUDGET_LARGEST_KEYS {
+                    largest_referenced.insert(pos, entry);
+                    if largest_referenced.len() > MAX_TEXTURE_BUDGET_LARGEST_KEYS {
+                        largest_referenced.pop();
+                    }
+                }
+            }
+        }
+
+        let missing_count = missing.len();
+        let missing_keys = missing
+            .into_iter()
+            .take(MAX_TEXTURE_BUDGET_MISSING_KEYS)
+            .collect();
+
+        TextureBudget {
+            registered_count: self.textures.len(),
+            max_registered_count: MAX_TEXTURES,
+            registered_bytes,
+            max_registered_bytes: MAX_REGISTERED_TEXTURE_BYTES as u64,
+            referenced_count: referenced.len(),
+            max_frame_count: MAX_FRAME_TEXTURES,
+            referenced_bytes,
+            max_frame_bytes: MAX_FRAME_TEXTURE_BYTES as u64,
+            missing_count,
+            missing_keys,
+            largest_referenced,
+        }
+    }
+
     /// Explicitly removes entries from [`Frame::surface_shaders`] that are not referenced by
     /// any [`Instance`](super::Instance)'s `material.surface_shader`, returning the number
     /// of removed keys.
@@ -939,26 +1025,28 @@ impl Frame {
             remaining_shader_bytes = next;
         }
         if self.textures.len() > MAX_TEXTURES {
-            return Err(render_err(format!(
-                "frame has {} textures (maximum is {MAX_TEXTURES})",
-                self.textures.len()
-            )));
+            let budget = self.texture_budget();
+            return Err(render_err(format_registered_texture_count_error(&budget)));
         }
         let mut remaining = MAX_REGISTERED_TEXTURE_BYTES;
+        let mut registered_overflow = false;
         for tex in self.textures.values() {
             TextureData::check_size(tex.width(), tex.height(), tex.byte_size())?;
-            remaining = remaining.checked_sub(tex.byte_size()).ok_or_else(|| {
-                render_err(format!(
-                    "registered texture bytes exceed {MAX_REGISTERED_TEXTURE_BYTES}"
-                ))
-            })?;
+            match remaining.checked_sub(budget_byte_size(tex)) {
+                Some(next) => remaining = next,
+                None => registered_overflow = true,
+            }
+        }
+        if registered_overflow {
+            let budget = self.texture_budget();
+            return Err(render_err(format_registered_texture_bytes_error(&budget)));
         }
         let mut sampled_meshes = BTreeSet::new();
         let mut bounds = CustomBounds::new();
         let mut skin_stats = PreparedSkinStats::default();
         let mut used = BTreeSet::new();
         let mut used_surface_shaders = BTreeSet::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         if let Some(filter) = self.sun.light_filter {
             let tex = self.textures.get(&filter.texture).ok_or_else(|| {
                 render_err(format!(
@@ -967,12 +1055,10 @@ impl Frame {
                 ))
             })?;
             if used.insert(filter.texture) {
-                bytes += tex.byte_size();
+                bytes = bytes.saturating_add(budget_byte_size(tex));
                 if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
-                    return Err(render_err(format!(
-                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
-                        used.len()
-                    )));
+                    let budget = self.texture_budget();
+                    return Err(render_err(format_frame_texture_budget_error(&budget)));
                 }
             }
         }
@@ -991,12 +1077,10 @@ impl Frame {
                 )));
             }
             if used.insert(field.texture) {
-                bytes += tex.byte_size();
+                bytes = bytes.saturating_add(budget_byte_size(tex));
                 if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
-                    return Err(render_err(format!(
-                        "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
-                        used.len()
-                    )));
+                    let budget = self.texture_budget();
+                    return Err(render_err(format_frame_texture_budget_error(&budget)));
                 }
             }
         }
@@ -1103,37 +1187,19 @@ impl Frame {
             if !inst.material.has_any_texture() {
                 continue;
             }
+            let [k_base, k_normal, k_mr, k_emissive, k_micro, k_lightmap] =
+                inst.material.texture_keys();
             let slots = [
-                (
-                    "base_color_texture",
-                    inst.material.base_color_texture,
-                    TextureColorSpace::Srgb,
-                ),
-                (
-                    "normal_texture",
-                    inst.material.normal_texture,
-                    TextureColorSpace::Linear,
-                ),
+                ("base_color_texture", k_base, TextureColorSpace::Srgb),
+                ("normal_texture", k_normal, TextureColorSpace::Linear),
                 (
                     "metallic_roughness_texture",
-                    inst.material.metallic_roughness_texture,
+                    k_mr,
                     TextureColorSpace::Linear,
                 ),
-                (
-                    "emissive_texture",
-                    inst.material.emissive_texture,
-                    TextureColorSpace::Srgb,
-                ),
-                (
-                    "micro_detail_texture",
-                    inst.material.micro_detail_texture,
-                    TextureColorSpace::Linear,
-                ),
-                (
-                    "lightmap_texture",
-                    inst.material.lightmap_texture,
-                    TextureColorSpace::Linear,
-                ),
+                ("emissive_texture", k_emissive, TextureColorSpace::Srgb),
+                ("micro_detail_texture", k_micro, TextureColorSpace::Linear),
+                ("lightmap_texture", k_lightmap, TextureColorSpace::Linear),
             ];
             for (slot_name, opt_key, expected_space) in slots {
                 let Some(key) = opt_key else {
@@ -1151,12 +1217,10 @@ impl Frame {
                     )));
                 }
                 if used.insert(key) {
-                    bytes += tex.byte_size();
+                    bytes = bytes.saturating_add(budget_byte_size(tex));
                     if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
-                        return Err(render_err(format!(
-                            "frame references {} textures ({bytes} bytes), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes)",
-                            used.len()
-                        )));
+                        let budget = self.texture_budget();
+                        return Err(render_err(format_frame_texture_budget_error(&budget)));
                     }
                 }
             }
@@ -1539,5 +1603,113 @@ fn format_referenced_surface_shader_count_error(summary: &SurfaceShaderBudgetSum
     );
     append_surface_shader_key_samples(&mut msg, summary);
     msg.push_str("); share parameterized hooks via Material::surface_params to stay within budget");
+    msg
+}
+
+fn format_texture_entry_sample(entries: &[TextureBudgetEntry], total: usize) -> String {
+    use std::fmt::Write as _;
+    let shown = entries.len().min(MAX_BUDGET_KEY_SAMPLE);
+    let mut out = String::from("[");
+    for (idx, entry) in entries.iter().take(shown).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{} ({} B)", entry.key, entry.bytes);
+    }
+    if total > shown {
+        let _ = write!(out, ", ... (+{} more)", total - shown);
+    }
+    out.push(']');
+    out
+}
+
+fn append_texture_budget_samples(msg: &mut String, budget: &TextureBudget) {
+    use std::fmt::Write as _;
+    if !budget.largest_referenced.is_empty() {
+        let _ = write!(
+            msg,
+            "; largest referenced keys: {}",
+            format_texture_entry_sample(&budget.largest_referenced, budget.referenced_count)
+        );
+    }
+    if budget.missing_count > 0 {
+        let shown = budget.missing_keys.len().min(MAX_BUDGET_KEY_SAMPLE);
+        let _ = write!(
+            msg,
+            "; missing referenced keys: {}",
+            format_key_sample(&budget.missing_keys[..shown], budget.missing_count)
+        );
+    }
+}
+
+fn plural_textures(n: usize) -> &'static str {
+    if n == 1 { "texture" } else { "textures" }
+}
+
+fn format_registered_texture_count_error(budget: &TextureBudget) -> String {
+    use std::fmt::Write as _;
+    let mut msg = format!(
+        "frame has {} registered textures ({} bytes, over count limit by {} {}",
+        budget.registered_count,
+        budget.registered_bytes,
+        budget.over_registered_count(),
+        plural_textures(budget.over_registered_count())
+    );
+    if budget.over_registered_bytes() > 0 {
+        let _ = write!(
+            msg,
+            ", over byte limit by {} bytes",
+            budget.over_registered_bytes()
+        );
+    }
+    let _ = write!(
+        msg,
+        "); maximum is {MAX_TEXTURES} textures ({MAX_REGISTERED_TEXTURE_BYTES} bytes); referenced {}/{MAX_FRAME_TEXTURES} distinct textures ({}/{MAX_FRAME_TEXTURE_BYTES} bytes)",
+        budget.referenced_count, budget.referenced_bytes
+    );
+    append_texture_budget_samples(&mut msg, budget);
+    msg
+}
+
+fn format_registered_texture_bytes_error(budget: &TextureBudget) -> String {
+    let mut msg = format!(
+        "registered texture bytes total {} (over byte limit by {} bytes, maximum is {MAX_REGISTERED_TEXTURE_BYTES} bytes; {}/{MAX_TEXTURES} registered, referenced {}/{MAX_FRAME_TEXTURES} distinct textures ({}/{MAX_FRAME_TEXTURE_BYTES} bytes))",
+        budget.registered_bytes,
+        budget.over_registered_bytes(),
+        budget.registered_count,
+        budget.referenced_count,
+        budget.referenced_bytes
+    );
+    append_texture_budget_samples(&mut msg, budget);
+    msg
+}
+
+fn format_frame_texture_budget_error(budget: &TextureBudget) -> String {
+    use std::fmt::Write as _;
+    let mut msg = format!(
+        "frame references {} distinct textures ({} bytes",
+        budget.referenced_count, budget.referenced_bytes
+    );
+    if budget.over_frame_count() > 0 {
+        let _ = write!(
+            msg,
+            ", over count limit by {} {}",
+            budget.over_frame_count(),
+            plural_textures(budget.over_frame_count())
+        );
+    }
+    if budget.over_budget_bytes() > 0 {
+        let _ = write!(
+            msg,
+            ", over byte limit by {} bytes",
+            budget.over_budget_bytes()
+        );
+    }
+    let _ = write!(
+        msg,
+        "), maximum {MAX_FRAME_TEXTURES} textures ({MAX_FRAME_TEXTURE_BYTES} bytes); registered {}/{MAX_TEXTURES} textures ({}/{MAX_REGISTERED_TEXTURE_BYTES} bytes)",
+        budget.registered_count, budget.registered_bytes
+    );
+    append_texture_budget_samples(&mut msg, budget);
     msg
 }

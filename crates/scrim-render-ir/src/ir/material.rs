@@ -656,6 +656,21 @@ impl Material {
             || self.lightmap_texture.is_some()
     }
 
+    /// Returns all six material texture slots in canonical order:
+    /// `[base_color, normal, metallic_roughness, emissive, micro_detail, lightmap]`.
+    #[inline]
+    #[must_use]
+    pub const fn texture_keys(&self) -> [Option<u64>; 6] {
+        [
+            self.base_color_texture,
+            self.normal_texture,
+            self.metallic_roughness_texture,
+            self.emissive_texture,
+            self.micro_detail_texture,
+            self.lightmap_texture,
+        ]
+    }
+
     /// Returns `true` if any lightmap field differs from its default (`None`, `[1, 1]`, `[0, 0]`, `1.0`).
     #[must_use]
     pub fn has_lightmap_config(&self) -> bool {

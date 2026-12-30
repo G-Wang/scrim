@@ -2188,4 +2188,885 @@ mod highlight_ir_tests {
             "{miss_err}"
         );
     }
+
+    #[test]
+    fn issue_259_texture_budget_and_order_independent_validation_errors() {
+        assert_eq!(MAX_TEXTURE_BUDGET_LARGEST_KEYS, 16);
+        assert_eq!(MAX_TEXTURE_BUDGET_MISSING_KEYS, 16);
+
+        // 0. Default empty frame reports exact zeros and full headroom.
+        let empty_budget = Frame::default().texture_budget();
+        assert_eq!(empty_budget.registered_count, 0);
+        assert_eq!(empty_budget.registered_bytes, 0);
+        assert_eq!(empty_budget.referenced_count, 0);
+        assert_eq!(empty_budget.referenced_bytes, 0);
+        assert_eq!(empty_budget.missing_count, 0);
+        assert!(empty_budget.missing_keys.is_empty());
+        assert!(empty_budget.largest_referenced.is_empty());
+        assert!(!empty_budget.largest_truncated());
+        assert!(!empty_budget.missing_truncated());
+        assert_eq!(empty_budget.remaining_registered_count(), MAX_TEXTURES);
+        assert_eq!(
+            empty_budget.remaining_registered_bytes(),
+            MAX_REGISTERED_TEXTURE_BYTES as u64
+        );
+        assert_eq!(empty_budget.remaining_frame_count(), MAX_FRAME_TEXTURES);
+        assert_eq!(
+            empty_budget.remaining_frame_bytes(),
+            MAX_FRAME_TEXTURE_BYTES as u64
+        );
+        assert!(empty_budget.is_within_limits());
+
+        let full = TextureData::from_rgba_srgb(1024, 1024, vec![127; 4 * 1024 * 1024]).unwrap();
+        let dot = TextureData::from_rgba_srgb(1, 1, vec![127; 4]).unwrap();
+        let lin_dot = TextureData::from_rgba_linear(1, 1, vec![128, 128, 255, 255]).unwrap();
+
+        // 1. Exact Issue #259 repro: 34 distinct referenced keys (33 × 4 MiB + 1 × 4 B = 138,412,036 B,
+        //    over MAX_FRAME_TEXTURE_BYTES by 4,194,308 B). Swapping the last two instances must yield
+        //    identical TextureBudget and identical validate() / to_inspect_json() / ir_hash() errors.
+        let mut repro = Frame::default();
+        for key in 0..34u64 {
+            repro
+                .textures
+                .insert(key, if key == 32 { dot.clone() } else { full.clone() });
+            repro.instances.push(Instance::new(
+                key,
+                "sample",
+                Primitive::cube(1.0, 1.0, 1.0),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(key, [1.0; 2], [0.0; 2]),
+            ));
+        }
+
+        let budget_a = repro.texture_budget();
+        let val_a = repro.validate().unwrap_err();
+        let insp_a = repro.to_inspect_json(64, 64).unwrap_err();
+        let hash_a = repro.ir_hash().unwrap_err();
+
+        repro.instances.swap(32, 33);
+
+        let budget_b = repro.texture_budget();
+        let val_b = repro.validate().unwrap_err();
+        let insp_b = repro.to_inspect_json(64, 64).unwrap_err();
+        let hash_b = repro.ir_hash().unwrap_err();
+
+        assert_eq!(budget_a, budget_b);
+        assert_eq!(budget_a.registered_count, 34);
+        assert_eq!(budget_a.max_registered_count, MAX_TEXTURES);
+        assert_eq!(budget_a.registered_bytes, 138_412_036);
+        assert_eq!(
+            budget_a.max_registered_bytes,
+            MAX_REGISTERED_TEXTURE_BYTES as u64
+        );
+        assert_eq!(budget_a.referenced_count, 34);
+        assert_eq!(budget_a.max_frame_count, MAX_FRAME_TEXTURES);
+        assert_eq!(budget_a.referenced_bytes, 138_412_036);
+        assert_eq!(budget_a.max_frame_bytes, MAX_FRAME_TEXTURE_BYTES as u64);
+        assert_eq!(budget_a.over_budget_bytes(), 4_194_308);
+        assert_eq!(budget_a.over_registered_bytes(), 0);
+        assert_eq!(budget_a.over_frame_count(), 0);
+        assert_eq!(budget_a.over_registered_count(), 0);
+        assert_eq!(budget_a.remaining_registered_count(), MAX_TEXTURES - 34);
+        assert_eq!(
+            budget_a.remaining_registered_bytes(),
+            MAX_REGISTERED_TEXTURE_BYTES as u64 - 138_412_036
+        );
+        assert_eq!(budget_a.remaining_frame_count(), MAX_FRAME_TEXTURES - 34);
+        assert_eq!(budget_a.remaining_frame_bytes(), 0);
+        assert_eq!(budget_a.missing_count, 0);
+        assert!(budget_a.missing_keys.is_empty());
+        assert!(!budget_a.missing_truncated());
+        assert!(!budget_a.is_within_limits());
+        assert!(budget_a.largest_truncated());
+        assert_eq!(
+            budget_a.largest_referenced.len(),
+            MAX_TEXTURE_BUDGET_LARGEST_KEYS
+        );
+        for (idx, entry) in budget_a.largest_referenced.iter().enumerate() {
+            assert_eq!(entry.key, idx as u64);
+            assert_eq!(entry.width, 1024);
+            assert_eq!(entry.height, 1024);
+            assert_eq!(entry.color_space, TextureColorSpace::Srgb);
+            assert_eq!(entry.bytes, 4_194_304);
+        }
+
+        // Order-independent exact validation diagnostics across all entrypoints.
+        assert_eq!(val_a.code, "E-RENDER");
+        assert_eq!(val_a.message, val_b.message);
+        assert_eq!(val_a.message, insp_a.message);
+        assert_eq!(val_a.message, insp_b.message);
+        assert_eq!(val_a.message, hash_a.message);
+        assert_eq!(val_a.message, hash_b.message);
+        assert!(
+            val_a
+                .message
+                .contains("frame references 34 distinct textures (138412036 bytes, over byte limit by 4194308 bytes)"),
+            "{}",
+            val_a.message
+        );
+        assert!(
+            val_a
+                .message
+                .contains("registered 34/256 textures (138412036/268435456 bytes)"),
+            "{}",
+            val_a.message
+        );
+        assert!(
+            val_a
+                .message
+                .contains("largest referenced keys: [0 (4194304 B), 1 (4194304 B)"),
+            "{}",
+            val_a.message
+        );
+        assert!(
+            val_a.message.contains("... (+26 more)"),
+            "{}",
+            val_a.message
+        );
+
+        // Serde JSON round-trip of TextureBudget & TextureBudgetEntry.
+        let budget_json = serde_json::to_string(&budget_a).unwrap();
+        let budget_roundtrip: TextureBudget = serde_json::from_str(&budget_json).unwrap();
+        assert_eq!(budget_roundtrip, budget_a);
+
+        // 2. All 8 texture slot sources + cross-slot deduplication + unreferenced catalog entry
+        //    + zero Frame::ir_hash() perturbation + deterministic `(bytes DESC, key ASC)` tie-breaks.
+        let mut all_slots = Frame::default();
+        let srgb_sz = |w: u32, h: u32| {
+            TextureData::from_rgba_srgb(w, h, vec![200; (w * h * 4) as usize]).unwrap()
+        };
+        let lin_sz = |w: u32, h: u32| {
+            TextureData::from_rgba_linear(w, h, vec![128; (w * h * 4) as usize]).unwrap()
+        };
+        // 8 referenced keys + 1 unreferenced key (200).
+        all_slots.textures.insert(100, srgb_sz(2, 2)); // 16 B  - sun.light_filter
+        all_slots.textures.insert(101, lin_sz(4, 2)); // 32 B  - surface_field + normal (shared)
+        all_slots.textures.insert(102, srgb_sz(4, 4)); // 64 B  - base_color (shared across 2 instances)
+        all_slots.textures.insert(103, lin_sz(2, 1)); // 8 B   - normal
+        all_slots.textures.insert(104, lin_sz(3, 2)); // 24 B  - metallic_roughness
+        all_slots.textures.insert(105, srgb_sz(4, 2)); // 32 B  - emissive (ties 101 by bytes; 101 < 105)
+        all_slots.textures.insert(106, lin_sz(1, 1)); // 4 B   - micro_detail
+        all_slots.textures.insert(107, lin_sz(8, 2)); // 64 B  - lightmap (ties 102 by bytes; 102 < 107)
+        all_slots.textures.insert(200, srgb_sz(16, 16)); // 1024 B - unreferenced
+
+        all_slots.sun.light_filter = Some(DirectionalLightFilter::new(
+            100,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ));
+        all_slots.surface_field = Some(SurfaceFieldConfig::world_xz(101, [-2.0, -2.0], [2.0, 2.0]));
+        all_slots.instances.push(Instance::new(
+            1,
+            "larger_ties_first",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default()
+                .with_lightmap_texture(107, [1.0; 2], [0.0; 2])
+                .with_emissive_texture(105, [1.0; 3])
+                .with_micro_detail_texture(106, 4.0, 0.5),
+        ));
+        let full_mat = Material::default()
+            .with_base_color_texture(102, [1.0; 2], [0.0; 2])
+            .with_normal_texture(103, 1.0)
+            .with_metallic_roughness_texture(104)
+            .with_emissive_texture(105, [1.0; 3])
+            .with_micro_detail_texture(106, 4.0, 0.5)
+            .with_lightmap_texture(107, [1.0; 2], [0.0; 2]);
+        assert_eq!(
+            full_mat.texture_keys(),
+            [
+                Some(102),
+                Some(103),
+                Some(104),
+                Some(105),
+                Some(106),
+                Some(107)
+            ]
+        );
+        all_slots.instances.push(Instance::new(
+            2,
+            "full",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::X * 2.0,
+            full_mat,
+        ));
+        all_slots.instances.push(Instance::new(
+            3,
+            "shared",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::X * 4.0,
+            Material::default()
+                .with_base_color_texture(102, [1.0; 2], [0.0; 2])
+                .with_normal_texture(101, 1.0),
+        ));
+
+        let hash_before = all_slots.ir_hash().unwrap();
+        let sb = all_slots.texture_budget();
+        assert_eq!(all_slots.ir_hash().unwrap(), hash_before);
+        assert!(sb.is_within_limits());
+        assert_eq!(sb.registered_count, 9);
+        assert_eq!(
+            sb.registered_bytes,
+            16 + 32 + 64 + 8 + 24 + 32 + 4 + 64 + 1024
+        );
+        assert_eq!(sb.referenced_count, 8);
+        assert_eq!(sb.referenced_bytes, 16 + 32 + 64 + 8 + 24 + 32 + 4 + 64);
+        assert!(!sb.largest_truncated());
+        assert_eq!(
+            sb.largest_referenced,
+            vec![
+                TextureBudgetEntry {
+                    key: 102,
+                    width: 4,
+                    height: 4,
+                    color_space: TextureColorSpace::Srgb,
+                    bytes: 64,
+                },
+                TextureBudgetEntry {
+                    key: 107,
+                    width: 8,
+                    height: 2,
+                    color_space: TextureColorSpace::Linear,
+                    bytes: 64,
+                },
+                TextureBudgetEntry {
+                    key: 101,
+                    width: 4,
+                    height: 2,
+                    color_space: TextureColorSpace::Linear,
+                    bytes: 32,
+                },
+                TextureBudgetEntry {
+                    key: 105,
+                    width: 4,
+                    height: 2,
+                    color_space: TextureColorSpace::Srgb,
+                    bytes: 32,
+                },
+                TextureBudgetEntry {
+                    key: 104,
+                    width: 3,
+                    height: 2,
+                    color_space: TextureColorSpace::Linear,
+                    bytes: 24,
+                },
+                TextureBudgetEntry {
+                    key: 100,
+                    width: 2,
+                    height: 2,
+                    color_space: TextureColorSpace::Srgb,
+                    bytes: 16,
+                },
+                TextureBudgetEntry {
+                    key: 103,
+                    width: 2,
+                    height: 1,
+                    color_space: TextureColorSpace::Linear,
+                    bytes: 8,
+                },
+                TextureBudgetEntry {
+                    key: 106,
+                    width: 1,
+                    height: 1,
+                    color_space: TextureColorSpace::Linear,
+                    bytes: 4,
+                },
+            ]
+        );
+
+        // 3. Exact 16-entry boundaries (`largest_truncated()` and `missing_truncated()` 16 -> 17)
+        //    AND non-vacuous top-16 eviction (`pop()`) when larger textures sit at higher keys `>= 16`.
+        let mut exact_16 = Frame::default();
+        for k in 0..16u64 {
+            exact_16.textures.insert(k, dot.clone());
+            exact_16.instances.push(Instance::new(
+                k,
+                "k",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let b16 = exact_16.texture_budget();
+        assert_eq!(b16.largest_referenced.len(), 16);
+        assert!(!b16.largest_truncated());
+        exact_16.textures.insert(16, dot.clone());
+        exact_16.instances.push(Instance::new(
+            16,
+            "k16",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(16, [1.0; 2], [0.0; 2]),
+        ));
+        let b17 = exact_16.texture_budget();
+        assert_eq!(b17.largest_referenced.len(), 16);
+        assert!(b17.largest_truncated());
+
+        // Top-16 eviction: keys 0..16 are small (4 B); higher keys 16..34 force repeated
+        // insertions at front, middle, and tail plus pop() eviction, while key 32 ties slot 15
+        // (`16 B`) and must NOT evict lower key 25 (and key 33 at 32 B later evicts key 25).
+        let mut evict = Frame::default();
+        for k in 0..16u64 {
+            evict.textures.insert(k, dot.clone()); // 4 B Srgb
+            evict.instances.push(Instance::new(
+                k,
+                "small",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        for k in 16..26u64 {
+            evict.textures.insert(k, srgb_sz(2, 2)); // 16 B Srgb
+            evict.instances.push(Instance::new(
+                k,
+                "mid16",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        for k in 26..30u64 {
+            evict.textures.insert(k, lin_sz(4, 4)); // 64 B Linear
+            evict.instances.push(Instance::new(
+                k,
+                "lin64",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_normal_texture(k, 1.0),
+            ));
+        }
+        evict.textures.insert(30, srgb_sz(8, 8)); // 256 B Srgb (inserts at index 0)
+        evict.textures.insert(31, lin_sz(8, 4)); // 128 B Linear (inserts at index 1)
+        evict.textures.insert(32, srgb_sz(2, 2)); // 16 B Srgb (ties slot 15 key 25; must NOT evict)
+        evict.textures.insert(33, srgb_sz(4, 2)); // 32 B Srgb (inserts at index 6, evicting key 25)
+        evict.instances.push(Instance::new(
+            30,
+            "top0",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(30, [1.0; 2], [0.0; 2]),
+        ));
+        evict.instances.push(Instance::new(
+            31,
+            "top1",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_normal_texture(31, 1.0),
+        ));
+        evict.instances.push(Instance::new(
+            32,
+            "tie_tail",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(32, [1.0; 2], [0.0; 2]),
+        ));
+        evict.instances.push(Instance::new(
+            33,
+            "mid32",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(33, [1.0; 2], [0.0; 2]),
+        ));
+        let bev = evict.texture_budget();
+        assert_eq!(bev.referenced_count, 34);
+        assert!(bev.largest_truncated());
+        let mut expected_evict = vec![
+            TextureBudgetEntry {
+                key: 30,
+                width: 8,
+                height: 8,
+                color_space: TextureColorSpace::Srgb,
+                bytes: 256,
+            },
+            TextureBudgetEntry {
+                key: 31,
+                width: 8,
+                height: 4,
+                color_space: TextureColorSpace::Linear,
+                bytes: 128,
+            },
+            TextureBudgetEntry {
+                key: 26,
+                width: 4,
+                height: 4,
+                color_space: TextureColorSpace::Linear,
+                bytes: 64,
+            },
+            TextureBudgetEntry {
+                key: 27,
+                width: 4,
+                height: 4,
+                color_space: TextureColorSpace::Linear,
+                bytes: 64,
+            },
+            TextureBudgetEntry {
+                key: 28,
+                width: 4,
+                height: 4,
+                color_space: TextureColorSpace::Linear,
+                bytes: 64,
+            },
+            TextureBudgetEntry {
+                key: 29,
+                width: 4,
+                height: 4,
+                color_space: TextureColorSpace::Linear,
+                bytes: 64,
+            },
+            TextureBudgetEntry {
+                key: 33,
+                width: 4,
+                height: 2,
+                color_space: TextureColorSpace::Srgb,
+                bytes: 32,
+            },
+        ];
+        for k in 16..25u64 {
+            expected_evict.push(TextureBudgetEntry {
+                key: k,
+                width: 2,
+                height: 2,
+                color_space: TextureColorSpace::Srgb,
+                bytes: 16,
+            });
+        }
+        assert_eq!(expected_evict.len(), MAX_TEXTURE_BUDGET_LARGEST_KEYS);
+        assert_eq!(bev.largest_referenced, expected_evict);
+
+        // Over-budget eviction in validate(): 16 small keys (0..16) followed by 33 × 4 MiB keys (16..49).
+        let mut evict_over = Frame::default();
+        for k in 0..49u64 {
+            evict_over
+                .textures
+                .insert(k, if k < 16 { dot.clone() } else { full.clone() });
+            evict_over.instances.push(Instance::new(
+                k,
+                "eo",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let err_eo = evict_over.validate().unwrap_err().message;
+        assert!(
+            err_eo.contains(
+                "largest referenced keys: [16 (4194304 B), 17 (4194304 B), 18 (4194304 B), 19 (4194304 B), 20 (4194304 B), 21 (4194304 B), 22 (4194304 B), 23 (4194304 B), ... (+41 more)]"
+            ),
+            "{err_eo}"
+        );
+
+        // Exact 16 -> 17 missing_truncated() boundary.
+        let mut miss_boundary = Frame::default();
+        for k in 0..16u64 {
+            miss_boundary.instances.push(Instance::new(
+                k,
+                "m",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(500 + k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let bm16 = miss_boundary.texture_budget();
+        assert_eq!(bm16.missing_count, 16);
+        assert_eq!(bm16.missing_keys.len(), 16);
+        assert!(!bm16.missing_truncated());
+        miss_boundary.instances.push(Instance::new(
+            16,
+            "m16",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(516, [1.0; 2], [0.0; 2]),
+        ));
+        let bm17 = miss_boundary.texture_budget();
+        assert_eq!(bm17.missing_count, 17);
+        assert_eq!(bm17.missing_keys.len(), 16);
+        assert!(bm17.missing_truncated());
+
+        // 4. Pre-validation resilience: invalid camera, wrong color spaces, and 20 missing keys
+        //    inserted out of order must not panic, emit exact bounded sorted missing telemetry,
+        //    and round-trip cleanly through JSON.
+        let mut broken = Frame::default();
+        broken.camera.fov_y_deg = f32::NAN;
+        broken.textures.insert(5, dot.clone()); // Srgb bound to Linear surface_field & normal
+        broken.surface_field = Some(SurfaceFieldConfig::world_xz(5, [-1.0, -1.0], [1.0, 1.0]));
+        broken.sun.light_filter = Some(DirectionalLightFilter::new(
+            999,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+        ));
+        for k in (1000..1019u64).rev() {
+            broken.instances.push(Instance::new(
+                k,
+                "missing",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default()
+                    .with_normal_texture(5, 1.0)
+                    .with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let bb = broken.texture_budget();
+        assert_eq!(bb.registered_count, 1);
+        assert_eq!(bb.referenced_count, 1);
+        assert_eq!(bb.referenced_bytes, 4);
+        assert_eq!(bb.missing_count, 20);
+        assert!(bb.missing_truncated());
+        assert_eq!(bb.missing_keys, (999..1015u64).collect::<Vec<_>>());
+        assert!(!bb.is_within_limits());
+        let bb_rt: TextureBudget =
+            serde_json::from_str(&serde_json::to_string(&bb).unwrap()).unwrap();
+        assert_eq!(bb_rt, bb);
+
+        // Forged TextureBudget with missing_count == 0 but non-empty missing_keys fails is_within_limits.
+        let mut forged = b16;
+        forged.missing_keys.push(42);
+        assert!(!forged.is_within_limits());
+
+        // 5. Cross-arch >4 GiB (`> u32::MAX`) byte exactness using 65 Arc-cloned 64 MiB textures
+        //    (only 64 MiB actual heap RAM; exact `u64` math on both 64-bit native and 32-bit wasm32).
+        let max_tex = TextureData::from_rgba_srgb(
+            MAX_TEXTURE_DIMENSION,
+            MAX_TEXTURE_DIMENSION,
+            vec![0; MAX_TEXTURE_BYTES],
+        )
+        .unwrap();
+        let mut over_4gib = Frame::default();
+        for k in 0..65u64 {
+            over_4gib.textures.insert(k, max_tex.clone());
+            over_4gib.instances.push(Instance::new(
+                k,
+                "big",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let b4g = over_4gib.texture_budget();
+        let expected_4g = 65u64 * MAX_TEXTURE_BYTES as u64; // 4_362_076_160 > u32::MAX
+        assert!(expected_4g > u64::from(u32::MAX));
+        assert_eq!(b4g.registered_bytes, expected_4g);
+        assert_eq!(b4g.referenced_bytes, expected_4g);
+        assert_eq!(
+            b4g.over_budget_bytes(),
+            expected_4g - MAX_FRAME_TEXTURE_BYTES as u64
+        );
+        assert_eq!(
+            b4g.over_registered_bytes(),
+            expected_4g - MAX_REGISTERED_TEXTURE_BYTES as u64
+        );
+        assert_eq!(b4g.remaining_registered_bytes(), 0);
+        assert_eq!(b4g.remaining_frame_bytes(), 0);
+        assert!(!b4g.is_within_limits());
+        let b4g_rt: TextureBudget =
+            serde_json::from_str(&serde_json::to_string(&b4g).unwrap()).unwrap();
+        assert_eq!(b4g_rt, b4g);
+        let err_4g = over_4gib.validate().unwrap_err().message;
+        assert!(
+            err_4g.contains(
+                "registered texture bytes total 4362076160 (over byte limit by 4093640704 bytes"
+            ),
+            "{err_4g}"
+        );
+
+        // 6. Exact limit boundaries (`validate()` passes and `is_within_limits() == true`) plus
+        //    cold error diagnostics for MAX_TEXTURES (+1 singular & +2 plural, count-only vs
+        //    simultaneous count+byte overage), MAX_REGISTERED_TEXTURE_BYTES, MAX_FRAME_TEXTURES
+        //    (+1 singular & +2 plural), sun.light_filter+surface_field overflow, and missing-key
+        //    + largest-key samples across all 3 formatters.
+        let mut at_reg_count = Frame::default();
+        for k in 0..(MAX_TEXTURES as u64) {
+            at_reg_count.textures.insert(k, dot.clone());
+        }
+        assert!(at_reg_count.texture_budget().is_within_limits());
+        assert_eq!(
+            at_reg_count.texture_budget().remaining_registered_count(),
+            0
+        );
+        at_reg_count.validate().unwrap();
+
+        let mut reg_count_only = at_reg_count;
+        reg_count_only
+            .textures
+            .insert(MAX_TEXTURES as u64, dot.clone());
+        let b_rc = reg_count_only.texture_budget();
+        assert!(!b_rc.is_within_limits());
+        assert_eq!(b_rc.over_registered_count(), 1);
+        assert_eq!(b_rc.remaining_registered_count(), 0);
+        let err_rc = reg_count_only.validate().unwrap_err();
+        assert_eq!(err_rc.code, "E-RENDER");
+        assert!(
+            err_rc.message.contains(
+                "frame has 257 registered textures (1028 bytes, over count limit by 1 texture); maximum is 256 textures (268435456 bytes)"
+            ),
+            "{}",
+            err_rc.message
+        );
+        assert!(
+            !err_rc.message.contains("over byte limit"),
+            "count-only MAX_TEXTURES error must not report a byte overage: {}",
+            err_rc.message
+        );
+
+        // Plural count-only MAX_TEXTURES (+2 textures).
+        reg_count_only
+            .textures
+            .insert(MAX_TEXTURES as u64 + 1, dot.clone());
+        assert_eq!(reg_count_only.texture_budget().over_registered_count(), 2);
+        let err_rc2 = reg_count_only.validate().unwrap_err().message;
+        assert!(
+            err_rc2.contains(
+                "frame has 258 registered textures (1032 bytes, over count limit by 2 textures)"
+            ),
+            "{err_rc2}"
+        );
+
+        // Simultaneous MAX_TEXTURES + MAX_REGISTERED_TEXTURE_BYTES with referenced + missing keys.
+        let mut reg_count_and_bytes = Frame::default();
+        for k in 0..=(MAX_TEXTURES as u64) {
+            reg_count_and_bytes.textures.insert(k, full.clone());
+        }
+        reg_count_and_bytes.instances.push(Instance::new(
+            1,
+            "ref0",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(0, [1.0; 2], [0.0; 2]),
+        ));
+        reg_count_and_bytes.instances.push(Instance::new(
+            2,
+            "miss",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(9999, [1.0; 2], [0.0; 2]),
+        ));
+        let err_rcb = reg_count_and_bytes.validate().unwrap_err().message;
+        assert!(
+            err_rcb.contains("frame has 257 registered textures (1077936128 bytes, over count limit by 1 texture, over byte limit by 809500672 bytes)"),
+            "{err_rcb}"
+        );
+        assert!(
+            err_rcb.contains("largest referenced keys: [0 (4194304 B)]"),
+            "{err_rcb}"
+        );
+        assert!(
+            err_rcb.contains("missing referenced keys: [9999]"),
+            "{err_rcb}"
+        );
+
+        // Exact MAX_REGISTERED_TEXTURE_BYTES valid, then +4 B overflow with referenced + missing keys.
+        let mut reg_bytes_over = Frame::default();
+        let reg_slots = (MAX_REGISTERED_TEXTURE_BYTES / full.byte_size()) as u64;
+        for k in 0..reg_slots {
+            reg_bytes_over.textures.insert(k, full.clone());
+        }
+        assert!(reg_bytes_over.texture_budget().is_within_limits());
+        assert_eq!(
+            reg_bytes_over.texture_budget().remaining_registered_bytes(),
+            0
+        );
+        reg_bytes_over.validate().unwrap();
+        reg_bytes_over.textures.insert(reg_slots, dot.clone());
+        assert!(!reg_bytes_over.texture_budget().is_within_limits());
+        assert_eq!(reg_bytes_over.texture_budget().over_registered_bytes(), 4);
+        assert_eq!(
+            reg_bytes_over.texture_budget().remaining_registered_bytes(),
+            0
+        );
+        reg_bytes_over.instances.push(Instance::new(
+            1,
+            "ref0",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(0, [1.0; 2], [0.0; 2]),
+        ));
+        reg_bytes_over.instances.push(Instance::new(
+            2,
+            "miss",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(8888, [1.0; 2], [0.0; 2]),
+        ));
+        let err_rb = reg_bytes_over.validate().unwrap_err();
+        assert_eq!(err_rb.code, "E-RENDER");
+        assert!(
+            err_rb.message.contains(
+                "registered texture bytes total 268435460 (over byte limit by 4 bytes, maximum is 268435456 bytes; 65/256 registered, referenced 1/128 distinct textures (4194304/134217728 bytes))"
+            ),
+            "{}",
+            err_rb.message
+        );
+        assert!(
+            err_rb
+                .message
+                .contains("largest referenced keys: [0 (4194304 B)]"),
+            "{}",
+            err_rb.message
+        );
+        assert!(
+            err_rb.message.contains("missing referenced keys: [8888]"),
+            "{}",
+            err_rb.message
+        );
+
+        // Over-frame-byte-budget frame with 33 valid 4 MiB textures followed by 20 distinct missing keys:
+        // verifies bounded 8-key `missing referenced keys:` truncation and order independence.
+        let mut over_with_missing = Frame::default();
+        for k in 0..33u64 {
+            over_with_missing.textures.insert(k, full.clone());
+            over_with_missing.instances.push(Instance::new(
+                k,
+                "valid",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        for k in (999..1019u64).rev() {
+            over_with_missing.instances.push(Instance::new(
+                k,
+                "missing",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let err_miss_a = over_with_missing.validate().unwrap_err().message;
+        over_with_missing.instances[..33].reverse();
+        over_with_missing.instances[33..].reverse();
+        let err_miss_b = over_with_missing.validate().unwrap_err().message;
+        assert_eq!(err_miss_a, err_miss_b);
+        assert!(
+            err_miss_a.contains(
+                "missing referenced keys: [999, 1000, 1001, 1002, 1003, 1004, 1005, 1006, ... (+12 more)]"
+            ),
+            "{err_miss_a}"
+        );
+
+        // Exact MAX_FRAME_TEXTURE_BYTES via sun.light_filter (64 MiB) + surface_field (64 MiB),
+        // then +4 B instance overflow.
+        let max_lin = TextureData::from_rgba_linear(
+            MAX_TEXTURE_DIMENSION,
+            MAX_TEXTURE_DIMENSION,
+            vec![0; MAX_TEXTURE_BYTES],
+        )
+        .unwrap();
+        let mut slot_byte_over = Frame::default();
+        slot_byte_over.textures.insert(1, max_tex);
+        slot_byte_over.textures.insert(2, max_lin);
+        slot_byte_over.textures.insert(3, dot.clone());
+        slot_byte_over.sun.light_filter = Some(DirectionalLightFilter::new(
+            1,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ));
+        slot_byte_over.surface_field =
+            Some(SurfaceFieldConfig::world_xz(2, [-1.0, -1.0], [1.0, 1.0]));
+        assert!(slot_byte_over.texture_budget().is_within_limits());
+        assert_eq!(slot_byte_over.texture_budget().remaining_frame_bytes(), 0);
+        slot_byte_over.validate().unwrap();
+        slot_byte_over.instances.push(Instance::new(
+            1,
+            "extra",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_base_color_texture(3, [1.0; 2], [0.0; 2]),
+        ));
+        let err_slot = slot_byte_over.validate().unwrap_err().message;
+        assert!(
+            err_slot.contains(
+                "frame references 3 distinct textures (134217732 bytes, over byte limit by 4 bytes)"
+            ),
+            "{err_slot}"
+        );
+
+        // Exact MAX_FRAME_TEXTURES valid, then +1 (singular) and +2 (plural) via surface_field + instances.
+        let mut count_over = Frame::default();
+        for k in 0..(MAX_FRAME_TEXTURES as u64) {
+            count_over.textures.insert(k, lin_dot.clone());
+        }
+        count_over.surface_field = Some(SurfaceFieldConfig::world_xz(0, [-1.0, -1.0], [1.0, 1.0]));
+        for k in 1..(MAX_FRAME_TEXTURES as u64) {
+            count_over.instances.push(Instance::new(
+                k,
+                "c",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_normal_texture(k, 1.0),
+            ));
+        }
+        assert!(count_over.texture_budget().is_within_limits());
+        assert_eq!(count_over.texture_budget().remaining_frame_count(), 0);
+        count_over.validate().unwrap();
+
+        let extra1 = MAX_FRAME_TEXTURES as u64;
+        count_over.textures.insert(extra1, lin_dot.clone());
+        count_over.instances.push(Instance::new(
+            extra1,
+            "c",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_normal_texture(extra1, 1.0),
+        ));
+        let b_cnt = count_over.texture_budget();
+        assert!(!b_cnt.is_within_limits());
+        assert_eq!(b_cnt.over_frame_count(), 1);
+        assert_eq!(b_cnt.remaining_frame_count(), 0);
+        let err_cnt_a = count_over.validate().unwrap_err().message;
+        count_over.instances.reverse();
+        let err_cnt_b = count_over.validate().unwrap_err().message;
+        assert_eq!(err_cnt_a, err_cnt_b);
+        assert!(
+            err_cnt_a.contains(
+                "frame references 129 distinct textures (516 bytes, over count limit by 1 texture)"
+            ),
+            "{err_cnt_a}"
+        );
+
+        let extra2 = extra1 + 1;
+        count_over.textures.insert(extra2, lin_dot);
+        count_over.instances.push(Instance::new(
+            extra2,
+            "c2",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::default().with_normal_texture(extra2, 1.0),
+        ));
+        assert_eq!(count_over.texture_budget().over_frame_count(), 2);
+        let err_cnt2 = count_over.validate().unwrap_err().message;
+        assert!(
+            err_cnt2.contains(
+                "frame references 130 distinct textures (520 bytes, over count limit by 2 textures)"
+            ),
+            "{err_cnt2}"
+        );
+
+        // Simultaneous count + byte overflow: 129 keys (33 × 4 MiB + 96 × 4 B = 138,412,416 B).
+        let mut both_over = Frame::default();
+        for k in 0..129u64 {
+            both_over
+                .textures
+                .insert(k, if k < 33 { full.clone() } else { dot.clone() });
+            both_over.instances.push(Instance::new(
+                k,
+                "b",
+                Primitive::cube(0.5, 0.5, 0.5),
+                Vec3::ZERO,
+                Material::default().with_base_color_texture(k, [1.0; 2], [0.0; 2]),
+            ));
+        }
+        let err_both_a = both_over.validate().unwrap_err().message;
+        both_over.instances.reverse();
+        let err_both_b = both_over.validate().unwrap_err().message;
+        assert_eq!(err_both_a, err_both_b);
+        assert!(
+            err_both_a.contains(
+                "frame references 129 distinct textures (138412416 bytes, over count limit by 1 texture, over byte limit by 4194688 bytes)"
+            ),
+            "{err_both_a}"
+        );
+    }
 }

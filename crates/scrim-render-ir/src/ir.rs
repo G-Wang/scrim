@@ -80,8 +80,9 @@ mod tests;
 
 pub use self::assets::{
     LightmapUvData, MAX_FRAME_TEXTURE_BYTES, MAX_FRAME_TEXTURES, MAX_REGISTERED_TEXTURE_BYTES,
-    MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, SkinInfluenceData,
-    SkinPaletteData, TextureColorSpace, TextureData,
+    MAX_TEXTURE_BUDGET_LARGEST_KEYS, MAX_TEXTURE_BUDGET_MISSING_KEYS, MAX_TEXTURE_BYTES,
+    MAX_TEXTURE_DIMENSION, MAX_TEXTURES, MAX_UV_MAGNITUDE, SkinInfluenceData, SkinPaletteData,
+    TextureBudget, TextureBudgetEntry, TextureColorSpace, TextureData,
 };
 pub use self::camera::{Camera, Environment};
 pub use self::frame::{
