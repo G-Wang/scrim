@@ -341,11 +341,38 @@ impl Renderer {
     }
 
     /// Non-blockingly harvests any completed GPU pass timestamp reports from prior submissions
-    /// (`device.poll(PollType::Poll)`). On Metal an initial poll may submit a
-    /// deferred counter resolve. Continue polling to collect its mapped result.
+    /// (`device.poll(PollType::Poll)`) and drains all buffered reports in monotonic
+    /// `(frame_seq, view_index)` order.
+    ///
+    /// Completed samples harvested internally during [`Self::render`], [`Self::render_prepared`],
+    /// [`Self::render_to_view`], [`Self::render_to_view_prepared`], [`Self::render_to_view_paced`],
+    /// [`Self::render_to_view_prepared_paced`], and [`crate::MultiviewCapture::capture_frame`] are
+    /// retained in a bounded queue (up to 64 reports, evicting the oldest by
+    /// `(frame_seq, view_index)` on overflow) so callers correlating per-frame submissions never
+    /// lose reports to internal slot recycling, while [`Self::last_frame_timing`] continues
+    /// exposing the newest snapshot independently. Both queued reports and still-in-flight slots
+    /// remain drainable after calling [`Self::set_timing_enabled`]`(false)`. On Metal an initial
+    /// poll may submit a deferred counter resolve; continue polling to collect its mapped result.
     /// Never blocks or waits synchronously for the GPU.
     pub fn poll_gpu_timings(&mut self) -> Vec<GpuTimingReport> {
-        self.timing.poll_harvest(&self.device)
+        self.timing.drain_gpu_timings(&self.device)
+    }
+
+    /// Returns the cumulative number of completed GPU timing reports evicted (oldest by
+    /// `(frame_seq, view_index)`) from the bounded [`Self::poll_gpu_timings`] queue because the
+    /// caller did not drain it before the 64-report cap filled.
+    #[inline]
+    pub fn gpu_timing_dropped_count(&self) -> u64 {
+        self.timing.dropped_queue_reports
+    }
+
+    /// Returns the cumulative number of timed view submissions whose GPU pass timestamps were
+    /// skipped because all `4` in-flight GPU timestamp query slots
+    /// (`MAX_IN_FLIGHT_GPU_TIMING_SLOTS`) were still occupied at submission time (non-blocking
+    /// backpressure; rendered output is unaffected).
+    #[inline]
+    pub fn gpu_timing_skipped_count(&self) -> u64 {
+        self.timing.skipped_slot_exhaustions
     }
 
     /// Only the single-view offline clip exporter needs to drain each sample.
@@ -362,6 +389,9 @@ impl Renderer {
                 && gpu.status != GpuTimingStatus::Pending
         };
         if !self.gpu_timestamps_supported() || matches(&report.gpu) {
+            if self.gpu_timestamps_supported() {
+                let _ = self.poll_gpu_timings();
+            }
             return Ok(Some(report));
         }
         // Metal can require two polls, one for the draw and one for its resolve.

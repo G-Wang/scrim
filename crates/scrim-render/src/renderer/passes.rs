@@ -583,6 +583,9 @@ impl Renderer {
         // Each camera gets its own submit before the next uniform write. Meshes,
         // instances, materials, skin palettes, and the light-space shadow textures are shared.
         let next_frame_seq = self.timing.frame_seq.saturating_add(1);
+        let prev_latest_gpu = timing_on
+            .then(|| self.timing.latest_gpu_report.clone())
+            .flatten();
         let mut frame_stats = FrameRenderStats {
             views: cameras.len(),
             instance_count: instances.len(),
@@ -857,26 +860,43 @@ impl Renderer {
                 cpu_timing.encode_ms += sw.elapsed_ms();
             }
 
-            if target.is_some() {
+            let view_res: Result<(), Error> = if target.is_some() {
                 let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
-                let submitted = self.submit_encoder(encoder)?;
-                if let Some(sw) = submit_sw {
-                    cpu_timing.submit_ms += sw.elapsed_ms();
+                match self.submit_encoder(encoder) {
+                    Ok(submitted) => {
+                        if let Some(sw) = submit_sw {
+                            cpu_timing.submit_ms += sw.elapsed_ms();
+                        }
+                        if let Some(rec) = gpu_rec {
+                            self.timing.finish_submit(rec.into_submitted());
+                        }
+                        if timing_on {
+                            self.timing.poll_harvest(&self.device);
+                        }
+                        submission = submitted;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                if let Some(rec) = gpu_rec {
-                    self.timing.finish_submit(rec.into_submitted());
-                }
-                if timing_on {
-                    let _ = self.timing.poll_harvest(&self.device);
-                }
-                submission = submitted;
             } else {
-                images.push(
-                    self.readback_timed(encoder, gpu_rec, timing_on, &mut cpu_timing)
-                        .map_err(|e| {
-                            render_err(format!("camera index {view} (zero-based): {}", e.message))
-                        })?,
-                );
+                match self
+                    .readback_timed(encoder, gpu_rec, timing_on, &mut cpu_timing)
+                    .map_err(|e| {
+                        render_err(format!("camera index {view} (zero-based): {}", e.message))
+                    }) {
+                    Ok(img) => {
+                        images.push(img);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = view_res {
+                if timing_on {
+                    self.timing
+                        .rollback_aborted_frame(next_frame_seq, prev_latest_gpu);
+                }
+                return Err(e);
             }
 
             frame_stats.main_draws += view_main_draws;
@@ -1829,7 +1849,7 @@ impl Renderer {
             cpu_timing.readback_ms += sw.elapsed_ms();
         }
         if timing_on {
-            let _ = self.timing.poll_harvest(&self.device);
+            self.timing.poll_harvest(&self.device);
         }
 
         RenderedImage::new(self.cfg.width, self.cfg.height, rgba)
