@@ -46,7 +46,7 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (
         "E-SCHEDULE",
-        "Schedule resolution failure: unknown system, cycle, conflicting parallel access, or faulted App",
+        "Schedule resolution failure: unknown system, cycle, conflicting parallel access, or faulted App (use `[[order]]` / `order_tick` or `[[schedule.order]]` to order already-scheduled plugins)",
     ),
     (
         "E-SNAPSHOT",

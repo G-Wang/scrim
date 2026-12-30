@@ -82,7 +82,8 @@ pub use scene::{
     validate_relative_scene_path, validate_scene,
 };
 pub use schedule::{
-    Access, Entry, MAX_SUBSTEPS, Overrides, Resolved, ScheduleFile, SystemDecl, SystemFn, resolve,
+    Access, Entry, MAX_SUBSTEPS, OrderEdge, Overrides, Resolved, ScheduleFile, SystemDecl,
+    SystemFn, resolve,
 };
 pub use scrim_math;
 pub use scrim_math::glam;
