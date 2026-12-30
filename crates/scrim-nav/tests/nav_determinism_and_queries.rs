@@ -4063,3 +4063,1403 @@ fn issue_268_clear_corridor_release_bench() {
         }
     }
 }
+
+#[test]
+fn issue_265_multi_poly_obstacle_routing_and_wall_sealing() {
+    let assert_path_clear_and_on_mesh = |mesh: &NavMesh,
+                                         path: &scrim_nav::NavPath,
+                                         obstacles: &[ObstacleFootprint],
+                                         r: f32| {
+        assert!(
+            path.waypoints.len() >= 2,
+            "expected >= 2 waypoints, got {:?}",
+            path.waypoints
+        );
+        for ab in path.waypoints.windows(2) {
+            for obs in obstacles {
+                if obs.blocks_path {
+                    assert!(
+                        obs.blocked_interval_on_segment(ab[0], ab[1], r).is_none(),
+                        "waypoint segment {:?} -> {:?} penetrated blocking obstacle {obs:?} (full path: {:?})",
+                        ab[0],
+                        ab[1],
+                        path.waypoints
+                    );
+                }
+            }
+            let start_np = nearest_point(mesh, ab[0], 0.5, 0xffff_ffff)
+                .unwrap()
+                .expect("waypoint on mesh");
+            assert!(
+                start_np.dist_sq <= 1e-4,
+                "waypoint {:?} drifted off navmesh (dist_sq={})",
+                ab[0],
+                start_np.dist_sq
+            );
+            let hit = raycast_nav(mesh, start_np, ab[1], 0xffff_ffff).unwrap();
+            assert!(
+                !hit.hit_wall && (hit.point - ab[1]).length_squared() <= 1e-3,
+                "segment {:?} -> {:?} left walkable navmesh (hit={hit:?})",
+                ab[0],
+                ab[1]
+            );
+        }
+    };
+
+    // 1. Exact Issue #265 repro: flat floor [-5, 7] x [-5, 5], 1 poly vs 2 polys split at x = 3,
+    //    sealing wall at x = 0 (`half_extents = (0.5, 1.0, 6.0)`), start (-4,0,0), goal (6,0,0).
+    let p = |x, z| Vec3::new(x, 0.0, z);
+    let v = vec![
+        p(-5.0, -5.0),
+        p(-5.0, 5.0),
+        p(3.0, 5.0),
+        p(3.0, -5.0),
+        p(7.0, 5.0),
+        p(7.0, -5.0),
+    ];
+    let wall = NavObstacle::cuboid(0.5, 1.0, 6.0);
+    let wall_fp = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        wall.kind,
+        wall.half_extents,
+        wall.blocks_path,
+    );
+    let single_floor = NavMesh::from_polys(v.clone(), &[PolyInput::new(vec![0, 1, 4, 5])]).unwrap();
+    let split_floor = NavMesh::from_polys(
+        v.clone(),
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+        ],
+    )
+    .unwrap();
+    for mesh in [&single_floor, &split_floor] {
+        // Forward (wall in start poly) and reversed (wall in goal poly) must BOTH be Unreachable.
+        for (s, g) in [(p(-4.0, 0.0), p(6.0, 0.0)), (p(6.0, 0.0), p(-4.0, 0.0))] {
+            let path = find_path(
+                mesh,
+                s,
+                g,
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &[wall_fp],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                path.status,
+                PathStatus::Unreachable,
+                "sealed wall across floor must return Unreachable for {s:?} -> {g:?}"
+            );
+            assert!(path.waypoints.is_empty());
+        }
+    }
+
+    // Exact Issue #265 plugin run at 30 Hz: split-floor agent must become Unreachable (never stuck Moving).
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(split_floor.clone());
+        let wall_ent = sim.world.spawn();
+        sim.world
+            .insert(wall_ent, Transform::from_translation(Vec3::ZERO));
+        sim.world.insert(wall_ent, wall);
+        let agent_ent = sim.world.spawn();
+        sim.world
+            .insert(agent_ent, Transform::from_translation(p(-4.0, 0.0)));
+        sim.world
+            .insert(agent_ent, NavAgent::new(0.4, 3.0).with_target(p(6.0, 0.0)));
+        sim.steps(10).unwrap();
+        let ag_status = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(agent_ent)
+            .unwrap()
+            .status;
+        assert_eq!(
+            ag_status,
+            NavAgentStatus::Unreachable,
+            "30 Hz split-floor sealed-wall agent must report Unreachable, got {:?}",
+            ag_status
+        );
+    }
+
+    // 2. Exact Issue #265 unit-cylinder variant on split two-poly floor: Complete, detouring cleanly.
+    let cyl_fp = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    for (s, g) in [(p(-4.0, 0.0), p(6.0, 0.0)), (p(6.0, 0.0), p(-4.0, 0.0))] {
+        let path = find_path(
+            &split_floor,
+            s,
+            g,
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &[cyl_fp],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        assert!(
+            path.waypoints.len() >= 3,
+            "split-floor cylinder path must detour around footprint, got {:?}",
+            path.waypoints
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &path, &[cyl_fp], 0.4);
+    }
+
+    // 3. Sealing wall wholly inside an intermediate corridor polygon (`poly 1` of 3-poly strip).
+    let three_strip = NavMesh::from_polys(
+        vec![
+            p(-6.0, -4.0),
+            p(-6.0, 4.0),
+            p(-2.0, 4.0),
+            p(-2.0, -4.0),
+            p(2.0, 4.0),
+            p(2.0, -4.0),
+            p(6.0, 4.0),
+            p(6.0, -4.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+            PolyInput::new(vec![5, 4, 6, 7]),
+        ],
+    )
+    .unwrap();
+    let mid_wall = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 5.0),
+        true,
+    );
+    let mid_blocked = find_path(
+        &three_strip,
+        p(-5.0, 0.0),
+        p(5.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[mid_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mid_blocked.status,
+        PathStatus::Unreachable,
+        "sealing wall wholly inside middle corridor polygon must return Unreachable"
+    );
+
+    // 4. Partial wall with a narrow north gap (requiring edge-projected corner inside split poly)
+    //    AND rotated 45-degree partial wall inside split poly.
+    let partial_wall = ObstacleFootprint::from_pose(
+        p(0.0, -1.5),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 1.0, 6.0), // z in [-7.5, +4.5] -> inflated z_max = 4.9 inside z_max = 5.0!
+        true,
+    );
+    let narrow_path = find_path(
+        &split_floor,
+        p(-4.0, 0.0),
+        p(6.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[partial_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        narrow_path.status,
+        PathStatus::Complete,
+        "0.1 m clearance gap at north edge of split poly must remain passable via projected corner"
+    );
+    assert_path_clear_and_on_mesh(&split_floor, &narrow_path, &[partial_wall], 0.4);
+
+    let rot_wall = ObstacleFootprint::from_pose(
+        p(0.0, -1.0),
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 2.2),
+        true,
+    );
+    let rot_path = find_path(
+        &split_floor,
+        p(-4.0, 0.0),
+        p(6.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[rot_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rot_path.status, PathStatus::Complete);
+    assert_path_clear_and_on_mesh(&split_floor, &rot_path, &[rot_wall], 0.4);
+
+    // 5. Goal strictly inside blocking obstacle on a DIFFERENT polygon (and start inside obstacle).
+    let goal_blocker = ObstacleFootprint::from_pose(
+        p(6.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let goal_in_obs = find_path(
+        &split_floor,
+        p(-4.0, 0.0),
+        p(6.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[goal_blocker],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(goal_in_obs.status, PathStatus::Unreachable);
+    let start_in_obs = find_path(
+        &split_floor,
+        p(6.0, 0.0),
+        p(-4.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[goal_blocker],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(start_in_obs.status, PathStatus::Unreachable);
+
+    // 6. Re-entering a dirty split polygon via a side bypass corridor (`poly 0 -> 1 -> 2 -> 3 -> 0`).
+    //    Poly 0 is `[-5, 5] x [-2, 2]`, sealed vertically at x = 0 by a box across z in [-2, 2].
+    //    Side corridor loops north: Poly 1 `[-5, -2] x [2, 6]`, Poly 2 `[-2, 2] x [2, 6]`,
+    //    Poly 3 `[2, 5] x [2, 6]` connecting back into Poly 0 on the right side of the wall!
+    let loop_mesh = NavMesh::from_polys(
+        vec![
+            p(-5.0, -2.0), // 0
+            p(-5.0, 2.0),  // 1
+            p(-2.0, 2.0),  // 2
+            p(2.0, 2.0),   // 3
+            p(5.0, 2.0),   // 4
+            p(5.0, -2.0),  // 5
+            p(-5.0, 6.0),  // 6
+            p(-2.0, 6.0),  // 7
+            p(2.0, 6.0),   // 8
+            p(5.0, 6.0),   // 9
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3, 4, 5]), // poly 0 (bottom hall, 3 north portals)
+            PolyInput::new(vec![1, 6, 7, 2]),       // poly 1 (NW corner)
+            PolyInput::new(vec![2, 7, 8, 3]),       // poly 2 (north bridge)
+            PolyInput::new(vec![3, 8, 9, 4]),       // poly 3 (NE corner)
+        ],
+    )
+    .unwrap();
+    // 6a. Re-entering a dirty split polygon through TWO gaps of the SAME shared portal (`[0, 2, 0]`):
+    //     `hall_wall` (`hx=0.4`, inflated `[-0.8, 0.8]`) seals `poly 0` (`z in [-2, 2]`), leaving
+    //     west/east gaps on portal `(2, 3)` (`x in [-2, 2]`). Multi-gap portal-keyed A* finds the
+    //     strictly shorter `[0, 2, 0]` bypass around the tip of the wall inside `poly 2`!
+    let hall_wall = ObstacleFootprint::from_pose(
+        p(0.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 2.5),
+        true,
+    );
+    let short_bypass = find_path(
+        &loop_mesh,
+        p(-4.0, 0.0),
+        p(4.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[hall_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(short_bypass.status, PathStatus::Complete);
+    assert_eq!(short_bypass.poly_corridor, vec![0, 2, 0]);
+    assert_path_clear_and_on_mesh(&loop_mesh, &short_bypass, &[hall_wall], 0.4);
+
+    // 6b. Re-entering a dirty split polygon via the outer side bypass corridor (`[0, 1, 2, 3, 0]`):
+    //     `wide_hall_wall` (`hx=2.0`) seals BOTH `poly 0` AND the entire center portal `(2, 3)`,
+    //     forcing A* through `poly 1 -> poly 2 -> poly 3` and back into `poly 0` on the far side!
+    let wide_hall_wall = ObstacleFootprint::from_pose(
+        p(0.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(2.0, 1.0, 2.5),
+        true,
+    );
+    let bypass_path = find_path(
+        &loop_mesh,
+        p(-4.0, 0.0),
+        p(4.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[wide_hall_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bypass_path.status,
+        PathStatus::Complete,
+        "portal-keyed A* must exit poly 0 via NW portal, bypass via north corridor, and re-enter poly 0"
+    );
+    assert_eq!(bypass_path.poly_corridor, vec![0, 1, 2, 3, 0]);
+    assert_path_clear_and_on_mesh(&loop_mesh, &bypass_path, &[wide_hall_wall], 0.4);
+
+    // 7. Multi-gap split portal: portal at x = 0 (`z in [-5, 5]`) is split by a pillar at `(0, 0, -1)`
+    //    into a WIDER north gap (`z in [0.4, 5.0]`) and a NARROWER south gap (`z in [-5.0, -2.4]`).
+    //    A horizontal wall in poly 1 along `z = -1.0` (`x in [0, 5]`) seals the north gap off from
+    //    `goal = (4.0, 0.0, -4.0)`! A* must track BOTH gaps and route through the narrower south gap.
+    let split_portal_mesh = NavMesh::from_polys(
+        vec![
+            p(-5.0, -5.0),
+            p(-5.0, 5.0),
+            p(0.0, 5.0),
+            p(0.0, -5.0),
+            p(5.0, 5.0),
+            p(5.0, -5.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+        ],
+    )
+    .unwrap();
+    let portal_pillar = ObstacleFootprint::from_pose(
+        p(0.0, -1.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let inner_divider = ObstacleFootprint::from_pose(
+        p(2.5, -1.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(2.8, 1.0, 0.4),
+        true,
+    );
+    let multi_gap_obs = [portal_pillar, inner_divider];
+    let south_gap_path = find_path(
+        &split_portal_mesh,
+        p(-4.0, 0.0),
+        p(4.0, -4.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &multi_gap_obs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        south_gap_path.status,
+        PathStatus::Complete,
+        "A* must route through the narrower south portal gap when the wider north gap is sealed"
+    );
+    assert_path_clear_and_on_mesh(&split_portal_mesh, &south_gap_path, &multi_gap_obs, 0.4);
+
+    // 8. Multi-obstacle chicane / S-curve inside one polygon of a two-polygon floor.
+    let baffle_1 = ObstacleFootprint::from_pose(
+        p(-2.0, -1.5),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 3.8), // blocks z in [-5.3, 2.3], leaves north gap z in [2.7, 5.0]
+        true,
+    );
+    let baffle_2 = ObstacleFootprint::from_pose(
+        p(0.8, 1.5),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 3.8), // blocks z in [-2.3, 5.3], leaves south gap z in [-5.0, -2.7]
+        true,
+    );
+    let chicane_obs = [baffle_1, baffle_2];
+    let chicane_path = find_path(
+        &split_floor,
+        p(-4.2, -3.5),
+        p(6.0, 3.5),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &chicane_obs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        chicane_path.status,
+        PathStatus::Complete,
+        "O(V^2) Dijkstra leg solver must navigate 2-baffle S-curve inside poly 0"
+    );
+    assert_path_clear_and_on_mesh(&split_floor, &chicane_path, &chicane_obs, 0.4);
+
+    // 9. Partial path with obstacle sitting directly on frontier polygon's center must stay obstacle-free.
+    let center_blocker = ObstacleFootprint::from_pose(
+        p(0.0, 0.0), // exact center of poly 1 (`[-2, 2] x [-4, 4]`)
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let partial_obs_path = find_path(
+        &three_strip,
+        p(-5.0, 0.0),
+        p(5.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            max_expansions: 2,
+            obstacles: &[center_blocker],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(partial_obs_path.status, PathStatus::Partial);
+    assert_path_clear_and_on_mesh(&three_strip, &partial_obs_path, &[center_blocker], 0.4);
+
+    // 10. Poisoned `bound_radius_xz = 0.0` and scaled/sheared Box axes must never bypass broadphase,
+    //     while `blocks_path = false` must not block the split floor.
+    let mut poisoned_wall = wall_fp;
+    poisoned_wall.bound_radius_xz = 0.0;
+    poisoned_wall.axis_x = Vec3::new(0.25, 0.0, 0.0); // non-unit axis -> wider in world X (`±2.0` uninflated, `±3.6` inflated)
+    let poisoned_res = find_path(
+        &split_floor,
+        p(-4.0, 0.0),
+        p(6.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[poisoned_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        poisoned_res.status,
+        PathStatus::Unreachable,
+        "poisoned bound_radius_xz=0 and non-unit box axes must still seal the split floor"
+    );
+
+    let mut non_blocking_wall = wall_fp;
+    non_blocking_wall.blocks_path = false;
+    let non_blocking_res = find_path(
+        &split_floor,
+        p(-4.0, 0.0),
+        p(6.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[non_blocking_wall],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(non_blocking_res.status, PathStatus::Complete);
+    assert_eq!(non_blocking_res.waypoints, vec![p(-4.0, 0.0), p(6.0, 0.0)]);
+
+    // 11. Stepped multi-level portal (y=0.0 -> y=0.4) with an obstacle resting ONLY on the upper
+    //     step (`min_y = 0.6 -> y_lo = 0.1 > 0.0`, so clean on lower poly, dirty on upper poly):
+    //     must route through the open side of the step and stay obstacle-free both in 3D AND when
+    //     projected onto each deck's walkable surface (`snap_to_surface = true`), even for far goals.
+    let mut step_builder = NavMeshBuilder::new(NavBuildConfig {
+        cell_size: 0.5,
+        cell_height: 0.1,
+        agent_radius: 0.4,
+        agent_height: 1.8,
+        max_climb: 0.45,
+        max_slope_deg: 45.0,
+        max_cells: 16_384,
+    });
+    step_builder
+        .add_ground_plane(0.0, 10.0, 0.0, 10.0, 0.0)
+        .unwrap();
+    step_builder
+        .add_box(
+            Vec3::new(7.5, 0.2, 5.0),
+            Vec3::new(2.5, 0.2, 5.0),
+            Quat::IDENTITY,
+        )
+        .unwrap();
+    let step_mesh = step_builder.build().unwrap();
+    // Obstacle starts at y=0.6 (`y_lo = 0.1 > 0.0`) right at the center of the step seam `x = 5.0, z = 5.0`.
+    let mut upper_step_obs = ObstacleFootprint::from_pose(
+        Vec3::new(5.2, 1.1, 5.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 0.5, 1.5),
+        true,
+    );
+    upper_step_obs.min_y = 0.6;
+    upper_step_obs.max_y = 1.6;
+    for goal_x in [8.5_f32, 9.5_f32] {
+        let step_path = find_path(
+            &step_mesh,
+            Vec3::new(2.0, 0.0, 5.0),
+            Vec3::new(goal_x, 0.4, 5.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &[upper_step_obs],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            step_path.status,
+            PathStatus::Complete,
+            "agent must climb around an upper-step obstacle on a stepped portal (goal_x={goal_x})"
+        );
+        for ab in step_path.waypoints.windows(2) {
+            assert!(
+                upper_step_obs
+                    .blocked_interval_on_segment(ab[0], ab[1], 0.4)
+                    .is_none(),
+                "stepped portal path segment {:?} -> {:?} penetrated upper-step obstacle",
+                ab[0],
+                ab[1]
+            );
+            let dx = ab[1].x - ab[0].x;
+            let dz = ab[1].z - ab[0].z;
+            if dx * dx + dz * dz > 1e-8 {
+                for s in 0..=24 {
+                    let pt = ab[0].lerp(ab[1], s as f32 / 24.0);
+                    let np = nearest_point(&step_mesh, pt, 2.0, u32::MAX)
+                        .unwrap()
+                        .expect("stepped path point must project onto navmesh");
+                    assert!(
+                        upper_step_obs.push_out_xz(np.pos, 0.4).is_none(),
+                        "surface-snapped point {:?} (from {:?} -> {:?}) penetrated upper-step obstacle",
+                        np.pos,
+                        ab[0],
+                        ab[1]
+                    );
+                }
+            }
+        }
+    }
+
+    // 12. Mud-avoidance corridor with an interior obstacle forcing `shortcut_safe_chain`:
+    //     Central mud quad `[0, 6] x [0, 4]` has `cost_mul = 20.0`; clean road loops around it
+    //     at `z in [4, 8]`, with a pillar at `(3.0, 4.8)` blocking the `z = 4.0` funnel chord so
+    //     `shortcut_safe_chain` runs. Shortcutting must stay strictly inside the clean road corridor
+    //     and never cut through the mud quad along ANY segment!
+    let mud_mesh = NavMesh::from_polys(
+        vec![
+            p(-4.0, 0.0), // 0
+            p(-4.0, 4.0), // 1
+            p(0.0, 4.0),  // 2
+            p(0.0, 0.0),  // 3
+            p(6.0, 4.0),  // 4
+            p(6.0, 0.0),  // 5
+            p(10.0, 4.0), // 6
+            p(10.0, 0.0), // 7
+            p(-4.0, 8.0), // 8
+            p(0.0, 8.0),  // 9
+            p(6.0, 8.0),  // 10
+            p(10.0, 8.0), // 11
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),                    // 0: west start
+            PolyInput::new(vec![3, 2, 4, 5]).with_area(2, 20.0), // 1: central mud (20x)
+            PolyInput::new(vec![5, 4, 6, 7]),                    // 2: east goal
+            PolyInput::new(vec![1, 8, 9, 2]),                    // 3: NW road
+            PolyInput::new(vec![2, 9, 10, 4]),                   // 4: N road
+            PolyInput::new(vec![4, 10, 11, 6]),                  // 5: NE road
+        ],
+    )
+    .unwrap();
+    let road_pillar = ObstacleFootprint::from_pose(
+        p(3.0, 4.8),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.6, 1.0, 0.6), // inflated z in [3.8, 5.8], forcing funnel fallback
+        true,
+    );
+    let mud_path = find_path(
+        &mud_mesh,
+        p(-2.0, 2.0),
+        p(8.0, 2.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[road_pillar],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(mud_path.status, PathStatus::Complete);
+    assert!(
+        !mud_path.poly_corridor.contains(&1),
+        "A* corridor must avoid 20x mud poly 1, got {:?}",
+        mud_path.poly_corridor
+    );
+    assert_path_clear_and_on_mesh(&mud_mesh, &mud_path, &[road_pillar], 0.4);
+    for ab in mud_path.waypoints.windows(2) {
+        for s in 0..=16 {
+            let t = s as f32 / 16.0;
+            let pt = ab[0].lerp(ab[1], t);
+            if pt.x > 0.05 && pt.x < 5.95 {
+                assert!(
+                    pt.z >= 3.99,
+                    "shortcutted segment {:?} -> {:?} cut into 20x mud quad at {pt:?}",
+                    ab[0],
+                    ab[1]
+                );
+            }
+        }
+    }
+
+    // 12b. Mud-destination shortcut regression: goal lies just inside 20x mud `poly 1` at
+    //      `(3.0, 3.8)` while A* routes `0 -> 3 -> 4 -> 1` around a cylinder at `(1.0, 4.4)` so
+    //      `shortcut_safe_chain` runs with `chain[j].1 == 1` (mud). Shortcutting must NOT cut
+    //      across mud from `poly 0` to `chain[j]`!
+    let mud_edge_cyl = ObstacleFootprint::from_pose(
+        p(1.0, 4.4),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let mud_goal_path = find_path(
+        &mud_mesh,
+        p(-1.0, 1.0),
+        p(3.0, 3.8),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[mud_edge_cyl],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(mud_goal_path.status, PathStatus::Complete);
+    assert_eq!(mud_goal_path.poly_corridor, vec![0, 3, 4, 1]);
+    assert_path_clear_and_on_mesh(&mud_mesh, &mud_goal_path, &[mud_edge_cyl], 0.4);
+    for ab in mud_goal_path.waypoints.windows(2) {
+        for s in 0..=16 {
+            let t = s as f32 / 16.0;
+            let pt = ab[0].lerp(ab[1], t);
+            if pt.x > 0.05 && pt.x < 2.75 {
+                assert!(
+                    pt.z >= 3.99,
+                    "mud-destination shortcut cut early across 20x mud poly 1 at {pt:?} in {:?}",
+                    mud_goal_path.waypoints
+                );
+            }
+        }
+    }
+
+    // 13a. Candidate-budget non-starvation with 5 direct blockers in one polygon (4 pillars +
+    //      1 trailing baffle wall): tight corners of the first 4 must never starve the 5th.
+    let five_obs = [
+        ObstacleFootprint::from_pose(
+            p(-3.2, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        ),
+        ObstacleFootprint::from_pose(
+            p(-2.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        ),
+        ObstacleFootprint::from_pose(
+            p(-0.8, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        ),
+        ObstacleFootprint::from_pose(
+            p(0.4, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        ),
+        // 5th blocker (baffle wall blocking north/center at x = 1.8, leaving south gap).
+        ObstacleFootprint::from_pose(
+            p(1.8, 2.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.3, 1.0, 3.2),
+            true,
+        ),
+    ];
+    let five_path = find_path(
+        &split_floor,
+        p(-4.5, 0.0),
+        p(6.0, 3.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &five_obs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        five_path.status,
+        PathStatus::Complete,
+        "5th obstacle baffle must not be starved by tight corners of first 4 obstacles"
+    );
+    assert_path_clear_and_on_mesh(&split_floor, &five_path, &five_obs, 0.4);
+
+    // 13b. 12 distant irrelevant pillars inside a large polygon must NOT starve polygon vertices
+    //      or a nearby 13th chicane baffle (`poly_obstacle_leg` puts `poly_verts` ahead of
+    //      non-direct obstacles and sorts crowded `local_obs` by proximity to `[start, end]`).
+    let wide_room = NavMesh::from_polys(
+        vec![
+            p(-20.0, -20.0),
+            p(-20.0, 20.0),
+            p(10.0, 20.0),
+            p(10.0, -20.0),
+            p(20.0, 20.0),
+            p(20.0, -20.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+        ],
+    )
+    .unwrap();
+    let mut crowded_obs = Vec::new();
+    for k in 0..12 {
+        crowded_obs.push(ObstacleFootprint::from_pose(
+            p(-18.0 + (k as f32) * 2.0, 18.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        ));
+    }
+    // Two chicane baffles near z = -15 (pushed AFTER the 12 distant north pillars!).
+    crowded_obs.push(ObstacleFootprint::from_pose(
+        p(-6.0, -17.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 4.0),
+        true,
+    ));
+    crowded_obs.push(ObstacleFootprint::from_pose(
+        p(2.0, -11.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.4, 1.0, 4.0),
+        true,
+    ));
+    let crowded_path = find_path(
+        &wide_room,
+        p(-15.0, -16.0),
+        p(15.0, -12.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &crowded_obs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        crowded_path.status,
+        PathStatus::Complete,
+        "12 distant irrelevant pillars must not starve nearby chicane baffles or poly vertices"
+    );
+    assert_path_clear_and_on_mesh(&wide_room, &crowded_path, &crowded_obs, 0.4);
+
+    // 14. Mid-riser obstacle on a high stepped portal (`max_climb = 1.5`, decks at y=0.0 and y=1.4):
+    //     cuboid at y=0.7 (`hy=0.1 -> y_lo=0.1 > 0.0, y_hi=1.3 < 1.4`) overlaps NEITHER deck AABB.
+    //     A partial mid-riser obstacle must route around the open side of the step; a full-width
+    //     mid-riser beam must seal the entire step and return Unreachable!
+    let mut high_step_builder = NavMeshBuilder::new(NavBuildConfig {
+        cell_size: 0.5,
+        cell_height: 0.1,
+        agent_radius: 0.4,
+        agent_height: 1.8,
+        max_climb: 1.5,
+        max_slope_deg: 45.0,
+        max_cells: 16_384,
+    });
+    high_step_builder
+        .add_ground_plane(0.0, 10.0, 0.0, 10.0, 0.0)
+        .unwrap();
+    high_step_builder
+        .add_box(
+            Vec3::new(7.5, 0.7, 5.0),
+            Vec3::new(2.5, 0.7, 5.0),
+            Quat::IDENTITY,
+        )
+        .unwrap();
+    let high_step_mesh = high_step_builder.build().unwrap();
+    let mid_riser_post = ObstacleFootprint::from_pose(
+        Vec3::new(5.0, 0.7, 5.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 0.1, 0.5),
+        true,
+    );
+    let mid_riser_path = find_path(
+        &high_step_mesh,
+        Vec3::new(2.0, 0.0, 5.0),
+        Vec3::new(8.5, 1.4, 5.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[mid_riser_post],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mid_riser_path.status,
+        PathStatus::Complete,
+        "partial mid-riser obstacle must not falsely seal the entire stepped portal"
+    );
+    for ab in mid_riser_path.waypoints.windows(2) {
+        assert!(
+            mid_riser_post
+                .blocked_interval_on_segment(ab[0], ab[1], 0.4)
+                .is_none(),
+            "mid-riser stepped path segment {:?} -> {:?} penetrated mid-riser obstacle",
+            ab[0],
+            ab[1]
+        );
+    }
+    let mid_riser_beam = ObstacleFootprint::from_pose(
+        Vec3::new(5.0, 0.7, 5.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 0.1, 6.0),
+        true,
+    );
+    let sealed_riser = find_path(
+        &high_step_mesh,
+        Vec3::new(2.0, 0.0, 5.0),
+        Vec3::new(8.5, 1.4, 5.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[mid_riser_beam],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sealed_riser.status,
+        PathStatus::Unreachable,
+        "full-width mid-riser beam must seal stepped portal"
+    );
+
+    // 14b. Upper-deck obstacle on the 1.4 m high step (`y_lo=0.9 > 0.0`): stepped paths must NOT
+    //      use 3D funnel pulling that dips beneath `y_lo = 0.9` while penetrating the obstacle
+    //      when projected onto the upper deck's walkable surface (`y = 1.4`).
+    let high_upper_obs = ObstacleFootprint::from_pose(
+        Vec3::new(5.6, 1.5, 5.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 0.1, 1.5),
+        true,
+    );
+    let high_upper_path = find_path(
+        &high_step_mesh,
+        Vec3::new(2.0, 0.0, 5.0),
+        Vec3::new(8.5, 1.4, 5.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[high_upper_obs],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(high_upper_path.status, PathStatus::Complete);
+    for ab in high_upper_path.waypoints.windows(2) {
+        assert!(
+            high_upper_obs
+                .blocked_interval_on_segment(ab[0], ab[1], 0.4)
+                .is_none(),
+            "high-step 3D segment {:?} -> {:?} penetrated upper-deck obstacle",
+            ab[0],
+            ab[1]
+        );
+        let dx = ab[1].x - ab[0].x;
+        let dz = ab[1].z - ab[0].z;
+        if dx * dx + dz * dz > 1e-8 {
+            for s in 0..=24 {
+                let pt = ab[0].lerp(ab[1], s as f32 / 24.0);
+                let np = nearest_point(&high_step_mesh, pt, 2.0, u32::MAX)
+                    .unwrap()
+                    .expect("high-step path point must project onto navmesh");
+                assert!(
+                    high_upper_obs.push_out_xz(np.pos, 0.4).is_none(),
+                    "surface-snapped point {:?} along {:?} -> {:?} penetrated upper-deck obstacle",
+                    np.pos,
+                    ab[0],
+                    ab[1]
+                );
+            }
+        }
+    }
+
+    // 15. Narrow 0.015 m dual-box gap split-invariance (interior vs on-portal) AND non-unit scaled
+    //     Box axes world-clearance scaling. Diagonal start/goal forces `poly_obstacle_leg` detour
+    //     corners (not a straight-line pass down z = 0).
+    for x_wall in [0.0_f32, 3.0_f32] {
+        // Inflated hz = 3.0 + 0.4 = 3.4; centers at ±3.4075 leave a 0.015 m gap at z in [-0.0075, +0.0075]
+        // and extend past z = ±6.8 (sealing both outer edges of [-5, 5]).
+        let pair_open = [
+            ObstacleFootprint::from_pose(
+                p(x_wall, -3.4075),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 3.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(x_wall, 3.4075),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 3.0),
+                true,
+            ),
+        ];
+        let open_path = find_path(
+            &split_floor,
+            p(-4.0, -2.0),
+            p(6.0, 2.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &pair_open,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            open_path.status,
+            PathStatus::Complete,
+            "0.015 m dual-box gap at x={x_wall} must be passable (split-invariant)"
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &open_path, &pair_open, 0.4);
+
+        // Zero-clearance touching boxes at ±3.4 must remain Unreachable both interior and on-portal.
+        let pair_sealed = [
+            ObstacleFootprint::from_pose(
+                p(x_wall, -3.4),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 3.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(x_wall, 3.4),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 3.0),
+                true,
+            ),
+        ];
+        let sealed_path = find_path(
+            &split_floor,
+            p(-4.0, -2.0),
+            p(6.0, 2.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &pair_sealed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sealed_path.status,
+            PathStatus::Unreachable,
+            "zero-clearance dual-box pinch at x={x_wall} must return Unreachable"
+        );
+    }
+
+    // 15b. Non-unit scaled Box axes (`axis_x = (0.25, 0, 0)`, `axis_z = (0, 0, 0.25)`):
+    //      local `hz + r = 0.75 + 0.4 = 1.15` => world half-span = `1.15 / 0.25 = 4.6 m`.
+    //      Test both a 0.05 m gap (`±4.625`, where unscaled `+0.02` would inflate to `+0.08 m`
+    //      and overshoot!) and a 0.015 m gap (`±4.6075`, exercising the narrow-gap fallback).
+    for half_gap in [0.025_f32, 0.0075_f32] {
+        let mut scaled_south = ObstacleFootprint::from_pose(
+            p(0.0, -(4.6 + half_gap)),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.1, 1.0, 0.75),
+            true,
+        );
+        scaled_south.axis_x = Vec3::new(0.25, 0.0, 0.0);
+        scaled_south.axis_z = Vec3::new(0.0, 0.0, 0.25);
+        let mut scaled_north = scaled_south;
+        scaled_north.center = p(0.0, 4.6 + half_gap);
+        let scaled_pair = [scaled_south, scaled_north];
+        let scaled_gap_path = find_path(
+            &split_floor,
+            p(-4.0, -2.0),
+            p(6.0, 2.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &scaled_pair,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            scaled_gap_path.status,
+            PathStatus::Complete,
+            "world gap={} m between scaled non-unit Box obstacles must remain passable",
+            2.0 * half_gap
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &scaled_gap_path, &scaled_pair, 0.4);
+    }
+
+    // 15c. Diagonal two-cylinder 0.015 m narrow gap with side walls (split-invariant interior vs
+    //      on-portal) via throat-aligned cylinder-pair waypoints in narrow-gap fallback.
+    for x_wall in [0.0_f32, 3.0_f32] {
+        let cyl_gap_obs = [
+            ObstacleFootprint::from_pose(
+                p(x_wall, -1.4075),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0, 1.0, 1.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(x_wall, 1.4075),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0, 1.0, 1.0),
+                true,
+            ),
+            // Side walls sealing outside z in [-1.4075, +1.4075].
+            ObstacleFootprint::from_pose(
+                p(x_wall, -4.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 2.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(x_wall, 4.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 2.5),
+                true,
+            ),
+        ];
+        let cyl_gap_path = find_path(
+            &split_floor,
+            p(-4.0, -2.0),
+            p(6.0, 2.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &cyl_gap_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cyl_gap_path.status,
+            PathStatus::Complete,
+            "0.015 m diagonal two-cylinder gap at x={x_wall} must be passable"
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &cyl_gap_path, &cyl_gap_obs, 0.4);
+
+        // Exact dyadic zero-clearance pinch (`gap == 0.0`: `agent_radius = 0.5`, `r = 1.0`,
+        // centers at `z = ±1.5`) AND sub-mm `0.0005 m` diagonal two-cylinder pinch (`z = ±1.50025`)
+        // must BOTH return `Unreachable` at both `x_wall = 0.0` (interior) and `x_wall = 3.0`
+        // (on-portal: dropped by `portal_clear_gaps_into`'s `max(1e-3 m, 1e-6 * portal_len)` floor;
+        // interior: below `cyl_pairs`' `1e-3 m` minimum throat floor).
+        for half_pinch in [0.0_f32, 0.00025_f32] {
+            let pinch_obs = [
+                ObstacleFootprint::from_pose(
+                    p(x_wall, -(1.5 + half_pinch)),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(1.0, 1.0, 1.0),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    p(x_wall, 1.5 + half_pinch),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(1.0, 1.0, 1.0),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    p(x_wall, -4.0),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 1.0, 2.0),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    p(x_wall, 4.0),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 1.0, 2.0),
+                    true,
+                ),
+            ];
+            let pinch_path = find_path(
+                &split_floor,
+                p(-4.0, -2.0),
+                p(6.0, 2.0),
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &pinch_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                pinch_path.status,
+                PathStatus::Unreachable,
+                "diagonal two-cylinder pinch gap={} m at x={x_wall} must remain Unreachable",
+                2.0 * half_pinch
+            );
+        }
+
+        // Documented portal-vs-interior sub-mm (`0.0005 m`) contract for two axis-aligned boxes
+        // (`agent_radius = 0.5`, `hz = 3.0`, inflated `hz = 3.5`, centers at `z = ±(3.5 + half_gap)`):
+        // - Zero-clearance (`half_gap == 0.0`): `Unreachable` both interior and on-portal.
+        // - `0.0005 m` (`half_gap == 0.00025`): `Unreachable` on-portal (`< 1e-3 m` portal floor),
+        //   while strictly inside `poly 0` (`x = 0.0`) the `2.5e-4 m` fallback corners cleanly
+        //   resolve the open-interior corridor without obstacle penetration.
+        for half_gap in [0.0_f32, 0.00025_f32] {
+            let box_pinch = [
+                ObstacleFootprint::from_pose(
+                    p(x_wall, -(3.5 + half_gap)),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 1.0, 3.0),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    p(x_wall, 3.5 + half_gap),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 1.0, 3.0),
+                    true,
+                ),
+            ];
+            let box_pinch_path = find_path(
+                &split_floor,
+                p(-4.0, -2.0),
+                p(6.0, 2.0),
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &box_pinch,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let expect_complete = x_wall == 0.0 && half_gap > 0.0;
+            if expect_complete {
+                assert_eq!(
+                    box_pinch_path.status,
+                    PathStatus::Complete,
+                    "interior 0.0005 m two-box corridor at x={x_wall} must remain passable via 2.5e-4 m fallback corners"
+                );
+                assert_path_clear_and_on_mesh(&split_floor, &box_pinch_path, &box_pinch, 0.5);
+            } else {
+                assert_eq!(
+                    box_pinch_path.status,
+                    PathStatus::Unreachable,
+                    "two-box pinch gap={} m at x={x_wall} must remain Unreachable",
+                    2.0 * half_gap
+                );
+            }
+        }
+    }
+
+    // Direct open-interior `0.0005 m` two-cylinder chord strictly inside `poly 0` (`x = 0.0`)
+    // preserves `#263`'s open-interior contract (straight through `z = 0.0` is strictly clear).
+    {
+        let aligned_submm = [
+            ObstacleFootprint::from_pose(
+                p(0.0, -1.50025),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0, 1.0, 1.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(0.0, 1.50025),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0, 1.0, 1.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(0.0, -4.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 2.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                p(0.0, 4.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 2.0),
+                true,
+            ),
+        ];
+        let aligned_path = find_path(
+            &split_floor,
+            p(-4.0, 0.0),
+            p(6.0, 0.0),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &aligned_submm,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            aligned_path.status,
+            PathStatus::Complete,
+            "aligned direct open-interior 0.0005 m two-cylinder chord inside poly 0 must stay passable"
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &aligned_path, &aligned_submm, 0.5);
+    }
+
+    // 15d. Non-vacuous narrow-gap starvation regression: a `3 x 6` grid of 18 tightly packed
+    //      cylinders (`gap = 0.02 m` horizontally and vertically; all 18 cylinders entering
+    //      `MAX_THROAT_CYLINDERS = 64` form 27 close pairs -> 81 throat points, exceeding
+    //      `MAX_DETOUR_CANDIDATES = 48` without `throat_cap = 24`) must NOT starve a sealed
+    //      wall's sole `0.015 m` box exit (`z in [1.9925, 2.0075]`).
+    {
+        let mut packed = Vec::new();
+        // With `agent_radius = 0.05`:
+        // - South box: center `(0.0, -1.5575)`, `hz = 3.5` -> inflated `z in [-5.1075, 1.9925]`
+        //   (completely seals `z = -5.0` and directly blocks `[(-4, -1), (3, 0)]`).
+        // - North box: center `(0.0, 5.0575)`, `hz = 3.0` -> inflated `z in [2.0075, 8.1075]`
+        //   (completely seals `z = +5.0`, leaving ZERO bypass outside `z in (1.9925, 2.0075)`).
+        packed.push(ObstacleFootprint::from_pose(
+            p(0.0, -1.5575),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.0, 3.5),
+            true,
+        ));
+        packed.push(ObstacleFootprint::from_pose(
+            p(0.0, 5.0575),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.0, 3.0),
+            true,
+        ));
+        // 3 x 6 grid of tightly packed cylinders (`r_obs = 0.05`, `ra = 0.10`, pitch `0.22 m` =>
+        // `0.02 m` gap in both X and Z) parked closer to `[(-4, -1), (3, 0)]` than the north box.
+        for row in 0..3 {
+            for col in 0..6 {
+                packed.push(ObstacleFootprint::from_pose(
+                    p(-4.0 + (col as f32) * 0.22, 2.6 + (row as f32) * 0.22),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.05, 1.0, 0.05),
+                    true,
+                ));
+            }
+        }
+        let packed_path = find_path(
+            &split_floor,
+            p(-4.0, -1.0),
+            p(6.0, 0.5),
+            &PathQuery {
+                agent_radius: 0.05,
+                obstacles: &packed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            packed_path.status,
+            PathStatus::Complete,
+            "18 tightly packed cylinders must not starve 0.015 m box exit corners in narrow fallback"
+        );
+        assert_path_clear_and_on_mesh(&split_floor, &packed_path, &packed, 0.05);
+        // Verify the returned path genuinely threads the `0.015 m` box exit across `x = 0.0`.
+        let threaded_box_gap = packed_path.waypoints.windows(2).any(|ab| {
+            let x0 = ab[0].x;
+            let x1 = ab[1].x;
+            if (x0 <= 0.0 && x1 >= 0.0 && x1 > x0) || (x1 <= 0.0 && x0 >= 0.0 && x0 > x1) {
+                let t = (0.0 - x0) / (x1 - x0);
+                let z_cross = ab[0].z + (ab[1].z - ab[0].z) * t;
+                (1.9925..=2.0075).contains(&z_cross)
+            } else {
+                false
+            }
+        });
+        assert!(
+            threaded_box_gap,
+            "expected path {:?} to thread the sole 0.015 m box exit at x=0, z in [1.9925, 2.0075]",
+            packed_path.waypoints
+        );
+    }
+
+    // 16. Large 1000 m portal with a 0.05 m clear gap (`gap_t = 5e-5 < 1e-4`, `> 1e-6`):
+    //     must remain passable rather than being dropped by an oversized `min_gap_t` floor.
+    let huge_portal_mesh = NavMesh::from_polys(
+        vec![
+            p(-10.0, -500.0),
+            p(-10.0, 500.0),
+            p(0.0, 500.0),
+            p(0.0, -500.0),
+            p(10.0, 500.0),
+            p(10.0, -500.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+        ],
+    )
+    .unwrap();
+    // Inflated hz = 250.0 + 0.4 = 250.4; centers at ±250.425 leave a 0.05 m gap at z in [-0.025, 0.025]
+    // and extend to ±500.825 (beyond ±500).
+    let huge_walls = [
+        ObstacleFootprint::from_pose(
+            p(0.0, -250.425),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.0, 250.0),
+            true,
+        ),
+        ObstacleFootprint::from_pose(
+            p(0.0, 250.425),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.0, 250.0),
+            true,
+        ),
+    ];
+    let huge_gap_path = find_path(
+        &huge_portal_mesh,
+        p(-5.0, -10.0),
+        p(5.0, -10.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &huge_walls,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        huge_gap_path.status,
+        PathStatus::Complete,
+        "0.05 m clear gap on a 1000 m portal must remain passable"
+    );
+    assert_path_clear_and_on_mesh(&huge_portal_mesh, &huge_gap_path, &huge_walls, 0.4);
+}

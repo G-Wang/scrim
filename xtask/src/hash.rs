@@ -10909,8 +10909,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            // Updated for #263 exact polygon surface snap (`closest_point_on_poly` / `closest_point_on_triangle_3d` + `orient2d_sign`) and binary64 expansion obstacle queries (`push_out_xz` / `blocked_interval_on_segment`).
-            Some(&0x6c8a_2626_9d79_fe02)
+            // Updated for #265 multi-polygon intra-polygon obstacle routing & portal-keyed A* (Part 3 active rotated cuboid obstacle in multi-poly courtyard; dev == release bit-identical).
+            Some(&0x8671_3f1f_3abb_388a)
         );
         assert_eq!(
             report
@@ -11072,7 +11072,7 @@ mod tests {
             report.cases.get("m8::core_plugin_order_edge_hash"),
             Some(&0xe5f1_4857_5fe8_a820)
         );
-        assert_eq!(report.aggregate_hash, 0xda2f_c9b2_6243_b090);
+        assert_eq!(report.aggregate_hash, 0x1516_cdbe_64b8_648a);
     }
 
     #[test]

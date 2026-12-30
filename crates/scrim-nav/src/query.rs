@@ -3,14 +3,17 @@
 //! deterministic A* corridor search, and exact funnel string-pulling.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use scrim_core::Error;
 use scrim_math::dmath;
 use scrim_math::glam::{Quat, Vec3};
 use scrim_math::spatial::quat_rotate_vec3;
 
-use crate::mesh::{NavMesh, NavPoint, tri_area_xz, try_normalize_xz, vec3_len, vec3_len_sq};
+use crate::mesh::{
+    MAX_POLY_VERTS, NavMesh, NavPoint, NavPoly, tri_area_xz, try_normalize_xz, vec3_len,
+    vec3_len_sq,
+};
 use crate::nav_err;
 use crate::types::{MAX_NAV_COORD, ObstacleShape, vec3_in_range};
 
@@ -1315,6 +1318,47 @@ fn orient2d_sign_exact(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> i8 {
     cross.sign()
 }
 
+/// Signed 2× triangle area `(q.z - p.z) * (c.x - p.x) - (q.x - p.x) * (c.z - p.z)` computed via
+/// a sound `f64` adaptive filter (`|det| > 1e-7 * det_sum + f64::MIN_POSITIVE`, guaranteeing
+/// `>= 27` bits of relative precision — exceeding `f32`'s 24-bit significand) with an exact
+/// Shewchuk `Exp` fallback on cancelling or extreme-dynamic-range inputs (zero FMA, zero `unsafe`).
+///
+/// Precondition: callers pass finite `f32`-derived coordinates so `q - p` and `c - p` stay finite.
+#[inline]
+pub(crate) fn tri_area_xz_exact_f64(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> f64 {
+    let lhs = (q[1] - p[1]) * (c[0] - p[0]);
+    let rhs = (q[0] - p[0]) * (c[1] - p[1]);
+    let det = lhs - rhs;
+    let det_sum = lhs.abs() + rhs.abs();
+    if det_sum.is_finite() && det.abs() > 1e-7 * det_sum + f64::MIN_POSITIVE {
+        return det;
+    }
+    tri_area_xz_exact_exp(p, q, c)
+}
+
+#[cold]
+#[inline(never)]
+fn tri_area_xz_exact_exp(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> f64 {
+    let vx = Exp::from_two_sum(q[0], -p[0]);
+    let vz = Exp::from_two_sum(q[1], -p[1]);
+    let dx = Exp::from_two_sum(c[0], -p[0]);
+    let dz = Exp::from_two_sum(c[1], -p[1]);
+    let Some((vx_n, vz_n, shift_v)) = Exp::normalize_pair(&vx, &vz) else {
+        return 0.0;
+    };
+    let Some((dx_n, dz_n, shift_d)) = Exp::normalize_pair(&dx, &dz) else {
+        return 0.0;
+    };
+    let mut cross = Exp::zero();
+    cross.add_mul(&vz_n, &dx_n, 1.0);
+    cross.add_mul(&vx_n, &dz_n, -1.0);
+    cross.compress();
+    if cross.is_zero() {
+        return 0.0;
+    }
+    scale_by_pow2(cross.approx(), shift_v + shift_d)
+}
+
 /// Compares exact `dx^2 + dz^2` against `r^2` (requiring `r > 0`).
 /// Returns `Some((neg_margin_scaled, shift_r))` iff `dx^2 + dz^2 < r^2` strictly, where
 /// `(dx^2 + dz^2 - r^2) == neg_margin_scaled * 2^(2 * shift_r)` with `neg_margin_scaled < 0.0`
@@ -1698,49 +1742,396 @@ fn exact_exp_open_aabb_interval(
     }
 }
 
-/// Sweeps the exact union of blocked parameter intervals across ALL path-blocking obstacles
-/// along portal `[left, right]` and returns the widest uncovered passable sub-portal
-/// `(sub_left, sub_right, pass_mid)`, or `None` if the combined obstacles completely seal it.
-pub(crate) fn portal_clear_subsegment(
+/// Maximum distinct passable sub-portal gaps tracked per shared polygon edge in obstacle-aware A*.
+const MAX_PORTAL_GAPS: usize = 8;
+
+/// Conservative `f64` AABB broadphase entry for one active, valid path-blocking obstacle.
+///
+/// Computed solely from exact geometric fields (`center`, `half_extents`, `axis_x`, `axis_z`,
+/// `min_y`, `max_y`, and `agent_radius`) — never trusts `bound_radius_xz` or assumes unit/orthogonal
+/// axes (`xz_bounds == None` disables XZ culling for degenerate/singular mutated box axes).
+#[derive(Clone, Copy, Debug)]
+struct ActiveObstacle {
+    idx: usize,
+    y_lo: f64,
+    y_hi: f64,
+    /// `[min_x, max_x, min_z, max_z]`, or `None` when conservative XZ bounds are unbounded.
+    xz_bounds: Option<[f64; 4]>,
+}
+
+impl ActiveObstacle {
+    #[inline]
+    fn overlaps_aabb(&self, aabb_min: Vec3, aabb_max: Vec3) -> bool {
+        if (aabb_max.y as f64) < self.y_lo || (aabb_min.y as f64) > self.y_hi {
+            return false;
+        }
+        if let Some([ox0, ox1, oz0, oz1]) = self.xz_bounds
+            && ((aabb_max.x as f64) < ox0
+                || (aabb_min.x as f64) > ox1
+                || (aabb_max.z as f64) < oz0
+                || (aabb_min.z as f64) > oz1)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn overlaps_segment_aabb(&self, a: Vec3, b: Vec3) -> bool {
+        let ay = a.y as f64;
+        let by = b.y as f64;
+        if dmath::max_f64(ay, by) < self.y_lo || dmath::min_f64(ay, by) > self.y_hi {
+            return false;
+        }
+        if let Some([ox0, ox1, oz0, oz1]) = self.xz_bounds {
+            let ax = a.x as f64;
+            let bx = b.x as f64;
+            if dmath::max_f64(ax, bx) < ox0 || dmath::min_f64(ax, bx) > ox1 {
+                return false;
+            }
+            let az = a.z as f64;
+            let bz = b.z as f64;
+            if dmath::max_f64(az, bz) < oz0 || dmath::min_f64(az, bz) > oz1 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Collects valid path-blocking obstacles whose conservative inflated bounds overlap the mesh AABB.
+fn build_active_obstacles(
     obstacles: &[ObstacleFootprint],
-    left: Vec3,
-    right: Vec3,
     agent_radius: f32,
-) -> Option<(Vec3, Vec3, Vec3)> {
-    let mut blocked: Vec<(f32, f32)> = Vec::new();
-    for obs in obstacles {
+    mesh_min: Vec3,
+    mesh_max: Vec3,
+) -> Vec<ActiveObstacle> {
+    let r = dmath::max_f64(agent_radius as f64, 0.0);
+    let mut out = Vec::new();
+    for (idx, obs) in obstacles.iter().enumerate() {
+        if !obs.blocks_path || !obs.is_finite_footprint() {
+            continue;
+        }
+        let Some((y_lo_raw, y_hi_raw)) = obs.vertical_band_f64(0.5) else {
+            continue;
+        };
+        let cx = obs.center.x as f64;
+        let cz = obs.center.z as f64;
+        let xz_pad = dmath::max_f64(1e-3, dmath::max_f64(cx.abs(), cz.abs()) * 1e-6);
+        let y_pad = dmath::max_f64(1e-3, dmath::max_f64(y_lo_raw.abs(), y_hi_raw.abs()) * 1e-6);
+        let xz_bounds = match obs.kind {
+            ObstacleShape::Cylinder => {
+                let hr = obs.half_extents.x as f64;
+                if hr < 0.0 || (hr == 0.0 && r == 0.0) {
+                    continue;
+                }
+                let ext = (hr + r) * (1.0 + 1e-6) + xz_pad;
+                if ext.is_finite() {
+                    let min_x = cx - ext;
+                    let max_x = cx + ext;
+                    let min_z = cz - ext;
+                    let max_z = cz + ext;
+                    if min_x.is_finite()
+                        && max_x.is_finite()
+                        && min_z.is_finite()
+                        && max_z.is_finite()
+                    {
+                        Some([min_x, max_x, min_z, max_z])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            ObstacleShape::Box => {
+                let hx = obs.half_extents.x as f64;
+                let hz = obs.half_extents.z as f64;
+                if hx < 0.0 || hz < 0.0 || (r == 0.0 && (hx == 0.0 || hz == 0.0)) {
+                    continue;
+                }
+                let hx_r = hx + r;
+                let hz_r = hz + r;
+                let ux = obs.axis_x.x as f64;
+                let uz = obs.axis_x.z as f64;
+                let wx = obs.axis_z.x as f64;
+                let wz = obs.axis_z.z as f64;
+                // Invert `M = [[ux, uz], [wx, wz]]`: `|lx| <= hx + r, |lz| <= hz + r` implies
+                // `|dx| <= (|wz|*hx_r + |uz|*hz_r) / |det|`, `|dz| <= (|wx|*hx_r + |ux|*hz_r) / |det|`.
+                // When `M` is singular/near-singular or suffers catastrophic cancellation, fall back
+                // to `None` (no XZ cull), and divide by a sound lower bound on `|det|`.
+                let det_abs = (ux * wz - uz * wx).abs();
+                let det_mag = (ux * wz).abs() + (uz * wx).abs();
+                let det_err = 1e-12 * det_mag;
+                if det_abs > 1e-6 && det_abs > det_err && det_abs.is_finite() {
+                    let inv_det = 1.0 / (det_abs - det_err);
+                    let ext_x =
+                        (wz.abs() * hx_r + uz.abs() * hz_r) * inv_det * (1.0 + 1e-6) + xz_pad;
+                    let ext_z =
+                        (wx.abs() * hx_r + ux.abs() * hz_r) * inv_det * (1.0 + 1e-6) + xz_pad;
+                    let min_x = cx - ext_x;
+                    let max_x = cx + ext_x;
+                    let min_z = cz - ext_z;
+                    let max_z = cz + ext_z;
+                    if min_x.is_finite()
+                        && max_x.is_finite()
+                        && min_z.is_finite()
+                        && max_z.is_finite()
+                    {
+                        Some([min_x, max_x, min_z, max_z])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let entry = ActiveObstacle {
+            idx,
+            y_lo: y_lo_raw - y_pad,
+            y_hi: y_hi_raw + y_pad,
+            xz_bounds,
+        };
+        if entry.overlaps_aabb(mesh_min, mesh_max) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Returns `(t0, t1, closed_lo, closed_hi)` for the sub-interval `⊆ [0.0, 1.0]` where linear
+/// function `f(t) = y0 + t*(y1 - y0)` satisfies `f(t) > bound` (`gt == true`) or `f(t) < bound`
+/// (`gt == false`). Strict crossings are open (`false`); endpoints `0.0`/`1.0` where the strict
+/// inequality already holds are closed (`true`).
+#[inline]
+fn linear_strict_halfspace_t(
+    y0: f64,
+    y1: f64,
+    bound: f64,
+    gt: bool,
+) -> Option<(f64, f64, bool, bool)> {
+    let d0 = if gt { y0 - bound } else { bound - y0 };
+    let d1 = if gt { y1 - bound } else { bound - y1 };
+    if d0 > 0.0 && d1 > 0.0 {
+        Some((0.0, 1.0, true, true))
+    } else if d0 <= 0.0 && d1 <= 0.0 {
+        None
+    } else {
+        let denom = if gt { y0 - y1 } else { y1 - y0 };
+        let t = dmath::clamp_f64(d0 / denom, 0.0, 1.0);
+        if d0 > 0.0 {
+            Some((0.0, t, true, false))
+        } else {
+            Some((t, 1.0, false, true))
+        }
+    }
+}
+
+/// Exact closed parameter sub-intervals `⊆ [0.0, 1.0]` (at most 2 disjoint intervals) where the
+/// vertical riser connecting `y_cur(t) = y_cl + t*(y_cr - y_cl)` to `y_nb(t) = y_nl + t*(y_nr - y_nl)`
+/// overlaps `[y_lo, y_hi]` (`y_lo <= y_hi`).
+///
+/// Handles flat, parallel-sloped, crossed-slope (interior split into `[0, e0]` and `[e1, 1]`),
+/// and exact single-point touching (`ty0 == ty1`) stepped portals.
+fn riser_y_overlap_t(
+    y_cl: f64,
+    y_cr: f64,
+    y_nl: f64,
+    y_nr: f64,
+    y_lo: f64,
+    y_hi: f64,
+) -> ([(f64, f64); 2], usize) {
+    type HalfIv = (f64, f64, bool, bool);
+    let intersect = |a: Option<HalfIv>, b: Option<HalfIv>| -> Option<HalfIv> {
+        let (a0, a1, al, ar) = a?;
+        let (b0, b1, bl, br) = b?;
+        let (lo, cl) = if a0 > b0 {
+            (a0, al)
+        } else if b0 > a0 {
+            (b0, bl)
+        } else {
+            (a0, al && bl)
+        };
+        let (hi, cr) = if a1 < b1 {
+            (a1, ar)
+        } else if b1 < a1 {
+            (b1, br)
+        } else {
+            (a1, ar && br)
+        };
+        (lo < hi || (lo == hi && cl && cr)).then_some((lo, hi, cl, cr))
+    };
+    let mut ivs = [(0.0_f64, 1.0_f64), (0.0_f64, 0.0_f64)];
+    let mut count = 1usize;
+    for (e0, e1, ec0, ec1) in [
+        intersect(
+            linear_strict_halfspace_t(y_cl, y_cr, y_hi, true),
+            linear_strict_halfspace_t(y_nl, y_nr, y_hi, true),
+        ),
+        intersect(
+            linear_strict_halfspace_t(y_cl, y_cr, y_lo, false),
+            linear_strict_halfspace_t(y_nl, y_nr, y_lo, false),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut next = [(0.0_f64, 0.0_f64); 2];
+        let mut next_count = 0usize;
+        for &(lo, hi) in &ivs[..count] {
+            let disjoint = e1 < lo || (e1 == lo && !ec1) || e0 > hi || (e0 == hi && !ec0);
+            if disjoint {
+                if next_count < 2 {
+                    next[next_count] = (lo, hi);
+                    next_count += 1;
+                }
+                continue;
+            }
+            if (e0 > lo || (e0 == lo && !ec0)) && next_count < 2 {
+                next[next_count] = (lo, dmath::min_f64(hi, e0));
+                next_count += 1;
+            }
+            if (e1 < hi || (e1 == hi && !ec1)) && next_count < 2 {
+                next[next_count] = (dmath::max_f64(lo, e1), hi);
+                next_count += 1;
+            }
+        }
+        ivs = next;
+        count = next_count;
+        if count == 0 {
+            break;
+        }
+    }
+    (ivs, count)
+}
+
+/// Sweeps the exact union of blocked parameter intervals across `cur_obs` along portal
+/// `[left, right]` (plus optional `stepped_riser` obstacles covering the full vertical riser
+/// between `cur_poly` and `nb_poly` on stepped multi-level portals) and writes up to
+/// [`MAX_PORTAL_GAPS`] uncovered passable sub-portals `(sub_left, sub_right, pass_mid)`
+/// into `out_gaps`, sorted by `(width DESC, g0 ASC)`.
+fn portal_clear_gaps_into(
+    obstacles: &[ObstacleFootprint],
+    cur_obs: &[usize],
+    stepped_riser: Option<(&[usize], f32, f32)>,
+    portal: (Vec3, Vec3),
+    agent_radius: f32,
+    blocked_buf: &mut Vec<(f32, f32)>,
+    out_gaps: &mut Vec<(Vec3, Vec3, Vec3)>,
+) {
+    let (left, right) = portal;
+    out_gaps.clear();
+    if cur_obs.is_empty() && stepped_riser.as_ref().is_none_or(|(r, _, _)| r.is_empty()) {
+        out_gaps.push((left, right, (left + right) * 0.5));
+        return;
+    }
+    blocked_buf.clear();
+    for &oi in cur_obs {
+        let obs = &obstacles[oi];
         if !obs.blocks_path {
             continue;
         }
         if let Some((t0, t1)) = obs.blocked_interval_on_segment(left, right, agent_radius) {
-            blocked.push((t0, t1));
+            blocked_buf.push((t0, t1));
         }
     }
-    if blocked.is_empty() {
-        return Some((left, right, (left + right) * 0.5));
+    if let Some((riser_obs, nb_y_l, nb_y_r)) = stepped_riser {
+        let y_cl = left.y as f64;
+        let y_cr = right.y as f64;
+        let y_nl = nb_y_l as f64;
+        let y_nr = nb_y_r as f64;
+        for &oi in riser_obs {
+            let obs = &obstacles[oi];
+            if !obs.blocks_path {
+                continue;
+            }
+            let Some((y_lo, y_hi)) = obs.vertical_band_f64(0.5) else {
+                continue;
+            };
+            let (y_ivs, y_iv_count) = riser_y_overlap_t(y_cl, y_cr, y_nl, y_nr, y_lo, y_hi);
+            if y_iv_count == 0 {
+                continue;
+            }
+            // Clamping the f64 midpoint to `[obs.min_y, obs.max_y]` guarantees `y_probe` lies
+            // within `[obs.min_y, obs.max_y] ⊆ [y_lo, y_hi]` for every finite `min_y <= max_y`.
+            let y_probe = dmath::clamp(
+                (0.5 * (obs.min_y as f64 + obs.max_y as f64)) as f32,
+                obs.min_y,
+                obs.max_y,
+            );
+            let p_a = Vec3::new(left.x, y_probe, left.z);
+            let p_b = Vec3::new(right.x, y_probe, right.z);
+            if let Some((t0, t1)) = obs.blocked_interval_on_segment(p_a, p_b, agent_radius) {
+                for &(ty0, ty1) in &y_ivs[..y_iv_count] {
+                    let c0 = dmath::max_f64(t0 as f64, ty0);
+                    let c1 = dmath::min_f64(t1 as f64, ty1);
+                    if c0 < c1
+                        || (ty0 == ty1
+                            && ((ty0 > t0 as f64 && ty0 < t1 as f64)
+                                || (ty0 == 0.0 && t0 == 0.0)
+                                || (ty0 == 1.0 && t1 == 1.0)))
+                    {
+                        blocked_buf.push(round_interval_outward_f32(c0, c1));
+                    }
+                }
+            }
+        }
+    }
+    if blocked_buf.is_empty() {
+        out_gaps.push((left, right, (left + right) * 0.5));
+        return;
     }
 
-    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    blocked_buf.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    // Find the widest uncovered gap `[g0, g1] ⊆ [0.0, 1.0]` (deterministic tie-break: smaller g0).
+    let portal_len = dist_sq_xz(left, right).sqrt();
+    let min_gap_t = if portal_len > 1e-3 {
+        dmath::max(1e-6, 1e-3 / portal_len)
+    } else {
+        2.0
+    };
+
     let mut cursor = 0.0_f32;
-    let mut best_gap: Option<(f32, f32)> = None;
-    let mut consider = |g0: f32, g1: f32| {
-        let w = g1 - g0;
-        if w > 0.0 {
-            let replace = match best_gap {
-                None => true,
-                Some((b0, b1)) => w > (b1 - b0),
-            };
-            if replace {
-                best_gap = Some((g0, g1));
+    let mut raw_gaps: [(f32, f32); MAX_PORTAL_GAPS] = [(0.0, 0.0); MAX_PORTAL_GAPS];
+    let mut gap_count = 0usize;
+    let mut push_gap = |g0: f32, g1: f32| {
+        if g1 - g0 < min_gap_t {
+            return;
+        }
+        let mut slot = gap_count;
+        if slot == MAX_PORTAL_GAPS {
+            // Keep top `MAX_PORTAL_GAPS` by `(width DESC, g0 ASC)`.
+            let w_new = g1 - g0;
+            let (last0, last1) = raw_gaps[MAX_PORTAL_GAPS - 1];
+            let w_last = last1 - last0;
+            if w_new < w_last || (w_new == w_last && g0 >= last0) {
+                return;
+            }
+            slot = MAX_PORTAL_GAPS - 1;
+        } else {
+            gap_count += 1;
+        }
+        raw_gaps[slot] = (g0, g1);
+        // Insertion-sort descending by width, ascending by `g0`.
+        let mut k = slot;
+        while k > 0 {
+            let (a0, a1) = raw_gaps[k - 1];
+            let (b0, b1) = raw_gaps[k];
+            let wa = a1 - a0;
+            let wb = b1 - b0;
+            if wb > wa || (wb == wa && b0 < a0) {
+                raw_gaps.swap(k - 1, k);
+                k -= 1;
+            } else {
+                break;
             }
         }
     };
 
-    for (t0, t1) in blocked {
+    for &(t0, t1) in blocked_buf.iter() {
         if t0 > cursor {
-            consider(cursor, t0);
+            push_gap(cursor, t0);
         }
         if t1 > cursor {
             cursor = t1;
@@ -1750,38 +2141,59 @@ pub(crate) fn portal_clear_subsegment(
         }
     }
     if cursor < 1.0 {
-        consider(cursor, 1.0);
-    }
-
-    let (g0, g1) = best_gap?;
-    let portal_len = dist_sq_xz(left, right).sqrt();
-    let min_gap_t = if portal_len > 1e-4 {
-        dmath::max(1e-4, 1e-3 / portal_len)
-    } else {
-        1e-4
-    };
-    if g1 - g0 < min_gap_t {
-        return None;
+        push_gap(cursor, 1.0);
     }
 
     let edge = right - left;
-    let sub_left = left + edge * g0;
-    let sub_right = left + edge * g1;
-    let pass_mid = left + edge * (0.5 * (g0 + g1));
-    Some((sub_left, sub_right, pass_mid))
+    for &(g0, g1) in &raw_gaps[..gap_count] {
+        let sub_left = left + edge * g0;
+        let sub_right = left + edge * g1;
+        let pass_mid = left + edge * (0.5 * (g0 + g1));
+        out_gaps.push((sub_left, sub_right, pass_mid));
+    }
 }
 
-/// Returns `true` if segment `[a, b]` intersects any active path-blocking obstacle
-/// inflated by `agent_radius`.
-fn segment_blocked_by_obstacles(
+#[inline]
+fn point_blocked_by_obs_indices(
+    obstacles: &[ObstacleFootprint],
+    obs_indices: &[usize],
+    point: Vec3,
+    agent_radius: f32,
+) -> bool {
+    obs_indices.iter().any(|&oi| {
+        let obs = &obstacles[oi];
+        obs.blocks_path && obs.push_out_xz(point, agent_radius).is_some()
+    })
+}
+
+#[inline]
+fn segment_blocked_by_obs_indices(
+    obstacles: &[ObstacleFootprint],
+    obs_indices: &[usize],
+    a: Vec3,
+    b: Vec3,
+    agent_radius: f32,
+) -> bool {
+    obs_indices.iter().any(|&oi| {
+        let obs = &obstacles[oi];
+        obs.blocks_path
+            && obs
+                .blocked_interval_on_segment(a, b, agent_radius)
+                .is_some()
+    })
+}
+
+#[inline]
+fn segment_blocked_by_active_obs(
+    active_obs: &[ActiveObstacle],
     obstacles: &[ObstacleFootprint],
     a: Vec3,
     b: Vec3,
     agent_radius: f32,
 ) -> bool {
-    obstacles.iter().any(|obs| {
-        obs.blocks_path
-            && obs
+    active_obs.iter().any(|ao| {
+        ao.overlaps_segment_aabb(a, b)
+            && obstacles[ao.idx]
                 .blocked_interval_on_segment(a, b, agent_radius)
                 .is_some()
     })
@@ -1805,7 +2217,9 @@ pub struct NavRaycastHit {
 /// Outcome status of [`find_path`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathStatus {
-    /// Full optimal path found from `start` to `goal`.
+    /// Full obstacle-free walkable path found from `start` to `goal` (optimal on obstacle-free
+    /// meshes when `max_expansions` is not reached; dynamic-obstacle queries may use bounded
+    /// portal-gap sampling, clean-polygon collapses, and greedy shortcutting).
     Complete,
     /// A* reached its expansion cap; `waypoints` leads to the closest reached frontier polygon.
     Partial,
@@ -2243,120 +2657,1077 @@ impl PartialOrd for OpenNode {
     }
 }
 
-/// Attempts a deterministic 1- or 2-corner detour strictly inside `poly` when a
-/// same-polygon segment `[start, goal]` is obstructed by one or more dynamic obstacles.
-fn same_poly_obstacle_detour(
+/// Maximum interior detour candidate points considered per intra-polygon obstacle leg.
+const MAX_DETOUR_CANDIDATES: usize = 48;
+/// Maximum graph nodes (`start + MAX_DETOUR_CANDIDATES + end`) in `poly_obstacle_leg`.
+const MAX_LEG_NODES: usize = MAX_DETOUR_CANDIDATES + 2;
+
+/// Maximum lookahead window during bounded greedy shortcutting of a safe polyline.
+const SHORTCUT_WINDOW: usize = 16;
+
+/// Special `entry_edge` tag for the start state in portal-keyed obstacle-aware A*.
+const START_EDGE: u8 = u8::MAX - 2;
+/// Special `entry_edge` tag for clean polygons (empty local obstacle set) entered from any edge.
+const CLEAN_EDGE: u8 = u8::MAX - 1;
+/// Special `entry_edge` tag for the virtual goal state `(goal_pt.poly, GOAL_EDGE, 0)`.
+const GOAL_EDGE: u8 = u8::MAX;
+
+/// Deterministic ordered priority queue entry for portal-keyed obstacle-aware A*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenState {
+    f_ord: u32,
+    g_ord: u32,
+    poly: u32,
+    entry_edge: u8,
+    gap_idx: u8,
+    state_idx: u32,
+}
+
+impl Ord for OpenState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed for `BinaryHeap` (min-heap).
+        other
+            .f_ord
+            .cmp(&self.f_ord)
+            .then_with(|| other.g_ord.cmp(&self.g_ord))
+            .then_with(|| other.poly.cmp(&self.poly))
+            .then_with(|| other.entry_edge.cmp(&self.entry_edge))
+            .then_with(|| other.gap_idx.cmp(&self.gap_idx))
+            .then_with(|| other.state_idx.cmp(&self.state_idx))
+    }
+}
+
+impl PartialOrd for OpenState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct SearchState {
+    poly: u32,
+    entry_edge: u8,
+    gap_idx: u8,
+    g_score: f32,
+    parent: Option<usize>,
+    /// Recorded clear sub-portal `(sub_left, sub_right)` crossed to enter this state (if any).
+    portal: Option<(Vec3, Vec3)>,
+    /// Portal exit point on parent polygon's edge (equals `entry_pos` on contiguous edges;
+    /// differs in `y` on stepped multi-level voxel portals).
+    step_pos: Vec3,
+    /// Point on `self.poly` where the agent starts traversing `self.poly`.
+    entry_pos: Vec3,
+    /// `true` if the crossed portal between `parent.poly` and `self.poly` has differing endpoint
+    /// elevations (`stepped_portal`), even if `pass_mid` happens to cross at `dy == 0`.
+    stepped_portal: bool,
+    /// Intermediate obstacle-detour corners inside `parent.poly` between `parent.entry_pos`
+    /// and `self.step_pos`.
+    leg_corners: Vec<Vec3>,
+    closed: bool,
+}
+
+/// Generates 4 inflated detour corners around `obs` with `extra_world` meters of perpendicular
+/// world-space clearance outside `obs`'s `agent_radius`-inflated footprint in XZ.
+///
+/// For `Box`, uses the exact local-to-world inverse of `[[axis_x.x, axis_x.z], [axis_z.x, axis_z.z]]`
+/// and scales `extra_world` by `||axis_x||` / `||axis_z||` so rotated, scaled, and sheared boxes
+/// receive accurate world-space clearance (returns `None` on singular axes).
+fn obstacle_detour_corners_xz(
+    obs: &ObstacleFootprint,
+    seg_dir: Vec3,
+    seg_perp: Vec3,
+    agent_radius: f32,
+    extra_world: f32,
+) -> Option<[(f32, f32); 4]> {
+    let cx = obs.center.x as f64;
+    let cz = obs.center.z as f64;
+    let r = dmath::max_f64(agent_radius as f64, 0.0);
+    let ew = dmath::max_f64(extra_world as f64, 0.0);
+    match obs.kind {
+        ObstacleShape::Box => {
+            let ux = obs.axis_x.x as f64;
+            let uz = obs.axis_x.z as f64;
+            let wx = obs.axis_z.x as f64;
+            let wz = obs.axis_z.z as f64;
+            let det = ux * wz - uz * wx;
+            let det_mag = (ux * wz).abs() + (uz * wx).abs();
+            if det.abs() <= 1e-6 || det.abs() <= 1e-12 * det_mag || !det.is_finite() {
+                return None;
+            }
+            let inv_det = 1.0 / det;
+            let ax_len = (ux * ux + uz * uz).sqrt();
+            let az_len = (wx * wx + wz * wz).sqrt();
+            let lx0 = obs.half_extents.x as f64 + r;
+            let lz0 = obs.half_extents.z as f64 + r;
+            let span_x = (wz.abs() * lx0 + uz.abs() * lz0) * inv_det.abs();
+            let span_z = (wx.abs() * lx0 + ux.abs() * lz0) * inv_det.abs();
+            let world_scale =
+                dmath::max_f64(1.0, dmath::max_f64(cx.abs() + span_x, cz.abs() + span_z));
+            let extra = dmath::max_f64(ew, (2.0 * f32::EPSILON as f64) * world_scale);
+            let lx = lx0 + extra * ax_len;
+            let lz = lz0 + extra * az_len;
+            if !lx.is_finite() || !lz.is_finite() {
+                return None;
+            }
+            let signs = [(-1.0_f64, -1.0_f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+            let mut out = [(0.0_f32, 0.0_f32); 4];
+            for (dst, (sx, sz)) in out.iter_mut().zip(signs) {
+                let clx = sx * lx;
+                let clz = sz * lz;
+                let rx = (cx + (wz * clx - uz * clz) * inv_det) as f32;
+                let rz = (cz + (-wx * clx + ux * clz) * inv_det) as f32;
+                if !rx.is_finite() || !rz.is_finite() {
+                    return None;
+                }
+                *dst = (rx, rz);
+            }
+            Some(out)
+        }
+        ObstacleShape::Cylinder => {
+            let r0 = obs.half_extents.x as f64 + r;
+            let world_scale = dmath::max_f64(1.0, dmath::max_f64(cx.abs() + r0, cz.abs() + r0));
+            let extra = dmath::max_f64(ew, (2.0 * f32::EPSILON as f64) * world_scale);
+            let rad = r0 + extra;
+            if !rad.is_finite() {
+                return None;
+            }
+            let sdx = seg_dir.x as f64;
+            let sdz = seg_dir.z as f64;
+            let spx = seg_perp.x as f64;
+            let spz = seg_perp.z as f64;
+            let signs = [(1.0_f64, -1.0_f64), (1.0, 1.0), (-1.0, -1.0), (-1.0, 1.0)];
+            let mut out = [(0.0_f32, 0.0_f32); 4];
+            for (dst, (ss, sf)) in out.iter_mut().zip(signs) {
+                let rx = (cx + (ss * spx + sf * sdx) * rad) as f32;
+                let rz = (cz + (ss * spz + sf * sdz) * rad) as f32;
+                if !rx.is_finite() || !rz.is_finite() {
+                    return None;
+                }
+                *dst = (rx, rz);
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Maximum perpendicular distance (meters) from a reference plane for a polygon to be treated
+/// as coplanar with that plane (tight enough to catch shallow multi-poly curves, long shallow
+/// hinges, and warped/saddle quads, while tolerating `f32` vertex quantization on flat ramps).
+const COPLANAR_PLANE_DIST_EPS: f64 = 1e-5;
+/// Maximum squared unit-normal deviation (`||Δn||^2 <= 1e-10`, i.e. `||Δn|| <= 1e-5 rad`) for
+/// coplanar polygons.
+const COPLANAR_NORMAL_DIFF_SQ_EPS: f64 = 1e-10;
+
+/// Computes the unit Newell normal of `poly` in `f64`, shifted relative to `poly.verts[0]` to
+/// avoid `O(|v|^2)` cancellation at `MAX_NAV_COORD`.
+fn poly_newell_normal_f64(verts: &[Vec3], poly: &NavPoly) -> Option<[f64; 3]> {
+    let n = poly.verts.len();
+    let v0 = verts[poly.verts[0] as usize];
+    let v0x = v0.x as f64;
+    let v0y = v0.y as f64;
+    let v0z = v0.z as f64;
+    let mut nx = 0.0_f64;
+    let mut ny = 0.0_f64;
+    let mut nz = 0.0_f64;
+    for i in 0..n {
+        let a = verts[poly.verts[i] as usize];
+        let b = verts[poly.verts[(i + 1) % n] as usize];
+        let ax = a.x as f64 - v0x;
+        let ay = a.y as f64 - v0y;
+        let az = a.z as f64 - v0z;
+        let bx = b.x as f64 - v0x;
+        let by = b.y as f64 - v0y;
+        let bz = b.z as f64 - v0z;
+        nx += (ay - by) * (az + bz);
+        ny += (az - bz) * (ax + bx);
+        nz += (ax - bx) * (ay + by);
+    }
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if !(len_sq > 1e-24 && len_sq.is_finite()) {
+        return None;
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    Some([nx * inv_len, ny * inv_len, nz * inv_len])
+}
+
+/// Returns `true` iff `poly`'s unit `f64` Newell normal agrees with `ref_normal` AND every vertex
+/// of `poly` lies within vertical deviation `COPLANAR_PLANE_DIST_EPS` (`|dist| <= eps * ref_normal.y`)
+/// of the global plane `(ref_pt, ref_normal)`.
+fn poly_coplanar_with_plane(
+    verts: &[Vec3],
+    poly: &NavPoly,
+    ref_pt: [f64; 3],
+    ref_normal: [f64; 3],
+) -> bool {
+    if !(ref_normal[1] > 0.0 && ref_normal[1].is_finite()) {
+        return false;
+    }
+    let Some(n) = poly_newell_normal_f64(verts, poly) else {
+        return false;
+    };
+    let dnx = n[0] - ref_normal[0];
+    let dny = n[1] - ref_normal[1];
+    let dnz = n[2] - ref_normal[2];
+    if dnx * dnx + dny * dny + dnz * dnz > COPLANAR_NORMAL_DIFF_SQ_EPS {
+        return false;
+    }
+    let max_perp_cap = COPLANAR_PLANE_DIST_EPS * ref_normal[1];
+    let nx_abs = ref_normal[0].abs();
+    let ny_abs = ref_normal[1].abs();
+    let nz_abs = ref_normal[2].abs();
+    let ref_mag = ref_pt[0].abs() * nx_abs + ref_pt[1].abs() * ny_abs + ref_pt[2].abs() * nz_abs;
+    for &vi in &poly.verts {
+        let v = verts[vi as usize];
+        let vx = v.x as f64;
+        let vy = v.y as f64;
+        let vz = v.z as f64;
+        let dist = (vx - ref_pt[0]) * ref_normal[0]
+            + (vy - ref_pt[1]) * ref_normal[1]
+            + (vz - ref_pt[2]) * ref_normal[2];
+        // Bound vertex plane error by `f32` vertex quantization (capped by `max_perp_cap`) so
+        // near-origin micro-warps (e.g. `19 µm` at `y = 0`) are never classified as planar.
+        let v_mag = vx.abs() * nx_abs + vy.abs() * ny_abs + vz.abs() * nz_abs;
+        let quant_tol = (4.0 * f32::EPSILON as f64) * (v_mag + ref_mag);
+        let max_perp_dist = dmath::min_f64(max_perp_cap, quant_tol);
+        if dist.abs() > max_perp_dist {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `poly` is planar within vertical deviation `COPLANAR_PLANE_DIST_EPS`
+/// (triangles and horizontal polygons are always planar).
+#[inline]
+fn poly_is_planar(verts: &[Vec3], poly: &NavPoly) -> bool {
+    if poly.verts.len() <= 3 || poly.aabb_min.y == poly.aabb_max.y {
+        return true;
+    }
+    let Some(ref_normal) = poly_newell_normal_f64(verts, poly) else {
+        return false;
+    };
+    let v0 = verts[poly.verts[0] as usize];
+    poly_coplanar_with_plane(
+        verts,
+        poly,
+        [v0.x as f64, v0.y as f64, v0.z as f64],
+        ref_normal,
+    )
+}
+
+/// Returns `poly.center` bit-identically for planar polygons, or projects `(center.x, center.z)`
+/// onto `NavMesh::poly_surface_y` for non-planar polygons so `Partial` frontier endpoints never
+/// float above/below the walkable fan surface.
+#[inline]
+fn poly_surface_center(mesh: &NavMesh, poly_idx: u32) -> Vec3 {
+    let poly = &mesh.polys()[poly_idx as usize];
+    let c = poly.center;
+    if poly_is_planar(mesh.vertices(), poly) {
+        c
+    } else {
+        Vec3::new(
+            c.x,
+            dmath::clamp(
+                mesh.poly_surface_y(poly_idx, c.x, c.z),
+                poly.aabb_min.y,
+                poly.aabb_max.y,
+            ),
+            c.z,
+        )
+    }
+}
+
+/// Evaluates the exact piecewise-linear breakpoints of segment `[a, b]` on `poly_idx`'s
+/// fan-triangulated walkable surface (`NavMesh::poly_surface_y`).
+///
+/// For planar polygons (`poly_planar == true`), returns `2` (`[a, b]`).
+/// For non-planar polygons (`verts.len() >= 4`), splits `[a, b]` at every crossed internal fan
+/// diagonal `(v0, v_k)` (`k = 2..n-1`) so every consecutive sub-segment lies on a single flat
+/// fan triangle.
+fn poly_surface_segment_points(
     mesh: &NavMesh,
     poly_idx: u32,
+    poly_planar: bool,
+    a: Vec3,
+    b: Vec3,
+    out: &mut [Vec3; MAX_POLY_VERTS],
+) -> usize {
+    if poly_planar {
+        out[0] = a;
+        if b != a {
+            out[1] = b;
+            return 2;
+        }
+        return 1;
+    }
+    let poly = &mesh.polys()[poly_idx as usize];
+    let verts = mesh.vertices();
+    let n = poly.verts.len();
+    let v0 = verts[poly.verts[0] as usize];
+    let pv0 = [v0.x as f64, v0.z as f64];
+    let v0y = v0.y as f64;
+    let pa = [a.x as f64, a.z as f64];
+    let pb = [b.x as f64, b.z as f64];
+    let dx = pb[0] - pa[0];
+    let dz = pb[1] - pa[1];
+
+    // `(order_ratio = d_a / d_b, t = d_a / (d_a + d_b), y_diag)` for every strictly straddled
+    // internal fan diagonal `(v0, v_k)` (`k = 2..n-1`). Sorting by `d_a / d_b` preserves exact
+    // monotonic order along `[a, b]` even when `t` saturates at `1.0`.
+    let mut hits: [(f64, f64, f64); MAX_POLY_VERTS] = [(0.0, 0.0, 0.0); MAX_POLY_VERTS];
+    let mut hit_count = 0usize;
+
+    if dx != 0.0 || dz != 0.0 {
+        for k in 2..(n - 1) {
+            let vk = verts[poly.verts[k] as usize];
+            let pvk = [vk.x as f64, vk.z as f64];
+            let s_a = orient2d_sign(pv0, pvk, pa);
+            let s_b = orient2d_sign(pv0, pvk, pb);
+            if s_a == 0 || s_b == 0 || s_a == s_b {
+                continue;
+            }
+            let s_0 = orient2d_sign(pa, pb, pv0);
+            let s_k = orient2d_sign(pa, pb, pvk);
+            if (s_0 > 0 && s_k > 0) || (s_0 < 0 && s_k < 0) {
+                continue;
+            }
+            let d_a = tri_area_xz_exact_f64(pv0, pvk, pa).abs();
+            let d_b = tri_area_xz_exact_f64(pv0, pvk, pb).abs();
+            let sum_ab = d_a + d_b;
+            if !(sum_ab > 0.0 && sum_ab.is_finite()) {
+                continue;
+            }
+            let t = dmath::clamp_f64(d_a / sum_ab, 0.0, 1.0);
+            let order_ratio = if d_b > 0.0 { d_a / d_b } else { f64::INFINITY };
+            let d_0 = tri_area_xz_exact_f64(pa, pb, pv0).abs();
+            let d_k = tri_area_xz_exact_f64(pa, pb, pvk).abs();
+            let sum_0k = d_0 + d_k;
+            let u = if sum_0k > 0.0 && sum_0k.is_finite() {
+                dmath::clamp_f64(d_0 / sum_0k, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            let y_diag = v0y + (vk.y as f64 - v0y) * u;
+            if hit_count < MAX_POLY_VERTS - 2 {
+                hits[hit_count] = (order_ratio, t, y_diag);
+                hit_count += 1;
+            }
+        }
+    }
+    hits[..hit_count].sort_unstable_by(|x, y| {
+        x.0.total_cmp(&y.0)
+            .then_with(|| x.1.total_cmp(&y.1))
+            .then_with(|| x.2.total_cmp(&y.2))
+    });
+
+    out[0] = a;
+    let mut out_len = 1usize;
+    for &(_, t, y_diag) in &hits[..hit_count] {
+        let x = (pa[0] + dx * t) as f32;
+        let y = dmath::clamp(y_diag as f32, poly.aabb_min.y, poly.aabb_max.y);
+        let z = (pa[1] + dz * t) as f32;
+        // Skip only when the quantized 3D `(x, y, z)` point coincides with the previous emitted
+        // point or `b`, preserving steep vertical diagonal drops even when `t` rounds to `0.0`/`1.0`.
+        let prev = out[out_len - 1];
+        if (x == prev.x && y == prev.y && z == prev.z) || (x == b.x && y == b.y && z == b.z) {
+            continue;
+        }
+        out[out_len] = Vec3::new(x, y, z);
+        out_len += 1;
+    }
+    if b != out[out_len - 1] {
+        out[out_len] = b;
+        out_len += 1;
+    }
+    out_len
+}
+
+/// Returns `Some(surface_3d_len)` iff segment `[a, b]` along `poly_idx`'s exact walkable surface
+/// clears every obstacle in `obs_indices`, or `None` if any sub-segment is blocked.
+#[allow(clippy::too_many_arguments)]
+fn poly_surface_segment_clear_len(
+    mesh: &NavMesh,
+    poly_idx: u32,
+    poly_planar: bool,
+    obstacles: &[ObstacleFootprint],
+    obs_indices: &[usize],
+    a: Vec3,
+    b: Vec3,
+    agent_radius: f32,
+) -> Option<f32> {
+    if poly_planar {
+        return (!segment_blocked_by_obs_indices(obstacles, obs_indices, a, b, agent_radius))
+            .then(|| vec3_len(b - a));
+    }
+    let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
+    let m = poly_surface_segment_points(mesh, poly_idx, false, a, b, &mut pts);
+    let mut total = 0.0_f32;
+    for seg in pts[..m].windows(2) {
+        if segment_blocked_by_obs_indices(obstacles, obs_indices, seg[0], seg[1], agent_radius) {
+            return None;
+        }
+        total += vec3_len(seg[1] - seg[0]);
+    }
+    Some(total)
+}
+
+/// Runs deterministic `O(V^2)` Dijkstra over `[start, candidates..., end]` (`V <= MAX_LEG_NODES`)
+/// inside a single convex polygon, verifying each edge along `poly_idx`'s walkable surface against
+/// `local_obs`.
+#[allow(clippy::too_many_arguments)]
+fn solve_leg_dijkstra(
+    mesh: &NavMesh,
+    poly_idx: u32,
+    poly_planar: bool,
     start: Vec3,
-    goal: Vec3,
+    end: Vec3,
+    candidates: &[Vec3],
+    local_obs: &[usize],
     obstacles: &[ObstacleFootprint],
     agent_radius: f32,
-) -> Option<Vec<Vec3>> {
-    // If the goal itself lies inside a blocking obstacle, no collision-free path can terminate there.
-    if obstacles
-        .iter()
-        .any(|obs| obs.blocks_path && obs.push_out_xz(goal, agent_radius).is_some())
-    {
+) -> Option<(Vec<Vec3>, f32)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let n_nodes = candidates.len() + 2;
+    let end_idx = n_nodes - 1;
+    let mut nodes = [Vec3::ZERO; MAX_LEG_NODES];
+    nodes[0] = start;
+    for (i, &c) in candidates.iter().enumerate() {
+        nodes[i + 1] = c;
+    }
+    nodes[end_idx] = end;
+
+    let mut dist = [f32::INFINITY; MAX_LEG_NODES];
+    let mut prev = [u8::MAX; MAX_LEG_NODES];
+    let mut visited = [false; MAX_LEG_NODES];
+    dist[0] = 0.0;
+
+    for _ in 0..n_nodes {
+        let mut best_u: Option<usize> = None;
+        let mut best_key = (u32::MAX, usize::MAX);
+        for u in 0..n_nodes {
+            if visited[u] || !dist[u].is_finite() {
+                continue;
+            }
+            let key = (f32_total_order_key(dist[u]), u);
+            if key < best_key {
+                best_key = key;
+                best_u = Some(u);
+            }
+        }
+        let Some(u) = best_u else {
+            break;
+        };
+        if u == end_idx {
+            break;
+        }
+        visited[u] = true;
+        let du = dist[u];
+        let pu = nodes[u];
+        for v in 1..n_nodes {
+            if visited[v] || u == v {
+                continue;
+            }
+            // Sound triangle-inequality lower bound avoids obstacle checks on non-improving edges.
+            if du + vec3_len(nodes[v] - pu) >= dist[v] {
+                continue;
+            }
+            let Some(edge_len) = poly_surface_segment_clear_len(
+                mesh,
+                poly_idx,
+                poly_planar,
+                obstacles,
+                local_obs,
+                pu,
+                nodes[v],
+                agent_radius,
+            ) else {
+                continue;
+            };
+            let cand_d = du + edge_len;
+            if cand_d < dist[v] {
+                dist[v] = cand_d;
+                prev[v] = u as u8;
+            }
+        }
+    }
+
+    if !dist[end_idx].is_finite() {
         return None;
     }
 
-    let seg_dir = try_normalize_xz(goal - start).unwrap_or(Vec3::X);
-    let seg_perp = Vec3::new(-seg_dir.z, 0.0, seg_dir.x);
-    let margin = agent_radius + 0.15;
+    let mut raw_corners = Vec::new();
+    let mut cur = prev[end_idx] as usize;
+    let mut guard = 0usize;
+    while cur != 0 && cur < end_idx && guard < MAX_LEG_NODES {
+        raw_corners.push(nodes[cur]);
+        cur = prev[cur] as usize;
+        guard += 1;
+    }
+    raw_corners.reverse();
 
-    let mut candidates: Vec<Vec3> = Vec::new();
-    for obs in obstacles {
-        if !obs.blocks_path {
-            continue;
+    if poly_planar {
+        return Some((raw_corners, dist[end_idx]));
+    }
+
+    // For non-planar polygons, expand every segment crossing internal fan diagonals with its
+    // exact crease waypoints so every consecutive output segment lies on a single flat triangle.
+    let mut expanded = Vec::with_capacity(raw_corners.len() * 2);
+    let mut seg_start = start;
+    let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
+    for &corner in &raw_corners {
+        let m = poly_surface_segment_points(mesh, poly_idx, false, seg_start, corner, &mut pts);
+        if m > 2 {
+            expanded.extend_from_slice(&pts[1..(m - 1)]);
         }
-        if obs
-            .blocked_interval_on_segment(start, goal, agent_radius)
-            .is_none()
+        expanded.push(corner);
+        seg_start = corner;
+    }
+    let m = poly_surface_segment_points(mesh, poly_idx, false, seg_start, end, &mut pts);
+    if m > 2 {
+        expanded.extend_from_slice(&pts[1..(m - 1)]);
+    }
+    Some((expanded, dist[end_idx]))
+}
+
+/// Squared XZ distance from point `p` to segment `[a, b]` computed in `f64` so extreme
+/// obstacle coordinates (e.g. `1e35` on singular-axis mutated boxes) never overflow to `NaN`.
+#[inline]
+fn point_segment_dist_sq_xz(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ax = a.x as f64;
+    let az = a.z as f64;
+    let abx = b.x as f64 - ax;
+    let abz = b.z as f64 - az;
+    let len_sq = abx * abx + abz * abz;
+    let px = p.x as f64;
+    let pz = p.z as f64;
+    let t = if len_sq > 1e-18 {
+        dmath::clamp_f64(((px - ax) * abx + (pz - az) * abz) / len_sq, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + abx * t);
+    let dz = pz - (az + abz * t);
+    dx * dx + dz * dz
+}
+
+/// Finds a deterministic shortest unobstructed polyline strictly inside convex polygon `poly_idx`
+/// from `start` to `end` around all obstacles in `local_obs`.
+///
+/// Returns `Some((intermediate_corners, total_3d_len))` where
+/// `[start, intermediate_corners..., end]` lies wholly inside `poly_idx` and has zero strict
+/// penetrations with any obstacle in `local_obs` along `poly_idx`'s exact walkable surface, or
+/// `None` if `local_obs` seals `start` from `end` within `poly_idx` (or either endpoint lies
+/// strictly inside an obstacle).
+fn poly_obstacle_leg(
+    mesh: &NavMesh,
+    poly_idx: u32,
+    start: Vec3,
+    end: Vec3,
+    local_obs: &[usize],
+    obstacles: &[ObstacleFootprint],
+    agent_radius: f32,
+) -> Option<(Vec<Vec3>, f32)> {
+    if local_obs.is_empty() {
+        return Some((Vec::new(), vec3_len(end - start)));
+    }
+    if point_blocked_by_obs_indices(obstacles, local_obs, start, agent_radius)
+        || point_blocked_by_obs_indices(obstacles, local_obs, end, agent_radius)
+    {
+        return None;
+    }
+    let poly = &mesh.polys()[poly_idx as usize];
+    let poly_planar = poly_is_planar(mesh.vertices(), poly);
+    let mut direct_pts = [Vec3::ZERO; MAX_POLY_VERTS];
+    let direct_m =
+        poly_surface_segment_points(mesh, poly_idx, poly_planar, start, end, &mut direct_pts);
+    let mut direct_blocked = false;
+    let mut direct_len = 0.0_f32;
+    for seg in direct_pts[..direct_m].windows(2) {
+        if segment_blocked_by_obs_indices(obstacles, local_obs, seg[0], seg[1], agent_radius) {
+            direct_blocked = true;
+            break;
+        }
+        direct_len += vec3_len(seg[1] - seg[0]);
+    }
+    if !direct_blocked {
+        let mut corners = Vec::new();
+        if !poly_planar && direct_m > 2 {
+            corners.extend_from_slice(&direct_pts[1..(direct_m - 1)]);
+        }
+        return Some((corners, direct_len));
+    }
+
+    let seg_dir = try_normalize_xz(end - start).unwrap_or(Vec3::X);
+    let seg_perp = Vec3::new(-seg_dir.z, 0.0, seg_dir.x);
+
+    let mut direct_flags = vec![false; local_obs.len()];
+    for (slot, &oi) in local_obs.iter().enumerate() {
+        let obs = &obstacles[oi];
+        if direct_pts[..direct_m].windows(2).any(|seg| {
+            obs.blocked_interval_on_segment(seg[0], seg[1], agent_radius)
+                .is_some()
+        }) {
+            direct_flags[slot] = true;
+        }
+    }
+
+    // Order local obstacle slots with direct blockers first, then by `f64` proximity to
+    // `[start, end]`, so large direct blockers always enter the bounded cylinder-pair and
+    // detour-corner passes ahead of closer non-direct clutter sharing a polygon's AABB.
+    let mut ordered_slots: Vec<usize> = (0..local_obs.len()).collect();
+    if ordered_slots.len() > 1 {
+        ordered_slots.sort_unstable_by(|&a, &b| {
+            (!direct_flags[a])
+                .cmp(&!direct_flags[b])
+                .then_with(|| {
+                    let da = point_segment_dist_sq_xz(obstacles[local_obs[a]].center, start, end);
+                    let db = point_segment_dist_sq_xz(obstacles[local_obs[b]].center, start, end);
+                    da.total_cmp(&db)
+                })
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    let mut candidates: Vec<Vec3> = Vec::with_capacity(16);
+    let try_push_candidate = |candidates: &mut Vec<Vec3>, rx: f32, rz: f32| -> bool {
+        if candidates.len() >= MAX_DETOUR_CANDIDATES || !rx.is_finite() || !rz.is_finite() {
+            return false;
+        }
+        let raw_y = mesh.poly_surface_y(poly_idx, rx, rz);
+        let (p, _) = mesh.closest_point_on_poly(poly_idx, Vec3::new(rx, raw_y, rz));
+        if !p.is_finite() || point_blocked_by_obs_indices(obstacles, local_obs, p, agent_radius) {
+            return false;
+        }
+        if (p.x == start.x && p.z == start.z)
+            || (p.x == end.x && p.z == end.z)
+            || candidates.iter().any(|&c| c.x == p.x && c.z == p.z)
         {
+            return false;
+        }
+        candidates.push(p);
+        true
+    };
+    let push_obs_pass = |candidates: &mut Vec<Vec3>, want_direct: bool, extra_world: f32| {
+        for &slot in &ordered_slots {
+            if direct_flags[slot] != want_direct {
+                continue;
+            }
+            if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                break;
+            }
+            let oi = local_obs[slot];
+            if let Some(corners) = obstacle_detour_corners_xz(
+                &obstacles[oi],
+                seg_dir,
+                seg_perp,
+                agent_radius,
+                extra_world,
+            ) {
+                for &(rx, rz) in &corners {
+                    try_push_candidate(candidates, rx, rz);
+                    if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let push_poly_verts = |candidates: &mut Vec<Vec3>| {
+        if candidates.len() >= MAX_DETOUR_CANDIDATES {
+            return;
+        }
+        let verts = mesh.vertices();
+        for &vi in &poly.verts {
+            if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                break;
+            }
+            let v = verts[vi as usize];
+            try_push_candidate(candidates, v.x, v.z);
+        }
+    };
+
+    // Strict 4-pass candidate priority:
+    //   Pass 1: wide (`+0.15 m`) corners of direct blockers
+    //   Pass 2: unblocked vertices of `poly_idx` (never starved by distant non-direct pillars)
+    //   Pass 3: wide (`+0.15 m`) corners of nearest non-direct local obstacles (chicanes / S-curves)
+    //   Pass 4: tight (`+0.02 m`) fallback corners (direct first, then nearest non-direct)
+    push_obs_pass(&mut candidates, true, 0.15);
+    push_poly_verts(&mut candidates);
+    push_obs_pass(&mut candidates, false, 0.15);
+    push_obs_pass(&mut candidates, true, 0.02);
+    push_obs_pass(&mut candidates, false, 0.02);
+
+    if let Some(found) = solve_leg_dijkstra(
+        mesh,
+        poly_idx,
+        poly_planar,
+        start,
+        end,
+        &candidates,
+        local_obs,
+        obstacles,
+        agent_radius,
+    ) {
+        return Some(found);
+    }
+
+    // Narrow-gap fallback pass (only when primary `wide`/`tight` detours found no route):
+    // reserves polygon vertices first, pre-filters up to `MAX_THROAT_CYLINDERS = 64` blocking
+    // cylinders whose inflated XZ disk overlaps `poly_idx` and whose vertical band overlaps the
+    // local surface (the polygon's global plane when planar, or at least one exact-XZ-overlapping
+    // fan triangle's local plane when non-planar, so boxes, exterior bollards, and under-/above-ramp
+    // bollards never crowd out genuine doorway cylinders), collects pairs whose clear gap lies in
+    // `[1e-3 m, max(0.08, (sqrt(2) - 1) * max(ra, rb) + slack)]` with an exact-in-polygon,
+    // surface-Y-overlapping, unblocked midpoint, sorts them narrowest-gap-first, injects atomic
+    // (`candidates.len() + 3 <= throat_cap`) throat-aligned waypoint triples, and fills remaining
+    // capacity with `2.5e-4 m` corners of direct then non-direct obstacles. (Whereas
+    // `portal_clear_gaps_into` enforces a strict `max(1e-3 m, 1e-6 * portal_len)` floor across
+    // shared portals, intra-polygon legs keep open-interior direct chords passable and allow
+    // `>= 5e-4 m` interior two-box corridors near the origin via `2.5e-4 m` corners while blocking
+    // zero-clearance pinches.)
+    candidates.clear();
+    push_poly_verts(&mut candidates);
+    const MAX_THROAT_CYLINDERS: usize = 64;
+    let throat_cap = MAX_DETOUR_CANDIDATES / 2;
+    let r = dmath::max_f64(agent_radius as f64, 0.0);
+    let poly_min_y = poly.aabb_min.y as f64;
+    let poly_max_y = poly.aabb_max.y as f64;
+    let verts = mesh.vertices();
+    let poly_plane = if poly_planar {
+        poly_newell_normal_f64(verts, poly).and_then(|[nx, ny, nz]| {
+            if ny > 1e-6 {
+                let v0 = verts[poly.verts[0] as usize];
+                let slope_mag = (nx * nx + nz * nz).sqrt() / ny;
+                Some((
+                    [v0.x as f64, v0.y as f64, v0.z as f64],
+                    nx,
+                    ny,
+                    nz,
+                    slope_mag,
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    struct ThroatCylinder {
+        rank: usize,
+        obs_idx: usize,
+        ra: f64,
+        y_lo: f64,
+        y_hi: f64,
+    }
+    let mut cyl_candidates: Vec<ThroatCylinder> = Vec::new();
+    for (rank, &slot) in ordered_slots.iter().enumerate() {
+        let obs_idx = local_obs[slot];
+        let o = &obstacles[obs_idx];
+        if o.kind != ObstacleShape::Cylinder || !o.blocks_path || o.half_extents.x < 0.0 {
             continue;
         }
-        let raw_pts: [Vec3; 4] = match obs.kind {
-            ObstacleShape::Box => {
-                let ex = obs.axis_x * (obs.half_extents.x + margin);
-                let ez = obs.axis_z * (obs.half_extents.z + margin);
-                [
-                    obs.center - ex - ez,
-                    obs.center + ex - ez,
-                    obs.center + ex + ez,
-                    obs.center - ex + ez,
-                ]
-            }
-            ObstacleShape::Cylinder => {
-                let r = obs.half_extents.x + margin;
-                let s = seg_perp * r;
-                let f = seg_dir * r;
-                [
-                    obs.center + s - f,
-                    obs.center + s + f,
-                    obs.center - s - f,
-                    obs.center - s + f,
-                ]
-            }
+        let Some((y_lo, y_hi)) = o.vertical_band_f64(0.5) else {
+            continue;
         };
-        for raw in raw_pts {
-            let p = Vec3::new(raw.x, mesh.poly_surface_y(poly_idx, raw.x, raw.z), raw.z);
-            if mesh.point_in_poly_xz(poly_idx, p.x, p.z)
-                && !obstacles
-                    .iter()
-                    .any(|o| o.blocks_path && o.push_out_xz(p, agent_radius).is_some())
-            {
-                candidates.push(p);
-                if candidates.len() >= 32 {
+        if y_hi < poly_min_y || y_lo > poly_max_y {
+            continue;
+        }
+        let ra = o.half_extents.x as f64 + r;
+        let cx = o.center.x as f64;
+        let cz = o.center.z as f64;
+        let ra_pad = ra * (1.0 + 1e-6) + 1e-4;
+        let ra_pad_sq = ra_pad * ra_pad;
+        let n_verts = poly.verts.len();
+        let disk_overlaps_poly_xz = mesh.is_in_poly_xz_exact(poly_idx, cx, cz)
+            || (0..n_verts).any(|ei| {
+                let va = verts[poly.verts[ei] as usize];
+                let vb = verts[poly.verts[(ei + 1) % n_verts] as usize];
+                point_segment_dist_sq_xz(o.center, va, vb) <= ra_pad_sq
+            });
+        if !disk_overlaps_poly_xz {
+            continue;
+        }
+        if let Some((ref_pt, nx, ny, nz, slope_mag)) = poly_plane {
+            let y_center = ref_pt[1] - (nx * (cx - ref_pt[0]) + nz * (cz - ref_pt[2])) / ny;
+            let ra_slope = ra * slope_mag;
+            let y_pad = dmath::max_f64(1e-3, 1e-4 * (y_center.abs() + ra_slope));
+            if y_hi < y_center - ra_slope - y_pad || y_lo > y_center + ra_slope + y_pad {
+                continue;
+            }
+        } else {
+            let v0 = verts[poly.verts[0] as usize];
+            let p0 = [v0.x as f64, v0.z as f64];
+            let c_xz = [cx, cz];
+            let mut touches_fan = false;
+            for k in 2..n_verts {
+                let v1 = verts[poly.verts[k - 1] as usize];
+                let v2 = verts[poly.verts[k] as usize];
+                let p1 = [v1.x as f64, v1.z as f64];
+                let p2 = [v2.x as f64, v2.z as f64];
+                if orient2d_sign(p0, p1, p2) >= 0 {
+                    continue;
+                }
+                let tri_min_x = dmath::min_f64(p0[0], dmath::min_f64(p1[0], p2[0]));
+                let tri_max_x = dmath::max_f64(p0[0], dmath::max_f64(p1[0], p2[0]));
+                let tri_min_z = dmath::min_f64(p0[1], dmath::min_f64(p1[1], p2[1]));
+                let tri_max_z = dmath::max_f64(p0[1], dmath::max_f64(p1[1], p2[1]));
+                if cx + ra_pad < tri_min_x
+                    || cx - ra_pad > tri_max_x
+                    || cz + ra_pad < tri_min_z
+                    || cz - ra_pad > tri_max_z
+                {
+                    continue;
+                }
+                // Exact disk-vs-triangle XZ overlap so bollards strictly outside a fan
+                // triangle (even inside its XZ AABB) never extrapolate that triangle's plane.
+                let disk_overlaps_tri_xz = (orient2d_sign(p0, p1, c_xz) <= 0
+                    && orient2d_sign(p1, p2, c_xz) <= 0
+                    && orient2d_sign(p2, p0, c_xz) <= 0)
+                    || point_segment_dist_sq_xz(o.center, v0, v1) <= ra_pad_sq
+                    || point_segment_dist_sq_xz(o.center, v1, v2) <= ra_pad_sq
+                    || point_segment_dist_sq_xz(o.center, v2, v0) <= ra_pad_sq;
+                if !disk_overlaps_tri_xz {
+                    continue;
+                }
+                let tri_min_y =
+                    dmath::min_f64(v0.y as f64, dmath::min_f64(v1.y as f64, v2.y as f64));
+                let tri_max_y =
+                    dmath::max_f64(v0.y as f64, dmath::max_f64(v1.y as f64, v2.y as f64));
+                if y_hi < tri_min_y - 1e-3 || y_lo > tri_max_y + 1e-3 {
+                    continue;
+                }
+                let e1x = v1.x as f64 - v0.x as f64;
+                let e1y = v1.y as f64 - v0.y as f64;
+                let e1z = v1.z as f64 - v0.z as f64;
+                let e2x = v2.x as f64 - v0.x as f64;
+                let e2y = v2.y as f64 - v0.y as f64;
+                let e2z = v2.z as f64 - v0.z as f64;
+                let tnx = e1y * e2z - e1z * e2y;
+                let tny = e1z * e2x - e1x * e2z;
+                let tnz = e1x * e2y - e1y * e2x;
+                let n_len = (tnx * tnx + tny * tny + tnz * tnz).sqrt();
+                if tny > 1e-6 * n_len && n_len.is_finite() {
+                    let y_center =
+                        v0.y as f64 - (tnx * (cx - v0.x as f64) + tnz * (cz - v0.z as f64)) / tny;
+                    let ra_slope = ra * (tnx * tnx + tnz * tnz).sqrt() / tny;
+                    let y_pad = dmath::max_f64(1e-3, 1e-4 * (y_center.abs() + ra_slope));
+                    let lo_y = dmath::max_f64(tri_min_y - 1e-3, y_center - ra_slope - y_pad);
+                    let hi_y = dmath::min_f64(tri_max_y + 1e-3, y_center + ra_slope + y_pad);
+                    if y_hi >= lo_y && y_lo <= hi_y {
+                        touches_fan = true;
+                        break;
+                    }
+                } else {
+                    touches_fan = true;
                     break;
                 }
             }
+            if !touches_fan {
+                continue;
+            }
         }
-        if candidates.len() >= 32 {
+        cyl_candidates.push(ThroatCylinder {
+            rank,
+            obs_idx,
+            ra,
+            y_lo,
+            y_hi,
+        });
+        if cyl_candidates.len() >= MAX_THROAT_CYLINDERS {
             break;
         }
     }
-
-    let mut best: Option<(f32, Vec<Vec3>)> = None;
-
-    // 1-corner detours `[start, c, goal]`.
-    for &c in &candidates {
-        if !segment_blocked_by_obstacles(obstacles, start, c, agent_radius)
-            && !segment_blocked_by_obstacles(obstacles, c, goal, agent_radius)
-        {
-            let cost = vec3_len(c - start) + vec3_len(goal - c);
-            if best.as_ref().is_none_or(|(bc, _)| cost < *bc) {
-                best = Some((cost, vec![start, c, goal]));
-            }
-        }
+    struct CylThroatPair {
+        gap: f64,
+        a_rank: usize,
+        b_rank: usize,
+        mid_p: Vec3,
+        mid_x: f64,
+        mid_z: f64,
+        px: f64,
+        pz: f64,
+        throat_off: f64,
     }
-
-    // 2-corner detours `[start, c1, c2, goal]` (handles wide/long boxes inside a single polygon).
-    for (i, &c1) in candidates.iter().enumerate() {
-        if segment_blocked_by_obstacles(obstacles, start, c1, agent_radius) {
-            continue;
-        }
-        let d1 = vec3_len(c1 - start);
-        for (j, &c2) in candidates.iter().enumerate() {
-            if i == j {
+    let mut throat_pairs: Vec<CylThroatPair> = Vec::new();
+    for a_i in 0..cyl_candidates.len() {
+        let ca = &cyl_candidates[a_i];
+        let oa = &obstacles[ca.obs_idx];
+        for cb in &cyl_candidates[(a_i + 1)..] {
+            if ca.y_hi < cb.y_lo || cb.y_hi < ca.y_lo {
                 continue;
             }
-            if !segment_blocked_by_obstacles(obstacles, c1, c2, agent_radius)
-                && !segment_blocked_by_obstacles(obstacles, c2, goal, agent_radius)
-            {
-                let cost = d1 + vec3_len(c2 - c1) + vec3_len(goal - c2);
-                if best.as_ref().is_none_or(|(bc, _)| cost < *bc) {
-                    best = Some((cost, vec![start, c1, c2, goal]));
-                }
+            let ob = &obstacles[cb.obs_idx];
+            let dx = ob.center.x as f64 - oa.center.x as f64;
+            let dz = ob.center.z as f64 - oa.center.z as f64;
+            let dist_sq = dx * dx + dz * dz;
+            if dist_sq <= 1e-12 || !dist_sq.is_finite() {
+                continue;
             }
+            let dist = dist_sq.sqrt();
+            let gap = dist - (ca.ra + cb.ra);
+            let max_r = dmath::max_f64(ca.ra, cb.ra);
+            let world_scale = dmath::max_f64(
+                dmath::max_f64(oa.center.x.abs() as f64, oa.center.z.abs() as f64),
+                dmath::max_f64(ob.center.x.abs() as f64, ob.center.z.abs() as f64),
+            ) + max_r;
+            let slack = dmath::max_f64(0.05, 4.0 * f32::EPSILON as f64 * world_scale);
+            let max_throat_gap =
+                dmath::max_f64(0.08, (std::f64::consts::SQRT_2 - 1.0) * max_r + slack);
+            if !(1e-3..=max_throat_gap).contains(&gap) {
+                continue;
+            }
+            let ux = dx / dist;
+            let uz = dz / dist;
+            let mid_x = oa.center.x as f64 + ux * (ca.ra + 0.5 * gap);
+            let mid_z = oa.center.z as f64 + uz * (ca.ra + 0.5 * gap);
+            let mid_x_f32 = mid_x as f32;
+            let mid_z_f32 = mid_z as f32;
+            if !mid_x_f32.is_finite()
+                || !mid_z_f32.is_finite()
+                || !mesh.is_in_poly_xz_exact(poly_idx, mid_x_f32 as f64, mid_z_f32 as f64)
+            {
+                continue;
+            }
+            let mid_raw_y = mesh.poly_surface_y(poly_idx, mid_x_f32, mid_z_f32);
+            let mid_y = mid_raw_y as f64;
+            let pair_y_lo = dmath::max_f64(ca.y_lo, cb.y_lo);
+            let pair_y_hi = dmath::min_f64(ca.y_hi, cb.y_hi);
+            if !mid_y.is_finite() || mid_y < pair_y_lo || mid_y > pair_y_hi {
+                continue;
+            }
+            let mid_p = Vec3::new(mid_x_f32, mid_raw_y, mid_z_f32);
+            if point_blocked_by_obs_indices(obstacles, local_obs, mid_p, agent_radius) {
+                continue;
+            }
+            throat_pairs.push(CylThroatPair {
+                gap,
+                a_rank: ca.rank,
+                b_rank: cb.rank,
+                mid_p,
+                mid_x,
+                mid_z,
+                px: -uz,
+                pz: ux,
+                throat_off: max_r + 0.05,
+            });
+        }
+    }
+    throat_pairs.sort_unstable_by(|x, y| {
+        x.gap
+            .total_cmp(&y.gap)
+            .then_with(|| x.a_rank.cmp(&y.a_rank))
+            .then_with(|| x.b_rank.cmp(&y.b_rank))
+    });
+    for pair in throat_pairs {
+        if candidates.len() + 3 > throat_cap {
+            break;
+        }
+        let mp = pair.mid_p;
+        if candidates.len() < MAX_DETOUR_CANDIDATES
+            && !(mp.x == start.x && mp.z == start.z)
+            && !(mp.x == end.x && mp.z == end.z)
+            && !candidates.iter().any(|&c| c.x == mp.x && c.z == mp.z)
+        {
+            candidates.push(mp);
+        }
+        try_push_candidate(
+            &mut candidates,
+            (pair.mid_x + pair.px * pair.throat_off) as f32,
+            (pair.mid_z + pair.pz * pair.throat_off) as f32,
+        );
+        try_push_candidate(
+            &mut candidates,
+            (pair.mid_x - pair.px * pair.throat_off) as f32,
+            (pair.mid_z - pair.pz * pair.throat_off) as f32,
+        );
+    }
+    push_obs_pass(&mut candidates, true, 2.5e-4);
+    push_obs_pass(&mut candidates, false, 2.5e-4);
+    solve_leg_dijkstra(
+        mesh,
+        poly_idx,
+        poly_planar,
+        start,
+        end,
+        &candidates,
+        local_obs,
+        obstacles,
+        agent_radius,
+    )
+}
+
+/// Finds the reciprocal edge index `eb` on `nb_poly` that links back to `cur_poly`.
+///
+/// Prefers exact reversed shared-vertex match (handles manifold shared edges) and falls back
+/// to closest portal midpoint among `nb_poly.neighbors[eb] == Some(cur_poly)` (handles stepped
+/// multi-level voxel portals whose vertex indices differ across elevation steps).
+fn find_reciprocal_edge(
+    mesh: &NavMesh,
+    cur_poly_idx: u32,
+    cur_edge: usize,
+    nb_poly_idx: u32,
+) -> u8 {
+    let polys = mesh.polys();
+    let verts = mesh.vertices();
+    let cur = &polys[cur_poly_idx as usize];
+    let nb = &polys[nb_poly_idx as usize];
+    let cn = cur.verts.len();
+    let nn = nb.verts.len();
+    let cur_v0 = cur.verts[cur_edge];
+    let cur_v1 = cur.verts[(cur_edge + 1) % cn];
+
+    for eb in 0..nn {
+        if nb.neighbors[eb] == Some(cur_poly_idx)
+            && nb.verts[eb] == cur_v1
+            && nb.verts[(eb + 1) % nn] == cur_v0
+        {
+            return eb as u8;
         }
     }
 
-    best.map(|(_, path)| path)
+    let cur_mid = (verts[cur_v0 as usize] + verts[cur_v1 as usize]) * 0.5;
+    let mut best_eb = 0usize;
+    let mut best_d2 = f32::INFINITY;
+    for eb in 0..nn {
+        if nb.neighbors[eb] == Some(cur_poly_idx) {
+            let nb_mid =
+                (verts[nb.verts[eb] as usize] + verts[nb.verts[(eb + 1) % nn] as usize]) * 0.5;
+            let d2 = dist_sq_xz(cur_mid, nb_mid);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_eb = eb;
+            }
+        }
+    }
+    best_eb as u8
+}
+
+/// Lazily computes and caches indices of active blocking obstacles overlapping `poly_idx`'s AABB.
+fn poly_local_obs<'a>(
+    mesh: &NavMesh,
+    active_obs: &[ActiveObstacle],
+    cache: &'a mut BTreeMap<u32, Vec<usize>>,
+    poly_idx: u32,
+) -> &'a [usize] {
+    cache
+        .entry(poly_idx)
+        .or_insert_with(|| {
+            let poly = &mesh.polys()[poly_idx as usize];
+            let mut local = Vec::new();
+            for ao in active_obs {
+                if ao.overlaps_aabb(poly.aabb_min, poly.aabb_max) {
+                    local.push(ao.idx);
+                }
+            }
+            local
+        })
+        .as_slice()
 }
 
 /// Computes a deterministic optimal path on `mesh` from `start` to `goal` using
-/// A* over the polygon adjacency graph followed by exact `O(N)` deque funnel string-pulling.
+/// A* over the polygon adjacency graph followed by exact `O(N)` deque funnel string-pulling
+/// (with portal-keyed intra-polygon obstacle routing when dynamic blocking obstacles overlap the mesh).
 pub fn find_path(
     mesh: &NavMesh,
     start: Vec3,
@@ -2413,52 +3784,38 @@ pub fn find_path(
         });
     };
 
+    let (mesh_min, mesh_max) = mesh.bounds();
+    let active_obs =
+        build_active_obstacles(query.obstacles, query.agent_radius, mesh_min, mesh_max);
+    if !active_obs.is_empty() {
+        return Ok(find_path_with_obstacles(
+            mesh,
+            start_pt,
+            goal_pt,
+            query,
+            &active_obs,
+        ));
+    }
+
+    // Fast path: no active blocking obstacles overlap the mesh bounds at all.
+    if start_pt.poly == goal_pt.poly {
+        let mut waypoints = Vec::with_capacity(2);
+        waypoints.push(start_pt.pos);
+        if vec3_len_sq(goal_pt.pos - start_pt.pos) > 1e-8 {
+            waypoints.push(goal_pt.pos);
+        }
+        return Ok(NavPath {
+            status: PathStatus::Complete,
+            waypoints,
+            poly_corridor: vec![start_pt.poly],
+            expansions: 1,
+        });
+    }
+
     let polys = mesh.polys();
     let verts = mesh.vertices();
     let n_polys = polys.len();
     let min_cost = mesh.min_cost_mul();
-
-    // Same-polygon path: verify segment `[start_pt.pos, goal_pt.pos]` against dynamic
-    // blocking obstacles; if blocked, attempt an interior tangent detour, or else try
-    // routing out through unblocked neighbor portals back around the obstacle.
-    let same_poly_bypass = if start_pt.poly == goal_pt.poly {
-        if !segment_blocked_by_obstacles(
-            query.obstacles,
-            start_pt.pos,
-            goal_pt.pos,
-            query.agent_radius,
-        ) {
-            let mut waypoints = Vec::with_capacity(2);
-            waypoints.push(start_pt.pos);
-            if vec3_len_sq(goal_pt.pos - start_pt.pos) > 1e-8 {
-                waypoints.push(goal_pt.pos);
-            }
-            return Ok(NavPath {
-                status: PathStatus::Complete,
-                waypoints,
-                poly_corridor: vec![start_pt.poly],
-                expansions: 1,
-            });
-        }
-        if let Some(detour) = same_poly_obstacle_detour(
-            mesh,
-            start_pt.poly,
-            start_pt.pos,
-            goal_pt.pos,
-            query.obstacles,
-            query.agent_radius,
-        ) {
-            return Ok(NavPath {
-                status: PathStatus::Complete,
-                waypoints: detour,
-                poly_corridor: vec![start_pt.poly],
-                expansions: 1,
-            });
-        }
-        true
-    } else {
-        false
-    };
 
     let mut g_score = vec![f32::INFINITY; n_polys];
     let mut parent = vec![u32::MAX; n_polys];
@@ -2466,77 +3823,17 @@ pub fn find_path(
     let mut closed = vec![false; n_polys];
 
     let mut open = BinaryHeap::new();
-    let mut bypass_goal_neighbors: Vec<bool> = Vec::new();
-
-    if same_poly_bypass {
-        // Seed A* with walkable neighbors reachable via an unobstructed portal from `start_pt.pos`,
-        // and mark neighbors whose portal reaches `goal_pt.pos` unobstructed as valid exit targets.
-        bypass_goal_neighbors.resize(n_polys, false);
-        closed[start_pt.poly as usize] = true;
-        entry_pos[start_pt.poly as usize] = start_pt.pos;
-        g_score[start_pt.poly as usize] = 0.0;
-
-        let sp = &polys[start_pt.poly as usize];
-        let edge_count = sp.verts.len();
-        for ei in 0..edge_count {
-            let Some(nb) = sp.neighbors[ei] else {
-                continue;
-            };
-            let nb_idx = nb as usize;
-            let nb_poly = &polys[nb_idx];
-            if (nb_poly.area_mask & query.area_mask) == 0 {
-                continue;
-            }
-            let v_right = verts[sp.verts[ei] as usize];
-            let v_left = verts[sp.verts[(ei + 1) % edge_count] as usize];
-            let Some((_, _, pass_mid)) =
-                portal_clear_subsegment(query.obstacles, v_left, v_right, query.agent_radius)
-            else {
-                continue;
-            };
-            if !segment_blocked_by_obstacles(
-                query.obstacles,
-                pass_mid,
-                goal_pt.pos,
-                query.agent_radius,
-            ) {
-                bypass_goal_neighbors[nb_idx] = true;
-            }
-            if !segment_blocked_by_obstacles(
-                query.obstacles,
-                start_pt.pos,
-                pass_mid,
-                query.agent_radius,
-            ) {
-                let edge_cost =
-                    vec3_len(pass_mid - start_pt.pos) * (0.5 * (sp.cost_mul + nb_poly.cost_mul));
-                if edge_cost < g_score[nb_idx] {
-                    g_score[nb_idx] = edge_cost;
-                    parent[nb_idx] = start_pt.poly;
-                    entry_pos[nb_idx] = pass_mid;
-                    let h = vec3_len(goal_pt.pos - pass_mid) * min_cost;
-                    open.push(OpenNode {
-                        f_ord: f32_total_order_key(edge_cost + h),
-                        g_ord: f32_total_order_key(edge_cost),
-                        poly: nb,
-                    });
-                }
-            }
-        }
-    } else {
-        g_score[start_pt.poly as usize] = 0.0;
-        entry_pos[start_pt.poly as usize] = start_pt.pos;
-        let h0 = vec3_len(goal_pt.pos - start_pt.pos) * min_cost;
-        open.push(OpenNode {
-            f_ord: f32_total_order_key(h0),
-            g_ord: f32_total_order_key(0.0),
-            poly: start_pt.poly,
-        });
-    }
+    g_score[start_pt.poly as usize] = 0.0;
+    entry_pos[start_pt.poly as usize] = start_pt.pos;
+    let h0 = vec3_len(goal_pt.pos - start_pt.pos) * min_cost;
+    open.push(OpenNode {
+        f_ord: f32_total_order_key(h0),
+        g_ord: f32_total_order_key(0.0),
+        poly: start_pt.poly,
+    });
 
     let mut expansions = 0u32;
     let mut reached_goal = false;
-    let mut reached_bypass_poly: Option<u32> = None;
     let mut best_frontier = start_pt.poly;
     // Always track unscaled Euclidean distance matching `cur_h` (independent of `min_cost`).
     let mut best_frontier_h = vec3_len(goal_pt.pos - start_pt.pos);
@@ -2549,13 +3846,7 @@ pub fn find_path(
         closed[cur] = true;
         expansions += 1;
 
-        if same_poly_bypass {
-            if bypass_goal_neighbors[cur] {
-                reached_goal = true;
-                reached_bypass_poly = Some(node.poly);
-                break;
-            }
-        } else if node.poly == goal_pt.poly {
+        if node.poly == goal_pt.poly {
             reached_goal = true;
             break;
         }
@@ -2590,13 +3881,7 @@ pub fn find_path(
 
             let v_right = verts[cur_poly.verts[ei] as usize];
             let v_left = verts[cur_poly.verts[(ei + 1) % edge_count] as usize];
-
-            // Exact interval-union obstacle clearance across ALL blocking obstacles.
-            let Some((_, _, pass_mid)) =
-                portal_clear_subsegment(query.obstacles, v_left, v_right, query.agent_radius)
-            else {
-                continue;
-            };
+            let pass_mid = (v_left + v_right) * 0.5;
 
             let step_dist = vec3_len(pass_mid - cur_pos);
             let edge_cost = step_dist * (0.5 * (cur_poly.cost_mul + nb_poly.cost_mul));
@@ -2618,16 +3903,12 @@ pub fn find_path(
     }
 
     let (status, end_poly, end_pos) = if reached_goal {
-        if let Some(bp) = reached_bypass_poly {
-            (PathStatus::Complete, bp, goal_pt.pos)
-        } else {
-            (PathStatus::Complete, goal_pt.poly, goal_pt.pos)
-        }
+        (PathStatus::Complete, goal_pt.poly, goal_pt.pos)
     } else if expansions >= query.max_expansions {
         let pos = if best_frontier == start_pt.poly {
             start_pt.pos
         } else {
-            polys[best_frontier as usize].center
+            poly_surface_center(mesh, best_frontier)
         };
         (PathStatus::Partial, best_frontier, pos)
     } else {
@@ -2650,18 +3931,17 @@ pub fn find_path(
         trace = parent[trace as usize];
     }
     corridor.reverse();
-    if reached_bypass_poly.is_some() {
-        corridor.push(goal_pt.poly);
-    }
 
-    let waypoints = funnel_string_pull(
-        mesh,
-        &corridor,
-        start_pt.pos,
-        end_pos,
-        query.obstacles,
-        query.agent_radius,
-    );
+    let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(corridor.len());
+    for w in corridor.windows(2) {
+        if let Some((left, right)) = mesh.portal_vertices(w[0], w[1]) {
+            portals.push((left, right));
+        } else {
+            let mid = (polys[w[0] as usize].center + polys[w[1] as usize].center) * 0.5;
+            portals.push((mid, mid));
+        }
+    }
+    let waypoints = funnel_string_pull_with_portals(start_pt.pos, end_pos, &portals);
     Ok(NavPath {
         status,
         waypoints,
@@ -2670,8 +3950,930 @@ pub fn find_path(
     })
 }
 
+/// Portal-keyed obstacle-aware A* over `(poly, entry_edge, gap_idx)` with intra-polygon detour
+/// verification, multi-gap portal selection, and verified funnel / corridor-shortcutted output.
+fn find_path_with_obstacles(
+    mesh: &NavMesh,
+    start_pt: NavPoint,
+    goal_pt: NavPoint,
+    query: &PathQuery<'_>,
+    active_obs: &[ActiveObstacle],
+) -> NavPath {
+    let polys = mesh.polys();
+    let verts = mesh.vertices();
+    let min_cost = mesh.min_cost_mul();
+    let mut local_obs_cache: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+
+    // Early reject if start or goal itself lies strictly inside an active blocking obstacle.
+    {
+        let start_obs = poly_local_obs(mesh, active_obs, &mut local_obs_cache, start_pt.poly);
+        if point_blocked_by_obs_indices(
+            query.obstacles,
+            start_obs,
+            start_pt.pos,
+            query.agent_radius,
+        ) {
+            return NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions: 0,
+            };
+        }
+        // Fast direct same-polygon path when `[start_pt.pos, goal_pt.pos]` is completely clear.
+        if start_pt.poly == goal_pt.poly {
+            if point_blocked_by_obs_indices(
+                query.obstacles,
+                start_obs,
+                goal_pt.pos,
+                query.agent_radius,
+            ) {
+                return NavPath {
+                    status: PathStatus::Unreachable,
+                    waypoints: Vec::new(),
+                    poly_corridor: Vec::new(),
+                    expansions: 0,
+                };
+            }
+            let start_planar = poly_is_planar(verts, &polys[start_pt.poly as usize]);
+            let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
+            let m = poly_surface_segment_points(
+                mesh,
+                start_pt.poly,
+                start_planar,
+                start_pt.pos,
+                goal_pt.pos,
+                &mut pts,
+            );
+            let direct_clear = pts[..m].windows(2).all(|seg| {
+                !segment_blocked_by_obs_indices(
+                    query.obstacles,
+                    start_obs,
+                    seg[0],
+                    seg[1],
+                    query.agent_radius,
+                )
+            });
+            if direct_clear {
+                let mut waypoints =
+                    Vec::with_capacity(if start_planar { 2 } else { MAX_POLY_VERTS });
+                if start_planar {
+                    waypoints.push(start_pt.pos);
+                    // Planar same-poly fast path matches obstacle-free collapse within `1e-4 m`,
+                    // whereas non-planar polygons preserve distinct `b != a` endpoints (and any
+                    // internal fan-diagonal crease points) to retain micro vertical drops.
+                    if vec3_len_sq(goal_pt.pos - start_pt.pos) > 1e-8 {
+                        waypoints.push(goal_pt.pos);
+                    }
+                } else {
+                    waypoints.extend_from_slice(&pts[..m]);
+                }
+                return NavPath {
+                    status: PathStatus::Complete,
+                    waypoints,
+                    poly_corridor: vec![start_pt.poly],
+                    expansions: 1,
+                };
+            }
+        } else {
+            let goal_obs = poly_local_obs(mesh, active_obs, &mut local_obs_cache, goal_pt.poly);
+            if point_blocked_by_obs_indices(
+                query.obstacles,
+                goal_obs,
+                goal_pt.pos,
+                query.agent_radius,
+            ) {
+                return NavPath {
+                    status: PathStatus::Unreachable,
+                    waypoints: Vec::new(),
+                    poly_corridor: Vec::new(),
+                    expansions: 0,
+                };
+            }
+        }
+    }
+
+    let mut states: Vec<SearchState> = Vec::with_capacity(64);
+    let mut state_map: BTreeMap<(u32, u8, u8), usize> = BTreeMap::new();
+    let mut open: BinaryHeap<OpenState> = BinaryHeap::new();
+
+    let start_key = (start_pt.poly, START_EDGE, 0);
+    states.push(SearchState {
+        poly: start_pt.poly,
+        entry_edge: START_EDGE,
+        gap_idx: 0,
+        g_score: 0.0,
+        parent: None,
+        portal: None,
+        step_pos: start_pt.pos,
+        entry_pos: start_pt.pos,
+        stepped_portal: false,
+        leg_corners: Vec::new(),
+        closed: false,
+    });
+    state_map.insert(start_key, 0);
+    let h0 = vec3_len(goal_pt.pos - start_pt.pos) * min_cost;
+    open.push(OpenState {
+        f_ord: f32_total_order_key(h0),
+        g_ord: f32_total_order_key(0.0),
+        poly: start_pt.poly,
+        entry_edge: START_EDGE,
+        gap_idx: 0,
+        state_idx: 0,
+    });
+
+    let goal_key = (goal_pt.poly, GOAL_EDGE, 0);
+    let mut expansions = 0u32;
+    let mut reached_goal_state: Option<usize> = None;
+    let mut best_frontier_state = 0usize;
+    let mut best_frontier_h = vec3_len(goal_pt.pos - start_pt.pos);
+    let mut cur_local_buf: Vec<usize> = Vec::with_capacity(16);
+    let mut riser_obs_buf: Vec<usize> = Vec::with_capacity(16);
+    let mut blocked_buf: Vec<(f32, f32)> = Vec::with_capacity(16);
+    let mut gaps_buf: Vec<(Vec3, Vec3, Vec3)> = Vec::with_capacity(MAX_PORTAL_GAPS);
+
+    while let Some(node) = open.pop() {
+        let cur_idx = node.state_idx as usize;
+        if states[cur_idx].closed {
+            continue;
+        }
+        states[cur_idx].closed = true;
+
+        if states[cur_idx].entry_edge == GOAL_EDGE {
+            reached_goal_state = Some(cur_idx);
+            break;
+        }
+
+        expansions += 1;
+        let cur_poly_idx = states[cur_idx].poly;
+        let cur_g = states[cur_idx].g_score;
+        let cur_pos = states[cur_idx].entry_pos;
+        let cur_poly = &polys[cur_poly_idx as usize];
+
+        let cur_h = vec3_len(goal_pt.pos - cur_pos);
+        let cur_frontier_key = (
+            f32_total_order_key(cur_h),
+            cur_poly_idx,
+            states[cur_idx].entry_edge,
+            states[cur_idx].gap_idx,
+        );
+        let best_st = &states[best_frontier_state];
+        let best_frontier_key = (
+            f32_total_order_key(best_frontier_h),
+            best_st.poly,
+            best_st.entry_edge,
+            best_st.gap_idx,
+        );
+        if cur_frontier_key < best_frontier_key {
+            best_frontier_h = cur_h;
+            best_frontier_state = cur_idx;
+        }
+
+        // Copy cached local obstacles into a reusable buffer so `local_obs_cache` remains free for neighbors.
+        cur_local_buf.clear();
+        cur_local_buf.extend_from_slice(poly_local_obs(
+            mesh,
+            active_obs,
+            &mut local_obs_cache,
+            cur_poly_idx,
+        ));
+
+        // If we are inside `goal_pt.poly`, verify an unobstructed leg to `goal_pt.pos` and relax
+        // the virtual goal state `(goal_pt.poly, GOAL_EDGE, 0)` so A* picks the true shortest entry.
+        if cur_poly_idx == goal_pt.poly
+            && let Some((leg_corners, leg_len)) = poly_obstacle_leg(
+                mesh,
+                cur_poly_idx,
+                cur_pos,
+                goal_pt.pos,
+                &cur_local_buf,
+                query.obstacles,
+                query.agent_radius,
+            )
+        {
+            relax_search_state(
+                &mut states,
+                &mut state_map,
+                &mut open,
+                RelaxTransition {
+                    key: goal_key,
+                    tentative_g: cur_g + leg_len * cur_poly.cost_mul,
+                    h_score: 0.0,
+                    parent: cur_idx,
+                    portal: None,
+                    step_pos: goal_pt.pos,
+                    entry_pos: goal_pt.pos,
+                    stepped_portal: false,
+                    leg_corners,
+                },
+            );
+        }
+
+        if expansions >= query.max_expansions {
+            if let Some(&goal_idx) = state_map.get(&goal_key)
+                && states[goal_idx].g_score.is_finite()
+            {
+                reached_goal_state = Some(goal_idx);
+            }
+            break;
+        }
+
+        let edge_count = cur_poly.verts.len();
+        for ei in 0..edge_count {
+            let Some(nb) = cur_poly.neighbors[ei] else {
+                continue;
+            };
+            let nb_poly = &polys[nb as usize];
+            if (nb_poly.area_mask & query.area_mask) == 0 {
+                continue;
+            }
+
+            let v_right = verts[cur_poly.verts[ei] as usize];
+            let v_left = verts[cur_poly.verts[(ei + 1) % edge_count] as usize];
+
+            let nb_local = poly_local_obs(mesh, active_obs, &mut local_obs_cache, nb);
+            let nb_dirty = !nb_local.is_empty();
+            let nb_edge = if nb_dirty {
+                find_reciprocal_edge(mesh, cur_poly_idx, ei, nb)
+            } else {
+                CLEAN_EDGE
+            };
+
+            let nb_y_l = dmath::clamp(
+                mesh.poly_surface_y(nb, v_left.x, v_left.z),
+                nb_poly.aabb_min.y,
+                nb_poly.aabb_max.y,
+            );
+            let nb_y_r = dmath::clamp(
+                mesh.poly_surface_y(nb, v_right.x, v_right.z),
+                nb_poly.aabb_min.y,
+                nb_poly.aabb_max.y,
+            );
+            let stepped_portal =
+                (nb_y_l - v_left.y).abs() > 1e-4 || (nb_y_r - v_right.y).abs() > 1e-4;
+            riser_obs_buf.clear();
+            if stepped_portal {
+                let riser_min = Vec3::new(
+                    dmath::min(v_left.x, v_right.x),
+                    dmath::min(dmath::min(v_left.y, v_right.y), dmath::min(nb_y_l, nb_y_r)),
+                    dmath::min(v_left.z, v_right.z),
+                );
+                let riser_max = Vec3::new(
+                    dmath::max(v_left.x, v_right.x),
+                    dmath::max(dmath::max(v_left.y, v_right.y), dmath::max(nb_y_l, nb_y_r)),
+                    dmath::max(v_left.z, v_right.z),
+                );
+                for ao in active_obs {
+                    if ao.overlaps_aabb(riser_min, riser_max) {
+                        riser_obs_buf.push(ao.idx);
+                    }
+                }
+            }
+            let stepped_riser = if !riser_obs_buf.is_empty() {
+                Some((riser_obs_buf.as_slice(), nb_y_l, nb_y_r))
+            } else {
+                None
+            };
+
+            // Fast path when `cur_poly` is clean and no active obstacles overlap a stepped riser.
+            if cur_local_buf.is_empty() && stepped_riser.is_none() {
+                let pass_mid = (v_left + v_right) * 0.5;
+                let nb_y = if stepped_portal {
+                    dmath::clamp(
+                        mesh.poly_surface_y(nb, pass_mid.x, pass_mid.z),
+                        nb_poly.aabb_min.y,
+                        nb_poly.aabb_max.y,
+                    )
+                } else {
+                    pass_mid.y
+                };
+                let nb_entry_pos = if (nb_y - pass_mid.y).abs() > 1e-4 {
+                    Vec3::new(pass_mid.x, nb_y, pass_mid.z)
+                } else {
+                    pass_mid
+                };
+                if nb_dirty
+                    && point_blocked_by_obs_indices(
+                        query.obstacles,
+                        nb_local,
+                        nb_entry_pos,
+                        query.agent_radius,
+                    )
+                {
+                    continue;
+                }
+                if (nb_entry_pos.y - pass_mid.y).abs() > 1e-4
+                    && segment_blocked_by_active_obs(
+                        active_obs,
+                        query.obstacles,
+                        pass_mid,
+                        nb_entry_pos,
+                        query.agent_radius,
+                    )
+                {
+                    continue;
+                }
+
+                let step_len = vec3_len(pass_mid - cur_pos) + (nb_entry_pos.y - pass_mid.y).abs();
+                relax_search_state(
+                    &mut states,
+                    &mut state_map,
+                    &mut open,
+                    RelaxTransition {
+                        key: (nb, nb_edge, 0),
+                        tentative_g: cur_g + step_len * cur_poly.cost_mul,
+                        h_score: vec3_len(goal_pt.pos - nb_entry_pos) * min_cost,
+                        parent: cur_idx,
+                        portal: Some((v_left, v_right)),
+                        step_pos: pass_mid,
+                        entry_pos: nb_entry_pos,
+                        stepped_portal,
+                        leg_corners: Vec::new(),
+                    },
+                );
+                continue;
+            }
+
+            // Dirty `cur_poly` or obstacle-overlapping stepped riser: sweep all passable portal
+            // gaps and verify intra-polygon reachability.
+            portal_clear_gaps_into(
+                query.obstacles,
+                &cur_local_buf,
+                stepped_riser,
+                (v_left, v_right),
+                query.agent_radius,
+                &mut blocked_buf,
+                &mut gaps_buf,
+            );
+            for (gap_i, &(sub_l, sub_r, pass_mid)) in gaps_buf.iter().enumerate() {
+                let nb_gap_idx = if nb_dirty { gap_i as u8 } else { 0 };
+                let nb_key = (nb, nb_edge, nb_gap_idx);
+                if let Some(&existing_idx) = state_map.get(&nb_key)
+                    && states[existing_idx].closed
+                {
+                    continue;
+                }
+
+                let nb_y = if stepped_portal {
+                    dmath::clamp(
+                        mesh.poly_surface_y(nb, pass_mid.x, pass_mid.z),
+                        nb_poly.aabb_min.y,
+                        nb_poly.aabb_max.y,
+                    )
+                } else {
+                    pass_mid.y
+                };
+                let nb_entry_pos = if (nb_y - pass_mid.y).abs() > 1e-4 {
+                    Vec3::new(pass_mid.x, nb_y, pass_mid.z)
+                } else {
+                    pass_mid
+                };
+                if nb_dirty
+                    && point_blocked_by_obs_indices(
+                        query.obstacles,
+                        nb_local,
+                        nb_entry_pos,
+                        query.agent_radius,
+                    )
+                {
+                    continue;
+                }
+                if (nb_entry_pos.y - pass_mid.y).abs() > 1e-4
+                    && segment_blocked_by_active_obs(
+                        active_obs,
+                        query.obstacles,
+                        pass_mid,
+                        nb_entry_pos,
+                        query.agent_radius,
+                    )
+                {
+                    continue;
+                }
+
+                let Some((leg_corners, leg_len)) = poly_obstacle_leg(
+                    mesh,
+                    cur_poly_idx,
+                    cur_pos,
+                    pass_mid,
+                    &cur_local_buf,
+                    query.obstacles,
+                    query.agent_radius,
+                ) else {
+                    continue;
+                };
+
+                let step_len = leg_len + (nb_entry_pos.y - pass_mid.y).abs();
+                relax_search_state(
+                    &mut states,
+                    &mut state_map,
+                    &mut open,
+                    RelaxTransition {
+                        key: nb_key,
+                        tentative_g: cur_g + step_len * cur_poly.cost_mul,
+                        h_score: vec3_len(goal_pt.pos - nb_entry_pos) * min_cost,
+                        parent: cur_idx,
+                        portal: Some((sub_l, sub_r)),
+                        step_pos: pass_mid,
+                        entry_pos: nb_entry_pos,
+                        stepped_portal,
+                        leg_corners,
+                    },
+                );
+            }
+        }
+    }
+
+    let (status, end_state_idx) = if let Some(goal_idx) = reached_goal_state {
+        (PathStatus::Complete, goal_idx)
+    } else if expansions >= query.max_expansions {
+        (PathStatus::Partial, best_frontier_state)
+    } else {
+        return NavPath {
+            status: PathStatus::Unreachable,
+            waypoints: Vec::new(),
+            poly_corridor: Vec::new(),
+            expansions,
+        };
+    };
+
+    // Reconstruct state chain from start (`0`) to `end_state_idx`.
+    let mut state_chain: Vec<usize> = Vec::new();
+    let mut trace = Some(end_state_idx);
+    let mut guard = 0usize;
+    while let Some(s_idx) = trace {
+        state_chain.push(s_idx);
+        if s_idx == 0 || guard >= states.len() {
+            break;
+        }
+        trace = states[s_idx].parent;
+        guard += 1;
+    }
+    state_chain.reverse();
+
+    // Build deduplicated polygon corridor, recorded sub-portals, and verified safe waypoint chain.
+    // Each `safe_chain` node stores `(pos, owning_poly, is_step_boundary)`.
+    let mut corridor: Vec<u32> = Vec::with_capacity(state_chain.len());
+    let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(state_chain.len());
+    let mut safe_chain: Vec<(Vec3, u32, bool)> = Vec::with_capacity(state_chain.len() * 2);
+    let mut has_revisited_poly = false;
+    let first_poly_ref = &polys[states[state_chain[0]].poly as usize];
+    let corridor_ref_plane = if poly_is_planar(verts, first_poly_ref) {
+        poly_newell_normal_f64(verts, first_poly_ref).map(|n| {
+            let v0 = verts[first_poly_ref.verts[0] as usize];
+            ([v0.x as f64, v0.y as f64, v0.z as f64], n)
+        })
+    } else {
+        None
+    };
+    let mut has_non_coplanar_edge = corridor_ref_plane.is_none();
+    let mut seen_corridor_polys: BTreeSet<u32> = BTreeSet::new();
+
+    for (pos_i, &s_idx) in state_chain.iter().enumerate() {
+        let st = &states[s_idx];
+        if corridor.last().copied() != Some(st.poly) {
+            if !seen_corridor_polys.insert(st.poly) {
+                has_revisited_poly = true;
+            }
+            corridor.push(st.poly);
+        }
+        if pos_i == 0 {
+            safe_chain.push((st.entry_pos, st.poly, false));
+        } else {
+            let parent_poly = states[state_chain[pos_i - 1]].poly;
+            if let Some(portal) = st.portal {
+                portals.push(portal);
+            }
+            let parent_poly_ref = &polys[parent_poly as usize];
+            let parent_planar = poly_is_planar(verts, parent_poly_ref);
+            for &corner in &st.leg_corners {
+                push_safe_chain_point(&mut safe_chain, corner, parent_poly, false);
+            }
+            let stepped = st.entry_pos != st.step_pos;
+            let cur_poly_ref = &polys[st.poly as usize];
+            if let Some((ref_pt, ref_n)) = corridor_ref_plane {
+                if !poly_coplanar_with_plane(verts, cur_poly_ref, ref_pt, ref_n) {
+                    has_non_coplanar_edge = true;
+                }
+            } else {
+                has_non_coplanar_edge = true;
+            }
+            let edge_coplanar = parent_planar
+                && poly_newell_normal_f64(verts, parent_poly_ref).is_some_and(|pn| {
+                    let pv0 = verts[parent_poly_ref.verts[0] as usize];
+                    poly_coplanar_with_plane(
+                        verts,
+                        cur_poly_ref,
+                        [pv0.x as f64, pv0.y as f64, pv0.z as f64],
+                        pn,
+                    )
+                });
+            let non_coplanar = st.stepped_portal || stepped || !edge_coplanar;
+            if non_coplanar {
+                has_non_coplanar_edge = true;
+            }
+            let step_poly = if stepped { parent_poly } else { st.poly };
+            push_safe_chain_point(&mut safe_chain, st.step_pos, step_poly, non_coplanar);
+            if stepped {
+                push_safe_chain_point(&mut safe_chain, st.entry_pos, st.poly, true);
+            }
+        }
+    }
+
+    // For `Partial` paths on a non-start frontier polygon, advance to the frontier polygon center
+    // ONLY when an unobstructed intra-polygon leg exists; otherwise stop safely at `entry_pos`.
+    let mut end_pos = states[end_state_idx].entry_pos;
+    if status == PathStatus::Partial && end_state_idx != 0 {
+        let f_poly = states[end_state_idx].poly;
+        let center = poly_surface_center(mesh, f_poly);
+        let f_local: Vec<usize> =
+            poly_local_obs(mesh, active_obs, &mut local_obs_cache, f_poly).to_vec();
+        if let Some((leg_corners, _)) = poly_obstacle_leg(
+            mesh,
+            f_poly,
+            end_pos,
+            center,
+            &f_local,
+            query.obstacles,
+            query.agent_radius,
+        ) {
+            for corner in leg_corners {
+                push_safe_chain_point(&mut safe_chain, corner, f_poly, false);
+            }
+            push_safe_chain_point(&mut safe_chain, center, f_poly, false);
+            end_pos = center;
+        }
+    }
+
+    // Try exact recorded-portal funnel string-pulling on globally coplanar simple corridors first;
+    // accept it iff every pulled chord clears all active blocking obstacles. Stepped portals,
+    // curved/hinged slopes, and non-planar saddle polygons bypass 3D funnel pulling because a
+    // straight 3D chord across non-coplanar geometry can dip beneath an upper-deck obstacle or
+    // fly above a ramp/trough obstacle while cutting through it on the walkable surface;
+    // `shortcut_safe_chain` verifies every segment on globally coplanar polygon planes.
+    let waypoints = if !has_revisited_poly && !has_non_coplanar_edge && corridor.len() > 1 {
+        let pulled = funnel_string_pull_with_portals(start_pt.pos, end_pos, &portals);
+        let funnel_clear = pulled.first().copied() == Some(start_pt.pos)
+            && pulled.last().copied() == Some(end_pos)
+            && (pulled.len() >= 2 || start_pt.pos == end_pos)
+            && pulled.windows(2).all(|ab| {
+                !segment_blocked_by_active_obs(
+                    active_obs,
+                    query.obstacles,
+                    ab[0],
+                    ab[1],
+                    query.agent_radius,
+                )
+            });
+        if funnel_clear {
+            pulled
+        } else {
+            shortcut_safe_chain(mesh, &safe_chain, active_obs, query)
+        }
+    } else {
+        shortcut_safe_chain(mesh, &safe_chain, active_obs, query)
+    };
+
+    NavPath {
+        status,
+        waypoints,
+        poly_corridor: corridor,
+        expansions,
+    }
+}
+
+struct RelaxTransition {
+    key: (u32, u8, u8),
+    tentative_g: f32,
+    h_score: f32,
+    parent: usize,
+    portal: Option<(Vec3, Vec3)>,
+    step_pos: Vec3,
+    entry_pos: Vec3,
+    stepped_portal: bool,
+    leg_corners: Vec<Vec3>,
+}
+
+fn relax_search_state(
+    states: &mut Vec<SearchState>,
+    state_map: &mut BTreeMap<(u32, u8, u8), usize>,
+    open: &mut BinaryHeap<OpenState>,
+    tr: RelaxTransition,
+) {
+    let (poly, entry_edge, gap_idx) = tr.key;
+    let state_idx = match state_map.get(&tr.key).copied() {
+        Some(idx) => {
+            if states[idx].closed || tr.tentative_g >= states[idx].g_score {
+                return;
+            }
+            idx
+        }
+        None => {
+            let idx = states.len();
+            states.push(SearchState {
+                poly,
+                entry_edge,
+                gap_idx,
+                g_score: f32::INFINITY,
+                parent: None,
+                portal: None,
+                step_pos: tr.step_pos,
+                entry_pos: tr.entry_pos,
+                stepped_portal: tr.stepped_portal,
+                leg_corners: Vec::new(),
+                closed: false,
+            });
+            state_map.insert(tr.key, idx);
+            idx
+        }
+    };
+    let st = &mut states[state_idx];
+    st.g_score = tr.tentative_g;
+    st.parent = Some(tr.parent);
+    st.portal = tr.portal;
+    st.step_pos = tr.step_pos;
+    st.entry_pos = tr.entry_pos;
+    st.stepped_portal = tr.stepped_portal;
+    st.leg_corners = tr.leg_corners;
+    open.push(OpenState {
+        f_ord: f32_total_order_key(tr.tentative_g + tr.h_score),
+        g_ord: f32_total_order_key(tr.tentative_g),
+        poly,
+        entry_edge,
+        gap_idx,
+        state_idx: state_idx as u32,
+    });
+}
+
+#[inline]
+fn push_safe_chain_point(
+    chain: &mut Vec<(Vec3, u32, bool)>,
+    pt: Vec3,
+    poly: u32,
+    is_step_boundary: bool,
+) {
+    if let Some(last) = chain.last_mut()
+        && last.0 == pt
+    {
+        // Preserve the outgoing polygon ownership and step-boundary status when points coincide.
+        last.1 = poly;
+        last.2 |= is_step_boundary;
+        return;
+    }
+    chain.push((pt, poly, is_step_boundary));
+}
+
+/// Checks whether straight segment `[a, b]` stays strictly inside globally coplanar allowed
+/// corridor polygons (Cyrus–Beck polygon walk constrained to `allowed_slice`) and arrives at `b`
+/// on an expected polygon.
+fn raycast_in_allowed_polys(
+    mesh: &NavMesh,
+    a: Vec3,
+    start_poly: u32,
+    b: Vec3,
+    allowed_slice: &[(Vec3, u32, bool)],
+    end_polys: [u32; 2],
+    area_mask: u32,
+) -> bool {
+    let polys = mesh.polys();
+    let verts = mesh.vertices();
+    let dx = b.x - a.x;
+    let dz = b.z - a.z;
+    let disp_len = (dx * dx + dz * dz).sqrt();
+    if disp_len <= 1e-6 {
+        return true;
+    }
+    let start_poly_ref = &polys[start_poly as usize];
+    if !poly_is_planar(verts, start_poly_ref) {
+        return false;
+    }
+    let Some(start_plane_n) = poly_newell_normal_f64(verts, start_poly_ref) else {
+        return false;
+    };
+    let sv0 = verts[start_poly_ref.verts[0] as usize];
+    let start_plane_pt = [sv0.x as f64, sv0.y as f64, sv0.z as f64];
+
+    let mut cur_poly = start_poly;
+    let mut prev_poly: Option<u32> = None;
+    let mut t_cur = 0.0_f32;
+    let max_steps = allowed_slice.len() + 2;
+    let arrive_eps = dmath::max(2.0 * f32::EPSILON, dmath::min(1e-6, 1e-4 / disp_len));
+
+    for _ in 0..max_steps {
+        let poly = &polys[cur_poly as usize];
+        let n = poly.verts.len();
+        let mut best_exit: Option<(f32, f32, bool, usize)> = None;
+        for ei in 0..n {
+            let va = verts[poly.verts[ei] as usize];
+            let vb = verts[poly.verts[(ei + 1) % n] as usize];
+            let ex = vb.x - va.x;
+            let ez = vb.z - va.z;
+            let e_len_sq = ex * ex + ez * ez;
+            let Some(out_n) = try_normalize_xz(Vec3::new(-ez, 0.0, ex)) else {
+                continue;
+            };
+            let denom = out_n.x * dx + out_n.z * dz;
+            if denom <= 1e-6 * disp_len {
+                continue;
+            }
+            let num = (va.x - a.x) * out_n.x + (va.z - a.z) * out_n.z;
+            let t = num / denom;
+            let t_clamped = dmath::clamp(t, t_cur, 1.0 + 1e-5);
+            let ix = a.x + dx * t_clamped;
+            let iz = a.z + dz * t_clamped;
+            let e_len = e_len_sq.sqrt();
+            let u = ((ix - va.x) * ex + (iz - va.z) * ez) / e_len_sq;
+            let seg_err = if u < 0.0 {
+                (-u) * e_len
+            } else if u > 1.0 {
+                (u - 1.0) * e_len
+            } else {
+                0.0
+            };
+            let passable = poly.neighbors[ei].is_some_and(|nb| {
+                let nb_poly = &polys[nb as usize];
+                if (nb_poly.area_mask & area_mask) == 0
+                    || Some(nb) == prev_poly
+                    || (nb != end_polys[0]
+                        && nb != end_polys[1]
+                        && !allowed_slice.iter().any(|&(_, p, _)| p == nb))
+                {
+                    return false;
+                }
+                // Only shortcut across contiguous polygons globally coplanar with `start_poly` so
+                // a shortcut can never jump a stepped seam, curved ramp, shallow hinge, or saddle.
+                if !poly_coplanar_with_plane(verts, nb_poly, start_plane_pt, start_plane_n) {
+                    return false;
+                }
+                let nb_ya = dmath::clamp(
+                    mesh.poly_surface_y(nb, va.x, va.z),
+                    nb_poly.aabb_min.y,
+                    nb_poly.aabb_max.y,
+                );
+                let nb_yb = dmath::clamp(
+                    mesh.poly_surface_y(nb, vb.x, vb.z),
+                    nb_poly.aabb_min.y,
+                    nb_poly.aabb_max.y,
+                );
+                (nb_ya - va.y).abs() <= 1e-4 && (nb_yb - vb.y).abs() <= 1e-4
+            });
+            let is_better = match best_exit {
+                None => true,
+                Some((bt, berr, bpass, _)) => {
+                    if (t_clamped - bt).abs() * disp_len > 1e-4 {
+                        t_clamped < bt
+                    } else if (seg_err - berr).abs() > 1e-5 {
+                        seg_err < berr
+                    } else {
+                        passable && !bpass
+                    }
+                }
+            };
+            if is_better {
+                best_exit = Some((t_clamped, seg_err, passable, ei));
+            }
+        }
+
+        let arrived = match best_exit {
+            None => true,
+            Some((t_exit, _, _, _)) => t_exit >= 1.0 - arrive_eps,
+        };
+        if arrived {
+            if (cur_poly != end_polys[0] && cur_poly != end_polys[1])
+                || !mesh.point_in_poly_xz(cur_poly, b.x, b.z)
+            {
+                return false;
+            }
+            let y = mesh.poly_surface_y(cur_poly, b.x, b.z);
+            let hit_pt = Vec3::new(b.x, y, b.z);
+            return vec3_len_sq(hit_pt - b) <= 1e-6;
+        }
+
+        let Some((t_exit, _, passable, exit_edge)) = best_exit else {
+            return false;
+        };
+        if !passable {
+            return false;
+        }
+        let Some(nb) = poly.neighbors[exit_edge] else {
+            return false;
+        };
+        prev_poly = Some(cur_poly);
+        cur_poly = nb;
+        t_cur = dmath::max(t_cur, t_exit);
+    }
+
+    false
+}
+
+/// Applies bounded greedy shortcutting (`window <= SHORTCUT_WINDOW`) to a verified obstacle-free
+/// polyline while preserving corridor containment, vertical terrain inflections, non-planar
+/// polygon creases, stepped portal transitions, area traversal cost weights, and obstacle
+/// clearance.
+fn shortcut_safe_chain(
+    mesh: &NavMesh,
+    chain: &[(Vec3, u32, bool)],
+    active_obs: &[ActiveObstacle],
+    query: &PathQuery<'_>,
+) -> Vec<Vec3> {
+    let n = chain.len();
+    if n <= 2 {
+        let mut out = Vec::with_capacity(n);
+        for &(pt, _, _) in chain {
+            if out.last().copied() != Some(pt) {
+                out.push(pt);
+            }
+        }
+        return out;
+    }
+
+    let polys = mesh.polys();
+    let verts = mesh.vertices();
+    let mut out = Vec::with_capacity(n);
+    out.push(chain[0].0);
+
+    let mut i = 0usize;
+    while i + 1 < n {
+        let a = chain[i].0;
+        let poly_a = chain[i].1;
+        if !poly_is_planar(verts, &polys[poly_a as usize]) {
+            let next_pt = chain[i + 1].0;
+            if out.last().copied() != Some(next_pt) {
+                out.push(next_pt);
+            }
+            i += 1;
+            continue;
+        }
+        let base_cost = polys[poly_a as usize].cost_mul;
+        let max_j = (n - 1).min(i + SHORTCUT_WINDOW);
+        let mut chosen = i + 1;
+
+        for j in ((i + 2)..=max_j).rev() {
+            let b = chain[j].0;
+            let ab_xz_sq = dist_sq_xz(a, b);
+            if ab_xz_sq <= 1e-10 {
+                continue;
+            }
+            // Keep uniform traversal cost, stepped portal endpoints, and coplanar Y across all
+            // skipped vertices so shortcuts never cut through mud or shave off elevation steps.
+            let mut cost_and_y_ok = true;
+            for k in (i + 1)..j {
+                if chain[k].2 || (polys[chain[k].1 as usize].cost_mul - base_cost).abs() > 1e-5 {
+                    cost_and_y_ok = false;
+                    break;
+                }
+                let pk = chain[k].0;
+                let t = dmath::clamp(
+                    ((pk.x - a.x) * (b.x - a.x) + (pk.z - a.z) * (b.z - a.z)) / ab_xz_sq,
+                    0.0,
+                    1.0,
+                );
+                let y_line = a.y + (b.y - a.y) * t;
+                if (pk.y - y_line).abs() > 1e-3 {
+                    cost_and_y_ok = false;
+                    break;
+                }
+            }
+            if !cost_and_y_ok {
+                continue;
+            }
+            if segment_blocked_by_active_obs(active_obs, query.obstacles, a, b, query.agent_radius)
+            {
+                continue;
+            }
+            let end_poly_b = if (polys[chain[j].1 as usize].cost_mul - base_cost).abs() <= 1e-5 {
+                chain[j].1
+            } else {
+                chain[j - 1].1
+            };
+            let same_poly = chain[i..=j].iter().all(|&(_, p, _)| p == poly_a);
+            let surface_ok = same_poly
+                || raycast_in_allowed_polys(
+                    mesh,
+                    a,
+                    poly_a,
+                    b,
+                    &chain[i..j],
+                    [chain[j - 1].1, end_poly_b],
+                    query.area_mask,
+                );
+            if surface_ok {
+                chosen = j;
+                break;
+            }
+        }
+
+        let next_pt = chain[chosen].0;
+        if out.last().copied() != Some(next_pt) {
+            out.push(next_pt);
+        }
+        i = chosen;
+    }
+
+    out
+}
+
 /// Exact deterministic `O(N)` Lee–Preparata double-ended funnel string-pulling algorithm
-/// over a connected polygon corridor.
+/// over a precomputed sequence of `(left, right)` corridor portals.
 ///
 /// Uses our verified CCW `+Y` winding convention where `tri_area_xz(p, q, r) > 0` means
 /// `p -> q -> r` turns strictly LEFT (CCW from `+Y`) and `tri_area_xz(p, q, r) < 0` turns
@@ -2682,16 +4884,13 @@ pub fn find_path(
 /// - `right_chain` (`apex -> R_0 -> R_1 -> ...`) bends strictly RIGHT (`tri_area_xz < -1e-6`).
 ///
 /// Each portal endpoint is pushed at most once and popped at most once, guaranteeing linear
-/// `O(corridor.len())` time with zero truncation and zero wall shortcuts.
-fn funnel_string_pull(
-    mesh: &NavMesh,
-    corridor: &[u32],
+/// `O(portals.len())` time with zero truncation and zero wall shortcuts.
+fn funnel_string_pull_with_portals(
     start: Vec3,
     end: Vec3,
-    obstacles: &[ObstacleFootprint],
-    agent_radius: f32,
+    corridor_portals: &[(Vec3, Vec3)],
 ) -> Vec<Vec3> {
-    if corridor.len() <= 1 {
+    if corridor_portals.is_empty() {
         let mut out = vec![start];
         if vec3_len_sq(end - start) > 1e-8 {
             out.push(end);
@@ -2701,26 +4900,6 @@ fn funnel_string_pull(
 
     const AREA_EPS: f32 = 1e-6;
 
-    // Build portal sequence `[(L_1, R_1), ..., (L_{k-1}, R_{k-1}), (end, end)]`, trimming
-    // any portal partially occluded by dynamic blocking obstacles to its widest clear gap.
-    let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(corridor.len());
-    for w in corridor.windows(2) {
-        if let Some((left, right)) = mesh.portal_vertices(w[0], w[1]) {
-            if let Some((sub_l, sub_r, _)) =
-                portal_clear_subsegment(obstacles, left, right, agent_radius)
-            {
-                portals.push((sub_l, sub_r));
-            } else {
-                portals.push((left, right));
-            }
-        } else {
-            let mid =
-                (mesh.polys()[w[0] as usize].center + mesh.polys()[w[1] as usize].center) * 0.5;
-            portals.push((mid, mid));
-        }
-    }
-    portals.push((end, end));
-
     let mut out: Vec<Vec3> = Vec::with_capacity(8);
     out.push(start);
 
@@ -2728,7 +4907,7 @@ fn funnel_string_pull(
     let mut left_chain: VecDeque<Vec3> = VecDeque::with_capacity(16);
     let mut right_chain: VecDeque<Vec3> = VecDeque::with_capacity(16);
 
-    for (new_left, new_right) in portals {
+    for &(new_left, new_right) in corridor_portals.iter().chain(std::iter::once(&(end, end))) {
         // 1. Advance left funnel chain with `new_left`.
         let left_tip = left_chain.back().copied().unwrap_or(apex);
         if !same_xz(left_tip, new_left) {
@@ -3912,6 +6091,2999 @@ mod tests {
             );
             assert!(thin_box.fast_reject_xz_point(0.0, 0.0, 0.0));
             assert!(thin_box.fast_reject_xz_segment(-1.0, 0.0, 1.0, 0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn riser_y_overlap_t_crossed_slopes_and_edge_cases() {
+        use super::*;
+        let eps = 1e-12;
+        // 1. Crossed-slope strictly interior E_hi exclusion:
+        //    y_c(t) = 4 - 4t, y_n(t) = 4t; obstacle y_lo = 0.3, y_hi = 1.7.
+        //    Both > 1.7 on (0.425, 0.575) -> exact overlap is [0.0, 0.425] U [0.575, 1.0].
+        let (ivs, n) = riser_y_overlap_t(4.0, 0.0, 0.0, 4.0, 0.3, 1.7);
+        assert_eq!(n, 2);
+        assert!((ivs[0].0 - 0.0).abs() < eps && (ivs[0].1 - 0.425).abs() < eps);
+        assert!((ivs[1].0 - 0.575).abs() < eps && (ivs[1].1 - 1.0).abs() < eps);
+
+        // 2. Crossed-slope strictly interior E_lo exclusion:
+        //    y_c(t) = 4 - 4t, y_n(t) = 4t; obstacle y_lo = 2.3, y_hi = 3.7.
+        //    Both < 2.3 on (0.425, 0.575) -> exact overlap is [0.0, 0.425] U [0.575, 1.0].
+        let (ivs, n) = riser_y_overlap_t(4.0, 0.0, 0.0, 4.0, 2.3, 3.7);
+        assert_eq!(n, 2);
+        assert!((ivs[0].0 - 0.0).abs() < eps && (ivs[0].1 - 0.425).abs() < eps);
+        assert!((ivs[1].0 - 0.575).abs() < eps && (ivs[1].1 - 1.0).abs() < eps);
+
+        // 3. Flat decks: full overlap vs strictly disjoint above/below.
+        let (ivs, n) = riser_y_overlap_t(0.0, 0.0, 1.4, 1.4, 0.1, 1.3);
+        assert_eq!(n, 1);
+        assert_eq!(ivs[0], (0.0, 1.0));
+        assert_eq!(riser_y_overlap_t(0.0, 0.0, 1.4, 1.4, 1.5, 2.5).1, 0);
+        assert_eq!(riser_y_overlap_t(0.0, 0.0, 1.4, 1.4, -2.0, -0.1).1, 0);
+
+        // 4. Parallel ascending and descending stepped ramps trimmed at one end.
+        let (ivs, n) = riser_y_overlap_t(0.0, 4.0, 1.0, 5.0, 1.5, 3.5);
+        assert_eq!(n, 1);
+        // Both < 1.5 for t < (1.5 - 1.0)/4 = 0.125; both > 3.5 for t > 3.5/4 = 0.875.
+        assert!((ivs[0].0 - 0.125).abs() < eps && (ivs[0].1 - 0.875).abs() < eps);
+        let (ivs, n) = riser_y_overlap_t(4.0, 0.0, 5.0, 1.0, 1.5, 3.5);
+        assert_eq!(n, 1);
+        assert!((ivs[0].0 - 0.125).abs() < eps && (ivs[0].1 - 0.875).abs() < eps);
+
+        // 5. Exact single-point touching (`ty0 == ty1` at interior `0.5`, `0.0`, and `1.0`).
+        let (ivs, n) = riser_y_overlap_t(0.0, 4.0, 0.0, 4.0, 2.0, 2.0);
+        assert_eq!(n, 1);
+        assert!((ivs[0].0 - 0.5).abs() < eps && (ivs[0].1 - 0.5).abs() < eps);
+        let (ivs, n) = riser_y_overlap_t(0.0, 4.0, 0.0, 4.0, -1.0, 0.0);
+        assert_eq!(n, 1);
+        assert_eq!(ivs[0], (0.0, 0.0));
+        let (ivs, n) = riser_y_overlap_t(0.0, 4.0, 0.0, 4.0, 4.0, 5.0);
+        assert_eq!(n, 1);
+        assert_eq!(ivs[0], (1.0, 1.0));
+
+        // 6. Negative-Y and large-Y (`MAX_NAV_COORD`-scale) precision check.
+        let (ivs, n) = riser_y_overlap_t(-10.0, -6.0, -6.0, -10.0, -9.7, -8.3);
+        assert_eq!(n, 2);
+        assert!((ivs[0].0 - 0.0).abs() < eps && (ivs[0].1 - 0.425).abs() < eps);
+        assert!((ivs[1].0 - 0.575).abs() < eps && (ivs[1].1 - 1.0).abs() < eps);
+
+        let base = 99_990.0;
+        let (ivs, n) =
+            riser_y_overlap_t(base + 4.0, base, base, base + 4.0, base + 0.3, base + 1.7);
+        assert_eq!(n, 2);
+        assert!((ivs[0].0 - 0.0).abs() < 1e-9 && (ivs[0].1 - 0.425).abs() < 1e-9);
+        assert!((ivs[1].0 - 0.575).abs() < 1e-9 && (ivs[1].1 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn crossed_slope_and_stepped_upper_deck_find_path_regressions() {
+        use super::*;
+        use crate::mesh::{PolyInput, RawPolySpec};
+
+        // 1. Pass 2 P1 #2 exact crossed-slope stepped portal counterexample:
+        //    cur_poly: [-4, 0] x [0, 4] with y = 4 - z (CCW from +Y: (-4,4,0), (-4,0,4), (0,0,4), (0,4,0))
+        //    nb_poly:  [0, 4]  x [0, 4] with y = z     (CCW from +Y: (0,0,0), (0,4,4), (4,4,4), (4,0,0))
+        let crossed_verts = vec![
+            Vec3::new(-4.0, 4.0, 0.0), // 0
+            Vec3::new(-4.0, 0.0, 4.0), // 1
+            Vec3::new(0.0, 0.0, 4.0),  // 2
+            Vec3::new(0.0, 4.0, 0.0),  // 3
+            Vec3::new(0.0, 0.0, 0.0),  // 4
+            Vec3::new(0.0, 4.0, 4.0),  // 5
+            Vec3::new(4.0, 4.0, 4.0),  // 6
+            Vec3::new(4.0, 0.0, 0.0),  // 7
+        ];
+        let crossed_mesh = NavMesh::from_raw_parts(
+            crossed_verts,
+            vec![
+                RawPolySpec {
+                    verts: vec![0, 1, 2, 3],
+                    neighbors: vec![None, None, Some(1), None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+                RawPolySpec {
+                    verts: vec![4, 5, 6, 7],
+                    neighbors: vec![Some(0), None, None, None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+            ],
+            1,
+        )
+        .unwrap();
+        let side_south = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 2.0, 0.95),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 3.0, 0.95), // seals z in [0.0, 1.9]
+            true,
+        );
+        let side_north = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 2.0, 3.05),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 3.0, 0.95), // seals z in [2.1, 4.0]
+            true,
+        );
+        // Center gap z in [1.9, 2.1] has y_c, y_n in [1.9, 2.1].
+        // E_hi obstacle at y=1.0 (y_lo=0.3, y_hi=1.7 < 1.9) and E_lo obstacle at y=3.0 (y_lo=2.3 > 2.1)
+        // must BOTH leave the center gap open (`Complete`), while an obstacle at y=2.0 seals it (`Unreachable`).
+        for open_y in [1.0_f32, 3.0_f32] {
+            let obs_open = ObstacleFootprint::from_pose(
+                Vec3::new(0.0, open_y, 2.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 0.2, 0.1),
+                true,
+            );
+            let obs = [side_south, side_north, obs_open];
+            let res = find_path(
+                &crossed_mesh,
+                Vec3::new(-2.0, 2.0, 2.0),
+                Vec3::new(2.0, 2.0, 2.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.status,
+                PathStatus::Complete,
+                "crossed-slope open center gap with obstacle at y={open_y} must be Complete"
+            );
+        }
+        let obs_sealing = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 2.0, 2.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 0.2, 0.15),
+            true,
+        );
+        let sealed_obs = [side_south, side_north, obs_sealing];
+        let sealed = find_path(
+            &crossed_mesh,
+            Vec3::new(-2.0, 2.0, 2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &PathQuery {
+                agent_radius: 0.0,
+                obstacles: &sealed_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sealed.status,
+            PathStatus::Unreachable,
+            "crossed-slope obstacle spanning y=2.0 must seal the center gap"
+        );
+
+        // 2. Pass 2 P1 #1 exact stepped upper-deck underpass counterexample:
+        //    poly 0: [0,5]x[0,10] at y=0.0; poly 1: [5,10]x[0,10] at y=1.4.
+        //    obs at (5.6, 1.5, 5.0), half_extents=(0.5, 0.1, 1.5) (`y_lo=0.9, y_hi=2.1`).
+        let step_verts = vec![
+            Vec3::new(0.0, 0.0, 0.0),   // 0
+            Vec3::new(0.0, 0.0, 10.0),  // 1
+            Vec3::new(5.0, 0.0, 10.0),  // 2
+            Vec3::new(5.0, 0.0, 0.0),   // 3
+            Vec3::new(5.0, 1.4, 0.0),   // 4
+            Vec3::new(5.0, 1.4, 10.0),  // 5
+            Vec3::new(10.0, 1.4, 10.0), // 6
+            Vec3::new(10.0, 1.4, 0.0),  // 7
+        ];
+        let step_mesh = NavMesh::from_raw_parts(
+            step_verts,
+            vec![
+                RawPolySpec {
+                    verts: vec![0, 1, 2, 3],
+                    neighbors: vec![None, None, Some(1), None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+                RawPolySpec {
+                    verts: vec![4, 5, 6, 7],
+                    neighbors: vec![Some(0), None, None, None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+            ],
+            1,
+        )
+        .unwrap();
+        let upper_obs = ObstacleFootprint::from_pose(
+            Vec3::new(5.6, 1.5, 5.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 0.1, 1.5),
+            true,
+        );
+        let path = find_path(
+            &step_mesh,
+            Vec3::new(2.0, 0.0, 5.0),
+            Vec3::new(8.5, 1.4, 5.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &[upper_obs],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        for ab in path.waypoints.windows(2) {
+            assert!(
+                upper_obs
+                    .blocked_interval_on_segment(ab[0], ab[1], 0.4)
+                    .is_none(),
+                "3D segment {:?} -> {:?} penetrated upper obstacle",
+                ab[0],
+                ab[1]
+            );
+            if dist_sq_xz(ab[0], ab[1]) > 1e-8 {
+                for s in 0..=32 {
+                    let t = s as f32 / 32.0;
+                    let pt = ab[0].lerp(ab[1], t);
+                    let deck_y = if pt.x < 5.0 { 0.0 } else { 1.4 };
+                    let surf_pt = Vec3::new(pt.x, deck_y, pt.z);
+                    assert!(
+                        upper_obs.push_out_xz(surf_pt, 0.4).is_none(),
+                        "walkable-surface point {surf_pt:?} along {:?} -> {:?} penetrated upper obstacle",
+                        ab[0],
+                        ab[1]
+                    );
+                }
+            }
+        }
+
+        // 3. Pass 3 P1 #1(a): Crossed-slope stepped portal where `pass_mid = (0, 2, 2)` crosses at
+        //    `dy == 0`, with an obstacle on `poly 1` at `(0.5, 3.8, 3.8)` (`y_lo = 3.2`):
+        //    must NOT accept a 3D funnel chord dipping under `y = 3.2`!
+        let cross_obs = ObstacleFootprint::from_pose(
+            Vec3::new(0.5, 3.8, 3.8),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.4, 0.1, 0.3),
+            true,
+        );
+        let cross_path = find_path(
+            &crossed_mesh,
+            Vec3::new(-2.0, 0.2, 3.8),
+            Vec3::new(2.0, 3.8, 3.8),
+            &PathQuery {
+                agent_radius: 0.0,
+                obstacles: &[cross_obs],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cross_path.status, PathStatus::Complete);
+        for ab in cross_path.waypoints.windows(2) {
+            assert!(
+                cross_obs
+                    .blocked_interval_on_segment(ab[0], ab[1], 0.0)
+                    .is_none(),
+                "crossed-slope 3D segment {:?} -> {:?} penetrated obstacle",
+                ab[0],
+                ab[1]
+            );
+            for s in 0..=32 {
+                let pt = ab[0].lerp(ab[1], s as f32 / 32.0);
+                let poly_idx = if pt.x < 0.0 { 0 } else { 1 };
+                let surf_y = crossed_mesh.poly_surface_y(poly_idx, pt.x, pt.z);
+                let surf_pt = Vec3::new(pt.x, surf_y, pt.z);
+                assert!(
+                    cross_obs.push_out_xz(surf_pt, 0.0).is_none(),
+                    "crossed-slope walkable point {surf_pt:?} along {:?} -> {:?} penetrated obstacle",
+                    ab[0],
+                    ab[1]
+                );
+            }
+        }
+
+        // 4. Pass 3 P1 #1(b): Contiguous flat-to-ramp slope hinge (`poly 0` flat y=0, `poly 1`
+        //    ramp y=x-5) with obstacle at `(5.6, 0.6, 5.0)` (`y_hi = 1.2`):
+        //    must NOT accept a 3D funnel chord flying above `y = 1.2` over the ramp obstacle!
+        let hinge_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(5.0, 0.0, 10.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                Vec3::new(10.0, 5.0, 10.0),
+                Vec3::new(10.0, 5.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let ramp_obs = ObstacleFootprint::from_pose(
+            Vec3::new(5.6, 0.6, 5.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.1, 0.1, 1.5),
+            true,
+        );
+        let hinge_path = find_path(
+            &hinge_mesh,
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(10.0, 5.0, 5.0),
+            &PathQuery {
+                agent_radius: 0.4,
+                obstacles: &[ramp_obs],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hinge_path.status, PathStatus::Complete);
+        for ab in hinge_path.waypoints.windows(2) {
+            assert!(
+                ramp_obs
+                    .blocked_interval_on_segment(ab[0], ab[1], 0.4)
+                    .is_none(),
+                "slope-hinge 3D segment {:?} -> {:?} penetrated ramp obstacle",
+                ab[0],
+                ab[1]
+            );
+            for s in 0..=32 {
+                let pt = ab[0].lerp(ab[1], s as f32 / 32.0);
+                let poly_idx = if pt.x < 5.0 { 0 } else { 1 };
+                let surf_y = hinge_mesh.poly_surface_y(poly_idx, pt.x, pt.z);
+                let surf_pt = Vec3::new(pt.x, surf_y, pt.z);
+                assert!(
+                    ramp_obs.push_out_xz(surf_pt, 0.4).is_none(),
+                    "slope-hinge walkable point {surf_pt:?} along {:?} -> {:?} penetrated ramp obstacle",
+                    ab[0],
+                    ab[1]
+                );
+            }
+        }
+
+        // 5. Pass 3 P2 #2: `point_segment_dist_sq_xz` stays finite (never NaN) even on extreme
+        //    `1e35` coordinates from singular-axis mutated obstacles.
+        let extreme_d2 = point_segment_dist_sq_xz(
+            Vec3::new(1e35, 0.0, -1e35),
+            Vec3::ZERO,
+            Vec3::new(1e5, 0.0, 1e5),
+        );
+        assert!(extreme_d2.is_finite() && extreme_d2 > 0.0);
+    }
+
+    #[test]
+    fn curved_ramp_shallow_hinge_and_saddle_quad_regressions() {
+        use super::*;
+        use crate::mesh::PolyInput;
+
+        let segment_clears_surface = |mesh: &NavMesh,
+                                      a: Vec3,
+                                      b: Vec3,
+                                      obs: &[ObstacleFootprint],
+                                      r: f32,
+                                      poly_at: &dyn Fn(f32, f32) -> u32|
+         -> bool {
+            for o in obs {
+                if o.blocked_interval_on_segment(a, b, r).is_some() {
+                    return false;
+                }
+                // Exact XZ overlap probe (independent of 3D chord Y): if `[a, b]` crosses `o`'s
+                // inflated XZ footprint at all, test `t0`, `0.5*(t0+t1)`, and `t1` projected onto
+                // the true walkable surface `poly_surface_y` so a sparse grid can never jump over
+                // a narrow obstacle on a long segment.
+                let a_xz = Vec3::new(a.x, o.center.y, a.z);
+                let b_xz = Vec3::new(b.x, o.center.y, b.z);
+                if let Some((t0, t1)) = o.blocked_interval_on_segment(a_xz, b_xz, r) {
+                    let tm = 0.5 * (t0 + t1);
+                    for t in [t0, tm, t1] {
+                        let x = a.x + (b.x - a.x) * t;
+                        let z = a.z + (b.z - a.z) * t;
+                        let pi = poly_at(x, z);
+                        let surf_y = mesh.poly_surface_y(pi, x, z);
+                        if o.push_out_xz(Vec3::new(x, surf_y, z), r).is_some() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            for s in 0..=32 {
+                let pt = a.lerp(b, s as f32 / 32.0);
+                let pi = poly_at(pt.x, pt.z);
+                let surf_y = mesh.poly_surface_y(pi, pt.x, pt.z);
+                let surf_pt = Vec3::new(pt.x, surf_y, pt.z);
+                for o in obs {
+                    if o.push_out_xz(surf_pt, r).is_some() {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let verify_clear_on_surface = |mesh: &NavMesh,
+                                       path: &NavPath,
+                                       obs: &[ObstacleFootprint],
+                                       r: f32,
+                                       poly_at: &dyn Fn(f32, f32) -> u32,
+                                       label: &str| {
+            assert!(
+                path.waypoints.len() >= 2,
+                "{label}: expected >= 2 waypoints, got {:?}",
+                path.waypoints
+            );
+            for ab in path.waypoints.windows(2) {
+                assert!(
+                    segment_clears_surface(mesh, ab[0], ab[1], obs, r, poly_at),
+                    "{label}: segment {:?} -> {:?} penetrated obstacle in 3D or on walkable surface",
+                    ab[0],
+                    ab[1]
+                );
+            }
+        };
+
+        // 1. Pass 4 P1 #1(a): 100-poly curved ramp (`dx = 1 m`, slope step `0.00095` rad/poly ->
+        //    pairwise `||Δn||^2 ~ 9e-7` bypassed the superseded Pass 3 `1e-6` check, cumulative
+        //    rise `~4.71 m`) with obstacle at `(51.5, surf_y - 0.50, 5.0)` (`hy = 0.05` -> `y_hi`
+        //    just above surface while straight chord flies at `~2.43 m`).
+        {
+            let n_steps = 100usize;
+            let mut verts = Vec::with_capacity((n_steps + 1) * 2);
+            let mut y = 0.0_f64;
+            for k in 0..=n_steps {
+                let x = k as f32;
+                verts.push(Vec3::new(x, y as f32, 0.0));
+                verts.push(Vec3::new(x, y as f32, 10.0));
+                y += (k as f64) * 0.00095;
+            }
+            let mut polys = Vec::with_capacity(n_steps);
+            for k in 0..n_steps {
+                let b = (k * 2) as u32;
+                polys.push(PolyInput::new(vec![b, b + 1, b + 3, b + 2]));
+            }
+            let curved = NavMesh::from_polys(verts, &polys).unwrap();
+            let surf_y_51 = curved.poly_surface_y(51, 51.5, 5.0);
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(51.5, surf_y_51 - 0.50, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.2, 0.05, 1.5),
+                true,
+            )];
+            let end_y = curved.poly_surface_y((n_steps - 1) as u32, 99.5, 5.0);
+            let start = Vec3::new(0.5, 0.0, 5.0);
+            let goal = Vec3::new(99.5, end_y, 5.0);
+            let poly_at =
+                |x: f32, _z: f32| (x.floor() as i32).clamp(0, (n_steps - 1) as i32) as u32;
+            // Prove the helper non-vacuously rejects the flying direct chord `[start, goal]`.
+            assert!(
+                !segment_clears_surface(&curved, start, goal, &obs, 0.4, &poly_at),
+                "sanity: flying 3D chord on 100-poly curved ramp must fail surface check"
+            );
+            let path = find_path(
+                &curved,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &obs,
+                    max_expansions: 512,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(path.status, PathStatus::Complete);
+            assert!(
+                path.waypoints.len() >= 3,
+                "100-poly curved ramp must detour around surface obstacle, got {:?}",
+                path.waypoints
+            );
+            verify_clear_on_surface(&curved, &path, &obs, 0.4, &poly_at, "100-poly curved ramp");
+        }
+
+        // 2. Pass 4 P1 #1(b): Single shallow `1250 m` hinge (both upward `+0.00096` and downward
+        //    `-0.00096` -> `||Δn||^2 ~ 9.2e-7`, far elevation `±1.2 m`) with obstacle at
+        //    `(1251.0, ∓0.5, 5.0)` (`hy = 0.05`), where a straight chord flies `0.55 m` above/below.
+        for sign in [1.0_f32, -1.0_f32] {
+            let far_y = sign * 1.2;
+            let hinge = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(1250.0, 0.0, 10.0),
+                    Vec3::new(1250.0, 0.0, 0.0),
+                    Vec3::new(2500.0, far_y, 10.0),
+                    Vec3::new(2500.0, far_y, 0.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(1251.0, -sign * 0.5, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.2, 0.05, 1.5),
+                true,
+            )];
+            let start = Vec3::new(1.0, 0.0, 5.0);
+            let goal = Vec3::new(2499.0, far_y, 5.0);
+            let poly_at = |x: f32, _z: f32| if x < 1250.0 { 0 } else { 1 };
+            assert!(
+                !segment_clears_surface(&hinge, start, goal, &obs, 0.4, &poly_at),
+                "sanity: flying 3D chord on 1250 m hinge must fail surface check"
+            );
+            let path = find_path(
+                &hinge,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(path.status, PathStatus::Complete);
+            assert!(
+                path.waypoints.len() >= 3,
+                "1250 m shallow hinge must detour around surface obstacle, got {:?}",
+                path.waypoints
+            );
+            verify_clear_on_surface(
+                &hinge,
+                &path,
+                &obs,
+                0.4,
+                &poly_at,
+                if sign > 0.0 {
+                    "1250m upward shallow hinge"
+                } else {
+                    "1250m downward shallow hinge"
+                },
+            );
+        }
+
+        // 3. Pass 4 P1 #1(c): Identical-normal twisted/saddle quads (`poly 0` and `poly 1` both
+        //    have exact Newell normal `(0, 1, 0)`, while `poly 0`'s fan diagonal `v0-v2` drops
+        //    to `y = 0.0`). Verify single-quad detour, two-quad detour, full-diagonal sealing,
+        //    and overhead-above-trough underpass (emitting exact diagonal crease waypoints).
+        {
+            let saddle_verts = vec![
+                Vec3::new(0.0, 0.0, 0.0),   // 0
+                Vec3::new(0.0, 2.0, 10.0),  // 1
+                Vec3::new(10.0, 0.0, 10.0), // 2
+                Vec3::new(10.0, 2.0, 0.0),  // 3
+                Vec3::new(20.0, 2.0, 10.0), // 4
+                Vec3::new(20.0, 0.0, 0.0),  // 5
+            ];
+            let saddle_one = NavMesh::from_polys(
+                saddle_verts[..4].to_vec(),
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let saddle_two = NavMesh::from_polys(
+                saddle_verts,
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let trough_obs = [ObstacleFootprint::from_pose(
+                Vec3::new(5.0, -0.2, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 0.05, 1.5),
+                true,
+            )];
+
+            // 3a. Single saddle quad detour around trough obstacle.
+            let p_single = find_path(
+                &saddle_one,
+                Vec3::new(1.0, 0.8, 5.0),
+                Vec3::new(9.0, 0.8, 5.0),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &trough_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_single.status, PathStatus::Complete);
+            verify_clear_on_surface(
+                &saddle_one,
+                &p_single,
+                &trough_obs,
+                0.4,
+                &|_x, _z| 0,
+                "single saddle quad trough detour",
+            );
+
+            // 3b. Two identical-normal saddle quads detour around trough obstacle on poly 0.
+            let p_two = find_path(
+                &saddle_two,
+                Vec3::new(1.0, 0.8, 5.0),
+                Vec3::new(19.0, 1.2, 5.0),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &trough_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_two.status, PathStatus::Complete);
+            verify_clear_on_surface(
+                &saddle_two,
+                &p_two,
+                &trough_obs,
+                0.4,
+                &|x, _z| if x < 10.0 { 0 } else { 1 },
+                "two saddle quads trough detour",
+            );
+
+            // 3c. Full-diagonal sealing wall along `x = z` trough (`y = -0.2, hy = 0.05 => y_hi = 0.35`)
+            //     must return `Unreachable` even though the 3D straight chord at `y = 0.8` clears `0.35`.
+            let diag_seal = [ObstacleFootprint::from_pose(
+                Vec3::new(5.0, -0.2, 5.0),
+                scrim_math::spatial::quat_from_rotation_y(-core::f32::consts::FRAC_PI_4),
+                ObstacleShape::Box,
+                Vec3::new(8.0, 0.05, 0.4),
+                true,
+            )];
+            let p_sealed = find_path(
+                &saddle_two,
+                Vec3::new(1.0, 0.8, 5.0),
+                Vec3::new(19.0, 1.2, 5.0),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &diag_seal,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                p_sealed.status,
+                PathStatus::Unreachable,
+                "full-diagonal trough wall on saddle quad must seal the walkable surface"
+            );
+
+            // 3d. Overhead obstacle hovering at `y = 1.2` (`y_lo = 0.65`) strictly above the
+            //     `y = 0.0` diagonal trough: path drops to crease `(5, 0, 5)` and stays clear in 3D.
+            let overhead_obs = [ObstacleFootprint::from_pose(
+                Vec3::new(5.0, 1.2, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 0.05, 1.5),
+                true,
+            )];
+            let p_under = find_path(
+                &saddle_one,
+                Vec3::new(1.0, 0.8, 5.0),
+                Vec3::new(9.0, 0.8, 5.0),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &overhead_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_under.status, PathStatus::Complete);
+            verify_clear_on_surface(
+                &saddle_one,
+                &p_under,
+                &overhead_obs,
+                0.4,
+                &|_x, _z| 0,
+                "single saddle quad overhead underpass",
+            );
+        }
+
+        // 4. Pass 4 P2 #2: Sloped polygon where `start` and `end` both sit at `y = 0.0` (`z = 0`),
+        //    while a narrow `0.015 m` two-cylinder throat sits uphill at `z = 6.0` (`y = 3.0`)
+        //    behind a sealing downhill wall: `cyl_pairs` must filter against `poly.aabb_min/max.y`
+        //    (not `[start.y, end.y]`) so the uphill cylinder throat is discovered.
+        {
+            let slope = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-5.0, 0.0, 0.0),
+                    Vec3::new(-5.0, 5.0, 10.0),
+                    Vec3::new(5.0, 5.0, 10.0),
+                    Vec3::new(5.0, 0.0, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            // Two cylinders at `x = 0`, `z = 6.0 ± 1.4075` (`r_obs = 1.0, r = 0.4 => ra = 1.4`,
+            // gap `= 0.015 m`) with `y = 3.0` (`y_lo = 2.0, y_hi = 4.0`, completely disjoint from
+            // `start.y = end.y = 0.0`!), flanked by boxes sealing `z in [0, 4.6]` and `[7.4, 10]`.
+            let slope_obs = [
+                ObstacleFootprint::from_pose(
+                    Vec3::new(0.0, 1.0, 2.0),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 3.0, 2.8),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    Vec3::new(0.0, 4.5, 9.5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 2.0, 2.5),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    Vec3::new(0.0, 2.3, 4.5925),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(1.0, 0.5, 1.0),
+                    true,
+                ),
+                ObstacleFootprint::from_pose(
+                    Vec3::new(0.0, 3.7, 7.4075),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(1.0, 0.5, 1.0),
+                    true,
+                ),
+            ];
+            let p_slope = find_path(
+                &slope,
+                Vec3::new(-4.0, 0.25, 0.5),
+                Vec3::new(4.0, 0.25, 0.5),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &slope_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                p_slope.status,
+                PathStatus::Complete,
+                "uphill 0.015 m cylinder throat on sloped polygon must not be filtered out by start/end Y"
+            );
+            verify_clear_on_surface(
+                &slope,
+                &p_slope,
+                &slope_obs,
+                0.4,
+                &|_x, _z| 0,
+                "sloped uphill cylinder throat",
+            );
+        }
+
+        // 5. Pass 5 P1 #1: `Partial` frontier advance on a non-planar saddle polygon must project
+        //    `poly.center` onto `poly_surface_y` instead of terminating at floating `(5, 1, 5)`
+        //    directly above an obstacle covering `(5, 0, 5)` on the diagonal trough.
+        {
+            let partial_saddle = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-5.0, 0.0, 0.0),  // 0
+                    Vec3::new(-5.0, 2.0, 10.0), // 1
+                    Vec3::new(0.0, 2.0, 10.0),  // 2
+                    Vec3::new(0.0, 0.0, 0.0),   // 3
+                    Vec3::new(10.0, 0.0, 10.0), // 4
+                    Vec3::new(10.0, 2.0, 0.0),  // 5
+                    Vec3::new(20.0, 0.0, 10.0), // 6
+                    Vec3::new(20.0, 2.0, 0.0),  // 7
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                    PolyInput::new(vec![5, 4, 6, 7]),
+                ],
+            )
+            .unwrap();
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(5.0, -0.3, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 0.05, 0.5),
+                true,
+            )];
+            let p_part = find_path(
+                &partial_saddle,
+                Vec3::new(-4.0, 1.0, 5.0),
+                Vec3::new(19.0, 1.0, 5.0),
+                &PathQuery {
+                    agent_radius: 0.4,
+                    obstacles: &obs,
+                    max_expansions: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_part.status, PathStatus::Partial);
+            verify_clear_on_surface(
+                &partial_saddle,
+                &p_part,
+                &obs,
+                0.4,
+                &|x, _z| {
+                    if x < 0.0 {
+                        0
+                    } else if x < 10.0 {
+                        1
+                    } else {
+                        2
+                    }
+                },
+                "Partial frontier on non-planar saddle",
+            );
+        }
+
+        // 6. Pass 5 P1 #2: Large `100_000 m` saddle quad where `start` sits one `f32` ULP before
+        //    the diagonal (`t ~ 7.8e-8 < 1e-7`): must NOT drop the diagonal crease breakpoint.
+        {
+            let huge_saddle = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 100_000.0, 100_000.0),
+                    Vec3::new(100_000.0, 0.0, 100_000.0),
+                    Vec3::new(100_000.0, 100_000.0, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start_x = 50_000.0_f32.next_down();
+            let start_y = huge_saddle.poly_surface_y(0, start_x, 50_000.0);
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(50_000.0, -0.497, 50_000.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.002, 0.0, 1.0),
+                true,
+            )];
+            let p_huge = find_path(
+                &huge_saddle,
+                Vec3::new(start_x, start_y, 50_000.0),
+                Vec3::new(100_000.0, 50_000.0, 50_000.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_huge.status, PathStatus::Complete);
+            // Verify the direct chord `[start, goal]` was NOT accepted across the crease obstacle.
+            assert!(
+                p_huge.waypoints.len() >= 3,
+                "100_000 m saddle diagonal crease must trigger detour, got {:?}",
+                p_huge.waypoints
+            );
+            verify_clear_on_surface(
+                &huge_saddle,
+                &p_huge,
+                &obs,
+                0.0,
+                &|_x, _z| 0,
+                "100_000 m saddle diagonal crease",
+            );
+        }
+
+        // 7. Pass 5 P1 #3: Steep twisted quad (`normal.y ~ 0.001 >= 1e-3`, `v3.y = 999.019`)
+        //    has perpendicular vertex error `9.5e-6 <= 1e-5` yet `9.5 mm` vertical deviation:
+        //    `poly_is_planar` must reject it and `find_path` must not fly over a thin trough obstacle.
+        {
+            let steep_quad = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(1.0, 999.0, 10.0),
+                    Vec3::new(1.0, 999.019, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            assert!(
+                !poly_is_planar(steep_quad.vertices(), &steep_quad.polys()[0]),
+                "steep twisted quad with 9.5 mm vertical deviation must not classify as planar"
+            );
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(0.5, 499.002, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(2e-6, 0.0, 1.0),
+                true,
+            )];
+            let p_steep = find_path(
+                &steep_quad,
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::new(1.0, 999.0095, 5.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_steep.status, PathStatus::Complete);
+            verify_clear_on_surface(
+                &steep_quad,
+                &p_steep,
+                &obs,
+                0.0,
+                &|_x, _z| 0,
+                "steep twisted quad vertical deviation",
+            );
+        }
+
+        // 8. Pass 6 P1 #1: `< 0.5 ULP` steep vertical diagonal crease at `50_000 m` where
+        //    quantized `(x, z)` rounds onto `a` (forward) or `b` (reverse) while `y` drops `0.976 m`.
+        //    Must preserve the vertical drop and detour around the surface obstacle in BOTH directions.
+        {
+            let cliff_quad = NavMesh::from_polys(
+                vec![
+                    Vec3::new(50_000.0, 0.0, 50_000.0),
+                    Vec3::new(50_000.0, 0.0, 60_000.0),
+                    Vec3::new(50_001.0_f32.next_up(), 0.0, 60_000.0),
+                    Vec3::new(50_001.0, 500.0, 50_000.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            assert!(!poly_is_planar(
+                cliff_quad.vertices(),
+                &cliff_quad.polys()[0]
+            ));
+            let ax = 50_000.5_f32 + 1.0 / 256.0;
+            let az = 55_000.0_f32 + 3.0 / 256.0;
+            let a_y = cliff_quad.poly_surface_y(0, ax, az);
+            assert!(
+                a_y > 0.5,
+                "expected point a on steep upper triangle (y > 0.5), got {a_y}"
+            );
+            let a = Vec3::new(ax, a_y, az);
+            let b = Vec3::new(50_000.0, 0.0, az);
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(50_000.25, -0.3, az),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.1, 0.0, 1.0),
+                true,
+            )];
+            for (label, s_pt, e_pt) in [
+                ("<0.5 ULP steep diagonal drop forward", a, b),
+                ("<0.5 ULP steep diagonal drop reverse", b, a),
+            ] {
+                assert!(
+                    !segment_clears_surface(&cliff_quad, s_pt, e_pt, &obs, 0.0, &|_x, _z| 0),
+                    "sanity: flying direct chord for {label} must fail surface check"
+                );
+                let p_cliff = find_path(
+                    &cliff_quad,
+                    s_pt,
+                    e_pt,
+                    &PathQuery {
+                        agent_radius: 0.0,
+                        obstacles: &obs,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(p_cliff.status, PathStatus::Complete, "{label}");
+                assert!(
+                    p_cliff.waypoints.len() >= 3,
+                    "{label}: must detour around surface obstacle, got {:?}",
+                    p_cliff.waypoints
+                );
+                verify_clear_on_surface(&cliff_quad, &p_cliff, &obs, 0.0, &|_x, _z| 0, label);
+            }
+        }
+
+        // 9. Pass 6 P2 #1: Near-origin `19 µm` warped quad (`v3.y = 1.9e-5`) must NOT classify
+        //    as planar under quantization-scaled `poly_coplanar_with_plane`.
+        {
+            let micro_warp = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 10.0),
+                    Vec3::new(10.0, 1.9e-5, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            assert!(
+                !poly_is_planar(micro_warp.vertices(), &micro_warp.polys()[0]),
+                "near-origin 19 um warped quad must not classify as planar"
+            );
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(5.0, -0.499_998, 5.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.1, 0.0, 1.0),
+                true,
+            )];
+            let p_micro = find_path(
+                &micro_warp,
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::new(10.0, 9.5e-6, 5.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_micro.status, PathStatus::Complete);
+            verify_clear_on_surface(
+                &micro_warp,
+                &p_micro,
+                &obs,
+                0.0,
+                &|_x, _z| 0,
+                "near-origin 19 um warped quad",
+            );
+        }
+
+        // 10. Pass 7 P1 #1: `10 m` quad with `v0.z = 1e-16` where unguarded `f64` subtraction
+        //     cancelled `wx * ez - wz * ex == 0.0` and dropped the diagonal crease drop from
+        //     `y = 5.0` to `y = 0.0`. Exact `orient2d_sign` + `tri_area_xz_exact_f64` must
+        //     preserve the crease and detour around `(7.4, -0.4, 7.5)` in BOTH directions.
+        {
+            let cancel_quad = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 1e-16),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 10.0),
+                    Vec3::new(5.0, 10.0, 5.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let a = Vec3::new(7.5, 5.0, 7.5);
+            let b = Vec3::new(2.5, 0.0, 7.5);
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(7.4, -0.4, 7.5),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 0.0, 1.0),
+                true,
+            )];
+            for (label, s_pt, e_pt) in [
+                ("10m 1e-16 cancellation diagonal forward", a, b),
+                ("10m 1e-16 cancellation diagonal reverse", b, a),
+            ] {
+                assert!(
+                    !segment_clears_surface(&cancel_quad, s_pt, e_pt, &obs, 0.0, &|_x, _z| 0),
+                    "sanity: flying direct chord for {label} must fail surface check"
+                );
+                let p_cancel = find_path(
+                    &cancel_quad,
+                    s_pt,
+                    e_pt,
+                    &PathQuery {
+                        agent_radius: 0.0,
+                        obstacles: &obs,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(p_cancel.status, PathStatus::Complete, "{label}");
+                assert!(
+                    p_cancel.waypoints.len() >= 3,
+                    "{label}: must detour around blocking wall, got {:?}",
+                    p_cancel.waypoints
+                );
+                verify_clear_on_surface(&cancel_quad, &p_cancel, &obs, 0.0, &|_x, _z| 0, label);
+            }
+        }
+
+        // 11. Pass 7 P2 #3 (non-vacuous): Non-planar `poly 0` stitched along flat `x = 10` to
+        //     planar `poly 1`, sealed across `x in [4.0, 9.9998]` by south/north walls with a
+        //     `0.0012 m` gap (`z in (4.9998, 5.001)`) plus a tiny exit lip (`x in [9.998, 9.9999]`,
+        //     `z in [4.99978, 5.00002]`). The lip blocks the straight chord from the west entry to
+        //     `st.step_pos = (10.0, 0.0, 5.0)`, forcing a turn at the south wall's clamped narrow
+        //     NE corner `(10.0, 0.0, 5.00005)` (`5e-5 m`, `len_sq = 2.5e-9 <= 1e-8` from `st.step_pos`):
+        //     BOTH waypoints must be preserved distinctly without merging away `st.step_pos`.
+        {
+            let stitched = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.5, 10.0),
+                    Vec3::new(10.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 0.0),
+                    Vec3::new(20.0, 0.0, 10.0),
+                    Vec3::new(20.0, 0.0, 0.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            assert!(!poly_is_planar(stitched.vertices(), &stitched.polys()[0]));
+            assert!(poly_is_planar(stitched.vertices(), &stitched.polys()[1]));
+            let obs = [
+                // South wall: `x in [4.0, 9.9998], z in [-1.0, 4.9998]` -> narrow `+2.5e-4` NE
+                // corner `(10.00005, 5.00005)` clamps to `(10.0, 0.0, 5.00005)`.
+                ObstacleFootprint::from_pose(
+                    Vec3::new(6.9999, 0.0, 1.9999),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(2.9999, 1.0, 2.9999),
+                    true,
+                ),
+                // North wall: `x in [4.0, 9.9998], z in [5.001, 11.0]` (`0.0012 m` gap).
+                ObstacleFootprint::from_pose(
+                    Vec3::new(6.9999, 0.0, 8.0005),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(2.9999, 1.0, 2.9995),
+                    true,
+                ),
+                // Exit lip: `x in [9.998, 9.9999], z in [4.99978, 5.00002]` blocks direct line
+                // from `(3.99975, 5.00005)` to `(10.0, 5.0)` while leaving `(10.0, 5.00005)` and
+                // `(10.0, 5.0)` clear.
+                ObstacleFootprint::from_pose(
+                    Vec3::new(9.99895, 0.0, 4.9999),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.00095, 1.0, 0.00012),
+                    true,
+                ),
+            ];
+            let p_stitch = find_path(
+                &stitched,
+                Vec3::new(1.0, stitched.poly_surface_y(0, 1.0, 2.0), 2.0),
+                Vec3::new(19.0, 0.0, 5.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_stitch.status, PathStatus::Complete);
+            let has_near_portal_corner = p_stitch
+                .waypoints
+                .iter()
+                .any(|w| (w.x - 10.0).abs() <= 1e-6 && w.z > 5.00002 && w.z < 5.0001);
+            let has_portal_midpoint = p_stitch
+                .waypoints
+                .iter()
+                .any(|w| (w.x - 10.0).abs() <= 1e-6 && (w.z - 5.0).abs() <= 1e-6);
+            assert!(
+                has_near_portal_corner && has_portal_midpoint,
+                "expected both near-portal corner (10.0, 0, ~5.00005) and portal midpoint (10.0, 0, 5.0), got {:?}",
+                p_stitch.waypoints
+            );
+            verify_clear_on_surface(
+                &stitched,
+                &p_stitch,
+                &obs,
+                0.0,
+                &|x, _z| if x < 10.0 { 0 } else { 1 },
+                "non-planar poly 0 near-portal detour stitched to planar poly 1",
+            );
+
+            // 11b. Pass 9 P0 #1 Counterexample 1: Single flat planar polygon with the exact same
+            //      3 walls, queried in reverse from `(10.0, 0.0, 5.0)` to `(1.0, 0.0, 5.0)`:
+            //      the `5e-5 m` corner `(10.0, 0.0, 5.00005)` (`len_sq = 2.5e-9 <= 1e-8`) must NOT
+            //      be dropped by `push_safe_chain_point` or `shortcut_safe_chain`.
+            let flat_single = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            assert!(poly_is_planar(
+                flat_single.vertices(),
+                &flat_single.polys()[0]
+            ));
+            let p_flat_rev = find_path(
+                &flat_single,
+                Vec3::new(10.0, 0.0, 5.0),
+                Vec3::new(1.0, 0.0, 5.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_flat_rev.status, PathStatus::Complete);
+            assert!(
+                p_flat_rev
+                    .waypoints
+                    .iter()
+                    .any(|w| (w.x - 10.0).abs() <= 1e-6 && w.z > 5.00002 && w.z < 5.0001)
+                    && p_flat_rev
+                        .waypoints
+                        .iter()
+                        .any(|w| (w.x - 10.0).abs() <= 1e-6 && (w.z - 5.0).abs() <= 1e-6),
+                "expected both start (10, 0, 5) and near corner (10, 0, ~5.00005), got {:?}",
+                p_flat_rev.waypoints
+            );
+            verify_clear_on_surface(
+                &flat_single,
+                &p_flat_rev,
+                &obs,
+                0.0,
+                &|_x, _z| 0,
+                "single flat planar poly reversed near-start detour",
+            );
+
+            // 11c. Pass 9 P0 #1 Counterexample 2: Flat planar `poly 0` stitched to sloped planar
+            //      `poly 1` (`y = 0.1 * (x - 10)`) with a 4th blocker in `poly 1` whose west face
+            //      at `z in [5.00002, 5.0002]` would be penetrated if `st.step_pos = (10, 0, 5)`
+            //      were merged into `(10, 0, 5.00005)`.
+            let planar_hinge = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 10.0),
+                    Vec3::new(10.0, 0.0, 0.0),
+                    Vec3::new(20.0, 1.0, 10.0),
+                    Vec3::new(20.0, 1.0, 0.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            assert!(poly_is_planar(
+                planar_hinge.vertices(),
+                &planar_hinge.polys()[0]
+            ));
+            assert!(poly_is_planar(
+                planar_hinge.vertices(),
+                &planar_hinge.polys()[1]
+            ));
+            let obs_hinge = [
+                obs[0],
+                obs[1],
+                obs[2],
+                ObstacleFootprint::from_pose(
+                    Vec3::new(10.00105, 0.0, 5.00011),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(0.00095, 1.0, 0.00009),
+                    true,
+                ),
+            ];
+            let p_hinge = find_path(
+                &planar_hinge,
+                Vec3::new(1.0, 0.0, 2.0),
+                Vec3::new(19.0, 0.9, 5.0),
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs_hinge,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_hinge.status, PathStatus::Complete);
+            assert!(
+                p_hinge
+                    .waypoints
+                    .iter()
+                    .any(|w| (w.x - 10.0).abs() <= 1e-6 && w.z > 5.00002 && w.z < 5.0001)
+                    && p_hinge
+                        .waypoints
+                        .iter()
+                        .any(|w| (w.x - 10.0).abs() <= 1e-6 && (w.z - 5.0).abs() <= 1e-6),
+                "expected both near-portal corner (10, 0, ~5.00005) and portal midpoint (10, 0, 5), got {:?}",
+                p_hinge.waypoints
+            );
+            verify_clear_on_surface(
+                &planar_hinge,
+                &p_hinge,
+                &obs_hinge,
+                0.0,
+                &|x, _z| if x < 10.0 { 0 } else { 1 },
+                "planar hinged two-poly near-portal detour",
+            );
+
+            // 11d. Pass 10 P1 #1: Valid `2.5e-4 m` detour corner landing `< 1e-5 m` (`~5.72e-6 m`)
+            //      from `start = (10.0, 0.0, 5.0)` must NOT be dropped by `try_push_candidate`.
+            {
+                let z_lip_lo = 5.0_f32 - 1.0 / 4096.0 + 1.0 / 32768.0;
+                let z_lip_hi = 5.0_f32 + 1.0 / 262_144.0;
+                let obs_sub10um = [
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(7.0, 0.0, 2.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(3.0, 1.0, 3.0 - 1.0 / 4096.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(7.0, 0.0, 8.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(3.0, 1.0, 3.0 - 1.0 / 4096.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(9.99895, 0.0, 0.5 * (z_lip_lo + z_lip_hi)),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(0.00095, 1.0, 0.5 * (z_lip_hi - z_lip_lo)),
+                        true,
+                    ),
+                ];
+                let p_sub10um = find_path(
+                    &flat_single,
+                    Vec3::new(10.0, 0.0, 5.0),
+                    Vec3::new(1.0, 0.0, 5.0),
+                    &PathQuery {
+                        agent_radius: 0.0,
+                        obstacles: &obs_sub10um,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    p_sub10um.status,
+                    PathStatus::Complete,
+                    "488 um clear corridor with ~5.72e-6 m start-adjacent detour corner must remain Complete"
+                );
+                assert!(
+                    p_sub10um
+                        .waypoints
+                        .iter()
+                        .any(|w| (w.x - 10.0).abs() <= 1e-6 && w.z > z_lip_hi && w.z < 5.00001),
+                    "expected sub-10um corner near (10.0, 0, ~5.0000057), got {:?}",
+                    p_sub10um.waypoints
+                );
+                verify_clear_on_surface(
+                    &flat_single,
+                    &p_sub10um,
+                    &obs_sub10um,
+                    0.0,
+                    &|_x, _z| 0,
+                    "sub-10um detour corner preservation",
+                );
+            }
+
+            // 11e. Pass 10 P1 #2: Two-cylinder doorway split-invariance across the `sqrt(2)`
+            //      bounding-square blind spot (`r = 1.0 m, gap = 0.09 m` and `r = 10.0 m, gap = 1.0 m`).
+            {
+                let cyl_split_mesh = |x_min: f32, x_split: f32, x_max: f32, z_half: f32| {
+                    NavMesh::from_polys(
+                        vec![
+                            Vec3::new(x_min, 0.0, -z_half),
+                            Vec3::new(x_min, 0.0, z_half),
+                            Vec3::new(x_split, 0.0, z_half),
+                            Vec3::new(x_split, 0.0, -z_half),
+                            Vec3::new(x_max, 0.0, z_half),
+                            Vec3::new(x_max, 0.0, -z_half),
+                        ],
+                        &[
+                            PolyInput::new(vec![0, 1, 2, 3]),
+                            PolyInput::new(vec![3, 2, 4, 5]),
+                        ],
+                    )
+                    .unwrap()
+                };
+                // Case A: `r = 1.0, agent_radius = 0.4` (`ra = rb = 1.4`), `gap = 0.09 m`.
+                let obs_med = [
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, -1.445),
+                        Quat::IDENTITY,
+                        ObstacleShape::Cylinder,
+                        Vec3::new(1.0, 1.0, 1.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, 1.445),
+                        Quat::IDENTITY,
+                        ObstacleShape::Cylinder,
+                        Vec3::new(1.0, 1.0, 1.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, -4.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(0.5, 1.0, 2.5),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, 4.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(0.5, 1.0, 2.5),
+                        true,
+                    ),
+                ];
+                for (x_split, label) in [
+                    (3.0_f32, "r=1.0 gap=0.09m interior doorway"),
+                    (0.0_f32, "r=1.0 gap=0.09m portal doorway"),
+                ] {
+                    let mesh = cyl_split_mesh(-5.0, x_split, 7.0, 5.0);
+                    let path = find_path(
+                        &mesh,
+                        Vec3::new(-4.0, 0.0, -3.0),
+                        Vec3::new(6.0, 0.0, 3.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_med,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(path.status, PathStatus::Complete, "{label}");
+                    verify_clear_on_surface(
+                        &mesh,
+                        &path,
+                        &obs_med,
+                        0.4,
+                        &|x, _z| if x < x_split { 0 } else { 1 },
+                        label,
+                    );
+                }
+
+                // Case B: `r = 10.0, agent_radius = 0.4` (`ra = rb = 10.4`), `gap = 1.0 m`.
+                let obs_silo = [
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, -10.9),
+                        Quat::IDENTITY,
+                        ObstacleShape::Cylinder,
+                        Vec3::new(10.0, 1.0, 10.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, 10.9),
+                        Quat::IDENTITY,
+                        ObstacleShape::Cylinder,
+                        Vec3::new(10.0, 1.0, 10.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, -19.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(2.0, 1.0, 10.0),
+                        true,
+                    ),
+                    ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, 19.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(2.0, 1.0, 10.0),
+                        true,
+                    ),
+                ];
+                for (x_split, label) in [
+                    (15.0_f32, "r=10.0 gap=1.0m interior doorway"),
+                    (0.0_f32, "r=10.0 gap=1.0m portal doorway"),
+                ] {
+                    let mesh = cyl_split_mesh(-25.0, x_split, 25.0, 25.0);
+                    let path = find_path(
+                        &mesh,
+                        Vec3::new(-20.0, 0.0, -15.0),
+                        Vec3::new(20.0, 0.0, 15.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_silo,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(path.status, PathStatus::Complete, "{label}");
+                    verify_clear_on_surface(
+                        &mesh,
+                        &path,
+                        &obs_silo,
+                        0.4,
+                        &|x, _z| if x < x_split { 0 } else { 1 },
+                        label,
+                    );
+                }
+                // 11f. Pass 11 P1 #1 (provably non-vacuous): Cluttered wide-open small cylinders
+                //      (`r = 0.05, agent_radius = 0.4 => ra = 0.45`, `max_throat_gap ≈ 0.236 m`,
+                //      `gap ∈ [0.30, 0.353] m`) closer to `[start, pass_mid]` must NOT starve a
+                //      genuine `0.015 m` doorway (`r = 1.0 => ra = 1.4`) whose Pass 1–4 corners
+                //      all fail (`solve_leg_dijkstra == None`).
+                {
+                    let obs_clutter = [
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, 5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 3.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, -5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 3.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, 1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, -1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        // 5 small clutter cylinders (`ra = 0.45`, gaps `0.30..0.353 m > 0.236 m`)
+                        // clustered near `[(-5, -3.5), (6, 0)]` at `z <= -2.2` so they precede
+                        // the doorway in proximity order without aligning corners with `z = 0`.
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.4, 0.0, -2.2),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-3.2, 0.0, -2.2),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-3.8, 0.0, -3.3),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-2.6, 0.0, -3.3),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-3.2, 0.0, -4.4),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                    ];
+                    let start_c = Vec3::new(-5.0, 0.0, -3.5);
+                    let goal_c = Vec3::new(7.0, 0.0, 2.0);
+                    // Non-vacuous check: verify neither Pass 1–3 (`+0.15` + poly verts) nor Pass 4
+                    // (`+0.02` + poly verts) nor the combined `MAX_DETOUR_CANDIDATES` Pass 1–4 set
+                    // can open the `0.015 m` interior doorway on `poly 0` without `throat_pairs`.
+                    {
+                        let interior_mesh = cyl_split_mesh(-10.0, 6.0, 10.0, 7.0);
+                        let end_mid = Vec3::new(6.0, 0.0, 0.0);
+                        let seg_dir = try_normalize_xz(end_mid - start_c).unwrap_or(Vec3::X);
+                        let seg_perp = Vec3::new(-seg_dir.z, 0.0, seg_dir.x);
+                        let all_local: Vec<usize> = (0..obs_clutter.len()).collect();
+                        for extras in [
+                            &[0.15_f32][..],
+                            &[0.02_f32][..],
+                            &[0.15_f32, 0.02_f32][..],
+                            &[2.5e-4_f32][..],
+                        ] {
+                            let mut pass14 = Vec::new();
+                            for &vi in &interior_mesh.polys()[0].verts {
+                                let v = interior_mesh.vertices()[vi as usize];
+                                if !point_blocked_by_obs_indices(&obs_clutter, &all_local, v, 0.4)
+                                    && pass14.len() < MAX_DETOUR_CANDIDATES
+                                {
+                                    pass14.push(v);
+                                }
+                            }
+                            for &extra in extras {
+                                for o in &obs_clutter {
+                                    if let Some(cs) =
+                                        obstacle_detour_corners_xz(o, seg_dir, seg_perp, 0.4, extra)
+                                    {
+                                        for (rx, rz) in cs {
+                                            if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                                break;
+                                            }
+                                            let (p, _) = interior_mesh
+                                                .closest_point_on_poly(0, Vec3::new(rx, 0.0, rz));
+                                            if !point_blocked_by_obs_indices(
+                                                &obs_clutter,
+                                                &all_local,
+                                                p,
+                                                0.4,
+                                            ) && !pass14
+                                                .iter()
+                                                .any(|&c| c.x == p.x && c.z == p.z)
+                                            {
+                                                pass14.push(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            assert!(
+                                solve_leg_dijkstra(
+                                    &interior_mesh,
+                                    0,
+                                    true,
+                                    start_c,
+                                    end_mid,
+                                    &pass14,
+                                    &all_local,
+                                    &obs_clutter,
+                                    0.4,
+                                )
+                                .is_none(),
+                                "11f must genuinely require narrow-gap throat_pairs (Pass 1-4 extras={extras:?} must fail)"
+                            );
+                        }
+                    }
+                    for (x_split, label) in [
+                        (6.0_f32, "cluttered 0.015m doorway (interior)"),
+                        (0.0_f32, "cluttered 0.015m doorway (portal)"),
+                    ] {
+                        let mesh = cyl_split_mesh(-10.0, x_split, 10.0, 7.0);
+                        let path = find_path(
+                            &mesh,
+                            start_c,
+                            goal_c,
+                            &PathQuery {
+                                agent_radius: 0.4,
+                                obstacles: &obs_clutter,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(path.status, PathStatus::Complete, "{label}");
+                        verify_clear_on_surface(
+                            &mesh,
+                            &path,
+                            &obs_clutter,
+                            0.4,
+                            &|x, _z| if x < x_split { 0 } else { 1 },
+                            label,
+                        );
+                    }
+                }
+
+                // 11h. Pass 12 P1 #2: On a 16-vertex convex polygon (`candidates.len() == 16` after
+                //      `push_poly_verts`), wall-embedded bollard pairs whose throat midpoints lie
+                //      inside the wall (`gap = 0.005 m`) must NOT burn `throat_cap = 24` flank slots
+                //      and starve a genuine `0.015 m` doorway.
+                {
+                    let poly16_mesh = NavMesh::from_polys(
+                        vec![
+                            Vec3::new(-10.5, 0.0, -1.5), // 0
+                            Vec3::new(-10.5, 0.0, 1.5),  // 1
+                            Vec3::new(-10.2, 0.0, 4.0),  // 2
+                            Vec3::new(-9.3, 0.0, 6.0),   // 3
+                            Vec3::new(-7.5, 0.0, 7.1),   // 4
+                            Vec3::new(-4.5, 0.0, 7.6),   // 5
+                            Vec3::new(-1.2, 0.0, 7.8),   // 6
+                            Vec3::new(2.0, 0.0, 7.6),    // 7
+                            Vec3::new(6.0, 0.0, 7.0),    // 8 (portal north)
+                            Vec3::new(6.0, 0.0, -7.0),   // 9 (portal south)
+                            Vec3::new(2.0, 0.0, -7.6),   // 10
+                            Vec3::new(-1.2, 0.0, -7.8),  // 11
+                            Vec3::new(-4.5, 0.0, -7.6),  // 12
+                            Vec3::new(-7.5, 0.0, -7.1),  // 13
+                            Vec3::new(-9.3, 0.0, -6.0),  // 14
+                            Vec3::new(-10.2, 0.0, -4.0), // 15
+                            Vec3::new(10.0, 0.0, 7.0),   // 16
+                            Vec3::new(10.0, 0.0, -7.0),  // 17
+                        ],
+                        &[
+                            PolyInput::new((0..16).collect()),
+                            PolyInput::new(vec![9, 8, 16, 17]),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(poly16_mesh.polys()[0].verts.len(), 16);
+                    let obs_bollards = [
+                        // Flanking boxes sealing `|z| in [1.1, 8.9]` at `x in [-0.9, 0.9]`.
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, 5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 3.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, -5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 3.5),
+                            true,
+                        ),
+                        // Genuine `0.015 m` doorway cylinders (`r = 1.0, agent_radius = 0.4 => ra = 1.4`).
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, 1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(0.0, 0.0, -1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        // Wall box embedding 4 bollards (`gap = 0.005 m` between adjacent bollards,
+                        // every midpoint sealed inside `wall_box`).
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.0, 0.0, 4.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(3.0, 1.0, 0.04),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-5.0, 0.0, 4.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.095, 0.0, 4.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-3.19, 0.0, 4.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-2.285, 0.0, 4.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 1.0, 0.05),
+                            true,
+                        ),
+                    ];
+                    let all_local: Vec<usize> = (0..obs_bollards.len()).collect();
+                    let unblocked_verts = poly16_mesh.polys()[0]
+                        .verts
+                        .iter()
+                        .filter(|&&vi| {
+                            !point_blocked_by_obs_indices(
+                                &obs_bollards,
+                                &all_local,
+                                poly16_mesh.vertices()[vi as usize],
+                                0.4,
+                            )
+                        })
+                        .count();
+                    assert_eq!(
+                        unblocked_verts, 16,
+                        "all 16 vertices of poly 0 must be unblocked so 3 sealed bollard pairs would overflow throat_cap=24"
+                    );
+                    let start_b = Vec3::new(-5.0, 0.0, -3.5);
+                    let end_mid = Vec3::new(6.0, 0.0, 0.0);
+                    let seg_dir = try_normalize_xz(end_mid - start_b).unwrap_or(Vec3::X);
+                    let seg_perp = Vec3::new(-seg_dir.z, 0.0, seg_dir.x);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &poly16_mesh.polys()[0].verts {
+                            pass14.push(poly16_mesh.vertices()[vi as usize]);
+                        }
+                        for &extra in extras {
+                            for o in &obs_bollards {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, seg_dir, seg_perp, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let (p, _) = poly16_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, 0.0, rz));
+                                        if !point_blocked_by_obs_indices(
+                                            &obs_bollards,
+                                            &all_local,
+                                            p,
+                                            0.4,
+                                        ) && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &poly16_mesh,
+                                0,
+                                true,
+                                start_b,
+                                end_mid,
+                                &pass14,
+                                &all_local,
+                                &obs_bollards,
+                                0.4,
+                            )
+                            .is_none(),
+                            "11h must genuinely require narrow-gap throat_pairs (Pass 1-4 extras={extras:?} must fail)"
+                        );
+                    }
+                    let path_b = find_path(
+                        &poly16_mesh,
+                        start_b,
+                        Vec3::new(7.0, 0.0, 2.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_bollards,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_b.status,
+                        PathStatus::Complete,
+                        "wall-embedded bollard pairs must not starve genuine 0.015m doorway on 16-vertex poly"
+                    );
+                    verify_clear_on_surface(
+                        &poly16_mesh,
+                        &path_b,
+                        &obs_bollards,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "16-vertex wall-embedded bollards with 0.015m doorway",
+                    );
+                }
+
+                // 11i & 11j. Pass 13 P1 #1 & #2: Off-polygon exterior bollard pairs (whose
+                //            midpoints would clamp onto the boundary edge) AND under-ramp
+                //            bollard pairs (overlapping `poly.aabb_y` but strictly below the
+                //            local ramp surface `poly_surface_y`) must BOTH be filtered out
+                //            before burning `throat_cap = 24` slots on a 16-vertex polygon.
+                {
+                    let poly16_xz: [(f32, f32); 16] = [
+                        (-15.0, 7.8),
+                        (6.0, 7.8),
+                        (6.0, -7.8),
+                        (3.0, -8.2),
+                        (0.0, -8.5),
+                        (-3.0, -8.7),
+                        (-6.0, -8.75),
+                        (-9.0, -8.6),
+                        (-11.5, -8.1),
+                        (-13.5, -7.1),
+                        (-14.7, -5.5),
+                        (-15.3, -3.5),
+                        (-15.6, -1.0),
+                        (-15.6, 1.5),
+                        (-15.4, 4.0),
+                        (-15.2, 6.0),
+                    ];
+                    // 11i: Flat 16-gon with exterior wall-embedded bollard array north of `z = 7.8`.
+                    let mut ext_verts: Vec<Vec3> = poly16_xz
+                        .iter()
+                        .map(|&(x, z)| Vec3::new(x, 0.0, z))
+                        .collect();
+                    ext_verts.push(Vec3::new(10.0, 0.0, 7.8)); // 16
+                    ext_verts.push(Vec3::new(10.0, 0.0, -7.8)); // 17
+                    let ext_mesh = NavMesh::from_polys(
+                        ext_verts,
+                        &[
+                            PolyInput::new((0..16).collect()),
+                            PolyInput::new(vec![2, 1, 16, 17]),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(ext_mesh.polys()[0].verts.len(), 16);
+                    let obs_ext = [
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, 5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 3.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, -5.5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 4.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, 1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, -1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        // Standalone exterior bollards (`z = 9.0 > 7.8`, `ra = 1.4` overlaps the
+                        // north boundary edge so all 4 pass `cyl_candidates` pre-filtering, while
+                        // their three `0.005 m` pair midpoints at `z = 9.0` and boundary clamps at
+                        // `z = 7.8` are unblocked and ONLY rejected by `is_in_poly_xz_exact`).
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-12.0, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-9.195, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-6.39, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-3.585, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                    ];
+                    let all_ext: Vec<usize> = (0..obs_ext.len()).collect();
+                    for mx in [-10.5975_f32, -7.7925, -4.9875] {
+                        assert!(
+                            !ext_mesh.is_in_poly_xz_exact(0, mx as f64, 9.0),
+                            "11i exterior midpoint ({mx}, 9.0) must lie outside poly 0"
+                        );
+                        assert!(
+                            !point_blocked_by_obs_indices(
+                                &obs_ext,
+                                &all_ext,
+                                Vec3::new(mx, 0.0, 9.0),
+                                0.4,
+                            ),
+                            "11i exterior midpoint ({mx}, 9.0) must be unblocked so is_in_poly_xz_exact is non-vacuous"
+                        );
+                        assert!(
+                            !point_blocked_by_obs_indices(
+                                &obs_ext,
+                                &all_ext,
+                                Vec3::new(mx, 0.0, 7.8),
+                                0.4,
+                            ),
+                            "11i clamped exterior midpoint ({mx}, 7.8) must be unblocked"
+                        );
+                    }
+                    assert_eq!(
+                        ext_mesh.polys()[0]
+                            .verts
+                            .iter()
+                            .filter(|&&vi| {
+                                !point_blocked_by_obs_indices(
+                                    &obs_ext,
+                                    &all_ext,
+                                    ext_mesh.vertices()[vi as usize],
+                                    0.4,
+                                )
+                            })
+                            .count(),
+                        16
+                    );
+                    let start_ext = Vec3::new(-5.0, 0.0, -3.5);
+                    let end_ext = Vec3::new(6.0, 0.0, 0.0);
+                    let dir_ext = try_normalize_xz(end_ext - start_ext).unwrap_or(Vec3::X);
+                    let perp_ext = Vec3::new(-dir_ext.z, 0.0, dir_ext.x);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &ext_mesh.polys()[0].verts {
+                            pass14.push(ext_mesh.vertices()[vi as usize]);
+                        }
+                        for &extra in extras {
+                            for o in &obs_ext {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_ext, perp_ext, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let (p, _) = ext_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, 0.0, rz));
+                                        if !point_blocked_by_obs_indices(&obs_ext, &all_ext, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &ext_mesh, 0, true, start_ext, end_ext, &pass14, &all_ext,
+                                &obs_ext, 0.4,
+                            )
+                            .is_none(),
+                            "11i Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_ext = find_path(
+                        &ext_mesh,
+                        start_ext,
+                        Vec3::new(8.0, 0.0, 2.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_ext,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_ext.status,
+                        PathStatus::Complete,
+                        "exterior standalone bollards must not clamp into poly 0 and starve throat_cap"
+                    );
+                    verify_clear_on_surface(
+                        &ext_mesh,
+                        &path_ext,
+                        &obs_ext,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "16-vertex exterior bollards with 0.015m doorway",
+                    );
+
+                    // 11j: Sloped planar ramp `y = x` stitched to flat `y = 6.0` with under-ramp
+                    //      bollard row at `y = -8.0` strictly below surface `y = -4.0`.
+                    let mut ramp_verts: Vec<Vec3> =
+                        poly16_xz.iter().map(|&(x, z)| Vec3::new(x, x, z)).collect();
+                    ramp_verts.push(Vec3::new(10.0, 6.0, 7.8)); // 16
+                    ramp_verts.push(Vec3::new(10.0, 6.0, -7.8)); // 17
+                    let ramp_mesh = NavMesh::from_polys(
+                        ramp_verts,
+                        &[
+                            PolyInput::new((0..16).collect()),
+                            PolyInput::new(vec![2, 1, 16, 17]),
+                        ],
+                    )
+                    .unwrap();
+                    assert!(poly_is_planar(ramp_mesh.vertices(), &ramp_mesh.polys()[0]));
+                    let obs_ramp = [
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, 5.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 3.0, 3.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, -5.5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 3.0, 4.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, 1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 3.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, -1.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 3.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.0, -8.0, -1.3575),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 0.5, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.0, -8.0, -0.4525),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 0.5, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.0, -8.0, 0.4525),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 0.5, 0.05),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.0, -8.0, 1.3575),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(0.05, 0.5, 0.05),
+                            true,
+                        ),
+                    ];
+                    let all_ramp: Vec<usize> = (0..obs_ramp.len()).collect();
+                    assert_eq!(
+                        ramp_mesh.polys()[0]
+                            .verts
+                            .iter()
+                            .filter(|&&vi| {
+                                !point_blocked_by_obs_indices(
+                                    &obs_ramp,
+                                    &all_ramp,
+                                    ramp_mesh.vertices()[vi as usize],
+                                    0.4,
+                                )
+                            })
+                            .count(),
+                        16
+                    );
+                    let start_ramp = Vec3::new(-5.0, -5.0, -3.5);
+                    let end_ramp = Vec3::new(6.0, 6.0, 0.0);
+                    let dir_ramp = try_normalize_xz(end_ramp - start_ramp).unwrap_or(Vec3::X);
+                    let perp_ramp = Vec3::new(-dir_ramp.z, 0.0, dir_ramp.x);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &ramp_mesh.polys()[0].verts {
+                            pass14.push(ramp_mesh.vertices()[vi as usize]);
+                        }
+                        for &extra in extras {
+                            for o in &obs_ramp {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_ramp, perp_ramp, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let ry = ramp_mesh.poly_surface_y(0, rx, rz);
+                                        let (p, _) = ramp_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, ry, rz));
+                                        if !point_blocked_by_obs_indices(
+                                            &obs_ramp, &all_ramp, p, 0.4,
+                                        ) && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &ramp_mesh, 0, true, start_ramp, end_ramp, &pass14, &all_ramp,
+                                &obs_ramp, 0.4,
+                            )
+                            .is_none(),
+                            "11j Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_ramp = find_path(
+                        &ramp_mesh,
+                        start_ramp,
+                        Vec3::new(8.0, 6.0, 2.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_ramp,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_ramp.status,
+                        PathStatus::Complete,
+                        "under-ramp bollard pairs must not burn throat_cap ahead of genuine doorway"
+                    );
+                    verify_clear_on_surface(
+                        &ramp_mesh,
+                        &path_ramp,
+                        &obs_ramp,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "16-vertex sloped ramp under-ramp bollards with 0.015m doorway",
+                    );
+                }
+
+                // 11k & 11l. Pass 14 P1 #1 (non-vacuous against `MAX_THROAT_CYLINDERS = 64`):
+                //            64 closer non-direct boxes (11k) OR 64 closer under-ramp bollards on
+                //            a planar `y = x` ramp (11l) must NEVER saturate `cyl_candidates` and
+                //            evict non-direct doorway cylinders.
+                {
+                    let quad_mesh = cyl_split_mesh(-10.0, 6.0, 10.0, 10.0);
+                    let mut obs_boxes = vec![
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, -3.5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 7.7),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 1.0, 1.2),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, 4.5925),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 0.0, 7.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                    ];
+                    // 64 boxes strictly south of `[start_k, end_k]` (dist <= 4.11 m < 6.12 m to
+                    // `cyl_s`, inflated max z = -6.65 < -6.0 so none are direct blockers).
+                    for col in 0..8 {
+                        for row in 0..8 {
+                            obs_boxes.push(ObstacleFootprint::from_pose(
+                                Vec3::new(-6.0 + col as f32 * 0.6, 0.0, -8.5 + row as f32 * 0.2),
+                                Quat::IDENTITY,
+                                ObstacleShape::Box,
+                                Vec3::new(0.05, 1.0, 0.05),
+                                true,
+                            ));
+                        }
+                    }
+                    let start_k = Vec3::new(-8.0, 0.0, -7.0);
+                    let end_k = Vec3::new(6.0, 0.0, 0.0);
+                    let dir_k = try_normalize_xz(end_k - start_k).unwrap_or(Vec3::X);
+                    let perp_k = Vec3::new(-dir_k.z, 0.0, dir_k.x);
+                    let all_k: Vec<usize> = (0..obs_boxes.len()).collect();
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &quad_mesh.polys()[0].verts {
+                            let v = quad_mesh.vertices()[vi as usize];
+                            if !point_blocked_by_obs_indices(&obs_boxes, &all_k, v, 0.4) {
+                                pass14.push(v);
+                            }
+                        }
+                        for &extra in extras {
+                            for o in &obs_boxes {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_k, perp_k, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let (p, _) = quad_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, 0.0, rz));
+                                        if !point_blocked_by_obs_indices(&obs_boxes, &all_k, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &quad_mesh, 0, true, start_k, end_k, &pass14, &all_k, &obs_boxes,
+                                0.4,
+                            )
+                            .is_none(),
+                            "11k Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_k = find_path(
+                        &quad_mesh,
+                        start_k,
+                        Vec3::new(8.0, 0.0, 5.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_boxes,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_k.status,
+                        PathStatus::Complete,
+                        "64 closer non-direct boxes must not crowd doorway cylinders out of throat_pairs"
+                    );
+                    verify_clear_on_surface(
+                        &quad_mesh,
+                        &path_k,
+                        &obs_boxes,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "64 closer boxes with non-direct 0.015m cylinder doorway",
+                    );
+
+                    // 11l: Sloped planar `y = x` ramp with 64 closer under-ramp bollards (`y = -8.0`).
+                    let ramp_quad = NavMesh::from_polys(
+                        vec![
+                            Vec3::new(-10.0, -10.0, -10.0),
+                            Vec3::new(-10.0, -10.0, 10.0),
+                            Vec3::new(6.0, 6.0, 10.0),
+                            Vec3::new(6.0, 6.0, -10.0),
+                            Vec3::new(10.0, 6.0, 10.0),
+                            Vec3::new(10.0, 6.0, -10.0),
+                        ],
+                        &[
+                            PolyInput::new(vec![0, 1, 2, 3]),
+                            PolyInput::new(vec![3, 2, 4, 5]),
+                        ],
+                    )
+                    .unwrap();
+                    assert!(poly_is_planar(ramp_quad.vertices(), &ramp_quad.polys()[0]));
+                    let mut obs_under = vec![
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, -3.5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 10.0, 7.7),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 10.0, 1.2),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, 4.5925),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 10.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(1.5, 1.5, 7.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 10.0, 1.0),
+                            true,
+                        ),
+                    ];
+                    for col in 0..8 {
+                        for row in 0..8 {
+                            obs_under.push(ObstacleFootprint::from_pose(
+                                Vec3::new(-6.0 + col as f32 * 0.6, -8.0, -8.5 + row as f32 * 0.2),
+                                Quat::IDENTITY,
+                                ObstacleShape::Cylinder,
+                                Vec3::new(0.05, 0.5, 0.05),
+                                true,
+                            ));
+                        }
+                    }
+                    let start_l = Vec3::new(-8.0, -8.0, -7.0);
+                    let end_l = Vec3::new(6.0, 6.0, 0.0);
+                    let all_l: Vec<usize> = (0..obs_under.len()).collect();
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &ramp_quad.polys()[0].verts {
+                            let v = ramp_quad.vertices()[vi as usize];
+                            if !point_blocked_by_obs_indices(&obs_under, &all_l, v, 0.4) {
+                                pass14.push(v);
+                            }
+                        }
+                        for &extra in extras {
+                            for o in &obs_under {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_k, perp_k, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let ry = ramp_quad.poly_surface_y(0, rx, rz);
+                                        let (p, _) = ramp_quad
+                                            .closest_point_on_poly(0, Vec3::new(rx, ry, rz));
+                                        if !point_blocked_by_obs_indices(&obs_under, &all_l, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &ramp_quad, 0, true, start_l, end_l, &pass14, &all_l, &obs_under,
+                                0.4,
+                            )
+                            .is_none(),
+                            "11l Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_l = find_path(
+                        &ramp_quad,
+                        start_l,
+                        Vec3::new(8.0, 6.0, 5.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_under,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_l.status,
+                        PathStatus::Complete,
+                        "64 closer under-ramp bollards must not crowd doorway cylinders out of throat_pairs"
+                    );
+                    verify_clear_on_surface(
+                        &ramp_quad,
+                        &path_l,
+                        &obs_under,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "64 closer under-ramp bollards with non-direct 0.015m cylinder doorway",
+                    );
+
+                    // 11m. Pass 15 P1 #1 Counterexample A: 1 mm perturbed non-planar ramp
+                    //      (`v3.y = 6.001`) + 64 closer under-ramp bollards (`y = -8.0`) must NOT
+                    //      saturate `MAX_THROAT_CYLINDERS = 64` and evict the `0.015 m` doorway.
+                    let warped_ramp = NavMesh::from_polys(
+                        vec![
+                            Vec3::new(-10.0, -10.0, -10.0),
+                            Vec3::new(-10.0, -10.0, 10.0),
+                            Vec3::new(6.0, 6.0, 10.0),
+                            Vec3::new(6.0, 6.001, -10.0),
+                            Vec3::new(10.0, 6.0, 10.0),
+                            Vec3::new(10.0, 6.001, -10.0),
+                        ],
+                        &[
+                            PolyInput::new(vec![0, 1, 2, 3]),
+                            PolyInput::new(vec![3, 2, 4, 5]),
+                        ],
+                    )
+                    .unwrap();
+                    assert!(!poly_is_planar(
+                        warped_ramp.vertices(),
+                        &warped_ramp.polys()[0]
+                    ));
+                    let mut obs_m = obs_under[..4].to_vec();
+                    for col in 0..8 {
+                        for row in 0..8 {
+                            obs_m.push(ObstacleFootprint::from_pose(
+                                Vec3::new(-6.0 + col as f32 * 0.6, -8.0, -7.5 + row as f32 * 0.2),
+                                Quat::IDENTITY,
+                                ObstacleShape::Cylinder,
+                                Vec3::new(0.05, 0.5, 0.05),
+                                true,
+                            ));
+                        }
+                    }
+                    let all_m: Vec<usize> = (0..obs_m.len()).collect();
+                    let start_m = Vec3::new(-8.0, warped_ramp.poly_surface_y(0, -8.0, -7.0), -7.0);
+                    let end_m = Vec3::new(6.0, warped_ramp.poly_surface_y(0, 6.0, 0.0), 0.0);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &warped_ramp.polys()[0].verts {
+                            let v = warped_ramp.vertices()[vi as usize];
+                            if !point_blocked_by_obs_indices(&obs_m, &all_m, v, 0.4) {
+                                pass14.push(v);
+                            }
+                        }
+                        for &extra in extras {
+                            for o in &obs_m {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_k, perp_k, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let ry = warped_ramp.poly_surface_y(0, rx, rz);
+                                        let (p, _) = warped_ramp
+                                            .closest_point_on_poly(0, Vec3::new(rx, ry, rz));
+                                        if !point_blocked_by_obs_indices(&obs_m, &all_m, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &warped_ramp,
+                                0,
+                                false,
+                                start_m,
+                                end_m,
+                                &pass14,
+                                &all_m,
+                                &obs_m,
+                                0.4,
+                            )
+                            .is_none(),
+                            "11m Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_m = find_path(
+                        &warped_ramp,
+                        start_m,
+                        Vec3::new(8.0, warped_ramp.poly_surface_y(1, 8.0, 5.0), 5.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_m,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_m.status,
+                        PathStatus::Complete,
+                        "64 under-ramp bollards on non-planar ramp must not evict doorway cylinders"
+                    );
+                    verify_clear_on_surface(
+                        &warped_ramp,
+                        &path_m,
+                        &obs_m,
+                        0.4,
+                        &|x, _z| if x < 6.0 { 0 } else { 1 },
+                        "64 under-ramp bollards on non-planar ramp with 0.015m doorway",
+                    );
+
+                    // 11n. Pass 15 P1 #1 Counterexample B: Planar right triangle `poly 0` (`x < z`)
+                    //      + 64 closer off-polygon bollards sitting in the empty SE corner of
+                    //      `poly 0`'s XZ AABB must NOT saturate `MAX_THROAT_CYLINDERS = 64`.
+                    let tri_mesh = NavMesh::from_polys(
+                        vec![
+                            Vec3::new(-10.0, 0.0, -10.0), // 0
+                            Vec3::new(-10.0, 0.0, 10.0),  // 1
+                            Vec3::new(10.0, 0.0, 10.0),   // 2
+                            Vec3::new(-10.0, 0.0, 14.0),  // 3
+                            Vec3::new(10.0, 0.0, 14.0),   // 4
+                        ],
+                        &[
+                            PolyInput::new(vec![0, 1, 2]),
+                            PolyInput::new(vec![2, 1, 3, 4]),
+                        ],
+                    )
+                    .unwrap();
+                    let mut obs_n = vec![
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(-4.5, 0.0, 7.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(6.0, 1.0, 0.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(8.0, 0.0, 7.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(2.0, 1.0, 0.5),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(2.5925, 0.0, 7.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(5.4075, 0.0, 7.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 1.0, 1.0),
+                            true,
+                        ),
+                    ];
+                    // 64 off-triangle bollards (`x - z >= 1.4 => dist >= 0.99 m > 0.45 m` outside
+                    // the hypotenuse `x = z`), all inside `poly 0`'s XZ AABB and strictly closer
+                    // to `[start_n, end_n]` (`<= 3.22 m`) than `cyl_w` (`3.67 m`).
+                    for col in 0..8 {
+                        for row in 0..8 {
+                            obs_n.push(ObstacleFootprint::from_pose(
+                                Vec3::new(-6.8 + col as f32 * 0.1, 0.0, -8.9 + row as f32 * 0.1),
+                                Quat::IDENTITY,
+                                ObstacleShape::Cylinder,
+                                Vec3::new(0.05, 1.0, 0.05),
+                                true,
+                            ));
+                        }
+                    }
+                    let all_n: Vec<usize> = (0..obs_n.len()).collect();
+                    let start_n = Vec3::new(-9.0, 0.0, -7.5);
+                    let end_n = Vec3::new(0.0, 0.0, 10.0);
+                    let dir_n = try_normalize_xz(end_n - start_n).unwrap_or(Vec3::X);
+                    let perp_n = Vec3::new(-dir_n.z, 0.0, dir_n.x);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &tri_mesh.polys()[0].verts {
+                            let v = tri_mesh.vertices()[vi as usize];
+                            if !point_blocked_by_obs_indices(&obs_n, &all_n, v, 0.4) {
+                                pass14.push(v);
+                            }
+                        }
+                        for &extra in extras {
+                            for o in &obs_n {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_n, perp_n, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let (p, _) = tri_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, 0.0, rz));
+                                        if !point_blocked_by_obs_indices(&obs_n, &all_n, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &tri_mesh, 0, true, start_n, end_n, &pass14, &all_n, &obs_n, 0.4,
+                            )
+                            .is_none(),
+                            "11n Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_n = find_path(
+                        &tri_mesh,
+                        start_n,
+                        Vec3::new(0.0, 0.0, 12.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_n,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_n.status,
+                        PathStatus::Complete,
+                        "64 off-triangle AABB-corner bollards must not evict doorway cylinders"
+                    );
+                    verify_clear_on_surface(
+                        &tri_mesh,
+                        &path_n,
+                        &obs_n,
+                        0.4,
+                        &|_x, z| if z < 10.0 { 0 } else { 1 },
+                        "64 off-triangle AABB-corner bollards with 0.015m doorway",
+                    );
+
+                    // 11o. Pass 16 P1 #1: Non-planar fold quad (`T1` flat `y = 0` for `x <= z`,
+                    //      `T2` sloped `y = x - z` for `x >= z`) + 64 bollards strictly underneath
+                    //      `T2` (`y = 0`, `surface_y >= 6.66 m`, `>= 5.16 m` outside `T1` in XZ
+                    //      but inside `T1`'s XZ AABB) must NOT saturate `MAX_THROAT_CYLINDERS = 64`
+                    //      via `T1`'s extrapolated plane and evict the `0.015 m` doorway at `x = 6`.
+                    let fold_mesh = NavMesh::from_polys(
+                        vec![
+                            Vec3::new(-10.0, 0.0, -10.0), // 0
+                            Vec3::new(-10.0, 0.0, 10.0),  // 1
+                            Vec3::new(10.0, 0.0, 10.0),   // 2
+                            Vec3::new(10.0, 20.0, -10.0), // 3
+                            Vec3::new(14.0, 0.0, 10.0),   // 4
+                            Vec3::new(14.0, 20.0, -10.0), // 5
+                        ],
+                        &[
+                            PolyInput::new(vec![0, 1, 2, 3]),
+                            PolyInput::new(vec![3, 2, 4, 5]),
+                        ],
+                    )
+                    .unwrap();
+                    assert!(!poly_is_planar(fold_mesh.vertices(), &fold_mesh.polys()[0]));
+                    let mut obs_o = vec![
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(6.0, 0.0, -3.5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 16.0, 7.7),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(6.0, 0.0, 9.0),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(0.5, 16.0, 1.2),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(6.0, 0.0, 4.5925),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 16.0, 1.0),
+                            true,
+                        ),
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(6.0, 0.0, 7.4075),
+                            Quat::IDENTITY,
+                            ObstacleShape::Cylinder,
+                            Vec3::new(1.0, 16.0, 1.0),
+                            true,
+                        ),
+                    ];
+                    for col in 0..8 {
+                        for row in 0..8 {
+                            obs_o.push(ObstacleFootprint::from_pose(
+                                Vec3::new(1.0 + col as f32 * 0.1, 0.0, -7.0 + row as f32 * 0.1),
+                                Quat::IDENTITY,
+                                ObstacleShape::Cylinder,
+                                Vec3::new(0.05, 0.5, 0.05),
+                                true,
+                            ));
+                        }
+                    }
+                    let all_o: Vec<usize> = (0..obs_o.len()).collect();
+                    let start_o = Vec3::new(-1.0, 8.0, -9.0);
+                    let end_o = Vec3::new(10.0, 10.0, 0.0);
+                    let dir_o = try_normalize_xz(end_o - start_o).unwrap_or(Vec3::X);
+                    let perp_o = Vec3::new(-dir_o.z, 0.0, dir_o.x);
+                    for extras in [
+                        &[0.15_f32][..],
+                        &[0.02_f32][..],
+                        &[0.15_f32, 0.02_f32][..],
+                        &[2.5e-4_f32][..],
+                    ] {
+                        let mut pass14 = Vec::new();
+                        for &vi in &fold_mesh.polys()[0].verts {
+                            let v = fold_mesh.vertices()[vi as usize];
+                            if !point_blocked_by_obs_indices(&obs_o, &all_o, v, 0.4) {
+                                pass14.push(v);
+                            }
+                        }
+                        for &extra in extras {
+                            for o in &obs_o {
+                                if let Some(cs) =
+                                    obstacle_detour_corners_xz(o, dir_o, perp_o, 0.4, extra)
+                                {
+                                    for (rx, rz) in cs {
+                                        if pass14.len() >= MAX_DETOUR_CANDIDATES {
+                                            break;
+                                        }
+                                        let ry = fold_mesh.poly_surface_y(0, rx, rz);
+                                        let (p, _) = fold_mesh
+                                            .closest_point_on_poly(0, Vec3::new(rx, ry, rz));
+                                        if !point_blocked_by_obs_indices(&obs_o, &all_o, p, 0.4)
+                                            && !pass14.iter().any(|&c| c.x == p.x && c.z == p.z)
+                                        {
+                                            pass14.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            solve_leg_dijkstra(
+                                &fold_mesh, 0, false, start_o, end_o, &pass14, &all_o, &obs_o, 0.4,
+                            )
+                            .is_none(),
+                            "11o Pass 1-4 extras={extras:?} must fail"
+                        );
+                    }
+                    let path_o = find_path(
+                        &fold_mesh,
+                        start_o,
+                        Vec3::new(12.0, 10.0, 0.0),
+                        &PathQuery {
+                            agent_radius: 0.4,
+                            obstacles: &obs_o,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        path_o.status,
+                        PathStatus::Complete,
+                        "64 under-T2 bollards inside T1 XZ AABB must not saturate MAX_THROAT_CYLINDERS"
+                    );
+                    verify_clear_on_surface(
+                        &fold_mesh,
+                        &path_o,
+                        &obs_o,
+                        0.4,
+                        &|x, _z| if x < 10.0 { 0 } else { 1 },
+                        "64 under-T2 bollards on non-planar fold quad with 0.015m doorway",
+                    );
+                }
+
+                // 11g. Pass 11 P1 #2: Sub-100 um start/goal across a thin portal wall must NOT
+                //      pass `funnel_clear` vacuously (`pulled.len() == 1`) or truncate `goal`.
+                {
+                    let portal_mesh = cyl_split_mesh(-5.0, 0.0, 5.0, 5.0);
+                    let thin_wall = [ObstacleFootprint::from_pose(
+                        Vec3::new(0.0, 0.0, 0.0),
+                        Quat::IDENTITY,
+                        ObstacleShape::Box,
+                        Vec3::new(1e-5, 1.0, 5e-5),
+                        true,
+                    )];
+                    // Counterexample A: both `start` and `goal` within `< 1e-4 m` across `x = 0`.
+                    let start_a = Vec3::new(-3e-5, 0.0, 0.0);
+                    let goal_a = Vec3::new(3e-5, 0.0, 0.0);
+                    let path_a = find_path(
+                        &portal_mesh,
+                        start_a,
+                        goal_a,
+                        &PathQuery {
+                            agent_radius: 0.0,
+                            obstacles: &thin_wall,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(path_a.status, PathStatus::Complete);
+                    assert_eq!(path_a.waypoints.first().copied(), Some(start_a));
+                    assert_eq!(path_a.waypoints.last().copied(), Some(goal_a));
+                    assert!(
+                        path_a.waypoints.len() >= 3,
+                        "expected detour around thin portal wall, got {:?}",
+                        path_a.waypoints
+                    );
+                    verify_clear_on_surface(
+                        &portal_mesh,
+                        &path_a,
+                        &thin_wall,
+                        0.0,
+                        &|x, _z| if x < 0.0 { 0 } else { 1 },
+                        "sub-100um funnel collapse counterexample A",
+                    );
+
+                    // Counterexample B: distant `start`, sub-100 um `goal` behind wall + pin.
+                    let thin_wall_and_pin = [
+                        thin_wall[0],
+                        ObstacleFootprint::from_pose(
+                            Vec3::new(2e-5, 0.0, -2e-5),
+                            Quat::IDENTITY,
+                            ObstacleShape::Box,
+                            Vec3::new(5e-6, 1.0, 5e-6),
+                            true,
+                        ),
+                    ];
+                    let start_b = Vec3::new(-5.0, 0.0, 0.0);
+                    let goal_b = Vec3::new(3e-5, 0.0, 0.0);
+                    let path_b = find_path(
+                        &portal_mesh,
+                        start_b,
+                        goal_b,
+                        &PathQuery {
+                            agent_radius: 0.0,
+                            obstacles: &thin_wall_and_pin,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(path_b.status, PathStatus::Complete);
+                    assert_eq!(path_b.waypoints.first().copied(), Some(start_b));
+                    assert_eq!(path_b.waypoints.last().copied(), Some(goal_b));
+                    verify_clear_on_surface(
+                        &portal_mesh,
+                        &path_b,
+                        &thin_wall_and_pin,
+                        0.0,
+                        &|x, _z| if x < 0.0 { 0 } else { 1 },
+                        "sub-100um funnel truncation counterexample B",
+                    );
+                }
+            }
+
+            // Pass 10 P2 #1: Non-planar `start == goal` returns a single waypoint (matching planar).
+            let same_pt = Vec3::new(2.0, stitched.poly_surface_y(0, 2.0, 2.0), 2.0);
+            let p_same = find_path(
+                &stitched,
+                same_pt,
+                same_pt,
+                &PathQuery {
+                    agent_radius: 0.0,
+                    obstacles: &obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_same.status, PathStatus::Complete);
+            assert_eq!(p_same.waypoints, vec![same_pt]);
+        }
+
+        // 12. Pass 8 P2 #1: Direct `tri_area_xz_exact_f64` fast-filter vs `tri_area_xz_exact_exp`
+        //     accuracy check (`rel_err < 2^-27` on fast path, exact on sub-filter cancellation).
+        {
+            let p_a = [0.0_f64, 0.0];
+            let p_b = [100_000.0_f64, 100_000.0];
+            // Just above `1e-7 * 1e10 = 1000` (fast path), just below, 10x below, and deep cancellation (Exp fallback).
+            for dz in [0.011_f64, 0.00999_f64, 0.00101_f64, 1e-10_f64] {
+                let p_c = [50_000.0_f64, 50_000.0 + dz];
+                let adaptive = tri_area_xz_exact_f64(p_a, p_b, p_c);
+                let exact = tri_area_xz_exact_exp(p_a, p_b, p_c);
+                assert!(
+                    exact.abs() > 0.0,
+                    "tri_area_xz_exact_exp should be non-zero for dz={dz}"
+                );
+                let rel_err = (adaptive - exact).abs() / exact.abs();
+                assert!(
+                    rel_err < 1.0e-8,
+                    "tri_area_xz_exact_f64 dz={dz}: adaptive={adaptive} exact={exact} rel_err={rel_err}"
+                );
+            }
+            // Sub-ULP offset at `p_a.z = 5e-12`: in plain `f64`, `b.z - a.z` rounds to `100_000.0`
+            // while `c.z - a.z` rounds to `50_000.0 - 2^-37`, giving a ~2.91x wrong naive det
+            // (`~7.28e-7`), whereas `Exp::from_two_sum` recovers the exact `|det| = 2.5e-7`.
+            let sub_a = [0.0_f64, 5e-12_f64];
+            let sub_b = [100_000.0_f64, 100_000.0];
+            let sub_c = [50_000.0_f64, 50_000.0];
+            let adaptive_sub = tri_area_xz_exact_f64(sub_a, sub_b, sub_c);
+            let exact_sub = tri_area_xz_exact_exp(sub_a, sub_b, sub_c);
+            assert!(
+                (exact_sub.abs() - 2.5e-7_f64).abs() < 1.0e-18,
+                "expected exact |det| = 2.5e-7, got {exact_sub}"
+            );
+            assert_eq!(
+                adaptive_sub.to_bits(),
+                exact_sub.to_bits(),
+                "sub-filter adaptive tri_area_xz_exact_f64 must match exact Exp bit-for-bit"
+            );
         }
     }
 }

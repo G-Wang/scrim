@@ -8,7 +8,7 @@ use scrim_math::dmath;
 use scrim_math::glam::Vec3;
 
 use crate::nav_err;
-use crate::query::orient2d_sign;
+use crate::query::{orient2d_sign, tri_area_xz_exact_f64};
 use crate::types::{MAX_NAV_COORD, vec3_in_range};
 
 /// Maximum vertices allowed on a single convex navigation polygon.
@@ -769,6 +769,11 @@ impl NavMesh {
         true
     }
 
+    #[inline]
+    pub(crate) fn is_in_poly_xz_exact(&self, poly_idx: u32, px: f64, pz: f64) -> bool {
+        self.is_in_flat_poly_xz(&self.polys[poly_idx as usize], px, pz)
+    }
+
     /// Returns `true` if world `(x, z)` lies inside or on the boundary of convex polygon `poly_idx`.
     ///
     /// # Panics
@@ -1178,22 +1183,77 @@ pub fn tri_area_xz(a: Vec3, b: Vec3, c: Vec3) -> f32 {
     (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
 }
 
-/// Interpolates exact Y of `(x, z)` inside triangle `(a, b, c)` in XZ if inside/on boundary.
+/// Interpolates exact `C^0` Y along directed edge `(u, v)` in XZ using the dominant axis in `f64`.
+#[inline]
+fn interp_edge_y_f64(u: Vec3, v: Vec3, x: f64, z: f64) -> f32 {
+    let dx = v.x as f64 - u.x as f64;
+    let dz = v.z as f64 - u.z as f64;
+    let t = if dx.abs() >= dz.abs() {
+        if dx == 0.0 {
+            0.0
+        } else {
+            dmath::clamp_f64((x - u.x as f64) / dx, 0.0, 1.0)
+        }
+    } else {
+        dmath::clamp_f64((z - u.z as f64) / dz, 0.0, 1.0)
+    };
+    let y = if t == 0.0 {
+        u.y
+    } else if t == 1.0 {
+        v.y
+    } else {
+        (u.y as f64 + (v.y as f64 - u.y as f64) * t) as f32
+    };
+    if y == 0.0 { 0.0 } else { y }
+}
+
+/// Interpolates exact `C^0` Y of `(x, z)` inside strictly CCW triangle `(a, b, c)` in XZ using
+/// exact `orient2d_sign` inclusion (rejecting collinear/CW fan triangles and zero cross-diagonal
+/// `-1e-4` bleed), exact on-edge linear interpolation (`orient2d_sign == 0`), and adaptive +
+/// Shewchuk `Exp` symmetric `f64` barycentric weights for strictly interior points.
 #[inline]
 fn barycentric_y_in_triangle_xz(a: Vec3, b: Vec3, c: Vec3, x: f32, z: f32) -> Option<f32> {
-    let denom = tri_area_xz(a, b, c);
-    if denom.abs() <= 1e-10 {
+    let pa = [a.x as f64, a.z as f64];
+    let pb = [b.x as f64, b.z as f64];
+    let pc = [c.x as f64, c.z as f64];
+    // Reject collinear or CW degenerate fan triangles (valid polygons may contain collinear
+    // boundary vertices where `orient2d_sign(pa, pb, pc) == 0`).
+    if orient2d_sign(pa, pb, pc) >= 0 {
         return None;
     }
-    let p = Vec3::new(x, 0.0, z);
-    let w0 = tri_area_xz(b, c, p) / denom;
-    let w1 = tri_area_xz(c, a, p) / denom;
-    let w2 = 1.0 - w0 - w1;
-    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-        Some((w0 * a.y + w1 * b.y) + w2 * c.y)
-    } else {
-        None
+    let pp = [x as f64, z as f64];
+    let s0 = orient2d_sign(pb, pc, pp);
+    if s0 > 0 {
+        return None;
     }
+    let s1 = orient2d_sign(pc, pa, pp);
+    if s1 > 0 {
+        return None;
+    }
+    let s2 = orient2d_sign(pa, pb, pp);
+    if s2 > 0 {
+        return None;
+    }
+    // Exact boundary short-circuit guarantees C^0 continuity across edges and avoids sliver
+    // barycentric cancellation when `(x, z)` lies directly on an edge or vertex.
+    if s0 == 0 {
+        return Some(interp_edge_y_f64(b, c, pp[0], pp[1]));
+    }
+    if s1 == 0 {
+        return Some(interp_edge_y_f64(c, a, pp[0], pp[1]));
+    }
+    if s2 == 0 {
+        return Some(interp_edge_y_f64(a, b, pp[0], pp[1]));
+    }
+    let a0 = dmath::max_f64(0.0, tri_area_xz_exact_f64(pb, pc, pp));
+    let a1 = dmath::max_f64(0.0, tri_area_xz_exact_f64(pc, pa, pp));
+    let a2 = dmath::max_f64(0.0, tri_area_xz_exact_f64(pa, pb, pp));
+    let sum = (a0 + a1) + a2;
+    if !(sum > 0.0 && sum.is_finite()) {
+        return None;
+    }
+    let y = (((a0 * a.y as f64 + a1 * b.y as f64) + a2 * c.y as f64) / sum) as f32;
+    Some(if y == 0.0 { 0.0 } else { y })
 }
 
 /// Closest parameter `t in [0, 1]` and squared 2D XZ distance from `(x, z)` to segment `[a, b]`.
@@ -1399,5 +1459,90 @@ mod tests {
         assert!(!mesh.is_in_flat_poly_xz(poly, 32_768.0, 32_768.0));
         // Strictly inside on the `+z` side of the diagonal edge (`+2^-37 = next_up(32_768)`).
         assert!(mesh.is_in_flat_poly_xz(poly, 32_768.0, 32_768.0_f64.next_up()));
+    }
+
+    #[test]
+    fn poly_surface_y_sliver_edge_and_interior_exactness() {
+        // Pass 7 P1 #2 counterexample: valid `100_000 m` quad whose fan triangle `(v0, v2, v3)`
+        // is an extreme sliver (`v0.z = 5e-12`). Naive `f64` barycentrics cancelled to `0.0` (or
+        // `100.0`) at the midpoint `(75_000, 75_000)` of edge `v2-v3` instead of exact `50.0`.
+        for (y2, y3) in [(0.0_f32, 100.0_f32), (100.0_f32, 0.0_f32)] {
+            let mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, 5e-12),
+                    Vec3::new(0.0, 0.0, 100_000.0),
+                    Vec3::new(100_000.0, y2, 100_000.0),
+                    Vec3::new(50_000.0, y3, 50_000.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mid_y = mesh.poly_surface_y(0, 75_000.0, 75_000.0);
+            assert_eq!(
+                mid_y, 50.0,
+                "edge v2-v3 midpoint must interpolate exactly to 50.0 (y2={y2}, y3={y3})"
+            );
+
+            // Strictly interior point inside an extreme sliver forcing `tri_area_xz_exact_exp`
+            // (`v0.z = 0.008` -> diagonal at `x = 50_000` sits at `z = 50_000 + 0.5 * v0.z ≈ 50_000.004`,
+            // so `z = 50_000.0_f32.next_up() = 50_000.00390625` yields `a2 |det| ≈ 9.375 <= 1e-7 * 1e10`,
+            // falling through the `f64` adaptive filter to exact Shewchuk `Exp`).
+            let v0_z = 0.008_f32;
+            let interior_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 0.0, v0_z),
+                    Vec3::new(0.0, 0.0, 100_000.0),
+                    Vec3::new(100_000.0, y2, 100_000.0),
+                    Vec3::new(50_000.0, y3, 50_000.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let diag_half_z = 0.5 * v0_z as f64;
+            let frac = (50_000.0_f32.next_up() as f64 - 50_000.0) / diag_half_z;
+            let expected = ((1.0 - frac) * y3 as f64 + frac * (0.5 * y2 as f64)) as f32;
+            let got = interior_mesh.poly_surface_y(0, 50_000.0, 50_000.0_f32.next_up());
+            assert!(
+                (got - expected).abs() <= 1e-4,
+                "sub-filter interior sliver point must match exact barycentric {expected}, got {got} (y2={y2}, y3={y3})"
+            );
+        }
+    }
+
+    #[test]
+    fn poly_surface_y_collinear_boundary_vertices_regressions() {
+        // Pass 8 P0 #1 Counterexample 1: valid 100% planar 45-degree ramp pentagon `y = x` whose
+        // first fan triangle `(v0, v1, v2)` is collinear along `z = 0`.
+        let planar_pent = NavMesh::from_polys(
+            vec![
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(5.0, 5.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(10.0, 10.0, 10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3, 4])],
+        )
+        .unwrap();
+        assert_eq!(planar_pent.poly_surface_y(0, 10.0, 0.0), 10.0);
+        assert_eq!(planar_pent.poly_surface_y(0, 7.5, 0.0), 7.5);
+        assert_eq!(planar_pent.poly_surface_y(0, 100.0, 0.0), 10.0);
+
+        // Pass 8 P0 #1 Counterexample 2: valid pentagon with an elevated collinear boundary vertex
+        // `v1 = (5, 100, 0)` where collinear fan triangle `(v0, v1, v2)` must be skipped cleanly.
+        let elevated_pent = NavMesh::from_polys(
+            vec![
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(5.0, 100.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, 10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3, 4])],
+        )
+        .unwrap();
+        assert_eq!(elevated_pent.poly_surface_y(0, 5.0, 0.0), 0.0);
+        assert_eq!(elevated_pent.poly_surface_y(0, 10.0, 0.0), 0.0);
+        assert_eq!(elevated_pent.poly_surface_y(0, 100.0, 0.0), 0.0);
     }
 }
