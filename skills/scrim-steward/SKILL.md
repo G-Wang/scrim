@@ -9,6 +9,8 @@ This skill governs **engine maintainers** (not game authors — game authors use
 
 Scrim aims to be a **one-stop-shop deterministic simulation engine built for coding agents**, achieved through **clean layered crates and composable primitives** — never by rubber-stamping single-game hacks into monolithic core files.
 
+For a proposed performance change, use [Scrim performance with Lean](../scrim-lean-perf/SKILL.md) to challenge its proof, compare the executable against a reference and check game-level evidence.
+
 ## The Six Non-Negotiable Stewardship Rules
 
 1. **Route every capability to the right layer — push back on core bloat:**
