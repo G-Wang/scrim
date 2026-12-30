@@ -22,6 +22,9 @@
 //!   headroom and stay serial on GPU-bound hardware where overlap only adds
 //!   submission age.
 
+use crate::scene_scale::{
+    SceneBlitter, resolve_scene_size, validate_blit_target, validate_scene_scale,
+};
 use scrim_core::Error;
 use scrim_math::dmath;
 use scrim_render::{
@@ -253,7 +256,7 @@ struct RenderJob<T, H> {
 #[allow(clippy::large_enum_variant)]
 enum WorkerMsg<T, H> {
     Render(RenderJob<T, H>),
-    DrainGpu,
+    DrainGpu { release_scene: bool },
 }
 
 struct CompletedJob<T> {
@@ -272,6 +275,7 @@ struct CompletedJob<T> {
 /// the thread cleanly.
 pub struct OverlappedRenderPipeline<T: OverlappedTarget, H: Send + 'static> {
     cfg: OverlapConfig,
+    scene_scale: f32,
     device: wgpu::Device,
     free_slots: Vec<Frame>,
     in_flight: bool,
@@ -290,15 +294,34 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
     /// Uses `renderer.device()` and `renderer.queue()` directly so the 3D render
     /// pass, post-tonemap overlay pass, and GPU pacer are guaranteed to share the
     /// same `wgpu::Device` and `wgpu::Queue`.
-    pub fn new<O>(mut renderer: Renderer, cfg: OverlapConfig, mut overlay: O) -> Result<Self, Error>
+    pub fn new<O>(renderer: Renderer, cfg: OverlapConfig, overlay: O) -> Result<Self, Error>
     where
         O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
     {
+        Self::with_scene_scale(renderer, cfg, 1.0, overlay)
+    }
+
+    /// Spawns a bounded 2-slot overlapped pipeline with an opt-in 3D scene
+    /// scale in `(0.0, 1.0]` (`E-USAGE` otherwise), keeping
+    /// [`SnapshotOverlayContext`] at native target resolution. Rounded 1:1
+    /// sizes render directly and drop any cached scene target; scaled frames
+    /// render in target format and clear-blit (`blend: None`) before `overlay`.
+    pub fn with_scene_scale<O>(
+        mut renderer: Renderer,
+        cfg: OverlapConfig,
+        scene_scale: f32,
+        mut overlay: O,
+    ) -> Result<Self, Error>
+    where
+        O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
+    {
+        let scene_scale = validate_scene_scale(scene_scale)?;
         cfg.validate()?;
         let owner_device = renderer.device().clone();
         let device = owner_device.clone();
         let queue = renderer.queue().clone();
         let mut pacer = FramePacer::new(cfg.max_in_flight)?;
+        let mut blitter = SceneBlitter::new();
 
         let (job_tx, job_rx) = mpsc::sync_channel::<WorkerMsg<T, H>>(1);
         let (done_tx, done_rx) = mpsc::channel::<CompletedJob<T>>();
@@ -326,12 +349,46 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
                                     let view = job.target.create_view();
                                     let width = job.target.width();
                                     let height = job.target.height();
-                                    let sub = renderer.render_to_view_prepared_paced(
-                                        &job.prepared.as_prepared(),
-                                        &view,
-                                        width,
-                                        height,
-                                    )?;
+                                    let (scene_w, scene_h) =
+                                        resolve_scene_size(width, height, scene_scale);
+                                    let (sub, blit_sub) = if scene_w == 0
+                                        || scene_h == 0
+                                        || (scene_w == width && scene_h == height)
+                                    {
+                                        blitter.drop_target();
+                                        let sub = renderer.render_to_view_prepared_paced(
+                                            &job.prepared.as_prepared(),
+                                            &view,
+                                            width,
+                                            height,
+                                        )?;
+                                        (sub, None)
+                                    } else {
+                                        validate_blit_target(&device, &view, format, width, height)?;
+                                        let scene_view = blitter
+                                            .prepare_target(&device, format, scene_w, scene_h)?;
+                                        let sub = renderer.render_to_view_prepared_paced(
+                                            &job.prepared.as_prepared(),
+                                            scene_view,
+                                            scene_w,
+                                            scene_h,
+                                        )?;
+                                        let blit_sub =
+                                            match blitter.blit(&device, &queue, &view, format) {
+                                                Ok(blit_sub) => blit_sub,
+                                                Err(err) => {
+                                                    // Drain already-submitted 3D scene work before
+                                                    // returning the failed target to be dropped on
+                                                    // the owning thread.
+                                                    let _ = pacer.pace(&device, sub);
+                                                    let _ =
+                                                        drain_device_and_pacer(&mut pacer, &device);
+                                                    return Err(err);
+                                                }
+                                            };
+                                        (sub, blit_sub)
+                                    };
+                                    let scene_sub = blit_sub.or(sub);
                                     let ctx = SnapshotOverlayContext {
                                         device: &device,
                                         queue: &queue,
@@ -344,22 +401,22 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
                                     };
                                     let overlay_res = overlay(&ctx);
                                     // Submit a zero-command trailing fence so `FramePacer` tracks
-                                    // both the 3D pass and every post-3D overlay submission
-                                    // (including `max_in_flight == 1`).
+                                    // the 3D pass, optional scene-scale blit, and every post-3D
+                                    // overlay submission (including `max_in_flight == 1`).
                                     let pace_sub = match &overlay_res {
                                         Ok(()) => {
                                             let tail = queue.submit(std::iter::empty());
                                             #[cfg(not(target_family = "wasm"))]
                                             if tail.is_none() && device.as_core().is_some() {
-                                                let _ = pacer.pace(&device, sub);
+                                                let _ = pacer.pace(&device, scene_sub);
                                                 let _ = drain_device_and_pacer(&mut pacer, &device);
                                                 return Err(render_err(
                                                     "overlapped overlay trailing queue fence failed without returning a submission index",
                                                 ));
                                             }
-                                            tail.or(sub)
+                                            tail.or(scene_sub)
                                         }
-                                        Err(_) => sub,
+                                        Err(_) => scene_sub,
                                     };
                                     submit_done = Some(Instant::now());
                                     match overlay_res {
@@ -371,9 +428,9 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
                                             Ok(())
                                         }
                                         Err(err) => {
-                                            // Drain already-submitted 3D/overlay GPU work before
-                                            // returning the failed target to be dropped on the
-                                            // owning thread.
+                                            // Drain already-submitted 3D/blit/overlay GPU work
+                                            // before returning the failed target to be dropped on
+                                            // the owning thread.
                                             let _ = pacer.pace(&device, pace_sub);
                                             let _ = drain_device_and_pacer(&mut pacer, &device);
                                             Err(err)
@@ -384,8 +441,8 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
                                 Ok(res) => res,
                                 Err(payload) => {
                                     panicked = true;
-                                    // Always drain submitted 3D + partial overlay work before
-                                    // returning `job.target` to drop on the owning thread.
+                                    // Always drain submitted 3D + blit + partial overlay work
+                                    // before returning `job.target` to drop on the owning thread.
                                     let _ = drain_device_and_pacer(&mut pacer, &device);
                                     let msg = panic_payload_message(payload.as_ref());
                                     Err(render_err(format!(
@@ -425,8 +482,11 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
                                 break;
                             }
                         }
-                        WorkerMsg::DrainGpu => {
+                        WorkerMsg::DrainGpu { release_scene } => {
                             let res = drain_device_and_pacer(&mut pacer, &device);
+                            if release_scene {
+                                blitter.drop_target();
+                            }
                             if drain_tx.send(res).is_err() {
                                 break;
                             }
@@ -444,6 +504,7 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
 
         Ok(Self {
             cfg,
+            scene_scale,
             device: owner_device,
             free_slots,
             in_flight: false,
@@ -460,6 +521,12 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
     #[inline]
     pub fn config(&self) -> OverlapConfig {
         self.cfg
+    }
+
+    /// Returns the validated 3D scene render scale in `(0.0, 1.0]`.
+    #[inline]
+    pub fn scene_scale(&self) -> f32 {
+        self.scene_scale
     }
 
     /// Returns `true` when one frame is currently encoding/submitting on the worker.
@@ -616,7 +683,8 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
     }
 
     /// Drains any in-flight render job and then waits until the GPU finishes all
-    /// submitted 3D and overlay work (`FramePacer::drain` + `device.poll`).
+    /// submitted 3D, scene-scale blit, and overlay work (`FramePacer::drain` +
+    /// `device.poll`).
     ///
     /// Call before swapchain resize (`surface.configure`), surface recreation,
     /// occlusion/minimize teardown, or offscreen target destruction.
@@ -624,9 +692,25 @@ impl<T: OverlappedTarget, H: Send + 'static> OverlappedRenderPipeline<T, H> {
         &mut self,
         on_completed: impl FnMut(T, OverlappedFrameMetrics),
     ) -> Result<(), Error> {
+        self.drain_gpu_inner(on_completed, false)
+    }
+
+    #[cfg(feature = "window")]
+    pub(crate) fn drain_gpu_and_release_scene(
+        &mut self,
+        on_completed: impl FnMut(T, OverlappedFrameMetrics),
+    ) -> Result<(), Error> {
+        self.drain_gpu_inner(on_completed, true)
+    }
+
+    fn drain_gpu_inner(
+        &mut self,
+        on_completed: impl FnMut(T, OverlappedFrameMetrics),
+        release_scene: bool,
+    ) -> Result<(), Error> {
         let in_flight_res = self.drain_in_flight(on_completed);
         let gpu_res = if let Some(tx) = &self.job_tx {
-            if tx.send(WorkerMsg::DrainGpu).is_ok() {
+            if tx.send(WorkerMsg::DrainGpu { release_scene }).is_ok() {
                 self.drain_rx.recv().unwrap_or_else(|_| {
                     self.retire_failed_worker();
                     let _ = self.device.poll(wgpu::PollType::wait_indefinitely());

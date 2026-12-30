@@ -8,6 +8,9 @@ use crate::pipeline::{
     OverlapConfig, OverlappedFrameMetrics, OverlappedRenderPipeline, OverlappedTarget,
     SnapshotOverlayContext,
 };
+use crate::scene_scale::{
+    SceneBlitter, resolve_scene_size, validate_blit_target, validate_scene_scale,
+};
 use crate::session::{
     ExtractContext, LiveSession, MAX_SURFACE_DIMENSION, MIN_SHADOW_SIZE, PlatformConfig,
     PlatformEvent, PlatformKey, PlatformMouseButton,
@@ -206,12 +209,14 @@ fn select_present_mode(prefer_vsync: bool, supported: &[wgpu::PresentMode]) -> w
 
 struct GpuState {
     // Field order guarantees deterministic teardown:
-    // renderer -> surface -> queue -> device -> adapter -> instance -> window.
+    // scene_blitter -> renderer -> surface -> queue -> device -> adapter -> instance -> window.
+    scene_blitter: SceneBlitter,
     renderer: Renderer,
     surface: Option<wgpu::Surface<'static>>,
     surface_cfg: wgpu::SurfaceConfiguration,
     configured: bool,
     prefer_vsync: bool,
+    scene_scale: f32,
     queue: wgpu::Queue,
     device: wgpu::Device,
     adapter: wgpu::Adapter,
@@ -226,7 +231,12 @@ fn initial_window_attributes(cfg: &PlatformConfig) -> WindowAttributes {
 }
 
 impl GpuState {
-    fn new(event_loop: &ActiveEventLoop, cfg: &PlatformConfig) -> Result<Self, Error> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        cfg: &PlatformConfig,
+        scene_scale: f32,
+    ) -> Result<Self, Error> {
+        let scene_scale = validate_scene_scale(scene_scale)?;
         let attrs = initial_window_attributes(cfg);
         let window = Arc::new(
             event_loop
@@ -278,10 +288,11 @@ impl GpuState {
         } else {
             clamp_surface_size(cfg.initial_size.0, cfg.initial_size.1, max_tex)
         };
+        let (scene_w, scene_h) = resolve_scene_size(render_w, render_h, scene_scale);
         let shadow_size = cfg.shadow_size.min(max_tex);
         let render_cfg = RenderConfig {
-            width: render_w.max(1),
-            height: render_h.max(1),
+            width: scene_w.max(1),
+            height: scene_h.max(1),
             shadow_size,
             backend: BackendPref::Auto,
         };
@@ -312,11 +323,13 @@ impl GpuState {
         };
 
         Ok(Self {
+            scene_blitter: SceneBlitter::new(),
             renderer,
             surface: Some(surface),
             surface_cfg,
             configured,
             prefer_vsync: cfg.present_vsync,
+            scene_scale,
             queue,
             device,
             adapter,
@@ -328,6 +341,10 @@ impl GpuState {
     fn resize(&mut self, width: u32, height: u32) {
         let max_tex = self.device.limits().max_texture_dimension_2d;
         let (w, h) = clamp_surface_size(width, height, max_tex);
+        let (scene_w, scene_h) = resolve_scene_size(w, h, self.scene_scale);
+        if w == 0 || h == 0 || (scene_w == w && scene_h == h) {
+            self.scene_blitter.drop_target();
+        }
         self.surface_cfg.width = w;
         self.surface_cfg.height = h;
         self.reconfigure();
@@ -414,6 +431,8 @@ pub struct OverlayContext<'a> {
 #[allow(clippy::too_many_arguments)]
 fn render_target_with_overlay<O>(
     renderer: &mut Renderer,
+    scene_blitter: &mut SceneBlitter,
+    scene_scale: f32,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     frame: &Frame,
@@ -427,7 +446,22 @@ fn render_target_with_overlay<O>(
 where
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error>,
 {
-    renderer.render_to_view(frame, view, width, height)?;
+    let (scene_w, scene_h) = resolve_scene_size(width, height, scene_scale);
+    if scene_w == 0 || scene_h == 0 || (scene_w == width && scene_h == height) {
+        scene_blitter.drop_target();
+        renderer.render_to_view(frame, view, width, height)?;
+    } else {
+        if format != renderer.target_format() {
+            return Err(render_err(format!(
+                "render target format {format:?} does not match Renderer target format {:?}",
+                renderer.target_format()
+            )));
+        }
+        validate_blit_target(device, view, format, width, height)?;
+        let scene_view = scene_blitter.prepare_target(device, format, scene_w, scene_h)?;
+        renderer.render_to_view(frame, scene_view, scene_w, scene_h)?;
+        scene_blitter.blit(device, queue, view, format)?;
+    }
     let ctx = OverlayContext {
         device,
         queue,
@@ -585,6 +619,8 @@ where
             .create_view(&wgpu::TextureViewDescriptor::default());
         render_target_with_overlay(
             &mut self.gpu.renderer,
+            &mut self.gpu.scene_blitter,
+            self.gpu.scene_scale,
             &self.gpu.device,
             &self.gpu.queue,
             self.frame,
@@ -687,6 +723,7 @@ fn run_renderer_init(
 
 struct DesktopApp<F, O, T> {
     cfg: PlatformConfig,
+    scene_scale: f32,
     session: LiveSession,
     extract: F,
     overlay: O,
@@ -735,7 +772,7 @@ where
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
-        match GpuState::new(event_loop, &self.cfg) {
+        match GpuState::new(event_loop, &self.cfg, self.scene_scale) {
             Ok(mut gpu) => {
                 if let Err(err) = run_renderer_init(
                     &mut self.renderer_init,
@@ -964,10 +1001,12 @@ fn noop_tick_observer(_: &Sim) {}
 
 type BoxedContextExtractor = Box<dyn FnMut(&ExtractContext<'_>) -> Result<Frame, Error>>;
 
+#[allow(clippy::too_many_arguments)]
 fn run_desktop_inner<F, O, T>(
     sim: Sim,
     bindings: Bindings,
     cfg: PlatformConfig,
+    scene_scale: f32,
     extract: F,
     overlay: O,
     on_tick: T,
@@ -978,12 +1017,14 @@ where
     O: FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'static,
     T: FnMut(&Sim) + 'static,
 {
+    let scene_scale = validate_scene_scale(scene_scale)?;
     let session = LiveSession::new(sim, bindings, &cfg)?;
     let event_loop = EventLoop::new()
         .map_err(|e| render_err(format!("failed to create desktop event loop: {e}")))?;
 
     let mut app = DesktopApp {
         cfg,
+        scene_scale,
         session,
         extract,
         overlay,
@@ -1009,8 +1050,9 @@ where
 /// Composable builder for an interactive desktop window session with optional
 /// context-aware presentation extraction ([`Self::with_context`]), post-tonemap
 /// presentation overlays ([`Self::with_overlay`]), read-only post-tick
-/// observers ([`Self::with_tick_observer`]), and one-shot renderer initialization
-/// ([`Self::with_renderer_init`]).
+/// observers ([`Self::with_tick_observer`]), one-shot renderer initialization
+/// ([`Self::with_renderer_init`]), and lower-resolution 3D rendering
+/// ([`Self::with_scene_scale`]).
 ///
 /// Use [`DesktopRunner`] when combining hooks (such as sub-tick pose interpolation,
 /// HUD overlay blitting, `SurfaceShader` pre-warming, and per-tick audio/telemetry/
@@ -1025,6 +1067,7 @@ pub struct DesktopRunner<
     sim: Sim,
     bindings: Bindings,
     cfg: PlatformConfig,
+    scene_scale: f32,
     extract: F,
     overlay: O,
     on_tick: T,
@@ -1042,6 +1085,7 @@ impl DesktopRunner {
             sim,
             bindings,
             cfg,
+            scene_scale: 1.0,
             extract: Box::new(move |ctx: &ExtractContext<'_>| extract(ctx.sim())),
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
@@ -1066,6 +1110,7 @@ where
             sim,
             bindings,
             cfg,
+            scene_scale: 1.0,
             extract,
             overlay: noop_overlay,
             on_tick: noop_tick_observer,
@@ -1093,6 +1138,7 @@ where
             sim: self.sim,
             bindings: self.bindings,
             cfg: self.cfg,
+            scene_scale: self.scene_scale,
             extract: self.extract,
             overlay,
             on_tick: self.on_tick,
@@ -1122,6 +1168,7 @@ where
             sim: self.sim,
             bindings: self.bindings,
             cfg: self.cfg,
+            scene_scale: self.scene_scale,
             extract: self.extract,
             overlay: self.overlay,
             on_tick,
@@ -1129,9 +1176,34 @@ where
         }
     }
 
+    /// Sets an opt-in 3D scene render scale in `(0.0, 1.0]` (default `1.0`)
+    /// while keeping window size, `LiveSession` input normalization,
+    /// [`OverlayContext`], `Sim::hash`, `Frame::ir_hash`, and `InputRecord`
+    /// unchanged at native surface resolution.
+    ///
+    /// - Validated eagerly inside [`Self::run`] before creating the event loop,
+    ///   window, or GPU device (`E-USAGE` on `NaN`, `±inf`, `<= 0.0` including
+    ///   `-0.0`, or `> 1.0`).
+    /// - Whenever rounded `(scene_w, scene_h) == (surf_w, surf_h)` (including
+    ///   default `1.0` or e.g. `0.9999` rounding up to native), allocates zero
+    ///   intermediate texture, drops any previously cached scene target, and
+    ///   renders directly into the swapchain with zero extra blit or submit.
+    /// - Initializes [`Renderer`] at the resolved initial `(scene_w, scene_h)`
+    ///   so [`Self::with_renderer_init`] (`Renderer::warm_passes`) warms
+    ///   internal targets without a frame-0 resize.
+    /// - Color space: `*Srgb` swapchain formats filter in linear light via
+    ///   hardware sRGB decode/encode, while `*Unorm` fallback formats
+    ///   interpolate in sRGB-encoded space (matching `UiOverlayBlendSpace::Encoded`).
+    ///   Blits use `LoadOp::Clear(Color::TRANSPARENT)` and `blend: None`,
+    ///   preserving premultiplied alpha when `transparent_background = true`.
+    pub fn with_scene_scale(mut self, scale: f32) -> Self {
+        self.scene_scale = scale;
+        self
+    }
+
     /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
     /// immediately after the desktop [`Renderer`] is created (already configured
-    /// with the window's initial physical target size and locked swapchain format)
+    /// with the resolved initial 3D scene target size and locked swapchain format)
     /// and before frame 0 is extracted, rendered, or timed.
     ///
     /// HDR depth priming starts off on every adapter. For a profiled,
@@ -1173,6 +1245,7 @@ where
             self.sim,
             self.bindings,
             self.cfg,
+            self.scene_scale,
             self.extract,
             self.overlay,
             self.on_tick,
@@ -1289,6 +1362,7 @@ struct OverlappedGpuState<H: Send + 'static> {
     surface_cfg: wgpu::SurfaceConfiguration,
     configured: bool,
     prefer_vsync: bool,
+    scene_scale: f32,
     queue: wgpu::Queue,
     device: wgpu::Device,
     adapter: wgpu::Adapter,
@@ -1297,10 +1371,12 @@ struct OverlappedGpuState<H: Send + 'static> {
 }
 
 impl<H: Send + 'static> OverlappedGpuState<H> {
+    #[allow(clippy::too_many_arguments)]
     fn new<O>(
         event_loop: &ActiveEventLoop,
         cfg: &PlatformConfig,
         overlap_cfg: OverlapConfig,
+        scene_scale: f32,
         overlay: O,
         mut renderer_init: Option<RendererInitFn>,
         sim: &Sim,
@@ -1308,21 +1384,29 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
     where
         O: FnMut(&SnapshotOverlayContext<'_, H>) -> Result<(), Error> + Send + 'static,
     {
-        let mut gpu = GpuState::new(event_loop, cfg)?;
+        let mut gpu = GpuState::new(event_loop, cfg, scene_scale)?;
         run_renderer_init(&mut renderer_init, &mut gpu.renderer, sim)?;
         let GpuState {
+            scene_blitter,
             renderer,
             surface,
             surface_cfg,
             configured,
             prefer_vsync,
+            scene_scale,
             queue,
             device,
             adapter,
             instance,
             window,
         } = gpu;
-        let pipeline = match OverlappedRenderPipeline::new(renderer, overlap_cfg, overlay) {
+        drop(scene_blitter);
+        let pipeline = match OverlappedRenderPipeline::with_scene_scale(
+            renderer,
+            overlap_cfg,
+            scene_scale,
+            overlay,
+        ) {
             Ok(pipeline) => pipeline,
             Err(err) => {
                 drop(surface);
@@ -1340,6 +1424,7 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
             surface_cfg,
             configured,
             prefer_vsync,
+            scene_scale,
             queue,
             device,
             adapter,
@@ -1352,6 +1437,15 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
         self.pipeline.drain_gpu(|target, _metrics| drop(target))
     }
 
+    fn drain_before_surface_change_releasing(&mut self, release_scene: bool) -> Result<(), Error> {
+        if release_scene {
+            self.pipeline
+                .drain_gpu_and_release_scene(|target, _metrics| drop(target))
+        } else {
+            self.drain_before_surface_change()
+        }
+    }
+
     fn resize(&mut self, width: u32, height: u32) -> Result<bool, Error> {
         let max_tex = self.device.limits().max_texture_dimension_2d;
         let Some((w, h)) = should_reconfigure_on_resize(
@@ -1362,7 +1456,9 @@ impl<H: Send + 'static> OverlappedGpuState<H> {
         ) else {
             return Ok(false);
         };
-        self.drain_before_surface_change()?;
+        let (scene_w, scene_h) = resolve_scene_size(w, h, self.scene_scale);
+        let release_scene = w == 0 || h == 0 || (scene_w == w && scene_h == h);
+        self.drain_before_surface_change_releasing(release_scene)?;
         self.surface_cfg.width = w;
         self.surface_cfg.height = h;
         self.reconfigure();
@@ -1750,6 +1846,7 @@ impl<H: Send + 'static, M: FnMut(OverlappedFrameMetrics)> OverlappedPresentHost<
 struct OverlappedDesktopApp<F, O, T, M, H: Send + 'static> {
     cfg: PlatformConfig,
     overlap_cfg: OverlapConfig,
+    scene_scale: f32,
     session: LiveSession,
     extract: F,
     overlay: Option<O>,
@@ -1818,6 +1915,7 @@ where
             event_loop,
             &self.cfg,
             self.overlap_cfg,
+            self.scene_scale,
             overlay,
             renderer_init,
             self.session.sim(),
@@ -2065,6 +2163,7 @@ fn run_overlapped_desktop_inner<F, O, T, M, H>(
     bindings: Bindings,
     cfg: PlatformConfig,
     overlap_cfg: OverlapConfig,
+    scene_scale: f32,
     extract: F,
     overlay: O,
     on_tick: T,
@@ -2078,6 +2177,7 @@ where
     M: FnMut(OverlappedFrameMetrics) + 'static,
     H: Send + 'static,
 {
+    let scene_scale = validate_scene_scale(scene_scale)?;
     overlap_cfg.validate()?;
     let session = LiveSession::new(sim, bindings, &cfg)?;
     let event_loop = EventLoop::new()
@@ -2086,6 +2186,7 @@ where
     let mut app = OverlappedDesktopApp {
         cfg,
         overlap_cfg,
+        scene_scale,
         session,
         extract,
         overlay: Some(overlay),
@@ -2142,6 +2243,7 @@ pub struct OverlappedDesktopRunner<
     bindings: Bindings,
     cfg: PlatformConfig,
     overlap_cfg: OverlapConfig,
+    scene_scale: f32,
     extract: F,
     overlay: O,
     on_tick: T,
@@ -2170,6 +2272,7 @@ where
             bindings,
             cfg,
             overlap_cfg,
+            scene_scale: 1.0,
             extract,
             overlay: noop_snapshot_overlay::<H>,
             on_tick: noop_tick_observer,
@@ -2200,6 +2303,7 @@ where
             bindings: self.bindings,
             cfg: self.cfg,
             overlap_cfg: self.overlap_cfg,
+            scene_scale: self.scene_scale,
             extract: self.extract,
             overlay,
             on_tick: self.on_tick,
@@ -2221,6 +2325,7 @@ where
             bindings: self.bindings,
             cfg: self.cfg,
             overlap_cfg: self.overlap_cfg,
+            scene_scale: self.scene_scale,
             extract: self.extract,
             overlay: self.overlay,
             on_tick,
@@ -2245,6 +2350,7 @@ where
             bindings: self.bindings,
             cfg: self.cfg,
             overlap_cfg: self.overlap_cfg,
+            scene_scale: self.scene_scale,
             extract: self.extract,
             overlay: self.overlay,
             on_tick: self.on_tick,
@@ -2254,9 +2360,23 @@ where
         }
     }
 
+    /// Sets an opt-in 3D scene render scale in `(0.0, 1.0]` (default `1.0`)
+    /// while keeping window size, `LiveSession` input normalization,
+    /// [`SnapshotOverlayContext`], `Sim::hash`, `Frame::ir_hash`, and
+    /// `InputRecord` unchanged at native surface resolution.
+    ///
+    /// Shares the exact validation, zero-overhead 1:1 fast path, initial
+    /// warming target sizing, `*Srgb` linear vs. `*Unorm` encoded filtering,
+    /// and premultiplied-alpha blit contract documented on
+    /// [`DesktopRunner::with_scene_scale`].
+    pub fn with_scene_scale(mut self, scale: f32) -> Self {
+        self.scene_scale = scale;
+        self
+    }
+
     /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
     /// on the main thread immediately after the desktop [`Renderer`] is created
-    /// (already configured with the window's initial physical target size and locked
+    /// (already configured with the resolved initial 3D scene target size and locked
     /// swapchain format) and before handing it to the overlapped render worker thread
     /// (and before frame 0 is extracted, rendered, or timed).
     ///
@@ -2291,6 +2411,7 @@ where
             self.bindings,
             self.cfg,
             self.overlap_cfg,
+            self.scene_scale,
             self.extract,
             self.overlay,
             self.on_tick,
@@ -3199,8 +3320,11 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
                 let base_tex = make_target("base-target");
                 let base_view = base_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut scene_blitter = SceneBlitter::new();
                 render_target_with_overlay(
                     &mut renderer,
+                    &mut scene_blitter,
+                    1.0,
                     &device,
                     &queue,
                     &frame,
@@ -3222,6 +3346,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 let mut observed = None;
                 render_target_with_overlay(
                     &mut renderer,
+                    &mut scene_blitter,
+                    1.0,
                     &device,
                     &queue,
                     &frame,
@@ -3351,8 +3477,11 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 texture_binding_view_dimension: None,
             });
             let err_view = err_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut scene_blitter = SceneBlitter::new();
             let err = render_target_with_overlay(
                 &mut renderer,
+                &mut scene_blitter,
+                1.0,
                 &device,
                 &queue,
                 &frame,
@@ -4771,5 +4900,278 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         assert!(!parse_surface_diagnostic_spans(&err.message).is_empty());
         assert_eq!(sim.tick(), 0);
         assert_eq!(sim.hash(), hash_before);
+    }
+
+    #[test]
+    fn desktop_and_overlapped_runners_compose_and_validate_scene_scale() {
+        use {
+            Bindings as Bi, DesktopRunner as Dr, OverlapConfig as Oc,
+            OverlappedDesktopRunner as Odr, PlatformEvent as Pe,
+            scrim_core::{App, Config, Sink},
+        };
+        let (mut app, cfg) = (App::new(), PlatformConfig::default());
+        app.tick_hz = 60;
+        let sim = || app.build(&Config::default()).unwrap();
+        let d = || Dr::new(sim(), Bi::default(), cfg.clone(), |_| Ok(Frame::default()));
+        let o = || {
+            Odr::new(sim(), Bi::default(), cfg.clone(), Oc::default(), |c, _| {
+                Ok(c.sim().tick())
+            })
+        };
+        let dc = Dr::with_context(sim(), Bi::default(), cfg.clone(), |_| Ok(Frame::default()));
+        drop((
+            d().with_scene_scale(640.0 / 1440.0)
+                .with_overlay(|_| Ok(()))
+                .with_tick_observer(|_| {})
+                .with_renderer_init(|_, _| Ok(())),
+            dc.with_renderer_init(|_, _| Ok(()))
+                .with_overlay(|_| Ok(()))
+                .with_scene_scale(0.5)
+                .with_tick_observer(|_| {}),
+            o().with_scene_scale(640.0 / 1440.0)
+                .with_overlay(|_| Ok(()))
+                .with_tick_observer(|_| {})
+                .with_metrics_observer(|_| {})
+                .with_renderer_init(|_, _| Ok(())),
+            o().with_metrics_observer(|_| {})
+                .with_scene_scale(0.75)
+                .with_overlay(|_| Ok(())),
+        ));
+        for bad in [
+            0.0,
+            -0.0,
+            -0.5,
+            1.0001,
+            2.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(d().with_scene_scale(bad).run().unwrap_err().code, "E-USAGE");
+            assert_eq!(o().with_scene_scale(bad).run().unwrap_err().code, "E-USAGE");
+        }
+        let mut ca = App::new();
+        ca.tick_hz = 60;
+        ca.action("aim_x", "X").action("aim_y", "Y");
+        let b = Bi::parse("[action.aim_x]\nmouse=\"x\"\n[action.aim_y]\nmouse=\"y\"").unwrap();
+        let mut s = LiveSession::new(ca.build(&Config::default()).unwrap(), b, &cfg).unwrap();
+        let rz = Pe::Resized {
+            width: 5120,
+            height: 2880,
+        };
+        let mv = Pe::MouseMove {
+            pos: (2560.0, 1440.0),
+            delta: (0.0, 0.0),
+        };
+        s.handle_event(rz).unwrap();
+        s.handle_event(mv).unwrap();
+        assert!(
+            s.surface_size() == (5120, 2880)
+                && (s.sim().level("aim_x") - 0.5).abs() < 1e-6
+                && (s.sim().level("aim_y") - 0.5).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn desktop_scene_scale_renders_sharp_hud_warms_at_scene_size_and_preserves_alpha_across_formats()
+     {
+        use {
+            scrim_core::{App, Config, glam::Vec3},
+            scrim_render::{Instance as I, Material as M, Primitive as P},
+            wgpu::TextureFormat as F,
+        };
+        let (dev, q, sum) = request_headless_test_device();
+        let rc = |width, height| RenderConfig {
+            width,
+            height,
+            shadow_size: 128,
+            backend: BackendPref::Auto,
+        };
+        let mk_r = |fmt, w, h| {
+            Renderer::from_device(dev.clone(), q.clone(), sum.clone(), fmt, rc(w, h)).unwrap()
+        };
+        let mk_t = |fmt, w, h| crate::scene_scale::tests::mk_tex(&dev, fmt, w, h);
+        let rb = |t: &wgpu::Texture, w, h| readback_rgba8(&dev, &q, t, w, h);
+        let canon = |p: &[u8], f| {
+            if matches!(f, F::Bgra8UnormSrgb | F::Bgra8Unorm) {
+                [p[2], p[1], p[0], p[3]]
+            } else {
+                [p[0], p[1], p[2], p[3]]
+            }
+        };
+        let premul = |px: &[u8], fmt: F| {
+            assert_eq!(canon(&px[0..4], fmt), [0, 0, 0, 0]);
+            let (mut op, mut tr, sr) = (0usize, 0usize, fmt.has_srgb_suffix());
+            let lin = |x: u8| {
+                let s = f64::from(x) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    scrim_math::dmath::powf(((s + 0.055) / 1.055) as f32, 2.4) as f64
+                }
+            };
+            for p in px.as_chunks::<4>().0 {
+                let [r, g, b, a] = canon(p, fmt);
+                let ok = if sr {
+                    [r, g, b]
+                        .iter()
+                        .all(|&c| lin(c) <= f64::from(a) / 255.0 + 0.01)
+                } else {
+                    [r, g, b].iter().all(|&c| c <= a.saturating_add(1))
+                };
+                assert!(ok, "premul {fmt:?}: [{r},{g},{b},{a}]");
+                op += usize::from(a == 255);
+                tr += usize::from(a > 0 && a < 255);
+            }
+            assert!(op > 500 && tr > 100);
+        };
+        let scene = |hdr, tbg| {
+            let mut f = Frame::default();
+            (f.camera.eye, f.camera.target) = (Vec3::new(0.0, 0.8, 3.6), Vec3::new(0.0, 0.4, 0.0));
+            (f.post_fx.hdr_pipeline, f.environment.transparent_background) = (hdr, tbg);
+            let m = M::matte(0.95, 0.25, 0.15, 0.35);
+            f.instances.push(I::new(
+                1,
+                "p",
+                P::cube(1.1, 1.8, 0.6),
+                Vec3::new(-0.35, 0.5, 0.0),
+                m,
+            ));
+            if tbg {
+                let mut g = M::matte(0.2, 0.8, 0.9, 0.25);
+                g.albedo[3] = 0.5;
+                let i = I::new(2, "g", P::cube(0.9, 1.2, 0.2), Vec3::new(0.6, 0.5, 0.5), g);
+                f.instances.push(i.with_cast_shadow(false));
+            }
+            f
+        };
+        let mut app = App::new();
+        app.tick_hz = 60;
+        let sim = app.build(&Config::default()).unwrap();
+        let (sim_hash, hdr, tbg) = (sim.hash().unwrap(), scene(true, false), scene(false, true));
+        let hdr_ir_hash = hdr.ir_hash().unwrap();
+        let (sw, sh, scale, cw, ch) = (160u32, 90u32, 0.5_f32, 80u32, 45u32);
+        let (cx, cy) = (sw / 2, sh / 2);
+        assert_eq!(resolve_scene_size(sw, sh, scale), (cw, ch));
+        type Ov<'a> = dyn FnMut(&OverlayContext<'_>) -> Result<(), Error> + 'a;
+        let ro = |r: &mut _, b: &mut _, s, f: &_, v: &wgpu::TextureView, w, h, ov: &mut Ov<'_>| {
+            render_target_with_overlay(
+                r,
+                b,
+                s,
+                &dev,
+                &q,
+                f,
+                &sim,
+                v,
+                v.texture().format(),
+                w,
+                h,
+                &mut |c| ov(c),
+            )
+        };
+        let rn =
+            |r: &mut _, b: &mut _, s, f: &_, v: &_, w, h| ro(r, b, s, f, v, w, h, &mut |_| Ok(()));
+        for fmt in [
+            F::Bgra8UnormSrgb,
+            F::Rgba8UnormSrgb,
+            F::Bgra8Unorm,
+            F::Rgba8Unorm,
+        ] {
+            let (mut nr, (dt, dv), mut bl) =
+                (mk_r(fmt, sw, sh), mk_t(fmt, sw, sh), SceneBlitter::new());
+            nr.render_to_view(&hdr, &dv, sw, sh).unwrap();
+            let dir_px = rb(&dt, sw, sh);
+            for s in [1.0_f32, 0.9999_f32] {
+                let ((t, v), mut seen) = (mk_t(fmt, sw, sh), (0, 0));
+                ro(&mut nr, &mut bl, s, &hdr, &v, sw, sh, &mut |c| {
+                    seen = (c.width, c.height);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(
+                    seen == (sw, sh)
+                        && bl.target_size().is_none()
+                        && !bl.has_shared_objects()
+                        && rb(&t, sw, sh) == dir_px
+                );
+            }
+            let (mut sr, warm_hdr) = (mk_r(fmt, cw, ch), hdr.clone());
+            let mut hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
+                assert_eq!(s.tick(), 0);
+                r.set_timing_enabled(true);
+                let ps = r.warm_passes(&warm_hdr)?;
+                assert!(ps.target_size == [cw, ch] && !ps.is_noop());
+                Ok(())
+            }));
+            run_renderer_init(&mut hook, &mut sr, &sim).unwrap();
+            let ((bt, bv), mut fresh) = (mk_t(fmt, sw, sh), SceneBlitter::new());
+            let wf = if fmt == F::Rgba8UnormSrgb {
+                F::Bgra8UnormSrgb
+            } else {
+                F::Rgba8UnormSrgb
+            };
+            let mut np = |_: &OverlayContext<'_>| Ok(());
+            let err = render_target_with_overlay(
+                &mut sr, &mut fresh, scale, &dev, &q, &hdr, &sim, &bv, wf, sw, sh, &mut np,
+            )
+            .unwrap_err();
+            assert!(
+                err.code == "E-RENDER"
+                    && fresh.target_size().is_none()
+                    && !fresh.has_shared_objects()
+            );
+            ro(&mut sr, &mut bl, scale, &hdr, &bv, sw, sh, &mut |c| {
+                assert_eq!((c.width, c.height), (sw, sh));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(bl.target_size(), Some((cw, ch)));
+            assert!(sr.last_render_stats().unwrap().pass_setup.is_empty());
+            assert_eq!(sr.last_frame_timing().unwrap().cpu.pass_setup_ms, 0.0);
+            let base_px = rb(&bt, sw, sh);
+            assert_ne!(base_px, dir_px);
+            let (ht, hv) = mk_t(fmt, sw, sh);
+            ro(&mut sr, &mut bl, scale, &hdr, &hv, sw, sh, &mut |c| {
+                blit_straight_rgba8_rect(c, (cx, cy, cx + 1, cy + 1), [255, 64, 0, 255]);
+                Ok(())
+            })
+            .unwrap();
+            let hud_px = rb(&ht, sw, sh);
+            let [r, g, b, a] = canon(&hud_px[((cy * sw + cx) * 4) as usize..][..4], fmt);
+            assert!(
+                r > 240 && (40..90).contains(&g) && b < 15 && a == 255,
+                "{fmt:?}"
+            );
+            for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+                let o = ((ny * sw + nx) * 4) as usize;
+                assert_eq!(&hud_px[o..o + 4], &base_px[o..o + 4]);
+            }
+            if sr.msaa_4x_supported(true) {
+                let (mut m, (mt, mv)) = (hdr.clone(), mk_t(fmt, sw, sh));
+                m.post_fx.msaa_samples = 4;
+                rn(&mut sr, &mut bl, scale, &m, &mv, sw, sh).unwrap();
+                assert!(rb(&mt, sw, sh).iter().any(|&v| v > 0));
+            }
+            let ((tt, tv), (ot, ov), (_pt, pv), (_nt, nv)) = (
+                mk_t(fmt, sw, sh),
+                mk_t(fmt, 161, 91),
+                mk_t(fmt, 1000, 100),
+                mk_t(fmt, sw, sh),
+            );
+            rn(&mut sr, &mut bl, scale, &tbg, &tv, sw, sh).unwrap();
+            premul(&rb(&tt, sw, sh), fmt);
+            rn(&mut sr, &mut bl, scale, &hdr, &ov, 161, 91).unwrap();
+            assert!(bl.target_size() == Some((81, 46)) && rb(&ot, 161, 91).iter().any(|&v| v > 0));
+            rn(&mut sr, &mut bl, 0.999, &hdr, &pv, 1000, 100).unwrap();
+            assert_eq!(bl.target_size(), Some((999, 100)));
+            let e = rn(&mut sr, &mut bl, 0.999, &hdr, &pv, 0, 0).unwrap_err();
+            assert!(e.code == "E-RENDER" && bl.target_size().is_none());
+            rn(&mut sr, &mut bl, 0.999, &hdr, &pv, 1000, 100).unwrap();
+            assert_eq!(bl.target_size(), Some((999, 100)));
+            rn(&mut sr, &mut bl, 0.999, &hdr, &nv, sw, sh).unwrap();
+            assert_eq!(bl.target_size(), None);
+        }
+        assert!(sim.hash().unwrap() == sim_hash && hdr.ir_hash().unwrap() == hdr_ir_hash);
     }
 }
