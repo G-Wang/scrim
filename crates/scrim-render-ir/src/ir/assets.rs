@@ -25,10 +25,15 @@ pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute limit on a texture scale, offset or sampled source UV. This leaves
 /// headroom for interpolation, affine transforms and the sampler's derivatives.
 pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
-/// Maximum distinct texture keys referenced across all material slots in one frame.
+/// Maximum distinct texture keys referenced across `sun.light_filter`, `surface_field`,
+/// and all six `Material` texture slots in one frame.
 pub const MAX_FRAME_TEXTURES: usize = 128;
 /// Maximum total bytes of distinct images used by one frame.
 pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of largest referenced textures returned by [`TextureBudget::largest_referenced`].
+pub const MAX_TEXTURE_BUDGET_LARGEST_KEYS: usize = 16;
+/// Maximum number of missing referenced texture keys returned by [`TextureBudget::missing_keys`].
+pub const MAX_TEXTURE_BUDGET_MISSING_KEYS: usize = 16;
 
 /// Color-space interpretation for RGBA8 pixels stored in [`TextureData`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,152 @@ pub enum TextureColorSpace {
     Srgb,
     /// Linear RGBA data without gamma decoding (`normal_texture`, `metallic_roughness_texture`).
     Linear,
+}
+
+/// Single distinct referenced texture entry inside [`TextureBudget::largest_referenced`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureBudgetEntry {
+    /// Numeric key in [`crate::Frame::textures`].
+    pub key: u64,
+    /// Base image width in texels.
+    pub width: u32,
+    /// Base image height in texels.
+    pub height: u32,
+    /// Color-space interpretation (`srgb` or `linear`).
+    pub color_space: TextureColorSpace,
+    /// Budgeted byte footprint for this texture (`TextureData::byte_size() as u64`).
+    pub bytes: u64,
+}
+
+/// Read-only CPU budget summary of registered vs. distinct referenced [`TextureData`]
+/// entries on a [`crate::Frame`].
+///
+/// Computed on demand by [`crate::Frame::texture_budget`] (safe even on unvalidated or
+/// over-budget frames) without mutating the frame or affecting [`crate::Frame::ir_hash`].
+/// Byte totals use `u64` so cross-architecture (`wasm32 == x86_64 == arm64`) counts and
+/// JSON round-trips remain exact even when cloned `Arc`-backed textures exceed 4 GiB.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureBudget {
+    /// Total distinct texture keys currently registered in `Frame::textures`.
+    pub registered_count: usize,
+    /// Maximum registered texture keys allowed (`MAX_TEXTURES`).
+    pub max_registered_count: usize,
+    /// Aggregate budgeted bytes across all registered textures (saturating `u64`).
+    pub registered_bytes: u64,
+    /// Maximum aggregate registered texture bytes allowed (`MAX_REGISTERED_TEXTURE_BYTES as u64`).
+    pub max_registered_bytes: u64,
+    /// Distinct registered texture keys referenced across `sun.light_filter`,
+    /// `surface_field`, and all six `Material` texture slots.
+    pub referenced_count: usize,
+    /// Maximum distinct referenced texture keys allowed per frame (`MAX_FRAME_TEXTURES`).
+    pub max_frame_count: usize,
+    /// Aggregate budgeted bytes across all distinct referenced registered textures (saturating `u64`).
+    pub referenced_bytes: u64,
+    /// Maximum aggregate distinct referenced texture bytes allowed per frame (`MAX_FRAME_TEXTURE_BYTES as u64`).
+    pub max_frame_bytes: u64,
+    /// Total distinct texture keys referenced by the frame that are absent from `Frame::textures`.
+    pub missing_count: usize,
+    /// Sorted ascending sample of missing referenced texture keys (capped at `MAX_TEXTURE_BUDGET_MISSING_KEYS`).
+    pub missing_keys: Vec<u64>,
+    /// Largest distinct referenced registered textures sorted by `(bytes DESC, key ASC)`,
+    /// capped at `MAX_TEXTURE_BUDGET_LARGEST_KEYS`.
+    pub largest_referenced: Vec<TextureBudgetEntry>,
+}
+
+impl TextureBudget {
+    /// Bytes by which distinct referenced textures exceed `max_frame_bytes` (`0` if within limit).
+    #[inline]
+    #[must_use]
+    pub fn over_budget_bytes(&self) -> u64 {
+        self.referenced_bytes.saturating_sub(self.max_frame_bytes)
+    }
+
+    /// Bytes by which registered textures exceed `max_registered_bytes` (`0` if within limit).
+    #[inline]
+    #[must_use]
+    pub fn over_registered_bytes(&self) -> u64 {
+        self.registered_bytes
+            .saturating_sub(self.max_registered_bytes)
+    }
+
+    /// Distinct referenced texture keys over `max_frame_count` (`0` if within limit).
+    #[inline]
+    #[must_use]
+    pub fn over_frame_count(&self) -> usize {
+        self.referenced_count.saturating_sub(self.max_frame_count)
+    }
+
+    /// Registered texture keys over `max_registered_count` (`0` if within limit).
+    #[inline]
+    #[must_use]
+    pub fn over_registered_count(&self) -> usize {
+        self.registered_count
+            .saturating_sub(self.max_registered_count)
+    }
+
+    /// Remaining registered texture key slots (`max_registered_count.saturating_sub(registered_count)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_registered_count(&self) -> usize {
+        self.max_registered_count
+            .saturating_sub(self.registered_count)
+    }
+
+    /// Remaining registered texture bytes (`max_registered_bytes.saturating_sub(registered_bytes)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_registered_bytes(&self) -> u64 {
+        self.max_registered_bytes
+            .saturating_sub(self.registered_bytes)
+    }
+
+    /// Remaining distinct per-frame referenced texture slots (`max_frame_count.saturating_sub(referenced_count)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_frame_count(&self) -> usize {
+        self.max_frame_count.saturating_sub(self.referenced_count)
+    }
+
+    /// Remaining distinct per-frame referenced texture bytes (`max_frame_bytes.saturating_sub(referenced_bytes)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_frame_bytes(&self) -> u64 {
+        self.max_frame_bytes.saturating_sub(self.referenced_bytes)
+    }
+
+    /// `true` when `referenced_count > largest_referenced.len()`.
+    #[inline]
+    #[must_use]
+    pub fn largest_truncated(&self) -> bool {
+        self.referenced_count > self.largest_referenced.len()
+    }
+
+    /// `true` when `missing_count > missing_keys.len()`.
+    #[inline]
+    #[must_use]
+    pub fn missing_truncated(&self) -> bool {
+        self.missing_count > self.missing_keys.len()
+    }
+
+    /// `true` when registered count/bytes, referenced count/bytes, and missing-key
+    /// checks are all within valid `Frame::validate()` texture budget bounds.
+    #[inline]
+    #[must_use]
+    pub fn is_within_limits(&self) -> bool {
+        self.registered_count <= self.max_registered_count
+            && self.registered_bytes <= self.max_registered_bytes
+            && self.referenced_count <= self.max_frame_count
+            && self.referenced_bytes <= self.max_frame_bytes
+            && self.missing_count == 0
+            && self.missing_keys.is_empty()
+    }
+}
+
+/// Single internal byte-accounting seam shared by `Frame::texture_budget()`,
+/// `Frame::validate_and_collect()`, and `bounded_textures` deserialization.
+#[inline]
+pub(crate) fn budget_byte_size(tex: &TextureData) -> usize {
+    tex.byte_size()
 }
 
 /// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
@@ -206,9 +357,11 @@ pub(super) fn bounded_textures<'de, D: serde::Deserializer<'de>>(
                     )));
                 }
                 let image = map.next_value::<TextureData>()?;
-                remaining = remaining.checked_sub(image.byte_size()).ok_or_else(|| {
-                    serde::de::Error::custom("textures exceed MAX_REGISTERED_TEXTURE_BYTES")
-                })?;
+                remaining = remaining
+                    .checked_sub(budget_byte_size(&image))
+                    .ok_or_else(|| {
+                        serde::de::Error::custom("textures exceed MAX_REGISTERED_TEXTURE_BYTES")
+                    })?;
                 images.insert(key, image);
             }
             Ok(images)
