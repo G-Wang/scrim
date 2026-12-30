@@ -50,6 +50,13 @@ impl Frame {
                 if let Some(shader_key) = inst.material.surface_shader {
                     m.insert("surface_shader".into(), json!(shader_key));
                 }
+                if inst.material.has_surface_shader_state() {
+                    let params = inst
+                        .material
+                        .surface_params
+                        .map(|row| row.map(|v| if v == 0.0 { 0.0 } else { v }));
+                    m.insert("surface_params".into(), json!(params));
+                }
                 m.insert(
                     "base_color_texture".into(),
                     json!(inst.material.base_color_texture),

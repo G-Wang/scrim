@@ -3069,4 +3069,144 @@ mod highlight_ir_tests {
             "{err_both_a}"
         );
     }
+
+    #[test]
+    fn issue_271_inspect_json_exposes_per_instance_surface_params() {
+        use crate::SurfaceShaderData;
+
+        // 1. Exact Issue #271 repro: same surface shader key, changing `surface_params[2][0]`
+        //    from `0.0` to `0.75` changes `ir_hash` AND must produce a non-hash inspection diff
+        //    pointing directly at instance 13, row 2, lane 0.
+        let mut f = Frame::default();
+        let src = "fn eval_surface(i: SurfaceInput) -> SurfaceOutput {
+            var o = surface_output_from_input(i);
+            o.albedo = vec3f(i.params[2].x, 0.2, 0.1);
+            return o;
+        }";
+        f.surface_shaders
+            .insert(7, SurfaceShaderData::new(src).unwrap());
+        let mat = Material::matte_srgb(0.6, 0.6, 0.6, 0.8).with_surface_shader(7, [[0.0; 4]; 4]);
+        f.instances.push(Instance::new(
+            13,
+            "wall",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            mat,
+        ));
+        // Second plain instance without surface-shader state must omit both keys.
+        f.instances.push(Instance::new(
+            14,
+            "plain",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::X * 2.0,
+            Material::matte_srgb(0.5, 0.5, 0.5, 0.5),
+        ));
+
+        let mut a = f.to_inspect_json(256, 144).unwrap();
+        // Verify PreparedFrame and OwnedPreparedFrame agree identically with Frame::to_inspect_json.
+        assert_eq!(
+            PreparedFrame::prepare(&f)
+                .unwrap()
+                .to_inspect_json(256, 144)
+                .unwrap(),
+            a
+        );
+        assert_eq!(
+            OwnedPreparedFrame::prepare(f.clone())
+                .unwrap()
+                .to_inspect_json(256, 144)
+                .unwrap(),
+            a
+        );
+        assert_eq!(a["instances"][0]["id"], 13);
+        assert_eq!(a["instances"][0]["surface_shader"], 7);
+        assert_eq!(
+            a["instances"][0]["surface_params"],
+            json!([
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ])
+        );
+        assert!(a["instances"][1].get("surface_shader").is_none());
+        assert!(a["instances"][1].get("surface_params").is_none());
+
+        f.instances[0].material.surface_params[2][0] = 0.75;
+        let mut b = f.to_inspect_json(256, 144).unwrap();
+        assert_eq!(b["instances"][0]["surface_shader"], 7);
+        assert_eq!(
+            b["instances"][0]["surface_params"],
+            json!([
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.75, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ])
+        );
+        let ha = a.as_object_mut().unwrap().remove("ir_hash").unwrap();
+        let hb = b.as_object_mut().unwrap().remove("ir_hash").unwrap();
+        assert_ne!(ha, hb);
+        assert_ne!(
+            a, b,
+            "non-hash inspection dump must reflect changed surface_params"
+        );
+
+        // 2. Canonical `-0.0 == +0.0` parity with `ir_hash()` across both active shader
+        //    and plain (all-zero) instances.
+        let mut neg_zero = f.clone();
+        neg_zero.instances[0].material.surface_params[0][0] = -0.0;
+        neg_zero.instances[0].material.surface_params[3][3] = -0.0;
+        neg_zero.instances[1].material.surface_params = [[-0.0; 4]; 4];
+        assert_eq!(neg_zero.ir_hash().unwrap(), f.ir_hash().unwrap());
+        let insp_pos = f.to_inspect_json(256, 144).unwrap();
+        let insp_neg = neg_zero.to_inspect_json(256, 144).unwrap();
+        assert_eq!(
+            serde_json::to_string(&insp_neg).unwrap(),
+            serde_json::to_string(&insp_pos).unwrap(),
+            "-0.0 lanes must canonicalize to 0.0 in to_inspect_json to match ir_hash()"
+        );
+        assert!(insp_neg["instances"][1].get("surface_params").is_none());
+
+        // 3. Stale non-zero `surface_params` with `surface_shader: None` (no registered shaders):
+        //    still changes `ir_hash()` and MUST surface `surface_params` on the instance while
+        //    omitting `surface_shader` and top-level `surface_shaders`.
+        let mut stale = Frame::default();
+        stale.instances.push(Instance::new(
+            21,
+            "stale_cache",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::ZERO,
+            Material::matte(0.5, 0.5, 0.5, 0.5),
+        ));
+        let mut clean_json = stale.to_inspect_json(64, 64).unwrap();
+        assert!(clean_json["instances"][0].get("surface_params").is_none());
+        assert!(clean_json.get("surface_shaders").is_none());
+
+        stale.instances[0].material.surface_params[1][3] = -1.25;
+        let mut stale_json = stale.to_inspect_json(64, 64).unwrap();
+        assert!(stale_json["instances"][0].get("surface_shader").is_none());
+        assert!(stale_json.get("surface_shaders").is_none());
+        assert_eq!(
+            stale_json["instances"][0]["surface_params"],
+            json!([
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, -1.25],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ])
+        );
+        let h_clean = clean_json
+            .as_object_mut()
+            .unwrap()
+            .remove("ir_hash")
+            .unwrap();
+        let h_stale = stale_json
+            .as_object_mut()
+            .unwrap()
+            .remove("ir_hash")
+            .unwrap();
+        assert_ne!(h_clean, h_stale);
+        assert_ne!(clean_json, stale_json);
+    }
 }
