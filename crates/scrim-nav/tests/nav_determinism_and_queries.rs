@@ -3922,3 +3922,144 @@ fn exact_expansion_obstacle_and_surface_precision_regressions() {
     );
     assert_eq!(flat_neg_zero.y.to_bits(), 0.0_f32.to_bits());
 }
+
+fn build_issue_268_corridor(n: u32) -> NavMesh {
+    let mut v = Vec::with_capacity((n as usize + 1) * 2);
+    for i in 0..=n {
+        let x = i as f32 * 128.0 / n as f32;
+        v.push(Vec3::new(x, 0.0, 0.0));
+        v.push(Vec3::new(x, 0.0, 16.0));
+    }
+    let polygons = (0..n)
+        .map(|i| {
+            let a = i * 2;
+            PolyInput::new(vec![a, a + 1, a + 3, a + 2])
+        })
+        .collect::<Vec<_>>();
+    NavMesh::from_polys(v, &polygons).expect("corridor NavMesh")
+}
+
+fn build_issue_268_clutter(shape: ObstacleShape) -> Vec<ObstacleFootprint> {
+    (0..64)
+        .map(|i| {
+            ObstacleFootprint::from_pose(
+                Vec3::new(1.0 + 2.0 * i as f32, 0.0, 2.0 + (i % 3) as f32),
+                Quat::IDENTITY,
+                shape,
+                Vec3::splat(0.48),
+                true,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn issue_268_clear_corridor_off_route_clutter_matches_unobstructed() {
+    let a = Vec3::new(1.0, 0.0, 12.0);
+    let b = Vec3::new(127.0, 0.0, 12.0);
+    let diag_a = Vec3::new(1.0, 0.0, 6.0);
+    let diag_b = Vec3::new(127.0, 0.0, 15.0);
+    for n in [1u32, 32] {
+        let mesh = build_issue_268_corridor(n);
+        for shape in [ObstacleShape::Cylinder, ObstacleShape::Box] {
+            let obstacles = build_issue_268_clutter(shape);
+            for count in [0usize, 8, 64] {
+                let query = PathQuery {
+                    obstacles: &obstacles[..count],
+                    ..Default::default()
+                };
+                let path = find_path(&mesh, a, b, &query).expect("find_path");
+                assert_eq!(path.status, PathStatus::Complete);
+                assert_eq!(path.waypoints, vec![a, b]);
+                let diag_path = find_path(&mesh, diag_a, diag_b, &query).expect("diag find_path");
+                assert_eq!(diag_path.status, PathStatus::Complete);
+                assert_eq!(diag_path.waypoints, vec![diag_a, diag_b]);
+            }
+            for obs in &obstacles {
+                assert!(obs.blocked_interval_on_segment(a, b, 0.4).is_none());
+                assert!(
+                    obs.blocked_interval_on_segment(diag_a, diag_b, 0.4)
+                        .is_none()
+                );
+                assert!(obs.push_out_xz(a, 0.4).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual release perf check: cargo test --release -p scrim-nav --test nav_determinism_and_queries issue_268_clear_corridor_release_bench -- --ignored --nocapture"]
+fn issue_268_clear_corridor_release_bench() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let a = Vec3::new(1.0, 0.0, 12.0);
+    let b = Vec3::new(127.0, 0.0, 12.0);
+    for n in [1u32, 32] {
+        let mesh = build_issue_268_corridor(n);
+        for shape in [ObstacleShape::Cylinder, ObstacleShape::Box] {
+            let obstacles = build_issue_268_clutter(shape);
+            for count in [0usize, 8, 64] {
+                let query = PathQuery {
+                    obstacles: &obstacles[..count],
+                    ..Default::default()
+                };
+                let path = find_path(&mesh, a, b, &query).expect("find_path");
+                assert_eq!(path.status, PathStatus::Complete);
+                assert_eq!(path.waypoints, vec![a, b]);
+                // Warmup batch before timed samples.
+                for _ in 0..25 {
+                    black_box(
+                        find_path(
+                            black_box(&mesh),
+                            black_box(a),
+                            black_box(b),
+                            black_box(&query),
+                        )
+                        .expect("find_path"),
+                    );
+                }
+                let mut samples = Vec::with_capacity(11);
+                for _ in 0..11 {
+                    let start = Instant::now();
+                    for _ in 0..25 {
+                        black_box(
+                            find_path(
+                                black_box(&mesh),
+                                black_box(a),
+                                black_box(b),
+                                black_box(&query),
+                            )
+                            .expect("find_path"),
+                        );
+                    }
+                    samples.push(start.elapsed().as_nanos() / 25);
+                }
+                samples.sort_unstable();
+                println!(
+                    "clear_corridor polygons={n} obstacles={count} kind={shape:?} median_ns={} min_ns={} max_ns={}",
+                    samples[5], samples[0], samples[10]
+                );
+            }
+            // Per-call off-route `blocked_interval_on_segment` probe (after warmup).
+            for obs in &obstacles {
+                black_box(obs.blocked_interval_on_segment(black_box(a), black_box(b), 0.4));
+            }
+            let mut probe = Vec::with_capacity(11);
+            for _ in 0..11 {
+                let start = Instant::now();
+                for _ in 0..200 {
+                    for obs in &obstacles {
+                        black_box(obs.blocked_interval_on_segment(black_box(a), black_box(b), 0.4));
+                    }
+                }
+                probe.push(start.elapsed().as_nanos() / (200 * obstacles.len() as u128));
+            }
+            probe.sort_unstable();
+            println!(
+                "blocked_interval_probe kind={shape:?} median_ns={} min_ns={} max_ns={}",
+                probe[5], probe[0], probe[10]
+            );
+        }
+    }
+}
