@@ -2,18 +2,16 @@
 //! cube shadows, planar reflections, main sky/opaque/translucent PBR, post-FX,
 //! occluded highlight), queue submission, and offscreen pixel readback for [`Renderer`].
 
-use super::pipelines::{
-    create_frame_bind_group, create_shadow_bind_group, create_translucent_pipeline, make_depth,
-};
+use super::pipelines::create_frame_bind_group;
+use super::warm::{PassSetupRecorder, plan_sun_shadow_for_views};
 use super::{
     CpuTimingBreakdown, DrawItem, FrameRenderStats, FrameTimingReport, FrameUniformsGpu, GpuMesh,
     InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, MAX_CACHED_PRIMITIVES, MAX_TEXTURE_CACHE_BYTES,
-    NearCascadePlan, RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver,
+    RenderConfig, Renderer, RunEmitter, ShadowDrawRange, SurfacePipelineResolver,
     SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics, area_light,
-    build_frame_uniforms, build_instance_gpu, build_near_cascade_projection,
-    build_sun_shadow_projection, collect_shadow_runs, cull_shadow_runs_into, cull_view_instances,
-    diff_instance_span, filter_shadow_runs_for_light, frustum, needs_world_overflow_check,
-    planar_reflection, point_shadow, post_fx, primitive_cache_key, reflection_probe,
+    build_frame_uniforms, build_instance_gpu, collect_shadow_runs, cull_shadow_runs_into,
+    cull_view_instances, diff_instance_span, filter_shadow_runs_for_light, frustum,
+    planar_reflection, point_shadow, primitive_cache_key, reflection_probe,
     resolve_sun_light_filter, resolve_surface_field, same_shadow_run, skin, surface_shader,
     texture, timing, upload_mesh,
 };
@@ -47,7 +45,7 @@ impl Renderer {
         }
     }
 
-    fn validate_pipeline_mode(&self, frame: &Frame) -> Result<(bool, bool), Error> {
+    pub(super) fn validate_pipeline_mode(&self, frame: &Frame) -> Result<(bool, bool), Error> {
         let transparent_bg = frame.environment.transparent_background;
         let use_hdr = frame.post_fx.hdr_pipeline;
         if transparent_bg && use_hdr {
@@ -154,100 +152,20 @@ impl Renderer {
         }
 
         let bounds_sw = timing_on.then(scrim_core::time::StopWatch::start);
-        // Compute world AABBs once via PreparedFrame (reusing cached posed local bounds).
-        // Non-shadow-casting instances whose world AABB overflows fail open in culling
-        // (stay visible) so callers like `scrim clip` still save diagnostic sheets before
-        // projection checks report the overflow, while shadow-required bounds preserve
-        // exact error behavior.
-        let mut world_aabbs: Vec<Option<Aabb>> = Vec::with_capacity(instances.len());
-        let mut caster_bounds = None::<Aabb>;
-        let mut all_bounds = None::<Aabb>;
-        let mut first_all_err = None::<Error>;
-        for (idx, inst) in instances.iter().enumerate() {
-            let is_caster = inst.cast_shadow && !texture::translucent(frame, &inst.material);
-            match prepared.instance_world_aabb(idx, inst) {
-                Ok(b) => {
-                    world_aabbs.push(Some(b));
-                    all_bounds = Some(all_bounds.map_or(b, |a| a.union(b)));
-                    if is_caster {
-                        caster_bounds = Some(caster_bounds.map_or(b, |a| a.union(b)));
-                    }
-                }
-                Err(e) => {
-                    let required_for_shadow = match frame.sun.shadow_bounds {
-                        Some(_) => needs_world_overflow_check(inst),
-                        None => is_caster,
-                    };
-                    if required_for_shadow {
-                        return Err(e);
-                    }
-                    if first_all_err.is_none() {
-                        first_all_err = Some(e);
-                    }
-                    world_aabbs.push(None);
-                }
-            }
-        }
-        let shadow_aabb = match frame.sun.shadow_bounds {
-            Some(bounds) => bounds,
-            None => match caster_bounds {
-                Some(b) => b,
-                None => {
-                    if let Some(e) = first_all_err {
-                        return Err(e);
-                    }
-                    match all_bounds {
-                        Some(b) => b,
-                        None => prepared.instances_aabb(&[])?,
-                    }
-                }
-            },
-        };
         let limits = self.device.limits();
-        let cascade_requested = frame.sun.casts_shadow && frame.sun.shadow_cascade.is_some();
-        let candidate_split_size = if cascade_requested {
-            cfg.shadow_size
-                .min(limits.max_texture_dimension_2d / 2)
-                .max(1)
-        } else {
-            cfg.shadow_size
-        };
-        let mut sun_shadow =
-            build_sun_shadow_projection(&frame.sun, shadow_aabb, candidate_split_size)?;
-        let near_cascades: Vec<Option<NearCascadePlan>> = if let Some(cascade_cfg) =
-            frame.sun.shadow_cascade.filter(|_| frame.sun.casts_shadow)
-        {
-            let mut plans = Vec::with_capacity(cameras.len());
-            for camera in cameras {
-                plans.push(build_near_cascade_projection(
-                    &frame.sun,
-                    cascade_cfg,
-                    camera,
-                    cfg.width,
-                    cfg.height,
-                    shadow_aabb,
-                    sun_shadow,
-                    candidate_split_size,
-                )?);
-            }
-            plans
-        } else {
-            vec![None; cameras.len()]
-        };
-        let two_split_active = cascade_requested && near_cascades.iter().any(Option::is_some);
-        let split_size = if two_split_active {
-            candidate_split_size
-        } else {
-            if candidate_split_size != cfg.shadow_size {
-                sun_shadow = build_sun_shadow_projection(&frame.sun, shadow_aabb, cfg.shadow_size)?;
-            }
-            cfg.shadow_size
-        };
-        let desired_shadow_dims = if two_split_active {
-            [split_size * 2, split_size]
-        } else {
-            [cfg.shadow_size, cfg.shadow_size]
-        };
+        let sun_plan = plan_sun_shadow_for_views(
+            prepared,
+            instances,
+            cameras,
+            cfg,
+            limits.max_texture_dimension_2d,
+        )?;
+        let world_aabbs = sun_plan.world_aabbs;
+        let sun_shadow = sun_plan.sun_shadow;
+        let near_cascades = sun_plan.near_cascades;
+        let two_split_active = sun_plan.two_split_active;
+        let split_size = sun_plan.split_size;
+        let desired_shadow_dims = sun_plan.desired_shadow_dims;
         let light_vp = sun_shadow.light_vp;
         let storage_bytes = instances.len().max(1) * size_of::<InstanceGpu>();
         let point_shadow_plan = point_shadow::PointShadowPlan::prepare(
@@ -361,6 +279,7 @@ impl Renderer {
             None
         };
         let skin_bgl_ref = self.skin_bgl.as_ref().or(staged_skin_bgl.as_ref());
+        let ss_sw = timing_on.then(scrim_core::time::StopWatch::start);
         let surface_stage = self.surface_shaders.stage(
             &self.device,
             &self.main_pl,
@@ -384,6 +303,11 @@ impl Renderer {
         }
         let surface_shader_module_misses = surface_stage.compiled_modules();
         let surface_shader_pipeline_misses = surface_stage.compiled_pipelines();
+        if (surface_shader_module_misses > 0 || surface_shader_pipeline_misses > 0)
+            && let Some(sw) = ss_sw
+        {
+            cpu_timing.surface_shader_compile_ms += sw.elapsed_ms();
+        }
         let ephemeral_surface_pipelines = self.surface_shaders.commit(surface_stage);
         if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
             let live: BTreeSet<&str> = draw_items
@@ -427,52 +351,16 @@ impl Renderer {
             }
             !selected.is_empty()
         });
-        let mut need_shadow_bg_rebuild = self.ensure_shadow_atlas(desired_shadow_dims);
-        if two_split_active && self.sun_cascade_vp_staging_buf.is_none() {
-            self.sun_cascade_vp_staging_buf =
-                Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scrim-sun-cascade-vp-staging"),
-                    size: (2 * size_of::<[[f32; 4]; 4]>()) as u64,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-        }
+        let mut setup_rec = PassSetupRecorder::new(timing_on);
+        let mut need_builtin_bg_rebuild =
+            self.ensure_sun_shadow_pass(desired_shadow_dims, two_split_active, &mut setup_rec);
+        let mut need_resource_bg_rebuild = false;
         if use_hdr {
-            if let Some(hdr) = self.hdr.as_mut() {
-                if hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx) {
-                    need_shadow_bg_rebuild = true;
-                }
-            } else {
-                let mut hdr = post_fx::HdrState::new(
-                    &self.device,
-                    &self.queue,
-                    &self.scene_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                    &self.shadow_view,
-                    &self.shadow_sampler,
-                    self.target_format,
-                    self.hdr_caps,
-                    cfg.width,
-                    cfg.height,
-                );
-                let _ = hdr.ensure_targets(&self.device, cfg.width, cfg.height, &frame.post_fx);
-                self.hdr = Some(hdr);
+            if self.ensure_hdr_pass(cfg, &frame.post_fx, &mut setup_rec) {
+                need_builtin_bg_rebuild = true;
             }
         } else {
-            let depth = self.depth_view.texture();
-            let resized = depth.width() != cfg.width || depth.height() != cfg.height;
-            if cue.is_some() {
-                // Upgrade only on demand. Reuse this attachment when the
-                // selection clears instead of caching a second SDR depth.
-                if resized || !depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) {
-                    self.depth_view =
-                        post_fx::make_sampleable_depth(&self.device, cfg.width, cfg.height);
-                }
-            } else if resized {
-                self.depth_view = make_depth(&self.device, cfg);
-            }
+            self.ensure_sdr_depth_pass(cfg, cue.is_some(), &mut setup_rec);
         }
         let has_static_translucent = draw_items
             .iter()
@@ -480,54 +368,18 @@ impl Renderer {
         let has_skinned_translucent = draw_items
             .iter()
             .any(|d| d.translucent && d.skin_palette.is_some());
-        if transparent_bg
-            && has_static_translucent
-            && self.transparent_translucent_pipeline.is_none()
-        {
-            self.transparent_translucent_pipeline = Some(create_translucent_pipeline(
-                &self.device,
-                &self.main_pl,
-                &self.scene_shader,
-                self.target_format,
-                true,
-            ));
+        if transparent_bg && has_static_translucent {
+            self.ensure_transparent_translucent_pass(&mut setup_rec);
         }
         let skin_upload = if let Some(plan) = skin_plan {
-            let bgl = self
-                .skin_bgl
-                .get_or_insert_with(|| skin::create_skin_bgl(&self.device))
-                .clone();
-            let skin_state = self.skin.get_or_insert_with(|| {
-                skin::SkinState::new(
-                    &self.device,
-                    bgl,
-                    &self.scene_shader,
-                    &self.shadow_mask_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                    self.target_format,
-                )
-            });
-            if use_hdr {
-                skin_state.ensure_hdr_pipelines(
-                    &self.device,
-                    &self.scene_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                );
-            }
-            if transparent_bg && has_skinned_translucent {
-                skin_state.ensure_transparent_translucent_pipeline(
-                    &self.device,
-                    &self.scene_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                    self.target_format,
-                );
-            }
+            self.ensure_skin_pass(
+                use_hdr,
+                transparent_bg,
+                has_skinned_translucent,
+                refl_enabled.is_some(),
+                &mut setup_rec,
+            );
+            let skin_state = self.skin.as_ref().expect("skin state initialized");
             let upload = plan.upload(&self.device, &self.queue, &skin_state.bgl, frame);
             #[cfg(test)]
             {
@@ -549,19 +401,19 @@ impl Renderer {
             .flatten()
             .map(|(k, _)| k);
         if self.textures.view_and_id(sun_filter_tex_key).1 != self.bound_sun_filter_upload_id {
-            need_shadow_bg_rebuild = true;
+            need_resource_bg_rebuild = true;
         }
         let surface_field_tex_key = resolve_surface_field(frame).map(|(k, _)| k);
         if self.textures.view_and_id_or_black(surface_field_tex_key).1
             != self.bound_surface_field_upload_id
         {
-            need_shadow_bg_rebuild = true;
+            need_resource_bg_rebuild = true;
         }
         if cue.is_some() {
             let skinned = selected
                 .iter()
                 .any(|(i, _)| draw_items[*i].skin_palette.is_some());
-            self.prepare_highlight(cfg, skinned);
+            self.ensure_highlight_pass(cfg, skinned, &mut setup_rec);
         }
         let custom_hits = custom_stage.hits;
         let custom_misses = custom_stage.misses;
@@ -609,15 +461,8 @@ impl Renderer {
             };
 
         if point_shadow_plan.active_count > 0 {
-            let need_atlas = self
-                .point_shadow_atlas
-                .as_ref()
-                .is_none_or(|a| a.face_size != point_shadow_plan.face_size);
-            if need_atlas {
-                let atlas =
-                    point_shadow::PointShadowAtlas::new(&self.device, point_shadow_plan.face_size);
-                self.point_shadow_atlas = Some(atlas);
-                need_shadow_bg_rebuild = true;
+            if self.ensure_point_shadow_pass(point_shadow_plan.face_size, &mut setup_rec) {
+                need_builtin_bg_rebuild = true;
             }
             if let Some(atlas) = self.point_shadow_atlas.as_ref() {
                 self.queue.write_buffer(
@@ -674,84 +519,56 @@ impl Renderer {
                         &self.queue,
                         &probe_cfg.data,
                     ));
-                need_shadow_bg_rebuild = true;
+                need_resource_bg_rebuild = true;
             }
         }
 
-        if let Some(refl_cfg) = refl_enabled {
-            let max_tex = self.device.limits().max_texture_dimension_2d;
-            let (refl_w, refl_h) = planar_reflection::reflection_target_dims(
-                cfg.width,
-                cfg.height,
-                refl_cfg.resolution_scale,
-                max_tex,
-            );
-            let refl_mip_levels =
-                planar_reflection::effective_mip_levels(refl_w, refl_h, refl_cfg.filter_mips);
-            if let Some(refl) = self.planar_reflection.as_mut() {
-                if refl.ensure_size(
-                    &self.device,
-                    refl_w,
-                    refl_h,
-                    refl_mip_levels,
-                    self.hdr_caps.filterable_hdr,
-                ) {
-                    need_shadow_bg_rebuild = true;
-                }
-            } else {
-                let point_view = self
-                    .point_shadow_atlas
-                    .as_ref()
-                    .map_or(&self.point_shadow_fallback_view, |a| &a.view);
-                let probe_view = self
-                    .reflection_probe_cache
-                    .as_ref()
-                    .map_or(&self.reflection_probe_fallback_view, |c| &c.view);
-                let (sun_filter_view, _) = self.textures.view_and_id(sun_filter_tex_key);
-                let (surface_field_view, _) =
-                    self.textures.view_and_id_or_black(surface_field_tex_key);
-                let refl_shadow_bg = create_shadow_bind_group(
-                    &self.device,
-                    &self.shadow_bgl,
-                    &self.shadow_view,
-                    &self.shadow_sampler,
-                    &self.pbr_lut_view,
-                    point_view,
-                    &self.point_shadow_uniform_buf,
-                    &self.planar_refl_fallback_view,
-                    surface_field_view,
-                    &self.area_light_uniform_buf,
-                    probe_view,
-                    &self.planar_refl_fallback_view,
-                    &self.point_shadow_fallback_view,
-                    sun_filter_view,
-                );
-                self.planar_reflection = Some(planar_reflection::PlanarReflectionState::new(
-                    &self.device,
-                    &self.scene_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                    refl_shadow_bg,
-                    refl_w,
-                    refl_h,
-                    refl_mip_levels,
-                    self.hdr_caps.filterable_hdr,
-                ));
-                need_shadow_bg_rebuild = true;
-            }
-            if let Some(skin_state) = self.skin.as_mut() {
-                skin_state.ensure_reflection_pipelines(
-                    &self.device,
-                    &self.scene_shader,
-                    &self.frame_bgl,
-                    &self.shadow_bgl,
-                    &self.textures.layout,
-                );
+        if let Some(refl_cfg) = refl_enabled
+            && self.ensure_planar_reflection_pass(
+                cfg,
+                refl_cfg,
+                sun_filter_tex_key,
+                surface_field_tex_key,
+                &mut setup_rec,
+            )
+        {
+            need_builtin_bg_rebuild = true;
+        }
+        if refraction_enabled
+            && (self.refraction_shadow_bind_group.is_none()
+                || self.hdr.as_ref().is_none_or(|hdr| {
+                    hdr.refraction_color_view.is_none() || hdr.refraction_depth_view.is_none()
+                }))
+        {
+            let any_view_sees_refractive = cameras.iter().any(|camera| {
+                let frustum =
+                    frustum::Frustum::from_view_proj(camera.view_projection(cfg.width, cfg.height));
+                draw_items.iter().zip(&world_aabbs).any(|(item, &aabb)| {
+                    item.refractive
+                        && match (frustum, aabb) {
+                            (Some(f), Some(b)) => f.intersects_aabb(b),
+                            _ => true,
+                        }
+                })
+            });
+            if any_view_sees_refractive
+                && self.ensure_refraction_pass(
+                    sun_filter_tex_key,
+                    surface_field_tex_key,
+                    false,
+                    &mut setup_rec,
+                )
+            {
+                need_builtin_bg_rebuild = true;
             }
         }
-        if need_shadow_bg_rebuild {
-            self.rebuild_shadow_bind_groups(sun_filter_tex_key, surface_field_tex_key);
+        if need_builtin_bg_rebuild || need_resource_bg_rebuild {
+            self.rebuild_shadow_bind_groups_with_setup(
+                sun_filter_tex_key,
+                surface_field_tex_key,
+                need_builtin_bg_rebuild,
+                &mut setup_rec,
+            );
         }
         if let Some(sw) = upload_sw {
             cpu_timing.upload_prep_ms += sw.elapsed_ms();
@@ -820,15 +637,12 @@ impl Renderer {
 
             let view_upload_sw = timing_on.then(scrim_core::time::StopWatch::start);
             let refraction_active_for_view = if refraction_enabled && view_has_refractive {
-                let mut need_refr_bg = self.refraction_shadow_bind_group.is_none();
-                if let Some(hdr) = self.hdr.as_mut()
-                    && hdr.ensure_refraction_targets(&self.device)
-                {
-                    need_refr_bg = true;
-                }
-                if need_refr_bg {
-                    self.rebuild_shadow_bind_groups(sun_filter_tex_key, surface_field_tex_key);
-                }
+                let _ = self.ensure_refraction_pass(
+                    sun_filter_tex_key,
+                    surface_field_tex_key,
+                    true,
+                    &mut setup_rec,
+                );
                 self.refraction_shadow_bind_group.is_some()
             } else {
                 false
@@ -1090,9 +904,17 @@ impl Renderer {
                 far_split: frame.sun.casts_shadow.then(|| sun_shadow.diagnostics()),
             });
         }
+        let (pass_setup_counts, pass_setup_timings) = setup_rec.finish();
+        frame_stats.pass_setup = pass_setup_counts;
         self.last_stats = Some(frame_stats);
         self.last_shadow_diagnostics = shadow_diagnostics;
         if let Some(sw) = outer_sw {
+            cpu_timing.pass_setup_ms = pass_setup_timings.total_ms;
+            cpu_timing.pass_setup_breakdown = pass_setup_timings;
+            let setup_and_compile = cpu_timing.pass_setup_ms + cpu_timing.surface_shader_compile_ms;
+            if setup_and_compile > cpu_timing.upload_prep_ms {
+                cpu_timing.upload_prep_ms = setup_and_compile;
+            }
             cpu_timing.total_wall_ms = sw.elapsed_ms();
             self.timing.frame_seq = next_frame_seq;
             self.timing.sample_count = self.timing.sample_count.saturating_add(1);

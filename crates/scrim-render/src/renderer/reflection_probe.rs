@@ -426,7 +426,7 @@ impl Renderer {
                 )
             });
             if use_hdr {
-                skin_state.ensure_hdr_pipelines(
+                let _ = skin_state.ensure_hdr_pipelines(
                     &self.device,
                     &self.scene_shader,
                     &self.frame_bgl,

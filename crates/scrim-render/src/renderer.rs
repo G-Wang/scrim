@@ -82,12 +82,15 @@ mod texture_tests;
 mod timing;
 #[cfg(test)]
 mod timing_tests;
+mod warm;
+#[cfg(test)]
+mod warm_tests;
 
 pub use config::{
-    AdapterSummary, BackendPref, FramePacer, FrameRenderStats, FrameRenderingTelemetry,
-    MAX_CACHED_PRIMITIVES, MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MIN_SHADOW_SIZE, RenderConfig, SunShadowSplitDiagnostics, SurfaceShaderWarmStats,
-    ViewRenderStats, ViewShadowDiagnostics,
+    AdapterSummary, BackendPref, BuiltInPassSetupCounts, BuiltInPassSetupTimings, FramePacer,
+    FrameRenderStats, FrameRenderingTelemetry, MAX_CACHED_PRIMITIVES, MAX_CUSTOM_MESH_FRAME_BYTES,
+    MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES, MIN_SHADOW_SIZE, PassWarmStats, RenderConfig,
+    SunShadowSplitDiagnostics, SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
 pub use surface_shader::{MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES};
@@ -108,12 +111,12 @@ use gpu::{
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
 use shadow::{
-    DrawItem, NearCascadePlan, ShadowDrawRange, build_near_cascade_projection,
+    DrawItem, NearCascadePlan, ShadowDrawRange, SunShadowProjection, build_near_cascade_projection,
     build_sun_shadow_projection, collect_shadow_runs, cull_shadow_runs_into, cull_view_instances,
     filter_shadow_runs_for_light, same_shadow_run,
 };
 #[cfg(test)]
-use shadow::{SunShadowProjection, build_light_view_proj, shadow_caster_aabb};
+use shadow::{build_light_view_proj, shadow_caster_aabb};
 
 /// PBR/lit `wgpu` renderer with bounded per-instance mesh caching,
 /// 2-pass opaque + back-to-front translucent rendering, and zero process-wide mutable globals.
@@ -434,6 +437,70 @@ impl Renderer {
         prepared: &PreparedFrame<'_>,
     ) -> Result<SurfaceShaderWarmStats, Error> {
         self.warm_surface_shaders_inner(prepared.frame())
+    }
+
+    /// Pre-compiles built-in pass pipelines and allocates/resizes built-in pass render
+    /// targets required by `frame` at this renderer's configured dimensions
+    /// (`self.config().width × self.config().height`, locked `self.target_format()`).
+    ///
+    /// Covers every lazy built-in pass family without conflating custom `SurfaceShader`
+    /// counters: linear HDR + post-FX (`HdrState`, bloom pyramid, SSGI), HDR Pass 1b
+    /// screen-space refraction targets, horizontal planar reflections (`PlanarReflectionState`
+    /// and optional roughness filter-mip blur pipeline), 2-split directional sun shadow CSM
+    /// atlas, point-light cube shadow atlas, built-in skinned render pipelines, SDR
+    /// `transparent_background` translucent pipeline, SDR depth resize/upgrade, and
+    /// occluded-highlight pipelines/depth target.
+    ///
+    /// Uses the exact same pipeline keys, target dimensions, and bind-group refresh rules as
+    /// [`Self::render`] and [`Self::render_to_view`] (evaluating 2-split CSM sizing for
+    /// `frame.camera`; `MultiviewCapture` cameras that separately activate Split 0 when
+    /// `frame.camera` falls back still resize the sun shadow atlas on first capture):
+    /// - Never steps any simulation, submits GPU draw passes, uploads frame meshes/textures/uniforms,
+    ///   advances `frame_seq`, or mutates [`Self::last_render_stats`],
+    ///   [`Self::last_shadow_diagnostics`], or [`Self::last_frame_timing`].
+    /// - A second identical call is an exact no-op (`stats.is_noop() == true`).
+    /// - Calling [`Self::warm_passes_for_size`] with new dimensions resizes only
+    ///   size-dependent targets (`stats.total_pipelines_built() == 0`).
+    /// - Validates `frame` (`PreparedFrame::prepare`), target dimensions, pipeline mode, and
+    ///   built-in pass limits atomically before mutating any GPU state.
+    ///
+    /// Pair with [`Self::warm_surface_shaders`] inside a desktop runner's
+    /// `with_renderer_init(|renderer, sim| ...)` hook so frame 0 executes with zero
+    /// first-use built-in pass setup and zero custom shader misses.
+    pub fn warm_passes(&mut self, frame: &Frame) -> Result<PassWarmStats, Error> {
+        let prepared = PreparedFrame::prepare(frame)?;
+        self.warm_passes_for_size_inner(&prepared, self.cfg.width, self.cfg.height)
+    }
+
+    /// Like [`Self::warm_passes`], reusing an already-validated [`PreparedFrame`].
+    pub fn warm_passes_prepared(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+    ) -> Result<PassWarmStats, Error> {
+        self.warm_passes_for_size_inner(prepared, self.cfg.width, self.cfg.height)
+    }
+
+    /// Like [`Self::warm_passes`], preparing built-in pass targets for an explicit
+    /// host target size `(width, height)` (such as a [`Self::render_to_view`] swapchain
+    /// dimension that differs from [`Self::config`]).
+    pub fn warm_passes_for_size(
+        &mut self,
+        frame: &Frame,
+        width: u32,
+        height: u32,
+    ) -> Result<PassWarmStats, Error> {
+        let prepared = PreparedFrame::prepare(frame)?;
+        self.warm_passes_for_size_inner(&prepared, width, height)
+    }
+
+    /// Like [`Self::warm_passes_for_size`], reusing an already-validated [`PreparedFrame`].
+    pub fn warm_passes_for_size_prepared(
+        &mut self,
+        prepared: &PreparedFrame<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<PassWarmStats, Error> {
+        self.warm_passes_for_size_inner(prepared, width, height)
     }
 
     /// Submit shadow, sky and scene passes to a host-owned target without polling

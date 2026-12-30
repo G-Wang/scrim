@@ -360,8 +360,173 @@ pub struct FrameRenderStats {
     /// Number of `SurfaceShader` render pipeline variants compiled on cache miss for this submission (`0` on warm cache).
     #[serde(default)]
     pub surface_shader_pipeline_misses: usize,
+    /// Built-in pass pipeline builds and render-target allocations/resizes executed during
+    /// this submission (strictly separate from custom `SurfaceShader` misses; all zeros on
+    /// warm frames).
+    #[serde(default)]
+    pub pass_setup: BuiltInPassSetupCounts,
     /// Per-view draw breakdown in camera order (`per_view.len() == views`).
     pub per_view: Vec<ViewRenderStats>,
+}
+
+/// Exact per-family counts of built-in pass pipelines compiled and render targets
+/// allocated or resized during a single render submission or [`Renderer::warm_passes`] call.
+///
+/// Strictly separate from custom `SurfaceShader` counters (`surface_shader_module_misses` /
+/// `surface_shader_pipeline_misses`). On a warm frame at unchanged target dimensions and
+/// pass settings, every field is `0` (`Self::is_empty() == true`). On a viewport resize,
+/// only size-dependent target counters increment while `total_pipelines_built()` stays `0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BuiltInPassSetupCounts {
+    /// Number of times the built-in linear HDR + post-FX pipeline bundle (`HdrState`) was compiled (`0` or `1`).
+    #[serde(default)]
+    pub hdr_pipelines_built: usize,
+    /// Number of times HDR scene, depth, bloom, or SSGI targets were allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub hdr_targets_resized: usize,
+    /// Number of times HDR Pass 1b opaque-snapshot refraction targets were allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub refraction_targets_resized: usize,
+    /// Number of built-in planar-reflection pipeline bundles compiled (`+1` for mirrored
+    /// Pass 0r pipelines, `+1` for lazy roughness filter-mip blur pipeline).
+    #[serde(default)]
+    pub planar_reflection_pipelines_built: usize,
+    /// Number of times horizontal planar-reflection color/depth/mip targets were allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub planar_reflection_targets_resized: usize,
+    /// Number of times the directional sun shadow atlas was resized (e.g. single-map <-> 2-split CSM; `0` or `1`).
+    #[serde(default)]
+    pub sun_shadow_targets_resized: usize,
+    /// Number of times the 6-face point-light shadow cube atlas was allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub point_shadow_targets_resized: usize,
+    /// Number of built-in skinned pipeline bundles compiled (base SDR/shadow, HDR, planar reflection, transparent-background translucent).
+    #[serde(default)]
+    pub skin_pipelines_built: usize,
+    /// Number of built-in occluded-highlight pipeline bundles compiled (`+1` base/rigid, `+1` skinned silhouette).
+    #[serde(default)]
+    pub highlight_pipelines_built: usize,
+    /// Number of times the occluded-highlight selected-depth target was allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub highlight_targets_resized: usize,
+    /// Number of times the SDR depth attachment was resized or upgraded to sampleable depth (`0` or `1`).
+    #[serde(default)]
+    pub sdr_depth_resized: usize,
+    /// Number of times the SDR `transparent_background` static translucent pipeline was compiled (`0` or `1`).
+    #[serde(default)]
+    pub transparent_translucent_pipelines_built: usize,
+    /// Number of `@group(1)` shadow/pass bind-group rebuilds triggered by built-in pass target creation or resize.
+    #[serde(default)]
+    pub shadow_bind_group_rebuilds: usize,
+}
+
+impl BuiltInPassSetupCounts {
+    /// Total built-in pipeline bundles compiled across all pass families.
+    #[inline]
+    #[must_use]
+    pub const fn total_pipelines_built(&self) -> usize {
+        self.hdr_pipelines_built
+            + self.planar_reflection_pipelines_built
+            + self.skin_pipelines_built
+            + self.highlight_pipelines_built
+            + self.transparent_translucent_pipelines_built
+    }
+
+    /// Total built-in pass target allocations or resizes across all pass families.
+    #[inline]
+    #[must_use]
+    pub const fn total_targets_resized(&self) -> usize {
+        self.hdr_targets_resized
+            + self.refraction_targets_resized
+            + self.planar_reflection_targets_resized
+            + self.sun_shadow_targets_resized
+            + self.point_shadow_targets_resized
+            + self.highlight_targets_resized
+            + self.sdr_depth_resized
+    }
+
+    /// Returns `true` iff no built-in pipelines were compiled, no built-in targets were
+    /// allocated or resized, and no built-in shadow bind-group rebuild occurred.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.total_pipelines_built() == 0
+            && self.total_targets_resized() == 0
+            && self.shadow_bind_group_rebuilds == 0
+    }
+}
+
+/// Per-family host CPU wall-clock durations (milliseconds) spent creating built-in pass
+/// pipelines or allocating/resizing built-in pass targets.
+///
+/// Always `0.0` for pass families that performed no work (and on bare `wasm32` where no
+/// wall clock is available). Strictly isolated from simulation state and `Frame::ir_hash()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BuiltInPassSetupTimings {
+    /// CPU time spent compiling `HdrState` pipelines and allocating/resizing HDR/bloom/SSGI targets.
+    #[serde(default)]
+    pub hdr_ms: f64,
+    /// CPU time spent allocating or resizing HDR Pass 1b opaque-snapshot refraction targets
+    /// (`@group(1)` bind-group rebuilds are timed under [`Self::other_ms`]).
+    #[serde(default)]
+    pub refraction_ms: f64,
+    /// CPU time spent compiling `PlanarReflectionState`/blur pipelines and allocating/resizing reflection targets.
+    #[serde(default)]
+    pub planar_reflection_ms: f64,
+    /// CPU time spent resizing the directional sun shadow atlas or allocating/resizing the point-light shadow atlas.
+    #[serde(default)]
+    pub shadow_atlas_ms: f64,
+    /// CPU time spent compiling built-in skinned render pipeline variants.
+    #[serde(default)]
+    pub skin_pipelines_ms: f64,
+    /// CPU time spent compiling occluded-highlight pipelines and allocating/resizing its depth target.
+    #[serde(default)]
+    pub highlight_ms: f64,
+    /// CPU time spent on SDR depth resize/upgrade, SDR `transparent_background` translucent pipeline, and `@group(1)` rebuilds.
+    #[serde(default)]
+    pub other_ms: f64,
+    /// Total CPU time across all built-in pass setup families (`0.0` when already warm).
+    #[serde(default)]
+    pub total_ms: f64,
+}
+
+/// Built-in pass pre-warming report returned by [`Renderer::warm_passes`],
+/// [`Renderer::warm_passes_prepared`], [`Renderer::warm_passes_for_size`], and
+/// [`Renderer::warm_passes_for_size_prepared`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PassWarmStats {
+    /// Target dimensions `[width, height]` prepared for built-in passes.
+    pub target_size: [u32; 2],
+    /// Exact deterministic counts of built-in pass pipelines compiled and targets allocated/resized.
+    pub counts: BuiltInPassSetupCounts,
+    /// Host CPU wall-clock setup times per built-in pass family (`0.0` when already warm).
+    pub cpu_ms: BuiltInPassSetupTimings,
+}
+
+impl PassWarmStats {
+    /// Returns `true` iff every required built-in pass was already warm at [`Self::target_size`].
+    #[inline]
+    #[must_use]
+    pub const fn is_noop(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// Total built-in pipeline bundles compiled during this warm call.
+    #[inline]
+    #[must_use]
+    pub const fn total_pipelines_built(&self) -> usize {
+        self.counts.total_pipelines_built()
+    }
+
+    /// Total built-in pass targets allocated or resized during this warm call.
+    #[inline]
+    #[must_use]
+    pub const fn total_targets_resized(&self) -> usize {
+        self.counts.total_targets_resized()
+    }
 }
 
 /// Deterministic cache-warming report returned by [`Renderer::warm_surface_shaders`]

@@ -1130,13 +1130,24 @@ where
     }
 
     /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
-    /// immediately after the desktop [`Renderer`] is created and before frame 0 is
-    /// extracted, rendered, or timed.
+    /// immediately after the desktop [`Renderer`] is created (already configured
+    /// with the window's initial physical target size and locked swapchain format)
+    /// and before frame 0 is extracted, rendered, or timed.
     ///
-    /// Use this hook to pre-warm `SurfaceShader` variants via
-    /// [`Renderer::warm_surface_shaders`] or enable opt-in renderer timing before
-    /// the first live frame so shader compilation does not stall frame 0 or inflate
-    /// the first fixed-step delta.
+    /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
+    /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
+    /// enable opt-in renderer timing before the first live frame so first-use setup
+    /// does not stall frame 0 or inflate the first fixed-step delta:
+    ///
+    /// ```no_run
+    /// # use scrim_core::Error;
+    /// # use scrim_render::{Frame, Renderer};
+    /// # fn warm_recipe(renderer: &mut Renderer, representative: &Frame) -> Result<(), Error> {
+    /// renderer.warm_passes(representative)?;
+    /// renderer.warm_surface_shaders(representative)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// - Read-only `&Sim` contract: `init` receives `&Sim` at the session's initial
     ///   state before this runner steps it and must not mutate reflected `Sim::world`
@@ -2241,13 +2252,14 @@ where
 
     /// Attaches (or replaces) an opt-in one-shot initialization hook invoked once
     /// on the main thread immediately after the desktop [`Renderer`] is created
-    /// and before handing it to the overlapped render worker thread (and before
-    /// frame 0 is extracted, rendered, or timed).
+    /// (already configured with the window's initial physical target size and locked
+    /// swapchain format) and before handing it to the overlapped render worker thread
+    /// (and before frame 0 is extracted, rendered, or timed).
     ///
-    /// Use this hook to pre-warm `SurfaceShader` variants via
-    /// [`Renderer::warm_surface_shaders`] or enable opt-in renderer timing before
-    /// the worker thread starts so shader compilation never stalls frame 0 or
-    /// inflates the first fixed-step delta.
+    /// Use this hook to pre-warm built-in passes ([`Renderer::warm_passes`]) and
+    /// custom `SurfaceShader` variants ([`Renderer::warm_surface_shaders`]), or to
+    /// enable opt-in renderer timing before the worker thread starts so first-use
+    /// setup never stalls frame 0 or inflates the first fixed-step delta.
     ///
     /// - Read-only `&Sim` contract: `init` receives `&Sim` at the session's initial
     ///   state before this runner steps it and must not mutate reflected `Sim::world`
@@ -4568,8 +4580,20 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         .unwrap();
 
         let mut warm_frame = Frame::default();
+        warm_frame.camera.eye = Vec3::new(0.0, 2.0, 4.0);
+        warm_frame.camera.target = Vec3::ZERO;
         warm_frame.post_fx.hdr_pipeline = true;
+        warm_frame.planar_reflection = Some(scrim_render::PlanarReflectionConfig::new(-0.8));
         warm_frame.surface_shaders.insert(1, shader);
+        let mut mirror_floor = Material::matte(0.5, 0.5, 0.5, 0.25);
+        mirror_floor.reflection_strength = 0.6;
+        warm_frame.instances.push(Instance::new(
+            10,
+            "mirror_floor",
+            Primitive::plane(6.0, 6.0),
+            Vec3::new(0.0, -0.8, 0.0),
+            mirror_floor,
+        ));
         warm_frame.instances.push(Instance::new(
             1,
             "warm_opaque",
@@ -4592,8 +4616,9 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
             .with_cast_shadow(false),
         );
 
-        // 1. Direct desktop path: run_renderer_init warms once, preserves Sim::hash & tick 0,
-        //    and frame 0 hits 0 module and pipeline misses.
+        // 1. Direct desktop path: run_renderer_init warms built-in HDR/planar passes + custom
+        //    shaders once, preserves Sim::hash & tick 0, leaves last-frame stats/timings None,
+        //    and frame 0 executes with 0 built-in pass setup and 0 shader misses.
         let mut renderer = Renderer::from_device(
             device.clone(),
             queue.clone(),
@@ -4608,9 +4633,17 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let mut hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
             calls_hook.fetch_add(1, Ordering::Relaxed);
             assert_eq!(s.tick(), 0);
+            r.set_timing_enabled(true);
+            let pass_stats = r.warm_passes(&warm_for_hook)?;
+            assert_eq!(pass_stats.target_size, [w, h]);
+            assert_eq!(pass_stats.counts.hdr_pipelines_built, 1);
+            assert_eq!(pass_stats.counts.hdr_targets_resized, 1);
+            assert_eq!(pass_stats.counts.planar_reflection_pipelines_built, 1);
+            assert_eq!(pass_stats.counts.planar_reflection_targets_resized, 1);
+            assert_eq!(pass_stats.counts.shadow_bind_group_rebuilds, 1);
             let stats = r.warm_surface_shaders(&warm_for_hook)?;
             assert_eq!(stats.compiled_modules, 1);
-            assert_eq!(stats.compiled_pipelines, 2);
+            assert_eq!(stats.compiled_pipelines, 4);
             Ok(())
         }));
         run_renderer_init(&mut hook, &mut renderer, &sim).unwrap();
@@ -4621,6 +4654,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         assert_eq!(sim.tick(), 0);
         assert_eq!(sim.hash(), hash_before);
         assert!(renderer.last_render_stats().is_none());
+        assert!(renderer.last_frame_timing().is_none());
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("renderer-init-frame0"),
@@ -4640,8 +4674,14 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         renderer.render_to_view(&warm_frame, &view, w, h).unwrap();
         let st = renderer.last_render_stats().unwrap();
+        assert!(st.pass_setup.is_empty(), "{:?}", st.pass_setup);
+        assert_eq!(st.reflection_passes, 1);
         assert_eq!(st.surface_shader_module_misses, 0);
         assert_eq!(st.surface_shader_pipeline_misses, 0);
+        let timing = renderer.last_frame_timing().unwrap();
+        assert_eq!(timing.frame_seq, 1);
+        assert_eq!(timing.cpu.pass_setup_ms, 0.0);
+        assert_eq!(timing.cpu.surface_shader_compile_ms, 0.0);
 
         // 2. Overlapped path: warm before OverlappedRenderPipeline::new handoff, then submit frame 0.
         let mut overlap_renderer = Renderer::from_device(
@@ -4655,13 +4695,16 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         let warm_for_overlap = warm_frame.clone();
         let mut overlap_hook: Option<RendererInitFn> = Some(Box::new(move |r, s| {
             assert_eq!(s.tick(), 0);
+            let pass_stats = r.warm_passes(&warm_for_overlap)?;
+            assert!(!pass_stats.is_noop());
             let stats = r.warm_surface_shaders(&warm_for_overlap)?;
             assert_eq!(stats.compiled_modules, 1);
-            assert_eq!(stats.compiled_pipelines, 2);
+            assert_eq!(stats.compiled_pipelines, 4);
             Ok(())
         }));
         run_renderer_init(&mut overlap_hook, &mut overlap_renderer, &sim).unwrap();
-        // Verify subsequent warm is a 0-miss hit before worker ownership transfer.
+        // Verify subsequent warm is a 0-work no-op before worker ownership transfer.
+        assert!(overlap_renderer.warm_passes(&warm_frame).unwrap().is_noop());
         let rewarm = overlap_renderer.warm_surface_shaders(&warm_frame).unwrap();
         assert_eq!(rewarm.compiled_modules, 0);
         assert_eq!(rewarm.compiled_pipelines, 0);
