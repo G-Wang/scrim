@@ -4,6 +4,8 @@
 //! Zero `HashMap`/`HashSet`, zero mutable globals, strictly canonical `Entity`
 //! and `f32::total_cmp` ordering for `x86_64 == arm64` bit-exact parity.
 
+mod contact_plan;
+
 use crate::angular::{
     self, ZERO_MAT3, add3, clamp_len3, cross3, dot3, f64_to_quat, f64_to_v3,
     integrate_dynamic_angular_substep, mat3_mul_vec3, point_velocity_f64, quat_exp_step_f64,
@@ -560,6 +562,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
     let emit_substep_contacts = ctx.can_emit::<SubstepContactEvent>();
     let mut substep_contacts: Vec<SubstepContactEvent> = Vec::new();
     let mut last_broadphase_pairs = 0u32;
+    let mut contact_plan = Vec::new();
 
     // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
     for step_idx in 0..substeps {
@@ -864,9 +867,15 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             // so linear velocity and angular velocity share identical f64 precision across all
             // PGS iterations (avoiding sub-ULP f32 linear loss on fast light props).
             let mut vel_f64: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.vel)).collect();
-            for _ in 0..cfg.solver_iterations {
-                solve_contact_pgs_f64(&mut contacts, &mut bodies, &mut vel_f64);
-            }
+            // With no intervening constraints an unchanged first contact
+            // sweep is a fixed point. A joint impulse could wake a quiet row.
+            contact_plan::sweep_contacts(
+                &mut bodies,
+                &mut contacts,
+                &mut vel_f64,
+                cfg.solver_iterations,
+                &mut contact_plan,
+            );
             for (b, v) in bodies.iter_mut().zip(vel_f64) {
                 if b.kind == BodyKind::Dynamic {
                     b.vel = f64_to_v3(v);

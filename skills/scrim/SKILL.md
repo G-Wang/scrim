@@ -522,6 +522,8 @@ Every check fails loudly on zero samples or zero matched instances (`"ok": false
 
 ## 7. Deterministic 3D Physics (`scrim-physics`)
 
+[Contact Plan](../../docs/CONTACT_PLAN.md) reuses geometry for angular contact-only solves with `solver_iterations > 2`. An active distance constraint keeps both physics plugins on the serial `f64` path. Profile at a fixed iteration count to preserve motion and hashes.
+
 Choose **one** physics plugin depending on whether your scene needs 6-DOF rotation (never register both on the same `App`; both schedule the same `"physics::step"` system):
 
 - **Linear-only scenes (preserves existing store layout & replay hashes):** add `&scrim_physics::PLUGIN` to `Game::plugins` and `"physics"` to `game.toml`'s `plugins = ["physics", "my_game"]` (or `app.plugin(&scrim_physics::PLUGIN)` in standalone Rust). `RigidBody` simulates translational dynamics only (`Transform::rotation` stays fixed unless modified by gameplay).

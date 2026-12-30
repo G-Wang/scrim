@@ -205,6 +205,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 - [`skills/scrim-lean-perf/SKILL.md`](skills/scrim-lean-perf/SKILL.md) — From a slow game to a Lean proof, a tested implementation and an end-to-end comparison.
 - [`skills/scrim-steward/SKILL.md`](skills/scrim-steward/SKILL.md) — Engine stewardship mantra, triage rubric, and adversarial PR review playbook for engine maintainers.
 - [`AGENTS.md`](AGENTS.md) — Repository engineering contract, stewardship mantra, and verification workflow.
+- [Angular contact solver](docs/CONTACT_PLAN.md) — Which quantities can be reused across sweeps, with a proof and a stack convergence experiment.
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` isolation, and error codes.
 - [`docs/GPU_WORKFLOW.md`](docs/GPU_WORKFLOW.md) — Optional warm Vast.ai GPU helper for high-resolution hardware Vulkan clips.
 - [`examples/sandbox/README.md`](examples/sandbox/README.md) — 3D courtyard sandbox and visual CLI walkthrough.
