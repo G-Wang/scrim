@@ -46,6 +46,7 @@ pub(super) struct SurfacePipelineKey {
     pub(super) blend: SurfaceBlendMode,
     pub(super) skinned: bool,
     pub(super) reflection_cw: bool,
+    pub(super) sample_count: u32,
 }
 
 struct CachedModule {
@@ -174,6 +175,7 @@ impl SurfaceShaderCache {
         use_hdr: bool,
         transparent_bg: bool,
         refl_active: bool,
+        main_sample_count: u32,
     ) -> Result<SurfaceShaderStage, Error> {
         let mut needed_shaders: BTreeMap<[u64; 2], (u64, &SurfaceShaderData)> = BTreeMap::new();
         let mut needed_keys: BTreeSet<SurfacePipelineKey> = BTreeSet::new();
@@ -215,8 +217,9 @@ impl SurfaceShaderCache {
                 blend: main_blend,
                 skinned,
                 reflection_cw: false,
+                sample_count: main_sample_count,
             });
-            // Non-reflective casters also render into planar reflection Pass 0r (Rgba16Float, Cw).
+            // Non-reflective casters also render into planar reflection Pass 0r (Rgba16Float, Cw, 1x).
             if refl_active && inst.material.reflection_strength <= 0.0 {
                 let refl_blend = if translucent {
                     SurfaceBlendMode::Translucent
@@ -229,6 +232,7 @@ impl SurfaceShaderCache {
                     blend: refl_blend,
                     skinned,
                     reflection_cw: true,
+                    sample_count: 1,
                 });
             }
         }
@@ -1187,7 +1191,7 @@ fn create_surface_pipeline_checked(
     } else {
         ("vs_main", &static_buffers)
     };
-    let label = format!("scrim-surface-pipeline:{shader_key}");
+    let label = format!("scrim-surface-pipeline:{shader_key}:{}x", key.sample_count);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&label),
@@ -1214,7 +1218,7 @@ fn create_surface_pipeline_checked(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: super::msaa::multisample_state(key.sample_count),
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some("fs_main"),

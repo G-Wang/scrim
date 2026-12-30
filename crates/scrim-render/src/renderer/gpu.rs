@@ -100,6 +100,7 @@ pub(super) struct SurfacePipelineResolver<'a> {
     pub(super) target: surface_shader::SurfaceTargetFormat,
     pub(super) blend: surface_shader::SurfaceBlendMode,
     pub(super) reflection_cw: bool,
+    pub(super) sample_count: u32,
 }
 
 impl<'a> SurfacePipelineResolver<'a> {
@@ -114,6 +115,7 @@ impl<'a> SurfacePipelineResolver<'a> {
             blend: self.blend,
             skinned,
             reflection_cw: self.reflection_cw,
+            sample_count: self.sample_count,
         };
         self.cache.get(&key).or_else(|| self.ephemeral.get(&key))
     }

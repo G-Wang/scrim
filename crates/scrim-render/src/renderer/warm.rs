@@ -6,12 +6,15 @@
 //! dimensions, and `@group(1)` bind-group refresh rules never drift between pre-warming
 //! and live drawing.
 
-use super::pipelines::{create_shadow_bind_group, create_translucent_pipeline, make_depth};
+use super::pipelines::{
+    create_opaque_pipeline, create_shadow_bind_group, create_sky_pipeline,
+    create_translucent_pipeline, make_depth,
+};
 use super::{
     BuiltInPassSetupCounts, BuiltInPassSetupTimings, NearCascadePlan, PassWarmStats, RenderConfig,
     Renderer, SunShadowProjection, build_near_cascade_projection, build_sun_shadow_projection,
-    needs_world_overflow_check, planar_reflection, point_shadow, post_fx, resolve_sun_light_filter,
-    resolve_surface_field, skin, texture,
+    msaa, needs_world_overflow_check, planar_reflection, point_shadow, post_fx,
+    resolve_sun_light_filter, resolve_surface_field, skin, texture,
 };
 use crate::ir::{
     Camera, Instance, PlanarReflectionConfig, PostFxConfig, PreparedFrame, render_err,
@@ -50,6 +53,7 @@ impl PassSetupRecorder {
     pub(super) fn finish(mut self) -> (BuiltInPassSetupCounts, BuiltInPassSetupTimings) {
         if self.record_timing {
             self.timings.total_ms = self.timings.hdr_ms
+                + self.timings.msaa_ms
                 + self.timings.refraction_ms
                 + self.timings.planar_reflection_ms
                 + self.timings.shadow_atlas_ms
@@ -216,19 +220,20 @@ impl Renderer {
         cfg: RenderConfig,
         post_fx: &PostFxConfig,
         with_reflection: bool,
+        prime_main: bool,
         rec: &mut PassSetupRecorder,
     ) -> bool {
         // Prepare by pass family, independent of culling. An object entering
         // the view later must not trigger hidden pipeline compilation.
-        if self.priming.enabled
-            && (self.priming.main.is_none() || (with_reflection && self.priming.mirror.is_none()))
-        {
+        let need_main = prime_main && self.priming.main.is_none();
+        let need_mirror = with_reflection && self.priming.mirror.is_none();
+        if self.priming.enabled && (need_main || need_mirror) {
             let sw = rec.start_timer();
-            if self.priming.main.is_none() {
+            if need_main {
                 self.priming.main = Some(self.depth_bound_pipeline(false));
                 rec.counts.depth_prime_pipelines_built += 1;
             }
-            if with_reflection && self.priming.mirror.is_none() {
+            if need_mirror {
                 self.priming.mirror = Some(self.depth_bound_pipeline(true));
                 rec.counts.depth_prime_pipelines_built += 1;
             }
@@ -303,6 +308,109 @@ impl Renderer {
         }
     }
 
+    pub(super) fn ensure_msaa_pass(
+        &mut self,
+        cfg: RenderConfig,
+        use_hdr: bool,
+        transparent_bg: bool,
+        has_static_translucent: bool,
+        msaa_active: bool,
+        rec: &mut PassSetupRecorder,
+    ) {
+        if !msaa_active {
+            if let Some(msaa_state) = self.msaa.as_mut() {
+                msaa_state.release_targets();
+            }
+            if let Some(h) = self.highlight.as_mut() {
+                h.release_msaa_targets();
+            }
+            return;
+        }
+        let mut pipelines_built = 0usize;
+        let mut targets_resized = 0usize;
+        let sw = rec.start_timer();
+        if self.msaa.is_none() {
+            self.msaa = Some(msaa::MsaaState::new(&self.device));
+            pipelines_built += 1;
+        }
+        let color_format = if use_hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            self.target_format
+        };
+        let msaa_state = self.msaa.as_mut().expect("msaa state initialized");
+        if msaa_state.ensure_targets(&self.device, cfg.width, cfg.height, color_format) {
+            targets_resized += 1;
+        }
+        if use_hdr {
+            if self
+                .hdr
+                .as_mut()
+                .expect("hdr initialized")
+                .ensure_msaa_pipelines(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                )
+            {
+                pipelines_built += 1;
+            }
+        } else {
+            if self.msaa_sdr.is_none() {
+                self.msaa_sdr = Some(msaa::MsaaSdrPipelines {
+                    sky_pipeline: create_sky_pipeline(
+                        &self.device,
+                        &self.sky_pl,
+                        &self.scene_shader,
+                        self.target_format,
+                        4,
+                    ),
+                    opaque_pipeline: create_opaque_pipeline(
+                        &self.device,
+                        &self.main_pl,
+                        &self.scene_shader,
+                        self.target_format,
+                        4,
+                    ),
+                    translucent_pipeline: create_translucent_pipeline(
+                        &self.device,
+                        &self.main_pl,
+                        &self.scene_shader,
+                        self.target_format,
+                        false,
+                        4,
+                    ),
+                    transparent_translucent_pipeline: None,
+                });
+                pipelines_built += 1;
+            }
+            if transparent_bg
+                && has_static_translucent
+                && let Some(msaa_sdr) = self.msaa_sdr.as_mut()
+                && msaa_sdr.transparent_translucent_pipeline.is_none()
+            {
+                msaa_sdr.transparent_translucent_pipeline = Some(create_translucent_pipeline(
+                    &self.device,
+                    &self.main_pl,
+                    &self.scene_shader,
+                    self.target_format,
+                    true,
+                    4,
+                ));
+                pipelines_built += 1;
+            }
+        }
+        if pipelines_built > 0 || targets_resized > 0 {
+            if let Some(sw) = sw {
+                rec.timings.msaa_ms += sw.elapsed_ms();
+            }
+            rec.counts.msaa_pipelines_built += pipelines_built;
+            rec.counts.msaa_targets_resized += targets_resized;
+        }
+    }
+
     pub(super) fn ensure_transparent_translucent_pass(&mut self, rec: &mut PassSetupRecorder) {
         if self.transparent_translucent_pipeline.is_some() {
             return;
@@ -314,6 +422,7 @@ impl Renderer {
             &self.scene_shader,
             self.target_format,
             true,
+            1,
         ));
         if let Some(sw) = sw {
             rec.timings.other_ms += sw.elapsed_ms();
@@ -327,17 +436,32 @@ impl Renderer {
         transparent_bg: bool,
         has_skinned_translucent: bool,
         refl_active: bool,
+        msaa_active: bool,
         rec: &mut PassSetupRecorder,
     ) {
         let need_work = match self.skin.as_ref() {
             None => true,
             Some(skin_state) => {
                 (use_hdr
+                    && !msaa_active
                     && (skin_state.hdr_opaque_pipeline.is_none()
                         || skin_state.hdr_translucent_pipeline.is_none()))
+                    || (use_hdr
+                        && msaa_active
+                        && (skin_state.msaa_hdr_opaque_pipeline.is_none()
+                            || skin_state.msaa_hdr_translucent_pipeline.is_none()))
+                    || (!use_hdr
+                        && msaa_active
+                        && (skin_state.msaa_opaque_pipeline.is_none()
+                            || skin_state.msaa_translucent_pipeline.is_none()))
                     || (transparent_bg
                         && has_skinned_translucent
+                        && !msaa_active
                         && skin_state.transparent_translucent_pipeline.is_none())
+                    || (transparent_bg
+                        && has_skinned_translucent
+                        && msaa_active
+                        && skin_state.msaa_transparent_translucent_pipeline.is_none())
                     || (refl_active
                         && (skin_state.refl_hdr_opaque_pipeline.is_none()
                             || skin_state.refl_hdr_translucent_pipeline.is_none()))
@@ -366,18 +490,51 @@ impl Renderer {
             built += 1;
         }
         let skin_state = self.skin.as_mut().expect("skin state initialized");
-        if use_hdr
-            && skin_state.ensure_hdr_pipelines(
+        if use_hdr {
+            if msaa_active {
+                if skin_state.ensure_msaa_hdr_pipelines(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                ) {
+                    built += 1;
+                }
+            } else if skin_state.ensure_hdr_pipelines(
                 &self.device,
                 &self.scene_shader,
                 &self.frame_bgl,
                 &self.shadow_bgl,
                 &self.textures.layout,
-            )
-        {
-            built += 1;
-        }
-        if transparent_bg
+            ) {
+                built += 1;
+            }
+        } else if msaa_active {
+            if skin_state.ensure_msaa_sdr_pipelines(
+                &self.device,
+                &self.scene_shader,
+                &self.frame_bgl,
+                &self.shadow_bgl,
+                &self.textures.layout,
+                self.target_format,
+            ) {
+                built += 1;
+            }
+            if transparent_bg
+                && has_skinned_translucent
+                && skin_state.ensure_msaa_transparent_translucent_pipeline(
+                    &self.device,
+                    &self.scene_shader,
+                    &self.frame_bgl,
+                    &self.shadow_bgl,
+                    &self.textures.layout,
+                    self.target_format,
+                )
+            {
+                built += 1;
+            }
+        } else if transparent_bg
             && has_skinned_translucent
             && skin_state.ensure_transparent_translucent_pipeline(
                 &self.device,
@@ -561,10 +718,11 @@ impl Renderer {
         &mut self,
         cfg: RenderConfig,
         skinned: bool,
+        msaa_active: bool,
         rec: &mut PassSetupRecorder,
     ) {
         let sw = rec.start_timer();
-        let (pipelines_built, targets_resized) = self.prepare_highlight(cfg, skinned);
+        let (pipelines_built, targets_resized) = self.prepare_highlight(cfg, skinned, msaa_active);
         if pipelines_built > 0 || targets_resized > 0 {
             if let Some(sw) = sw {
                 rec.timings.highlight_ms += sw.elapsed_ms();
@@ -663,6 +821,7 @@ impl Renderer {
             .filter(|_| self.hdr_caps.supported && has_refl_receiver);
         let refraction_enabled =
             use_hdr && self.hdr_caps.refraction_supported() && has_refractive_instance;
+        let msaa_active = frame.post_fx.msaa_samples == 4 && self.msaa_4x_supported(use_hdr);
         let sun_filter_tex_key = resolve_sun_light_filter(&frame.sun)
             .ok()
             .flatten()
@@ -679,13 +838,27 @@ impl Renderer {
             &mut rec,
         );
         if use_hdr {
-            if self.ensure_hdr_pass(cfg, &frame.post_fx, refl_enabled.is_some(), &mut rec) {
+            if self.ensure_hdr_pass(
+                cfg,
+                &frame.post_fx,
+                refl_enabled.is_some(),
+                !msaa_active,
+                &mut rec,
+            ) {
                 need_builtin_bg_rebuild = true;
             }
         } else {
             self.ensure_sdr_depth_pass(cfg, cue_active, &mut rec);
         }
-        if transparent_bg && has_static_translucent {
+        self.ensure_msaa_pass(
+            cfg,
+            use_hdr,
+            transparent_bg,
+            has_static_translucent,
+            msaa_active,
+            &mut rec,
+        );
+        if transparent_bg && has_static_translucent && !msaa_active {
             self.ensure_transparent_translucent_pass(&mut rec);
         }
         if skin_plan.is_some() {
@@ -694,11 +867,12 @@ impl Renderer {
                 transparent_bg,
                 has_skinned_translucent,
                 refl_enabled.is_some(),
+                msaa_active,
                 &mut rec,
             );
         }
         if cue_active {
-            self.ensure_highlight_pass(cfg, cue_skinned, &mut rec);
+            self.ensure_highlight_pass(cfg, cue_skinned, msaa_active, &mut rec);
         }
         if point_shadow_plan.active_count > 0
             && self.ensure_point_shadow_pass(point_shadow_plan.face_size, &mut rec)

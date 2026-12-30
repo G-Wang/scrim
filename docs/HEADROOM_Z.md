@@ -26,7 +26,10 @@ let runner = runner.with_renderer_init(|renderer, _sim| {
 A standalone host can call the same setter. `renderer.depth_priming_enabled()`
 reports the requested setting. Draw counters show whether it was used.
 Warming an enabled HDR frame prepares one camera pipeline and a second
-pipeline if the frame uses planar reflections.
+pipeline if the frame uses planar reflections. Pass 1 depth priming is
+automatically skipped while `msaa_samples == 4` is active (because pixel-center
+`@builtin(frag_depth)` cannot safely upper-bound sloped per-subsample depths),
+while `1×` Pass 0r planar reflection priming still runs.
 `pass_setup.depth_prime_pipelines_built` counts builds.
 Setup time is included in `hdr_ms`. Frame and per-view `depth_prime_draws` and
 `reflection_prime_draws` are subsets of `opaque_draws` and `reflection_draws`

@@ -3,7 +3,7 @@
 
 #[cfg(doc)]
 use super::Renderer;
-use super::{area_light, planar_reflection, point_shadow, post_fx};
+use super::{area_light, msaa, planar_reflection, point_shadow, post_fx};
 use crate::ir::{Frame, render_err};
 use scrim_core::Error;
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,18 @@ pub struct FrameRenderingTelemetry {
     /// is active and exposed to `eval_surface` hooks via `SurfaceInput.field`.
     #[serde(default)]
     pub surface_field_active: bool,
+    /// Effective main-pass hardware MSAA sample count (`4` when supported and requested, else `1`;
+    /// also `1` when `hdr_pipeline == true && !hdr_caps.supported`).
+    #[serde(default = "default_telemetry_msaa_samples")]
+    pub msaa_samples: u32,
+    /// Human-readable reason opt-in 4× hardware MSAA fell back to `1×`, or `None`
+    /// (`hdr_caps.reason` when `hdr_pipeline == true && !hdr_caps.supported`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msaa_fallback_reason: Option<String>,
+}
+
+const fn default_telemetry_msaa_samples() -> u32 {
+    1
 }
 
 /// Per-split directional shadow projection diagnostics for a single rendered view.
@@ -346,6 +358,10 @@ pub struct FrameRenderStats {
     /// (`0` when HDR refraction is inactive or every camera view culls all transmissive instances).
     #[serde(default)]
     pub refraction_passes: usize,
+    /// Number of fullscreen 4× `Depth32Float` min-resolve passes executed across scene and
+    /// 4× highlight depth targets (`0` at `1×`).
+    #[serde(default)]
+    pub msaa_depth_resolves: usize,
     /// Number of custom meshes uploaded to GPU buffers for this submission (cache misses + skin-only upgrades).
     pub mesh_uploads: usize,
     /// Number of distinct referenced custom meshes reused directly from the renderer cache without GPU upload.
@@ -416,13 +432,17 @@ pub struct BuiltInPassSetupCounts {
     /// Number of times the 6-face point-light shadow cube atlas was allocated or resized (`0` or `1`).
     #[serde(default)]
     pub point_shadow_targets_resized: usize,
-    /// Number of built-in skinned pipeline bundles compiled (base SDR/shadow, HDR, planar reflection, transparent-background translucent).
+    /// Number of built-in skinned pipeline bundles compiled (base SDR/shadow, HDR, planar
+    /// reflection, transparent-background translucent, and 4× MSAA variants: `msaa_sdr`,
+    /// `msaa_transparent_translucent`, `msaa_hdr`).
     #[serde(default)]
     pub skin_pipelines_built: usize,
-    /// Number of built-in occluded-highlight pipeline bundles compiled (`+1` base/rigid, `+1` skinned silhouette).
+    /// Number of built-in occluded-highlight pipeline bundles compiled (`+1` base/rigid,
+    /// `+1` skinned silhouette, `+1` `rigid_msaa`, `+1` `skinned_msaa`).
     #[serde(default)]
     pub highlight_pipelines_built: usize,
-    /// Number of times the occluded-highlight selected-depth target was allocated or resized (`0` or `1`).
+    /// Number of times the occluded-highlight selected-depth target was allocated or resized
+    /// (`0`, `1`, or `2` when both `1×` and `4×` selected-depth targets are allocated/resized).
     #[serde(default)]
     pub highlight_targets_resized: usize,
     /// Number of times the SDR depth attachment was resized or upgraded to sampleable depth (`0` or `1`).
@@ -431,6 +451,12 @@ pub struct BuiltInPassSetupCounts {
     /// Number of times the SDR `transparent_background` static translucent pipeline was compiled (`0` or `1`).
     #[serde(default)]
     pub transparent_translucent_pipelines_built: usize,
+    /// Number of built-in 4× hardware MSAA pipeline bundles compiled (depth-resolve, SDR, HDR, transparent translucent).
+    #[serde(default)]
+    pub msaa_pipelines_built: usize,
+    /// Number of times the 4× hardware MSAA color/depth targets were allocated or resized (`0` or `1`).
+    #[serde(default)]
+    pub msaa_targets_resized: usize,
     /// Number of `@group(1)` shadow/pass bind-group rebuilds triggered by built-in pass target creation or resize.
     #[serde(default)]
     pub shadow_bind_group_rebuilds: usize,
@@ -447,6 +473,7 @@ impl BuiltInPassSetupCounts {
             + self.skin_pipelines_built
             + self.highlight_pipelines_built
             + self.transparent_translucent_pipelines_built
+            + self.msaa_pipelines_built
     }
 
     /// Total built-in pass target allocations or resizes across all pass families.
@@ -460,6 +487,7 @@ impl BuiltInPassSetupCounts {
             + self.point_shadow_targets_resized
             + self.highlight_targets_resized
             + self.sdr_depth_resized
+            + self.msaa_targets_resized
     }
 
     /// Returns `true` iff no built-in pipelines were compiled, no built-in targets were
@@ -500,6 +528,9 @@ pub struct BuiltInPassSetupTimings {
     /// CPU time spent compiling occluded-highlight pipelines and allocating/resizing its depth target.
     #[serde(default)]
     pub highlight_ms: f64,
+    /// CPU time spent compiling 4× MSAA pipelines and allocating/resizing 4× MSAA targets.
+    #[serde(default)]
+    pub msaa_ms: f64,
     /// CPU time spent on SDR depth resize/upgrade, SDR `transparent_background` translucent pipeline, and `@group(1)` rebuilds.
     #[serde(default)]
     pub other_ms: f64,
@@ -552,7 +583,7 @@ impl PassWarmStats {
 pub struct SurfaceShaderWarmStats {
     /// Distinct referenced `SurfaceShader` modules required by the representative frame.
     pub referenced_modules: usize,
-    /// Distinct `(shader, target, blend, skinned, reflection_cw)` pipeline variants required.
+    /// Distinct `(shader, target, blend, skinned, reflection_cw, sample_count)` pipeline variants required.
     pub referenced_pipelines: usize,
     /// Newly compiled `SurfaceShader` WGSL shader modules (`0` when already resident).
     pub compiled_modules: usize,
@@ -709,6 +740,7 @@ impl FramePacer {
 pub(super) fn compute_frame_rendering_telemetry(
     backend: &str,
     hdr_caps: post_fx::HdrCaps,
+    msaa_caps: msaa::MsaaCaps,
     max_texture_dimension_2d: u32,
     view_width: u32,
     view_height: u32,
@@ -838,6 +870,21 @@ pub(super) fn compute_frame_rendering_telemetry(
             Ok(None) => (false, None),
             Err(reason) => (false, Some(reason.to_string())),
         };
+    let (msaa_samples, msaa_fallback_reason) = if p.msaa_samples != 4 {
+        (1, None)
+    } else if p.hdr_pipeline {
+        if !hdr_caps.supported {
+            (1, Some(hdr_caps.reason.to_string()))
+        } else if let Some(reason) = msaa_caps.fallback_reason(true) {
+            (1, Some(reason.to_string()))
+        } else {
+            (4, None)
+        }
+    } else if let Some(reason) = msaa_caps.fallback_reason(false) {
+        (1, Some(reason.to_string()))
+    } else {
+        (4, None)
+    };
     FrameRenderingTelemetry {
         backend: backend.to_string(),
         hdr_active,
@@ -887,5 +934,7 @@ pub(super) fn compute_frame_rendering_telemetry(
         sun_light_filter_active,
         sun_light_filter_fallback_reason,
         surface_field_active: super::resolve_surface_field(frame).is_some(),
+        msaa_samples,
+        msaa_fallback_reason,
     }
 }

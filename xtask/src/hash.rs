@@ -629,6 +629,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::physics_substep_contact_event_hash".to_string(),
         case_m8_physics_substep_contact_event_hash(),
     );
+    cases.insert(
+        "m8::render_ir_msaa_4x_hash".to_string(),
+        case_m8_render_ir_msaa_4x_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -9639,6 +9643,60 @@ fn case_m8_physics_substep_contact_event_hash() -> u64 {
     h.finish()
 }
 
+/// 48th golden gate (Issue #156): opt-in stateless 4× hardware MSAA Render IR hash gating,
+/// verifying `msaa_samples == 1` preserves default wire omission and `ir_hash`,
+/// `msaa_samples == 4` validates cleanly across HDR/SDR and perturbs `ir_hash` deterministically,
+/// and invalid sample counts fail loudly with `E-RENDER`.
+fn case_m8_render_ir_msaa_4x_hash() -> u64 {
+    use scrim_render::{Frame, Instance, Material, Primitive};
+
+    let mut h = Fnv1a64::new();
+
+    let mut frame = Frame::default();
+    frame.post_fx.hdr_pipeline = true;
+    frame.instances.push(Instance::new(
+        1,
+        "lead_bar",
+        Primitive::cube(0.01, 1.0, 0.01),
+        Vec3::new(0.0, 0.5, 0.0),
+        Material::matte(0.2, 0.25, 0.3, 0.5),
+    ));
+    frame.validate().expect("1x frame validates");
+    let ir_hash_1x = frame.ir_hash().expect("1x ir_hash");
+    let json_1x = serde_json::to_string(&frame).expect("serialize 1x frame");
+    assert!(
+        !json_1x.contains("msaa_samples"),
+        "default msaa_samples=1 must be omitted from canonical JSON"
+    );
+
+    let mut frame_4x = frame.clone();
+    frame_4x.post_fx.msaa_samples = 4;
+    frame_4x.validate().expect("4x HDR frame validates");
+    let ir_hash_4x = frame_4x.ir_hash().expect("4x HDR ir_hash");
+    assert_ne!(ir_hash_1x, ir_hash_4x);
+    let rt_4x: Frame =
+        serde_json::from_str(&serde_json::to_string(&frame_4x).expect("serialize 4x"))
+            .expect("deserialize 4x");
+    assert_eq!(rt_4x.ir_hash().expect("round-trip 4x ir_hash"), ir_hash_4x);
+
+    let mut sdr_4x = frame_4x.clone();
+    sdr_4x.post_fx.hdr_pipeline = false;
+    sdr_4x.validate().expect("4x SDR frame validates");
+    let ir_hash_sdr_4x = sdr_4x.ir_hash().expect("4x SDR ir_hash");
+    assert_ne!(ir_hash_sdr_4x, ir_hash_4x);
+
+    let mut bad = frame.clone();
+    bad.post_fx.msaa_samples = 2;
+    let err = bad.validate().expect_err("msaa_samples=2 must fail");
+    assert_eq!(err.code, "E-RENDER");
+
+    h.write_str(&ir_hash_1x);
+    h.write_str(&ir_hash_4x);
+    h.write_str(&ir_hash_sdr_4x);
+    h.write_str(err.code);
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -10022,7 +10080,11 @@ mod tests {
             report.cases.get("m8::physics_substep_contact_event_hash"),
             Some(&0x9627_db7d_3bb1_e702)
         );
-        assert_eq!(report.aggregate_hash, 0xa701_8ed4_dbca_0d98);
+        assert_eq!(
+            report.cases.get("m8::render_ir_msaa_4x_hash"),
+            Some(&0x0bca_af0e_6669_4b6c)
+        );
+        assert_eq!(report.aggregate_hash, 0xf89e_182f_1048_dc3b);
     }
 
     #[test]

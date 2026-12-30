@@ -638,3 +638,74 @@ fn post_fx_validation_rejects_invalid_configs_and_accepts_bounds() {
     };
     valid_high.validate().expect("valid upper bounds pass");
 }
+
+#[test]
+fn post_fx_msaa_samples_validation_serde_and_gated_ir_hash() {
+    let base = Frame::default();
+    assert_eq!(base.post_fx.msaa_samples, 1);
+    assert!(base.post_fx.is_default());
+    let base_hash = base.ir_hash().expect("default frame hashes");
+
+    // Explicit msaa_samples = 1 preserves bit-identical ir_hash and omits msaa_samples on wire.
+    let mut explicit_1x = base.clone();
+    explicit_1x.post_fx.hdr_pipeline = true;
+    explicit_1x.post_fx.msaa_samples = 1;
+    let hdr_1x_hash = explicit_1x.ir_hash().expect("hdr 1x hash");
+    let hdr_json = serde_json::to_value(&explicit_1x).expect("serialize hdr 1x");
+    assert!(
+        !hdr_json["post_fx"]
+            .as_object()
+            .expect("post_fx object")
+            .contains_key("msaa_samples"),
+        "default msaa_samples=1 must be omitted from serialized PostFxConfig JSON"
+    );
+    let legacy_post_fx: PostFxConfig = serde_json::from_str(
+        r#"{"hdr_pipeline":true,"tonemap":"agx","exposure":1.0,"bloom":{"enabled":false,"threshold":1.0,"soft_knee":0.5,"intensity":0.25,"mip_levels":4},"outline":{"enabled":false,"color":[0.0,0.0,0.0],"strength":0.85,"depth_threshold":0.08},"depth_fog":false}"#,
+    )
+    .expect("legacy PostFxConfig JSON without msaa_samples deserializes");
+    assert_eq!(legacy_post_fx.msaa_samples, 1);
+    let legacy_post_fx_json = serde_json::to_value(legacy_post_fx).unwrap();
+    assert!(
+        !legacy_post_fx_json
+            .as_object()
+            .unwrap()
+            .contains_key("msaa_samples"),
+        "deserialized default msaa_samples=1 must stay omitted on re-serialization"
+    );
+
+    // Explicit default SDR Frame with msaa_samples = 1 matches default hash bit-for-bit.
+    let mut sdr_1x = base.clone();
+    sdr_1x.post_fx.msaa_samples = 1;
+    assert_eq!(sdr_1x.ir_hash().unwrap(), base_hash);
+
+    // Valid values 1 and 4 pass validation; 4 changes ir_hash and serializes explicitly.
+    let mut sdr_4x = base.clone();
+    sdr_4x.post_fx.msaa_samples = 4;
+    assert!(!sdr_4x.post_fx.is_default());
+    sdr_4x.validate().expect("SDR msaa_samples=4 passes");
+    let sdr_4x_hash = sdr_4x.ir_hash().expect("SDR 4x hash");
+    assert_ne!(sdr_4x_hash, base_hash);
+    let sdr_4x_json = serde_json::to_value(&sdr_4x).expect("serialize SDR 4x");
+    assert_eq!(sdr_4x_json["post_fx"]["msaa_samples"], 4);
+    let decoded_4x: Frame = serde_json::from_value(sdr_4x_json).expect("deserialize SDR 4x");
+    assert_eq!(decoded_4x, sdr_4x);
+    assert_eq!(decoded_4x.ir_hash().unwrap(), sdr_4x_hash);
+
+    let mut hdr_4x = explicit_1x.clone();
+    hdr_4x.post_fx.msaa_samples = 4;
+    hdr_4x.validate().expect("HDR msaa_samples=4 passes");
+    assert_ne!(hdr_4x.ir_hash().unwrap(), hdr_1x_hash);
+
+    // Invalid sample counts fail Frame::validate() with E-RENDER.
+    for bad in [0_u32, 2, 3, 8] {
+        let mut f = base.clone();
+        f.post_fx.msaa_samples = bad;
+        let err = f
+            .validate()
+            .expect_err(&format!("msaa_samples={bad} must be rejected"));
+        assert_eq!(
+            err.code, "E-RENDER",
+            "msaa_samples={bad} must return E-RENDER"
+        );
+    }
+}

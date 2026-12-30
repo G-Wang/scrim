@@ -589,6 +589,12 @@ impl Frame {
             hash_vec3(&mut h, field.u_axis);
             hash_vec3(&mut h, field.v_axis);
         }
+
+        // Gated Issue #156 stateless 4x hardware MSAA block (preserves all 47 prior golden digests when 1).
+        if self.post_fx.msaa_samples != 1 {
+            h.write_str("scrim-render-ir-msaa-v1");
+            h.write_u32(self.post_fx.msaa_samples);
+        }
         format!("{:016x}", h.finish())
     }
 }

@@ -170,6 +170,7 @@ pub(super) struct HdrState {
     pub(super) hdr_sky_pipeline: wgpu::RenderPipeline,
     pub(super) hdr_opaque_pipeline: wgpu::RenderPipeline,
     pub(super) hdr_translucent_pipeline: wgpu::RenderPipeline,
+    pub(super) msaa_pipelines: Option<super::msaa::MsaaHdrPipelines>,
     bloom_bgl: wgpu::BindGroupLayout,
     ssgi_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
@@ -215,157 +216,15 @@ impl HdrState {
     ) -> Self {
         let filterable_hdr = caps.filterable_hdr;
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x3,
-                1 => Float32x3,
-                2 => Float32x2,
-            ],
-        };
-        let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scrim-hdr-sky-layout"),
-            bind_group_layouts: &[Some(frame_bgl)],
-            immediate_size: 0,
-        });
-        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scrim-hdr-main-layout"),
-            bind_group_layouts: &[Some(frame_bgl), Some(shadow_bgl), Some(material_bgl)],
-            immediate_size: 0,
-        });
-
-        let hdr_sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scrim-hdr-sky-pipeline"),
-            layout: Some(&sky_pl),
-            vertex: wgpu::VertexState {
-                module: scene_shader,
-                entry_point: Some("vs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: scene_shader,
-                entry_point: Some("fs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let hdr_opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scrim-hdr-opaque-pipeline"),
-            layout: Some(&main_pl),
-            vertex: wgpu::VertexState {
-                module: scene_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(vertex_layout.clone()),
-                    Some(skin::vertex_layout_lightmap_uv()),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: scene_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let hdr_translucent_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scrim-hdr-translucent-pipeline"),
-                layout: Some(&main_pl),
-                vertex: wgpu::VertexState {
-                    module: scene_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(vertex_layout), Some(skin::vertex_layout_lightmap_uv())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: scene_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: hdr_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+        let (hdr_sky_pipeline, hdr_opaque_pipeline, hdr_translucent_pipeline) =
+            create_hdr_scene_pipelines(
+                device,
+                scene_shader,
+                frame_bgl,
+                shadow_bgl,
+                material_bgl,
+                1,
+            );
 
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scrim-post-fx-shader"),
@@ -699,6 +558,7 @@ impl HdrState {
             hdr_sky_pipeline,
             hdr_opaque_pipeline,
             hdr_translucent_pipeline,
+            msaa_pipelines: None,
             bloom_bgl,
             ssgi_bgl,
             composite_bgl,
@@ -725,6 +585,34 @@ impl HdrState {
             bloom_requested_levels: 0,
             ssgi_view: None,
         }
+    }
+
+    /// Lazily compiles the 4× MSAA HDR scene pipelines (returns `true` iff newly compiled).
+    pub(super) fn ensure_msaa_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        scene_shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+    ) -> bool {
+        if self.msaa_pipelines.is_some() {
+            return false;
+        }
+        let (sky_pipeline, opaque_pipeline, translucent_pipeline) = create_hdr_scene_pipelines(
+            device,
+            scene_shader,
+            frame_bgl,
+            shadow_bgl,
+            material_bgl,
+            4,
+        );
+        self.msaa_pipelines = Some(super::msaa::MsaaHdrPipelines {
+            sky_pipeline,
+            opaque_pipeline,
+            translucent_pipeline,
+        });
+        true
     }
 
     pub(super) fn rebuild_sun_shadow_bg(
@@ -1376,4 +1264,181 @@ fn build_bloom_mips(
         h = (h / 2).max(1);
     }
     mips
+}
+
+fn create_hdr_scene_pipelines(
+    device: &wgpu::Device,
+    scene_shader: &wgpu::ShaderModule,
+    frame_bgl: &wgpu::BindGroupLayout,
+    shadow_bgl: &wgpu::BindGroupLayout,
+    material_bgl: &wgpu::BindGroupLayout,
+    sample_count: u32,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
+    let hdr_format = wgpu::TextureFormat::Rgba16Float;
+    let multisample = super::msaa::multisample_state(sample_count);
+    let prefix = if sample_count == 4 {
+        "scrim-msaa4-hdr"
+    } else {
+        "scrim-hdr"
+    };
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+        ],
+    };
+    let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{prefix}-sky-layout")),
+        bind_group_layouts: &[Some(frame_bgl)],
+        immediate_size: 0,
+    });
+    let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{prefix}-main-layout")),
+        bind_group_layouts: &[Some(frame_bgl), Some(shadow_bgl), Some(material_bgl)],
+        immediate_size: 0,
+    });
+
+    let hdr_sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("{prefix}-sky-pipeline")),
+        layout: Some(&sky_pl),
+        vertex: wgpu::VertexState {
+            module: scene_shader,
+            entry_point: Some("vs_sky"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        fragment: Some(wgpu::FragmentState {
+            module: scene_shader,
+            entry_point: Some("fs_sky"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: hdr_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let hdr_opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("{prefix}-opaque-pipeline")),
+        layout: Some(&main_pl),
+        vertex: wgpu::VertexState {
+            module: scene_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[
+                Some(vertex_layout.clone()),
+                Some(skin::vertex_layout_lightmap_uv()),
+            ],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        fragment: Some(wgpu::FragmentState {
+            module: scene_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: hdr_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let hdr_translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("{prefix}-translucent-pipeline")),
+        layout: Some(&main_pl),
+        vertex: wgpu::VertexState {
+            module: scene_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout), Some(skin::vertex_layout_lightmap_uv())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        fragment: Some(wgpu::FragmentState {
+            module: scene_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: hdr_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    (
+        hdr_sky_pipeline,
+        hdr_opaque_pipeline,
+        hdr_translucent_pipeline,
+    )
 }

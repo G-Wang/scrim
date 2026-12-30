@@ -368,6 +368,7 @@ impl Renderer {
             use_hdr,
             false,
             false,
+            1,
         )?;
 
         // All fallible preparation passed; commit transparent GPU caches and run the 6-face bake.
@@ -704,6 +705,7 @@ impl Renderer {
                     target_fmt,
                     surface_shader::SurfaceBlendMode::Translucent,
                     false,
+                    1,
                     &self.shadow_bind_group,
                     &draw_items,
                     &pending,
