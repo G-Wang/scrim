@@ -379,6 +379,8 @@ Scrim enforces a strict `sim -> view` boundary: rendering takes an immutable `&S
 
 > **Build-speed tip:** The first cold compile of a standalone workspace linking `scrim-render` (`wgpu`/`naga`/`ash` at `opt-level = 3`) takes ~2 minutes; subsequent incremental builds and Lavapipe clip captures take ~1 second. Sharing `CARGO_TARGET_DIR` across standalone workspaces eliminates repeat cold builds.
 
+For rectangular lights, [Horizon Ring](../../docs/HORIZON_RING.md) preserves the directed clipping order. Compare the 0/1/6-panel control and real camera paths before attributing a GPU gain to the shader.
+
 ### 6.1 Pure Read-Only Scene Extractor (`ExtractFn`) & `render_verbs!`
 
 Implement `fn(&Sim) -> Result<Frame, Error>` and wire `clip`, `inspect`, and `img-diff` into `Game::verbs` in one line (zero global state):

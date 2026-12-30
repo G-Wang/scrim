@@ -119,6 +119,8 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 
 **Optional HDR depth priming.** [Headroom Z](docs/HEADROOM_Z.md) can reduce hidden shading in scenes with heavy overdraw. It starts off everywhere. After profiling, desktop games can call `renderer.set_depth_priming_enabled(true)` in `with_renderer_init` before warming. Check sparse scenes and compare final images too.
 
+**Area lights.** [Horizon Ring](docs/HORIZON_RING.md) derives the LTC clipping schedule for rectangular lights. It runs automatically. The guide includes a hardware timing test and an optional Lean check.
+
 ## Quickstart
 
 ### Prerequisites
