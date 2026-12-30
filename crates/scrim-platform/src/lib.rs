@@ -30,7 +30,12 @@
 //!   tick, matching [`LiveSession::step_frame_observing`] and
 //!   [`LiveSession::step_with_timed_events_observing`]), and one-shot
 //!   `with_renderer_init` startup hooks (e.g. `Renderer::warm_surface_shaders`
-//!   before frame 0, also available on `OverlappedDesktopRunner`). Under their
+//!   before frame 0, also available on `OverlappedDesktopRunner`), and opt-in
+//!   lower-resolution 3D rendering (`with_scene_scale` on `DesktopRunner`,
+//!   `OverlappedDesktopRunner`, and `OverlappedRenderPipeline`, keeping the
+//!   default 1:1 path allocation-free and keeping `OverlayContext` /
+//!   `SnapshotOverlayContext` / `LiveSession` input normalization at native
+//!   surface resolution). Under their
 //!   read-only contract (without mutating reflected `Sim::world` state; draining
 //!   hash-invisible `World` host observers is safe), desktop extractors,
 //!   overlays, init hooks, and post-tick observers never affect `Sim::hash`,
@@ -65,6 +70,8 @@
 
 #[cfg(any(feature = "window", feature = "ui"))]
 pub mod pipeline;
+#[cfg(any(feature = "window", feature = "ui"))]
+mod scene_scale;
 pub mod session;
 #[cfg(feature = "ui")]
 pub mod ui_overlay;

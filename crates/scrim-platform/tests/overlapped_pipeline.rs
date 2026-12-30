@@ -1552,3 +1552,288 @@ fn overlapped_wait_pacing_budget_early_wake_timeout_error_and_max_in_flight_1() 
         assert!(o_metrics[i].render_and_pace_ms > 0.0);
     }
 }
+
+#[test]
+fn overlapped_scene_scale_validation_formats_hud_hdr_transparency_and_blit_error() {
+    use {
+        Instance as I, Material as M, OffscreenTarget as Ot, OverlapConfig as Oc,
+        OverlappedRenderPipeline as Orp, Primitive as P, wgpu::TextureFormat as F,
+    };
+    let canon = |p: &[u8], f| {
+        if matches!(f, F::Bgra8UnormSrgb | F::Bgra8Unorm) {
+            [p[2], p[1], p[0], p[3]]
+        } else {
+            [p[0], p[1], p[2], p[3]]
+        }
+    };
+    let premul = |px: &[u8], fmt: F| {
+        assert_eq!(canon(&px[0..4], fmt), [0, 0, 0, 0]);
+        let (mut op, mut tr) = (0usize, 0usize);
+        for p in px.as_chunks::<4>().0 {
+            let [r, g, b, a] = canon(p, fmt);
+            let ok = if fmt.has_srgb_suffix() {
+                let lin = |x: u8| {
+                    let s = f64::from(x) / 255.0;
+                    if s <= 0.04045 {
+                        s / 12.92
+                    } else {
+                        scrim_math::dmath::powf(((s + 0.055) / 1.055) as f32, 2.4) as f64
+                    }
+                };
+                [r, g, b]
+                    .into_iter()
+                    .all(|c| lin(c) <= f64::from(a) / 255.0 + 0.01)
+            } else {
+                [r, g, b].into_iter().all(|c| c <= a.saturating_add(1))
+            };
+            assert!(ok, "premul {fmt:?}: [{r},{g},{b},{a}]");
+            op += usize::from(a == 255);
+            tr += usize::from(a > 0 && a < 255);
+        }
+        assert!(op > 500 && tr > 100);
+    };
+    let scene = |sim: &Sim, hdr, tbg| {
+        let mut f = Frame::default();
+        f.reset_from_sim(sim).unwrap();
+        (f.camera.eye, f.camera.target, f.camera.fov_y_deg) =
+            (Vec3::new(0.0, 0.85, 3.6), Vec3::new(0.0, 0.45, 0.0), 46.0);
+        (f.post_fx.hdr_pipeline, f.environment.transparent_background) = (hdr, tbg);
+        let m = M::matte(0.95, 0.22, 0.14, 0.35);
+        f.instances.push(I::new(
+            1,
+            "p",
+            P::cube(1.15, 1.85, 0.6),
+            Vec3::new(-0.35, 0.5, 0.0),
+            m,
+        ));
+        if tbg {
+            let mut g = M::matte(0.18, 0.82, 0.92, 0.25);
+            g.albedo[3] = 0.5;
+            let i = I::new(2, "g", P::cube(0.9, 1.2, 0.2), Vec3::new(0.6, 0.5, 0.5), g);
+            f.instances.push(i.with_cast_shadow(false));
+        }
+        f
+    };
+    let (dev, q, sum) = request_headless_device("overlap-scene-scale-device");
+    let rc = |width, height| RenderConfig {
+        width,
+        height,
+        shadow_size: 128,
+        backend: BackendPref::Auto,
+    };
+    let mk_r = |d: &wgpu::Device, qq: &wgpu::Queue, s: &AdapterSummary, fmt, w, h| {
+        Renderer::from_device(d.clone(), qq.clone(), s.clone(), fmt, rc(w, h)).unwrap()
+    };
+    let mk_t = |d: &wgpu::Device, fmt, w, h| make_offscreen_target(d, fmt, w, h, "s");
+    fn disp<T: OverlappedTarget, H: Send + 'static>(
+        p: &mut Orp<T, H>,
+        f: Option<&Frame>,
+        pay: H,
+        t: T,
+    ) {
+        let mut s = p.take_slot().unwrap();
+        if let Some(fr) = f {
+            s.clone_from(fr);
+        }
+        p.dispatch(
+            OwnedPreparedFrame::prepare(s).unwrap(),
+            pay,
+            t,
+            Instant::now(),
+            0.1,
+            0.0,
+        )
+        .unwrap();
+    }
+    let run = |p: &mut Orp<Ot, bool>, f, pay, fmt, w, h| {
+        disp(p, Some(f), pay, mk_t(&dev, fmt, w, h));
+        let mut px = Vec::new();
+        p.drain_gpu(|d, _| px = readback_rgba8(&dev, &q, &d.texture, w, h))
+            .unwrap();
+        px
+    };
+    let mut app = App::new();
+    app.tick_hz = 60;
+    let sim = app.build(&Config::default()).unwrap();
+    let (sim_hash, hdr, tbg) = (
+        sim.hash().unwrap(),
+        scene(&sim, true, false),
+        scene(&sim, false, true),
+    );
+    let (hdr_ir_hash, srgb, bgra) = (hdr.ir_hash().unwrap(), F::Rgba8UnormSrgb, F::Bgra8UnormSrgb);
+    for bad in [
+        0.0,
+        -0.0,
+        -0.25,
+        1.0001,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let r = mk_r(&dev, &q, &sum, srgb, 64, 36);
+        assert_eq!(
+            Orp::<Ot, ()>::with_scene_scale(r, Oc::default(), bad, |_| Ok(()))
+                .err()
+                .unwrap()
+                .code,
+            "E-USAGE"
+        );
+    }
+    let (sw, sh, scale, cw, ch) = (160u32, 90u32, 0.5_f32, 80u32, 45u32);
+    let (cx, cy) = (sw / 2, sh / 2);
+    for fmt in [bgra, srgb, F::Bgra8Unorm, F::Rgba8Unorm] {
+        let (mut rr, rt) = (mk_r(&dev, &q, &sum, fmt, sw, sh), mk_t(&dev, fmt, sw, sh));
+        rr.render_to_view(&hdr, &rt.create_view(), sw, sh).unwrap();
+        let ref_px = readback_rgba8(&dev, &q, &rt.texture, sw, sh);
+        for ns in [1.0_f32, 0.9999_f32] {
+            let r = mk_r(&dev, &q, &sum, fmt, sw, sh);
+            let mut p = Orp::<Ot, bool>::with_scene_scale(r, Oc::default(), ns, move |c| {
+                assert_eq!((c.width, c.height), (sw, sh));
+                Ok(())
+            })
+            .unwrap();
+            assert!(p.scene_scale() == ns && run(&mut p, &hdr, false, fmt, sw, sh) == ref_px);
+        }
+        let mut sr = mk_r(&dev, &q, &sum, fmt, cw, ch);
+        let ws = sr.warm_passes(&hdr).unwrap();
+        assert!(
+            ws.target_size == [cw, ch] && !ws.is_noop() && sr.warm_passes(&hdr).unwrap().is_noop()
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cc = calls.clone();
+        #[cfg(feature = "ui")]
+        let mut ui = scrim_platform::UiOverlayRenderer::new();
+        let mut pipe = Orp::<Ot, bool>::with_scene_scale(sr, Oc::default(), scale, move |ctx| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            if !*ctx.payload { return Ok(()); }
+            assert_eq!((ctx.width, ctx.height), (sw, sh));
+            #[cfg(feature = "ui")]
+            {
+                use scrim_ui::{NodeId, QuadKind, TextureRef, UiAssets, UiDisplayList, UiQuad, UiRect};
+                let mut dl = UiDisplayList::with_preallocated_capacity();
+                dl.clear(ctx.width as f32, ctx.height as f32);
+                let q = UiQuad { rect: UiRect::new(cx as f32, cy as f32, 1.0, 1.0), uv: [0.0; 4], fill: [255, 64, 0, 255], border: [0; 4], border_width: 0.0, corner_radius: 0.0, param0: 0.0, param1: 0.0, param2: 0.0, kind: QuadKind::Rect, node: NodeId(0) };
+                dl.push_quad(UiRect::new(0.0, 0.0, ctx.width as f32, ctx.height as f32), TextureRef::None, q)?;
+                let st = ui.render_snapshot_overlay(ctx, &dl, &UiAssets::default(), None)?;
+                assert!(st.drew_pass && (st.raster_width, st.raster_height) == (sw, sh));
+                Ok(())
+            }
+            #[cfg(not(feature = "ui"))]
+            {
+                // Match sRGB-encoded G=64 on *Srgb targets and raw 64/255 on *Unorm targets.
+                let g = if ctx.format.has_srgb_suffix() { 0.05127 } else { 64.0 / 255.0 };
+                let wgsl = format!("@vertex fn vs(@builtin(vertex_index) v: u32)->@builtin(position) vec4<f32>{{return vec4<f32>(f32(i32(v&1u)*4-1),f32(1-i32(v&2u)*2),0.0,1.0);}}@fragment fn fs()->@location(0) vec4<f32>{{return vec4<f32>(1.0,{g},0.0,1.0);}}");
+                let sh = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                let pl = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
+                let tgt = wgpu::ColorTargetState { format: ctx.format, blend: Some(wgpu::BlendState::REPLACE), write_mask: wgpu::ColorWrites::ALL };
+                let p = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None, layout: Some(&pl),
+                    vertex: wgpu::VertexState { module: &sh, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    fragment: Some(wgpu::FragmentState { module: &sh, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(tgt)] }),
+                    primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+                });
+                let mut enc = ctx.device.create_command_encoder(&Default::default());
+                let att = wgpu::RenderPassColorAttachment { view: ctx.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } };
+                { let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(att)], ..Default::default() }); pass.set_scissor_rect(cx, cy, 1, 1); pass.set_pipeline(&p); pass.draw(0..3, 0..1); }
+                ctx.queue.submit([enc.finish()]);
+                Ok(())
+            }
+        }).unwrap();
+        let base_px = run(&mut pipe, &hdr, false, fmt, sw, sh);
+        assert_ne!(base_px, ref_px);
+        let hud_px = run(&mut pipe, &hdr, true, fmt, sw, sh);
+        let [r, g, b, a] = canon(&hud_px[((cy * sw + cx) * 4) as usize..][..4], fmt);
+        assert!(
+            r > 240 && (40..90).contains(&g) && b < 15 && a == 255,
+            "{fmt:?}"
+        );
+        for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+            let o = ((ny * sw + nx) * 4) as usize;
+            assert_eq!(&hud_px[o..o + 4], &base_px[o..o + 4]);
+        }
+        premul(&run(&mut pipe, &tbg, false, fmt, sw, sh), fmt);
+        if fmt == srgb {
+            assert!(
+                run(&mut pipe, &hdr, false, srgb, 145, 83)
+                    .iter()
+                    .any(|&v| v > 0)
+            );
+            let (healthy, cb) = (pipe.last_metrics().unwrap(), calls.load(Ordering::SeqCst));
+            let (odev, _, _) = request_headless_device("overlap-scale-other-device");
+            let mut bd_t = mk_t(&dev, srgb, 160, 90);
+            bd_t.width = 100;
+            for t in [mk_t(&dev, bgra, 160, 90), bd_t, mk_t(&odev, srgb, 160, 90)] {
+                disp(&mut pipe, None, false, t);
+                assert_eq!(
+                    pipe.drain_in_flight(|_, _| {}).unwrap_err().code,
+                    "E-RENDER"
+                );
+            }
+            assert!(calls.load(Ordering::SeqCst) == cb && pipe.last_metrics() == Some(healthy));
+        }
+    }
+    struct Md(Ot, bool);
+    impl OverlappedTarget for Md {
+        fn create_view(&self) -> wgpu::TextureView {
+            let v = self.0.create_view();
+            if self.1 {
+                self.0.texture.destroy();
+            }
+            v
+        }
+        fn format(&self) -> F {
+            self.0.format()
+        }
+        fn width(&self) -> u32 {
+            self.0.width()
+        }
+        fn height(&self) -> u32 {
+            self.0.height()
+        }
+    }
+    let (bd, bq, bs) = request_headless_device("overlap-blit-err-device");
+    let (hits, bcalls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (hcb, bcb) = (hits.clone(), bcalls.clone());
+    bd.on_uncaptured_error(Arc::new(move |_| {
+        hcb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mut bp = Orp::<Md, ()>::with_scene_scale(
+        mk_r(&bd, &bq, &bs, srgb, 80, 45),
+        Oc::default(),
+        0.5,
+        move |_| {
+            bcb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap();
+    disp(&mut bp, Some(&hdr), (), Md(mk_t(&bd, srgb, 160, 90), false));
+    bp.drain_in_flight(|_, _| {}).unwrap();
+    let (bm, bc) = (bp.last_metrics().unwrap(), bcalls.load(Ordering::SeqCst));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    disp(&mut bp, Some(&hdr), (), Md(mk_t(&bd, srgb, 160, 90), true));
+    let mut done = false;
+    let err = bp.drain_in_flight(|_, _| done = true).unwrap_err();
+    let ok = err.code == "E-RENDER"
+        && err.message.contains("scene scale blit")
+        && hits.load(Ordering::SeqCst) >= 1
+        && !done;
+    assert!(ok && bcalls.load(Ordering::SeqCst) == bc && !bp.has_in_flight());
+    assert!(bp.free_slot_count() == OVERLAP_FRAME_SLOTS && bp.last_metrics() == Some(bm));
+    drop(bp);
+    let rr = mk_r(&dev, &q, &sum, srgb, 999, 100);
+    let mut rp = Orp::<Ot, ()>::with_scene_scale(rr, Oc::default(), 0.999, |_| Ok(())).unwrap();
+    disp(&mut rp, Some(&hdr), (), mk_t(&dev, srgb, 1000, 100));
+    rp.drain_gpu(|_, _| {}).unwrap();
+    disp(&mut rp, Some(&hdr), (), mk_t(&dev, srgb, 100, 100));
+    let mut rpx = Vec::new();
+    rp.drain_gpu(|d, _| rpx = readback_rgba8(&dev, &q, &d.texture, 100, 100))
+        .unwrap();
+    let mut rref = mk_r(&dev, &q, &sum, srgb, 100, 100);
+    let rt = mk_t(&dev, srgb, 100, 100);
+    rref.render_to_view(&hdr, &rt.create_view(), 100, 100)
+        .unwrap();
+    assert_eq!(rpx, readback_rgba8(&dev, &q, &rt.texture, 100, 100));
+    assert!(sim.hash().unwrap() == sim_hash && hdr.ir_hash().unwrap() == hdr_ir_hash);
+}
