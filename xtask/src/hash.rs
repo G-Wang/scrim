@@ -10909,7 +10909,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            Some(&0x9eaf_a32f_5ad7_ad0f)
+            // Updated for #263 exact polygon surface snap (`closest_point_on_poly` / `closest_point_on_triangle_3d` + `orient2d_sign`) and binary64 expansion obstacle queries (`push_out_xz` / `blocked_interval_on_segment`).
+            Some(&0x6c8a_2626_9d79_fe02)
         );
         assert_eq!(
             report
@@ -11071,7 +11072,7 @@ mod tests {
             report.cases.get("m8::core_plugin_order_edge_hash"),
             Some(&0xe5f1_4857_5fe8_a820)
         );
-        assert_eq!(report.aggregate_hash, 0x96f7_86be_ddfa_7c62);
+        assert_eq!(report.aggregate_hash, 0xda2f_c9b2_6243_b090);
     }
 
     #[test]

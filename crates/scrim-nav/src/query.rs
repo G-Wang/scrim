@@ -69,150 +69,402 @@ impl ObstacleFootprint {
         }
     }
 
+    #[inline]
+    fn vertical_band_f64(&self, margin: f64) -> Option<(f64, f64)> {
+        if self.min_y > self.max_y {
+            return None;
+        }
+        let y_lo = self.min_y as f64 - margin;
+        let y_hi = self.max_y as f64 + margin;
+        (y_lo <= y_hi).then_some((y_lo, y_hi))
+    }
+
     /// Returns `true` if `y` lies within the obstacle's vertical height band (with margin).
     #[inline]
     pub fn overlaps_y(&self, y: f32, margin: f32) -> bool {
-        y >= self.min_y - margin && y <= self.max_y + margin
+        if !y.is_finite()
+            || !margin.is_finite()
+            || !self.min_y.is_finite()
+            || !self.max_y.is_finite()
+        {
+            return false;
+        }
+        let Some((y_lo, y_hi)) = self.vertical_band_f64(margin as f64) else {
+            return false;
+        };
+        let yf = y as f64;
+        yf >= y_lo && yf <= y_hi
+    }
+
+    #[inline]
+    fn is_finite_footprint(&self) -> bool {
+        self.center.is_finite()
+            && self.half_extents.is_finite()
+            && self.axis_x.is_finite()
+            && self.axis_z.is_finite()
+            && self.min_y.is_finite()
+            && self.max_y.is_finite()
     }
 
     /// Computes exact horizontal penetration of circle `(point, radius)` against this obstacle,
-    /// returning `Some((outward_unit_normal_xz, penetration_depth))` if overlapping.
+    /// returning `Some((outward_unit_normal_xz, penetration_depth))` if strictly overlapping
+    /// (depth is computed cancellation-free as `(R² - d²) / (R + d)` for disk/rounded-corner
+    /// contacts and linear `pen + r` inside a box core, so it only rounds to `0.0` in `f32` when
+    /// the exact depth is below `0.5 * f32::MIN_SUBNORMAL`).
+    ///
+    /// Negative radii are clamped to `0.0` (matching [`Self::blocked_interval_on_segment`]);
+    /// non-finite inputs, negative horizontal half-extents, or inverted `min_y > max_y`
+    /// return `None`.
     pub fn push_out_xz(&self, point: Vec3, radius: f32) -> Option<(Vec3, f32)> {
+        if !point.is_finite() || !radius.is_finite() || !self.is_finite_footprint() {
+            return None;
+        }
         if !self.overlaps_y(point.y, 0.5) {
             return None;
         }
-        let d = Vec3::new(point.x - self.center.x, 0.0, point.z - self.center.z);
+        self.push_out_xz_unchecked_y(point.x, point.z, radius)
+    }
+
+    fn push_out_xz_unchecked_y(&self, x: f32, z: f32, radius: f32) -> Option<(Vec3, f32)> {
+        let r = dmath::max_f64(radius as f64, 0.0);
         match self.kind {
             ObstacleShape::Cylinder => {
-                let sum_r = self.half_extents.x + radius;
-                let dist_sq = d.x * d.x + d.z * d.z;
-                if dist_sq >= sum_r * sum_r {
+                let hr = self.half_extents.x as f64;
+                if hr < 0.0 {
                     return None;
                 }
-                let dist = dist_sq.sqrt();
-                let normal = if dist > 1e-6 {
-                    Vec3::new(d.x / dist, 0.0, d.z / dist)
+                let r_exp = Exp::from_two_sum(hr, r);
+                if r_exp.sign() <= 0 {
+                    return None;
+                }
+                let dx = Exp::from_two_sum(x as f64, -(self.center.x as f64));
+                let dz = Exp::from_two_sum(z as f64, -(self.center.z as f64));
+                let (neg_margin, shift_r) = exp_open_disk_margin(&dx, &dz, &r_exp)?;
+                if let Some((dnx, dnz, shift_d)) = Exp::normalize_pair(&dx, &dz) {
+                    let fx = dnx.approx();
+                    let fz = dnz.approx();
+                    let dist_n = (fx * fx + fz * fz).sqrt();
+                    let dist = scale_by_pow2(dist_n, shift_d);
+                    let normal = if dist > 1e-9 {
+                        Vec3::new((fx / dist_n) as f32, 0.0, (fz / dist_n) as f32)
+                    } else {
+                        Vec3::X
+                    };
+                    let denom = r_exp.approx() + dist;
+                    let depth = if denom > 0.0 {
+                        dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
+                    } else {
+                        0.0
+                    };
+                    Some((normal, depth as f32))
                 } else {
-                    Vec3::X
-                };
-                Some((normal, sum_r - dist))
+                    Some((Vec3::X, r_exp.approx() as f32))
+                }
             }
             ObstacleShape::Box => {
-                let lx = d.x * self.axis_x.x + d.z * self.axis_x.z;
-                let lz = d.x * self.axis_z.x + d.z * self.axis_z.z;
-                let hx = self.half_extents.x;
-                let hz = self.half_extents.z;
-                let cx = dmath::clamp(lx, -hx, hx);
-                let cz = dmath::clamp(lz, -hz, hz);
-                let dx = lx - cx;
-                let dz = lz - cz;
-                let dist_sq = dx * dx + dz * dz;
-                if dist_sq > 1e-12 {
-                    if dist_sq >= radius * radius {
+                let hx = self.half_extents.x as f64;
+                let hz = self.half_extents.z as f64;
+                if hx < 0.0 || hz < 0.0 {
+                    return None;
+                }
+                let ux = self.axis_x.x as f64;
+                let uz = self.axis_x.z as f64;
+                let wx = self.axis_z.x as f64;
+                let wz = self.axis_z.z as f64;
+                let max_axis = dmath::max_f64(
+                    dmath::max_f64(ux.abs(), uz.abs()),
+                    dmath::max_f64(wx.abs(), wz.abs()),
+                );
+                let shift_a = if max_axis == 0.0 {
+                    0
+                } else {
+                    unbiased_exp_f64(max_axis).clamp(-450, 450)
+                };
+                let ux_s = scale_by_pow2(ux, -shift_a);
+                let uz_s = scale_by_pow2(uz, -shift_a);
+                let wx_s = scale_by_pow2(wx, -shift_a);
+                let wz_s = scale_by_pow2(wz, -shift_a);
+                let hx_s = scale_by_pow2(hx, -shift_a);
+                let hz_s = scale_by_pow2(hz, -shift_a);
+                let r_s = scale_by_pow2(r, -shift_a);
+
+                let ox = two_sum(x as f64, -(self.center.x as f64));
+                let oz = two_sum(z as f64, -(self.center.z as f64));
+                let lx = Exp::dot2_pairs(ox, ux_s, oz, uz_s);
+                let lz = Exp::dot2_pairs(ox, wx_s, oz, wz_s);
+
+                let mut lx_over = lx;
+                lx_over.add_scalar(-hx_s);
+                lx_over.compress();
+                let mut lx_under = lx.negated();
+                lx_under.add_scalar(-hx_s);
+                lx_under.compress();
+                let mut lz_over = lz;
+                lz_over.add_scalar(-hz_s);
+                lz_over.compress();
+                let mut lz_under = lz.negated();
+                lz_under.add_scalar(-hz_s);
+                lz_under.compress();
+
+                let dx_out = if lx_over.sign() > 0 {
+                    lx_over
+                } else if lx_under.sign() > 0 {
+                    lx_under.negated()
+                } else {
+                    Exp::zero()
+                };
+                let dz_out = if lz_over.sign() > 0 {
+                    lz_over
+                } else if lz_under.sign() > 0 {
+                    lz_under.negated()
+                } else {
+                    Exp::zero()
+                };
+
+                if !dx_out.is_zero() || !dz_out.is_zero() {
+                    let r_exp = Exp::from_scalar(r_s);
+                    let (neg_margin, shift_r) = exp_open_disk_margin(&dx_out, &dz_out, &r_exp)?;
+                    let (dnx, dnz, shift_d) = Exp::normalize_pair(&dx_out, &dz_out)?;
+                    let fx = dnx.approx();
+                    let fz = dnz.approx();
+                    let dist_n = (fx * fx + fz * fz).sqrt();
+                    let ln_x = fx / dist_n;
+                    let ln_z = fz / dist_n;
+                    let wn = Vec3::new(
+                        (ux * ln_x + wx * ln_z) as f32,
+                        0.0,
+                        (uz * ln_x + wz * ln_z) as f32,
+                    );
+                    let wn = try_normalize_xz(wn).unwrap_or(self.axis_x);
+                    let dist_s = scale_by_pow2(dist_n, shift_d);
+                    let denom = r_s + dist_s;
+                    let depth_s = if denom > 0.0 {
+                        dmath::max_f64(0.0, scale_by_pow2(-neg_margin, 2 * shift_r) / denom)
+                    } else {
+                        0.0
+                    };
+                    Some((wn, scale_by_pow2(depth_s, shift_a) as f32))
+                } else {
+                    // Point center lies inside or on the core box `[-hx, hx] × [-hz, hz]`.
+                    let pen_x = if lx.sign() >= 0 {
+                        lx_over.negated()
+                    } else {
+                        lx_under.negated()
+                    };
+                    let pen_z = if lz.sign() >= 0 {
+                        lz_over.negated()
+                    } else {
+                        lz_under.negated()
+                    };
+                    if r == 0.0 && (pen_x.sign() <= 0 || pen_z.sign() <= 0) {
                         return None;
                     }
-                    let dist = dist_sq.sqrt();
-                    let ln_x = dx / dist;
-                    let ln_z = dz / dist;
-                    let wn = self.axis_x * ln_x + self.axis_z * ln_z;
-                    let wn = try_normalize_xz(wn).unwrap_or(self.axis_x);
-                    Some((wn, radius - dist))
-                } else {
-                    // Point center is strictly inside the box footprint: push out along nearest face.
-                    let pen_x = hx - lx.abs();
-                    let pen_z = hz - lz.abs();
-                    if pen_x <= pen_z {
-                        let sign = if lx >= 0.0 { 1.0 } else { -1.0 };
-                        Some((self.axis_x * sign, pen_x + radius))
+                    let mut pen_diff = pen_x;
+                    pen_diff.sub_exp(&pen_z);
+                    if pen_diff.sign() <= 0 {
+                        let sign = if lx.sign() >= 0 { 1.0 } else { -1.0 };
+                        let depth = scale_by_pow2(pen_x.approx() + r_s, shift_a);
+                        Some((self.axis_x * sign, depth as f32))
                     } else {
-                        let sign = if lz >= 0.0 { 1.0 } else { -1.0 };
-                        Some((self.axis_z * sign, pen_z + radius))
+                        let sign = if lz.sign() >= 0 { 1.0 } else { -1.0 };
+                        let depth = scale_by_pow2(pen_z.approx() + r_s, shift_a);
+                        Some((self.axis_z * sign, depth as f32))
                     }
                 }
             }
         }
     }
 
-    /// Computes the exact parameter interval `(t0, t1) ⊆ [0.0, 1.0]` along horizontal
-    /// segment `p(t) = a + t * (b - a)` where a disk of `radius` centered at `p(t)`
-    /// overlaps this obstacle's footprint (and vertical band).
+    /// Computes the exact parameter interval `(t0, t1) ⊆ [0.0, 1.0]` (`t0 < t1`) along segment
+    /// `p(t) = a + t * (b - a)` where a disk of `radius` centered at `p(t)` strictly
+    /// penetrates this obstacle's inflated footprint (and vertical band).
     ///
-    /// Returns `None` when the segment is completely disjoint from the inflated obstacle.
+    /// Returns `None` when any input is non-finite, horizontal half-extents are negative,
+    /// `min_y > max_y`, or the segment is disjoint from or only grazes the boundary of the
+    /// inflated obstacle (matching [`Self::push_out_xz`]'s open-interior contract; negative
+    /// radii are clamped to `0.0`, sloped Y-band clipping runs in `f64`, horizontal open-interior
+    /// predicates use error-free binary64 expansion arithmetic — exact whenever intermediate
+    /// products stay in normal `f64` range, e.g. per-query dynamic range `<= 2^160` for cylinders
+    /// including post-`clip_y_plane` `f64` endpoints and `<= 2^64` for rotated boxes including
+    /// small `axis_x`/`axis_z` components — and returned `f32` bounds round outward to enclose
+    /// the `f64` crossing with strict `0.0 <= t0 < t1 <= 1.0`).
     pub fn blocked_interval_on_segment(&self, a: Vec3, b: Vec3, radius: f32) -> Option<(f32, f32)> {
-        let y_lo = self.min_y - 0.5;
-        let y_hi = self.max_y + 0.5;
-        let dy = b.y - a.y;
-        let (yt0, yt1) = if dy.abs() <= 1e-12 {
-            if a.y < y_lo || a.y > y_hi {
+        if !a.is_finite() || !b.is_finite() || !radius.is_finite() || !self.is_finite_footprint() {
+            return None;
+        }
+        let (y_lo, y_hi) = self.vertical_band_f64(0.5)?;
+        let ax = a.x as f64;
+        let az = a.z as f64;
+        let bx = b.x as f64;
+        let bz = b.z as f64;
+        let ay = a.y as f64;
+        let by = b.y as f64;
+        let dy = by - ay;
+        let (yt0, sa_x, sa_z, yt1, sb_x, sb_z) = if dy == 0.0 {
+            if ay < y_lo || ay > y_hi {
                 return None;
             }
-            (0.0_f32, 1.0_f32)
+            (0.0_f64, ax, az, 1.0_f64, bx, bz)
         } else {
-            let inv_dy = 1.0 / dy;
-            let t_a = (y_lo - a.y) * inv_dy;
-            let t_b = (y_hi - a.y) * inv_dy;
-            let lo = dmath::max(0.0, dmath::min(t_a, t_b));
-            let hi = dmath::min(1.0, dmath::max(t_a, t_b));
-            if lo > hi {
+            if (ay > y_hi && by > y_hi) || (ay < y_lo && by < y_lo) {
                 return None;
             }
-            (lo, hi)
+            let (mut t0, mut x0, mut z0) = if dy > 0.0 && ay < y_lo {
+                clip_y_plane([ax, az], [bx, bz], y_lo - ay, by - y_lo, dy)
+            } else if dy < 0.0 && ay > y_hi {
+                clip_y_plane([ax, az], [bx, bz], ay - y_hi, y_hi - by, -dy)
+            } else {
+                (0.0_f64, ax, az)
+            };
+            let (mut t1, mut x1, mut z1) = if dy > 0.0 && by > y_hi {
+                clip_y_plane([ax, az], [bx, bz], y_hi - ay, by - y_hi, dy)
+            } else if dy < 0.0 && by < y_lo {
+                clip_y_plane([ax, az], [bx, bz], ay - y_lo, y_lo - by, -dy)
+            } else {
+                (1.0_f64, bx, bz)
+            };
+            let y_enters_open = dmath::min_f64(ay, by) < y_hi && dmath::max_f64(ay, by) > y_lo;
+            if t0 > t1 {
+                if !y_enters_open {
+                    return None;
+                }
+                std::mem::swap(&mut t0, &mut t1);
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut z0, &mut z1);
+            } else if t0 == t1 && !y_enters_open {
+                return None;
+            }
+            (t0, x0, z0, t1, x1, z1)
         };
 
-        let r = dmath::max(radius, 0.0);
-        let dx = b.x - a.x;
-        let dz = b.z - a.z;
-        let len_sq = dx * dx + dz * dz;
-        if len_sq <= 1e-12 {
-            let mid_y = Vec3::new(a.x, self.center.y, a.z);
-            return self.push_out_xz(mid_y, r).map(|_| (yt0, yt1));
+        let r = dmath::max_f64(radius as f64, 0.0);
+        if ax == bx && az == bz {
+            return self
+                .push_out_xz_unchecked_y(a.x, a.z, radius)
+                .map(|_| round_interval_outward_f32(yt0, yt1));
         }
-        let xz_iv = match self.kind {
-            ObstacleShape::Cylinder => segment_circle_interval(
-                a.x,
-                a.z,
-                dx,
-                dz,
-                self.center.x,
-                self.center.z,
-                self.half_extents.x + r,
-            ),
-            ObstacleShape::Box => {
-                // Transform segment into the box's horizontal local frame `(axis_x, axis_z)`.
-                // The Minkowski sum `[-hx, hx]×[-hz, hz] ⊕ Disk(r)` is the exact convex union
-                // of two axis-aligned rectangles and four corner disks of radius `r`, so its
-                // intersection with the segment is a single contiguous interval `[min t0, max t1]`.
-                let ox = a.x - self.center.x;
-                let oz = a.z - self.center.z;
-                let px = ox * self.axis_x.x + oz * self.axis_x.z;
-                let pz = ox * self.axis_z.x + oz * self.axis_z.z;
-                let vx = dx * self.axis_x.x + dz * self.axis_x.z;
-                let vz = dx * self.axis_z.x + dz * self.axis_z.z;
-                let hx = self.half_extents.x;
-                let hz = self.half_extents.z;
 
-                let mut union: Option<(f32, f32)> = None;
-                let mut merge = |iv: Option<(f32, f32)>| {
-                    if let Some((a0, a1)) = iv {
-                        union = Some(match union {
-                            None => (a0, a1),
-                            Some((u0, u1)) => (dmath::min(u0, a0), dmath::max(u1, a1)),
-                        });
-                    }
-                };
-                merge(segment_aabb_2d_interval(px, pz, vx, vz, hx + r, hz));
-                merge(segment_aabb_2d_interval(px, pz, vx, vz, hx, hz + r));
-                if r > 0.0 {
-                    for &(cx, cz) in &[(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)] {
-                        merge(segment_circle_interval(px, pz, vx, vz, cx, cz, r));
-                    }
+        let sub_iv = match self.kind {
+            ObstacleShape::Cylinder => {
+                let hr = self.half_extents.x as f64;
+                if hr < 0.0 {
+                    return None;
                 }
-                union
+                if hr == 0.0 && r == 0.0 {
+                    return None;
+                }
+                let cx = self.center.x as f64;
+                let cz = self.center.z as f64;
+                let seg = Segment2dExp {
+                    px: Exp::from_scalar(sa_x),
+                    pz: Exp::from_scalar(sa_z),
+                    qx: Exp::from_scalar(sb_x),
+                    qz: Exp::from_scalar(sb_z),
+                    vx: Exp::from_two_sum(sb_x, -sa_x),
+                    vz: Exp::from_two_sum(sb_z, -sa_z),
+                };
+                exact_exp_open_disk_interval(&seg, [cx, cz], [hr, r])
+            }
+            ObstacleShape::Box => {
+                // Transform the clipped segment into the box's horizontal local frame
+                // `(axis_x, axis_z)` using exact binary64 expansions so `sa - center` and
+                // rotation dot products never pre-round before open-interior SAT or disk checks.
+                // For `r > 0`, the open Minkowski sum `int([-hx, hx]×[-hz, hz] ⊕ Disk(r))` is
+                // identically the convex union of the two open padded rectangles and the four
+                // open corner disks of radius `r`.
+                let hx = self.half_extents.x as f64;
+                let hz = self.half_extents.z as f64;
+                if hx < 0.0 || hz < 0.0 {
+                    return None;
+                }
+                let cx = self.center.x as f64;
+                let cz = self.center.z as f64;
+                let ux = self.axis_x.x as f64;
+                let uz = self.axis_x.z as f64;
+                let wx = self.axis_z.x as f64;
+                let wz = self.axis_z.z as f64;
+                let max_axis = dmath::max_f64(
+                    dmath::max_f64(ux.abs(), uz.abs()),
+                    dmath::max_f64(wx.abs(), wz.abs()),
+                );
+                let shift_a = if max_axis == 0.0 {
+                    0
+                } else {
+                    unbiased_exp_f64(max_axis).clamp(-450, 450)
+                };
+                let ux_s = scale_by_pow2(ux, -shift_a);
+                let uz_s = scale_by_pow2(uz, -shift_a);
+                let wx_s = scale_by_pow2(wx, -shift_a);
+                let wz_s = scale_by_pow2(wz, -shift_a);
+                let hx_s = scale_by_pow2(hx, -shift_a);
+                let hz_s = scale_by_pow2(hz, -shift_a);
+                let r_s = scale_by_pow2(r, -shift_a);
+
+                let dx_a = two_sum(sa_x, -cx);
+                let dz_a = two_sum(sa_z, -cz);
+                let dx_b = two_sum(sb_x, -cx);
+                let dz_b = two_sum(sb_z, -cz);
+                let dx_v = two_sum(sb_x, -sa_x);
+                let dz_v = two_sum(sb_z, -sa_z);
+
+                let seg = Segment2dExp {
+                    px: Exp::dot2_pairs(dx_a, ux_s, dz_a, uz_s),
+                    pz: Exp::dot2_pairs(dx_a, wx_s, dz_a, wz_s),
+                    qx: Exp::dot2_pairs(dx_b, ux_s, dz_b, uz_s),
+                    qz: Exp::dot2_pairs(dx_b, wx_s, dz_b, wz_s),
+                    vx: Exp::dot2_pairs(dx_v, ux_s, dz_v, uz_s),
+                    vz: Exp::dot2_pairs(dx_v, wx_s, dz_v, wz_s),
+                };
+
+                if r == 0.0 {
+                    exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, 0.0])
+                } else {
+                    let mut union: Option<(f64, f64)> = None;
+                    let mut merge = |iv: Option<(f64, f64)>| {
+                        if let Some((a0, a1)) = iv {
+                            union = Some(match union {
+                                None => (a0, a1),
+                                Some((u0, u1)) => (dmath::min_f64(u0, a0), dmath::max_f64(u1, a1)),
+                            });
+                        }
+                    };
+                    merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [r_s, 0.0]));
+                    merge(exact_exp_open_aabb_interval(&seg, [hx_s, hz_s], [0.0, r_s]));
+                    for &(kx, kz) in &[(-hx_s, -hz_s), (hx_s, -hz_s), (hx_s, hz_s), (-hx_s, hz_s)] {
+                        merge(exact_exp_open_disk_interval(&seg, [kx, kz], [r_s, 0.0]));
+                    }
+                    union
+                }
             }
         }?;
-        let t0 = dmath::max(xz_iv.0, yt0);
-        let t1 = dmath::min(xz_iv.1, yt1);
-        if t0 <= t1 { Some((t0, t1)) } else { None }
+        let span = yt1 - yt0;
+        let mut t0 = if sub_iv.0 == 0.0 {
+            yt0
+        } else if sub_iv.0 == 1.0 {
+            yt1
+        } else {
+            yt0 + sub_iv.0 * span
+        };
+        let mut t1 = if sub_iv.1 == 1.0 {
+            yt1
+        } else if sub_iv.1 == 0.0 {
+            yt0
+        } else {
+            yt0 + sub_iv.1 * span
+        };
+        if span > 0.0 {
+            if sub_iv.0 == 0.0 && sub_iv.1 > 0.0 && t1 <= yt0 {
+                t1 = dmath::min_f64(yt1, yt0.next_up());
+            }
+            if sub_iv.1 == 1.0 && sub_iv.0 < 1.0 && t0 >= yt1 {
+                t0 = dmath::max_f64(yt0, yt1.next_down());
+            }
+        }
+        if t0 <= t1 {
+            Some(round_interval_outward_f32(t0, t1))
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if segment `[left, right]` is completely occluded by this obstacle
@@ -228,71 +480,826 @@ impl ObstacleFootprint {
     }
 }
 
-/// Cancellation-free exact intersection of 2D segment `p + t * v` (`t in [0, 1]`)
-/// with closed disk `(c, r)`.
-fn segment_circle_interval(
-    px: f32,
-    pz: f32,
-    vx: f32,
-    vz: f32,
-    cx: f32,
-    cz: f32,
-    r: f32,
-) -> Option<(f32, f32)> {
-    let vv = vx * vx + vz * vz;
-    if vv <= 1e-12 {
-        let fx = px - cx;
-        let fz = pz - cz;
-        return if fx * fx + fz * fz <= r * r {
+/// Computes a Y-plane crossing parameter `t in [0.0, 1.0]` and its interpolated XZ point
+/// directly from whichever endpoint is closer (`d_p < d_q` from `a`, `d_p > d_q` from `b`,
+/// and commutative midpoint `0.5 * (a + b)` on exact `d_p == d_q` ties), avoiding
+/// `1.0 - (1.0 - s)` double rounding so `(a, b)` and `(b, a)` agree bit-for-bit.
+#[inline]
+fn clip_y_plane(a: [f64; 2], b: [f64; 2], d_p: f64, d_q: f64, dy_abs: f64) -> (f64, f64, f64) {
+    if d_p < d_q {
+        let t = dmath::clamp_f64(d_p / dy_abs, 0.0, 1.0);
+        (t, a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+    } else if d_p > d_q {
+        let s = dmath::clamp_f64(d_q / dy_abs, 0.0, 1.0);
+        (
+            dmath::clamp_f64(1.0 - s, 0.0, 1.0),
+            b[0] + s * (a[0] - b[0]),
+            b[1] + s * (a[1] - b[1]),
+        )
+    } else {
+        (0.5, 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+    }
+}
+
+/// Computes `t in [0.0, 1.0]` from complementary non-negative distances `d_p + d_q == va_abs`
+/// using the smaller side (`< 0.5`, with exact `0.5` on `d_p == d_q` ties) so `t` stays
+/// accurate to `<= 0.5` ULP of `min(t, 1 - t)` and symmetric under `(a, b) <-> (b, a)`.
+#[inline]
+fn t_from_dists(d_p: f64, d_q: f64, va_abs: f64) -> f64 {
+    let t = if d_p < d_q {
+        d_p / va_abs
+    } else if d_p > d_q {
+        1.0 - d_q / va_abs
+    } else {
+        0.5
+    };
+    dmath::clamp_f64(t, 0.0, 1.0)
+}
+
+/// Rounds a non-empty `f64` sub-interval `[t0, t1] ⊆ [0.0, 1.0]` (`t0 <= t1`) outward to
+/// `f32` so `0.0 <= lo <= t0 <= t1 <= hi <= 1.0` and `lo < hi` strictly (if a proven-interior
+/// sub-ULP chord collapsed to `t0 == t1`, widens each endpoint by `<= 1` `f32` ULP within
+/// `[0.0, 1.0]`, up to `2` ULPs total width for strictly interior points).
+#[inline]
+fn round_interval_outward_f32(t0: f64, t1: f64) -> (f32, f32) {
+    let mut lo = t0 as f32;
+    let mut hi = t1 as f32;
+    if lo == 0.0 {
+        lo = 0.0;
+    }
+    if (lo as f64) > t0 {
+        lo = lo.next_down();
+    }
+    if (hi as f64) < t1 {
+        hi = hi.next_up();
+    }
+    if lo == hi {
+        if lo > 0.0 {
+            lo = lo.next_down();
+        }
+        if hi < 1.0 {
+            hi = hi.next_up();
+        }
+    }
+    (lo, hi)
+}
+
+/// Returns the unbiased binary exponent of a positive finite `f64` (including subnormals).
+#[inline]
+fn unbiased_exp_f64(val: f64) -> i32 {
+    let a = val.abs();
+    if a >= f64::MIN_POSITIVE {
+        ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023
+    } else {
+        let lifted = a * ((1_u64 << 54) as f64);
+        ((lifted.to_bits() >> 52) & 0x7ff) as i32 - 1023 - 54
+    }
+}
+
+/// Multiplies `val` by the exact power of two `2^exp` without rounding error in normal range
+/// (zero `powi`, zero `unsafe`, exact across all `i32` exponents in `±512`-step shifts).
+#[inline]
+fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
+    if val == 0.0 || !val.is_finite() || exp == 0 {
+        return val;
+    }
+    const POW2_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+    while exp > 512 {
+        val *= POW2_512;
+        exp -= 512;
+        if !val.is_finite() {
+            return val;
+        }
+    }
+    while exp < -512 {
+        val *= POW2_NEG_512;
+        exp += 512;
+        if val == 0.0 {
+            return val;
+        }
+    }
+    val * f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+/// Knuth error-free `TwoSum`: returns `(s, e)` with exact real sum `s + e == a + b`.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let b_virt = s - a;
+    let a_virt = s - b_virt;
+    let b_err = b - b_virt;
+    let a_err = a - a_virt;
+    (s, a_err + b_err)
+}
+
+/// Dekker exact binary64 split (`2^27 + 1`): returns `(hi, lo)` with `hi + lo == a`.
+#[inline]
+fn split_f64(a: f64) -> (f64, f64) {
+    let c = 134_217_729.0 * a;
+    let big = c - a;
+    let hi = c - big;
+    let lo = a - hi;
+    (hi, lo)
+}
+
+/// Dekker error-free `TwoProd` (zero FMA / `mul_add`): returns `(p, e)` with exact `p + e == a * b`
+/// whenever `p` and all intermediate split/low products stay in normal `f64` range
+/// (`-916 <= exp(a) + exp(b) <= 1021` and `max(exp(a), exp(b)) <= 995`). Wider dynamic ranges
+/// (such as mixing `MAX_NAV_COORD` with `f32::MIN_POSITIVE` / `~2^-124` rotations, `f32::MAX`-scale
+/// Y clipping, or subnormal `f32`) may underflow degree-4 trailing error terms cleanly to `0.0`.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let (a_hi, a_lo) = split_f64(a);
+    let (b_hi, b_lo) = split_f64(b);
+    let err1 = p - a_hi * b_hi;
+    let err2 = err1 - a_lo * b_hi;
+    let err3 = err2 - a_hi * b_lo;
+    (p, a_lo * b_lo - err3)
+}
+
+/// Fixed stack capacity for compressed non-overlapping binary64 expansions.
+/// Because IEEE-754 `f64` spans 2,098 binary exponents and Shewchuk compression guarantees
+/// `>= 52` bits between adjacent components, any compressed finite expansion has `<= 41 < 64` terms.
+const EXP_CAP: usize = 64;
+
+/// Zero-allocation, zero-FMA, zero-`unsafe` exact binary64 floating-point expansion
+/// maintained in non-overlapping increasing-magnitude order via Shewchuk's `grow_expansion`
+/// and `compress`.
+///
+/// Exactness precondition: intermediate `two_prod` terms must stay within normal `f64` range —
+/// airtight sufficient per-query dynamic-range bound after per-vector normalization is `<= 2^160`
+/// for cylinders (including 53-bit post-`clip_y_plane` `f64` endpoints) and `<= 2^64` for rotated
+/// boxes (including small `axis_x`/`axis_z` components). Wider ranges (even normal `f32` inputs in
+/// `[-MAX_NAV_COORD, MAX_NAV_COORD]`, where `100_000 / f32::MIN_POSITIVE ≈ 2^142.6 > 2^64`,
+/// paired with `~2^-124` rotations, `f32::MAX`-scale Y clipping, subnormal `f32`, or mutated
+/// non-unit axes) may underflow trailing degree-4 error terms cleanly to `0.0` without panic
+/// or `NaN`.
+#[derive(Clone, Copy)]
+struct Exp {
+    terms: [f64; EXP_CAP],
+    len: usize,
+}
+
+impl Exp {
+    #[inline]
+    fn zero() -> Self {
+        Self {
+            terms: [0.0; EXP_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn from_scalar(v: f64) -> Self {
+        let mut e = Self::zero();
+        if v != 0.0 {
+            e.terms[0] = v;
+            e.len = 1;
+        }
+        e
+    }
+
+    #[inline]
+    fn from_two_sum(a: f64, b: f64) -> Self {
+        let (s, err) = two_sum(a, b);
+        let mut out = Self::zero();
+        if err != 0.0 {
+            out.terms[out.len] = err;
+            out.len += 1;
+        }
+        if s != 0.0 {
+            out.terms[out.len] = s;
+            out.len += 1;
+        }
+        out
+    }
+
+    #[inline]
+    fn dot2_pairs(dx: (f64, f64), ux: f64, dz: (f64, f64), uz: f64) -> Self {
+        let mut out = Self::zero();
+        out.add_prod(dx.0, ux);
+        out.add_prod(dx.1, ux);
+        out.add_prod(dz.0, uz);
+        out.add_prod(dz.1, uz);
+        out.compress();
+        out
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn sign(&self) -> i8 {
+        if self.len == 0 {
+            0
+        } else if self.terms[self.len - 1] > 0.0 {
+            1
+        } else {
+            -1
+        }
+    }
+
+    #[inline]
+    fn approx(&self) -> f64 {
+        let mut sum = 0.0;
+        for &t in &self.terms[..self.len] {
+            sum += t;
+        }
+        sum
+    }
+
+    #[inline]
+    fn negated(&self) -> Self {
+        let mut out = *self;
+        for t in &mut out.terms[..out.len] {
+            *t = -*t;
+        }
+        out
+    }
+
+    fn add_scalar(&mut self, val: f64) {
+        if val == 0.0 {
+            return;
+        }
+        if self.len == EXP_CAP {
+            self.compress();
+        }
+        let mut q = val;
+        let mut out = 0usize;
+        for idx in 0..self.len {
+            let (s, e) = two_sum(q, self.terms[idx]);
+            q = s;
+            if e != 0.0 {
+                self.terms[out] = e;
+                out += 1;
+            }
+        }
+        if q != 0.0 {
+            debug_assert!(
+                out < EXP_CAP,
+                "compressed binary64 expansion cannot exceed EXP_CAP"
+            );
+            if out < EXP_CAP {
+                self.terms[out] = q;
+                out += 1;
+            }
+        }
+        self.len = out;
+    }
+
+    #[inline]
+    fn add_prod(&mut self, a: f64, b: f64) {
+        if a == 0.0 || b == 0.0 {
+            return;
+        }
+        let (p, e) = two_prod(a, b);
+        self.add_scalar(p);
+        self.add_scalar(e);
+    }
+
+    #[inline]
+    fn sub_exp(&mut self, other: &Self) {
+        for &v in &other.terms[..other.len] {
+            self.add_scalar(-v);
+        }
+    }
+
+    fn add_mul(&mut self, a: &Self, b: &Self, sign: f64) {
+        for &x in &a.terms[..a.len] {
+            for &y in &b.terms[..b.len] {
+                self.add_prod(x, sign * y);
+            }
+        }
+    }
+
+    fn add_sq(&mut self, a: &Self, sign: f64) {
+        for i in 0..a.len {
+            let xi = a.terms[i];
+            self.add_prod(xi, sign * xi);
+            for &xj in &a.terms[(i + 1)..a.len] {
+                self.add_prod(2.0 * xi, sign * xj);
+            }
+        }
+    }
+
+    /// Shewchuk top-down + bottom-up compression preserving the exact real sum while shrinking
+    /// the expansion to strongly non-overlapping form (`<= 41` components in binary64).
+    fn compress(&mut self) {
+        if self.len <= 1 {
+            return;
+        }
+        let mut bottom = self.len - 1;
+        let mut q = self.terms[bottom];
+        for i in (0..self.len - 1).rev() {
+            let (s, e) = two_sum(q, self.terms[i]);
+            if e != 0.0 {
+                self.terms[bottom] = s;
+                bottom -= 1;
+                q = e;
+            } else {
+                q = s;
+            }
+        }
+        self.terms[bottom] = q;
+
+        let mut top = 0usize;
+        q = self.terms[bottom];
+        for i in (bottom + 1)..self.len {
+            let (s, e) = two_sum(self.terms[i], q);
+            if e != 0.0 {
+                self.terms[top] = e;
+                top += 1;
+            }
+            q = s;
+        }
+        if q != 0.0 {
+            self.terms[top] = q;
+            top += 1;
+        }
+        self.len = top;
+    }
+
+    fn scale_pow2(&mut self, shift: i32) {
+        if shift == 0 || self.len == 0 {
+            return;
+        }
+        let mut out = 0usize;
+        for idx in 0..self.len {
+            let v = scale_by_pow2(self.terms[idx], shift);
+            if v != 0.0 {
+                self.terms[out] = v;
+                out += 1;
+            }
+        }
+        self.len = out;
+    }
+
+    fn leading_exp(&self) -> Option<i32> {
+        let a = self.approx().abs();
+        if a == 0.0 || !a.is_finite() {
+            None
+        } else {
+            Some(unbiased_exp_f64(a))
+        }
+    }
+
+    /// Scales a non-zero expansion by exact `2^(-shift)` so its magnitude lies in `[1.0, 2.0)`.
+    fn normalize_one(&self) -> Option<(Self, i32)> {
+        let raw = self.leading_exp()?;
+        let shift = raw.clamp(-900, 900);
+        let mut out = *self;
+        out.scale_pow2(-shift);
+        out.compress();
+        if out.is_zero() {
+            None
+        } else {
+            Some((out, shift))
+        }
+    }
+
+    /// Scales a 2D vector `(a, b)` together by exact `2^(-shift)` so `max(|a|, |b|) ∈ [1.0, 2.0)`.
+    fn normalize_pair(a: &Self, b: &Self) -> Option<(Self, Self, i32)> {
+        let raw = match (a.leading_exp(), b.leading_exp()) {
+            (Some(ea), Some(eb)) => ea.max(eb),
+            (Some(ea), None) => ea,
+            (None, Some(eb)) => eb,
+            (None, None) => return None,
+        };
+        let shift = raw.clamp(-900, 900);
+        let mut an = *a;
+        let mut bn = *b;
+        an.scale_pow2(-shift);
+        bn.scale_pow2(-shift);
+        an.compress();
+        bn.compress();
+        if an.is_zero() && bn.is_zero() {
+            None
+        } else {
+            Some((an, bn, shift))
+        }
+    }
+}
+
+/// 2D segment `[p, q]` with exact expansion endpoints and direction `v = q - p`.
+struct Segment2dExp {
+    px: Exp,
+    pz: Exp,
+    qx: Exp,
+    qz: Exp,
+    vx: Exp,
+    vz: Exp,
+}
+
+/// Exact real-number sign (`-1`, `0`, `+1`) of the 2D determinant
+/// `(q.x - p.x) * (c.z - p.z) - (q.z - p.z) * (c.x - p.x)` (opposite in sign to the `+Y`
+/// cross-product component `mesh::tri_area_xz`) via exact `TwoSum` differences, per-vector
+/// power-of-two normalization, and Dekker `TwoProd` / Shewchuk expansion summation (zero FMA,
+/// zero `unsafe`, bit-exact across platforms).
+///
+/// Precondition: callers pass finite coordinates bounded so `q - p` and `c - p` stay finite
+/// (satisfied for all finite `f32`-derived inputs).
+pub(crate) fn orient2d_sign(p: [f64; 2], q: [f64; 2], c: [f64; 2]) -> i8 {
+    let vx = Exp::from_two_sum(q[0], -p[0]);
+    let vz = Exp::from_two_sum(q[1], -p[1]);
+    let dx = Exp::from_two_sum(c[0], -p[0]);
+    let dz = Exp::from_two_sum(c[1], -p[1]);
+    let Some((vx_n, vz_n, _)) = Exp::normalize_pair(&vx, &vz) else {
+        return 0;
+    };
+    let Some((dx_n, dz_n, _)) = Exp::normalize_pair(&dx, &dz) else {
+        return 0;
+    };
+    let mut cross = Exp::zero();
+    cross.add_mul(&vx_n, &dz_n, 1.0);
+    cross.add_mul(&vz_n, &dx_n, -1.0);
+    cross.sign()
+}
+
+/// Compares exact `dx^2 + dz^2` against `r^2` (requiring `r > 0`).
+/// Returns `Some((neg_margin_scaled, shift_r))` iff `dx^2 + dz^2 < r^2` strictly, where
+/// `(dx^2 + dz^2 - r^2) == neg_margin_scaled * 2^(2 * shift_r)` with `neg_margin_scaled < 0.0`
+/// and zero catastrophic cancellation.
+fn exp_open_disk_margin(dx: &Exp, dz: &Exp, r: &Exp) -> Option<(f64, i32)> {
+    if r.sign() <= 0 {
+        return None;
+    }
+    let (r_n, shift_r) = r.normalize_one()?;
+    let mut r2_n = Exp::zero();
+    r2_n.add_sq(&r_n, 1.0);
+    r2_n.compress();
+    let Some((dx_n, dz_n, shift_d)) = Exp::normalize_pair(dx, dz) else {
+        return Some((-r2_n.approx(), shift_r));
+    };
+    let mut d2_n = Exp::zero();
+    d2_n.add_sq(&dx_n, 1.0);
+    d2_n.add_sq(&dz_n, 1.0);
+    d2_n.compress();
+
+    let delta = 2 * (shift_d - shift_r);
+    if delta >= 3 {
+        return None;
+    }
+    if delta <= -60 {
+        return Some((-r2_n.approx(), shift_r));
+    }
+    let mut diff = d2_n;
+    diff.scale_pow2(delta);
+    diff.sub_exp(&r2_n);
+    diff.compress();
+    if diff.sign() >= 0 {
+        None
+    } else {
+        Some((diff.approx(), shift_r))
+    }
+}
+
+/// Solves the unique positive root `u in (0, 1]` of `u^2 + 2*B*u + C = 0` (`C < 0`)
+/// cancellation-free via Vieta without overflowing `B^2` at extreme aspect ratios.
+#[inline]
+fn solve_single_interior_disk_root(b_over_vv: f64, c_over_vv: f64) -> f64 {
+    if !b_over_vv.is_finite() || !c_over_vv.is_finite() || c_over_vv >= 0.0 {
+        return 0.0;
+    }
+    let b_abs = b_over_vv.abs();
+    let root = if b_abs > 1.0 {
+        let ratio = (-c_over_vv / b_abs) / b_abs;
+        b_abs * (1.0 + ratio).sqrt()
+    } else {
+        (b_over_vv * b_over_vv - c_over_vv).sqrt()
+    };
+    let u = if b_over_vv <= 0.0 {
+        -b_over_vv + root
+    } else {
+        -c_over_vv / (b_over_vv + root)
+    };
+    if u.is_finite() {
+        dmath::clamp_f64(u, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Exact expansion-backed 2D intersection of segment `[p, q]` (`t in [0, 1]`) with the
+/// strict **open disk** `||x - center|| < r_terms[0] + r_terms[1]`.
+///
+/// Immune to `p - center` cancellation, `hr + r` radius absorption, `cross = fx*vz - fz*vx`
+/// rounding, and `proj >= vv` `(a, b) <-> (b, a)` asymmetry.
+fn exact_exp_open_disk_interval(
+    seg: &Segment2dExp,
+    center: [f64; 2],
+    r_terms: [f64; 2],
+) -> Option<(f64, f64)> {
+    let r_exp = Exp::from_two_sum(r_terms[0], r_terms[1]);
+    if r_exp.sign() <= 0 {
+        return None;
+    }
+    let mut fx = seg.px;
+    fx.add_scalar(-center[0]);
+    fx.compress();
+    let mut fz = seg.pz;
+    fz.add_scalar(-center[1]);
+    fz.compress();
+    let mut ex = seg.qx;
+    ex.add_scalar(-center[0]);
+    ex.compress();
+    let mut ez = seg.qz;
+    ez.add_scalar(-center[1]);
+    ez.compress();
+
+    let start_margin = exp_open_disk_margin(&fx, &fz, &r_exp);
+    let end_margin = exp_open_disk_margin(&ex, &ez, &r_exp);
+    if start_margin.is_some() && end_margin.is_some() {
+        // Disk convexity: both endpoints strictly inside implies all of `[0, 1]` is inside.
+        return Some((0.0, 1.0));
+    }
+    let Some((vx_n, vz_n, shift_v)) = Exp::normalize_pair(&seg.vx, &seg.vz) else {
+        return if start_margin.is_some() {
             Some((0.0, 1.0))
         } else {
             None
         };
+    };
+    let mut vv_n = Exp::zero();
+    vv_n.add_sq(&vx_n, 1.0);
+    vv_n.add_sq(&vz_n, 1.0);
+    vv_n.compress();
+    let vv_val = vv_n.approx();
+
+    // Single-endpoint interior: solve the unique root in `(0, 1]` cancellation-free via Vieta.
+    if let Some((neg_margin, shift_r)) = start_margin {
+        let c_over_vv = scale_by_pow2(neg_margin / vv_val, 2 * (shift_r - shift_v));
+        let b_over_vv = if let Some((fx_n, fz_n, shift_f)) = Exp::normalize_pair(&fx, &fz) {
+            let mut b_half = Exp::zero();
+            b_half.add_mul(&fx_n, &vx_n, 1.0);
+            b_half.add_mul(&fz_n, &vz_n, 1.0);
+            scale_by_pow2(b_half.approx() / vv_val, shift_f - shift_v)
+        } else {
+            0.0
+        };
+        let t1 = solve_single_interior_disk_root(b_over_vv, c_over_vv);
+        return Some((0.0, t1));
     }
-    let fx = px - cx;
-    let fz = pz - cz;
-    let t_mid = -(fx * vx + fz * vz) / vv;
-    let mx = fx + t_mid * vx;
-    let mz = fz + t_mid * vz;
-    let d2 = mx * mx + mz * mz;
-    let r2 = r * r;
-    if d2 > r2 {
+    if let Some((neg_margin, shift_r)) = end_margin {
+        let c_over_vv = scale_by_pow2(neg_margin / vv_val, 2 * (shift_r - shift_v));
+        let e_over_vv = if let Some((ex_n, ez_n, shift_e)) = Exp::normalize_pair(&ex, &ez) {
+            let mut e_half = Exp::zero();
+            e_half.add_mul(&ex_n, &vx_n, -1.0);
+            e_half.add_mul(&ez_n, &vz_n, -1.0);
+            scale_by_pow2(e_half.approx() / vv_val, shift_e - shift_v)
+        } else {
+            0.0
+        };
+        let s = solve_single_interior_disk_root(e_over_vv, c_over_vv);
+        return Some((dmath::max_f64(0.0, 1.0 - s), 1.0));
+    }
+
+    // Both endpoints are outside or on the rim: strict open-disk penetration occurs iff
+    // both symmetric endpoint projections `proj_p = (c - p)·(q - p)` and `proj_q = (q - c)·(q - p)`
+    // are strictly positive AND exact `cross^2 < r^2 * vv`.
+    let (fx_n, fz_n, shift_f) = Exp::normalize_pair(&fx, &fz)?;
+    let (ex_n, ez_n, shift_e) = Exp::normalize_pair(&ex, &ez)?;
+
+    let mut proj_p = Exp::zero();
+    proj_p.add_mul(&fx_n, &vx_n, -1.0);
+    proj_p.add_mul(&fz_n, &vz_n, -1.0);
+    if proj_p.sign() <= 0 {
         return None;
     }
-    let half_dt = (dmath::max(0.0, r2 - d2) / vv).sqrt();
-    let t0 = dmath::max(0.0, t_mid - half_dt);
-    let t1 = dmath::min(1.0, t_mid + half_dt);
-    if t0 <= t1 { Some((t0, t1)) } else { None }
+    let mut proj_q = Exp::zero();
+    proj_q.add_mul(&ex_n, &vx_n, 1.0);
+    proj_q.add_mul(&ez_n, &vz_n, 1.0);
+    if proj_q.sign() <= 0 {
+        return None;
+    }
+
+    let (r_n, shift_r) = r_exp.normalize_one()?;
+    let mut r2_n = Exp::zero();
+    r2_n.add_sq(&r_n, 1.0);
+    r2_n.compress();
+    let mut r2_vv = Exp::zero();
+    r2_vv.add_mul(&r2_n, &vv_n, 1.0);
+    r2_vv.compress();
+
+    let mut cross_n = Exp::zero();
+    cross_n.add_mul(&fz_n, &vx_n, 1.0);
+    cross_n.add_mul(&fx_n, &vz_n, -1.0);
+    cross_n.compress();
+
+    let diff_val = if let Some((cn, shift_c)) = cross_n.normalize_one() {
+        let delta = 2 * (shift_f + shift_c - shift_r);
+        if delta >= 6 {
+            return None;
+        }
+        if delta <= -60 {
+            r2_vv.approx()
+        } else {
+            let mut c2 = Exp::zero();
+            c2.add_sq(&cn, 1.0);
+            c2.compress();
+            c2.scale_pow2(delta);
+            let mut diff = r2_vv;
+            diff.sub_exp(&c2);
+            diff.compress();
+            if diff.sign() <= 0 {
+                return None;
+            }
+            diff.approx()
+        }
+    } else {
+        r2_vv.approx()
+    };
+
+    let half_dt = dmath::clamp_f64(
+        scale_by_pow2(diff_val.sqrt() / vv_val, shift_r - shift_v),
+        0.0,
+        1.0,
+    );
+    let t_p = dmath::clamp_f64(
+        scale_by_pow2(proj_p.approx() / vv_val, shift_f - shift_v),
+        0.0,
+        1.0,
+    );
+    let t_q = dmath::clamp_f64(
+        scale_by_pow2(proj_q.approx() / vv_val, shift_e - shift_v),
+        0.0,
+        1.0,
+    );
+    let (t0, t1) = if t_p < t_q {
+        (
+            dmath::max_f64(0.0, t_p - half_dt),
+            dmath::min_f64(1.0, t_p + half_dt),
+        )
+    } else if t_p > t_q {
+        (
+            dmath::max_f64(0.0, 1.0 - (t_q + half_dt)),
+            dmath::min_f64(1.0, 1.0 - dmath::max_f64(0.0, t_q - half_dt)),
+        )
+    } else {
+        (
+            dmath::max_f64(0.0, 0.5 - half_dt),
+            dmath::min_f64(1.0, 0.5 + half_dt),
+        )
+    };
+    if t0 <= t1 {
+        Some((t0, t1))
+    } else {
+        let mid = dmath::clamp_f64(0.5 * (t0 + t1), 0.0, 1.0);
+        Some((mid, mid))
+    }
 }
 
-/// Exact 2D slab intersection of segment `p + t * v` (`t in [0, 1]`) with `[-hx, hx] × [-hz, hz]`.
-fn segment_aabb_2d_interval(
-    px: f32,
-    pz: f32,
-    vx: f32,
-    vz: f32,
-    hx: f32,
-    hz: f32,
-) -> Option<(f32, f32)> {
-    let mut t0 = 0.0_f32;
-    let mut t1 = 1.0_f32;
-    for &(p, v, h) in &[(px, vx, hx), (pz, vz, hz)] {
-        if v.abs() <= 1e-12 {
-            if p < -h || p > h {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / v;
-            let a = (-h - p) * inv;
-            let b = (h - p) * inv;
-            t0 = dmath::max(t0, dmath::min(a, b));
-            t1 = dmath::min(t1, dmath::max(a, b));
-            if t0 > t1 {
-                return None;
-            }
+/// Exact per-axis slab interval `[lo, hi]` using non-cancelling exact endpoint differences.
+#[inline]
+fn exact_slab_axis_interval(
+    p_over: &Exp,
+    p_under: &Exp,
+    q_over: &Exp,
+    q_under: &Exp,
+    v: &Exp,
+) -> (f64, f64) {
+    let v_sign = v.sign();
+    if v_sign == 0 {
+        return (0.0, 1.0);
+    }
+    let v_abs = v.approx().abs();
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    if v_sign > 0 {
+        if p_under.sign() > 0 {
+            lo = t_from_dists(p_under.approx(), -q_under.approx(), v_abs);
+        }
+        if q_over.sign() > 0 {
+            hi = t_from_dists(-p_over.approx(), q_over.approx(), v_abs);
+        }
+    } else {
+        if p_over.sign() > 0 {
+            lo = t_from_dists(p_over.approx(), -q_over.approx(), v_abs);
+        }
+        if q_under.sign() > 0 {
+            hi = t_from_dists(-p_under.approx(), q_under.approx(), v_abs);
         }
     }
-    Some((t0, t1))
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    (lo, hi)
+}
+
+/// Exact expansion-backed 2D intersection of segment `[p, q]` (`t in [0, 1]`) with the
+/// strict **open rectangle** `(-(half[0] + pad[0]), half[0] + pad[0]) ×
+/// (-(half[1] + pad[1]), half[1] + pad[1])`.
+///
+/// Decides strict open-interior intersection via exact error-free SAT (immune to `sa - center`
+/// pre-rounding, rotation dot-product rounding, `half + pad` absorption, and `p × q` rounding),
+/// then returns the enclosing `[t0, t1]` via exact complementary-distance slab bounds (with
+/// guaranteed midpoint fallback when proven-interior cross-axis bounds differ by `<= 1` ULP).
+fn exact_exp_open_aabb_interval(
+    seg: &Segment2dExp,
+    half: [f64; 2],
+    pad: [f64; 2],
+) -> Option<(f64, f64)> {
+    let ex_h = Exp::from_two_sum(half[0], pad[0]);
+    let ez_h = Exp::from_two_sum(half[1], pad[1]);
+    if ex_h.sign() <= 0 || ez_h.sign() <= 0 {
+        return None;
+    }
+
+    let mut px_over = seg.px;
+    px_over.sub_exp(&ex_h);
+    px_over.compress();
+    let mut qx_over = seg.qx;
+    qx_over.sub_exp(&ex_h);
+    qx_over.compress();
+    if px_over.sign() >= 0 && qx_over.sign() >= 0 {
+        return None;
+    }
+
+    let mut px_under = seg.px.negated();
+    px_under.sub_exp(&ex_h);
+    px_under.compress();
+    let mut qx_under = seg.qx.negated();
+    qx_under.sub_exp(&ex_h);
+    qx_under.compress();
+    if px_under.sign() >= 0 && qx_under.sign() >= 0 {
+        return None;
+    }
+
+    let mut pz_over = seg.pz;
+    pz_over.sub_exp(&ez_h);
+    pz_over.compress();
+    let mut qz_over = seg.qz;
+    qz_over.sub_exp(&ez_h);
+    qz_over.compress();
+    if pz_over.sign() >= 0 && qz_over.sign() >= 0 {
+        return None;
+    }
+
+    let mut pz_under = seg.pz.negated();
+    pz_under.sub_exp(&ez_h);
+    pz_under.compress();
+    let mut qz_under = seg.qz.negated();
+    qz_under.sub_exp(&ez_h);
+    qz_under.compress();
+    if pz_under.sign() >= 0 && qz_under.sign() >= 0 {
+        return None;
+    }
+
+    let p_in =
+        px_over.sign() < 0 && px_under.sign() < 0 && pz_over.sign() < 0 && pz_under.sign() < 0;
+    let q_in =
+        qx_over.sign() < 0 && qx_under.sign() < 0 && qz_over.sign() < 0 && qz_under.sign() < 0;
+    let open_hit = if p_in || q_in {
+        true
+    } else if let Some((vx_n, vz_n, _)) = Exp::normalize_pair(&seg.vx, &seg.vz) {
+        // Test the 4 open-box corners `(±ex_h, ±ez_h)` against directed line `p -> q`.
+        // Note: `(+ex_h) - px = -px_over` and `(-ex_h) - px = px_under`.
+        let cx_pos = px_over.negated();
+        let cz_pos = pz_over.negated();
+        let mut has_pos = false;
+        let mut has_neg = false;
+        for (cx_rel, cz_rel) in [
+            (&px_under, &pz_under),
+            (&cx_pos, &pz_under),
+            (&cx_pos, &cz_pos),
+            (&px_under, &cz_pos),
+        ] {
+            if let Some((dx_n, dz_n, _)) = Exp::normalize_pair(cx_rel, cz_rel) {
+                let mut orient = Exp::zero();
+                orient.add_mul(&vx_n, &dz_n, 1.0);
+                orient.add_mul(&vz_n, &dx_n, -1.0);
+                let s = orient.sign();
+                if s > 0 {
+                    has_pos = true;
+                } else if s < 0 {
+                    has_neg = true;
+                }
+                if has_pos && has_neg {
+                    break;
+                }
+            }
+        }
+        has_pos && has_neg
+    } else {
+        false
+    };
+    if !open_hit {
+        return None;
+    }
+
+    let (x0, x1) = exact_slab_axis_interval(&px_over, &px_under, &qx_over, &qx_under, &seg.vx);
+    let (z0, z1) = exact_slab_axis_interval(&pz_over, &pz_under, &qz_over, &qz_under, &seg.vz);
+    let t0 = dmath::max_f64(x0, z0);
+    let t1 = dmath::min_f64(x1, z1);
+    if t0 <= t1 {
+        Some((t0, t1))
+    } else {
+        let mid = dmath::clamp_f64(0.5 * (t0 + t1), 0.0, 1.0);
+        Some((mid, mid))
+    }
 }
 
 /// Sweeps the exact union of blocked parameter intervals across ALL path-blocking obstacles
@@ -1449,5 +2456,396 @@ pub fn clamp_xz_length(v: Vec3, max_len: f32) -> Vec3 {
         Vec3::new(sx * f, 0.0, sz * f)
     } else {
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EXP_CAP, Exp, Segment2dExp, exact_exp_open_aabb_interval, exact_exp_open_disk_interval,
+        orient2d_sign, round_interval_outward_f32, scale_by_pow2,
+    };
+
+    fn seg_from_f64(p: [f64; 2], q: [f64; 2]) -> Segment2dExp {
+        Segment2dExp {
+            px: Exp::from_scalar(p[0]),
+            pz: Exp::from_scalar(p[1]),
+            qx: Exp::from_scalar(q[0]),
+            qz: Exp::from_scalar(q[1]),
+            vx: Exp::from_two_sum(q[0], -p[0]),
+            vz: Exp::from_two_sum(q[1], -p[1]),
+        }
+    }
+
+    #[test]
+    fn round_interval_outward_f32_encloses_and_strictly_orders_edge_cases() {
+        for (t0, t1) in [
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (0.0, -0.0),
+            (1.0, 1.0),
+            (0.5, 0.5),
+            (0.0, 1e-46),
+            (1e-46, 1e-46),
+            (1.0 - 1e-46, 1.0 - 1e-46),
+            (1.0 - f64::EPSILON, 1.0),
+            (0.5 - 1e-17, 0.5 + 1e-17),
+        ] {
+            let (lo, hi) = round_interval_outward_f32(t0, t1);
+            assert!(
+                0.0 <= lo
+                    && lo < hi
+                    && hi <= 1.0
+                    && (lo as f64) <= t0
+                    && (hi as f64) >= t1
+                    && !lo.is_sign_negative()
+                    && !hi.is_sign_negative(),
+                "failed for ({t0}, {t1}) -> ({lo}, {hi})"
+            );
+        }
+        assert_eq!(
+            round_interval_outward_f32(0.0, 0.0),
+            (0.0, 0.0_f32.next_up())
+        );
+        let neg_zero = round_interval_outward_f32(-0.0, -0.0);
+        assert_eq!(neg_zero.0.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(neg_zero.1.to_bits(), 0.0_f32.next_up().to_bits());
+        let mixed_zero = round_interval_outward_f32(0.0, -0.0);
+        assert_eq!(mixed_zero.0.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(mixed_zero.1.to_bits(), 0.0_f32.next_up().to_bits());
+        assert_eq!(
+            round_interval_outward_f32(1.0, 1.0),
+            (1.0_f32.next_down(), 1.0)
+        );
+        assert_eq!(
+            round_interval_outward_f32(0.5, 0.5),
+            (0.5_f32.next_down(), 0.5_f32.next_up())
+        );
+        assert_eq!(
+            round_interval_outward_f32(0.0, 1e-46),
+            (0.0, 0.0_f32.next_up())
+        );
+    }
+
+    #[test]
+    fn exp_compress_and_exact_predicates_eliminate_cancellation_and_asymmetry() {
+        // Stress `Exp::add_scalar` + `Exp::compress` with 200 wide-range canceling terms.
+        let mut wide = Exp::zero();
+        for k in 0..100 {
+            let e = -800 + k * 16;
+            let v = scale_by_pow2(1.0, e);
+            wide.add_scalar(v);
+        }
+        wide.add_scalar(scale_by_pow2(1.0, -900));
+        for k in 0..100 {
+            let e = -800 + k * 16;
+            let v = scale_by_pow2(1.0, e);
+            wide.add_scalar(-v);
+        }
+        wide.compress();
+        const {
+            assert!(41 < EXP_CAP);
+        }
+        assert!(wide.len <= 41);
+        assert_eq!(wide.sign(), 1);
+        assert_eq!(wide.approx(), scale_by_pow2(1.0, -900));
+
+        // Exact `orient2d_sign` on Pass 10 P2-2 flat-polygon half-plane counterexample.
+        let p_m38 = scale_by_pow2(1.0, -38);
+        assert_eq!(
+            orient2d_sign([65_536.0, 65_536.0], [0.0, p_m38], [32_768.0, 32_768.0]),
+            1
+        );
+
+        // Pass 8 P1 #1: cross-axis corner grazing near `t ≈ 3 / 90_112` (both `va > 0` and `va < 0`).
+        let eps = 4.0_f64 - (4.0_f64 - 1e-12_f64);
+        let t_x = (3.0 - eps) / (90_112.0 - eps);
+        let t_z = 3.0 / 90_112.0;
+        for (p, q) in [
+            ([4.0 - 1e-12, -2.0], [-90_108.0, 90_110.0]),
+            ([-4.0 + 1e-12, 2.0], [90_108.0, -90_110.0]),
+        ] {
+            let seg = seg_from_f64(p, q);
+            let (lo, hi) = exact_exp_open_aabb_interval(&seg, [1.0, 1.0], [0.0, 0.0])
+                .expect("strict corner crossing near t ~ 3/90112 must not return None");
+            assert!(
+                lo <= hi && (lo - t_x).abs() <= 1e-19 && (hi - t_z).abs() <= 1e-19,
+                "expected [{t_x}, {t_z}], got [{lo}, {hi}]"
+            );
+        }
+
+        // Pass 8 P1 #1 (2): single-axis `pa_under && qa_in` precision without `1.0 - ...` cancellation.
+        let p_near = (-1000.0_f64).next_down();
+        let seg_near = seg_from_f64([p_near, 0.0], [1000.0, 0.0]);
+        let (lo, hi) = exact_exp_open_aabb_interval(&seg_near, [1000.0, 1.0], [0.0, 0.0])
+            .expect("entry just below -1000 must intersect");
+        let expected_lo = (-1000.0_f64 - p_near) / (1000.0_f64 - p_near);
+        assert!(
+            lo > 0.0 && hi == 1.0 && (lo - expected_lo).abs() <= 1e-30,
+            "expected lo={expected_lo:e}, got ({lo:e}, {hi})"
+        );
+
+        // Pass 8 P2 #1: RHS small-term absorption in open-AABB SAT.
+        assert!(
+            exact_exp_open_aabb_interval(
+                &seg_from_f64([-1e17, 2.0], [1e17, 0.0]),
+                [1.0, 1.0],
+                [0.0, 0.0]
+            )
+            .is_some()
+        );
+        assert!(
+            exact_exp_open_aabb_interval(
+                &seg_from_f64([-100_000.0, 2.0], [100_000.0, 0.0]),
+                [1e-11, 1.0],
+                [0.0, 0.0]
+            )
+            .is_some()
+        );
+
+        // Pass 9 P0 #1: exact open-AABB SAT eliminates LHS `p × q` rounding false negatives & positives.
+        let p52 = (1_u64 << 52) as f64;
+        let m3p51 = -3.0 * ((1_u64 << 51) as f64);
+        assert!(
+            exact_exp_open_aabb_interval(
+                &seg_from_f64([p52, p52 + 1.0], [m3p51, m3p51 + 1.0]),
+                [0.5625, 0.5625],
+                [0.0, 0.0],
+            )
+            .is_some()
+        );
+        let p_m36 = 1.0 / ((1_u64 << 36) as f64);
+        let p_m37 = 1.0 / ((1_u64 << 37) as f64);
+        let h_m40 = 9.0 / ((1_u64 << 40) as f64);
+        assert!(
+            exact_exp_open_aabb_interval(
+                &seg_from_f64([65_536.0, 65_536.0 + p_m36], [-81_920.0, -81_920.0 + p_m36]),
+                [p_m37, p_m37],
+                [0.0, 0.0],
+            )
+            .is_none()
+        );
+        assert!(
+            exact_exp_open_aabb_interval(
+                &seg_from_f64([65_536.0, 65_536.0 + p_m36], [-98_304.0, -98_304.0 + p_m36]),
+                [h_m40, h_m40],
+                [0.0, 0.0],
+            )
+            .is_some()
+        );
+
+        // Pass 10 P0-2 & P0-3: exact open-disk crossing with sub-ULP `p - c` offset and
+        // symmetric `proj_p`/`proj_q` endpoints plus extreme `2^127` vs `2^-149` dynamic range.
+        let p_m39 = scale_by_pow2(1.0, -39);
+        let p_m40 = scale_by_pow2(1.0, -40);
+        let seg_diag = seg_from_f64([65_536.0, 65_536.0], [-65_536.0, -65_536.0]);
+        assert!(
+            exact_exp_open_disk_interval(&seg_diag, [0.0, 3.0 * p_m38], [9.0 * p_m40, 0.0])
+                .is_some()
+        );
+        assert!(exact_exp_open_disk_interval(&seg_diag, [0.0, p_m38], [p_m39, 0.0]).is_none());
+
+        let seg_fwd = seg_from_f64([65_536.0, 65_536.0], [0.0, 0.0]);
+        let seg_rev = seg_from_f64([0.0, 0.0], [65_536.0, 65_536.0]);
+        let iv_fwd = exact_exp_open_disk_interval(&seg_fwd, [0.0, p_m38], [p_m38, 0.0])
+            .expect("P0-3 forward crossing must block");
+        let iv_rev = exact_exp_open_disk_interval(&seg_rev, [0.0, p_m38], [p_m38, 0.0])
+            .expect("P0-3 reverse crossing must block");
+        assert!((iv_fwd.0 - (1.0 - iv_rev.1)).abs() <= 1e-16 && iv_fwd.1 == 1.0 && iv_rev.0 == 0.0);
+
+        // Extreme `2^127` vs `f32::MIN_SUBNORMAL` (`2^-149`) disk crossing (independent scaling).
+        let big_x = scale_by_pow2(1.0, 127);
+        let tiny = scale_by_pow2(1.0, -149);
+        let seg_tiny = seg_from_f64([big_x, tiny], [big_x, -tiny]);
+        assert_eq!(
+            exact_exp_open_disk_interval(&seg_tiny, [big_x, 0.0], [tiny, 0.0]),
+            Some((0.0, 1.0))
+        );
+
+        // `scale_by_pow2` boundary exponents across all `i32` (Pass 11 P2 #1).
+        for exp in 1021..=1023 {
+            assert_eq!(
+                scale_by_pow2(1.0, exp),
+                f64::from_bits(((1023 + exp) as u64) << 52)
+            );
+        }
+        assert_eq!(
+            scale_by_pow2(scale_by_pow2(1.0, -100), 1021),
+            scale_by_pow2(1.0, 921)
+        );
+        assert_eq!(
+            scale_by_pow2(scale_by_pow2(1.0, 100), -1075),
+            scale_by_pow2(1.0, -975)
+        );
+        assert!(scale_by_pow2(1.0, i32::MAX).is_infinite());
+        assert_eq!(scale_by_pow2(1.0, i32::MIN), 0.0);
+
+        // Pass 11 P1 #1 extreme subnormal-plus-huge mixes: panic-free, NaN-free, symmetric.
+        use super::{ObstacleFootprint, ObstacleShape};
+        use scrim_math::glam::{Quat, Vec3};
+        let p127 = f32::from_bits(0x7F00_0000);
+        let p125 = f32::from_bits(0x7E00_0000);
+        let ce1_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(-f32::from_bits(2), 0.0, -p127),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(p127, 1.0, p127),
+            true,
+        );
+        let ce1_b = Vec3::new(p125, 0.0, -f32::from_bits(1));
+        assert!(
+            ce1_cyl
+                .blocked_interval_on_segment(Vec3::ZERO, ce1_b, 0.0)
+                .is_none()
+        );
+        assert!(
+            ce1_cyl
+                .blocked_interval_on_segment(ce1_b, Vec3::ZERO, 0.0)
+                .is_none()
+        );
+
+        let ce2_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, -p127),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(p127, 1.0, p127),
+            true,
+        );
+        let ce2_a = Vec3::new(-p127, 0.0, f32::from_bits(1));
+        let ce2_b = Vec3::new(p127, 0.0, 0.0);
+        assert!(
+            ce2_cyl
+                .blocked_interval_on_segment(ce2_a, ce2_b, f32::from_bits(1))
+                .is_some()
+        );
+        assert!(
+            ce2_cyl
+                .blocked_interval_on_segment(ce2_b, ce2_a, f32::from_bits(1))
+                .is_some()
+        );
+
+        let ce3_box = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::from_xyzw(0.0, f32::from_bits(1), 0.0, 1.0),
+            ObstacleShape::Box,
+            Vec3::new(0.0, 1.0, 0.0),
+            true,
+        );
+        let ce3_a = Vec3::new(f32::from_bits(1), 0.0, 65_536.0);
+        let ce3_b = Vec3::new(65_536.0, 0.0, f32::from_bits(1));
+        assert!(
+            ce3_box
+                .blocked_interval_on_segment(ce3_a, ce3_b, 46_340.0)
+                .is_none()
+        );
+        assert!(
+            ce3_box
+                .blocked_interval_on_segment(ce3_b, ce3_a, 46_340.0)
+                .is_none()
+        );
+
+        // Pass 12 P1 #1 rotated-box normal-f32 dynamic-range (> 2^110) case: symmetric Some enclosing 0.5.
+        let p12_rot = Quat::from_xyzw(0.0, -f32::from_bits(0x0100_0001), 0.0, 1.0);
+        let p12_box = ObstacleFootprint::from_pose(
+            Vec3::new(f32::MIN_POSITIVE, 0.0, 32_868.0),
+            p12_rot,
+            ObstacleShape::Box,
+            Vec3::new(100.0, 1.0, 100.0),
+            true,
+        );
+        let p12_sa = Vec3::new(65_536.0, 0.0, f32::MIN_POSITIVE);
+        let p12_sb = Vec3::new(-65_536.0, 0.0, 65_536.0);
+        let p12_fwd = p12_box
+            .blocked_interval_on_segment(p12_sa, p12_sb, 50.0)
+            .expect("Pass 12 rotated box (fwd) must block");
+        let p12_rev = p12_box
+            .blocked_interval_on_segment(p12_sb, p12_sa, 50.0)
+            .expect("Pass 12 rotated box (rev) must block");
+        assert!(
+            0.0 <= p12_fwd.0
+                && p12_fwd.0 < p12_fwd.1
+                && p12_fwd.1 <= 1.0
+                && p12_fwd.0 <= 0.5
+                && p12_fwd.1 >= 0.5
+        );
+        assert!(
+            0.0 <= p12_rev.0
+                && p12_rev.0 < p12_rev.1
+                && p12_rev.1 <= 1.0
+                && p12_rev.0 <= 0.5
+                && p12_rev.1 >= 0.5
+        );
+
+        // Pass 13 P2 #1 & P1 #1: `two_prod` exactness at `exp(a) + exp(b) == 1021`, plus panic-free,
+        // NaN-free behavior on the `D = 2^220` cylinder and `D = 2^110` rotated box.
+        let tp_a = scale_by_pow2(2.0 - scale_by_pow2(1.0, -27), 511);
+        let tp_b = scale_by_pow2(2.0 - scale_by_pow2(1.0, -27), 510);
+        let (tp_p, tp_e) = super::two_prod(tp_a, tp_b);
+        assert_eq!(tp_p, scale_by_pow2(1.0, 1023) - scale_by_pow2(1.0, 996));
+        assert_eq!(tp_e, scale_by_pow2(1.0, 967));
+
+        let mut p13_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(
+                scale_by_pow2(1.0, 118) as f32,
+                0.0,
+                scale_by_pow2(1.0, 117) as f32,
+            ),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(
+                scale_by_pow2(1.0 + scale_by_pow2(1.0, -23), 117) as f32,
+                1.0,
+                scale_by_pow2(1.0 + scale_by_pow2(1.0, -23), 117) as f32,
+            ),
+            true,
+        );
+        p13_cyl.min_y = 0.5;
+        p13_cyl.max_y = scale_by_pow2(1.0, 118) as f32;
+        let p13_ca = Vec3::new(
+            scale_by_pow2(1.0, -100) as f32,
+            -(scale_by_pow2(1.0, -100) as f32),
+            0.0,
+        );
+        let p13_cb = Vec3::new(
+            scale_by_pow2(1.0, 120) as f32,
+            (3.0 * scale_by_pow2(1.0, 118)) as f32,
+            scale_by_pow2(1.0, 120) as f32,
+        );
+        let p13_cr = scale_by_pow2(1.0 + scale_by_pow2(1.0, -23), -100) as f32;
+        let (f0, f1) = p13_cyl
+            .blocked_interval_on_segment(p13_ca, p13_cb, p13_cr)
+            .expect("Pass 13 D=2^220 cylinder (fwd) must block");
+        let (r0, r1) = p13_cyl
+            .blocked_interval_on_segment(p13_cb, p13_ca, p13_cr)
+            .expect("Pass 13 D=2^220 cylinder (rev) must block");
+        assert!(0.0 <= f0 && f0 < f1 && f1 <= 1.0);
+        assert!(0.0 <= r0 && r0 < r1 && r1 <= 1.0);
+
+        let eps_axis = scale_by_pow2(1.0 + scale_by_pow2(1.0, -23), -110) as f32;
+        let one_ulp = (1.0 + scale_by_pow2(1.0, -23)) as f32;
+        let mut p13_box = ObstacleFootprint::from_pose(
+            Vec3::new(one_ulp, 0.0, one_ulp),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.0, 1.0),
+            true,
+        );
+        p13_box.axis_x = Vec3::new(1.0, 0.0, eps_axis);
+        p13_box.axis_z = Vec3::new(-eps_axis, 0.0, 1.0);
+        let p13_ba = Vec3::new(
+            scale_by_pow2(1.0, 110) as f32,
+            0.0,
+            scale_by_pow2(1.0, 110) as f32,
+        );
+        let p13_bb = Vec3::new(-one_ulp, 0.0, -(scale_by_pow2(1.0, 110) as f32));
+        let p13_br = scale_by_pow2(1.0, 109) as f32;
+        let p13_b_fwd = p13_box
+            .blocked_interval_on_segment(p13_ba, p13_bb, p13_br)
+            .expect("Pass 13 D=2^110 rotated box (fwd) must block");
+        let p13_b_rev = p13_box
+            .blocked_interval_on_segment(p13_bb, p13_ba, p13_br)
+            .expect("Pass 13 D=2^110 rotated box (rev) must block");
+        assert!(0.0 <= p13_b_fwd.0 && p13_b_fwd.0 < p13_b_fwd.1 && p13_b_fwd.1 <= 1.0);
+        assert!(0.0 <= p13_b_rev.0 && p13_b_rev.0 < p13_b_rev.1 && p13_b_rev.1 <= 1.0);
     }
 }
