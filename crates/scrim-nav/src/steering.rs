@@ -117,7 +117,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let cfg = ctx.res::<NavConfig>()?.clone();
     cfg.validate()?;
 
-    let mesh = ctx.opaque::<NavMesh>()?.clone();
+    // Navigation reads one immutable mesh for the entire planning and movement pass.
+    let mesh = ctx.opaque::<NavMesh>()?;
 
     // 1. Validate and collect active dynamic obstacles in canonical `Entity` order.
     let mut obstacles: Vec<(Entity, ObstacleFootprint)> = Vec::new();
@@ -853,6 +854,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             )));
         }
     }
+
+    drop(mesh);
 
     // 8. Write back only modified `Transform` and `NavAgent` rows (avoiding spurious change stamps).
     {
