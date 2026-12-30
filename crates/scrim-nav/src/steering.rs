@@ -2,6 +2,9 @@
 //! reciprocal predictive local avoidance, dynamic obstacle avoidance, surface-clamped
 //! integration, and true post-step overlap telemetry.
 
+mod lanes;
+use lanes::Obstacles;
+
 use scrim_core::{Ctx, Entity, Error, Transform};
 use scrim_math::dmath;
 use scrim_math::glam::Vec3;
@@ -58,7 +61,7 @@ fn push_out_obstacles_on_surface(
     pos: Vec3,
     radius: f32,
     area_mask: u32,
-    obs_footprints: &[ObstacleFootprint],
+    candidates: &Obstacles<'_>,
     snap_to_surface: bool,
 ) -> Result<(Vec3, Option<NavPoint>), Error> {
     let mut cur_pos = clamp_nav_pos(pos);
@@ -66,7 +69,7 @@ fn push_out_obstacles_on_surface(
 
     for _ in 0..3 {
         let mut any_push = false;
-        for obs in obs_footprints {
+        candidates.visit(cur_pos, None, radius, |obs| {
             if let Some((n, pen)) = obs.push_out_xz(cur_pos, radius) {
                 any_push = true;
                 let desired = clamp_nav_pos(Vec3::new(
@@ -85,8 +88,10 @@ fn push_out_obstacles_on_surface(
                 } else {
                     cur_pos = desired;
                 }
+                return Ok(Some(cur_pos));
             }
-        }
+            Ok(None)
+        })?;
         if !any_push {
             break;
         }
@@ -192,6 +197,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let mut paths_computed_delta = 0u64;
     let mesh_ver = mesh.version();
     let n_agents = agents.len();
+
+    let candidates = Obstacles::new(&obs_footprints, agents.iter().map(|a| a.agent.radius));
 
     // 3a. Lifecycle transitions, arrival / arrival-hysteresis checks, and repath eligibility.
     #[derive(Clone, Copy)]
@@ -599,12 +606,12 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 // 4b. Dynamic obstacle avoidance (direct clearance + lookahead deflection).
                 let lookahead = dmath::min(horizon * 0.4, 0.6);
                 let pred_pos = ai.pos + cur_v * lookahead;
-                for obs in &obs_footprints {
+                candidates.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
                     let broad_r = obs.bound_radius_xz + ai.agent.radius + 1.5;
                     if dist_sq_xz(ai.pos, obs.center) > broad_r * broad_r
                         && dist_sq_xz(pred_pos, obs.center) > broad_r * broad_r
                     {
-                        continue;
+                        return Ok(None);
                     }
                     if let Some((n, pen)) = obs.push_out_xz(ai.pos, ai.agent.radius + 0.08) {
                         steer += n * (pen / dmath::max(dt, 0.05) * weight * 2.0);
@@ -620,7 +627,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         let deflect = try_normalize_xz(n + t_dir * 0.85).unwrap_or(n);
                         steer += deflect * ((pen / dmath::max(lookahead, 0.1)) * weight * 1.5);
                     }
-                }
+                    Ok(None)
+                })?;
 
                 next_vel[i] = clamp_xz_length(ai.pref_vel + steer, ai.agent.max_speed);
             }
@@ -684,7 +692,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 moved_pos,
                 aw.agent.radius,
                 aw.agent.mask,
-                &obs_footprints,
+                &candidates,
                 cfg.snap_to_surface,
             )?;
             aw.pos = final_pos;
@@ -753,7 +761,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     next_p,
                     aw.agent.radius,
                     aw.agent.mask,
-                    &obs_footprints,
+                    &candidates,
                     cfg.snap_to_surface,
                 )?;
                 aw.pos = final_p;
@@ -836,11 +844,12 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 max_overlap = dmath::max(max_overlap, sep - d);
             }
         }
-        for obs in &obs_footprints {
+        candidates.visit(agents[i].pos, None, agents[i].agent.radius, |obs| {
             if let Some((_, pen)) = obs.push_out_xz(agents[i].pos, agents[i].agent.radius) {
                 max_overlap = dmath::max(max_overlap, pen);
             }
-        }
+            Ok(None)
+        })?;
     }
 
     // Verify all computed outputs stayed finite and strictly within validation ranges before committing.
