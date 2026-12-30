@@ -5463,3 +5463,2679 @@ fn issue_265_multi_poly_obstacle_routing_and_wall_sealing() {
     );
     assert_path_clear_and_on_mesh(&huge_portal_mesh, &huge_gap_path, &huge_walls, 0.4);
 }
+
+#[test]
+fn issue_275_small_arrival_tolerance_and_snapped_frontier_regressions() {
+    let p = |x, z| Vec3::new(x, 0.0, z);
+    let flat_quad = NavMesh::from_polys(
+        vec![p(-5.0, -5.0), p(-5.0, 5.0), p(5.0, 5.0), p(5.0, -5.0)],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+
+    let count_events = |sim: &Sim, agent: scrim_core::Entity, cursor: &mut u64| -> (u32, u32) {
+        let mut arrived = 0u32;
+        let mut blocked = 0u32;
+        let evs = sim.world.try_events::<NavEvent>().unwrap();
+        for ev in evs.read_from(cursor) {
+            if ev.agent == agent {
+                match ev.kind {
+                    NavEventKind::Arrived => arrived += 1,
+                    NavEventKind::Blocked => blocked += 1,
+                    _ => {}
+                }
+            }
+        }
+        (arrived, blocked)
+    };
+
+    // 1. Exact Issue #275 repro across tolerances from schema minimum (0.01 m) up to 0.25 m.
+    for tol in [0.01_f32, 0.04, 0.10, 0.15, 0.25] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(2.0, 0.0);
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol)
+                .with_target(goal),
+        );
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let ag = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ag.status,
+            NavAgentStatus::Arrived,
+            "reachable on-mesh goal must arrive at tol={tol}, got status={:?} dist={:.5} last={:?}",
+            ag.status,
+            pos.distance(goal),
+            ag.path.last()
+        );
+        assert!(
+            pos.distance(goal) <= tol,
+            "arrived agent dist {:.5} exceeded tol={tol}",
+            pos.distance(goal)
+        );
+        assert!(ag.path.is_empty(), "arrived agent must clear path");
+        assert_eq!(ag.velocity, Vec3::ZERO);
+        assert_eq!(
+            arrived_events, 1,
+            "expected exactly 1 Arrived for tol={tol}"
+        );
+        assert_eq!(blocked_events, 0, "unexpected Blocked event for tol={tol}");
+    }
+
+    // 2. Starting inside 0.15 m of a reachable on-mesh target AND hitting at least one periodic
+    //    repath inside 0.15 m (`paths_computed >= 2`) must not trigger `at_snapped_end` in 3b.
+    for tol in [0.01_f32, 0.04] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(2.0, 0.0);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(1.86, 0.0)));
+        let mut agent = NavAgent::new(0.34, 0.3)
+            .with_arrival_tolerance(tol)
+            .with_target(goal);
+        agent.repath_interval = 0.05;
+        sim.world.insert(e, agent);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..90 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let ag = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let paths = sim
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert!(
+            paths >= 2,
+            "periodic repath inside 0.15 m must execute for tol={tol}, got paths_computed={paths}"
+        );
+        assert_eq!(ag.status, NavAgentStatus::Arrived, "tol={tol}");
+        assert!(pos.distance(goal) <= tol, "tol={tol} pos={pos:?}");
+        assert_eq!(ag.velocity, Vec3::ZERO, "tol={tol}");
+        assert_eq!(arrived_events, 1, "tol={tol}");
+        assert_eq!(blocked_events, 0, "tol={tol}");
+    }
+
+    // 3. Fast and low-deceleration agents at minimum 0.01 m tolerance arrive cleanly without
+    //    oscillating or emitting Blocked.
+    for (speed, accel, ticks) in [(10.0_f32, 25.0_f32, 120u32), (5.0, 2.0, 240)] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(3.5, -1.25);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-3.5, 1.25)));
+        let mut ag = NavAgent::new(0.35, speed)
+            .with_arrival_tolerance(0.01)
+            .with_target(goal);
+        ag.max_accel = accel;
+        sim.world.insert(e, ag);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..ticks {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.status,
+            NavAgentStatus::Arrived,
+            "speed={speed} accel={accel} dist={:.5}",
+            pos.distance(goal)
+        );
+        assert!(pos.distance(goal) <= 0.01);
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 4. Multi-polygon sloped L-corridor at 0.01 m tolerance navigates intermediate waypoints and
+    //    arrives precisely on the sloped final goal with zero Blocked events.
+    {
+        let l_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 2.0),
+                Vec3::new(4.0, 0.0, 2.0),
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 2.0),
+                Vec3::new(2.0, 1.0, 6.0),
+                Vec3::new(4.0, 1.0, 6.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 4, 2, 3]),
+                PolyInput::new(vec![4, 5, 6, 2]),
+            ],
+        )
+        .unwrap();
+        let app = nav_app(60);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(l_mesh);
+        let goal = Vec3::new(3.0, 0.75, 5.0);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(0.5, 0.0, 1.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.3, 3.0)
+                .with_arrival_tolerance(0.01)
+                .with_target(goal),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..300 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Arrived);
+        assert_eq!(st.velocity, Vec3::ZERO);
+        let dx = pos.x - goal.x;
+        let dz = pos.z - goal.z;
+        let h_dist = (dx * dx + dz * dz).sqrt();
+        assert!(h_dist <= 0.01, "sloped L-corridor h_dist={h_dist}");
+        assert!((pos.y - goal.y).abs() <= 0.05, "sloped y={}", pos.y);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 5. Slightly off-mesh targets whose snapped boundary point lies inside `arrival_tolerance`
+    //    arrive cleanly for both `< 0.15 m` (`tol=0.04`, `5.02`) and `>= 0.15 m` (`tol=0.25`, `5.20`,
+    //    starting inside `0.25 m` of the mesh edge at `4.90`).
+    for (tol, start_x, goal_x) in [(0.04_f32, 3.5_f32, 5.02_f32), (0.25, 4.90, 5.20)] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(goal_x, 0.0);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(start_x, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 2.0)
+                .with_arrival_tolerance(tol)
+                .with_target(goal),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..120 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.status,
+            NavAgentStatus::Arrived,
+            "within-tolerance off-mesh tol={tol} start={start_x} goal={goal_x} pos={pos:?}"
+        );
+        assert!(pos.distance(goal) <= tol, "pos={pos:?}");
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 6. `find_path`'s `1e-4 m` same-polygon endpoint collapse (`start=4.99992`, `goal_pt=5.0`,
+    //    `target=5.03999`, `tol=0.04`) must recover `goal_pt.pos` and arrive instead of blocking.
+    {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(5.03999, 0.0);
+        let raw_path_6 =
+            find_path(&flat_quad, p(4.99992, 0.0), goal, &PathQuery::default()).unwrap();
+        assert_eq!(raw_path_6.status, PathStatus::Complete);
+        assert_eq!(
+            raw_path_6.waypoints.len(),
+            1,
+            "Scenario 6 must non-vacuously trigger len==1 find_path collapse: {:?}",
+            raw_path_6.waypoints
+        );
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(4.99992, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(0.04)
+                .with_target(goal),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..10 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Arrived, "pos={pos:?}");
+        assert!(pos.distance(goal) <= 0.04, "pos={pos:?}");
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 7. Exact dyadic boundary tie (`tol = 0.03125 = 1/32`), 1-ULP beyond tie, and 45-degree
+    //    diagonal boundary micro-step (`80 um` inside edge, `0.03999 m` past edge at `tol = 0.04`).
+    {
+        let tol = 0.03125_f32;
+        // 7a. Exact tie (`5.0 + 0.03125 - 5.0 == 0.03125` bit-identically): closes 5 um and arrives.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(5.0 - 5e-6, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol)
+                .with_target(p(5.0 + tol, 0.0)),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..10 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Arrived);
+        assert!(pos.distance(p(5.0 + tol, 0.0)) <= tol, "pos={pos:?}");
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+
+        // 7b. Strictly 1 ULP beyond exact tie: must transition cleanly to Blocked once.
+        let mut sim_over = default_sim(&app);
+        sim_over
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e_over = sim_over.world.spawn();
+        sim_over
+            .world
+            .insert(e_over, Transform::from_translation(p(5.0 - 5e-6, 0.0)));
+        sim_over.world.insert(
+            e_over,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol)
+                .with_target(p((5.0 + tol).next_up(), 0.0)),
+        );
+        let mut over_arr = 0u32;
+        let mut over_blk = 0u32;
+        let mut over_cur = 0u64;
+        for _ in 0..10 {
+            sim_over.step().unwrap();
+            let (a, b) = count_events(&sim_over, e_over, &mut over_cur);
+            over_arr += a;
+            over_blk += b;
+        }
+        let st_over = sim_over
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_over)
+            .unwrap()
+            .clone();
+        assert_eq!(st_over.status, NavAgentStatus::Blocked);
+        assert_eq!(st_over.velocity, Vec3::ZERO);
+        assert_eq!(over_blk, 1);
+        assert_eq!(over_arr, 0);
+
+        // 7c. 45-degree diagonal boundary micro-step: snaps directly to edge without 1e-4 pullback.
+        let diag_tri = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 5.0), p(5.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let u22 = (1.0_f64 / ((1u64 << 22) as f64)) as f32;
+        let edge_pt = p(2.5, 2.5);
+        let start_diag = p(2.5 - 238.0 * u22, 2.5 - 238.0 * u22);
+        let goal_diag = edge_pt + Vec3::new(inv_s2, 0.0, inv_s2) * 0.03999;
+        let start_np_diag = nearest_point(&diag_tri, start_diag, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        let raw_slide_diag = move_along_surface(&diag_tri, start_np_diag, edge_pt, u32::MAX)
+            .unwrap()
+            .pos;
+        assert!(
+            raw_slide_diag.distance(goal_diag) > 0.04,
+            "7c must non-vacuously trigger move_along_surface 1e-4 pullback without exact_micro_snap: {raw_slide_diag:?}"
+        );
+        let mut sim_diag = default_sim(&app);
+        sim_diag
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(diag_tri.clone());
+        let e_diag = sim_diag.world.spawn();
+        sim_diag
+            .world
+            .insert(e_diag, Transform::from_translation(start_diag));
+        sim_diag.world.insert(
+            e_diag,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(0.04)
+                .with_target(goal_diag),
+        );
+        let mut diag_arr = 0u32;
+        let mut diag_blk = 0u32;
+        let mut diag_cur = 0u64;
+        for _ in 0..10 {
+            sim_diag.step().unwrap();
+            let (a, b) = count_events(&sim_diag, e_diag, &mut diag_cur);
+            diag_arr += a;
+            diag_blk += b;
+        }
+        let pos_diag = sim_diag
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_diag)
+            .unwrap()
+            .translation;
+        let st_diag = sim_diag
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_diag)
+            .unwrap()
+            .clone();
+        assert_eq!(st_diag.status, NavAgentStatus::Arrived);
+        assert!(
+            pos_diag.distance(goal_diag) <= 0.04,
+            "pos_diag={pos_diag:?}"
+        );
+        assert_eq!(st_diag.velocity, Vec3::ZERO);
+        assert_eq!(diag_arr, 1);
+        assert_eq!(diag_blk, 0);
+
+        // 7c-brake: Entering `~1.4e-4 m` from `diag_tri` edge while braking from pre-seeded
+        //           `velocity = (0.05, 0.0, 0.05)` (`max_accel = 25.0`, 30 Hz) must trigger
+        //           `exact_micro_snap` on tick 1 via `unperturbed_vel` (avoiding verified
+        //           diagonal `move_along_surface` wall pullback even when `steered_vel + delta_v`
+        //           overshoots `pref_vel` by 1 ULP).
+        let mut sim_db = default_sim(&app);
+        sim_db
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(diag_tri.clone());
+        let e_db = sim_db.world.spawn();
+        let dt_30 = 1.0_f32 / 30.0_f32;
+        let (start_db, pref_db_x) = (410..560u32)
+            .find_map(|m| {
+                let st = p(2.5 - (m as f32) * u22, 2.5 - (m as f32) * u22);
+                let to_db = Vec3::new(edge_pt.x - st.x, 0.0, edge_pt.z - st.z);
+                let dist_db = (to_db.x * to_db.x + to_db.z * to_db.z).sqrt();
+                let pref_x = (to_db.x / dist_db) * (dist_db / dt_30);
+                let st_np = nearest_point(&diag_tri, st, 2.0, u32::MAX).ok()??;
+                let slid = move_along_surface(&diag_tri, st_np, edge_pt, u32::MAX)
+                    .ok()?
+                    .pos;
+                (dist_db <= 2e-4
+                    && 0.05_f32 + (pref_x - 0.05_f32) > pref_x
+                    && slid.distance(goal_diag) > 0.04)
+                    .then_some((st, pref_x))
+            })
+            .expect(
+                "7c-brake must find a start_db exercising both outward 1-ULP rounding and wall pullback",
+            );
+        assert!(
+            0.05_f32 + (pref_db_x - 0.05_f32) > pref_db_x,
+            "7c-brake must non-vacuously exercise outward 1-ULP a + (b - a) velocity overshoot"
+        );
+        let start_np_db = nearest_point(&diag_tri, start_db, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        assert!(
+            move_along_surface(&diag_tri, start_np_db, edge_pt, u32::MAX)
+                .unwrap()
+                .pos
+                .distance(goal_diag)
+                > 0.04,
+            "7c-brake must non-vacuously trigger move_along_surface pullback without exact_micro_snap"
+        );
+        sim_db
+            .world
+            .insert(e_db, Transform::from_translation(start_db));
+        let mut ag_db = NavAgent::new(0.34, 0.9)
+            .with_arrival_tolerance(0.04)
+            .with_target(goal_diag);
+        ag_db.max_accel = 25.0;
+        ag_db.velocity = Vec3::new(0.05, 0.0, 0.05);
+        sim_db.world.insert(e_db, ag_db);
+        sim_db.step().unwrap();
+        let pos_db = sim_db
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_db)
+            .unwrap()
+            .translation;
+        let st_db = sim_db
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_db)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st_db.status,
+            NavAgentStatus::Arrived,
+            "braking-entry exact_micro_snap must arrive on tick 1 without 1-ULP delay: {st_db:?}"
+        );
+        assert_eq!(pos_db, edge_pt);
+        assert_eq!(st_db.velocity, Vec3::ZERO);
+
+        // 7c-cancel: 1D axis-aligned deceleration from high speed (`50 m/s` @ 10 Hz and `100 m/s`
+        //            @ 1 Hz) from rest into a reachable `<= 200 µm` final micro-step must arrive
+        //            on tick 2 without `steered_vel + (pref_vel - steered_vel)` cancellation.
+        for (hz, edge_x, start_x, max_speed) in [
+            (
+                10u32,
+                (40.0_f64 / ((1u64 << 28) as f64)) as f32,
+                -5.0_f32,
+                50.0_f32,
+            ),
+            (
+                1u32,
+                (2953.0_f64 / ((1u64 << 28) as f64)) as f32,
+                -100.0_f32,
+                100.0_f32,
+            ),
+        ] {
+            let cancel_mesh = NavMesh::from_polys(
+                vec![
+                    p(-150.0, -10.0),
+                    p(-150.0, 10.0),
+                    p(edge_x, 10.0),
+                    p(edge_x, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let app_c = nav_app(hz);
+            let mut sim_cn = default_sim(&app_c);
+            sim_cn
+                .world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(cancel_mesh);
+            let goal_cn = p(0.03125 + edge_x, 0.0);
+            let e_cn = sim_cn.world.spawn();
+            sim_cn
+                .world
+                .insert(e_cn, Transform::from_translation(p(start_x, 0.0)));
+            let mut ag_cn = NavAgent::new(0.34, max_speed)
+                .with_arrival_tolerance(0.03125)
+                .with_target(goal_cn);
+            ag_cn.max_accel = 500.0;
+            sim_cn.world.insert(e_cn, ag_cn);
+            let mut cn_arr = 0u32;
+            let mut cn_blk = 0u32;
+            let mut cn_cur = 0u64;
+            for _ in 0..2 {
+                sim_cn.step().unwrap();
+                let (a, b) = count_events(&sim_cn, e_cn, &mut cn_cur);
+                cn_arr += a;
+                cn_blk += b;
+            }
+            let st_cn = sim_cn
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_cn)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                st_cn.status,
+                NavAgentStatus::Arrived,
+                "hz={hz} max_speed={max_speed} must arrive on tick 2 without velocity cancellation: {st_cn:?}"
+            );
+            assert_eq!(st_cn.velocity, Vec3::ZERO);
+            assert_eq!(cn_arr, 1, "hz={hz}");
+            assert_eq!(cn_blk, 0, "hz={hz}");
+        }
+
+        // 7d. Non-dyadic angled edge (`5x + 7z = 35`) where `f32`-rounded `goal_np.pos` is not
+        //     idempotent under `closest_point_on_poly`: must still snap on-poly and arrive.
+        let skew_tri = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 5.0), p(7.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let n_len = 74.0_f64.sqrt();
+        let nx = 5.0_f64 / n_len;
+        let nz = 7.0_f64 / n_len;
+        let (start_skew, goal_skew) = (0..512u32)
+            .find_map(|k| {
+                let pz_f64 = 0.5 + (k as f64) * 0.0073;
+                let px_f64 = (35.0_f64 - 7.0_f64 * pz_f64) / 5.0_f64;
+                let goal = Vec3::new(
+                    (px_f64 + nx * 0.03999) as f32,
+                    0.0,
+                    (pz_f64 + nz * 0.03999) as f32,
+                );
+                let start = Vec3::new(
+                    (px_f64 - nx * 8e-5) as f32,
+                    0.0,
+                    (pz_f64 - nz * 8e-5) as f32,
+                );
+                let np = nearest_point(&skew_tri, goal, 2.0, u32::MAX).ok()??;
+                let clamped = skew_tri.closest_point_on_poly(np.poly, np.pos).0;
+                let st_np = nearest_point(&skew_tri, start, 2.0, u32::MAX).ok()??;
+                let slid = move_along_surface(&skew_tri, st_np, np.pos, u32::MAX)
+                    .ok()?
+                    .pos;
+                (np.poly == 0
+                    && st_np.poly == 0
+                    && clamped != np.pos
+                    && clamped.distance(goal) <= 0.04
+                    && start.distance(goal) > 0.04
+                    && start.distance(np.pos) <= 1e-4
+                    && slid.distance(goal) > 0.04)
+                    .then_some((start, goal))
+            })
+            .expect(
+                "must find a 1-ULP non-idempotent angled-edge projection on 5x + 7z = 35 with move_along_surface pullback",
+            );
+        let goal_np_skew = nearest_point(&skew_tri, goal_skew, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        let start_np_skew = nearest_point(&skew_tri, start_skew, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            skew_tri.closest_point_on_poly(0, goal_np_skew.pos).0,
+            goal_np_skew.pos,
+            "7d must non-vacuously exercise 1-ULP non-idempotent angled-edge projection"
+        );
+        assert!(
+            move_along_surface(&skew_tri, start_np_skew, goal_np_skew.pos, u32::MAX)
+                .unwrap()
+                .pos
+                .distance(goal_skew)
+                > 0.04,
+            "7d must non-vacuously fail arrival via move_along_surface pullback without same_poly_snap branch 2"
+        );
+        let mut sim_skew = default_sim(&app);
+        sim_skew
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(skew_tri);
+        let e_skew = sim_skew.world.spawn();
+        sim_skew
+            .world
+            .insert(e_skew, Transform::from_translation(start_skew));
+        sim_skew.world.insert(
+            e_skew,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(0.04)
+                .with_target(goal_skew),
+        );
+        let mut skew_arr = 0u32;
+        let mut skew_blk = 0u32;
+        let mut skew_cur = 0u64;
+        for _ in 0..10 {
+            sim_skew.step().unwrap();
+            let (a, b) = count_events(&sim_skew, e_skew, &mut skew_cur);
+            skew_arr += a;
+            skew_blk += b;
+        }
+        let pos_skew = sim_skew
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_skew)
+            .unwrap()
+            .translation;
+        let st_skew = sim_skew
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_skew)
+            .unwrap()
+            .clone();
+        assert_eq!(st_skew.status, NavAgentStatus::Arrived);
+        assert!(
+            pos_skew.distance(goal_skew) <= 0.04,
+            "pos_skew={pos_skew:?}"
+        );
+        assert_eq!(st_skew.velocity, Vec3::ZERO);
+        assert_eq!(skew_arr, 1);
+        assert_eq!(skew_blk, 0);
+
+        // 7d-neg: Companion negative test for `same_poly_snap` branch 2 (`clamped != last_wp`
+        //         on non-dyadic `5x + 7z = 35`): when `last_wp.distance(goal) <= tol` holds but
+        //         `clamped.distance(goal) > tol`, `endpoint_reaches_target(clamped, ...)` must
+        //         reject `same_poly_snap` and fall back to `move_along_surface` (dropping `5e-6 m`).
+        let skew_tri_neg = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 5.0), p(7.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let (start_sneg, goal_sneg, tol_sneg, clamped_sneg) = (0..512u32)
+            .find_map(|k| {
+                let pz_f64 = 0.5 + (k as f64) * 0.0073;
+                let px_f64 = (35.0_f64 - 7.0_f64 * pz_f64) / 5.0_f64;
+                let goal = Vec3::new(
+                    (px_f64 + nx * 0.03125) as f32,
+                    0.0,
+                    (pz_f64 + nz * 0.03125) as f32,
+                );
+                let np = nearest_point(&skew_tri_neg, goal, 2.0, u32::MAX).ok()??;
+                let clamped = skew_tri_neg.closest_point_on_poly(np.poly, np.pos).0;
+                let tol_exact = np.pos.distance(goal);
+                let st = Vec3::new(
+                    (np.pos.x as f64 - nx * 5e-6) as f32,
+                    0.0,
+                    (np.pos.z as f64 - nz * 5e-6) as f32,
+                );
+                let st_np = nearest_point(&skew_tri_neg, st, 2.0, u32::MAX).ok()??;
+                let dist_st_np = st.distance(np.pos);
+                (np.poly == 0
+                    && st_np.poly == 0
+                    && st_np.pos == st
+                    && clamped != np.pos
+                    && clamped.distance(goal) > tol_exact
+                    && st.distance(goal) > tol_exact
+                    && dist_st_np > 1e-6
+                    && dist_st_np <= 9e-6)
+                    .then_some((st, goal, tol_exact, clamped))
+            })
+            .expect(
+                "7d-neg must find a non-idempotent angled-edge point where clamped shifts past tol",
+            );
+        assert_ne!(start_sneg, clamped_sneg);
+        let mut sim_sneg = default_sim(&app);
+        sim_sneg
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(skew_tri_neg);
+        let e_sneg = sim_sneg.world.spawn();
+        sim_sneg
+            .world
+            .insert(e_sneg, Transform::from_translation(start_sneg));
+        sim_sneg.world.insert(
+            e_sneg,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol_sneg)
+                .with_target(goal_sneg),
+        );
+        sim_sneg.step().unwrap();
+        let pos_sneg = sim_sneg
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_sneg)
+            .unwrap()
+            .translation;
+        let st_sneg = sim_sneg
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_sneg)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            pos_sneg, start_sneg,
+            "7d-neg must reject same_poly_snap branch 2 when clamped exceeds tol (not snap to {clamped_sneg:?})"
+        );
+        assert_eq!(st_sneg.status, NavAgentStatus::Blocked);
+
+        // 7e. Multi-polygon `funnel_string_pull_with_portals` `1e-4 m` endpoint collapse
+        //     (`res.waypoints.len() == 2`, collapsing `end` into corner `(0, 0, 0)`): `3b` must
+        //     recover `goal_np.pos` across `len >= 2` paths so the reachable target on `poly 1`
+        //     still arrives instead of stopping `Blocked` at `(0, 0, 0)`.
+        let corner_mesh = NavMesh::from_polys(
+            vec![
+                p(0.0, 0.0),
+                p(5.0, 0.0),
+                p(5.0, -1.0),
+                p(-5.0, 1.0),
+                p(-5.0, 5.0),
+                p(5.0, 5.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2]),
+                PolyInput::new(vec![0, 3, 4, 5, 1]),
+            ],
+        )
+        .unwrap();
+        let start_c = p(0.05, -0.005);
+        let end_c = p(-5.0 / 65_536.0, 1.0 / 65_536.0);
+        let n_c = Vec3::new(-1.0, 0.0, -5.0) * (1.0 / 26.0_f32.sqrt());
+        let target_c = end_c + n_c * (0.03125 - 5e-8);
+        let np_c = nearest_point(&corner_mesh, target_c, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(np_c.poly, 1);
+        assert!((np_c.pos - end_c).length() <= 1e-6);
+        assert!(np_c.pos.distance(target_c) <= 0.03125);
+        assert!(p(0.0, 0.0).distance(target_c) > 0.03125);
+        let raw_path_c = find_path(&corner_mesh, start_c, target_c, &PathQuery::default()).unwrap();
+        assert_eq!(raw_path_c.status, PathStatus::Complete);
+        assert_eq!(
+            raw_path_c.waypoints.len(),
+            2,
+            "7e must non-vacuously trigger len==2 funnel endpoint collapse: {:?}",
+            raw_path_c.waypoints
+        );
+        assert_eq!(raw_path_c.waypoints[1], p(0.0, 0.0));
+
+        let mut sim_c = default_sim(&app);
+        sim_c
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(corner_mesh);
+        let e_c = sim_c.world.spawn();
+        sim_c
+            .world
+            .insert(e_c, Transform::from_translation(start_c));
+        sim_c.world.insert(
+            e_c,
+            NavAgent::new(0.34, 1.5)
+                .with_arrival_tolerance(0.03125)
+                .with_target(target_c),
+        );
+        let mut c_arr = 0u32;
+        let mut c_blk = 0u32;
+        let mut c_cur = 0u64;
+        for _ in 0..40 {
+            sim_c.step().unwrap();
+            let (a, b) = count_events(&sim_c, e_c, &mut c_cur);
+            c_arr += a;
+            c_blk += b;
+        }
+        let pos_c = sim_c
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_c)
+            .unwrap()
+            .translation;
+        let st_c = sim_c
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_c)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st_c.status,
+            NavAgentStatus::Arrived,
+            "len==2 funnel collapse must recover goal_np.pos and arrive: pos={pos_c:?} st={st_c:?}"
+        );
+        assert!(pos_c.distance(target_c) <= 0.03125, "pos_c={pos_c:?}");
+        assert_eq!(st_c.velocity, Vec3::ZERO);
+        assert_eq!(c_arr, 1);
+        assert_eq!(c_blk, 0);
+    }
+
+    // 8. Large-coordinate braking underflow (`x = 99_990 m` and exact power-of-2 `65_536 m`
+    //    diagonal, `max_accel = 0.1`, 30 Hz & 60 Hz) must advance >= 1 ULP/tick to `Arrived`.
+    {
+        let far_quad = NavMesh::from_polys(
+            vec![
+                p(99_980.0, -10.0),
+                p(99_980.0, 10.0),
+                p(100_000.0, 10.0),
+                p(100_000.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        for (hz, tol, start_x, ticks) in [
+            (30u32, 0.01_f32, 99_990.0_f32 - 0.0625_f32, 300u64),
+            (60, 0.01, 99_990.0 - 0.0625, 600),
+            (60, 0.25, 99_990.0 - 35.0 / 128.0, 600),
+        ] {
+            let app = nav_app(hz);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(far_quad.clone());
+            let goal = p(99_990.0, 0.0);
+            let e = sim.world.spawn();
+            sim.world
+                .insert(e, Transform::from_translation(p(start_x, 0.0)));
+            let mut ag = NavAgent::new(0.34, 1.5)
+                .with_arrival_tolerance(tol)
+                .with_target(goal);
+            ag.max_accel = 0.1;
+            sim.world.insert(e, ag);
+
+            let mut arrived_events = 0u32;
+            let mut blocked_events = 0u32;
+            let mut ev_cursor = 0u64;
+            for _ in 0..ticks {
+                sim.step().unwrap();
+                let (a, b) = count_events(&sim, e, &mut ev_cursor);
+                arrived_events += a;
+                blocked_events += b;
+            }
+            let pos = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation;
+            let st = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                st.status,
+                NavAgentStatus::Arrived,
+                "large-coord hz={hz} tol={tol} pos={pos:?}"
+            );
+            assert!(pos.distance(goal) <= tol, "pos={pos:?}");
+            assert_eq!(st.velocity, Vec3::ZERO);
+            assert_eq!(arrived_events, 1);
+            assert_eq!(blocked_events, 0);
+        }
+
+        // Exact power-of-2 coordinate (`65_536 m`) diagonal 45-degree braking at 60 Hz, tol=0.01 m.
+        let pow2_quad = NavMesh::from_polys(
+            vec![
+                p(65_526.0, 65_526.0),
+                p(65_526.0, 65_546.0),
+                p(65_546.0, 65_546.0),
+                p(65_546.0, 65_526.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let app = nav_app(60);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(pow2_quad);
+        let goal = p(65_536.0, 65_536.0);
+        let e = sim.world.spawn();
+        sim.world.insert(
+            e,
+            Transform::from_translation(p(65_536.0 - 0.0625, 65_536.0 - 0.0625)),
+        );
+        let mut ag = NavAgent::new(0.34, 1.5)
+            .with_arrival_tolerance(0.01)
+            .with_target(goal);
+        ag.max_accel = 0.1;
+        sim.world.insert(e, ag);
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..600 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Arrived, "pow2 diag pos={pos:?}");
+        assert!(pos.distance(goal) <= 0.01, "pos={pos:?}");
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 9. Genuine off-mesh targets (far 5.0 m and near 0.10 m past the mesh edge) with
+    //    `tol < 0.15 m` walk all the way within `tol` of the mesh boundary, transition cleanly to
+    //    `Blocked`, emit exactly one `Blocked` event, and stay stationary across periodic repaths.
+    for (tol, off_x) in [(0.04_f32, 10.0_f32), (0.04, 5.10), (0.01, 5.10)] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(3.0, 0.0)));
+        let mut ag = NavAgent::new(0.34, 2.0)
+            .with_arrival_tolerance(tol)
+            .with_target(p(off_x, 0.0));
+        ag.repath_interval = 0.25;
+        sim.world.insert(e, ag);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let paths = sim
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(
+            st.status,
+            NavAgentStatus::Blocked,
+            "off-mesh target x={off_x} tol={tol} must end Blocked"
+        );
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert!(
+            pos.x <= 5.0 && 5.0 - pos.x <= tol,
+            "agent must reach within exact tol={tol} inside edge x=5.0, stopped at x={}",
+            pos.x
+        );
+        assert!(
+            paths >= 2,
+            "periodic repath must run on Blocked off-mesh agent"
+        );
+        assert_eq!(
+            blocked_events, 1,
+            "off-mesh Blocked event must fire once for tol={tol}, off_x={off_x}"
+        );
+        assert_eq!(arrived_events, 0);
+    }
+
+    // 10. Vertically unreachable target (1.0 m above mesh, beyond vert_tol=0.35 m) at tol=0.04 m
+    //     walks underneath to within exact tol and transitions cleanly to Blocked once.
+    {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+        let mut ag = NavAgent::new(0.34, 2.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(Vec3::new(2.0, 1.0, 0.0));
+        ag.repath_interval = 0.25;
+        sim.world.insert(e, ag);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..150 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let paths = sim
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(st.status, NavAgentStatus::Blocked);
+        assert_eq!(st.velocity, Vec3::ZERO);
+        let dx = pos.x - 2.0;
+        let dz = pos.z;
+        assert!((dx * dx + dz * dz).sqrt() <= 0.04, "pos={pos:?}");
+        assert!(paths >= 2);
+        assert_eq!(blocked_events, 1);
+        assert_eq!(arrived_events, 0);
+    }
+
+    // 11. Obstacle-occluded targets at `tol = 0.04 m` block cleanly at the rim, and once the
+    //     non-path-blocking obstacle leaves, resume steering all the way to `Arrived` (both
+    //     interior on-mesh and 45-degree diagonal boundary-edge `Blocked` micro-snap recovery).
+    {
+        // 11a. Interior on-mesh target recovery.
+        let app = nav_app(60);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(2.0, 0.0);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-2.0, 0.0)));
+        let mut ag = NavAgent::new(0.35, 3.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(goal);
+        ag.repath_interval = 0.0;
+        sim.world.insert(e, ag);
+
+        let obs = sim.world.spawn();
+        sim.world
+            .insert(obs, Transform::from_translation(Vec3::new(2.0, 0.5, 0.0)));
+        let mut no = NavObstacle::cylinder(0.8, 1.5);
+        no.blocks_path = false;
+        sim.world.insert(obs, no);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let st_blocked = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st_blocked.status, NavAgentStatus::Blocked);
+        assert_eq!(st_blocked.velocity, Vec3::ZERO);
+        assert_eq!(blocked_events, 1);
+        assert_eq!(arrived_events, 0);
+
+        // Move the non-blocking obstacle away; hold-still must not freeze the agent at 0.15 m.
+        sim.world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(obs)
+            .unwrap()
+            .translation = Vec3::new(-4.0, 0.5, -4.0);
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos_after = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st_after = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let paths = sim
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(st_after.status, NavAgentStatus::Arrived);
+        assert_eq!(st_after.velocity, Vec3::ZERO);
+        assert!(pos_after.distance(goal) <= 0.04, "pos_after={pos_after:?}");
+        assert_eq!(blocked_events, 1);
+        assert_eq!(arrived_events, 1);
+        assert_eq!(paths, 1);
+
+        // 11b. Diagonal boundary-edge reachable off-mesh target recovery while `status == Blocked`
+        //      (`repath_interval == 0.0`): exercises `exact_micro_snap` on `NavAgentStatus::Blocked`.
+        let diag_tri = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 5.0), p(5.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let mut sim_b = default_sim(&app);
+        sim_b
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(diag_tri);
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let edge_pt = p(2.5, 2.5);
+        let goal_diag = edge_pt + Vec3::new(inv_s2, 0.0, inv_s2) * 0.03999;
+        let e_b = sim_b.world.spawn();
+        sim_b
+            .world
+            .insert(e_b, Transform::from_translation(p(0.5, 0.5)));
+        let mut ag_b = NavAgent::new(0.35, 3.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(goal_diag);
+        ag_b.repath_interval = 0.0;
+        sim_b.world.insert(e_b, ag_b);
+
+        let obs_b = sim_b.world.spawn();
+        sim_b.world.insert(
+            obs_b,
+            Transform::from_translation(Vec3::new(edge_pt.x, 0.5, edge_pt.z)),
+        );
+        let mut no_b = NavObstacle::cylinder(0.6, 1.5);
+        no_b.blocks_path = false;
+        sim_b.world.insert(obs_b, no_b);
+
+        let mut arr_b = 0u32;
+        let mut blk_b = 0u32;
+        let mut cur_b = 0u64;
+        for _ in 0..180 {
+            sim_b.step().unwrap();
+            let (a, b) = count_events(&sim_b, e_b, &mut cur_b);
+            arr_b += a;
+            blk_b += b;
+        }
+        let pos_b_blocked = sim_b
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_b)
+            .unwrap()
+            .translation;
+        let st_b_blocked = sim_b
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_b)
+            .unwrap()
+            .clone();
+        assert_eq!(st_b_blocked.status, NavAgentStatus::Blocked);
+        assert_eq!(st_b_blocked.velocity, Vec3::ZERO);
+        assert!(
+            pos_b_blocked.distance(goal_diag) > 0.5,
+            "agent must block at obstacle rim before recovery, pos={pos_b_blocked:?}"
+        );
+        assert_eq!(blk_b, 1);
+        assert_eq!(arr_b, 0);
+
+        sim_b
+            .world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(obs_b)
+            .unwrap()
+            .translation = Vec3::new(-4.0, 0.5, -4.0);
+        for _ in 0..180 {
+            sim_b.step().unwrap();
+            let (a, b) = count_events(&sim_b, e_b, &mut cur_b);
+            arr_b += a;
+            blk_b += b;
+        }
+        let pos_b = sim_b
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_b)
+            .unwrap()
+            .translation;
+        let st_b = sim_b
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_b)
+            .unwrap()
+            .clone();
+        let paths_b = sim_b
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(
+            st_b.status,
+            NavAgentStatus::Arrived,
+            "Blocked diagonal edge recovery must reach Arrived, pos={pos_b:?} vel={:?}",
+            st_b.velocity
+        );
+        assert!(pos_b.distance(goal_diag) <= 0.04, "pos_b={pos_b:?}");
+        assert_eq!(st_b.velocity, Vec3::ZERO);
+        assert_eq!(blk_b, 1);
+        assert_eq!(arr_b, 1);
+        assert_eq!(paths_b, 1);
+
+        // 11b-micro: Explicitly verify `exact_micro_snap` on `NavAgentStatus::Blocked` by
+        //            blocking an agent right inside `(0, 2e-4 m]` of `edge_pt` at a verified
+        //            `move_along_surface` wall-pullback position (`m = 301 * 2^-22`) before recovery.
+        let diag_tri_bm = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 5.0), p(5.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let u22_bm = (1.0_f64 / ((1u64 << 22) as f64)) as f32;
+        let mut sim_bm = default_sim(&app);
+        sim_bm
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(diag_tri_bm.clone());
+        let e_bm = sim_bm.world.spawn();
+        let start_bm = p(2.5 - 301.0 * u22_bm, 2.5 - 301.0 * u22_bm);
+        sim_bm
+            .world
+            .insert(e_bm, Transform::from_translation(start_bm));
+        let mut ag_bm = NavAgent::new(0.1, 1.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(goal_diag);
+        ag_bm.repath_interval = 0.0;
+        sim_bm.world.insert(e_bm, ag_bm);
+        let obs_bm = sim_bm.world.spawn();
+        let obs_bm_pos = edge_pt + Vec3::new(inv_s2, 0.0, inv_s2) * (0.25 - 1e-4);
+        sim_bm.world.insert(
+            obs_bm,
+            Transform::from_translation(Vec3::new(obs_bm_pos.x, 0.5, obs_bm_pos.z)),
+        );
+        let mut no_bm = NavObstacle::cylinder(0.15, 1.5);
+        no_bm.blocks_path = false;
+        sim_bm.world.insert(obs_bm, no_bm);
+
+        let mut bm_arr = 0u32;
+        let mut bm_blk = 0u32;
+        let mut bm_cur = 0u64;
+        for _ in 0..3 {
+            sim_bm.step().unwrap();
+            let (a, b) = count_events(&sim_bm, e_bm, &mut bm_cur);
+            bm_arr += a;
+            bm_blk += b;
+        }
+        let pos_bm_pre = sim_bm
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_bm)
+            .unwrap()
+            .translation;
+        let st_bm_pre = sim_bm
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_bm)
+            .unwrap()
+            .clone();
+        let pre_dist_bm = pos_bm_pre.distance(edge_pt);
+        assert_eq!(st_bm_pre.status, NavAgentStatus::Blocked);
+        assert!(
+            pre_dist_bm > 0.0 && pre_dist_bm <= 2e-4,
+            "11b-micro must start recovery Blocked inside (0, 2e-4 m], dist={pre_dist_bm}"
+        );
+        let pre_np_bm = nearest_point(&diag_tri_bm, pos_bm_pre, 2.0, u32::MAX)
+            .unwrap()
+            .unwrap();
+        let raw_slide_bm = move_along_surface(&diag_tri_bm, pre_np_bm, edge_pt, u32::MAX)
+            .unwrap()
+            .pos;
+        assert!(
+            raw_slide_bm.distance(goal_diag) > 0.04,
+            "11b-micro must non-vacuously trigger move_along_surface pullback without Blocked exact_micro_snap: {raw_slide_bm:?}"
+        );
+        assert_eq!(bm_blk, 1);
+        assert_eq!(bm_arr, 0);
+
+        sim_bm
+            .world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(obs_bm)
+            .unwrap()
+            .translation = Vec3::new(-4.0, 0.5, -4.0);
+        for _ in 0..5 {
+            sim_bm.step().unwrap();
+            let (a, b) = count_events(&sim_bm, e_bm, &mut bm_cur);
+            bm_arr += a;
+            bm_blk += b;
+        }
+        let pos_bm = sim_bm
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_bm)
+            .unwrap()
+            .translation;
+        let st_bm = sim_bm
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_bm)
+            .unwrap()
+            .clone();
+        let paths_bm = sim_bm
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(st_bm.status, NavAgentStatus::Arrived);
+        assert_eq!(pos_bm, edge_pt);
+        assert_eq!(st_bm.velocity, Vec3::ZERO);
+        assert_eq!(bm_blk, 1);
+        assert_eq!(bm_arr, 1);
+        assert_eq!(paths_bm, 1);
+
+        // 11c. Low-accel `Blocked` recovery inside `2e-4 m` at 120 Hz with `repath_interval <= dt`
+        //      (`max_accel = 0.1`, `repath_interval = 0.005`): `keep_stalled_blocked` must not
+        //      reset `steered_vel` and freeze velocity ramping below `move_along_surface`'s `1e-5 m`.
+        let app120 = nav_app(120);
+        let mut sim_r = default_sim(&app120);
+        sim_r
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e_r = sim_r.world.spawn();
+        sim_r
+            .world
+            .insert(e_r, Transform::from_translation(p(4.99985, 0.0)));
+        let mut ag_r = NavAgent::new(0.1, 0.5)
+            .with_arrival_tolerance(0.04)
+            .with_target(p(5.03999, 0.0));
+        ag_r.max_accel = 0.1;
+        ag_r.repath_interval = 0.005;
+        sim_r.world.insert(e_r, ag_r);
+        let obs_r = sim_r.world.spawn();
+        sim_r.world.insert(
+            obs_r,
+            Transform::from_translation(Vec3::new(5.2499, 0.5, 0.0)),
+        );
+        let mut no_r = NavObstacle::cylinder(0.15, 1.5);
+        no_r.blocks_path = false;
+        sim_r.world.insert(obs_r, no_r);
+
+        let mut r_arr = 0u32;
+        let mut r_blk = 0u32;
+        let mut r_cur = 0u64;
+        for _ in 0..3 {
+            sim_r.step().unwrap();
+            let (a, b) = count_events(&sim_r, e_r, &mut r_cur);
+            r_arr += a;
+            r_blk += b;
+        }
+        let st_r_pre = sim_r
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_r)
+            .unwrap()
+            .clone();
+        assert_eq!(st_r_pre.status, NavAgentStatus::Blocked);
+        assert_eq!(r_blk, 1);
+        assert_eq!(r_arr, 0);
+
+        sim_r
+            .world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(obs_r)
+            .unwrap()
+            .translation = Vec3::new(-4.0, 0.5, -4.0);
+        for _ in 0..30 {
+            sim_r.step().unwrap();
+            let (a, b) = count_events(&sim_r, e_r, &mut r_cur);
+            r_arr += a;
+            r_blk += b;
+        }
+        let st_r = sim_r
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_r)
+            .unwrap()
+            .clone();
+        let paths_r = sim_r
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert!(
+            paths_r >= 5,
+            "11c must exercise periodic repathing during low-accel recovery, paths={paths_r}"
+        );
+        assert_eq!(
+            st_r.status,
+            NavAgentStatus::Arrived,
+            "11c low-accel recovery must reach Arrived, st={st_r:?}"
+        );
+        assert_eq!(st_r.velocity, Vec3::ZERO);
+        assert_eq!(r_blk, 1);
+        assert_eq!(r_arr, 1);
+    }
+
+    // 12. `integrate_transforms = false` at `tol = 0.04 m` inside `0.15 m` of a reachable goal
+    //     must remain `Moving` with non-zero velocity toward the goal (never `Blocked`).
+    {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .integrate_transforms = false;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let goal = p(2.0, 0.0);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(1.92, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(0.04)
+                .with_target(goal),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..10 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Moving);
+        assert!(
+            st.velocity.x > 0.1,
+            "steering-only mode must drive toward goal inside 0.15 m, got {:?}",
+            st.velocity
+        );
+        assert_eq!(arrived_events, 0);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 13. `PathStatus::Partial` (capped `max_astar_expansions`) with `tol = 0.04 m` walks to
+    //     within `0.04 m` of its partial frontier, stops as `Blocked` once, and holds still.
+    {
+        let mut verts = Vec::new();
+        let mut polys = Vec::new();
+        for i in 0..=24u32 {
+            let x = i as f32 * 2.0;
+            verts.push(p(x, 0.0));
+            verts.push(p(x, 2.0));
+        }
+        for i in 0..24u32 {
+            let b = i * 2;
+            polys.push(PolyInput::new(vec![b, b + 1, b + 3, b + 2]));
+        }
+        let strip = NavMesh::from_polys(verts, &polys).unwrap();
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .max_astar_expansions = 16;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(strip);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(1.0, 1.0)));
+        let mut ag = NavAgent::new(0.34, 10.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(p(47.0, 1.0));
+        ag.repath_interval = 0.0;
+        sim.world.insert(e, ag);
+
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..300 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Blocked);
+        let last_wp = *st.path.last().expect("partial path retains frontier");
+        assert!(
+            last_wp.x < 40.0,
+            "partial path must stop short of x=47.0, got {last_wp:?}"
+        );
+        assert!(
+            pos.distance(last_wp) <= 0.04,
+            "partial agent must settle within tol=0.04 of frontier {last_wp:?}, pos={pos:?}"
+        );
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(blocked_events, 1);
+        assert_eq!(arrived_events, 0);
+    }
+
+    // 14. `max_speed == 0.0` inside `0.15 m` of a reachable on-mesh goal with `tol = 0.04 m`
+    //     stays `Moving` with zero velocity rather than falsely marking `Blocked`.
+    {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(1.92, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.0)
+                .with_arrival_tolerance(0.04)
+                .with_target(p(2.0, 0.0)),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..30 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(st.status, NavAgentStatus::Moving);
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert_eq!(arrived_events, 0);
+        assert_eq!(blocked_events, 0);
+    }
+
+    // 15. Peer push-out displacing a `Blocked` off-mesh agent back beyond `tol = 0.04 m` lets
+    //     it step cleanly back within 0.04 m (full XZ) of `(5.0, 0.0, 0.0)` without event spam.
+    {
+        let app = nav_app(60);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let frontier = p(5.0, 0.0);
+        let e_off = sim.world.spawn();
+        sim.world
+            .insert(e_off, Transform::from_translation(p(4.0, 0.0)));
+        let mut ag_off = NavAgent::new(0.35, 3.0)
+            .with_arrival_tolerance(0.04)
+            .with_target(p(8.0, 0.0));
+        ag_off.repath_interval = 0.0;
+        sim.world.insert(e_off, ag_off);
+
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..90 {
+            sim.step().unwrap();
+            let (_, b) = count_events(&sim, e_off, &mut ev_cursor);
+            blocked_events += b;
+        }
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_off)
+                .unwrap()
+                .status,
+            NavAgentStatus::Blocked
+        );
+        assert_eq!(blocked_events, 1);
+
+        // Spawn an overlapping peer beside `e_off` at `(4.95, 0.0, 0.25)` to displace it > 0.04 m
+        // from `(5.0, 0.0, 0.0)`, then let the peer walk away so `e_off` recovers in full XZ.
+        let peer = sim.world.spawn();
+        sim.world
+            .insert(peer, Transform::from_translation(p(4.95, 0.25)));
+        sim.world.insert(
+            peer,
+            NavAgent::new(0.35, 3.0)
+                .with_arrival_tolerance(0.1)
+                .with_target(p(1.0, 3.0)),
+        );
+        sim.step().unwrap();
+        let (_, b0) = count_events(&sim, e_off, &mut ev_cursor);
+        blocked_events += b0;
+        let nudged_pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_off)
+            .unwrap()
+            .translation;
+        assert!(
+            nudged_pos.distance(frontier) > 0.04,
+            "peer must genuinely displace e_off beyond tol=0.04 m, got {nudged_pos:?}"
+        );
+
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let (_, b) = count_events(&sim, e_off, &mut ev_cursor);
+            blocked_events += b;
+        }
+        let pos_off = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_off)
+            .unwrap()
+            .translation;
+        let st_off = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_off)
+            .unwrap()
+            .clone();
+        assert_eq!(st_off.status, NavAgentStatus::Blocked);
+        assert!(
+            pos_off.distance(frontier) <= 0.04,
+            "e_off must recover in full XZ within 0.04 m of {frontier:?}, got {pos_off:?}"
+        );
+        assert_eq!(st_off.velocity, Vec3::ZERO);
+        assert_eq!(blocked_events, 1, "peer nudge must not spam Blocked events");
+
+        // 15b. Low-accel (`max_accel = 0.1`) displaced-frontier recovery while already `Blocked`
+        //      must zero velocity immediately upon re-entering `dist <= 0.04` instead of coasting.
+        let mut sim_la15 = default_sim(&app);
+        sim_la15
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e_la15 = sim_la15.world.spawn();
+        sim_la15
+            .world
+            .insert(e_la15, Transform::from_translation(p(4.99, 0.0)));
+        let mut ag_la15 = NavAgent::new(0.34, 0.9)
+            .with_arrival_tolerance(0.04)
+            .with_target(p(8.0, 0.0));
+        ag_la15.max_accel = 0.1;
+        ag_la15.repath_interval = 0.0;
+        sim_la15.world.insert(e_la15, ag_la15);
+        sim_la15.step().unwrap();
+        assert_eq!(
+            sim_la15
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_la15)
+                .unwrap()
+                .status,
+            NavAgentStatus::Blocked
+        );
+        // Nudge `e_la15` outside `hold_tol` (`0.04 m`) and let it steer back in with `max_accel = 0.1`.
+        sim_la15
+            .world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(e_la15)
+            .unwrap()
+            .translation = p(4.90, 0.0);
+        let mut entered_tol_tick = None;
+        for tick in 0..300 {
+            sim_la15.step().unwrap();
+            let pos = sim_la15
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e_la15)
+                .unwrap()
+                .translation;
+            let st = sim_la15
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_la15)
+                .unwrap()
+                .clone();
+            if pos.distance(frontier) <= 0.04 {
+                assert_eq!(
+                    st.velocity,
+                    Vec3::ZERO,
+                    "15b must zero velocity immediately on re-entering hold_tol (tick {tick}), pos={pos:?}"
+                );
+                entered_tol_tick = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            entered_tol_tick.is_some(),
+            "15b low-accel Blocked agent must re-enter hold_tol"
+        );
+        // Step several more ticks and verify it stays stopped inside `0.04 m` without coasting out.
+        for _ in 0..15 {
+            sim_la15.step().unwrap();
+            let pos = sim_la15
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e_la15)
+                .unwrap()
+                .translation;
+            let st = sim_la15
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_la15)
+                .unwrap()
+                .clone();
+            assert!(pos.distance(frontier) <= 0.04, "15b coasted out: {pos:?}");
+            assert_eq!(st.velocity, Vec3::ZERO);
+            assert_eq!(st.status, NavAgentStatus::Blocked);
+        }
+    }
+
+    // 16. Vertical-locked (`integrate_transforms = true, snap_to_surface = false`) agents under an
+    //     elevated quad (`y = 1.5`) transition cleanly to `Blocked` both directly under an on-deck
+    //     target (16a) and within `(1e-12, 1e-5]` of a displaced off-mesh frontier (16b).
+    {
+        let high_quad = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, 1.5, -5.0),
+                Vec3::new(-5.0, 1.5, 5.0),
+                Vec3::new(5.0, 1.5, 5.0),
+                Vec3::new(5.0, 1.5, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let app = nav_app(30);
+
+        // 16a. Directly beneath reachable on-deck target (`dist_last == 0.0`).
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .snap_to_surface = false;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(high_quad.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(0.04)
+                .with_target(Vec3::new(0.0, 1.5, 0.0)),
+        );
+        let mut arrived_events = 0u32;
+        let mut blocked_events = 0u32;
+        let mut ev_cursor = 0u64;
+        for _ in 0..30 {
+            sim.step().unwrap();
+            let (a, b) = count_events(&sim, e, &mut ev_cursor);
+            arrived_events += a;
+            blocked_events += b;
+        }
+        let st = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let paths_a = sim
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert_eq!(st.status, NavAgentStatus::Blocked);
+        assert_eq!(st.velocity, Vec3::ZERO);
+        assert!(paths_a >= 2, "16a periodic repath must execute");
+        assert_eq!(blocked_events, 1);
+        assert_eq!(arrived_events, 0);
+
+        // 16b. Displaced off-mesh frontier entering `(1e-12, 1e-5]` under `STEER_EPS`.
+        let mut sim_disp = default_sim(&app);
+        sim_disp
+            .world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .snap_to_surface = false;
+        sim_disp
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(high_quad);
+        let e_disp = sim_disp.world.spawn();
+        sim_disp
+            .world
+            .insert(e_disp, Transform::from_translation(p(4.9998, 0.0)));
+        let mut ag_disp = NavAgent::new(0.34, 0.00585)
+            .with_arrival_tolerance(0.04)
+            .with_target(Vec3::new(5.10, 1.5, 0.0));
+        ag_disp.repath_interval = 0.25;
+        sim_disp.world.insert(e_disp, ag_disp);
+        let mut disp_arr = 0u32;
+        let mut disp_blk = 0u32;
+        let mut disp_cur = 0u64;
+        for _ in 0..30 {
+            sim_disp.step().unwrap();
+            let (a, b) = count_events(&sim_disp, e_disp, &mut disp_cur);
+            disp_arr += a;
+            disp_blk += b;
+        }
+        let pos_disp = sim_disp
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e_disp)
+            .unwrap()
+            .translation;
+        let st_disp = sim_disp
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_disp)
+            .unwrap()
+            .clone();
+        let paths_disp = sim_disp
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        let d_disp = 5.0 - pos_disp.x;
+        assert!(
+            d_disp > 1e-12 && d_disp <= 1e-5,
+            "16b must non-vacuously land inside (1e-12, 1e-5], got d={d_disp}"
+        );
+        assert!(paths_disp >= 2, "16b periodic repath must execute");
+        assert_eq!(st_disp.status, NavAgentStatus::Blocked);
+        assert_eq!(st_disp.velocity, Vec3::ZERO);
+        assert_eq!(disp_blk, 1);
+        assert_eq!(disp_arr, 0);
+    }
+
+    // 17. Snapshot/restore determinism parity at tol=0.01 m across a mid-approach (< 0.15 m) snap.
+    {
+        let app = nav_app(30);
+        let mut sim_a = default_sim(&app);
+        let mut sim_b = default_sim(&app);
+        let goal = p(2.0, 0.0);
+        for s in [&mut sim_a, &mut sim_b] {
+            s.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_quad.clone());
+            let e = s.world.spawn();
+            s.world.insert(e, Transform::from_translation(Vec3::ZERO));
+            s.world.insert(
+                e,
+                NavAgent::new(0.34, 0.9)
+                    .with_arrival_tolerance(0.01)
+                    .with_target(goal),
+            );
+        }
+        sim_a.steps(65).unwrap();
+        let mid_e = sim_a.world.try_column::<NavAgent>().unwrap().entities()[0];
+        let mid_pos = sim_a
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(mid_e)
+            .unwrap()
+            .translation;
+        let mid_st = sim_a
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(mid_e)
+            .unwrap()
+            .status;
+        assert_eq!(mid_st, NavAgentStatus::Moving);
+        assert!(
+            mid_pos.distance(goal) < 0.15 && mid_pos.distance(goal) > 0.01,
+            "snapshot must capture Moving inside (0.01, 0.15), got dist={:.5}",
+            mid_pos.distance(goal)
+        );
+        let snap = sim_a.snapshot();
+        sim_a.steps(115).unwrap();
+        sim_b.steps(180).unwrap();
+        assert_eq!(sim_a.hash().unwrap(), sim_b.hash().unwrap());
+        sim_b.restore(&snap).unwrap();
+        sim_b.steps(115).unwrap();
+        assert_eq!(sim_a.hash().unwrap(), sim_b.hash().unwrap());
+    }
+
+    // 18. Cross-seam `exact_micro_snap -> move_along_surface` `else` fallback,
+    //     periodic-repath-stable `stalled_at_boundary_wall`, and slow-agent forward progress.
+    {
+        let app = nav_app(30);
+        let tol = 0.03125_f32;
+        let two_quads = NavMesh::from_polys(
+            vec![
+                p(0.0, 0.0),
+                p(0.0, 5.0),
+                p(5.0, 5.0),
+                p(5.0, 0.0),
+                p(10.0, 5.0),
+                p(10.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+
+        // 18a. `150 um` cross-seam step (`> 1e-5`): `exact_micro_snap` rejects cross-poly snap,
+        //      falls back to `move_along_surface`, crosses cleanly onto poly 1, and arrives.
+        let mut sim_wide = default_sim(&app);
+        sim_wide
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(two_quads);
+        let e_wide = sim_wide.world.spawn();
+        sim_wide
+            .world
+            .insert(e_wide, Transform::from_translation(p(4.99995, 5.0)));
+        sim_wide.world.insert(
+            e_wide,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol)
+                .with_target(p(5.0001, 5.0 + tol)),
+        );
+        let mut w_arr = 0u32;
+        let mut w_blk = 0u32;
+        let mut w_cur = 0u64;
+        for _ in 0..10 {
+            sim_wide.step().unwrap();
+            let (a, b) = count_events(&sim_wide, e_wide, &mut w_cur);
+            w_arr += a;
+            w_blk += b;
+        }
+        let st_wide = sim_wide
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_wide)
+            .unwrap()
+            .clone();
+        assert_eq!(st_wide.status, NavAgentStatus::Arrived);
+        assert_eq!(st_wide.velocity, Vec3::ZERO);
+        assert_eq!(w_arr, 1);
+        assert_eq!(w_blk, 0);
+
+        // 18b. `7 um` cross-seam step colinear with outward normal (`<= 1e-5` inside
+        //      `move_along_surface`'s `rem_sq <= 1e-10` threshold) run across 60 ticks (past
+        //      multiple periodic repaths): stays `Blocked` with zero event flapping.
+        let seam_tri = NavMesh::from_polys(
+            vec![
+                p(0.0, 0.0),
+                p(0.0, 5.0),
+                p(5.0, 5.0),
+                p(5.0, 0.0),
+                p(10.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4]),
+            ],
+        )
+        .unwrap();
+        let mut sim_thin = default_sim(&app);
+        sim_thin
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(seam_tri);
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let last_wp_thin = p(5.000_004, 4.999_996);
+        let start_thin = p(4.999_999, 4.999_991);
+        let target_thin = last_wp_thin + Vec3::new(inv_s2, 0.0, inv_s2) * (tol - 1e-6);
+        let e_thin = sim_thin.world.spawn();
+        sim_thin
+            .world
+            .insert(e_thin, Transform::from_translation(start_thin));
+        sim_thin.world.insert(
+            e_thin,
+            NavAgent::new(0.34, 0.9)
+                .with_arrival_tolerance(tol)
+                .with_target(target_thin),
+        );
+        let mut t_arr = 0u32;
+        let mut t_blk = 0u32;
+        let mut t_computed = 0u32;
+        let mut t_cur = 0u64;
+        for _ in 0..60 {
+            sim_thin.step().unwrap();
+            let evs = sim_thin.world.try_events::<NavEvent>().unwrap();
+            for ev in evs.read_from(&mut t_cur) {
+                if ev.agent == e_thin {
+                    match ev.kind {
+                        NavEventKind::Arrived => t_arr += 1,
+                        NavEventKind::Blocked => t_blk += 1,
+                        NavEventKind::PathComputed => t_computed += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let st_thin = sim_thin
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_thin)
+            .unwrap()
+            .clone();
+        let paths_thin = sim_thin
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert!(paths_thin >= 2, "18b periodic repath must execute");
+        assert_eq!(st_thin.status, NavAgentStatus::Blocked);
+        assert_eq!(st_thin.velocity, Vec3::ZERO);
+        assert_eq!(t_blk, 1, "periodic repath must not flap Blocked events");
+        assert_eq!(
+            t_computed, 1,
+            "periodic repath must not emit PathComputed while stalled Blocked"
+        );
+        assert_eq!(t_arr, 0);
+
+        // 18c. Very slow valid agent (`max_speed = 0.001 m/s` at 60 Hz, `step_len = 1.67e-5 m`,
+        //      above `move_along_surface`'s `1e-5 m` minimum) making 100% of its commanded step
+        //      inside `2e-4 m` must remain `Moving` with monotonic progress until `Arrived`.
+        let app60 = nav_app(60);
+        let mut sim_slow = default_sim(&app60);
+        sim_slow
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_quad.clone());
+        let e_slow = sim_slow.world.spawn();
+        sim_slow
+            .world
+            .insert(e_slow, Transform::from_translation(p(4.99985, 0.0)));
+        sim_slow.world.insert(
+            e_slow,
+            NavAgent::new(0.34, 0.001)
+                .with_arrival_tolerance(0.04)
+                .with_target(p(5.03999, 0.0)),
+        );
+        let mut prev_x = 4.99985_f32;
+        let mut slow_arr = 0u32;
+        let mut slow_blk = 0u32;
+        let mut slow_cur = 0u64;
+        for tick in 0..8 {
+            sim_slow.step().unwrap();
+            let (a, b) = count_events(&sim_slow, e_slow, &mut slow_cur);
+            slow_arr += a;
+            slow_blk += b;
+            let cur_x = sim_slow
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e_slow)
+                .unwrap()
+                .translation
+                .x;
+            assert!(
+                cur_x > prev_x,
+                "slow agent must strictly advance on tick {tick}: prev_x={prev_x}, cur_x={cur_x}"
+            );
+            let st_mid = sim_slow
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_slow)
+                .unwrap()
+                .status;
+            assert_eq!(
+                st_mid,
+                NavAgentStatus::Moving,
+                "slow agent must remain Moving while closing on tick {tick}"
+            );
+            prev_x = cur_x;
+        }
+        for _ in 0..4 {
+            sim_slow.step().unwrap();
+            let (a, b) = count_events(&sim_slow, e_slow, &mut slow_cur);
+            slow_arr += a;
+            slow_blk += b;
+        }
+        let st_slow = sim_slow
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_slow)
+            .unwrap()
+            .clone();
+        assert_eq!(st_slow.status, NavAgentStatus::Arrived);
+        assert_eq!(st_slow.velocity, Vec3::ZERO);
+        assert_eq!(slow_blk, 0);
+        assert_eq!(slow_arr, 1);
+
+        // 18b-low-accel: Low-accel (`max_accel = 0.1` @ 120 Hz) cross-seam micro-stall stays
+        //                `Blocked` without flapping `Blocked` or `PathComputed` events.
+        let seam_tri_la = NavMesh::from_polys(
+            vec![
+                p(0.0, 0.0),
+                p(0.0, 5.0),
+                p(5.0, 5.0),
+                p(5.0, 0.0),
+                p(10.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4]),
+            ],
+        )
+        .unwrap();
+        let app120 = nav_app(120);
+        let mut sim_la = default_sim(&app120);
+        sim_la
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(seam_tri_la);
+        let u = (1.0_f64 / ((1u64 << 21) as f64)) as f32;
+        let last_wp_la = p(5.0 + 8.0 * u, 5.0 - 8.0 * u);
+        let start_la = p(5.0 - 5.0 * u, 5.0 - 21.0 * u);
+        let target_la = last_wp_la + Vec3::new(inv_s2, 0.0, inv_s2) * (tol - 1e-6);
+        let e_la = sim_la.world.spawn();
+        sim_la
+            .world
+            .insert(e_la, Transform::from_translation(start_la));
+        let mut ag_la = NavAgent::new(0.34, 0.9)
+            .with_arrival_tolerance(tol)
+            .with_target(target_la);
+        ag_la.max_accel = 0.1;
+        ag_la.repath_interval = 0.005;
+        sim_la.world.insert(e_la, ag_la);
+        let mut la_arr = 0u32;
+        let mut la_blk = 0u32;
+        let mut la_computed = 0u32;
+        let mut la_cur = 0u64;
+        for _ in 0..40 {
+            sim_la.step().unwrap();
+            let evs = sim_la.world.try_events::<NavEvent>().unwrap();
+            for ev in evs.read_from(&mut la_cur) {
+                if ev.agent == e_la {
+                    match ev.kind {
+                        NavEventKind::Arrived => la_arr += 1,
+                        NavEventKind::Blocked => la_blk += 1,
+                        NavEventKind::PathComputed => la_computed += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let st_la_even = sim_la
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_la)
+            .unwrap()
+            .clone();
+        let paths_la = sim_la
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .paths_computed;
+        assert!(paths_la >= 2, "18b-low-accel periodic repath must execute");
+        assert_eq!(st_la_even.status, NavAgentStatus::Blocked);
+        assert_eq!(
+            st_la_even.velocity,
+            Vec3::ZERO,
+            "18b-low-accel even tick must zero velocity after unperturbed stall tick"
+        );
+        // Step one more tick (odd tick 41): low-accel ramp takes 1 clamped velocity tick while
+        // keeping `status == Blocked` and emitting zero duplicate events.
+        sim_la.step().unwrap();
+        {
+            let evs = sim_la.world.try_events::<NavEvent>().unwrap();
+            for ev in evs.read_from(&mut la_cur) {
+                if ev.agent == e_la {
+                    match ev.kind {
+                        NavEventKind::Arrived => la_arr += 1,
+                        NavEventKind::Blocked => la_blk += 1,
+                        NavEventKind::PathComputed => la_computed += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let st_la_odd = sim_la
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_la)
+            .unwrap()
+            .clone();
+        assert_eq!(st_la_odd.status, NavAgentStatus::Blocked);
+        assert!(
+            st_la_odd.velocity.length() > 0.0,
+            "18b-low-accel odd tick documents the recurring accel-clamped ramp tick"
+        );
+        sim_la.step().unwrap();
+        let st_la_next_zero = sim_la
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_la)
+            .unwrap()
+            .clone();
+        assert_eq!(st_la_next_zero.status, NavAgentStatus::Blocked);
+        assert_eq!(st_la_next_zero.velocity, Vec3::ZERO);
+        assert_eq!(la_blk, 1);
+        assert_eq!(la_computed, 1);
+        assert_eq!(la_arr, 0);
+
+        // 18d. Independent `same_poly_snap` guard isolation (`18d-y` isolates `surface_y_eps`
+        //      while `endpoint_reaches_target(clamped, ...)` is `true`; `18d-env` isolates
+        //      `endpoint_reaches_target(clamped, ...)` while `surface_y_eps` is `true`). Both
+        //      seed the real empty-obstacle hash so Step `3b` does not replan, and place the agent
+        //      `5e-6 m` (`<= 1e-5 m`) short so `same_poly_snap == false` leaves `x == start_st_x`
+        //      while `same_poly_snap == true` would snap `x` to `2.0`.
+        let empty_obs_hash = {
+            let mut probe = default_sim(&app);
+            probe
+                .world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_quad.clone());
+            let ep = probe.world.spawn();
+            probe
+                .world
+                .insert(ep, Transform::from_translation(p(0.0, 0.0)));
+            probe
+                .world
+                .insert(ep, NavAgent::new(0.34, 1.5).with_target(p(1.0, 0.0)));
+            probe.step().unwrap();
+            probe
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(ep)
+                .unwrap()
+                .cached_obstacle_hash
+        };
+        assert_ne!(empty_obs_hash, 0);
+        let start_st_x = 2.0_f32 - 5e-6_f32;
+        for (label, upper_y, target_st) in [
+            (
+                "18d-y (surface_y_eps alone)",
+                0.30_f32,
+                Vec3::new(2.0 + 0.03125, 0.30, 2.0),
+            ),
+            (
+                "18d-env (endpoint_reaches_target alone)",
+                5e-5_f32,
+                Vec3::new(2.0, 0.35002, 2.0),
+            ),
+        ] {
+            let stacked_mesh = NavMesh::from_polys(
+                vec![
+                    // Lower deck poly 0: y = 0.0, x in [0, 4], z in [0, 4]
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, 0.0),
+                    // Overhanging upper deck poly 1: y = upper_y, x in [0, 4], z in [0, 4]
+                    Vec3::new(0.0, upper_y, 0.0),
+                    Vec3::new(0.0, upper_y, 4.0),
+                    Vec3::new(4.0, upper_y, 4.0),
+                    Vec3::new(4.0, upper_y, 0.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![4, 5, 6, 7]),
+                ],
+            )
+            .unwrap();
+            let mut sim_st = default_sim(&app);
+            sim_st
+                .world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(stacked_mesh);
+            let e_st = sim_st.world.spawn();
+            sim_st.world.insert(
+                e_st,
+                Transform::from_translation(Vec3::new(start_st_x, 0.0, 2.0)),
+            );
+            let mut ag_st = NavAgent::new(0.34, 1.5)
+                .with_arrival_tolerance(0.03125)
+                .with_target(target_st);
+            ag_st.status = NavAgentStatus::Moving;
+            ag_st.path = vec![
+                Vec3::new(start_st_x, 0.0, 2.0),
+                Vec3::new(2.0, upper_y, 2.0),
+            ];
+            ag_st.waypoint_index = 1;
+            ag_st.cached_target = Some(target_st);
+            ag_st.cached_mesh_version = sim_st.world.try_opaque::<NavMesh>().unwrap().version();
+            ag_st.cached_obstacle_hash = empty_obs_hash;
+            ag_st.repath_interval = 0.0;
+            sim_st.world.insert(e_st, ag_st);
+            let paths_st_before = sim_st
+                .world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .paths_computed;
+            sim_st.step().unwrap();
+            let paths_st_after = sim_st
+                .world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .paths_computed;
+            let pos_st = sim_st
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e_st)
+                .unwrap()
+                .translation;
+            let st_st = sim_st
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_st)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                paths_st_after, paths_st_before,
+                "{label}: must not replan in Step 3b so Step 5 same_poly_snap executes"
+            );
+            assert_eq!(
+                pos_st.x, start_st_x,
+                "{label}: must reject same_poly_snap and fall back to move_along_surface, pos={pos_st:?}"
+            );
+            assert!(
+                pos_st.y.abs() <= 1e-4,
+                "{label}: lower-deck agent must remain on y=0.0, pos={pos_st:?}"
+            );
+            assert_eq!(
+                st_st.status,
+                NavAgentStatus::Blocked,
+                "{label}: lower-deck agent at y=0.0 must end Blocked (never Arrived or Unreachable), st={st_st:?}"
+            );
+        }
+
+        // 18e. Non-axis-aligned slow micro-step (`max_speed = 0.0005 m/s` @ 60 Hz,
+        //      `step_len = 8.33e-6 m <= 1e-5 m`) where `clamp_xz_length(pref_vel, max_speed) != pref_vel`
+        //      by 1 ULP must recognize `unperturbed_vel` and terminate cleanly as `Blocked` across
+        //      both avoidance-enabled `(2, 1.0)` and avoidance-disabled `(2, 0.0)` / `(0, 1.0)` modes.
+        let max_sp_18e = 0.0005_f32;
+        let tol_18e = 0.03125_f32;
+        let goal_18e = p(5.03125, 0.0);
+        let (start_18e, last_wp_18e) = (1..256u32)
+            .find_map(|k| {
+                let rx = (k as f32) * 0.037 + 0.11;
+                let rz = ((257 - k) as f32) * 0.029 + 0.07;
+                let rlen = (rx * rx + rz * rz).sqrt();
+                let dx = (rx / rlen) * 1e-4;
+                let dz = (rz / rlen) * 1e-4;
+                let wp = p(5.0, 0.0);
+                let st = p(5.0 - dx, -dz);
+                let to_wp = Vec3::new(wp.x - st.x, 0.0, wp.z - st.z);
+                let dist = (to_wp.x * to_wp.x + to_wp.z * to_wp.z).sqrt();
+                let pref = Vec3::new(
+                    (to_wp.x / dist) * max_sp_18e,
+                    0.0,
+                    (to_wp.z / dist) * max_sp_18e,
+                );
+                let clamped = scrim_nav::query::clamp_xz_length(pref, max_sp_18e);
+                (clamped != pref
+                    && st.x < 5.0
+                    && st.z.abs() < 4.0
+                    && st.distance(goal_18e) > tol_18e)
+                    .then_some((st, wp))
+            })
+            .expect(
+                "18e must find a non-axis-aligned direction where clamp_xz_length differs by 1 ULP",
+            );
+        assert!(start_18e.distance(last_wp_18e) <= 1.5e-4);
+        assert!(start_18e.distance(goal_18e) > tol_18e);
+        for (avoid_iters, avoid_weight) in [(2u32, 1.0_f32), (2u32, 0.0_f32), (0u32, 1.0_f32)] {
+            let mut sim_18e = default_sim(&app60);
+            sim_18e
+                .world
+                .try_resource_mut::<NavConfig>()
+                .unwrap()
+                .avoidance_iterations = avoid_iters;
+            sim_18e
+                .world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_quad.clone());
+            let e_18e = sim_18e.world.spawn();
+            sim_18e
+                .world
+                .insert(e_18e, Transform::from_translation(start_18e));
+            let mut ag_18e = NavAgent::new(0.34, max_sp_18e)
+                .with_arrival_tolerance(tol_18e)
+                .with_target(goal_18e);
+            ag_18e.avoidance_weight = avoid_weight;
+            sim_18e.world.insert(e_18e, ag_18e);
+            let mut e18_arr = 0u32;
+            let mut e18_blk = 0u32;
+            let mut e18_cur = 0u64;
+            for _ in 0..10 {
+                sim_18e.step().unwrap();
+                let (a, b) = count_events(&sim_18e, e_18e, &mut e18_cur);
+                e18_arr += a;
+                e18_blk += b;
+            }
+            let st_18e = sim_18e
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e_18e)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                st_18e.status,
+                NavAgentStatus::Blocked,
+                "18e (iters={avoid_iters}, weight={avoid_weight}) must terminate as Blocked: {st_18e:?}"
+            );
+            assert_eq!(
+                st_18e.velocity,
+                Vec3::ZERO,
+                "iters={avoid_iters}, weight={avoid_weight}"
+            );
+            assert_eq!(e18_blk, 1, "iters={avoid_iters}, weight={avoid_weight}");
+            assert_eq!(e18_arr, 0, "iters={avoid_iters}, weight={avoid_weight}");
+        }
+    }
+}

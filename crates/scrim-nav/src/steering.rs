@@ -7,7 +7,7 @@ use scrim_math::dmath;
 use scrim_math::glam::Vec3;
 use scrim_math::hash::Fnv1a64;
 
-use crate::mesh::{NavMesh, NavPoint, try_normalize_xz};
+use crate::mesh::{NavMesh, NavPoint, try_normalize_xz, vec3_len_sq};
 use crate::nav_err;
 use crate::query::{
     ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz, find_path,
@@ -26,6 +26,7 @@ struct AgentWork {
     agent: NavAgent,
     pref_vel: Vec3,
     steered_vel: Vec3,
+    unperturbed_vel: bool,
     nav_point: Option<NavPoint>,
 }
 
@@ -107,6 +108,39 @@ fn occluded_by_same_obstacle(
         .any(|o| o.push_out_xz(wp, radius).is_some() && o.push_out_xz(pos, radius + 0.15).is_some())
 }
 
+/// Minimum horizontal distance (`m`) to an intermediate waypoint or displaced frontier below
+/// which steering zeroes preferred velocity.
+const STEER_EPS: f32 = 1e-5;
+
+/// Sub-micrometer normalization floor (`m`) used when closing the final micro-step onto a
+/// reachable goal endpoint (`endpoint_reaches_target == true`).
+const REACHABLE_STEER_EPS: f32 = 1e-12;
+
+/// Returns `true` when `last_wp` lies within the agent's arrival envelope of `target`
+/// (meaning reaching `last_wp` satisfies `Arrived` rather than stopping short at a displaced
+/// off-mesh or vertically offset frontier).
+#[inline]
+fn endpoint_reaches_target(last_wp: Vec3, target: Vec3, arrival_tol: f32, vert_tol: f32) -> bool {
+    dist_sq_xz(last_wp, target).sqrt() <= arrival_tol && (last_wp.y - target.y).abs() <= vert_tol
+}
+
+/// Returns `(reaches_target, reach_tol, steer_eps)` for `last_wp` relative to `target`.
+///
+/// - When `last_wp` lies outside the arrival envelope of `target` (e.g., an off-mesh target
+///   snapped onto the navmesh boundary or a vertically offset target beyond `vert_tol`),
+///   `reach_tol = arrival_tol` and `steer_eps = STEER_EPS`.
+/// - When `last_wp` lies inside the arrival envelope of `target` (a reachable on-mesh target
+///   or a within-tolerance boundary), both `reach_tol` and `steer_eps` tighten to
+///   `REACHABLE_STEER_EPS` so steering closes all the way to `last_wp` instead of halting early.
+#[inline]
+fn frontier_tols(last_wp: Vec3, target: Vec3, arrival_tol: f32, vert_tol: f32) -> (bool, f32, f32) {
+    if endpoint_reaches_target(last_wp, target, arrival_tol, vert_tol) {
+        (true, REACHABLE_STEER_EPS, REACHABLE_STEER_EPS)
+    } else {
+        (false, arrival_tol, STEER_EPS)
+    }
+}
+
 /// Deterministic fixed-timestep navigation system scheduled as `nav::step`.
 pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let dt = ctx.dt();
@@ -175,6 +209,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 agent: ag.clone(),
                 pref_vel: Vec3::ZERO,
                 steered_vel: ag.velocity,
+                unperturbed_vel: false,
                 nav_point: None,
             });
         }
@@ -355,10 +390,64 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         // Detect if the snapped navmesh endpoint is already reached (off-mesh target)
                         // or is occluded by an obstacle while the agent is already at its rim.
                         let vert_tol = arrival_vert_tol(&cfg, &aw.agent);
+                        // `find_path` (planar same-polygon fast paths and `funnel_string_pull_with_portals`)
+                        // collapses `goal_pt.pos` when within `1e-4 m` (`1e-8` squared) of the preceding
+                        // waypoint (`start_pt.pos` or an emitted corner). Recover `goal_pt.pos` when
+                        // stepping onto it satisfies `Arrived` so slightly off-mesh targets inside
+                        // `arrival_tolerance` do not prematurely classify as `Blocked`.
+                        if res.waypoints.len() < MAX_AGENT_PATH_LEN
+                            && let Some(&last_wp) = res.waypoints.last()
+                            && !endpoint_reaches_target(
+                                last_wp,
+                                need.target,
+                                aw.agent.arrival_tolerance,
+                                vert_tol,
+                            )
+                            && {
+                                let coord_scale = dmath::max(
+                                    dmath::max(
+                                        dmath::max(last_wp.x.abs(), last_wp.y.abs()),
+                                        last_wp.z.abs(),
+                                    ),
+                                    dmath::max(
+                                        dmath::max(need.target.x.abs(), need.target.y.abs()),
+                                        need.target.z.abs(),
+                                    ),
+                                );
+                                let slack = dmath::max(1e-3, coord_scale * 2.0 * f32::EPSILON);
+                                dist_sq_xz(last_wp, need.target).sqrt()
+                                    <= aw.agent.arrival_tolerance + slack
+                                    && (last_wp.y - need.target.y).abs() <= vert_tol + slack
+                            }
+                            && let Some(goal_np) = nearest_point(
+                                &mesh,
+                                need.target,
+                                cfg.max_vertical_snap,
+                                aw.agent.mask,
+                            )?
+                            && goal_np.pos != last_wp
+                            && vec3_len_sq(goal_np.pos - last_wp) <= 1e-8
+                            && endpoint_reaches_target(
+                                goal_np.pos,
+                                need.target,
+                                aw.agent.arrival_tolerance,
+                                vert_tol,
+                            )
+                        {
+                            res.waypoints.push(goal_np.pos);
+                        }
+                        let vertical_locked = cfg.integrate_transforms && !cfg.snap_to_surface;
                         let at_snapped_end = res.waypoints.last().is_some_and(|&last_wp| {
-                            let reach_tol = dmath::max(aw.agent.arrival_tolerance, 0.15);
-                            let at_end = dist_sq_xz(aw.pos, last_wp).sqrt() <= reach_tol
-                                && (aw.pos.y - last_wp.y).abs() <= vert_tol;
+                            let (_, reach_tol, steer_eps) = frontier_tols(
+                                last_wp,
+                                need.target,
+                                aw.agent.arrival_tolerance,
+                                vert_tol,
+                            );
+                            let dist_last = dist_sq_xz(aw.pos, last_wp).sqrt();
+                            let at_end = dist_last <= reach_tol
+                                && ((aw.pos.y - last_wp.y).abs() <= vert_tol
+                                    || (vertical_locked && dist_last <= steer_eps));
                             let occluded_rim = occluded_by_same_obstacle(
                                 &obs_footprints,
                                 last_wp,
@@ -368,15 +457,35 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                             at_end || occluded_rim
                         });
 
+                        let keep_stalled_blocked = prev_status == NavAgentStatus::Blocked
+                            && !state_invalidated
+                            && res.waypoints.last().is_some_and(|&last_wp| {
+                                aw.agent.path.last() == Some(&last_wp)
+                                    && cfg.integrate_transforms
+                                    && cfg.snap_to_surface
+                                    && endpoint_reaches_target(
+                                        last_wp,
+                                        need.target,
+                                        aw.agent.arrival_tolerance,
+                                        vert_tol,
+                                    )
+                                    && dist_sq_xz(aw.pos, last_wp).sqrt() <= 2e-4
+                                    && (aw.pos.y - last_wp.y).abs() <= vert_tol
+                            });
+
                         let wp_idx = if res.waypoints.len() > 1 { 1 } else { 0 };
                         let plen = res.waypoints.len() as u32;
                         aw.agent.path = res.waypoints;
                         aw.agent.waypoint_index = wp_idx;
 
-                        if at_snapped_end {
+                        if at_snapped_end || keep_stalled_blocked {
                             aw.agent.status = NavAgentStatus::Blocked;
                             aw.agent.velocity = Vec3::ZERO;
-                            aw.steered_vel = Vec3::ZERO;
+                            // Preserve `aw.steered_vel` on `keep_stalled_blocked && !at_snapped_end`
+                            // so low-accel recovery (`repath_interval <= dt`) can ramp past `1e-5 m/tick`.
+                            if at_snapped_end {
+                                aw.steered_vel = Vec3::ZERO;
+                            }
                             if prev_status != NavAgentStatus::Blocked || state_invalidated {
                                 repath_events[idx] = Some(NavEvent {
                                     agent: aw.entity,
@@ -475,23 +584,46 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
 
             // If a `Blocked` agent is already resting at its snapped frontier endpoint OR
             // pinned at an obstacle rim occluding its final waypoint, hold still cleanly.
+            let vert_tol = arrival_vert_tol(&cfg, &aw.agent);
+            let (_, hold_tol, steer_eps) = if is_last && let Some(target) = aw.agent.target {
+                frontier_tols(wp, target, aw.agent.arrival_tolerance, vert_tol)
+            } else {
+                (false, aw.agent.arrival_tolerance, STEER_EPS)
+            };
             let at_occluded_rim = aw.agent.status == NavAgentStatus::Blocked
                 && is_last
                 && occluded_by_same_obstacle(&obs_footprints, wp, aw.pos, aw.agent.radius);
             if (aw.agent.status == NavAgentStatus::Blocked
                 && is_last
-                && dist_wp <= dmath::max(aw.agent.arrival_tolerance, 0.15))
+                && dist_wp <= hold_tol
+                && (aw.pos.y - wp.y).abs() <= vert_tol)
                 || at_occluded_rim
             {
                 aw.pref_vel = Vec3::ZERO;
-            } else if dist_wp > 1e-5 && aw.agent.max_speed > 0.0 {
+            } else if dist_wp > steer_eps && aw.agent.max_speed > 0.0 {
                 let dir = Vec3::new(to_wp.x / dist_wp, 0.0, to_wp.z / dist_wp);
                 let mut desired_speed = aw.agent.max_speed;
                 if is_last {
-                    // Smooth kinematic braking on final approach without stalling asymptotically.
+                    // Smooth kinematic braking on final approach without stalling asymptotically,
+                    // keeping target displacement in `[1, 2) ULP` of `coord_scale` at large
+                    // coordinates whenever `max_speed` exceeds the directional
+                    // `> 0.5 / max(|dir.x|, |dir.z|) ULP/tick` rounding threshold.
                     let brake = (2.0 * aw.agent.max_accel * dist_wp).sqrt();
                     let one_tick = dist_wp / dt;
-                    desired_speed = dmath::min(desired_speed, dmath::min(brake, one_tick));
+                    let coord_scale = dmath::max(
+                        dmath::max(aw.pos.x.abs(), aw.pos.z.abs()),
+                        dmath::max(wp.x.abs(), wp.z.abs()),
+                    );
+                    let ulp_step = coord_scale * f32::EPSILON;
+                    let min_progress_speed = if ulp_step > 0.0 {
+                        dmath::min(one_tick, ulp_step / dt)
+                    } else {
+                        0.0
+                    };
+                    desired_speed = dmath::min(
+                        desired_speed,
+                        dmath::min(dmath::max(brake, min_progress_speed), one_tick),
+                    );
                 }
                 aw.pref_vel = Vec3::new(dir.x * desired_speed, 0.0, dir.z * desired_speed);
             } else {
@@ -646,7 +778,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         );
         let max_dv = aw.agent.max_accel * dt;
         let clamped_dv = clamp_xz_length(delta_v, max_dv);
-        let next_v = clamp_xz_length(
+        let mut next_v = clamp_xz_length(
             Vec3::new(
                 aw.steered_vel.x + clamped_dv.x,
                 0.0,
@@ -654,21 +786,95 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             ),
             aw.agent.max_speed,
         );
+        let clamped_pref_v = clamp_xz_length(aw.pref_vel, aw.agent.max_speed);
+        aw.unperturbed_vel = aw.pref_vel != Vec3::ZERO
+            && (target_v == aw.pref_vel || target_v == clamped_pref_v)
+            && clamped_dv == delta_v;
+        // On a `<= 200 µm` (`dist_last <= 2e-4 m`) reachable final micro-step with unperturbed
+        // velocity, compute `next_v` directly from `clamped_pref_v` so `steered_vel + (pref_vel - steered_vel)`
+        // cancellation cannot zero out or shrink `next_v` below `move_along_surface`'s `1e-5 m`
+        // threshold or skip `exact_micro_snap`.
+        let mut micro_target: Option<(Vec3, Vec3, f32, f32)> = None;
+        if matches!(
+            aw.agent.status,
+            NavAgentStatus::Moving | NavAgentStatus::Blocked
+        ) && aw.unperturbed_vel
+            && (aw.agent.waypoint_index as usize) + 1 >= aw.agent.path.len()
+            && let (Some(target), Some(&last_wp)) = (aw.agent.target, aw.agent.path.last())
+        {
+            let v_tol = arrival_vert_tol(&cfg, &aw.agent);
+            if endpoint_reaches_target(last_wp, target, aw.agent.arrival_tolerance, v_tol) {
+                let dist_last = dist_sq_xz(aw.pos, last_wp).sqrt();
+                if dist_last <= 2e-4 {
+                    next_v = clamped_pref_v;
+                    micro_target = Some((last_wp, target, v_tol, dist_last));
+                }
+            }
+        }
         aw.steered_vel = next_v;
         aw.agent.velocity = next_v;
 
         if cfg.integrate_transforms {
-            let proposed = clamp_nav_pos(Vec3::new(
+            let mut proposed = clamp_nav_pos(Vec3::new(
                 aw.pos.x + next_v.x * dt,
                 aw.pos.y,
                 aw.pos.z + next_v.z * dt,
             ));
+            // When closing a `<= 200 µm` (`dist_last <= 2e-4 m`) final 1-tick micro-step onto a
+            // reachable goal endpoint with unperturbed velocity, land directly on `last_wp.xz` so
+            // 1-ULP `dir * speed * dt` overshoot past a polygon boundary edge cannot trigger
+            // `move_along_surface`'s `1e-4 m` inward wall pullback, and bypass `move_along_surface`'s
+            // `1e-5 m` (`1e-10` squared) break threshold when `last_wp` lies on the agent's current
+            // walkable polygon.
+            let mut exact_micro_snap: Option<(Vec3, Vec3, f32)> = None;
+            if let Some((last_wp, target, v_tol, dist_last)) = micro_target {
+                let step_len = (next_v.x * next_v.x + next_v.z * next_v.z).sqrt() * dt;
+                if dist_last <= step_len * (1.0 + 1e-4) + 1e-7 {
+                    proposed = clamp_nav_pos(Vec3::new(last_wp.x, aw.pos.y, last_wp.z));
+                    exact_micro_snap = Some((last_wp, target, v_tol));
+                }
+            }
             let (moved_pos, moved_np) = if cfg.snap_to_surface && !mesh.is_empty() {
                 if let Some(start_np) =
                     nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?
                 {
-                    let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
-                    (np.pos, Some(np))
+                    if let Some((last_wp, target, v_tol)) = exact_micro_snap {
+                        let (clamped, _) = mesh.closest_point_on_poly(start_np.poly, last_wp);
+                        let y_scale = dmath::max(clamped.y.abs(), last_wp.y.abs());
+                        let surface_y_eps = dmath::max(1e-4, y_scale * 4.0 * f32::EPSILON);
+                        let same_poly_snap = (clamped.y - last_wp.y).abs() <= surface_y_eps
+                            && endpoint_reaches_target(
+                                clamped,
+                                target,
+                                aw.agent.arrival_tolerance,
+                                v_tol,
+                            )
+                            && (dist_sq_xz(clamped, last_wp)
+                                <= REACHABLE_STEER_EPS * REACHABLE_STEER_EPS
+                                || nearest_point(
+                                    &mesh,
+                                    target,
+                                    cfg.max_vertical_snap,
+                                    aw.agent.mask,
+                                )?
+                                .is_some_and(|goal_np| {
+                                    goal_np.poly == start_np.poly && goal_np.pos == last_wp
+                                }));
+                        if same_poly_snap {
+                            let np = NavPoint {
+                                pos: clamped,
+                                poly: start_np.poly,
+                                dist_sq: 0.0,
+                            };
+                            (np.pos, Some(np))
+                        } else {
+                            let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                            (np.pos, Some(np))
+                        }
+                    } else {
+                        let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                        (np.pos, Some(np))
+                    }
                 } else {
                     (proposed, None)
                 }
@@ -790,18 +996,48 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     path_len: 0,
                     remaining_distance: h_dist,
                 });
-            } else if aw.agent.status == NavAgentStatus::Moving
-                && let Some(&last_wp) = aw.agent.path.last()
-            {
+            } else if let Some(&last_wp) = aw.agent.path.last() {
                 let on_last_wp = (aw.agent.waypoint_index as usize) + 1 >= aw.agent.path.len();
-                let reach_tol = dmath::max(aw.agent.arrival_tolerance, 0.15);
+                let (reaches_target, reach_tol, steer_eps) =
+                    frontier_tols(last_wp, target, aw.agent.arrival_tolerance, v_tol);
+                let dist_last = dist_sq_xz(aw.pos, last_wp).sqrt();
+                let old_dist_last = dist_sq_xz(aw.old_pos, last_wp).sqrt();
+                let step_len = (aw.agent.velocity.x * aw.agent.velocity.x
+                    + aw.agent.velocity.z * aw.agent.velocity.z)
+                    .sqrt()
+                    * dt;
+                let vertical_locked = cfg.integrate_transforms && !cfg.snap_to_surface;
                 let reached_snapped_boundary = on_last_wp
-                    && dist_sq_xz(aw.pos, last_wp).sqrt() <= reach_tol
-                    && (aw.pos.y - last_wp.y).abs() <= v_tol;
+                    && dist_last <= reach_tol
+                    && ((aw.pos.y - last_wp.y).abs() <= v_tol
+                        || (vertical_locked && dist_last <= steer_eps));
+                // Detect a stalled final micro-step when `on_last_wp && reaches_target &&
+                // cfg.integrate_transforms && cfg.snap_to_surface && dist_last <= 2e-4 &&
+                // (pos.y - last_wp.y).abs() <= v_tol && max_speed > 0 && unperturbed_vel &&
+                // velocity != Vec3::ZERO && dist_last >= old_dist_last - step_len * 0.25`,
+                // including final cross-seam micro-steps or per-tick `step_len <= 1e-5 m` dropped
+                // by `move_along_surface`'s `rem_sq <= 1e-10` early-out in `query.rs`. When
+                // `desired_speed = min(max_speed, max(brake, min_progress_speed), one_tick) > max_accel * dt`
+                // on a permanently stalled agent, an already-`Blocked` agent exhibits a recurring
+                // `ceil(desired_speed / (max_accel * dt)) - 1`-tick accel-clamped velocity sawtooth
+                // followed by 1 zeroed tick while keeping `status == Blocked` and event counts
+                // clean (preserving `blocks_path = false` obstacle recovery without a schema change).
+                let stalled_at_boundary_wall = on_last_wp
+                    && reaches_target
+                    && cfg.integrate_transforms
+                    && cfg.snap_to_surface
+                    && dist_last <= 2e-4
+                    && (aw.pos.y - last_wp.y).abs() <= v_tol
+                    && aw.agent.max_speed > 0.0
+                    && aw.unperturbed_vel
+                    && aw.agent.velocity != Vec3::ZERO
+                    && dist_last >= old_dist_last - step_len * 0.25;
                 let occluded_at_rim = on_last_wp
                     && occluded_by_same_obstacle(&obs_footprints, last_wp, aw.pos, aw.agent.radius)
                     && dist_sq_xz(aw.pos, last_wp) >= dist_sq_xz(aw.old_pos, last_wp) - 1e-4;
-                if reached_snapped_boundary || occluded_at_rim {
+                if aw.agent.status == NavAgentStatus::Moving
+                    && (reached_snapped_boundary || stalled_at_boundary_wall || occluded_at_rim)
+                {
                     let plen = aw.agent.path.len() as u32;
                     aw.agent.status = NavAgentStatus::Blocked;
                     aw.agent.velocity = Vec3::ZERO;
@@ -812,6 +1048,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         path_len: plen,
                         remaining_distance: h_dist,
                     });
+                } else if aw.agent.status == NavAgentStatus::Blocked
+                    && (reached_snapped_boundary || stalled_at_boundary_wall || occluded_at_rim)
+                {
+                    aw.agent.velocity = Vec3::ZERO;
                 }
             }
         }
