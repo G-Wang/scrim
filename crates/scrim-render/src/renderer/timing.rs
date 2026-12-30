@@ -16,10 +16,14 @@
 
 use super::BuiltInPassSetupTimings;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 /// Number of in-flight GPU timestamp query slots in the non-blocking staging ring.
-const RING_SLOTS: usize = 4;
+const MAX_IN_FLIGHT_GPU_TIMING_SLOTS: usize = 4;
+/// Maximum completed GPU timing reports retained for [`super::Renderer::poll_gpu_timings`]
+/// before oldest-by-`(frame_seq, view_index)` eviction increments the dropped-report counter.
+const MAX_PENDING_GPU_TIMING_REPORTS: usize = 64;
 /// Maximum timed render passes recorded per command encoder submission (`64 * 2 = 128` queries).
 pub(super) const MAX_TIMED_PASSES_PER_SUBMIT: usize = 64;
 const QUERIES_PER_SLOT: u32 = (MAX_TIMED_PASSES_PER_SUBMIT as u32) * 2;
@@ -241,9 +245,14 @@ pub(super) fn decode_timestamp_ticks(
     truncated: bool,
 ) -> GpuTimingReport {
     if !period_ns.is_finite() || period_ns <= 0.0 {
-        return GpuTimingReport::unavailable(
-            "queue.get_timestamp_period() returned a non-positive or non-finite period",
-        );
+        return GpuTimingReport {
+            frame_seq: Some(frame_seq),
+            view_index: Some(view_index),
+            truncated,
+            ..GpuTimingReport::unavailable(
+                "queue.get_timestamp_period() returned a non-positive or non-finite period",
+            )
+        };
     }
     let mut valid_pairs: Vec<(&str, usize, u64, u64)> = Vec::with_capacity(pass_tags.len());
     let mut min_tick = u64::MAX;
@@ -325,6 +334,7 @@ enum SlotState {
     Waiting {
         submitted: SubmittedSlot,
         drawn: mpsc::Receiver<()>,
+        discarded: bool,
     },
     Mapping {
         frame_seq: u64,
@@ -332,6 +342,7 @@ enum SlotState {
         pass_tags: Vec<(String, usize)>,
         truncated: bool,
         rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        discarded: bool,
     },
 }
 
@@ -461,6 +472,9 @@ pub(super) struct TimingState {
     pub(super) sample_count: u64,
     pub(super) last_report: Option<FrameTimingReport>,
     pub(super) latest_gpu_report: Option<GpuTimingReport>,
+    pub(super) dropped_queue_reports: u64,
+    pub(super) skipped_slot_exhaustions: u64,
+    ready_queue: VecDeque<GpuTimingReport>,
     slots: Vec<QuerySlot>,
     resolve_queue: Option<wgpu::Queue>,
 }
@@ -498,6 +512,9 @@ impl TimingState {
             sample_count: 0,
             last_report: None,
             latest_gpu_report: None,
+            dropped_queue_reports: 0,
+            skipped_slot_exhaustions: 0,
+            ready_queue: VecDeque::new(),
             slots: Vec::new(),
             resolve_queue: (gpu_supported && device.adapter_info().backend == wgpu::Backend::Metal)
                 .then(|| queue.clone()),
@@ -514,7 +531,8 @@ impl TimingState {
     }
 
     /// Lazily initializes the bounded query-set ring on first timed submission, harvests any
-    /// already-completed slots without blocking, and returns an owned recorder for an idle slot.
+    /// already-completed slots without blocking into the bounded public queue, and returns an
+    /// owned recorder for an idle slot (incrementing `skipped_slot_exhaustions` when full).
     pub(super) fn begin_submit(
         &mut self,
         device: &wgpu::Device,
@@ -525,13 +543,19 @@ impl TimingState {
             return None;
         }
         if self.slots.is_empty() {
-            self.slots = (0..RING_SLOTS).map(|i| QuerySlot::new(device, i)).collect();
+            self.slots = (0..MAX_IN_FLIGHT_GPU_TIMING_SLOTS)
+                .map(|i| QuerySlot::new(device, i))
+                .collect();
         }
-        let _ = self.poll_harvest(device);
-        let slot_idx = self
+        self.poll_harvest(device);
+        let Some(slot_idx) = self
             .slots
             .iter()
-            .position(|s| matches!(s.state, SlotState::Idle))?;
+            .position(|s| matches!(s.state, SlotState::Idle))
+        else {
+            self.skipped_slot_exhaustions = self.skipped_slot_exhaustions.saturating_add(1);
+            return None;
+        };
         let slot = &self.slots[slot_idx];
         Some(ActiveSubmitTiming {
             slot_idx,
@@ -566,13 +590,62 @@ impl TimingState {
             queue.on_submitted_work_done(move || {
                 let _ = tx.send(());
             });
-            slot.state = SlotState::Waiting { submitted, drawn };
+            slot.state = SlotState::Waiting {
+                submitted,
+                drawn,
+                discarded: false,
+            };
         } else {
-            Self::map(slot, submitted);
+            Self::map(slot, submitted, false);
         }
     }
 
-    fn map(slot: &mut QuerySlot, submitted: SubmittedSlot) {
+    /// Rolls back buffered and in-flight timing state for an aborted frame so a subsequent
+    /// retry reusing `aborted_frame_seq` cannot emit duplicate `(frame_seq, view_index)` reports.
+    ///
+    /// In-flight slots remain reserved with `discarded = true` until their GPU signal or map
+    /// callback completes, ensuring buffers/query sets are released and unmapped safely without
+    /// pushing to `ready_queue` or advancing `latest_gpu_report`.
+    pub(super) fn rollback_aborted_frame(
+        &mut self,
+        aborted_frame_seq: u64,
+        prev_latest: Option<GpuTimingReport>,
+    ) {
+        self.ready_queue
+            .retain(|r| r.frame_seq != Some(aborted_frame_seq));
+        for slot in &mut self.slots {
+            match &mut slot.state {
+                SlotState::Idle => {}
+                SlotState::Waiting {
+                    submitted,
+                    discarded,
+                    ..
+                } => {
+                    if submitted.frame_seq == aborted_frame_seq {
+                        *discarded = true;
+                    }
+                }
+                SlotState::Mapping {
+                    frame_seq,
+                    discarded,
+                    ..
+                } => {
+                    if *frame_seq == aborted_frame_seq {
+                        *discarded = true;
+                    }
+                }
+            }
+        }
+        if self.latest_gpu_report.as_ref().and_then(|r| r.frame_seq) == Some(aborted_frame_seq) {
+            let mut restored = prev_latest;
+            for r in &self.ready_queue {
+                update_latest_gpu_report(&mut restored, r);
+            }
+            self.latest_gpu_report = restored;
+        }
+    }
+
+    fn map(slot: &mut QuerySlot, submitted: SubmittedSlot, discarded: bool) {
         let byte_len = ((submitted.pass_tags.len() as u64) * 2) * 8;
         let (tx, rx) = mpsc::channel();
         slot.readback_buf
@@ -586,13 +659,19 @@ impl TimingState {
             pass_tags: submitted.pass_tags,
             truncated: submitted.truncated,
             rx,
+            discarded,
         };
     }
 
     /// Non-blocking harvest of all completed GPU timestamp slots (calls `device.poll(PollType::Poll)`).
-    pub(super) fn poll_harvest(&mut self, device: &wgpu::Device) -> Vec<GpuTimingReport> {
+    ///
+    /// Updates `latest_gpu_report` monotonically and buffers every harvested report in
+    /// `ready_queue` (bounded to [`MAX_PENDING_GPU_TIMING_REPORTS`], evicting the oldest by
+    /// `(frame_seq, view_index)` on overflow) so internal slot recycling never drops completed
+    /// samples before [`Self::drain_gpu_timings`].
+    pub(super) fn poll_harvest(&mut self, device: &wgpu::Device) {
         if self.slots.is_empty() {
-            return Vec::new();
+            return;
         }
         let _ = device.poll(wgpu::PollType::Poll);
         let mut ready = Vec::new();
@@ -604,11 +683,17 @@ impl TimingState {
                     if matches!(done, Err(mpsc::TryRecvError::Empty)) {
                         continue;
                     }
-                    let SlotState::Waiting { submitted, .. } =
-                        std::mem::replace(&mut slot.state, SlotState::Idle)
+                    let SlotState::Waiting {
+                        submitted,
+                        discarded,
+                        ..
+                    } = std::mem::replace(&mut slot.state, SlotState::Idle)
                     else {
                         unreachable!()
                     };
+                    if discarded {
+                        continue;
+                    }
                     if done.is_err() {
                         ready.push(
                             submitted.unavailable("GPU timestamp completion signal was dropped"),
@@ -628,7 +713,7 @@ impl TimingState {
                             .push(submitted.unavailable("GPU timestamp resolve submission failed"));
                         continue;
                     }
-                    Self::map(slot, submitted);
+                    Self::map(slot, submitted, false);
                     continue;
                 }
                 SlotState::Mapping { rx, .. } => match rx.try_recv() {
@@ -645,11 +730,18 @@ impl TimingState {
                 view_index,
                 pass_tags,
                 truncated,
+                discarded,
                 ..
             } = std::mem::replace(&mut slot.state, SlotState::Idle)
             else {
                 unreachable!()
             };
+            if discarded {
+                if map_res.is_ok() {
+                    slot.readback_buf.unmap();
+                }
+                continue;
+            }
             let report = match map_res {
                 Ok(()) => {
                     let byte_len = ((pass_tags.len() as u64) * 2) * 8;
@@ -698,11 +790,48 @@ impl TimingState {
             };
             ready.push(report);
         }
-        ready.sort_by_key(|r| (r.frame_seq.unwrap_or(0), r.view_index.unwrap_or(0)));
+        self.record_ready_reports(ready);
+    }
+
+    /// Harvests any newly completed GPU timestamp slots and drains all buffered reports in
+    /// monotonic `(frame_seq, view_index)` order for [`super::Renderer::poll_gpu_timings`].
+    pub(super) fn drain_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<GpuTimingReport> {
+        self.poll_harvest(device);
+        self.take_ready_reports()
+    }
+
+    fn record_ready_reports(&mut self, mut ready: Vec<GpuTimingReport>) {
+        if ready.is_empty() {
+            return;
+        }
+        ready.sort_by_key(report_sort_key);
         if let Some(last) = ready.last() {
             update_latest_gpu_report(&mut self.latest_gpu_report, last);
         }
-        ready
+        for report in ready {
+            if self.ready_queue.len() >= MAX_PENDING_GPU_TIMING_REPORTS {
+                if let Some((min_idx, min_key)) = self
+                    .ready_queue
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i, report_sort_key(r)))
+                    .min_by_key(|&(_, k)| k)
+                    && report_sort_key(&report) >= min_key
+                {
+                    self.ready_queue.remove(min_idx);
+                    self.ready_queue.push_back(report);
+                }
+                self.dropped_queue_reports = self.dropped_queue_reports.saturating_add(1);
+            } else {
+                self.ready_queue.push_back(report);
+            }
+        }
+    }
+
+    fn take_ready_reports(&mut self) -> Vec<GpuTimingReport> {
+        let mut drained: Vec<GpuTimingReport> = self.ready_queue.drain(..).collect();
+        drained.sort_by_key(report_sort_key);
+        drained
     }
 
     pub(super) fn snapshot_gpu_report(&self, frame_seq: u64, view_index: usize) -> GpuTimingReport {
@@ -723,11 +852,17 @@ impl TimingState {
     }
 }
 
+fn report_sort_key(r: &GpuTimingReport) -> (u64, usize) {
+    (r.frame_seq.unwrap_or(0), r.view_index.unwrap_or(0))
+}
+
 /// Updates `slot` only when `candidate` is monotonically newer in `(frame_seq, view_index)` order
 /// so out-of-order async buffer-map completions never regress `latest_gpu_report` backward.
 fn update_latest_gpu_report(slot: &mut Option<GpuTimingReport>, candidate: &GpuTimingReport) {
-    let key = |r: &GpuTimingReport| (r.frame_seq.unwrap_or(0), r.view_index.unwrap_or(0));
-    if slot.as_ref().is_none_or(|cur| key(candidate) >= key(cur)) {
+    if slot
+        .as_ref()
+        .is_none_or(|cur| report_sort_key(candidate) >= report_sort_key(cur))
+    {
         *slot = Some(candidate.clone());
     }
 }
@@ -779,9 +914,12 @@ mod tests {
         // Merged union = 12.0 ms, strictly less than naive sum 19.0 ms!
         assert!((rep.total_gpu_busy_ms.unwrap() - 12.0).abs() < 1e-9);
 
-        // Non-positive period reports Unavailable with total_gpu_busy_ms == None.
-        let bad_period = decode_timestamp_ticks(7, 0, &tags, &ticks, 0.0, false);
+        // Non-positive period reports Unavailable with total_gpu_busy_ms == None and preserves metadata.
+        let bad_period = decode_timestamp_ticks(7, 0, &tags, &ticks, 0.0, true);
         assert_eq!(bad_period.status, GpuTimingStatus::Unavailable);
+        assert_eq!(bad_period.frame_seq, Some(7));
+        assert_eq!(bad_period.view_index, Some(0));
+        assert!(bad_period.truncated);
         assert_eq!(bad_period.total_gpu_busy_ms, None);
         assert!(bad_period.unavailable_reason.is_some());
 
@@ -792,10 +930,40 @@ mod tests {
         assert_eq!(all_bad.total_gpu_busy_ms, None);
     }
 
+    fn empty_state() -> TimingState {
+        TimingState {
+            enabled: true,
+            gpu_supported: true,
+            gpu_unavailable_reason: None,
+            period_ns: 1_000.0,
+            warmup_frames: 0,
+            frames_in_flight_policy: None,
+            frame_seq: 0,
+            sample_count: 0,
+            last_report: None,
+            latest_gpu_report: None,
+            dropped_queue_reports: 0,
+            skipped_slot_exhaustions: 0,
+            ready_queue: VecDeque::new(),
+            slots: Vec::new(),
+            resolve_queue: None,
+        }
+    }
+
+    fn make_report(seq: u64, view: usize) -> GpuTimingReport {
+        decode_timestamp_ticks(
+            seq,
+            view,
+            &[("main".to_string(), view)],
+            &[0, 100],
+            1_000.0,
+            false,
+        )
+    }
+
     #[test]
     fn latest_gpu_report_is_monotonic_under_out_of_order_completion() {
-        let r_2_0 =
-            decode_timestamp_ticks(2, 0, &[("main".to_string(), 0)], &[0, 100], 1_000.0, false);
+        let r_2_0 = make_report(2, 0);
         let r_1_0 =
             decode_timestamp_ticks(1, 0, &[("main".to_string(), 0)], &[0, 200], 1_000.0, false);
         let r_2_1 =
@@ -840,7 +1008,7 @@ mod tests {
         r.set_timing_enabled(true);
         // Simulate a slow producer without depending on callback scheduling.
         let mut pending = Vec::new();
-        for i in 0..RING_SLOTS {
+        for i in 0..MAX_IN_FLIGHT_GPU_TIMING_SLOTS {
             let mut rec = r.timing.begin_submit(&r.device, i as u64 + 1, 3).unwrap();
             rec.truncated = true;
             let (send, drawn) = mpsc::channel();
@@ -849,19 +1017,212 @@ mod tests {
             r.timing.slots[slot_idx].state = SlotState::Waiting {
                 submitted: rec.into_submitted(),
                 drawn,
+                discarded: false,
             };
         }
         assert!(r.timing.begin_submit(&r.device, 100, 3).is_none());
+        assert_eq!(r.gpu_timing_skipped_count(), 1);
+        assert_eq!(r.gpu_timing_dropped_count(), 0);
         drop(pending.remove(1));
+        // An internal `begin_submit` harvest recycles slot 1 AND preserves the completed
+        // Unavailable report in `ready_queue` for the next public `poll_gpu_timings()`.
+        assert_eq!(
+            r.timing.begin_submit(&r.device, 101, 3).unwrap().slot_idx,
+            1
+        );
         let reports = r.poll_gpu_timings();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, GpuTimingStatus::Unavailable);
         assert_eq!(reports[0].frame_seq, Some(2));
         assert_eq!(reports[0].view_index, Some(3));
         assert!(reports[0].truncated);
+        assert_eq!(r.gpu_timing_dropped_count(), 0);
+        assert_eq!(r.gpu_timing_skipped_count(), 1);
+    }
+
+    #[test]
+    fn waiting_slot_drains_across_set_timing_enabled_false() {
+        let mut r = timing_renderer();
+        if !r.gpu_timestamps_supported() {
+            return;
+        }
+        r.set_timing_enabled(true);
+        let mut rec = r.timing.begin_submit(&r.device, 5, 2).unwrap();
+        rec.truncated = true;
+        let (send, drawn) = mpsc::channel();
+        let slot_idx = rec.slot_idx;
+        r.timing.slots[slot_idx].state = SlotState::Waiting {
+            submitted: rec.into_submitted(),
+            drawn,
+            discarded: false,
+        };
+        r.set_timing_enabled(false);
+        drop(send);
+        let reports = r.poll_gpu_timings();
+        assert!(matches!(r.timing.slots[slot_idx].state, SlotState::Idle));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, GpuTimingStatus::Unavailable);
+        assert_eq!(reports[0].frame_seq, Some(5));
+        assert_eq!(reports[0].view_index, Some(2));
+        assert!(reports[0].truncated);
+        assert_eq!(r.gpu_timing_dropped_count(), 0);
+        assert_eq!(r.gpu_timing_skipped_count(), 0);
+    }
+
+    #[test]
+    fn rollback_aborted_frame_discards_in_flight_slot_and_prevents_duplicate_on_retry() {
+        let mut r = timing_renderer();
+        if !r.gpu_timestamps_supported() {
+            return;
+        }
+        r.set_timing_enabled(true);
+
+        // Prior committed frame 0 snapshot; aborted frame 1 submits view 0 (buffered),
+        // view 1 (in-flight Waiting), and view 2 (in-flight Mapping).
+        let prev_latest = Some(make_report(0, 0));
+        r.timing.latest_gpu_report = prev_latest.clone();
+        r.timing.record_ready_reports(vec![make_report(1, 0)]);
         assert_eq!(
-            r.timing.begin_submit(&r.device, 101, 3).unwrap().slot_idx,
-            1
+            r.timing.latest_gpu_report.as_ref().unwrap().frame_seq,
+            Some(1)
+        );
+
+        let rec_v1 = r.timing.begin_submit(&r.device, 1, 1).unwrap();
+        let slot_v1 = rec_v1.slot_idx;
+        let (tx_v1, drawn_v1) = mpsc::channel();
+        r.timing.slots[slot_v1].state = SlotState::Waiting {
+            submitted: rec_v1.into_submitted(),
+            drawn: drawn_v1,
+            discarded: false,
+        };
+
+        let mut rec_v2 = r.timing.begin_submit(&r.device, 1, 2).unwrap();
+        let slot_v2 = rec_v2.slot_idx;
+        assert_ne!(slot_v1, slot_v2);
+        rec_v2.pass_tags.push(("main".to_string(), 2));
+        QuerySlot::map_for_test(&mut r.timing.slots[slot_v2], rec_v2.into_submitted());
+
+        r.timing.rollback_aborted_frame(1, prev_latest.clone());
+        assert!(r.timing.ready_queue.is_empty());
+        assert_eq!(r.timing.latest_gpu_report, prev_latest);
+        assert!(matches!(
+            r.timing.slots[slot_v1].state,
+            SlotState::Waiting {
+                discarded: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            r.timing.slots[slot_v2].state,
+            SlotState::Mapping {
+                discarded: true,
+                ..
+            }
+        ));
+
+        // Complete view 1 (signal) and view 2 (async buffer map): both must recycle to Idle
+        // cleanly without pushing to `ready_queue` or advancing `latest_gpu_report`.
+        tx_v1.send(()).unwrap();
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        r.timing.poll_harvest(&r.device);
+        assert!(matches!(r.timing.slots[slot_v1].state, SlotState::Idle));
+        assert!(matches!(r.timing.slots[slot_v2].state, SlotState::Idle));
+        assert!(r.timing.ready_queue.is_empty());
+        assert_eq!(r.timing.latest_gpu_report, prev_latest);
+
+        // Retry frame_seq = 1, view 0 -> strictly one (1, 0) report and clean latest_gpu_report.
+        r.timing.record_ready_reports(vec![make_report(1, 0)]);
+        let drained = r.poll_gpu_timings();
+        let keys: Vec<_> = drained
+            .iter()
+            .map(|rep| (rep.frame_seq.unwrap(), rep.view_index.unwrap()))
+            .collect();
+        assert_eq!(keys, vec![(1, 0)]);
+        assert_eq!(r.timing.latest_gpu_report, Some(make_report(1, 0)));
+    }
+
+    impl QuerySlot {
+        fn map_for_test(slot: &mut Self, submitted: SubmittedSlot) {
+            TimingState::map(slot, submitted, false);
+        }
+    }
+
+    #[test]
+    fn ready_queue_preserves_multi_harvest_batches_sorts_and_survives_disable() {
+        let mut state = empty_state();
+
+        // Simulate three separate internal harvests arriving out of order across batches
+        // (including multi-view frames) before the caller calls `poll_gpu_timings()`.
+        state.record_ready_reports(vec![make_report(2, 0)]);
+        state.record_ready_reports(vec![make_report(1, 1), make_report(1, 0)]);
+        state.record_ready_reports(vec![make_report(2, 1), make_report(3, 0)]);
+
+        // Latest snapshot stayed monotonically at (3, 0).
+        let latest_before = state.latest_gpu_report.clone();
+        assert_eq!(latest_before.as_ref().unwrap().frame_seq, Some(3));
+        assert_eq!(latest_before.as_ref().unwrap().view_index, Some(0));
+
+        // Disabling timing leaves buffered tail reports intact for draining.
+        state.set_enabled(false);
+        assert_eq!(
+            state.snapshot_gpu_report(4, 0).status,
+            GpuTimingStatus::Disabled
+        );
+
+        let drained = state.take_ready_reports();
+        let keys: Vec<_> = drained
+            .iter()
+            .map(|r| (r.frame_seq.unwrap(), r.view_index.unwrap()))
+            .collect();
+        assert_eq!(keys, vec![(1, 0), (1, 1), (2, 0), (2, 1), (3, 0)]);
+        assert_eq!(state.latest_gpu_report, latest_before);
+        assert_eq!(state.dropped_queue_reports, 0);
+        assert!(state.take_ready_reports().is_empty());
+    }
+
+    #[test]
+    fn ready_queue_enforces_fifo_cap_counts_drops_and_preserves_monotonic_latest() {
+        let mut state = empty_state();
+
+        let total = (MAX_PENDING_GPU_TIMING_REPORTS as u64) + 7;
+        for seq in 1..=total {
+            state.record_ready_reports(vec![make_report(seq, 0)]);
+        }
+        assert_eq!(state.dropped_queue_reports, 7);
+        assert_eq!(
+            state.latest_gpu_report.as_ref().unwrap().frame_seq,
+            Some(total)
+        );
+
+        let drained = state.take_ready_reports();
+        assert_eq!(drained.len(), MAX_PENDING_GPU_TIMING_REPORTS);
+        assert_eq!(drained.first().unwrap().frame_seq, Some(8));
+        assert_eq!(drained.last().unwrap().frame_seq, Some(total));
+        // Drop counter is cumulative across drains.
+        assert_eq!(state.dropped_queue_reports, 7);
+
+        // Out-of-order overflow must evict the minimum (frame_seq, view_index), NOT insertion head:
+        // (2, 0) followed by (1, 0) then (3, 0)..=(65, 0) must evict (1, 0), retaining (2, 0)..=(65, 0).
+        let mut ooo = empty_state();
+        ooo.record_ready_reports(vec![make_report(2, 0)]);
+        ooo.record_ready_reports(vec![make_report(1, 0)]);
+        for seq in 3..=(MAX_PENDING_GPU_TIMING_REPORTS as u64 + 1) {
+            ooo.record_ready_reports(vec![make_report(seq, 0)]);
+        }
+        assert_eq!(ooo.dropped_queue_reports, 1);
+        // Incoming report older than the retained minimum is dropped without evicting (2, 0).
+        ooo.record_ready_reports(vec![make_report(0, 0)]);
+        assert_eq!(ooo.dropped_queue_reports, 2);
+        let ooo_keys: Vec<_> = ooo
+            .take_ready_reports()
+            .into_iter()
+            .map(|r| (r.frame_seq.unwrap(), r.view_index.unwrap()))
+            .collect();
+        assert_eq!(
+            ooo_keys,
+            (2..=(MAX_PENDING_GPU_TIMING_REPORTS as u64 + 1))
+                .map(|s| (s, 0))
+                .collect::<Vec<_>>()
         );
     }
 

@@ -266,4 +266,206 @@ fn opt_in_gpu_timestamps_constructor_records_valid_intervals_or_unavailable_clea
     let json = serde_json::to_string(&rep).unwrap();
     let rt: crate::FrameTimingReport = serde_json::from_str(&json).unwrap();
     assert_eq!(rt, rep);
+    assert_eq!(r_ts.gpu_timing_dropped_count(), 0);
+    assert_eq!(r_ts.gpu_timing_skipped_count(), 0);
+}
+
+#[test]
+fn public_poll_after_internal_harvest() {
+    // Issue #242 regression: internal `poll_harvest` calls in `begin_submit`, host-target
+    // submit (`render_to_view_prepared`), and synchronous `render()` readback must buffer
+    // completed reports for `poll_gpu_timings()` rather than discarding them.
+    let mut r = Renderer::new_with_gpu_timestamps(test_cfg(96, 64)).unwrap();
+    assert_eq!(r.gpu_timing_dropped_count(), 0);
+    assert_eq!(r.gpu_timing_skipped_count(), 0);
+    if !r.gpu_timestamps_supported() {
+        return;
+    }
+    r.set_timing_enabled(true);
+    let frame = sample_scene();
+    let p = PreparedFrame::prepare(&frame).unwrap();
+    let (_tex, view) = post_fx_tests::make_target(&r.device, r.target_format, 96, 64);
+
+    // 1. Host-target non-blocking submissions (6 frames with GPU waits between them so
+    //    earlier slots resolve and get internally harvested during subsequent submits).
+    let mut seen: Vec<(u64, usize)> = Vec::new();
+    let mut snapshots: Vec<u64> = Vec::new();
+    let assert_valid = |g: &super::GpuTimingReport| {
+        assert_eq!(g.status, GpuTimingStatus::Ready, "{g:?}");
+        assert_eq!(g.view_index, Some(0), "{g:?}");
+        assert!(g.total_gpu_busy_ms.is_some(), "{g:?}");
+        assert!(!g.passes.is_empty(), "{g:?}");
+    };
+    for _ in 1..=6 {
+        r.render_to_view_prepared(&p, &view, 96, 64).unwrap();
+        let snap_before = r.last_frame_timing().unwrap().gpu.clone();
+        if snap_before.status == GpuTimingStatus::Ready {
+            snapshots.push(snap_before.frame_seq.unwrap());
+        }
+        let batch = r.poll_gpu_timings();
+        assert_eq!(
+            r.last_frame_timing().unwrap().gpu,
+            snap_before,
+            "poll_gpu_timings must not alter last_frame_timing().gpu"
+        );
+        for g in batch {
+            assert_valid(&g);
+            seen.push((g.frame_seq.unwrap(), g.view_index.unwrap()));
+        }
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+    for _ in 0..5 {
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let snap_before = r.last_frame_timing().unwrap().gpu.clone();
+        let batch = r.poll_gpu_timings();
+        assert_eq!(r.last_frame_timing().unwrap().gpu, snap_before);
+        for g in batch {
+            assert_valid(&g);
+            seen.push((g.frame_seq.unwrap(), g.view_index.unwrap()));
+        }
+    }
+    assert!(
+        snapshots.windows(2).all(|w| w[0] <= w[1]),
+        "last_frame_timing().gpu snapshots regressed: {snapshots:?}"
+    );
+    assert!(
+        seen.windows(2).all(|w| w[0] < w[1]),
+        "poll_gpu_timings must yield strictly monotonic (frame_seq, view_index): {seen:?}"
+    );
+    assert_eq!(
+        seen,
+        (1..=6).map(|s| (s, 0)).collect::<Vec<_>>(),
+        "public poll missed internally harvested host-view frames (snapshots={snapshots:?})"
+    );
+    assert_eq!(r.gpu_timing_dropped_count(), 0);
+    assert_eq!(r.gpu_timing_skipped_count(), 0);
+
+    // 2. Synchronous `render()` readback path (frames 7..=10) without polling between renders:
+    //    all 4 reports harvested inside `readback_timed` / `begin_submit` survive for a single
+    //    batched `poll_gpu_timings()` drain even after `set_timing_enabled(false)`.
+    for _ in 7..=10 {
+        r.render(&frame).unwrap();
+    }
+    r.set_timing_enabled(false);
+    let mut readback_seen: Vec<(u64, usize)> = Vec::new();
+    for _ in 0..5 {
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let snap_before = r.last_frame_timing().unwrap().gpu.clone();
+        let batch = r.poll_gpu_timings();
+        assert_eq!(r.last_frame_timing().unwrap().gpu, snap_before);
+        for g in batch {
+            assert_valid(&g);
+            readback_seen.push((g.frame_seq.unwrap(), g.view_index.unwrap()));
+        }
+    }
+    assert!(
+        readback_seen.windows(2).all(|w| w[0] < w[1]),
+        "readback poll_gpu_timings must yield strictly monotonic order: {readback_seen:?}"
+    );
+    assert_eq!(readback_seen, (7..=10).map(|s| (s, 0)).collect::<Vec<_>>());
+    assert_eq!(r.gpu_timing_dropped_count(), 0);
+    assert_eq!(r.gpu_timing_skipped_count(), 0);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn clip_timing_early_return_drains_ready_queue() {
+    let mut r = Renderer::new_with_gpu_timestamps(test_cfg(96, 64)).unwrap();
+    if !r.gpu_timestamps_supported() {
+        return;
+    }
+    r.set_timing_enabled(true);
+    let frame = sample_scene();
+    r.render(&frame).unwrap();
+    let seq = r.last_frame_timing().unwrap().frame_seq;
+    // Guarantee we exercise the `matches(&report.gpu)` early-return path in `clip_timing()`
+    // (on Metal the initial readback poll may only kick the deferred resolve).
+    let matches_seq = |gpu: &super::GpuTimingReport| {
+        gpu.frame_seq == Some(seq)
+            && gpu.view_index == Some(0)
+            && gpu.status != GpuTimingStatus::Pending
+    };
+    if !matches_seq(&r.last_frame_timing().unwrap().gpu) {
+        for _ in 0..2 {
+            r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            r.timing.poll_harvest(&r.device);
+            let snap = r.timing.snapshot_gpu_report(seq, 0);
+            if matches_seq(&snap) {
+                r.timing.last_report.as_mut().unwrap().gpu = snap;
+                break;
+            }
+        }
+    }
+    assert!(
+        matches_seq(&r.last_frame_timing().unwrap().gpu),
+        "expected matching GPU snapshot before clip_timing early-return check: {:?}",
+        r.last_frame_timing()
+    );
+    let clip = r.clip_timing().unwrap().expect("clip timing report");
+    assert_eq!(clip.frame_seq, seq);
+    assert_eq!(clip.gpu.status, GpuTimingStatus::Ready, "{clip:?}");
+    assert!(
+        r.poll_gpu_timings().is_empty(),
+        "clip_timing early return must drain ready_queue"
+    );
+    assert_eq!(r.gpu_timing_dropped_count(), 0);
+    assert_eq!(r.gpu_timing_skipped_count(), 0);
+}
+
+#[test]
+fn multiview_two_view_streams_gpu_timings_sorted() {
+    let mut r = Renderer::new_with_gpu_timestamps(test_cfg(96, 64)).unwrap();
+    if !r.gpu_timestamps_supported() {
+        return;
+    }
+    r.set_timing_enabled(true);
+    let frame = sample_scene();
+    let mut mv = MultiviewCapture::new(MultiviewConfig {
+        selection: InstanceSelection::Ids(vec![1, 2]),
+        isolate: false,
+        views: vec![
+            ViewSpec {
+                name: "v0".into(),
+                camera: ViewCamera::Absolute(frame.camera.clone()),
+            },
+            ViewSpec {
+                name: "v1".into(),
+                camera: ViewCamera::Absolute(Camera {
+                    eye: Vec3::new(4.0, 2.5, 4.0),
+                    ..frame.camera.clone()
+                }),
+            },
+        ],
+        width: 96,
+        height: 64,
+        max_ticks: 3,
+        cols: 2,
+        pad: 0,
+    })
+    .unwrap();
+    for _ in 0..3 {
+        mv.capture_frame(&mut r, &frame).unwrap();
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+    assert_eq!(r.last_frame_timing().unwrap().frame_seq, 3);
+    let mut collected: Vec<(u64, usize)> = Vec::new();
+    for _ in 0..5 {
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        for g in r.poll_gpu_timings() {
+            assert_eq!(g.status, GpuTimingStatus::Ready, "{g:?}");
+            assert!(g.total_gpu_busy_ms.is_some(), "{g:?}");
+            assert!(!g.passes.is_empty(), "{g:?}");
+            collected.push((g.frame_seq.unwrap(), g.view_index.unwrap()));
+        }
+    }
+    assert!(
+        collected.windows(2).all(|w| w[0] < w[1]),
+        "multiview poll_gpu_timings must be strictly sorted with no duplicates: {collected:?}"
+    );
+    assert_eq!(
+        collected,
+        vec![(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]
+    );
+    assert_eq!(r.gpu_timing_dropped_count(), 0);
+    assert_eq!(r.gpu_timing_skipped_count(), 0);
 }
