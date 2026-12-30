@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     MAX_POSE_COORD, MAX_POSE_SCALE, MIN_POSE_SCALE, Trs,
-    types::{canon_f32, canon_quat, vec3_in_range},
+    types::{canon_f32, canon_quat, canon_vec3, vec3_in_range},
 };
 use core::f32::consts::PI;
 use scrim_math::spatial::{is_normalized4, wrap};
@@ -60,6 +60,33 @@ pub struct SocketIkResult {
     pub reach_limited: bool,
     /// The attempted end rotation exceeded the authored twist interval.
     pub twist_limited: bool,
+}
+
+/// Post-solve results and shell diagnostics returned by [`solve_two_bone_paired_socket_ik`].
+///
+/// Boundary-projected intersecting solves (`1-active` / `2-active`) place `common_translation` on
+/// the exact `f64` shell boundary without nudging inward (preserving exact `f64` KKT optimality and
+/// zero-thickness `lo == hi` shells), so `f32` rounding of `target + common_translation` can set
+/// `first.reach_limited` or `second.reach_limited` to `true` despite sub-micron `position_error`.
+/// Callers gating grip release should check `!reach_sets_intersect`, `position_error`, or
+/// `spacing_error_m`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwoSocketIkResult {
+    /// Common model-space translation (`m`) added to both targets before solving.
+    pub common_translation: Vec3,
+    /// Post-solve result for `end_bone_a` measured against its shifted target.
+    pub first: SocketIkResult,
+    /// Post-solve result for `end_bone_b` measured against its shifted target.
+    pub second: SocketIkResult,
+    /// Whether the two active spherical reach shells intersect (`true` when fewer than two arms
+    /// have `pos_weight > 0.0`).
+    pub reach_sets_intersect: bool,
+    /// Minimum Euclidean gap (`m`) between the two reach shells (`0.0` when intersecting).
+    pub reach_gap_m: f32,
+    /// Euclidean error (`m`) between the achieved and requested socket separation vector:
+    /// `|(second.reachable_socket.translation - first.reachable_socket.translation)
+    ///   - (target_b.target_model.translation - target_a.target_model.translation)|`.
+    pub spacing_error_m: f32,
 }
 
 fn rigid(t: Trs, name: &str) -> Result<Trs, Error> {
@@ -501,7 +528,8 @@ pub fn solve_two_bone_socket_ik(
 /// Shares the exact validation, bone-length conservation (`max_stretch`), pole-plane, and
 /// [`WristTwistLimit`] semantics of [`solve_two_bone_socket_ik`] without modifying [`SocketIkTarget`]:
 /// - When the preferred orientation already places the wrist within the arm's reachable shell
-///   `[|a - b| + 1e-4, (a + b) * max_stretch - 1e-4]`, the output is bit-identical to
+///   `[lo, max(lo, hi_raw - 1e-4)]` (`lo = |a - b| + 1e-4`, `hi_raw = (a + b) * max_stretch` when
+///   `max_stretch > 1.0 + 1e-6`, else `a + b`), the output is bit-identical to
 ///   [`solve_two_bone_socket_ik`].
 /// - When the preferred orientation would over-extend or under-fold the arm while the contact
 ///   point itself lies within the combined arm + tool span, the solver applies the exact minimum
@@ -556,17 +584,22 @@ struct CandidateSolve {
     result: SocketIkResult,
 }
 
-fn solve_socket_inner(
+struct PreparedChain {
+    p: Vec3,
+    mid_pos: Vec3,
+    a: f32,
+    b: f32,
+    offset: Vec3,
+    lo: f32,
+    hi: f32,
+    rot_pref: Quat,
+}
+
+fn resolve_chain(
     solver: &str,
     skeleton: &Skeleton,
-    local: &mut LocalPose,
-    model: &mut ModelPose,
-    end_bone_idx: usize,
-    target: &SocketIkTarget,
-    allow_pivot: bool,
-) -> Result<SocketIkResult, Error> {
-    check_poses(solver, skeleton, local, model)?;
-    let end = end_bone_idx;
+    end: usize,
+) -> Result<(usize, usize, usize), Error> {
     let parent = |i: usize| {
         skeleton
             .bones()
@@ -581,15 +614,16 @@ fn solve_socket_inner(
     };
     let mid = parent(end)?;
     let root = parent(mid)?;
-    let t = target
-        .validated()
-        .map_err(|e| anim_err(format!("{solver}: end bone {end}: {}", e.message)))?;
-    for (kind, pose) in [("local", &local.bones), ("model", &model.bones)] {
-        for (i, &bone) in pose.iter().enumerate() {
-            check_transform(bone)
-                .map_err(|e| anim_err(format!("{solver}: {kind} bone {i}: {}", e.message)))?;
-        }
-    }
+    Ok((root, mid, end))
+}
+
+fn prepare_chain(
+    solver: &str,
+    model: &ModelPose,
+    chain: (usize, usize, usize),
+    t: &SocketIkTarget,
+) -> Result<PreparedChain, Error> {
+    let (root, mid, end) = chain;
     let p = model.bones[root].translation;
     let mid_pos = model.bones[mid].translation;
     let wrist = model.bones[end];
@@ -603,12 +637,513 @@ fn solve_socket_inner(
     let goal = t.target_model;
     let offset = wrist.scale * t.socket_local.translation;
     let lo = (a - b).abs() + 1e-4;
-    let hi = dmath::max(lo, (a + b) * t.max_stretch - 1e-4);
+    let hi_raw = if t.max_stretch > 1.0 + 1e-6 {
+        (a + b) * t.max_stretch
+    } else {
+        a + b
+    };
+    let hi = dmath::max(lo, hi_raw - 1e-4);
     let wanted = canon_quat(normalize4(quat_mul(
         goal.rotation,
         quat_conjugate(t.socket_local.rotation),
     )));
     let rot_pref = slerp(canon_quat(wrist.rotation), wanted, t.rot_weight);
+    Ok(PreparedChain {
+        p,
+        mid_pos,
+        a,
+        b,
+        offset,
+        lo,
+        hi,
+        rot_pref,
+    })
+}
+
+fn check_chains_disjoint(
+    solver: &str,
+    skeleton: &Skeleton,
+    chain_a: (usize, usize, usize),
+    chain_b: (usize, usize, usize),
+) -> Result<(), Error> {
+    if chain_a.2 == chain_b.2 {
+        return Err(anim_err(format!(
+            "{solver}: chains share the same end bone {}",
+            chain_a.2
+        )));
+    }
+    let bones_a = [chain_a.0, chain_a.1, chain_a.2];
+    let bones_b = [chain_b.0, chain_b.1, chain_b.2];
+    for &ba in &bones_a {
+        if bones_b.contains(&ba) {
+            return Err(anim_err(format!("{solver}: chains overlap on bone {ba}")));
+        }
+    }
+    let is_ancestor = |anc: usize, desc: usize| -> bool {
+        let mut cur = skeleton.bones()[desc].parent;
+        while let Some(idx) = cur {
+            let i = usize::from(idx);
+            if i == anc {
+                return true;
+            }
+            cur = skeleton.bones()[i].parent;
+        }
+        false
+    };
+    if is_ancestor(chain_a.0, chain_b.0) || is_ancestor(chain_b.0, chain_a.0) {
+        return Err(anim_err(format!(
+            "{solver}: chains have an ancestor-descendant dependency ({} vs {})",
+            chain_a.2, chain_b.2
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn canon_f64(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+#[inline]
+fn canon_vec64(v: [f64; 3]) -> [f64; 3] {
+    [canon_f64(v[0]), canon_f64(v[1]), canon_f64(v[2])]
+}
+
+#[derive(Clone, Copy)]
+struct ReachShell {
+    o: [f64; 3],
+    lo: f64,
+    hi: f64,
+}
+
+impl ReachShell {
+    fn from_chain(chain: &PreparedChain, target: &SocketIkTarget) -> Self {
+        let shaft = quat_rotate_vec3(chain.rot_pref, chain.offset);
+        let t_pos = target.target_model.translation;
+        let o = canon_vec64([
+            f64::from(chain.p.x) - f64::from(t_pos.x) + f64::from(shaft.x),
+            f64::from(chain.p.y) - f64::from(t_pos.y) + f64::from(shaft.y),
+            f64::from(chain.p.z) - f64::from(t_pos.z) + f64::from(shaft.z),
+        ]);
+        Self {
+            o,
+            lo: canon_f64(f64::from(chain.lo)),
+            hi: canon_f64(f64::from(chain.hi)),
+        }
+    }
+
+    fn dist_from(self, d: [f64; 3]) -> f64 {
+        len64([d[0] - self.o[0], d[1] - self.o[1], d[2] - self.o[2]])
+    }
+}
+
+fn cmp_shell(a: &ReachShell, b: &ReachShell) -> core::cmp::Ordering {
+    a.o[0]
+        .total_cmp(&b.o[0])
+        .then_with(|| a.o[1].total_cmp(&b.o[1]))
+        .then_with(|| a.o[2].total_cmp(&b.o[2]))
+        .then_with(|| a.lo.total_cmp(&b.lo))
+        .then_with(|| a.hi.total_cmp(&b.hi))
+}
+
+fn cmp_vec64(a: [f64; 3], b: [f64; 3]) -> core::cmp::Ordering {
+    a[0].total_cmp(&b[0])
+        .then_with(|| a[1].total_cmp(&b[1]))
+        .then_with(|| a[2].total_cmp(&b[2]))
+}
+
+/// Projects `0` onto a single spherical shell `[lo, hi]` around `shell.o` in `f64`, returning
+/// `[0.0; 3]` when already feasible and breaking the near-zero `||o|| <= 1e-14 * scale` tie
+/// along `+X`.
+fn project_single_shell(shell: ReachShell) -> [f64; 3] {
+    let c_len = len64(shell.o);
+    if c_len >= shell.lo && c_len <= shell.hi {
+        return [0.0, 0.0, 0.0];
+    }
+    let r = if c_len < shell.lo { shell.lo } else { shell.hi };
+    let scale = dmath::max_f64(1.0, dmath::max_f64(shell.hi, c_len));
+    if c_len > 1e-14 * scale {
+        let k = (c_len - r) / c_len;
+        canon_vec64([shell.o[0] * k, shell.o[1] * k, shell.o[2] * k])
+    } else {
+        canon_vec64([r, 0.0, 0.0])
+    }
+}
+
+/// Projects the origin `0` onto the intersection of two spherical shells in `f64`, or returns
+/// the balanced minimum-gap midpoint when the shells are disjoint.
+///
+/// Canonicalizes `(shell_a, shell_b)` before projecting so swapping the two arguments yields
+/// bit-identical `(common_translation, reach_sets_intersect, reach_gap_m)` even on degenerate
+/// collinear circle ties and concentric (`D == 0`) shells.
+fn project_two_shells(
+    shell_a: ReachShell,
+    shell_b: ReachShell,
+) -> Result<([f64; 3], bool, f64), Error> {
+    let (s0, s1) = if cmp_shell(&shell_a, &shell_b).is_le() {
+        (shell_a, shell_b)
+    } else {
+        (shell_b, shell_a)
+    };
+
+    let v = [s1.o[0] - s0.o[0], s1.o[1] - s0.o[1], s1.o[2] - s0.o[2]];
+    let dist = len64(v);
+    // Sterbenz-exact ordered subtractions avoid losing small residuals across all cancellation regimes.
+    let ordered_sub = |a: f64, b: f64, c: f64| (dmath::max_f64(a, b) - c) + dmath::min_f64(a, b);
+    let gap_outer = (dist - dmath::max_f64(s0.hi, s1.hi)) - dmath::min_f64(s0.hi, s1.hi);
+    let gap_0_in_1 = (s1.lo - dmath::max_f64(s0.hi, dist)) - dmath::min_f64(s0.hi, dist);
+    let gap_1_in_0 = (s0.lo - dmath::max_f64(s1.hi, dist)) - dmath::min_f64(s1.hi, dist);
+
+    // Disjoint regimes: return the exact symmetric minimum-gap midpoint (`~gap / 2` per arm).
+    if gap_outer > 0.0 || gap_0_in_1 > 0.0 || gap_1_in_0 > 0.0 {
+        let gap = dmath::max_f64(gap_outer, dmath::max_f64(gap_0_in_1, gap_1_in_0));
+        let d = if gap_outer > 0.0 {
+            let u = normalize64(v).unwrap_or([1.0, 0.0, 0.0]);
+            let p0 = [
+                s0.o[0] + u[0] * s0.hi,
+                s0.o[1] + u[1] * s0.hi,
+                s0.o[2] + u[2] * s0.hi,
+            ];
+            let p1 = [
+                s1.o[0] - u[0] * s1.hi,
+                s1.o[1] - u[1] * s1.hi,
+                s1.o[2] - u[2] * s1.hi,
+            ];
+            [
+                0.5 * (p0[0] + p1[0]),
+                0.5 * (p0[1] + p1[1]),
+                0.5 * (p0[2] + p1[2]),
+            ]
+        } else if gap_0_in_1 > 0.0 {
+            // For concentric shells (`dist <= 1e-12`), point from the shared center toward `0`
+            // so the midpoint sphere sample also minimizes `||d||`.
+            let w = normalize64(v).map_or_else(
+                || normalize64([-s0.o[0], -s0.o[1], -s0.o[2]]).unwrap_or([1.0, 0.0, 0.0]),
+                |u| [-u[0], -u[1], -u[2]],
+            );
+            let p0 = [
+                s0.o[0] + w[0] * s0.hi,
+                s0.o[1] + w[1] * s0.hi,
+                s0.o[2] + w[2] * s0.hi,
+            ];
+            let p1 = [
+                s1.o[0] + w[0] * s1.lo,
+                s1.o[1] + w[1] * s1.lo,
+                s1.o[2] + w[2] * s1.lo,
+            ];
+            [
+                0.5 * (p0[0] + p1[0]),
+                0.5 * (p0[1] + p1[1]),
+                0.5 * (p0[2] + p1[2]),
+            ]
+        } else {
+            let w = normalize64(v).unwrap_or_else(|| {
+                normalize64([-s0.o[0], -s0.o[1], -s0.o[2]]).unwrap_or([1.0, 0.0, 0.0])
+            });
+            let p1 = [
+                s1.o[0] + w[0] * s1.hi,
+                s1.o[1] + w[1] * s1.hi,
+                s1.o[2] + w[2] * s1.hi,
+            ];
+            let p0 = [
+                s0.o[0] + w[0] * s0.lo,
+                s0.o[1] + w[1] * s0.lo,
+                s0.o[2] + w[2] * s0.lo,
+            ];
+            [
+                0.5 * (p0[0] + p1[0]),
+                0.5 * (p0[1] + p1[1]),
+                0.5 * (p0[2] + p1[2]),
+            ]
+        };
+        return Ok((canon_vec64(d), false, canon_f64(gap)));
+    }
+
+    // 0-active: preserve already-feasible poses with exact zero translation.
+    let d0_origin = len64(s0.o);
+    let d1_origin = len64(s1.o);
+    if d0_origin >= s0.lo && d0_origin <= s0.hi && d1_origin >= s1.lo && d1_origin <= s1.hi {
+        return Ok(([0.0, 0.0, 0.0], true, 0.0));
+    }
+
+    let scale = dmath::max_f64(
+        1.0,
+        dmath::max_f64(
+            dmath::max_f64(s0.hi, s1.hi),
+            dmath::max_f64(d0_origin, d1_origin),
+        ),
+    );
+    let tol = 1e-12 * scale;
+    let in_shell = |d: [f64; 3], s: ReachShell| -> bool {
+        let r = s.dist_from(d);
+        r.is_finite() && r >= s.lo - tol && r <= s.hi + tol
+    };
+
+    let mut best: Option<([f64; 3], f64)> = None;
+    let mut consider = |cand: [f64; 3]| {
+        let c = canon_vec64(cand);
+        if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+            return;
+        }
+        if !in_shell(c, s0) || !in_shell(c, s1) {
+            return;
+        }
+        let n2 = dot64(c, c);
+        if !n2.is_finite() {
+            return;
+        }
+        let replace = match best {
+            None => true,
+            Some((prev, prev_n2)) => n2 < prev_n2 || (n2 == prev_n2 && cmp_vec64(c, prev).is_lt()),
+        };
+        if replace {
+            best = Some((c, n2));
+        }
+    };
+
+    // 1-active: project `0` onto each of the 4 boundary spheres.
+    for (shell, other) in [(s0, s1), (s1, s0)] {
+        let c_len = len64(shell.o);
+        for r in [shell.lo, shell.hi] {
+            if c_len > 1e-14 * scale {
+                let k = (c_len - r) / c_len;
+                consider([shell.o[0] * k, shell.o[1] * k, shell.o[2] * k]);
+            } else {
+                // Origin coincides with sphere center: test closest and farthest poles toward
+                // the other shell center (and `+X` when concentric around `0`).
+                let u = normalize64(other.o).unwrap_or([1.0, 0.0, 0.0]);
+                consider([u[0] * r, u[1] * r, u[2] * r]);
+                consider([-u[0] * r, -u[1] * r, -u[2] * r]);
+            }
+        }
+    }
+
+    // 2-active: minimum-norm point on each intersecting sphere-sphere circle (or tangent point).
+    if dist > 0.25 * tol {
+        let axis = [v[0] / dist, v[1] / dist, v[2] / dist];
+        for r0 in [s0.lo, s0.hi] {
+            for r1 in [s1.lo, s1.hi] {
+                let pair_tol = 1e-12 * dmath::max_f64(scale, dist);
+                let f1 = ordered_sub(r0, r1, dist);
+                let f2 = ordered_sub(r1, dist, r0);
+                let f3 = ordered_sub(r0, dist, r1);
+                if f1 < -pair_tol || f2 < -pair_tol || f3 < -pair_tol {
+                    continue;
+                }
+                let f4 = r0 + r1 + dist;
+                // Compute circle center from the smaller sphere using cancellation-free factored
+                // difference `(r_small - r_large) * (r_small + r_large)`.
+                let m = if r0 <= r1 {
+                    let t0 = 0.5 * (dist + (r0 - r1) * (r0 + r1) / dist);
+                    [
+                        s0.o[0] + axis[0] * t0,
+                        s0.o[1] + axis[1] * t0,
+                        s0.o[2] + axis[2] * t0,
+                    ]
+                } else {
+                    let t1 = 0.5 * (dist + (r1 - r0) * (r1 + r0) / dist);
+                    [
+                        s1.o[0] - axis[0] * t1,
+                        s1.o[1] - axis[1] * t1,
+                        s1.o[2] - axis[2] * t1,
+                    ]
+                };
+                // Heron factored circle radius avoids `r0^2 - t^2` cancellation and overflow.
+                let h = dmath::max_f64(0.0, f1).sqrt()
+                    * dmath::max_f64(0.0, f2).sqrt()
+                    * dmath::max_f64(0.0, f3).sqrt()
+                    * dmath::max_f64(0.0, f4).sqrt()
+                    / (2.0 * dist);
+                if h <= 0.0 {
+                    consider(m);
+                } else {
+                    let q = perp_unit64(axis, [-m[0], -m[1], -m[2]])
+                        .or_else(|| perp_unit64(axis, [1.0, 0.0, 0.0]))
+                        .or_else(|| perp_unit64(axis, [0.0, 1.0, 0.0]))
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    consider([m[0] + q[0] * h, m[1] + q[1] * h, m[2] + q[2] * h]);
+                }
+            }
+        }
+    }
+
+    best.map(|(d, _)| (d, true, 0.0)).ok_or_else(|| {
+        anim_err(
+            "solve_two_bone_paired_socket_ik: failed to project onto intersecting reach shells",
+        )
+    })
+}
+
+/// Fit two rigid sockets on independent three-bone chains by applying the minimum-norm rigid
+/// `common_translation` (`δ ∈ ℝ³`) to both targets before solving each chain with
+/// [`solve_two_bone_socket_ik`].
+///
+/// Supply a model evaluated from this local pose with [`Skeleton::eval_model_pose`]. Shifting a
+/// fixed-orientation prop by `δ` shifts both targets by the exact same `δ` while keeping both
+/// `pole_model` points fixed in model space. Each active chain (`pos_weight > 0.0`) defines a
+/// spherical reach shell `[lo_i, hi_i]` matching [`solve_two_bone_socket_ik`] (`rot_pref_i`,
+/// `wrist.scale * socket_local.translation`, `lo_i = |a_i - b_i| + 1e-4`,
+/// `hi_i = max(lo_i, hi_raw_i - 1e-4)` where `hi_raw_i = (a_i + b_i) * max_stretch_i` if
+/// `max_stretch_i > 1.0 + 1e-6`, else `a_i + b_i`).
+///
+/// - An arm with `pos_weight == 0.0` imposes no position reach constraint on `common_translation`
+///   (its feasible displacement set is all of `ℝ³`), still applies its own `rot_weight`, and still
+///   receives `common_translation` on its `target_model.translation` (validated atomically against
+///   `MAX_ANIM_COORD`, returning `E-ANIM` on overflow): both zero returns
+///   `common_translation == Vec3::ZERO`, `reach_sets_intersect = true`, `reach_gap_m = 0.0`;
+///   exactly one active arm projects `0` onto that arm's shell only (canonical `+X` tie-break when
+///   `||o|| <= 1e-14 * scale`), returning `reach_sets_intersect = true`, `reach_gap_m = 0.0`.
+/// - When both arms are active and the shells intersect, solves the exact closed-form
+///   `{0, 1, 2}`-active minimum-norm projection in `f64` (returning `Vec3::ZERO` bit-identically
+///   when already feasible). When disjoint, returns `Ok(...)` with `reach_sets_intersect = false`,
+///   exact `reach_gap_m > 0.0`, and the symmetric minimum-gap midpoint (`~gap / 2` per arm).
+/// - Canonicalizes the two shells lexicographically before projecting so swapping
+///   `(end_bone_a, target_a)` and `(end_bone_b, target_b)` yields bit-identical outputs and
+///   swapped `first`/`second` results (including collinear circle ties, `D == 0`, and single-active
+///   `pos_weight == 0.0` pairs).
+/// - Shared ancestors strictly above both chain roots (such as `chest`) are permitted; identical,
+///   overlapping, or ancestor-descendant chains and post-shift `MAX_ANIM_COORD` overflows fail
+///   atomically with `E-ANIM` without modifying `local` or `model`.
+/// - Boundary-projected intersecting solves (`1-active` / `2-active`) place `common_translation`
+///   on the exact `f64` shell boundary without nudging inward (preserving exact `f64` KKT
+///   optimality and zero-thickness `lo == hi` shells), so `f32` rounding of
+///   `target + common_translation` can set `first.reach_limited` or `second.reach_limited` to
+///   `true` despite sub-micron `position_error`. Callers gating grip release should check
+///   `!reach_sets_intersect`, `position_error`, or `spacing_error_m`. Binding [`WristTwistLimit`]
+///   post-solve recovery or `pos_weight < 1.0` likewise reports honest residuals.
+pub fn solve_two_bone_paired_socket_ik(
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_a: usize,
+    target_a: &SocketIkTarget,
+    end_bone_b: usize,
+    target_b: &SocketIkTarget,
+) -> Result<TwoSocketIkResult, Error> {
+    const SOLVER: &str = "solve_two_bone_paired_socket_ik";
+    check_poses(SOLVER, skeleton, local, model)?;
+    let chain_a = resolve_chain(SOLVER, skeleton, end_bone_a)?;
+    let chain_b = resolve_chain(SOLVER, skeleton, end_bone_b)?;
+    check_chains_disjoint(SOLVER, skeleton, chain_a, chain_b)?;
+    let ta = target_a
+        .validated()
+        .map_err(|e| anim_err(format!("{SOLVER}: end bone {end_bone_a}: {}", e.message)))?;
+    let tb = target_b
+        .validated()
+        .map_err(|e| anim_err(format!("{SOLVER}: end bone {end_bone_b}: {}", e.message)))?;
+    for (kind, pose) in [("local", &local.bones), ("model", &model.bones)] {
+        for (i, &bone) in pose.iter().enumerate() {
+            check_transform(bone)
+                .map_err(|e| anim_err(format!("{SOLVER}: {kind} bone {i}: {}", e.message)))?;
+        }
+    }
+
+    let prep_a = prepare_chain(SOLVER, model, chain_a, &ta)?;
+    let prep_b = prepare_chain(SOLVER, model, chain_b, &tb)?;
+    let shell_a = ReachShell::from_chain(&prep_a, &ta);
+    let shell_b = ReachShell::from_chain(&prep_b, &tb);
+    let (delta64, reach_sets_intersect, reach_gap_f64) =
+        match (ta.pos_weight > 0.0, tb.pos_weight > 0.0) {
+            (false, false) => ([0.0, 0.0, 0.0], true, 0.0),
+            (true, false) => (project_single_shell(shell_a), true, 0.0),
+            (false, true) => (project_single_shell(shell_b), true, 0.0),
+            (true, true) => project_two_shells(shell_a, shell_b)?,
+        };
+    let common_translation = canon_vec3(Vec3::new(
+        delta64[0] as f32,
+        delta64[1] as f32,
+        delta64[2] as f32,
+    ));
+
+    let shift_target = |end_bone: usize, mut t: SocketIkTarget| -> Result<SocketIkTarget, Error> {
+        if common_translation != Vec3::ZERO {
+            t.target_model.translation += common_translation;
+            if !vec3_in_range(t.target_model.translation, -MAX_ANIM_COORD, MAX_ANIM_COORD) {
+                return Err(anim_err(format!(
+                    "{SOLVER}: end bone {end_bone}: shifted target_model {:?} (common_translation={common_translation:?}) exceeds MAX_ANIM_COORD={MAX_ANIM_COORD}",
+                    t.target_model.translation
+                )));
+            }
+        }
+        Ok(t)
+    };
+    let shifted_a = shift_target(end_bone_a, ta)?;
+    let shifted_b = shift_target(end_bone_b, tb)?;
+
+    // Solve both chains on scratch buffers so any post-shift validation/overflow error leaves
+    // caller poses bit-identical.
+    let mut trial = local.clone();
+    let mut fk = model.clone();
+    let first = solve_socket_inner(
+        SOLVER, skeleton, &mut trial, &mut fk, end_bone_a, &shifted_a, false,
+    )?;
+    let second = solve_socket_inner(
+        SOLVER, skeleton, &mut trial, &mut fk, end_bone_b, &shifted_b, false,
+    )?;
+
+    let spacing_err = len64([
+        (f64::from(second.reachable_socket.translation.x)
+            - f64::from(first.reachable_socket.translation.x))
+            - (f64::from(tb.target_model.translation.x) - f64::from(ta.target_model.translation.x)),
+        (f64::from(second.reachable_socket.translation.y)
+            - f64::from(first.reachable_socket.translation.y))
+            - (f64::from(tb.target_model.translation.y) - f64::from(ta.target_model.translation.y)),
+        (f64::from(second.reachable_socket.translation.z)
+            - f64::from(first.reachable_socket.translation.z))
+            - (f64::from(tb.target_model.translation.z) - f64::from(ta.target_model.translation.z)),
+    ]);
+
+    for h in [
+        chain_a.0, chain_a.1, chain_a.2, chain_b.0, chain_b.1, chain_b.2,
+    ] {
+        local.bones[h] = trial.bones[h];
+    }
+    model.bones.copy_from_slice(&fk.bones);
+
+    Ok(TwoSocketIkResult {
+        common_translation,
+        first,
+        second,
+        reach_sets_intersect,
+        reach_gap_m: canon_f32(reach_gap_f64 as f32),
+        spacing_error_m: canon_f32(spacing_err as f32),
+    })
+}
+
+fn solve_socket_inner(
+    solver: &str,
+    skeleton: &Skeleton,
+    local: &mut LocalPose,
+    model: &mut ModelPose,
+    end_bone_idx: usize,
+    target: &SocketIkTarget,
+    allow_pivot: bool,
+) -> Result<SocketIkResult, Error> {
+    check_poses(solver, skeleton, local, model)?;
+    let chain = resolve_chain(solver, skeleton, end_bone_idx)?;
+    let (root, mid, end) = chain;
+    let t = target
+        .validated()
+        .map_err(|e| anim_err(format!("{solver}: end bone {end}: {}", e.message)))?;
+    for (kind, pose) in [("local", &local.bones), ("model", &model.bones)] {
+        for (i, &bone) in pose.iter().enumerate() {
+            check_transform(bone)
+                .map_err(|e| anim_err(format!("{solver}: {kind} bone {i}: {}", e.message)))?;
+        }
+    }
+    let prepared = prepare_chain(solver, model, chain, &t)?;
+    let PreparedChain {
+        p,
+        mid_pos,
+        a,
+        b,
+        offset,
+        lo,
+        hi,
+        rot_pref,
+        ..
+    } = prepared;
+    let goal = t.target_model;
     let report = |pose: &ModelPose,
                   stretch: f32,
                   limited: bool,

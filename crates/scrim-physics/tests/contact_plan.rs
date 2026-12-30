@@ -8,11 +8,13 @@ use scrim_core::glam::Vec3;
 use scrim_core::{App, Config, Entity, Sim, Transform};
 use scrim_physics::{ANGULAR_PLUGIN, AngularBody, Collider, PhysicsConfig, RigidBody};
 
-fn scene(k: u32, analytic: bool, columns: u32) -> (Sim, Vec<[Entity; 2]>) {
+fn make_sim(k: u32, analytic: bool, plugins: &[&'static scrim_core::Plugin]) -> Sim {
     let mut app = App::new();
     app.tick_hz = 64;
-    app.plugin(&ANGULAR_PLUGIN);
-    let mut sim = app.build(&Config::default()).unwrap();
+    for plugin in plugins {
+        app.plugin(plugin);
+    }
+    let sim = app.build(&Config::default()).unwrap();
     *sim.world.try_resource_mut::<PhysicsConfig>().unwrap() = PhysicsConfig {
         gravity: Vec3::ZERO,
         floor_y: analytic.then_some(0.0),
@@ -21,6 +23,11 @@ fn scene(k: u32, analytic: bool, columns: u32) -> (Sim, Vec<[Entity; 2]>) {
         baumgarte: 0.0,
         ..PhysicsConfig::default()
     };
+    sim
+}
+
+fn scene(k: u32, analytic: bool, columns: u32) -> (Sim, Vec<[Entity; 2]>) {
+    let mut sim = make_sim(k, analytic, &[&ANGULAR_PLUGIN]);
     let mut pairs = Vec::new();
     for i in 0..columns {
         let x = i as f32 * 2.0;
@@ -142,43 +149,41 @@ fn light_frictionless_contacts_still_transfer_velocity() {
 #[test]
 fn moving_pin_wakes_a_quiet_contact() {
     use scrim_physics::{
-        CONSTRAINTS_PLUGIN, DistanceConstraint, attach_contact_impulse_trace, contact_impulse_trace,
+        CONSTRAINTS_PLUGIN, DistanceConstraint, PLUGIN, attach_contact_impulse_trace,
+        contact_impulse_trace,
     };
 
-    for sweeps in [1, 2, 3, 6, 32] {
-        let mut app = App::new();
-        app.tick_hz = 64;
-        app.plugin(&ANGULAR_PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
-        let mut sim = app.build(&Config::default()).unwrap();
-        *sim.world.try_resource_mut::<PhysicsConfig>().unwrap() = PhysicsConfig {
-            gravity: Vec3::ZERO,
-            floor_y: Some(0.0),
-            substeps: 1,
-            solver_iterations: sweeps,
-            baumgarte: 0.0,
-            ..PhysicsConfig::default()
-        };
-        let e = sim.world.spawn();
-        let p = Vec3::Y * 0.484375;
-        sim.world.insert(e, Transform::from_translation(p));
-        sim.world.insert(
-            e,
-            RigidBody::dynamic(1.0)
-                .with_friction(0.0)
-                .with_restitution(0.0),
-        );
-        sim.world.insert(e, AngularBody::solid_sphere(1.0, 0.5));
-        sim.world.insert(e, Collider::sphere(0.5));
-        sim.world.insert(
-            e,
-            DistanceConstraint::pin_to_point(p, Vec3::ZERO).with_target_velocity(-Vec3::Y),
-        );
-        attach_contact_impulse_trace(&mut sim);
-        sim.step().unwrap();
-        let trace = contact_impulse_trace(&sim).unwrap();
-        assert_eq!(trace.samples().len(), 1);
-        assert_eq!(trace.samples()[0].normal_impulse, (sweeps - 1) as f32);
-        let rb = sim.world.try_column::<RigidBody>().unwrap();
-        assert_eq!(rb.get(e).unwrap().velocity, -Vec3::Y);
+    for (plugin, angular) in [(&PLUGIN, false), (&ANGULAR_PLUGIN, true)] {
+        for sweeps in [1, 2, 3, 6, 32] {
+            let mut sim = make_sim(sweeps, true, &[plugin, &CONSTRAINTS_PLUGIN]);
+            let e = sim.world.spawn();
+            let p = Vec3::Y * 0.484375;
+            sim.world.insert(e, Transform::from_translation(p));
+            sim.world.insert(
+                e,
+                RigidBody::dynamic(1.0)
+                    .with_friction(0.0)
+                    .with_restitution(0.0),
+            );
+            if angular {
+                sim.world.insert(e, AngularBody::solid_sphere(1.0, 0.5));
+            }
+            sim.world.insert(e, Collider::sphere(0.5));
+            sim.world.insert(
+                e,
+                DistanceConstraint::pin_to_point(p, Vec3::ZERO).with_target_velocity(-Vec3::Y),
+            );
+            attach_contact_impulse_trace(&mut sim);
+            sim.step().unwrap();
+            let trace = contact_impulse_trace(&sim).unwrap();
+            assert_eq!(trace.samples().len(), 1);
+            assert_eq!(trace.samples()[0].normal_impulse, (sweeps - 1) as f32);
+            let rb = sim.world.try_column::<RigidBody>().unwrap();
+            assert_eq!(rb.get(e).unwrap().velocity, -Vec3::Y);
+            if angular {
+                let col = sim.world.try_column::<AngularBody>().unwrap();
+                assert_eq!(col.get(e).unwrap().angular_velocity, Vec3::ZERO);
+            }
+        }
     }
 }

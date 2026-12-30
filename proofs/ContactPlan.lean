@@ -50,7 +50,6 @@ theorem skipSensors (step : G → V → A → V × A) (sensor : G → Bool)
 
 #print axioms skipSensors
 
-
 -- Compile geometry to one immutable coefficient packet per contact.
 -- Preserve each contact's identity even if different rows share coefficients.
 def attach (prep : G → C) (s : State G A V) : State (G × C) A V :=
@@ -180,7 +179,6 @@ theorem late (g : G) (slot : Option C) (h : valid prep g slot) :
 #print axioms plan_eq
 #print axioms late
 
-
 -- An independent physical reference for the two-contact fixture. The
 -- lower mass contacts the floor first. A pair of unit masses then share
 -- their normal velocity. Initial downward speed is 2^n * scale units.
@@ -245,7 +243,6 @@ theorem floorLast (n scale : Nat) :
     congr 1 <;> omega
 
 #print axioms floorLast
-
 
 #print axioms sweep_eq
 #print axioms solve_eq
@@ -438,32 +435,21 @@ def sufficient (s : List Case) :=
 
 theorem three (b : Bool) : sufficient [top false, top true, light b] := by
   intro r h
-  have key : ∀ o, r.order o = o ∧ 32 ≤ r.cap o := by
-    intro o
-    exact fixes r o (h (top o) (by cases o <;> simp))
-  have full (o : Bool) (k : Nat) (hk : k ≤ 32) : limit r o k = k := by
-    have := (key o).2
-    unfold limit
-    omega
+  have key (o) := fixes r o (h (top o) (by cases o <;> simp))
+  have full (o : Bool) (k : Nat) (hk : k ≤ 32) : limit r o k = k :=
+    Nat.min_eq_left (Nat.le_trans hk (Nat.le_trans (key o).2 (Nat.le_max_right _ _)))
   have tiny : r.tiny = false := by
-    have hs := h (light b) (by simp)
     cases e : r.tiny with
     | false => rfl
     | true =>
-      apply False.elim
-      apply exposed b
-      unfold passes at *
-      have same : limit impatient b 6 = 6 := rfl
-      have order : impatient.order b = b := rfl
-      have fast : impatient.tiny = true := rfl
-      simpa only [run, e, (key b).1, full b 6 (by decide), order, fast, same] using hs
+      have hs := h (light b) (by simp)
+      simp only [passes, run, e, (key b).1, full b 6 (by decide)] at hs
+      exact (exposed b hs).elim
   intro q
   cases q with
   | regular o i =>
-    have bound : i.val + 1 ≤ 32 := i.isLt
-    simp only [passes, run, (key o).1, full o _ bound]
-    have hh : limit law o (i.val + 1) = i.val + 1 := Nat.min_eq_left bound
-    rw [hh]
+    have lawFull : limit law o (i.val + 1) = i.val + 1 := Nat.min_eq_left i.isLt
+    simp only [passes, run, (key o).1, full o _ i.isLt, lawFull]
     rfl
   | light o =>
     simp only [passes, run, (key o).1, tiny, full o 6 (by decide)]
@@ -478,17 +464,15 @@ private theorem hides (b : Bool) (q : Case) (h : q ≠ top b) :
     passes (capped b) q := by
   cases q with
   | regular o i =>
-    by_cases he : b = o
-    · subst o
-      have hi : i.val + 1 ≤ 31 := by
-        simp only [top, ne_eq, regular.injEq, true_and] at h
+    have same : limit (capped b) o (i.val + 1) = limit law o (i.val + 1) := by
+      simp only [limit, capped, law]
+      split
+      · subst o
+        simp [top] at h
         omega
-      have ha : limit (capped b) b (i.val + 1) = i.val + 1 := by
-        simp [limit, capped, Nat.min_eq_left hi]
-      have hb : limit law b (i.val + 1) = i.val + 1 := Nat.min_eq_left i.isLt
-      simp only [passes, run, ha, hb]
-      rfl
-    · simp [passes, run, capped, law, limit, he]
+      · rfl
+    simp only [passes, run, same]
+    rfl
   | light o => cases b <;> cases o <;> rfl
 
 theorem atLeastThree (s : List Case) (h : sufficient s) : 3 ≤ s.length := by
@@ -508,13 +492,7 @@ theorem atLeastThree (s : List Case) (h : sufficient s) : 3 ≤ s.length := by
         | light o => exact (hl ⟨o, hq⟩).elim
       exact (exposed false (h impatient bad (light false))).elim
   obtain ⟨b, hb⟩ := small
-  have sub : [top false, top true, light b] ⊆ s := by
-    intro x hx
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl | rfl | rfl
-    · exact req false
-    · exact req true
-    · exact hb
+  have sub : [top false, top true, light b] ⊆ s := by simp [req, hb]
   have nd : [top false, top true, light b].Nodup := by simp [top]
   exact nd.length_le_of_subset sub
 

@@ -76,11 +76,12 @@ impl ContactPlan {
         let dj = (f64::from(c.bounce_bias) - vn) / k_n;
         let new_j = dmath::max_f64(c.acc_normal_f64 + dj, 0.0);
         let delta_j = new_j - c.acc_normal_f64;
+        let new_j_f32 = angular::canon_f32(new_j as f32);
         let mut touched = delta_j != 0.0
             || new_j.to_bits() != c.acc_normal_f64.to_bits()
-            || angular::canon_f32(new_j as f32).to_bits() != c.acc_normal_impulse.to_bits();
+            || new_j_f32.to_bits() != c.acc_normal_impulse.to_bits();
         c.acc_normal_f64 = new_j;
-        c.acc_normal_impulse = angular::canon_f32(new_j as f32);
+        c.acc_normal_impulse = new_j_f32;
 
         if delta_j != 0.0 {
             let imp_n = scale3(n, delta_j);

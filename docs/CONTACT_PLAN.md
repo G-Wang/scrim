@@ -21,13 +21,14 @@ does no work. If the **entire** first sweep leaves all state untouched, later
 sweeps would receive identical inputs. A friction visit conservatively keeps
 the loop running. There is no tolerance-based exit.
 
-One or two sweeps use the serial pass. Longer solves use a vector in contact
-order, skipping sensors. We only reuse capacity across substeps in a tick.
-All-sensor and empty lists bypass preparation. The linear-only plugin and
-position corrections are unchanged.
+Contact Plan applies to `ANGULAR_PLUGIN` with more than two sweeps and no
+active constraints. It prepares one row per solid contact and reuses only capacity
+across substeps. Empty and all-sensor lists skip preparation. Short angular
+solves use the serial pass. Position corrections are unchanged.
 
-**With distance constraints.** Keep the entire joint solve on the existing
-serial path. A moving pin can load a contact that was quiet on the first
+**With distance constraints.** An enabled `DistanceConstraint` with
+`CONSTRAINTS_PLUGIN` selects the serial `f64` loop for both `PLUGIN` and
+`ANGULAR_PLUGIN`. A moving pin can load a contact that was quiet on the first
 visit. The next contact pass must see that load. The moving-pin regression
 starts a unit mass at rest on the floor. The pin sets a downward speed of
 1 m/s after every floor visit. The accumulated support impulse after k passes
@@ -46,11 +47,14 @@ change flag. The lazy-fill lemma assumes an initialized slot holds the
 coefficient determined by the same geometry. No associativity or real
 arithmetic assumption is needed for these scheduling arguments.
 
-A source guard checks the [Rust schedule](../crates/scrim-physics/src/solver/contact_plan.rs)
-and rejects two deliberate mutations. The guard cannot establish that each
+Source guards check [dispatch](../crates/scrim-physics/src/solver.rs) and
+[the schedule](../crates/scrim-physics/src/solver/contact_plan.rs). They
+reject three deliberate mutations. They cannot establish that each
 visit uses the right fields. [Compiled tests](../crates/scrim-physics/src/solver/contact_plan/tests.rs)
 compare velocity and impulse bits with the joint solver’s serial pass and
-exercise shared bodies, late friction, stale geometry and quiet rows.
+exercise shared bodies, late friction, stale geometry, signed zero, singular
+friction matrices and nonfinite internal states. The pin test covers both
+plugin combinations and checks angular velocity on the angular path.
 
 ```sh
 lean +leanprover/lean4:v4.36.0 -DwarningAsError=true proofs/ContactPlan.lean
@@ -64,13 +68,15 @@ cargo test --release --locked -p scrim-physics --test contact_plan contact_tick_
 
 **Cost at equal sweeps.** The first benchmark checks exact state, then
 alternates order for 12 pairs. Modes 0–5 cover mixed, coupled, frictionless,
-zero effective mass, separating and sensor-only rows. Check `plan_bytes`.
+zero effective mass, upward-moving centers with spin and sensor-only rows.
+Check `plan_bytes`.
 Setup and one packet per solid contact plus spare capacity can erase a win.
 
 **Residual speed within a budget.** The second compares six serial sweeps
 with several prepared counts. It checks state bits at matching counts
-before timing. Each batch has 256 floor-first stacks of two, four or eight
-unit masses falling at 1 m/s with friction, no bounce or lateral motion.
+before timing. Each batch has 256 contacts across 128 stacks of two, 64 of
+four or 32 of eight unit masses. Each stack falls at 1 m/s with friction,
+floor contact first, no bounce and no lateral motion.
 Times include plan allocation and release. They exclude fixture resets,
 contact detection, position correction, other systems and rendering.
 

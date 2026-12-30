@@ -113,6 +113,23 @@ fn bits((b, c, v): &Input) -> Vec<u64> {
     out
 }
 
+// Compare all live state with repeated calls to the independent joint solver.
+fn serial((b, c, v): &mut Input, count: u32) {
+    for _ in 0..count {
+        solve_contact_pgs_f64(c, b, v);
+    }
+}
+
+#[track_caller]
+fn parity(seed: &Input, k: u32, rows: &mut Vec<ContactPlan>) -> Input {
+    let mut expected = seed.clone();
+    let mut actual = seed.clone();
+    serial(&mut expected, k);
+    sweep_contacts(&mut actual.0, &mut actual.1, &mut actual.2, k, rows);
+    assert_eq!(bits(&actual), bits(&expected), "sweeps={k}");
+    actual
+}
+
 #[test]
 fn contact_plan_preserves_the_serial_sweeps() {
     let mut rows = Vec::new();
@@ -121,86 +138,115 @@ fn contact_plan_preserves_the_serial_sweeps() {
     for n in [37, 0, 1, 2, 11, 33] {
         for mode in 0..6 {
             let input = fixture(n, mode);
-            for count in [1, 2, 3, 6, 10, 32] {
-                let mut left = input.clone();
-                let mut right = input.clone();
-                serial(&mut left.0, &mut left.1, &mut left.2, count);
-                sweep_contacts(&mut right.0, &mut right.1, &mut right.2, count, &mut rows);
-                assert_eq!(
-                    bits(&left),
-                    bits(&right),
-                    "n={n} mode={mode} sweeps={count}"
-                );
-                let staged = if count > 2 {
-                    input.1.iter().filter(|c| !c.sensor).count()
+            for count in [1, 2, 3, 6, 10, 32, 0] {
+                let actual = parity(&input, count, &mut rows);
+                if count > 2 {
+                    assert_eq!(rows.len(), input.1.iter().filter(|c| !c.sensor).count());
                 } else {
-                    0
-                };
-                assert_eq!(rows.len(), staged);
-                if mode == 5 {
-                    assert_eq!(bits(&left), bits(&input));
+                    assert!(rows.is_empty());
                 }
-                if mode == 1 && count > 1 {
-                    exercised |= left.0.iter().zip(&input.0).any(|(a, b)| a.omega != b.omega)
-                        && left
-                            .1
-                            .iter()
-                            .any(|c| c.acc_normal_f64 > 0.0 && c.acc_tangent_f64 != [0.0; 3]);
+                if mode == 5 || count == 0 {
+                    assert_eq!(bits(&actual), bits(&input));
+                }
+                if mode == 1 && count > 2 {
+                    let (b, c, _) = actual;
+                    exercised |= b.iter().zip(&input.0).any(|(a, b)| a.omega != b.omega)
+                        && c.iter()
+                            .any(|row| row.acc_normal_f64 > 0.0 && row.acc_tangent_f64 != [0.0; 3]);
                 }
                 cases += 1;
             }
         }
     }
     assert!(exercised);
-    assert_eq!(cases, 216);
+    assert_eq!(cases, 252);
 }
 
 #[test]
 fn a_shared_contact_reads_updated_velocity_and_changed_geometry() {
     let mut rows = Vec::new();
-    let mut f = fixture(4, 1);
-    let mut expected = f.clone();
-    let mut stale = f.clone();
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 6);
-    sweep_contacts(&mut f.0, &mut f.1, &mut f.2, 6, &mut rows);
-    assert_eq!(bits(&f), bits(&expected));
+    let mut stale = fixture(4, 1);
+    let mut f = parity(&stale, 6, &mut rows);
+    assert!(rows[0].tangents.is_some());
     stale.1.reverse();
-    serial(&mut stale.0, &mut stale.1, &mut stale.2, 6);
+    serial(&mut stale, 6);
     stale.1.reverse();
     assert_ne!(
         bits(&f),
         bits(&stale),
         "must exercise order-sensitive contacts"
     );
-    for data in [&mut f, &mut expected] {
-        data.1[0].normal = Vec3::X;
-        data.0[0].pos += Vec3::Z;
-        data.2[0][0] = -4.0;
-    }
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 7);
-    sweep_contacts(&mut f.0, &mut f.1, &mut f.2, 7, &mut rows);
-    assert_eq!(bits(&f), bits(&expected));
+    f.1[0].normal = Vec3::X;
+    f.0[0].pos += Vec3::Z;
+    f.2[0][0] = -4.0;
+    parity(&f, 7, &mut rows);
 }
 
-// The joint solver retains the original sweep, recomputing terms on every visit.
-fn serial(
-    bodies: &mut [BodyState],
-    contacts: &mut [SolverContact],
-    vel_f64: &mut [[f64; 3]],
-    iterations: u32,
-) {
-    for _ in 0..iterations {
-        solve_contact_pgs_f64(contacts, bodies, vel_f64);
+#[test]
+fn exceptional_accumulator_and_normal_denominator_match_serial() {
+    // Internal guard parity, independent of validation on public inputs.
+    for (bad_mass, impulse) in [(false, f64::NAN), (true, 0.0), (true, 5.0)] {
+        let mut seed = stacks(1, 1);
+        if bad_mass {
+            seed.0[0].inv_inertia_world[0][0] = f64::NAN;
+        }
+        seed.1[0].acc_normal_f64 = impulse;
+        seed.1[0].acc_normal_impulse = -0.0;
+        let mut rows = Vec::new();
+        let actual = parity(&seed, 3, &mut rows);
+        assert_eq!(rows[0].k_n.is_nan(), bad_mass);
+        assert_eq!(actual.1[0].acc_normal_f64.to_bits(), 0);
+        assert_eq!(actual.1[0].acc_normal_impulse.to_bits(), 0);
     }
+}
+
+#[test]
+fn singular_and_nearly_singular_friction_match_serial() {
+    // r = Y + Z, n = Z gives k_n = 1 and tangent matrix diag(1, det).
+    for det in [0.0, 1.0e-26, 1.0e-24, 1.0e-24_f64.next_up()] {
+        let mut seed = stacks(1, 1);
+        let b = &mut seed.0[0];
+        b.inv_mass = 0.0;
+        b.inv_inertia_world = ZERO_MAT3;
+        b.inv_inertia_world[0][0] = 1.0;
+        b.inv_inertia_world[1][1] = det;
+        seed.1[0].point = b.pos + Vec3::Y + Vec3::Z;
+        seed.1[0].normal = Vec3::Z;
+        seed.2[0] = [1.0, 0.0, -1.0];
+        let mut rows = Vec::new();
+        let actual = parity(&seed, 3, &mut rows);
+        assert!(rows[0].k_n > 0.0 && actual.1[0].acc_normal_f64 > 0.0);
+        assert_eq!(rows[0].tangents.unwrap().det, det);
+        assert_eq!(actual.1[0].acc_tangent_f64 != [0.0; 3], det > 1.0e-24);
+    }
+}
+
+// Reset outside the timer. Include plan allocation and release in each solve.
+fn timed(seed: &Input, planned: bool, k: u32, repeats: usize) -> (f64, Input) {
+    use std::hint::black_box;
+    let mut data = seed.clone();
+    let mut elapsed = std::time::Duration::ZERO;
+    for _ in 0..repeats {
+        data.0.clone_from(&seed.0);
+        data.1.clone_from(&seed.1);
+        data.2.clone_from(&seed.2);
+        let start = std::time::Instant::now();
+        let input = black_box(&mut data);
+        if planned {
+            let (b, c, v) = input;
+            sweep_contacts(b, c, v, k, &mut Vec::new());
+        } else {
+            serial(input, k);
+        }
+        elapsed += start.elapsed();
+        black_box(&data);
+    }
+    (elapsed.as_secs_f64() * 1e6 / repeats as f64, data)
 }
 
 #[test]
 #[ignore = "manual release benchmark of the angular solver only"]
 fn angular_sweeps_bench() {
-    use std::hint::black_box;
-    use std::time::Instant;
-    // Fresh storage per solve includes the first substep's allocation
-    // and release. A later substep of that tick can reuse capacity.
     println!("plan_bytes={}", size_of::<ContactPlan>());
     for (mode, n, k) in [
         (0, 1, 6),
@@ -219,30 +265,11 @@ fn angular_sweeps_bench() {
     ] {
         let seed = fixture(n, mode);
         let repeat = (32000 / (n * k as usize)).max(1);
-        let mut state = seed.clone();
-        let mut timed = |planned: bool| {
-            let mut duration = std::time::Duration::ZERO;
-            for _ in 0..repeat {
-                state.0.clone_from(&seed.0);
-                state.1.clone_from(&seed.1);
-                state.2.clone_from(&seed.2);
-                let start = Instant::now();
-                let input = black_box(&mut state);
-                if planned {
-                    sweep_contacts(&mut input.0, &mut input.1, &mut input.2, k, &mut Vec::new());
-                } else {
-                    serial(&mut input.0, &mut input.1, &mut input.2, k);
-                }
-                duration += start.elapsed();
-                black_box(&state);
-            }
-            (duration.as_secs_f64() * 1e6 / repeat as f64, bits(&state))
-        };
         for i in 0..=12 {
             let first = i % 2 == 1;
-            let (a, x) = timed(first);
-            let (b, y) = timed(!first);
-            assert_eq!(x, y);
+            let (a, x) = timed(&seed, first, k, repeat);
+            let (b, y) = timed(&seed, !first, k, repeat);
+            assert_eq!(bits(&x), bits(&y));
             if i > 0 {
                 let (before, after) = if first { (b, a) } else { (a, b) };
                 println!(
@@ -286,14 +313,14 @@ fn late_friction_sees_the_impulse_from_the_other_row() {
     data.2[0] = [1.0, 0.0, 0.0];
     data.2[1] = [1.0, -1.0, 0.0];
     let mut expected = data.clone();
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 1);
+    serial(&mut expected, 1);
     assert_eq!(expected.1[0].acc_normal_f64, 0.0);
     assert_eq!(expected.1[0].acc_tangent_f64, [0.0; 3]);
     assert!(expected.2[0][1] < 0.0);
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 1);
+    serial(&mut expected, 1);
     assert!(expected.1[0].acc_normal_f64 > 0.0);
     assert_ne!(expected.1[0].acc_tangent_f64, [0.0; 3]);
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 4);
+    serial(&mut expected, 4);
     let mut rows = Vec::new();
     sweep_contacts(&mut data.0, &mut data.1, &mut data.2, 6, &mut rows);
     assert!(rows[0].tangents.is_some());
@@ -304,11 +331,8 @@ fn late_friction_sees_the_impulse_from_the_other_row() {
 fn a_single_solid_contact_does_not_allocate_a_plan_per_sensor() {
     let mut data = fixture(1024, 5);
     data.1[511].sensor = false;
-    let mut expected = data.clone();
     let mut rows = Vec::new();
-    serial(&mut expected.0, &mut expected.1, &mut expected.2, 6);
-    sweep_contacts(&mut data.0, &mut data.1, &mut data.2, 6, &mut rows);
-    assert_eq!(bits(&data), bits(&expected));
+    parity(&data, 6, &mut rows);
     assert_eq!(rows.len(), 1);
     assert!(rows.capacity() < data.1.len());
 }
@@ -324,6 +348,10 @@ fn quiet_requires_all_observable_impulse_bits_to_stay_fixed() {
     c.acc_normal_impulse = -0.0;
     assert!(row.visit(c, &mut bodies, &mut vel));
     assert_eq!(c.acc_normal_impulse.to_bits(), 0);
+    assert!(!row.visit(c, &mut bodies, &mut vel));
+    c.acc_normal_f64 = -0.0;
+    assert!(row.visit(c, &mut bodies, &mut vel));
+    assert_eq!(c.acc_normal_f64.to_bits(), 0);
     assert!(!row.visit(c, &mut bodies, &mut vel));
     // A zero normal impulse can still require a tangent release.
     c.acc_tangent_f64 = [0.25, 0.0, 0.0];
@@ -351,36 +379,14 @@ fn two_equal_masses_match_the_dyadic_reference_for_every_iteration_count() {
 #[test]
 #[ignore = "manual comparison of time and residual against a known inelastic solution"]
 fn stacked_contact_budget() {
-    use std::hint::black_box;
-    use std::time::Instant;
-    const REPEATS: usize = 24;
     for height in [2, 4, 8] {
         let seed = stacks(height, 256 / height);
-        // Compare like-for-like results before timing unlike budgets.
-        for k in [6, 8, 10, 12, 16, 24, 32] {
-            let mut expected = seed.clone();
-            let mut got = seed.clone();
-            serial(&mut expected.0, &mut expected.1, &mut expected.2, k);
-            sweep_contacts(&mut got.0, &mut got.1, &mut got.2, k, &mut Vec::new());
-            assert_eq!(bits(&expected), bits(&got), "height={height} k={k}");
+        let counts = [6, 8, 10, 12, 16, 24, 32];
+        for k in counts {
+            parity(&seed, k, &mut Vec::new());
         }
-        let mut data = seed.clone();
-        let mut run = |planned: bool, k: u32| {
-            let mut elapsed = std::time::Duration::ZERO;
-            for _ in 0..REPEATS {
-                data.0.clone_from(&seed.0);
-                data.1.clone_from(&seed.1);
-                data.2.clone_from(&seed.2);
-                let t = Instant::now();
-                let (b, c, v) = black_box(&mut data);
-                if planned {
-                    sweep_contacts(b, c, v, k, &mut Vec::new());
-                } else {
-                    serial(b, c, v, k);
-                }
-                elapsed += t.elapsed();
-                black_box(&data);
-            }
+        let run = |planned, k| {
+            let (us, data) = timed(&seed, planned, k, 24);
             let worst = data
                 .2
                 .iter()
@@ -397,10 +403,10 @@ fn stacked_contact_budget() {
                 .max_by(f64::total_cmp)
                 .unwrap();
             assert!(worst > 0.0 && worst <= 1.0 && closing > 0.0);
-            (elapsed.as_secs_f64() * 1e6 / REPEATS as f64, worst, closing)
+            (us, worst, closing)
         };
         for i in 0..=12 {
-            let mut counts = [6, 8, 10, 12, 16, 24, 32];
+            let mut counts = counts;
             if i % 2 == 0 {
                 counts.reverse();
             }
