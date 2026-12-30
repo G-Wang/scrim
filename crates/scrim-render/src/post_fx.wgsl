@@ -714,67 +714,68 @@ fn eval_ssgi_at(
     // (0 bytes of local arrays / zero thread-local memory spills).
     var flat_bounce = vec3<f32>(0.0);
     var lo_mag = SSGI_RADIANCE_CEIL;
-    var hi = 0.0;
+    var lo_rgb = vec3<f32>(SSGI_RADIANCE_CEIL);
+    var hi_rgb = vec3<f32>(0.0);
 
     let t00 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_00);
     let mg00 = max(t00.r, max(t00.g, t00.b));
     flat_bounce = flat_bounce + t00.rgb * t00.w;
-    if t00.w > 0.0 { lo_mag = min(lo_mag, mg00); hi = max(hi, mg00); }
+    if t00.w > 0.0 { lo_mag = min(lo_mag, mg00); lo_rgb = min(lo_rgb, t00.rgb); hi_rgb = max(hi_rgb, t00.rgb); }
 
     let t01 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_01);
     let mg01 = max(t01.r, max(t01.g, t01.b));
     flat_bounce = flat_bounce + t01.rgb * t01.w;
-    if t01.w > 0.0 { lo_mag = min(lo_mag, mg01); hi = max(hi, mg01); }
+    if t01.w > 0.0 { lo_mag = min(lo_mag, mg01); lo_rgb = min(lo_rgb, t01.rgb); hi_rgb = max(hi_rgb, t01.rgb); }
 
     let t02 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_02);
     let mg02 = max(t02.r, max(t02.g, t02.b));
     flat_bounce = flat_bounce + t02.rgb * t02.w;
-    if t02.w > 0.0 { lo_mag = min(lo_mag, mg02); hi = max(hi, mg02); }
+    if t02.w > 0.0 { lo_mag = min(lo_mag, mg02); lo_rgb = min(lo_rgb, t02.rgb); hi_rgb = max(hi_rgb, t02.rgb); }
 
     let t03 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_03);
     let mg03 = max(t03.r, max(t03.g, t03.b));
     flat_bounce = flat_bounce + t03.rgb * t03.w;
-    if t03.w > 0.0 { lo_mag = min(lo_mag, mg03); hi = max(hi, mg03); }
+    if t03.w > 0.0 { lo_mag = min(lo_mag, mg03); lo_rgb = min(lo_rgb, t03.rgb); hi_rgb = max(hi_rgb, t03.rgb); }
 
     let t04 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_04);
     let mg04 = max(t04.r, max(t04.g, t04.b));
     flat_bounce = flat_bounce + t04.rgb * t04.w;
-    if t04.w > 0.0 { lo_mag = min(lo_mag, mg04); hi = max(hi, mg04); }
+    if t04.w > 0.0 { lo_mag = min(lo_mag, mg04); lo_rgb = min(lo_rgb, t04.rgb); hi_rgb = max(hi_rgb, t04.rgb); }
 
     let t05 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_05);
     let mg05 = max(t05.r, max(t05.g, t05.b));
     flat_bounce = flat_bounce + t05.rgb * t05.w;
-    if t05.w > 0.0 { lo_mag = min(lo_mag, mg05); hi = max(hi, mg05); }
+    if t05.w > 0.0 { lo_mag = min(lo_mag, mg05); lo_rgb = min(lo_rgb, t05.rgb); hi_rgb = max(hi_rgb, t05.rgb); }
 
     let t06 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_06);
     let mg06 = max(t06.r, max(t06.g, t06.b));
     flat_bounce = flat_bounce + t06.rgb * t06.w;
-    if t06.w > 0.0 { lo_mag = min(lo_mag, mg06); hi = max(hi, mg06); }
+    if t06.w > 0.0 { lo_mag = min(lo_mag, mg06); lo_rgb = min(lo_rgb, t06.rgb); hi_rgb = max(hi_rgb, t06.rgb); }
 
     let t07 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_07);
     let mg07 = max(t07.r, max(t07.g, t07.b));
     flat_bounce = flat_bounce + t07.rgb * t07.w;
-    if t07.w > 0.0 { lo_mag = min(lo_mag, mg07); hi = max(hi, mg07); }
+    if t07.w > 0.0 { lo_mag = min(lo_mag, mg07); lo_rgb = min(lo_rgb, t07.rgb); hi_rgb = max(hi_rgb, t07.rgb); }
 
     let t08 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_08);
     let mg08 = max(t08.r, max(t08.g, t08.b));
     flat_bounce = flat_bounce + t08.rgb * t08.w;
-    if t08.w > 0.0 { lo_mag = min(lo_mag, mg08); hi = max(hi, mg08); }
+    if t08.w > 0.0 { lo_mag = min(lo_mag, mg08); lo_rgb = min(lo_rgb, t08.rgb); hi_rgb = max(hi_rgb, t08.rgb); }
 
     let t09 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_09);
     let mg09 = max(t09.r, max(t09.g, t09.b));
     flat_bounce = flat_bounce + t09.rgb * t09.w;
-    if t09.w > 0.0 { lo_mag = min(lo_mag, mg09); hi = max(hi, mg09); }
+    if t09.w > 0.0 { lo_mag = min(lo_mag, mg09); lo_rgb = min(lo_rgb, t09.rgb); hi_rgb = max(hi_rgb, t09.rgb); }
 
     let t10 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_10);
     let mg10 = max(t10.r, max(t10.g, t10.b));
     flat_bounce = flat_bounce + t10.rgb * t10.w;
-    if t10.w > 0.0 { lo_mag = min(lo_mag, mg10); hi = max(hi, mg10); }
+    if t10.w > 0.0 { lo_mag = min(lo_mag, mg10); lo_rgb = min(lo_rgb, t10.rgb); hi_rgb = max(hi_rgb, t10.rgb); }
 
     let t11 = ssgi_eval_tap(coord, max_coord, dims_f, center_pos, n_est, near, far, inv_falloff, radius_px, cs, SSGI_TAP_11);
     let mg11 = max(t11.r, max(t11.g, t11.b));
     flat_bounce = flat_bounce + t11.rgb * t11.w;
-    if t11.w > 0.0 { lo_mag = min(lo_mag, mg11); hi = max(hi, mg11); }
+    if t11.w > 0.0 { lo_mag = min(lo_mag, mg11); lo_rgb = min(lo_rgb, t11.rgb); hi_rgb = max(hi_rgb, t11.rgb); }
 
     let ws0 = vec4<f32>(t00.w, t01.w, t02.w, t03.w);
     let ws1 = vec4<f32>(t04.w, t05.w, t06.w, t07.w);
@@ -785,18 +786,24 @@ fn eval_ssgi_at(
 
     let ones4 = vec4<f32>(1.0);
     let w_sum = dot(ws0, ones4) + dot(ws1, ones4) + dot(ws2, ones4);
+    var hi = max(hi_rgb.r, max(hi_rgb.g, hi_rgb.b));
     if w_sum <= 1e-4 || hi <= 1e-6 {
         return vec3<f32>(0.0);
     }
 
-    // Exact uniform-neighborhood fast path: when all valid taps share nearly identical
-    // magnitude, trimming 20% leaves the weighted mean unchanged, skipping bisection & re-fetch.
-    if (hi - lo_mag) <= max(hi * 0.02, 1e-4) {
+    // Per-channel near-uniform fast path: `rgb_spread` strictly subsumes `hi - lo_mag`
+    // and bounds any fast-path vs upper-20% trimmed-mean difference per channel by
+    // `<= 0.2 * min(w_sum, 1.0) * rgb_spread` (`<= max(0.004 * hi, 2e-5)` at this threshold),
+    // preventing mixed-hue jumps when distinct hues share similar peak magnitudes.
+    let rgb_diff = hi_rgb - lo_rgb;
+    let rgb_spread = max(rgb_diff.r, max(rgb_diff.g, rgb_diff.b));
+    if rgb_spread <= max(hi * 0.02, 1e-4) {
         return sanitize_hdr((flat_bounce / max(w_sum, 1.0)) * intensity);
     }
 
     // Non-uniform contour / glint neighborhood: 8-step branchless vec4 SSA bisection
     // over `[lo_mag, hi]` (bracket width <= (hi - lo_mag) / 256) in pure registers.
+    // Note: scalar-peak rank-order trimming still transitions when distinct hues cross in peak.
     let z4 = vec4<f32>(0.0);
     let trim_budget = SSGI_TRIM_ALPHA * w_sum;
     var lo = lo_mag;
