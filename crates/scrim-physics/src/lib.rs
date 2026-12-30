@@ -23,8 +23,10 @@
 //!     must not be combined with [`RigidBody`] (`E-PHYSICS`).
 //! - **Reflected ECS types ([`types`]):** [`RigidBody`], [`BodyKind`],
 //!   [`AngularBody`], [`Collider`], [`ShapeKind`], [`CharacterController`],
-//!   [`PhysicsConfig`], [`PhysicsTelemetry`], [`ContactEvent`], and opt-in
-//!   [`SubstepContactEvent`] (via [`SUBSTEP_CONTACTS_PLUGIN`]) — all
+//!   [`PhysicsConfig`], [`PhysicsTelemetry`], [`ContactEvent`], opt-in
+//!   [`SubstepContactEvent`] (via [`SUBSTEP_CONTACTS_PLUGIN`]), and opt-in
+//!   [`DistanceConstraint`] (via [`CONSTRAINTS_PLUGIN`], with hash-invisible
+//!   diagnostic [`ConstraintTrace`]) — all
 //!   inspectable via `scrim describe`, overridable via `[sim.set]`, and
 //!   snapshot/diff safe.
 //! - **Exact narrowphase ([`geometry`], [`collide_cylinder_cylinder`]):** All 10 Sphere /
@@ -172,6 +174,7 @@
 #![forbid(unsafe_code)]
 
 mod angular;
+pub mod constraints;
 mod cylinder;
 pub mod geometry;
 pub mod query;
@@ -181,6 +184,11 @@ mod sweep;
 pub mod trace;
 pub mod types;
 
+pub use constraints::{
+    ConstraintSample, ConstraintTrace, DistanceConstraint, DistanceMode,
+    MAX_CONSTRAINT_TRACE_SAMPLES, attach_constraint_trace, attach_constraint_trace_with_limit,
+    constraint_trace, constraint_trace_mut, detach_constraint_trace,
+};
 pub use cylinder::{
     MIN_CYLINDER_HALF_HEIGHT, collide_capsule_cylinder, collide_cylinder_box,
     collide_cylinder_cylinder, collide_sphere_cylinder, ray_cylinder,
@@ -337,7 +345,8 @@ fn build_plugin(app: &mut App) {
         .writes::<CharacterController>()
         .writes::<PhysicsTelemetry>()
         .emits::<ContactEvent>()
-        .emits_if_registered::<SubstepContactEvent>();
+        .emits_if_registered::<SubstepContactEvent>()
+        .writes_if_registered::<DistanceConstraint>();
 
     app.schedule(
         r#"
@@ -367,7 +376,8 @@ fn build_angular_plugin(app: &mut App) {
         .writes::<CharacterController>()
         .writes::<PhysicsTelemetry>()
         .emits::<ContactEvent>()
-        .emits_if_registered::<SubstepContactEvent>();
+        .emits_if_registered::<SubstepContactEvent>()
+        .writes_if_registered::<DistanceConstraint>();
 
     app.schedule(
         r#"
@@ -380,6 +390,10 @@ fn build_angular_plugin(app: &mut App) {
 
 fn build_substep_contacts_plugin(app: &mut App) {
     app.event::<SubstepContactEvent>();
+}
+
+fn build_constraints_plugin(app: &mut App) {
+    app.component::<DistanceConstraint>();
 }
 
 /// Core `physics` simulation plugin registering reflected linear-only physics types,
@@ -522,6 +536,70 @@ pub static SUBSTEP_CONTACTS_PLUGIN: Plugin = Plugin {
     name: "physics_substep_contacts",
     doc: "Opt-in replay-safe per-substep rigid-body contact event stream (SubstepContactEvent) with pre-impulse contact-point velocities",
     build: build_substep_contacts_plugin,
+    methods: &[],
+    assertions: &[],
+};
+
+/// Opt-in companion plugin (`"physics_constraints"`) registering the reflected
+/// [`DistanceConstraint`] component alongside either [`PLUGIN`] or [`ANGULAR_PLUGIN`]
+/// (composable in any registration order).
+///
+/// Worlds that do not register `CONSTRAINTS_PLUGIN` (or `app.component::<DistanceConstraint>()`)
+/// incur zero constraint overhead and preserve existing `Sim::hash()`, snapshot bytes, and
+/// store layouts bit-for-bit. When registered, `physics::step` enforces enabled constraints in
+/// canonical owner `Entity` order alongside contacts and sparsely updates
+/// `DistanceConstraint::last_tension` only when its bit pattern changes. When one or more
+/// constraints are enabled (even if slack) under [`PLUGIN`], the tick upgrades its PGS loop to
+/// the joint `f64` solver and returns to the bit-exact fast path whenever no constraints are
+/// enabled.
+///
+/// For host-side per-substep diagnostics (hash-invisible, excluded from snapshots/replays, and
+/// cleared on `Sim::restore`), attach [`ConstraintTrace`] via [`attach_constraint_trace`] or
+/// [`attach_constraint_trace_with_limit`].
+///
+/// # Example
+///
+/// ```
+/// use scrim_core::glam::Vec3;
+/// use scrim_core::{App, Config, Error, Transform};
+/// use scrim_physics::{
+///     ANGULAR_PLUGIN, AngularBody, CONSTRAINTS_PLUGIN, Collider, DistanceConstraint,
+///     PhysicsConfig, RigidBody,
+/// };
+///
+/// let mut app = App::new();
+/// app.tick_hz = 60;
+/// app.plugin(&ANGULAR_PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
+/// let mut sim = app.build(&Config::default())?;
+/// sim.world.try_resource_mut::<PhysicsConfig>()?.floor_y = None;
+///
+/// let bob = sim.world.spawn();
+/// sim.world.insert(bob, Transform::default());
+/// sim.world.insert(bob, Collider::sphere(0.1));
+/// sim.world.insert(bob, AngularBody::solid_sphere(1.0, 0.1));
+/// sim.world.insert(bob, RigidBody::dynamic(1.0).with_damping(0.0));
+/// sim.world.insert(
+///     bob,
+///     DistanceConstraint::new_max_length(1.0)
+///         .with_target_point(Vec3::new(0.0, 1.0, 0.0)),
+/// );
+///
+/// for _ in 0..6 {
+///     sim.step()?;
+/// }
+/// let con = sim
+///     .world
+///     .try_column::<DistanceConstraint>()?
+///     .get(bob)
+///     .unwrap()
+///     .clone();
+/// assert!(con.last_tension > 0.0 && con.last_tension.is_finite());
+/// # Ok::<(), Error>(())
+/// ```
+pub static CONSTRAINTS_PLUGIN: Plugin = Plugin {
+    name: "physics_constraints",
+    doc: "Opt-in deterministic distance/rod/rope/pin constraints (DistanceConstraint) solved in canonical Entity order alongside contacts",
+    build: build_constraints_plugin,
     methods: &[],
     assertions: &[],
 };
