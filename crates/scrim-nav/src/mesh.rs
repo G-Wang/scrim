@@ -8,6 +8,7 @@ use scrim_math::dmath;
 use scrim_math::glam::Vec3;
 
 use crate::nav_err;
+use crate::query::orient2d_sign;
 use crate::types::{MAX_NAV_COORD, vec3_in_range};
 
 /// Maximum vertices allowed on a single convex navigation polygon.
@@ -679,29 +680,93 @@ impl NavMesh {
         best_y
     }
 
-    /// Computes the exact 3D closest point on polygon `poly_idx` to `point`, returning `(closest_pt, dist_sq)`.
+    /// Computes the 3D closest point on polygon `poly_idx` to `point`, returning `(closest_pt, dist_sq)`.
+    ///
+    /// For flat horizontal polygons, closed-boundary XZ inclusion is decided via exact
+    /// `orient2d_sign` so interior points project orthogonally without triangle-fan drift;
+    /// off-interior and non-flat projections run in `f64` via [`closest_point_on_triangle_3d`].
+    ///
+    /// Returns `(Vec3::splat(f32::NAN), f32::NAN)` if `point` is non-finite (checked after
+    /// validating `poly_idx`).
     ///
     /// # Panics
     /// Panics if `poly_idx as usize >= self.polys().len()`.
     pub fn closest_point_on_poly(&self, poly_idx: u32, point: Vec3) -> (Vec3, f32) {
         let poly = &self.polys[poly_idx as usize];
-        let v0 = self.vertices[poly.verts[0] as usize];
+        if !point.is_finite() {
+            return (Vec3::splat(f32::NAN), f32::NAN);
+        }
         let n = poly.verts.len();
+        // Flat horizontal polygon: any finite point inside or on the exact closed XZ
+        // boundary projects orthogonally straight to `(point.x, y, point.z)` without
+        // triangle-fan internal-diagonal or barycentric reconstruction drift.
+        if poly.aabb_min.y == poly.aabb_max.y
+            && point.x >= poly.aabb_min.x
+            && point.x <= poly.aabb_max.x
+            && point.z >= poly.aabb_min.z
+            && point.z <= poly.aabb_max.z
+            && self.is_in_flat_poly_xz(poly, point.x as f64, point.z as f64)
+        {
+            let y = if poly.aabb_min.y == 0.0 {
+                0.0
+            } else {
+                poly.aabb_min.y
+            };
+            let dy = point.y as f64 - y as f64;
+            return (Vec3::new(point.x, y, point.z), (dy * dy) as f32);
+        }
 
+        let v0 = self.vertices[poly.verts[0] as usize];
+        let px = point.x as f64;
+        let py = point.y as f64;
+        let pz = point.z as f64;
+        let mut have_best = false;
         let mut best_pt = poly.center;
-        let mut best_d2 = f32::INFINITY;
         for i in 1..(n - 1) {
             let va = self.vertices[poly.verts[i] as usize];
             let vb = self.vertices[poly.verts[i + 1] as usize];
             let pt = closest_point_on_triangle_3d(point, v0, va, vb);
-            let d = pt - point;
-            let d2 = vec3_dot(d, d);
-            if d2 < best_d2 {
-                best_d2 = d2;
+            let better = if !have_best {
+                true
+            } else {
+                let bx = pt.x as f64;
+                let by = pt.y as f64;
+                let bz = pt.z as f64;
+                let ax = best_pt.x as f64;
+                let ay = best_pt.y as f64;
+                let az = best_pt.z as f64;
+                // Exact `||pt - p||^2 - ||best_pt - p||^2 = (pt - best_pt) · ((pt - p) + (best_pt - p))`
+                // avoids `O(|p|^2)` cancellation on far finite queries.
+                (bx - ax) * ((bx - px) + (ax - px))
+                    + (by - ay) * ((by - py) + (ay - py))
+                    + (bz - az) * ((bz - pz) + (az - pz))
+                    < 0.0
+            };
+            if better {
+                have_best = true;
                 best_pt = pt;
             }
         }
-        (best_pt, best_d2)
+        if !have_best {
+            return (poly.center, f32::INFINITY);
+        }
+        let dx = best_pt.x as f64 - px;
+        let dy = best_pt.y as f64 - py;
+        let dz = best_pt.z as f64 - pz;
+        (best_pt, (dx * dx + dy * dy + dz * dz) as f32)
+    }
+
+    #[inline]
+    fn is_in_flat_poly_xz(&self, poly: &NavPoly, px: f64, pz: f64) -> bool {
+        let n = poly.verts.len();
+        for i in 0..n {
+            let a = self.vertices[poly.verts[i] as usize];
+            let b = self.vertices[poly.verts[(i + 1) % n] as usize];
+            if orient2d_sign([a.x as f64, a.z as f64], [b.x as f64, b.z as f64], [px, pz]) > 0 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `true` if world `(x, z)` lies inside or on the boundary of convex polygon `poly_idx`.
@@ -1147,62 +1212,192 @@ pub fn closest_param_on_segment_xz(a: Vec3, b: Vec3, x: f32, z: f32) -> (f32, f3
     (t, cx * cx + cz * cz)
 }
 
-/// Exact closest 3D point on triangle `(a, b, c)` to point `p` (Voronoi feature regions).
+/// Exact closest 3D point on triangle `(a, b, c)` to point `p` (Voronoi feature regions
+/// and orthogonal plane projection evaluated in `f64` to avoid `f32` cancellation).
+///
+/// Returns `Vec3::splat(f32::NAN)` if any input vertex or `p` is non-finite.
 pub fn closest_point_on_triangle_3d(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = vec3_dot(ab, ap);
-    let d2 = vec3_dot(ac, ap);
+    if !p.is_finite() || !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return Vec3::splat(f32::NAN);
+    }
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let az = a.z as f64;
+    let abx = b.x as f64 - ax;
+    let aby = b.y as f64 - ay;
+    let abz = b.z as f64 - az;
+    let acx = c.x as f64 - ax;
+    let acy = c.y as f64 - ay;
+    let acz = c.z as f64 - az;
+    let apx = p.x as f64 - ax;
+    let apy = p.y as f64 - ay;
+    let apz = p.z as f64 - az;
+
+    let d1 = abx * apx + aby * apy + abz * apz;
+    let d2 = acx * apx + acy * apy + acz * apz;
     if d1 <= 0.0 && d2 <= 0.0 {
         return a;
     }
 
-    let bp = p - b;
-    let d3 = vec3_dot(ab, bp);
-    let d4 = vec3_dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
+    let bcx = c.x as f64 - b.x as f64;
+    let bcy = c.y as f64 - b.y as f64;
+    let bcz = c.z as f64 - b.z as f64;
+    let bpx = p.x as f64 - b.x as f64;
+    let bpy = p.y as f64 - b.y as f64;
+    let bpz = p.z as f64 - b.z as f64;
+    let d3 = abx * bpx + aby * bpy + abz * bpz;
+    let bc_bp = bcx * bpx + bcy * bpy + bcz * bpz;
+    if d3 >= 0.0 && bc_bp <= 0.0 {
         return b;
     }
 
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+    // Factored via `bc = ac - ab`: `vc = d1 * d4 - d3 * d2 = d1 * bc_bp - d3 * bc_ap`.
+    let bc_ap = bcx * apx + bcy * apy + bcz * apz;
+    let vc = d1 * bc_bp - d3 * bc_ap;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
         let denom = d1 - d3;
-        let v = if denom.abs() > 1e-12 { d1 / denom } else { 0.0 };
-        return a + ab * v;
+        let v = if denom > 1e-300 { d1 / denom } else { 0.0 };
+        return Vec3::new(
+            (ax + abx * v) as f32,
+            (ay + aby * v) as f32,
+            (az + abz * v) as f32,
+        );
     }
 
-    let cp = p - c;
-    let d5 = vec3_dot(ab, cp);
-    let d6 = vec3_dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
+    let cpx = p.x as f64 - c.x as f64;
+    let cpy = p.y as f64 - c.y as f64;
+    let cpz = p.z as f64 - c.z as f64;
+    let d5 = abx * cpx + aby * cpy + abz * cpz;
+    let d6 = acx * cpx + acy * cpy + acz * cpz;
+    let cb_cp = -(bcx * cpx + bcy * cpy + bcz * cpz);
+    if d6 >= 0.0 && cb_cp <= 0.0 {
         return c;
     }
 
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+    // Factored via `bc = ac - ab`: `vb = d5 * d2 - d1 * d6 = d1 * cb_cp + d5 * bc_ap`.
+    let vb = d1 * cb_cp + d5 * bc_ap;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 > d6 {
         let denom = d2 - d6;
-        let w = if denom.abs() > 1e-12 { d2 / denom } else { 0.0 };
-        return a + ac * w;
+        let w = if denom > 1e-300 { d2 / denom } else { 0.0 };
+        return Vec3::new(
+            (ax + acx * w) as f32,
+            (ay + acy * w) as f32,
+            (az + acz * w) as f32,
+        );
     }
 
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > 1e-12 {
-            (d4 - d3) / denom
-        } else {
-            0.0
-        };
-        return b + (c - b) * w;
+    // `va = d3 * d6 - d5 * d4 = -(d3 * cb_cp + d5 * bc_bp)` avoids cancellation on edge `bc`.
+    let va = -(d3 * cb_cp + d5 * bc_bp);
+    if va <= 0.0 && bc_bp >= 0.0 && cb_cp >= 0.0 && bc_bp + cb_cp > 0.0 {
+        let denom = bc_bp + cb_cp;
+        let w = if denom > 1e-300 { bc_bp / denom } else { 0.0 };
+        return Vec3::new(
+            (b.x as f64 + bcx * w) as f32,
+            (b.y as f64 + bcy * w) as f32,
+            (b.z as f64 + bcz * w) as f32,
+        );
     }
 
-    let denom_sum = va + vb + vc;
-    if denom_sum.abs() <= 1e-12 {
+    // `p` projects strictly onto the interior of `(a, b, c)`: use exact orthogonal
+    // plane projection so points already on the triangle never suffer barycentric drift.
+    let nx = aby * acz - abz * acy;
+    let ny = abz * acx - abx * acz;
+    let nz = abx * acy - aby * acx;
+    let n2 = nx * nx + ny * ny + nz * nz;
+    let ab2 = abx * abx + aby * aby + abz * abz;
+    let ac2 = acx * acx + acy * acy + acz * acz;
+    let scale = dmath::max_f64(ab2, ac2);
+    if scale == 0.0 || n2 <= scale * scale * 1e-30 {
+        return closest_point_on_triangle_edges_3d(p, a, b, c);
+    }
+    if a.y == b.y && b.y == c.y {
+        let flat_y = if a.y == 0.0 { 0.0 } else { a.y };
+        return Vec3::new(p.x, flat_y, p.z);
+    }
+    let t = (apx * nx + apy * ny + apz * nz) / n2;
+    Vec3::new(
+        (p.x as f64 - nx * t) as f32,
+        (p.y as f64 - ny * t) as f32,
+        (p.z as f64 - nz * t) as f32,
+    )
+}
+
+#[inline]
+fn closest_point_on_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let az = a.z as f64;
+    let abx = b.x as f64 - ax;
+    let aby = b.y as f64 - ay;
+    let abz = b.z as f64 - az;
+    let ab2 = abx * abx + aby * aby + abz * abz;
+    if ab2 <= 1e-300 {
         return a;
     }
-    let denom = 1.0 / denom_sum;
-    let v = vb * denom;
-    let w = vc * denom;
-    a + ab * v + ac * w
+    let apx = p.x as f64 - ax;
+    let apy = p.y as f64 - ay;
+    let apz = p.z as f64 - az;
+    let proj = apx * abx + apy * aby + apz * abz;
+    if proj <= 0.0 {
+        return a;
+    }
+    if proj >= ab2 {
+        return b;
+    }
+    let t = proj / ab2;
+    Vec3::new(
+        (ax + abx * t) as f32,
+        (ay + aby * t) as f32,
+        (az + abz * t) as f32,
+    )
+}
+
+fn closest_point_on_triangle_edges_3d(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let px = p.x as f64;
+    let py = p.y as f64;
+    let pz = p.z as f64;
+    let mut best = closest_point_on_segment_3d(p, a, b);
+    for cand in [
+        closest_point_on_segment_3d(p, a, c),
+        closest_point_on_segment_3d(p, b, c),
+    ] {
+        let bx = cand.x as f64;
+        let by = cand.y as f64;
+        let bz = cand.z as f64;
+        let ax = best.x as f64;
+        let ay = best.y as f64;
+        let az = best.z as f64;
+        if (bx - ax) * ((bx - px) + (ax - px))
+            + (by - ay) * ((by - py) + (ay - py))
+            + (bz - az) * ((bz - pz) + (az - pz))
+            < 0.0
+        {
+            best = cand;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_in_flat_poly_xz_exact_orient2d_rejects_sub_ulp_outside_point() {
+        let p_m38 = 1.0 / ((1_u64 << 38) as f32);
+        let mesh = NavMesh::from_triangles(
+            vec![
+                Vec3::new(0.0, 0.0, p_m38),
+                Vec3::new(0.0, 0.0, 65_536.0),
+                Vec3::new(65_536.0, 0.0, 65_536.0),
+            ],
+            &[[0, 1, 2]],
+        )
+        .unwrap();
+        let poly = &mesh.polys()[0];
+        // Strictly outside diagonal edge `v2 -> v0` by `2^-39 / sqrt(2)`.
+        assert!(!mesh.is_in_flat_poly_xz(poly, 32_768.0, 32_768.0));
+        // Strictly inside on the `+z` side of the diagonal edge (`+2^-37 = next_up(32_768)`).
+        assert!(mesh.is_in_flat_poly_xz(poly, 32_768.0, 32_768.0_f64.next_up()));
+    }
 }

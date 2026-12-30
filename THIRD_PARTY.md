@@ -106,6 +106,14 @@ a PR is merged.
   and linear-time double-ended polygonal corridor funnel string-pulling (D. T. Lee & F. P. Preparata,
   *J. Algorithms*, 1984), implemented cleanly from first principles.
 
+- **Exact Floating-Point Expansion Arithmetic (`TwoSum`, `Split`/`TwoProd`, `grow_expansion`, `compress`)** (`crates/scrim-nav/src/query.rs`):
+  Error-free floating-point sum and product transformations from D. E. Knuth (*The Art of Computer
+  Programming*, Vol. 2, 1969, Theorem B) and T. J. Dekker ("A Floating-Point Technique for Extending
+  the Available Precision", *Numerische Mathematik*, 18(3):224–242, 1971), combined with exact
+  non-overlapping expansion summation and compression from J. R. Shewchuk ("Adaptive Precision
+  Floating-Point Arithmetic and Fast Robust Geometric Predicates", *Discrete & Computational
+  Geometry*, 18(3):305–363, 1997), implemented cleanly from published equations without FMA or `unsafe`.
+
 - **Multi-Layer Voxel Heightfield Navigation Mesh Generation & Sutherland–Hodgman Clipping** (`crates/scrim-nav/src/builder.rs`):
   Clean-room multi-layer open-span voxelization with Sutherland–Hodgman cell clipping (I. E. Sutherland
   & G. W. Hodgman, *Communications of the ACM*, 1974), radius erosion, and T-junction-free convex

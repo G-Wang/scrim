@@ -1864,3 +1864,2061 @@ fn p1_5_6_7_8_multilevel_arrival_round_robin_blocked_and_peak_overlap() {
         );
     }
 }
+
+#[test]
+fn touching_obstacle_grazing_and_open_interior_segment_regression() {
+    use scrim_math::dmath;
+
+    let quad = NavMesh::from_polys(
+        vec![
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+
+    // 1. Exact Issue #263 repro ([-5, 5] non-power-of-2 quad AND [-10, 10] quad, plus [-7, 7] fan diagonals).
+    let repro_quad = NavMesh::from_polys(
+        vec![
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(-5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+    for shape in [ObstacleShape::Cylinder, ObstacleShape::Box] {
+        let obs = ObstacleFootprint::from_pose(Vec3::ZERO, Quat::IDENTITY, shape, Vec3::ONE, true);
+        let q = PathQuery {
+            agent_radius: 0.5,
+            obstacles: &[obs],
+            ..PathQuery::default()
+        };
+        for x in [1.5_f32, 1.501_f32] {
+            let s = Vec3::new(x, 0.0, 0.0);
+            let g = Vec3::new(4.0, 0.0, 0.0);
+            assert!(obs.push_out_xz(s, 0.5).is_none());
+            let path = find_path(&repro_quad, s, g, &q).unwrap();
+            assert_eq!(path.status, PathStatus::Complete);
+            assert_eq!(path.waypoints, vec![s, g]);
+        }
+    }
+    // Non-power-of-2 [-7, 7] quad: points right on the internal fan diagonals (45/135/225/315 deg)
+    // must snap bit-identically without drifting 1 ULP into the obstacle.
+    let diag_quad = NavMesh::from_polys(
+        vec![
+            Vec3::new(-7.0, 0.0, -7.0),
+            Vec3::new(-7.0, 0.0, 7.0),
+            Vec3::new(7.0, 0.0, 7.0),
+            Vec3::new(7.0, 0.0, -7.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+    for deg in [45_i32, 135, 225, 315] {
+        let rad = (deg as f32).to_radians();
+        let pt = Vec3::new(dmath::cos(rad) * 1.5, 0.0, dmath::sin(rad) * 1.5);
+        let (snapped, d2) = diag_quad.closest_point_on_poly(0, pt);
+        assert_eq!(snapped, pt);
+        assert_eq!(d2, 0.0);
+    }
+    // Sloped ramp interior point already on the plane must suffer zero tangential drift.
+    let slope_mesh = NavMesh::from_triangles(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::new(6.0, 1.5, 6.0),
+            Vec3::new(6.0, 1.5, 0.0),
+        ],
+        &[[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let on_slope = Vec3::new(2.0, 0.5, 3.0);
+    let (snapped_slope, slope_d2) = slope_mesh.closest_point_on_poly(0, on_slope);
+    assert_eq!(snapped_slope, on_slope);
+    assert_eq!(slope_d2, 0.0);
+
+    let cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let r = 0.5_f32;
+    let start = Vec3::new(1.5, 0.0, 0.0);
+    let goal = Vec3::new(5.0, 0.0, 0.0);
+    assert!(cyl.push_out_xz(start, r).is_none());
+    assert!(cyl.blocked_interval_on_segment(start, goal, r).is_none());
+    assert!(cyl.blocked_interval_on_segment(goal, start, r).is_none());
+
+    let query_cyl = PathQuery {
+        agent_radius: r,
+        obstacles: &[cyl],
+        ..PathQuery::default()
+    };
+    let direct = find_path(&quad, start, goal, &query_cyl).unwrap();
+    assert_eq!(direct.status, PathStatus::Complete);
+    assert_eq!(direct.waypoints, vec![start, goal]);
+
+    let reverse = find_path(&quad, goal, start, &query_cyl).unwrap();
+    assert_eq!(reverse.status, PathStatus::Complete);
+    assert_eq!(reverse.waypoints, vec![goal, start]);
+
+    // Routing AROUND the touching obstacle (both from touching start and to touching goal).
+    let far = Vec3::new(-5.0, 0.0, 0.0);
+    for (a, b) in [(start, far), (far, start)] {
+        let p = find_path(&quad, a, b, &query_cyl).unwrap();
+        assert_eq!(
+            p.status,
+            PathStatus::Complete,
+            "detour around touching cylinder ({a:?} -> {b:?}) must succeed"
+        );
+        assert!(p.waypoints.len() >= 3);
+        for seg in p.waypoints.windows(2) {
+            assert!(
+                cyl.blocked_interval_on_segment(seg[0], seg[1], r).is_none(),
+                "detour segment {:?} -> {:?} must not penetrate cylinder",
+                seg[0],
+                seg[1]
+            );
+        }
+    }
+
+    // 2. 360-degree diagonal Cylinder sweep (catches IEEE-754 `t_mid + half_dt` overshoot).
+    let mut cyl_checked = 0usize;
+    let mut tang_checked = 0usize;
+    for deg in 0..360 {
+        let rad = (deg as f32).to_radians();
+        let dir = Vec3::new(dmath::cos(rad), 0.0, dmath::sin(rad));
+        let mut p = dir * 1.5;
+        if cyl.push_out_xz(p, r).is_some() {
+            // Nudge 1 ULP outward when sin^2 + cos^2 rounds 1 ULP below 1.0.
+            p = dir * 1.5_f32.next_up();
+            assert!(cyl.push_out_xz(p, r).is_none());
+        }
+        let far_out = p + dir * 4.0;
+        let tang = Vec3::new(-dir.z, 0.0, dir.x);
+        assert!(
+            cyl.blocked_interval_on_segment(p, far_out, r).is_none(),
+            "outward radial departure at {deg} deg falsely blocked"
+        );
+        assert!(
+            cyl.blocked_interval_on_segment(far_out, p, r).is_none(),
+            "inward radial arrival to boundary at {deg} deg falsely blocked"
+        );
+        // Tangential departure from the exact boundary (both CW and CCW) when `p` stays outside.
+        if deg % 15 == 0 {
+            for sign in [-1.0_f32, 1.0_f32] {
+                let q = p + tang * (sign * 3.0);
+                // Ensure the rounded tangent chord points non-inward at `p` (`(p - c)·(q - p) >= 0`).
+                let dp = (p.x as f64) * ((q.x - p.x) as f64) + (p.z as f64) * ((q.z - p.z) as f64);
+                if dp >= 0.0 {
+                    assert!(
+                        cyl.blocked_interval_on_segment(p, q, r).is_none(),
+                        "tangential cylinder departure at {deg} deg (sign={sign}) falsely blocked"
+                    );
+                    tang_checked += 1;
+                }
+            }
+        }
+        let path = find_path(&quad, p, far_out, &query_cyl).unwrap();
+        assert_eq!(path.status, PathStatus::Complete, "angle {deg} deg failed");
+        assert_eq!(path.waypoints.len(), 2);
+        cyl_checked += 1;
+    }
+    assert_eq!(cyl_checked, 360);
+    assert!(
+        tang_checked >= 24,
+        "expected >= 24 tangential boundary checks, ran {tang_checked}"
+    );
+    // Axis-aligned full tangent chord sliding past cylinder at exact x = 1.5.
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(1.5, 0.0, -3.0), Vec3::new(1.5, 0.0, 3.0), r)
+            .is_none()
+    );
+
+    // 3. Axis-aligned and rotated Box corner departures + flat-face tangential slides.
+    let box_obs = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let query_box = PathQuery {
+        agent_radius: r,
+        obstacles: &[box_obs],
+        ..PathQuery::default()
+    };
+    let box_away = find_path(&quad, start, goal, &query_box).unwrap();
+    assert_eq!(box_away.status, PathStatus::Complete);
+    assert_eq!(box_away.waypoints, vec![start, goal]);
+
+    // Flat-face tangential slides along x = hx + r (and corner transition seam).
+    let slide_a = Vec3::new(1.5, 0.0, -3.0);
+    let slide_b = Vec3::new(1.5, 0.0, 3.0);
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(slide_a, slide_b, r)
+            .is_none()
+    );
+    let slide_path = find_path(&quad, slide_a, slide_b, &query_box).unwrap();
+    assert_eq!(slide_path.status, PathStatus::Complete);
+    assert_eq!(slide_path.waypoints, vec![slide_a, slide_b]);
+
+    let mut rot_checked = 0usize;
+    for yaw_deg in (0..360).step_by(10) {
+        let rot = quat_from_rotation_y((yaw_deg as f32).to_radians());
+        let rbox = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            rot,
+            ObstacleShape::Box,
+            Vec3::new(1.2, 1.0, 0.8),
+            true,
+        );
+        let corner = rbox.axis_x * 1.2 + rbox.axis_z * 0.8;
+        // Rotated flat-face tangential slide along the +axis_x face within [-hz, +hz]
+        // so `push_out_xz` genuinely measures flat-face clearance at both endpoints.
+        let mut face_a = rbox.axis_x * (1.2 + r) - rbox.axis_z * 0.75;
+        let mut face_b = rbox.axis_x * (1.2 + r) + rbox.axis_z * 0.75;
+        for _ in 0..4 {
+            if rbox.push_out_xz(face_a, r).is_none() && rbox.push_out_xz(face_b, r).is_none() {
+                break;
+            }
+            face_a += rbox.axis_x * 2e-7;
+            face_b += rbox.axis_x * 2e-7;
+        }
+        assert!(rbox.push_out_xz(face_a, r).is_none() && rbox.push_out_xz(face_b, r).is_none());
+        assert!(
+            ((face_a.x * rbox.axis_x.x + face_a.z * rbox.axis_x.z) - (1.2 + r)).abs() < 1.5e-6
+                && ((face_b.x * rbox.axis_x.x + face_b.z * rbox.axis_x.z) - (1.2 + r)).abs()
+                    < 1.5e-6,
+            "rotated flat-face endpoints drifted too far from exact face plane"
+        );
+        assert!(
+            rbox.blocked_interval_on_segment(face_a, face_b, r)
+                .is_none(),
+            "rotated box flat-face slide yaw={yaw_deg} falsely blocked"
+        );
+
+        for c_deg in (0..=90).step_by(5) {
+            let ca = (c_deg as f32).to_radians();
+            let dir = rbox.axis_x * dmath::cos(ca) + rbox.axis_z * dmath::sin(ca);
+            let mut p = corner + dir * r;
+            for _ in 0..4 {
+                if rbox.push_out_xz(p, r).is_none() {
+                    break;
+                }
+                p += dir * 2e-7;
+            }
+            assert!(rbox.push_out_xz(p, r).is_none());
+            assert!(
+                ((p - corner).length() - r).abs() < 1.5e-6,
+                "contact point drifted too far from exact corner rim"
+            );
+            let q = p + dir * 3.0;
+            assert!(
+                rbox.blocked_interval_on_segment(p, q, r).is_none(),
+                "rotated box yaw={yaw_deg} corner_angle={c_deg} falsely blocked"
+            );
+            assert!(
+                rbox.blocked_interval_on_segment(q, p, r).is_none(),
+                "rotated box reverse yaw={yaw_deg} corner_angle={c_deg} falsely blocked"
+            );
+            rot_checked += 1;
+        }
+    }
+    assert_eq!(rot_checked, 36 * 19);
+
+    // 4. Negative & precision invariants: penetration, seams, corner chords, r==0, tiny-r, NaN/Inf, MAX_NAV_COORD.
+    assert!(
+        cyl.blocked_interval_on_segment(start, Vec3::new(1.49, 0.0, 0.0), r)
+            .is_some()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(start, Vec3::ZERO, r)
+            .is_some()
+    );
+    // Tiny segment (`dx = -9e-7`, `len_sq < 1e-12`) must be symmetric and detect strict penetration at `b`.
+    let b_tiny_cyl = Vec3::new(1.5 - 9e-7, 0.0, 0.0);
+    assert!(
+        cyl.blocked_interval_on_segment(start, b_tiny_cyl, r)
+            .is_some()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(b_tiny_cyl, start, r)
+            .is_some()
+    );
+    let b_tiny_box = Vec3::new(1.0 - 9e-7, 0.0, 0.0);
+    let box_face = Vec3::new(1.0, 0.0, 0.0);
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(box_face, b_tiny_box, 0.0)
+            .is_some()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(b_tiny_box, box_face, 0.0)
+            .is_some()
+    );
+
+    // Box with tiny radius `0 < r <= 1e-6` near boundary: exact distance `eps = outside_tiny.x - 1.0`
+    // (~9.5367e-7 < 1e-6 in f32), so `5e-7` and `eps` are clear while `1e-6` strictly penetrates.
+    let outside_tiny = Vec3::new(1.0 + 1e-6, 0.0, 0.0);
+    let exact_gap = outside_tiny.x - 1.0;
+    assert!(box_obs.push_out_xz(outside_tiny, 5e-7).is_none());
+    assert!(box_obs.push_out_xz(outside_tiny, exact_gap).is_none());
+    assert!(box_obs.push_out_xz(outside_tiny, 1e-6).is_some());
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(outside_tiny, outside_tiny, 5e-7)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(outside_tiny, outside_tiny, exact_gap)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(outside_tiny, outside_tiny, 1e-6)
+            .is_some()
+    );
+    // Sub-`0.5 * ulp_f64(hx)` Box radii must match `push_out_xz` (never absorbed into `hx + r`).
+    for (start_x, end_x) in [(1.0_f32, 2.0_f32), (-1.0_f32, -2.0_f32)] {
+        let (t0, t1) = box_obs
+            .blocked_interval_on_segment(
+                Vec3::new(start_x, 0.0, 0.0),
+                Vec3::new(end_x, 0.0, 0.0),
+                1e-16,
+            )
+            .expect("unit box r=1e-16 departure from face must block");
+        assert!(t0 == 0.0 && t1 > 0.0, "got ({t0}, {t1})");
+    }
+    let big_box = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(1000.0, 1.0, 1000.0),
+        true,
+    );
+    let (bt0, bt1) = big_box
+        .blocked_interval_on_segment(
+            Vec3::new(1000.0, 0.0, 0.0),
+            Vec3::new(1001.0, 0.0, 0.0),
+            5e-14,
+        )
+        .expect("hx=1000 box r=5e-14 departure from face must block");
+    assert!(bt0 == 0.0 && bt1 > 0.0, "got ({bt0}, {bt1})");
+
+    // Negative radius clamps consistently to 0.0 in both `push_out_xz` and `blocked_interval_on_segment`.
+    assert!(cyl.push_out_xz(Vec3::new(0.8, 0.0, 0.0), -0.5).is_some());
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(0.8, 0.0, 0.0), Vec3::new(0.8, 0.0, 0.0), -0.5)
+            .is_some()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(0.8, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), -0.5)
+            .is_some()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), -0.5)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .push_out_xz(Vec3::new(0.8, 0.0, 0.0), -0.5)
+            .unwrap()
+            .1
+            > 0.0
+    );
+    assert!(
+        box_obs
+            .push_out_xz(Vec3::new(1.0, 0.0, 0.0), -0.5)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(0.8, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), -0.5)
+            .is_some()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), -0.5)
+            .is_none()
+    );
+    assert!(cyl.push_out_xz(Vec3::new(1.0, 0.0, 0.0), 0.0).is_none());
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0), 0.0)
+            .is_none()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, 0.0)
+            .is_some()
+    );
+
+    // Non-finite inputs (`NaN` / `±Inf`) must return `None` (never synthesize `Some((0.0, 1.0))`).
+    for obs in [&cyl, &box_obs] {
+        for (a, b, rad) in [
+            (Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 0.5),
+            (Vec3::new(0.0, f32::NAN, 0.0), Vec3::new(1.0, 0.0, 0.0), 0.5),
+            (Vec3::ZERO, Vec3::new(0.0, 0.0, f32::INFINITY), 0.5),
+            (Vec3::new(f32::NEG_INFINITY, 0.0, 0.0), Vec3::ZERO, 0.5),
+            (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), f32::NAN),
+            (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), f32::INFINITY),
+            (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), f32::NEG_INFINITY),
+        ] {
+            assert!(obs.blocked_interval_on_segment(a, b, rad).is_none());
+            assert!(!obs.blocks_portal(a, b, rad));
+        }
+        assert!(
+            obs.push_out_xz(Vec3::new(f32::NAN, 0.0, 0.0), 0.5)
+                .is_none()
+        );
+        assert!(
+            obs.push_out_xz(Vec3::new(f32::NEG_INFINITY, 0.0, 0.0), 0.5)
+                .is_none()
+        );
+        assert!(obs.push_out_xz(Vec3::ZERO, f32::NAN).is_none());
+        assert!(obs.push_out_xz(Vec3::ZERO, f32::NEG_INFINITY).is_none());
+        assert!(!obs.overlaps_y(f32::NAN, 0.5));
+        assert!(!obs.overlaps_y(f32::NEG_INFINITY, 0.5));
+        assert!(!obs.overlaps_y(0.0, f32::NAN));
+        assert!(!obs.overlaps_y(0.0, f32::INFINITY));
+        assert!(!obs.overlaps_y(0.0, -2.0));
+    }
+
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(0.9, 0.0, 1.25), Vec3::new(1.1, 0.0, 1.25), r)
+            .is_some(),
+        "segment crossing internal rounded-box seam inside inflated box must block"
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.5, 0.0, 1.0), Vec3::new(1.0, 0.0, 1.5), r)
+            .is_some(),
+        "chord slicing across rounded box corner must block"
+    );
+
+    // r == 0.0 open-interior checks on Box: boundary departure/slide/point clear; inward/1-ULP chord/interior block.
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), 0.0)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.0, 0.0, -0.5), Vec3::new(1.0, 0.0, 0.5), 0.0)
+            .is_none()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 0.0)
+            .is_none()
+    );
+    assert!(box_obs.push_out_xz(Vec3::new(1.0, 0.0, 0.0), 0.0).is_none());
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, 0.0)
+            .is_some()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(0.5, 0.0, 1.4), Vec3::new(1.4, 0.0, 0.5), 0.0)
+            .is_some()
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(
+                Vec3::new(0.0, 0.0, 2.0),
+                Vec3::new(2.0_f32.next_down().next_down(), 0.0, 0.0),
+                0.0,
+            )
+            .is_some(),
+        "1-ULP-wide open-box corner crossing at r == 0.0 must block"
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::new(0.0, 0.0, 2.0), Vec3::new(2.0, 0.0, 0.0), 0.0)
+            .is_none(),
+        "exact external corner touch at r == 0.0 must not block"
+    );
+    assert!(
+        box_obs
+            .blocked_interval_on_segment(Vec3::ZERO, Vec3::ZERO, 0.0)
+            .is_some()
+    );
+
+    // MAX_NAV_COORD (100_000 m) f64 precision regressions: no cancellation false-None on long segments
+    // and no false-inside classification in `closest_point_on_poly` / `closest_point_on_triangle_3d`.
+    let tiny_cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.05, 1.0, 0.05),
+        true,
+    );
+    assert!(
+        tiny_cyl
+            .blocked_interval_on_segment(
+                Vec3::new(-100_000.0, 0.0, 0.0997),
+                Vec3::new(70_000.0, 0.0, 0.0997),
+                0.05,
+            )
+            .is_some(),
+        "long MAX_NAV_COORD segment penetrating 0.3mm inside small cylinder must block"
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(
+            Vec3::new(-100_000.0, 0.0, 1.49998),
+            Vec3::new(70_000.0, 0.0, 1.49998),
+            r,
+        )
+        .is_some(),
+        "long MAX_NAV_COORD segment penetrating 20um inside unit cylinder must block"
+    );
+    let huge_tri = NavMesh::from_triangles(
+        vec![
+            Vec3::new(-100_000.0, 0.0, -100_000.0),
+            Vec3::new(-100_000.0, 0.0, 100_000.0),
+            Vec3::new(100_000.0, 0.0, 100_000.0),
+        ],
+        &[[0, 1, 2]],
+    )
+    .unwrap();
+    let outside_diag = Vec3::new(32_768.0, 0.0, 32_768.0_f32 - 1.0_f32 / 512.0);
+    let (snapped_diag, diag_d2) = huge_tri.closest_point_on_poly(0, outside_diag);
+    assert!(
+        diag_d2 > 0.0 && snapped_diag.x <= snapped_diag.z + 1e-4,
+        "1.38mm outside huge diagonal triangle must snap onto edge, got {snapped_diag:?} d2={diag_d2}"
+    );
+    // Shifted-origin sloped triangle & far off-plane query clamping strictly onto edge `ab` (exercising `vc <= 0`).
+    let shift = Vec3::new(1000.3, 0.0, -500.7);
+    let shifted_slope = NavMesh::from_triangles(
+        vec![
+            shift,
+            shift + Vec3::new(0.0, 0.0, 6.0),
+            shift + Vec3::new(6.0, 1.5, 6.0),
+        ],
+        &[[0, 1, 2]],
+    )
+    .unwrap();
+    let far_off_edge = shift + Vec3::new(-500.0 - 1e-4, 2000.0, 3.0);
+    let (snapped_far, _) = shifted_slope.closest_point_on_poly(0, far_off_edge);
+    assert!(
+        (snapped_far - (shift + Vec3::new(0.0, 0.0, 3.0))).length() < 1e-4,
+        "far off-plane query outside sloped edge ab must clamp to edge midpoint, got {snapped_far:?}"
+    );
+    // Direct non-finite `closest_point_on_poly` and `closest_point_on_triangle_3d` plus tiny/collinear triangles.
+    let (nan_poly_pt, nan_poly_d2) =
+        shifted_slope.closest_point_on_poly(0, Vec3::new(0.0, f32::NAN, 0.0));
+    assert!(nan_poly_pt.y.is_nan() && nan_poly_d2.is_nan());
+    assert!(
+        scrim_nav::mesh::closest_point_on_triangle_3d(
+            Vec3::new(0.0, f32::NAN, 0.0),
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .y
+        .is_nan()
+    );
+    let tiny_p = Vec3::new(0.5e-6, 0.05e-6, 0.0);
+    let tiny_snapped = scrim_nav::mesh::closest_point_on_triangle_3d(
+        tiny_p,
+        Vec3::ZERO,
+        Vec3::new(1e-6, 0.0, 0.0),
+        Vec3::new(0.5e-6, 1e-7, 0.0),
+    );
+    assert!(
+        (tiny_snapped - tiny_p).length() < 1e-9,
+        "valid tiny triangle must project interior point accurately, got {tiny_snapped:?}"
+    );
+    let col_snapped = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::new(0.5, 1.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+    );
+    assert!(
+        (col_snapped - Vec3::new(0.5, 0.0, 0.0)).length() < 1e-6,
+        "collinear triangle projection must land on segment, got {col_snapped:?}"
+    );
+    // Degenerate triangles: all three duplicate-vertex permutations + all-equal + near-collinear sliver.
+    let seg_p0 = Vec3::ZERO;
+    let seg_p1 = Vec3::new(10.0, 0.0, 0.0);
+    for (ta, tb, tc) in [
+        (seg_p0, seg_p0, seg_p1),
+        (seg_p0, seg_p1, seg_p0),
+        (seg_p1, seg_p0, seg_p0),
+    ] {
+        let mid =
+            scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(5.0, 2.0, 0.0), ta, tb, tc);
+        assert!(
+            (mid - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-6,
+            "duplicate-vertex triangle ({ta:?},{tb:?},{tc:?}) midpoint snapped to {mid:?}"
+        );
+        let past_p1 =
+            scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(15.0, 0.0, 0.0), ta, tb, tc);
+        assert!((past_p1 - seg_p1).length() < 1e-6);
+        let past_p0 =
+            scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(-5.0, 0.0, 0.0), ta, tb, tc);
+        assert!((past_p0 - seg_p0).length() < 1e-6);
+    }
+    assert_eq!(
+        scrim_nav::mesh::closest_point_on_triangle_3d(
+            Vec3::new(3.0, 4.0, 5.0),
+            seg_p0,
+            seg_p0,
+            seg_p0
+        ),
+        seg_p0
+    );
+    let sliver_snapped = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::new(0.5, 1e-9, 0.0),
+        Vec3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.5, 1e-16, 0.0),
+    );
+    assert!(
+        (sliver_snapped - Vec3::new(0.5, 0.0, 0.0)).length() < 1e-6,
+        "near-collinear sliver snapped off-edge to {sliver_snapped:?}"
+    );
+    let collinear_snapped = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::new(0.75, 1.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.5, 0.0, 0.0),
+    );
+    assert!((collinear_snapped - Vec3::new(0.75, 0.0, 0.0)).length() < 1e-6);
+
+    // Pass 2/3/4 regressions: outward f32 interval rounding (`lo <= true_t0 < true_t1 <= hi` and `lo < hi`),
+    // shared f64 vertical-band parity, inverted-Y, decoupled center.y, negative/zero half-extents, and stadium.
+    let (lo, hi) = cyl
+        .blocked_interval_on_segment(
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(1.5_f32.next_down(), 0.0, 0.0),
+            r,
+        )
+        .expect("shallow cylinder end penetration must block");
+    let true_t0 = (100.0_f64 - 1.5_f64) / (100.0_f64 - 1.5_f32.next_down() as f64);
+    assert!(
+        lo < hi && lo >= 0.0 && hi <= 1.0 && (lo as f64) <= true_t0 && (hi as f64) >= 1.0,
+        "got ({lo}, {hi}) vs true_t0={true_t0}"
+    );
+    let (vlo, vhi) = cyl
+        .blocked_interval_on_segment(
+            Vec3::new(0.0, 100.0, 0.0),
+            Vec3::new(0.0, 1.5_f32.next_down(), 0.0),
+            r,
+        )
+        .expect("shallow vertical penetration must block");
+    assert!(
+        vlo < vhi && vlo >= 0.0 && vhi <= 1.0 && (vlo as f64) <= true_t0 && (vhi as f64) >= 1.0,
+        "got ({vlo}, {vhi})"
+    );
+    let (blo, bhi) = box_obs
+        .blocked_interval_on_segment(
+            Vec3::new(-10.0, 0.0, 12.0),
+            Vec3::new(12.0_f32.next_down(), 0.0, -10.0),
+            0.0,
+        )
+        .expect("sub-ULP box r==0 crossing must block with non-degenerate interval");
+    let true_bt1 = 11.0_f64 / (12.0_f32.next_down() as f64 + 10.0_f64);
+    assert!(
+        blo < bhi && blo >= 0.0 && bhi <= 1.0 && (blo as f64) <= 0.5 && (bhi as f64) >= true_bt1,
+        "got ({blo}, {bhi}) vs true_bt1={true_bt1}"
+    );
+    let mz_pen = 1.499995_f32;
+    let (mlo, mhi) = cyl
+        .blocked_interval_on_segment(
+            Vec3::new(-100_000.0, 0.0, mz_pen),
+            Vec3::new(70_000.0, 0.0, mz_pen),
+            r,
+        )
+        .expect("MAX_NAV_COORD shallow penetration must block with t0 < t1");
+    let half_chord = (1.5_f64 * 1.5_f64 - (mz_pen as f64) * (mz_pen as f64)).sqrt();
+    let true_mt0 = (100_000.0_f64 - half_chord) / 170_000.0_f64;
+    let true_mt1 = (100_000.0_f64 + half_chord) / 170_000.0_f64;
+    assert!(
+        mlo < mhi
+            && mlo >= 0.0
+            && mhi <= 1.0
+            && (mlo as f64) <= true_mt0
+            && (mhi as f64) >= true_mt1,
+        "got ({mlo}, {mhi}) vs [{true_mt0}, {true_mt1}]"
+    );
+
+    // Vertical-band f64 parity (`half_extents.y = 0.1_f32`, `p.y = ±0.6_f32`).
+    for shape in [ObstacleShape::Cylinder, ObstacleShape::Box] {
+        let thin_y = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            shape,
+            Vec3::new(1.0, 0.1, 1.0),
+            true,
+        );
+        for py in [0.6_f32, -0.6_f32] {
+            let p = Vec3::new(0.0, py, 0.0);
+            assert!(!thin_y.overlaps_y(py, 0.5));
+            assert_eq!(
+                thin_y.push_out_xz(p, r).is_some(),
+                thin_y.blocked_interval_on_segment(p, p, r).is_some(),
+                "vertical-band parity mismatch for {shape:?} at y={py}"
+            );
+        }
+    }
+
+    // Inverted vertical band (`min_y > max_y`) must never block even on sloped segments.
+    for shape in [ObstacleShape::Cylinder, ObstacleShape::Box] {
+        for hy in [-1.0_f32, -0.25_f32] {
+            let inv_y = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                shape,
+                Vec3::new(1.0, hy, 1.0),
+                true,
+            );
+            assert!(!inv_y.overlaps_y(0.0, 0.5));
+            assert!(inv_y.push_out_xz(Vec3::ZERO, r).is_none());
+            assert!(
+                inv_y
+                    .blocked_interval_on_segment(
+                        Vec3::new(-2.0, -2.0, 0.0),
+                        Vec3::new(2.0, 2.0, 0.0),
+                        r,
+                    )
+                    .is_none(),
+                "inverted vertical band {shape:?} hy={hy} must not block sloped segment"
+            );
+        }
+    }
+    // Vertical segment (`dx == 0, dz == 0`) with mutated decoupled `center.y` outside `[min_y, max_y]`.
+    let mut decoupled = cyl;
+    decoupled.center.y = 0.0;
+    decoupled.min_y = 10.0;
+    decoupled.max_y = 12.0;
+    assert_eq!(
+        decoupled.blocked_interval_on_segment(
+            Vec3::new(0.0, 9.0, 0.0),
+            Vec3::new(0.0, 13.0, 0.0),
+            r
+        ),
+        Some((0.125, 0.875))
+    );
+
+    // Negative/zero Box & Cylinder half-extents + stadium + non-finite footprint fields (no panic).
+    for bad_he in [Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, -1.0)] {
+        let neg_box = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            bad_he,
+            true,
+        );
+        assert!(neg_box.push_out_xz(Vec3::ZERO, 0.0).is_none());
+        assert!(neg_box.push_out_xz(Vec3::ZERO, 0.5).is_none());
+        assert!(
+            neg_box
+                .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.0)
+                .is_none()
+        );
+        assert!(
+            neg_box
+                .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.5)
+                .is_none()
+        );
+    }
+    let neg_cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(-1.0, 1.0, 1.0),
+        true,
+    );
+    assert!(neg_cyl.push_out_xz(Vec3::ZERO, 1.5).is_none());
+    assert!(
+        neg_cyl
+            .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 1.5)
+            .is_none()
+    );
+    let zero_box = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.0, 1.0, 0.0),
+        true,
+    );
+    assert!(zero_box.push_out_xz(Vec3::ZERO, 0.0).is_none());
+    assert!(
+        zero_box
+            .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.0)
+            .is_none()
+    );
+    assert!(zero_box.push_out_xz(Vec3::ZERO, 0.5).is_some());
+    assert!(
+        zero_box
+            .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.5)
+            .is_some()
+    );
+    let stadium_box = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.0, 1.0, 1.0),
+        true,
+    );
+    assert!(
+        stadium_box
+            .blocked_interval_on_segment(Vec3::new(0.49, 0.0, 0.8), Vec3::new(2.0, 0.0, 0.8), 0.5)
+            .is_some()
+    );
+    assert!(
+        stadium_box
+            .blocked_interval_on_segment(Vec3::new(0.5, 0.0, 0.8), Vec3::new(2.0, 0.0, 0.8), 0.5)
+            .is_none()
+    );
+    let zero_cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.0, 1.0, 0.0),
+        true,
+    );
+    assert!(zero_cyl.push_out_xz(Vec3::ZERO, 0.0).is_none());
+    assert!(
+        zero_cyl
+            .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.0)
+            .is_none()
+    );
+    for mut bad_obs in [
+        {
+            let mut o = cyl;
+            o.center.x = f32::NAN;
+            o
+        },
+        {
+            let mut o = box_obs;
+            o.half_extents.x = f32::INFINITY;
+            o
+        },
+        {
+            let mut o = box_obs;
+            o.axis_x.z = f32::NEG_INFINITY;
+            o
+        },
+        {
+            let mut o = box_obs;
+            o.axis_z.x = f32::NAN;
+            o
+        },
+        {
+            let mut o = cyl;
+            o.min_y = f32::NAN;
+            o
+        },
+        {
+            let mut o = cyl;
+            o.max_y = f32::INFINITY;
+            o
+        },
+    ] {
+        assert_eq!(
+            bad_obs.overlaps_y(0.0, 0.5),
+            bad_obs.min_y.is_finite() && bad_obs.max_y.is_finite()
+        );
+        assert!(bad_obs.push_out_xz(Vec3::ZERO, 0.5).is_none());
+        assert!(
+            bad_obs
+                .blocked_interval_on_segment(Vec3::ZERO, Vec3::X, 0.5)
+                .is_none()
+        );
+        bad_obs.blocks_path = true;
+        assert!(!bad_obs.blocks_portal(Vec3::ZERO, Vec3::X, 0.5));
+    }
+
+    // 5. Zero-clearance portal pinch (exact dyadic two cylinders, single obstacle `blocks_portal`, and box pinch).
+    let two_quads = NavMesh::from_polys(
+        vec![
+            Vec3::new(-4.0, 0.0, -2.0),
+            Vec3::new(-4.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(4.0, 0.0, 2.0),
+            Vec3::new(4.0, 0.0, -2.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+        ],
+    )
+    .unwrap();
+    // Exact dyadic `0.5 + 0.5 == 1.0` so the two inflated disks kiss at `z = 0.0` with zero overlap.
+    let pinch_lo = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, -1.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let pinch_hi = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 1.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let sealed = find_path(
+        &two_quads,
+        Vec3::new(-3.0, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.5,
+            obstacles: &[pinch_lo, pinch_hi],
+            ..PathQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sealed.status,
+        PathStatus::Unreachable,
+        "exact zero-clearance dyadic cylinder portal pinch must stay sealed"
+    );
+    let full_box_seal = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5, 1.0, 1.6),
+        true,
+    );
+    assert!(full_box_seal.blocks_portal(Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, 2.0), 0.4,));
+    let box_sealed = find_path(
+        &two_quads,
+        Vec3::new(-3.0, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.0),
+        &PathQuery {
+            agent_radius: 0.4,
+            obstacles: &[full_box_seal],
+            ..PathQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(box_sealed.status, PathStatus::Unreachable);
+
+    // 6. Vertical-band and sloped-ramp grazing vs penetration (Cylinder + Box, top y_hi + bottom y_lo, non-dyadic dy).
+    // `cyl` and `box_obs` have min_y = -1.0, max_y = 1.0 -> vertical band [-1.5, 1.5].
+    for obs in [&cyl, &box_obs] {
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 3.0, 0.0), r)
+                .is_none(),
+            "vertical departure upward from y_hi must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(
+                Vec3::new(0.0, -1.5, 0.0),
+                Vec3::new(0.0, -3.0, 0.0),
+                r
+            )
+            .is_none(),
+            "vertical departure downward from y_lo must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(0.0, 1.5, 0.0), Vec3::new(2.0, 3.0, 0.0), r)
+                .is_none(),
+            "diagonal upward departure from y_hi must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(0.0, 3.0, 0.0), Vec3::new(3.0, 0.0, 0.0), r)
+                .is_none(),
+            "sloped ramp touching obstacle only at top rim (1.5, 1.5, 0) must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(0.0, -3.0, 0.0), Vec3::new(3.0, 0.0, 0.0), r)
+                .is_none(),
+            "sloped ramp touching obstacle only at bottom rim (1.5, -1.5, 0) must not block"
+        );
+        // Non-dyadic dy = -4.5 (t = 1/3 at y = 1.5, x = 1.5 == R -> exact rim touch, must not block).
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(0.0, 3.0, 0.0), Vec3::new(4.5, -1.5, 0.0), r)
+                .is_none(),
+            "non-dyadic sloped rim grazing must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(4.5, -1.5, 0.0), Vec3::new(0.0, 3.0, 0.0), r)
+                .is_none(),
+            "reversed non-dyadic sloped rim grazing must not block"
+        );
+        // Segment `(0, 3, 0) -> (2, 0, 0)` enters `y = 1.5` at `t = 0.5` (`x = 1.0`) and exits `x = 1.5` at `t = 0.75`.
+        let (sl_lo, sl_hi) = obs
+            .blocked_interval_on_segment(Vec3::new(0.0, 3.0, 0.0), Vec3::new(2.0, 0.0, 0.0), r)
+            .expect("sloped ramp entering obstacle interior below y_hi must block");
+        assert!(
+            sl_lo < sl_hi && (sl_lo - 0.5).abs() <= 1e-6 && (sl_hi - 0.75).abs() <= 1e-6,
+            "expected [0.5, 0.75], got ({sl_lo}, {sl_hi})"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(Vec3::new(-3.0, 1.5, 0.0), Vec3::new(3.0, 1.5, 0.0), r)
+                .is_some(),
+            "flat segment inside closed vertical band at y_hi crossing interior must still block"
+        );
+    }
+
+    // 7. Full Sim integration on non-power-of-2 `[-5, 5]` quad: Cylinder, Box, and rotated Box all arrive.
+    let app = nav_app(60);
+    for (shape_obs, rot, start_pos, goal_pos) in [
+        (
+            NavObstacle::cylinder(1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+        ),
+        (
+            NavObstacle::cuboid(1.0, 1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+        ),
+        (
+            NavObstacle::cuboid(1.0, 1.0, 1.0),
+            quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+            {
+                let d = Vec3::new(
+                    dmath::cos(std::f32::consts::FRAC_PI_4),
+                    0.0,
+                    dmath::sin(std::f32::consts::FRAC_PI_4),
+                );
+                d * (1.5_f32.next_up())
+            },
+            Vec3::new(4.0, 0.0, 4.0),
+        ),
+    ] {
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(repro_quad.clone());
+        let obs = sim.world.spawn();
+        sim.world.insert(
+            obs,
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: rot,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(obs, shape_obs);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(start_pos));
+        sim.world.insert(
+            agent,
+            NavAgent::new(r, 4.0)
+                .with_target(goal_pos)
+                .with_arrival_tolerance(0.15),
+        );
+        sim.step().unwrap();
+        let st1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(agent)
+            .unwrap()
+            .status;
+        assert_eq!(st1, NavAgentStatus::Moving);
+        sim.steps(120).unwrap();
+        let st_end = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(agent)
+            .unwrap()
+            .status;
+        assert_eq!(st_end, NavAgentStatus::Arrived);
+    }
+
+    // 8. `closest_point_on_poly` contract: OOB `poly_idx` panics even for non-finite `point`,
+    // and extreme finite points near `f32::MAX` still select the closest boundary point via `f64` distance.
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = repro_quad.closest_point_on_poly(99, Vec3::splat(f32::NAN));
+        }))
+        .is_err(),
+        "OOB poly_idx must panic even on non-finite point"
+    );
+    let (far_pt, far_d2) = repro_quad.closest_point_on_poly(0, Vec3::new(f32::MAX, 0.0, 0.0));
+    assert!(
+        (far_pt.x - 5.0).abs() <= 1e-4 && far_pt.y == 0.0 && far_pt.z.abs() <= 1e-4,
+        "extreme finite point should snap to nearest +X boundary, got {far_pt:?}"
+    );
+    assert!(far_d2.is_infinite() && far_d2.is_sign_positive());
+
+    // 9. Pass 5 regressions: sub-ULP center crossings, disk convexity, far-endpoint cancellation,
+    // big/rotated box tiny-r variants, acute needle / obtuse / extreme-ratio triangles, and sloped quad.
+    let thin_wall = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(1000.0, 1.0, 0.0),
+        true,
+    );
+    for (name, obs, a, b, rad) in [
+        (
+            "zero_cyl r=1e-16",
+            &zero_cyl,
+            Vec3::new(-2.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            1e-16_f32,
+        ),
+        (
+            "zero_box r=1e-16",
+            &zero_box,
+            Vec3::new(-2.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            1e-16_f32,
+        ),
+        (
+            "stadium_box perp r=1e-16",
+            &stadium_box,
+            Vec3::new(-2.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            1e-16_f32,
+        ),
+        (
+            "thin_wall r=5e-14",
+            &thin_wall,
+            Vec3::new(0.0, 0.0, -2000.0),
+            Vec3::new(0.0, 0.0, 2000.0),
+            5e-14_f32,
+        ),
+        (
+            "cyl long (-4e16, 4e16)",
+            &cyl,
+            Vec3::new(-4e16, 0.0, 0.0),
+            Vec3::new(4e16, 0.0, 0.0),
+            r,
+        ),
+    ] {
+        let (lo, hi) = obs
+            .blocked_interval_on_segment(a, b, rad)
+            .unwrap_or_else(|| panic!("{name}: proven strict-interior crossing must not collapse"));
+        assert!(
+            0.0 <= lo && lo < hi && hi <= 1.0 && lo <= 0.5 && hi >= 0.5,
+            "{name}: expected non-empty interval enclosing 0.5, got ({lo}, {hi})"
+        );
+    }
+
+    // Disk convexity (`start_in && end_in` near-tangent chord -> exact `(0.0, 1.0)` & `blocks_portal`).
+    let chord_r = 1.5_f32.next_down();
+    let near_tang_a = Vec3::new(chord_r, 0.0, -1e-4);
+    let near_tang_b = Vec3::new(chord_r, 0.0, 1e-4);
+    assert!(cyl.push_out_xz(near_tang_a, r).is_some() && cyl.push_out_xz(near_tang_b, r).is_some());
+    assert_eq!(
+        cyl.blocked_interval_on_segment(near_tang_a, near_tang_b, r),
+        Some((0.0, 1.0))
+    );
+    assert!(cyl.blocks_portal(near_tang_a, near_tang_b, r));
+
+    // Short near-tangent chord on a 45-degree rotated box corner disk (both endpoints strictly inside).
+    let rot45_box = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+        ObstacleShape::Box,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let rot_corner = rot45_box.axis_x + rot45_box.axis_z;
+    let c_dir = scrim_nav::mesh::try_normalize_xz(rot45_box.axis_x + rot45_box.axis_z).unwrap();
+    let c_tang = Vec3::new(-c_dir.z, 0.0, c_dir.x);
+    let corner_in = rot_corner + c_dir * (r - 1e-5);
+    let corner_a = corner_in - c_tang * 1e-4;
+    let corner_b = corner_in + c_tang * 1e-4;
+    assert!(
+        rot45_box.push_out_xz(corner_a, r).is_some()
+            && rot45_box.push_out_xz(corner_b, r).is_some()
+    );
+    assert_eq!(
+        rot45_box.blocked_interval_on_segment(corner_a, corner_b, r),
+        Some((0.0, 1.0))
+    );
+    assert!(rot45_box.blocks_portal(corner_a, corner_b, r));
+
+    // `MAX_NAV_COORD`-scale segment whose far endpoint sits 1 `f32` ULP inside `cyl` (no `px` cancellation).
+    let far_in = Vec3::new(1.5_f32.next_down(), 0.0, 0.0);
+    assert!(cyl.push_out_xz(far_in, r).is_some());
+    for far_start in [
+        Vec3::new(100_000.0, 0.0, 0.0),
+        Vec3::new(100_000.0, 0.0, 100_000.0),
+    ] {
+        let (flo, fhi) = cyl
+            .blocked_interval_on_segment(far_start, far_in, r)
+            .expect("MAX_NAV_COORD segment ending strictly inside cylinder must block");
+        assert!(flo < fhi && fhi == 1.0, "got ({flo}, {fhi})");
+    }
+
+    // `big_box` (`hx = 1000, r = 5e-14`) `-X` departure, arrival, tangential slide, and rotated tiny-r.
+    let (nlo, nhi) = big_box
+        .blocked_interval_on_segment(
+            Vec3::new(-1000.0, 0.0, 0.0),
+            Vec3::new(-1001.0, 0.0, 0.0),
+            5e-14,
+        )
+        .expect("hx=1000 box -X departure with r=5e-14 must block");
+    assert!(nlo == 0.0 && nhi > 0.0);
+    let (alo, ahi) = big_box
+        .blocked_interval_on_segment(
+            Vec3::new(1001.0, 0.0, 0.0),
+            Vec3::new(1000.0, 0.0, 0.0),
+            5e-14,
+        )
+        .expect("hx=1000 box +X arrival with r=5e-14 must block");
+    assert!(alo < ahi && ahi == 1.0);
+    assert_eq!(
+        big_box.blocked_interval_on_segment(
+            Vec3::new(1000.0, 0.0, -500.0),
+            Vec3::new(1000.0, 0.0, 500.0),
+            5e-14,
+        ),
+        Some((0.0, 1.0))
+    );
+    let big_rot = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+        ObstacleShape::Box,
+        Vec3::new(1000.0, 1.0, 1000.0),
+        true,
+    );
+    let rot_face_pt = big_rot.axis_x * 1000.0;
+    let rot_in = big_rot.axis_x * (1000.0_f32.next_down());
+    assert!(big_rot.push_out_xz(rot_in, 1e-12).is_some());
+    assert_eq!(
+        big_rot.push_out_xz(rot_face_pt, 1e-12).is_some(),
+        big_rot
+            .blocked_interval_on_segment(rot_face_pt, rot_face_pt + big_rot.axis_x, 1e-12)
+            .is_some()
+    );
+    let (rlo, rhi) = big_rot
+        .blocked_interval_on_segment(rot_in, rot_in + big_rot.axis_x, 1e-12)
+        .expect("rotated hx=1000 box strictly inside face with r=1e-12 must block");
+    assert!(rlo == 0.0 && rhi > 0.0);
+
+    // Pass 6 P1 #1 regressions: sloped Y-clipping where only one endpoint lies inside `[y_lo, y_hi]`
+    // must preserve that endpoint bit-exactly (`push_out_xz` parity + `(a, b) <-> (b, a)` symmetry).
+    let p54 = (1_u64 << 54) as f32;
+    let p56 = (1_u64 << 56) as f32;
+    for obs in [&zero_cyl, &zero_box] {
+        let a = Vec3::new(100_000.0, 2.0, 0.0);
+        let b = Vec3::new(1e-12, 1.0, 0.0);
+        assert!(obs.push_out_xz(b, 1e-12).is_none());
+        assert!(obs.blocked_interval_on_segment(a, b, 1e-12).is_none());
+        assert!(obs.blocked_interval_on_segment(b, a, 1e-12).is_none());
+    }
+    for obs in [&cyl, &box_obs] {
+        let a = Vec3::new(p54, 2.0, 0.0);
+        let b = Vec3::new(1.4, 1.0, 0.0);
+        assert!(obs.push_out_xz(b, r).is_some());
+        let fwd = obs
+            .blocked_interval_on_segment(a, b, r)
+            .expect("sloped segment ending strictly inside obstacle at 2^54 scale must block");
+        let rev = obs
+            .blocked_interval_on_segment(b, a, r)
+            .expect("reversed sloped segment starting strictly inside obstacle must block");
+        assert!(fwd.0 < fwd.1 && fwd.1 == 1.0);
+        assert!(rev.0 == 0.0 && rev.0 < rev.1);
+    }
+    let far_clear_a = Vec3::new(p56, 2.0, 0.0);
+    let far_clear_b = Vec3::new(3.0, 1.0, 0.0);
+    assert!(cyl.push_out_xz(far_clear_b, r).is_none());
+    assert!(
+        cyl.blocked_interval_on_segment(far_clear_a, far_clear_b, r)
+            .is_none()
+    );
+    assert!(
+        cyl.blocked_interval_on_segment(far_clear_b, far_clear_a, r)
+            .is_none()
+    );
+
+    // Vieta single-root precision on extreme segment length (`start_in` barely inside -> tiny `t1`, not `f64::EPSILON`).
+    let (v_lo, v_hi) = cyl
+        .blocked_interval_on_segment(
+            Vec3::new(1.5_f32.next_down(), 0.0, 0.0),
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            r,
+        )
+        .expect("start_in departure to f32::MAX must block");
+    assert!(v_lo == 0.0 && v_hi > 0.0 && v_hi < 1e-30);
+
+    // Acute needle triangle (`vc`/`vb`/`va` cancellation: interior + outside all 3 edges), obtuse triangle,
+    // extreme endpoint ratio, extreme `f32::MAX` vertices, and non-flat sloped 4-vertex quad `closest_point_on_poly`.
+    let na = Vec3::ZERO;
+    let nb = Vec3::new(100_000.0, 0.0, 0.0);
+    let nc = Vec3::new(100_000.0, 0.0, 1e-3);
+    let needle_pt =
+        scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(50_000.0, 0.0, 1e-4), na, nb, nc);
+    assert!(
+        (needle_pt.x - 50_000.0).abs() <= 1e-4
+            && needle_pt.y == 0.0
+            && (needle_pt.z - 1e-4).abs() <= 1e-7,
+        "acute needle interior point snapped off-surface to {needle_pt:?}"
+    );
+    // Outside edge `ab` (`vc <= 0`): snaps cleanly onto `z = 0.0`.
+    let needle_ab =
+        scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(50_000.0, 0.0, -1e-4), na, nb, nc);
+    assert!((needle_ab.x - 50_000.0).abs() <= 1e-4 && needle_ab.z == 0.0);
+    // Outside edge `ac` (`vb <= 0`): snaps onto hypotenuse `z ≈ 0.5e-3`.
+    let needle_ac =
+        scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(50_000.0, 0.0, 1e-3), na, nb, nc);
+    assert!((needle_ac.x - 50_000.0).abs() <= 1e-2 && (needle_ac.z - 5e-4).abs() <= 1e-6);
+    // Outside edge `bc` (`va <= 0`): snaps onto `x = 100_000, z = 5e-4`.
+    let needle_bc =
+        scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::new(100_001.0, 0.0, 5e-4), na, nb, nc);
+    assert!((needle_bc.x - 100_000.0).abs() <= 1e-4 && (needle_bc.z - 5e-4).abs() <= 1e-7);
+
+    let obtuse_pt = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::new(0.0, 2.0, 0.25),
+        Vec3::ZERO,
+        Vec3::new(-4.0, 0.0, 1.0),
+        Vec3::new(4.0, 0.0, 1.0),
+    );
+    assert!((obtuse_pt - Vec3::new(0.0, 0.0, 0.25)).length() < 1e-6);
+    let ratio_pt = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::ZERO,
+        Vec3::new(1e38, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1e38, 0.0, 0.0),
+    );
+    assert_eq!(ratio_pt, Vec3::new(1.0, 0.0, 0.0));
+    let max_vert_pt = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::ZERO,
+        Vec3::new(f32::MAX, 0.0, 0.0),
+        Vec3::new(0.0, f32::MAX, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    assert!(
+        (max_vert_pt - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6,
+        "extreme f32::MAX triangle should snap to nearest vertex (0,0,1), got {max_vert_pt:?}"
+    );
+
+    // Non-flat sloped 4-vertex quad exercising the triangle-fan loop (not the flat fast path).
+    let sloped_quad = NavMesh::from_polys(
+        vec![
+            Vec3::new(-7.0, 0.0, -7.0),
+            Vec3::new(-7.0, 0.0, 7.0),
+            Vec3::new(7.0, 3.5, 7.0),
+            Vec3::new(7.0, 3.5, -7.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+    let sloped_on = Vec3::new(0.0, 1.75, 0.0);
+    let (sq_pt, sq_d2) = sloped_quad.closest_point_on_poly(0, sloped_on);
+    assert!(
+        (sq_pt - sloped_on).length() <= 1e-6 && sq_d2 <= 1e-12,
+        "sloped quad interior point drifted to {sq_pt:?} (d2={sq_d2})"
+    );
+    let (sq_far, sq_far_d2) = sloped_quad.closest_point_on_poly(0, Vec3::new(f32::MAX, 0.0, 0.0));
+    assert!(
+        (sq_far.x - 7.0).abs() <= 1e-4 && (sq_far.y - 3.5).abs() <= 1e-4 && sq_far.z.abs() <= 1e-4,
+        "sloped quad far query snapped to {sq_far:?}"
+    );
+    assert!(sq_far_d2.is_infinite() && sq_far_d2.is_sign_positive());
+
+    // 10. Pass 7 regressions: opposite-end 1-2 ULP slab inversions, cross-product perpendicular
+    // circle distance (non-dyadic `25/39` cancellation), division-free open-AABB SAT, and
+    // remaining Vieta / AABB branches (`b_half < 0`, `e_half > 0`, `end_in` at `f32::MAX`, `pa_under && qa_in`).
+    let thin_open_box = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(1.0, 1.0, 1e-12),
+        true,
+    );
+    for (name, obs, a, b, rad, expected_t) in [
+        (
+            "thin_wall 9/11 r=5e-14",
+            &thin_wall,
+            Vec3::new(0.0, 0.0, -9_000.0),
+            Vec3::new(0.0, 0.0, 2_000.0),
+            5e-14_f32,
+            9.0_f64 / 11.0_f64,
+        ),
+        (
+            "thin_wall 9/11 r=1e-16",
+            &thin_wall,
+            Vec3::new(0.0, 0.0, -9.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            1e-16_f32,
+            9.0_f64 / 11.0_f64,
+        ),
+        (
+            "box_obs p54 9/11 r=0.5",
+            &box_obs,
+            Vec3::new(-9.0 * p54, 0.0, 0.0),
+            Vec3::new(2.0 * p54, 0.0, 0.0),
+            r,
+            9.0_f64 / 11.0_f64,
+        ),
+        (
+            "zero_cyl 25/39 r=1e-16",
+            &zero_cyl,
+            Vec3::new(-51_200.0, 0.0, 0.0),
+            Vec3::new(28_672.0, 0.0, 0.0),
+            1e-16_f32,
+            25.0_f64 / 39.0_f64,
+        ),
+        (
+            "zero_cyl 25/39 r=1e-12",
+            &zero_cyl,
+            Vec3::new(-51_200.0, 0.0, 0.0),
+            Vec3::new(28_672.0, 0.0, 0.0),
+            1e-12_f32,
+            25.0_f64 / 39.0_f64,
+        ),
+        (
+            "cyl p54 25/39 r=0.5",
+            &cyl,
+            Vec3::new(-25.0 * p54, 0.0, 0.0),
+            Vec3::new(14.0 * p54, 0.0, 0.0),
+            r,
+            25.0_f64 / 39.0_f64,
+        ),
+        (
+            "box_obs open r=0 (-4e16,4e16)",
+            &box_obs,
+            Vec3::new(-4e16, 0.0, 0.0),
+            Vec3::new(4e16, 0.0, 0.0),
+            0.0_f32,
+            0.5_f64,
+        ),
+        (
+            "thin_open_box r=0 (-100k,100k)",
+            &thin_open_box,
+            Vec3::new(0.0, 0.0, -100_000.0),
+            Vec3::new(0.0, 0.0, 100_000.0),
+            0.0_f32,
+            0.5_f64,
+        ),
+    ] {
+        let (lo, hi) = obs
+            .blocked_interval_on_segment(a, b, rad)
+            .unwrap_or_else(|| panic!("{name} (fwd): must block"));
+        assert!(
+            0.0 <= lo
+                && lo < hi
+                && hi <= 1.0
+                && (lo as f64) <= expected_t
+                && (hi as f64) >= expected_t,
+            "{name} (fwd): expected interval enclosing {expected_t}, got ({lo}, {hi})"
+        );
+        let (rlo, rhi) = obs
+            .blocked_interval_on_segment(b, a, rad)
+            .unwrap_or_else(|| panic!("{name} (rev): must block"));
+        let rev_t = 1.0_f64 - expected_t;
+        assert!(
+            0.0 <= rlo && rlo < rhi && rhi <= 1.0 && (rlo as f64) <= rev_t && (rhi as f64) >= rev_t,
+            "{name} (rev): expected interval enclosing {rev_t}, got ({rlo}, {rhi})"
+        );
+    }
+
+    // Vieta branches: `start_in && b_half < 0.0` (crossing center from inside),
+    // `end_in && e_half > 0.0` (entering across center to inside), and `end_in` from `f32::MAX`.
+    let (sb_lo, sb_hi) = cyl
+        .blocked_interval_on_segment(Vec3::new(-0.5, 0.0, 0.0), Vec3::new(3.5, 0.0, 0.0), r)
+        .expect("start_in crossing center must block");
+    assert!(sb_lo == 0.0 && (sb_hi - 0.5).abs() <= 1e-6);
+    let (ee_lo, ee_hi) = cyl
+        .blocked_interval_on_segment(Vec3::new(-3.5, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0), r)
+        .expect("end_in crossing center must block");
+    assert!((ee_lo - 0.5).abs() <= 1e-6 && ee_hi == 1.0);
+    let (ef_lo, ef_hi) = cyl
+        .blocked_interval_on_segment(
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            Vec3::new(1.5_f32.next_down(), 0.0, 0.0),
+            r,
+        )
+        .expect("end_in arrival from f32::MAX must block");
+    assert!(ef_lo < ef_hi && ef_hi == 1.0 && ef_lo >= 1.0_f32.next_down());
+
+    // `exact_slab_axis_interval` / `exact_exp_open_aabb_interval` branch `v > 0 && p_under && q_in`:
+    let (ua_lo, ua_hi) = big_box
+        .blocked_interval_on_segment(
+            Vec3::new(-1001.0, 0.0, 0.0),
+            Vec3::new(-1000.0, 0.0, 0.0),
+            5e-14,
+        )
+        .expect("hx=1000 box -X arrival with r=5e-14 must block");
+    assert!(ua_lo < ua_hi && ua_hi == 1.0);
+
+    // Negative miss checks for `zero_box` and `thin_wall` at `r = 1e-16` (offset by `2e-16`)
+    // and rotated `box_obs` with asymmetric large coordinates.
+    assert!(
+        zero_box
+            .blocked_interval_on_segment(
+                Vec3::new(-2.0, 0.0, 2e-16),
+                Vec3::new(2.0, 0.0, 2e-16),
+                1e-16,
+            )
+            .is_none()
+    );
+    assert!(
+        thin_wall
+            .blocked_interval_on_segment(
+                Vec3::new(-2000.0, 0.0, 2e-16),
+                Vec3::new(2000.0, 0.0, 2e-16),
+                1e-16,
+            )
+            .is_none()
+    );
+    let rot_asym = rot45_box
+        .blocked_interval_on_segment(
+            Vec3::new(-90_000.0, 0.0, -90_000.0),
+            Vec3::new(20_000.0, 0.0, 20_000.0),
+            r,
+        )
+        .expect("asymmetric large-coord diagonal crossing rotated box must block");
+    assert!(
+        rot_asym.0 < rot_asym.1
+            && (rot_asym.0 as f64) <= 9.0 / 11.0
+            && (rot_asym.1 as f64) >= 9.0 / 11.0
+    );
+
+    // 11. Pass 9 regressions: exact `orient2d_sign` open-AABB SAT counterexamples (eliminating
+    // LHS `p × q` rounding false negatives & false positives), `clip_y_plane` exact `d_p == d_q`
+    // tie symmetry, sub-ULP vertical-band crossings, and mutated huge `axis_x` overflow guard.
+    let p52 = (1_u64 << 52) as f32;
+    let m3p51 = -3.0 * ((1_u64 << 51) as f32);
+    let p_m36 = 1.0 / ((1_u64 << 36) as f32);
+    let p_m37 = 1.0 / ((1_u64 << 37) as f32);
+    let h_m40 = 9.0 / ((1_u64 << 40) as f32);
+
+    // Counterexample A: strict interior crossing that previously failed via `p × q` rounding.
+    let ce_a_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, -1.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.5625, 1.0, 0.5625),
+        true,
+    );
+    let ce_a_p = Vec3::new(p52, 0.0, p52);
+    let ce_a_q = Vec3::new(m3p51, 0.0, m3p51);
+    assert!(
+        ce_a_box
+            .blocked_interval_on_segment(ce_a_p, ce_a_q, 0.0)
+            .is_some(),
+        "Counterexample A (fwd) must block"
+    );
+    assert!(
+        ce_a_box
+            .blocked_interval_on_segment(ce_a_q, ce_a_p, 0.0)
+            .is_some(),
+        "Counterexample A (rev) must block"
+    );
+
+    // Counterexample B (false positive): exact corner touch inside `MAX_NAV_COORD` must NOT block.
+    let ce_b_fp_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, -p_m36),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(p_m37, 1.0, p_m37),
+        true,
+    );
+    let ce_b_p = Vec3::new(65_536.0, 0.0, 65_536.0);
+    let ce_b_q_fp = Vec3::new(-81_920.0, 0.0, -81_920.0);
+    assert!(
+        ce_b_fp_box
+            .blocked_interval_on_segment(ce_b_p, ce_b_q_fp, 0.0)
+            .is_none(),
+        "Counterexample B exact corner touch (fwd) must not block"
+    );
+    assert!(
+        ce_b_fp_box
+            .blocked_interval_on_segment(ce_b_q_fp, ce_b_p, 0.0)
+            .is_none(),
+        "Counterexample B exact corner touch (rev) must not block"
+    );
+
+    // Counterexample B (false negative): scaled Counterexample A inside `MAX_NAV_COORD` must block.
+    let ce_b_fn_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, -p_m36),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(h_m40, 1.0, h_m40),
+        true,
+    );
+    let ce_b_q_fn = Vec3::new(-98_304.0, 0.0, -98_304.0);
+    assert!(
+        ce_b_fn_box
+            .blocked_interval_on_segment(ce_b_p, ce_b_q_fn, 0.0)
+            .is_some(),
+        "Counterexample B scaled strict interior crossing (fwd) must block"
+    );
+    assert!(
+        ce_b_fn_box
+            .blocked_interval_on_segment(ce_b_q_fn, ce_b_p, 0.0)
+            .is_some(),
+        "Counterexample B scaled strict interior crossing (rev) must block"
+    );
+
+    // `clip_y_plane` exact `d_p == d_q` tie symmetry: commutative `0.5 * (a + b)` makes
+    // `(a, b)` and `(b, a)` agree bit-exactly on both strict interior hits and exact rim touches.
+    let tie_cyl = ObstacleFootprint::from_pose(
+        Vec3::new(32_767.0, 0.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let tie_a = Vec3::new(65_536.0, 0.0, 0.0);
+    let tie_b_hit = Vec3::new(-p_m37, 3.0, 0.0);
+    let tie_fwd = tie_cyl
+        .blocked_interval_on_segment(tie_a, tie_b_hit, r)
+        .expect("exact d_p == d_q tie penetrating by 2^-38 (fwd) must block");
+    let tie_rev = tie_cyl
+        .blocked_interval_on_segment(tie_b_hit, tie_a, r)
+        .expect("exact d_p == d_q tie penetrating by 2^-38 (rev) must block");
+    assert_eq!(tie_fwd, (0.5_f32.next_down(), 0.5));
+    assert_eq!(tie_rev, (0.5, 0.5_f32.next_up()));
+    for tie_b_miss in [Vec3::new(0.0, 3.0, 0.0), Vec3::new(p_m37, 3.0, 0.0)] {
+        assert!(
+            tie_cyl
+                .blocked_interval_on_segment(tie_a, tie_b_miss, r)
+                .is_none(),
+            "exact d_p == d_q tie grazing/outside rim (fwd) must not block"
+        );
+        assert!(
+            tie_cyl
+                .blocked_interval_on_segment(tie_b_miss, tie_a, r)
+                .is_none(),
+            "exact d_p == d_q tie grazing/outside rim (rev) must not block"
+        );
+    }
+
+    // Sub-ULP vertical-band crossings (`t0 == t1` or `t0 > t1` in `f64` while `min(ay, by) < y_hi
+    // && max(ay, by) > y_lo`) must still block for both Cylinder and Box, while misses stay `None`.
+    for (name, obs) in [("cyl", &cyl), ("box", &box_obs)] {
+        for (a, b, expected_t) in [
+            (
+                Vec3::new(0.0, -4e16, 0.0),
+                Vec3::new(0.0, 4e16, 0.0),
+                0.5_f64,
+            ),
+            (
+                Vec3::new(-1.0, -4e16, 0.0),
+                Vec3::new(1.0, 4e16, 0.0),
+                0.5_f64,
+            ),
+            (
+                Vec3::new(0.0, -9.0 * p54, 0.0),
+                Vec3::new(0.0, 2.0 * p54, 0.0),
+                9.0_f64 / 11.0_f64,
+            ),
+        ] {
+            let (lo, hi) = obs
+                .blocked_interval_on_segment(a, b, r)
+                .unwrap_or_else(|| panic!("{name} sub-ULP Y crossing (fwd) must block"));
+            assert!(
+                0.0 <= lo
+                    && lo < hi
+                    && hi <= 1.0
+                    && (lo as f64) <= expected_t
+                    && (hi as f64) >= expected_t,
+                "{name} sub-ULP Y crossing (fwd): expected enclosing {expected_t}, got ({lo}, {hi})"
+            );
+            let (rlo, rhi) = obs
+                .blocked_interval_on_segment(b, a, r)
+                .unwrap_or_else(|| panic!("{name} sub-ULP Y crossing (rev) must block"));
+            let rev_t = 1.0_f64 - expected_t;
+            assert!(
+                0.0 <= rlo
+                    && rlo < rhi
+                    && rhi <= 1.0
+                    && (rlo as f64) <= rev_t
+                    && (rhi as f64) >= rev_t,
+                "{name} sub-ULP Y crossing (rev): expected enclosing {rev_t}, got ({rlo}, {rhi})"
+            );
+        }
+        assert!(
+            obs.blocked_interval_on_segment(
+                Vec3::new(2.0, -4e16, 0.0),
+                Vec3::new(2.0, 4e16, 0.0),
+                r,
+            )
+            .is_none(),
+            "{name} sub-ULP Y miss control must not block"
+        );
+    }
+
+    // Mutated huge `axis_x = (f32::MAX, 0, 0)` stays finite in `f64` (~1.16e77): crossing the
+    // origin returns a finite interval enclosing `0.5`, while an outside segment returns `None`
+    // (no NaN-to-`Some((0, 1))` leak or panic).
+    let mut huge_axis_box = box_obs;
+    huge_axis_box.axis_x = Vec3::new(f32::MAX, 0.0, 0.0);
+    let (hlo, hhi) = huge_axis_box
+        .blocked_interval_on_segment(
+            Vec3::new(-f32::MAX, 0.0, 0.0),
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            r,
+        )
+        .expect("mutated huge axis_x origin crossing must remain finite and block");
+    assert!(0.0 <= hlo && hlo < hhi && hhi <= 1.0 && hlo <= 0.5 && hhi >= 0.5);
+    assert!(
+        huge_axis_box
+            .blocked_interval_on_segment(
+                Vec3::new(-f32::MAX, 0.0, 2.0),
+                Vec3::new(f32::MAX, 0.0, 2.0),
+                r,
+            )
+            .is_none(),
+        "mutated huge axis_x outside segment must return None"
+    );
+}
+
+#[test]
+fn exact_expansion_obstacle_and_surface_precision_regressions() {
+    let p54 = (1_u64 << 54) as f32;
+    let p55 = (1_u64 << 55) as f32;
+    let p_m38 = 1.0 / ((1_u64 << 38) as f32);
+    let p_m39 = 1.0 / ((1_u64 << 39) as f32);
+    let p_m40 = 1.0 / ((1_u64 << 40) as f32);
+
+    // P0-1: Box local-frame subtraction must not pre-round `sa - center` or rotation dot products
+    // before exact open-AABB SAT (both false positive and false negative inside `MAX_NAV_COORD`).
+    let diag_a = Vec3::new(65_536.0, 0.0, 65_536.0);
+    let diag_b = Vec3::new(-65_536.0, 0.0, -65_536.0);
+    let fp_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, -p_m38),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(p_m39, 1.0, p_m39),
+        true,
+    );
+    assert!(
+        fp_box
+            .blocked_interval_on_segment(diag_a, diag_b, 0.0)
+            .is_none()
+    );
+    assert!(
+        fp_box
+            .blocked_interval_on_segment(diag_b, diag_a, 0.0)
+            .is_none()
+    );
+
+    let fn_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 3.0 * p_m38),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(7.0 * p_m40, 1.0, 7.0 * p_m40),
+        true,
+    );
+    assert!(
+        fn_box
+            .blocked_interval_on_segment(diag_a, diag_b, 0.0)
+            .is_some()
+    );
+    assert!(
+        fn_box
+            .blocked_interval_on_segment(diag_b, diag_a, 0.0)
+            .is_some()
+    );
+
+    // Rotated 45-degree box with sub-ULP center offset along `z`: strict hit vs exact miss control.
+    let rot_hit_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 3.0 * p_m38),
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+        ObstacleShape::Box,
+        Vec3::new(3.0 * p_m38, 1.0, 3.0 * p_m38),
+        true,
+    );
+    assert!(
+        rot_hit_box
+            .blocked_interval_on_segment(diag_a, diag_b, 0.0)
+            .is_some()
+    );
+    assert!(
+        rot_hit_box
+            .blocked_interval_on_segment(diag_b, diag_a, 0.0)
+            .is_some()
+    );
+    let rot_miss_box = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 3.0 * p_m38),
+        quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+        ObstacleShape::Box,
+        Vec3::new(p_m39, 1.0, p_m39),
+        true,
+    );
+    assert!(
+        rot_miss_box
+            .blocked_interval_on_segment(diag_a, diag_b, 0.0)
+            .is_none()
+    );
+    assert!(
+        rot_miss_box
+            .blocked_interval_on_segment(diag_b, diag_a, 0.0)
+            .is_none()
+    );
+
+    // P0-2: Exact open-disk predicates eliminate `p - c` cancellation and `cross` rounding
+    // false negatives & false positives across Cylinder, zero_cyl, and zero_box.
+    let r_hit = 9.0 * p_m40;
+    let r_miss = p_m39;
+    let hit_center = Vec3::new(0.0, 0.0, 3.0 * p_m38);
+    let miss_center = Vec3::new(0.0, 0.0, p_m38);
+    for (name, obs, rad) in [
+        (
+            "cyl hit",
+            ObstacleFootprint::from_pose(
+                hit_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(r_hit, 1.0, r_hit),
+                true,
+            ),
+            0.0_f32,
+        ),
+        (
+            "zero_cyl hit",
+            ObstacleFootprint::from_pose(
+                hit_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            r_hit,
+        ),
+        (
+            "zero_box hit",
+            ObstacleFootprint::from_pose(
+                hit_center,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            r_hit,
+        ),
+    ] {
+        assert!(
+            obs.blocked_interval_on_segment(diag_a, diag_b, rad)
+                .is_some(),
+            "{name} (fwd) must block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(diag_b, diag_a, rad)
+                .is_some(),
+            "{name} (rev) must block"
+        );
+    }
+    for (name, obs, rad) in [
+        (
+            "cyl miss",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(r_miss, 1.0, r_miss),
+                true,
+            ),
+            0.0_f32,
+        ),
+        (
+            "zero_cyl miss",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            r_miss,
+        ),
+        (
+            "zero_box miss",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            r_miss,
+        ),
+    ] {
+        assert!(
+            obs.blocked_interval_on_segment(diag_a, diag_b, rad)
+                .is_none(),
+            "{name} (fwd) must not block"
+        );
+        assert!(
+            obs.blocked_interval_on_segment(diag_b, diag_a, rad)
+                .is_none(),
+            "{name} (rev) must not block"
+        );
+    }
+    // P0-2 Counterexample C: normal-scale cylinder (`hr = 2.0, r = 0.5`) at `p54`.
+    let p54_cyl = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 3.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.0, 1.0, 2.0),
+        true,
+    );
+    let p54_a = Vec3::new(p54, 0.0, p54);
+    let p54_b = Vec3::new(-p54, 0.0, -p54);
+    assert!(
+        p54_cyl
+            .blocked_interval_on_segment(p54_a, p54_b, 0.5)
+            .is_some()
+    );
+    assert!(
+        p54_cyl
+            .blocked_interval_on_segment(p54_b, p54_a, 0.5)
+            .is_some()
+    );
+
+    // P0-3: Symmetric `proj_p`/`proj_q` checks eliminate `(a, b)` vs `(b, a)` asymmetry.
+    for (name, obs, rad) in [
+        (
+            "cyl p0-3",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(p_m38, 1.0, p_m38),
+                true,
+            ),
+            0.0_f32,
+        ),
+        (
+            "zero_cyl p0-3",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            p_m38,
+        ),
+        (
+            "zero_box p0-3",
+            ObstacleFootprint::from_pose(
+                miss_center,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.0, 1.0, 0.0),
+                true,
+            ),
+            p_m38,
+        ),
+    ] {
+        let fwd = obs
+            .blocked_interval_on_segment(diag_a, Vec3::ZERO, rad)
+            .unwrap_or_else(|| panic!("{name} (fwd) must block"));
+        let rev = obs
+            .blocked_interval_on_segment(Vec3::ZERO, diag_a, rad)
+            .unwrap_or_else(|| panic!("{name} (rev) must block"));
+        assert!(fwd.0 < fwd.1 && fwd.1 == 1.0, "{name} fwd={fwd:?}");
+        assert!(rev.0 == 0.0 && rev.0 < rev.1, "{name} rev={rev:?}");
+    }
+    let p55_cyl = ObstacleFootprint::from_pose(
+        Vec3::new(0.0, 0.0, 1.5),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+    let p55_a = Vec3::new(p55, 0.0, p55);
+    let p55_fwd = p55_cyl
+        .blocked_interval_on_segment(p55_a, Vec3::ZERO, 0.5)
+        .expect("p55 cyl (fwd) must block");
+    let p55_rev = p55_cyl
+        .blocked_interval_on_segment(Vec3::ZERO, p55_a, 0.5)
+        .expect("p55 cyl (rev) must block");
+    assert!(p55_fwd.0 < p55_fwd.1 && p55_fwd.1 == 1.0);
+    assert!(p55_rev.0 == 0.0 && p55_rev.0 < p55_rev.1);
+
+    // P2-1: `big_cyl` (`hr = 1000.0, r = 5e-14`) no longer absorbs tiny `r` into `hr + r`.
+    let big_cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(1000.0, 1.0, 1000.0),
+        true,
+    );
+    let rim_pt = Vec3::new(1000.0, 0.0, 0.0);
+    assert!(big_cyl.push_out_xz(rim_pt, 0.0).is_none());
+    let (push_n, push_d) = big_cyl
+        .push_out_xz(rim_pt, 5e-14)
+        .expect("hr=1000 cylinder must detect 5e-14 radius overlap at rim");
+    assert!(push_n.x > 0.99 && push_d > 0.0 && push_d <= 1e-13);
+    let (clo, chi) = big_cyl
+        .blocked_interval_on_segment(rim_pt, Vec3::new(1001.0, 0.0, 0.0), 5e-14)
+        .expect("hr=1000 cylinder departure with r=5e-14 must block");
+    assert!(clo == 0.0 && chi > 0.0);
+
+    // P2-2, P2-3, P2-5: Non-vacuous flat-polygon boundary rejection, `-0.0` canonicalization,
+    // and `±Inf` / non-finite vertex guards in `closest_point_on_poly` / `closest_point_on_triangle_3d`.
+    let thin_edge_mesh = NavMesh::from_triangles(
+        vec![
+            Vec3::new(0.0, 0.0, p_m38),
+            Vec3::new(0.0, 0.0, 65_536.0),
+            Vec3::new(65_536.0, 0.0, 65_536.0),
+        ],
+        &[[0, 1, 2]],
+    )
+    .unwrap();
+    let outside_q = Vec3::new(32_768.0, 0.0, 32_768.0 - 0.0625);
+    let (edge_pt, edge_d2) = thin_edge_mesh.closest_point_on_poly(0, outside_q);
+    assert!(
+        edge_d2 > 0.0 && edge_pt != outside_q && edge_pt.is_finite(),
+        "outside diagonal query must project onto boundary edge, got pt={edge_pt:?} d2={edge_d2}"
+    );
+
+    for bad_pt in [
+        Vec3::new(f32::INFINITY, 0.0, 0.0),
+        Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
+    ] {
+        let (pt, d2) = thin_edge_mesh.closest_point_on_poly(0, bad_pt);
+        assert!(pt.x.is_nan() && pt.y.is_nan() && pt.z.is_nan() && d2.is_nan());
+        let tri_pt = scrim_nav::mesh::closest_point_on_triangle_3d(
+            bad_pt,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        assert!(tri_pt.x.is_nan() && tri_pt.y.is_nan() && tri_pt.z.is_nan());
+    }
+    for (ta, tb, tc) in [
+        (
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ),
+        (
+            Vec3::ZERO,
+            Vec3::new(0.0, f32::INFINITY, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ),
+        (
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, f32::NEG_INFINITY),
+        ),
+    ] {
+        let tri_pt = scrim_nav::mesh::closest_point_on_triangle_3d(Vec3::ZERO, ta, tb, tc);
+        assert!(tri_pt.x.is_nan() && tri_pt.y.is_nan() && tri_pt.z.is_nan());
+    }
+    let flat_neg_zero = scrim_nav::mesh::closest_point_on_triangle_3d(
+        Vec3::new(0.25, 0.5, 0.25),
+        Vec3::new(0.0, -0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    assert_eq!(flat_neg_zero.y.to_bits(), 0.0_f32.to_bits());
+}
