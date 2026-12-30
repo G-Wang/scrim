@@ -2095,3 +2095,271 @@ fn spatial_aa_transitions_continuously_across_directional_ties_and_preserves_cle
         "2:1 asymmetric edge must saturate to pure directional avg_ud (got {c_asym}, pure_h={ch_on})"
     );
 }
+
+#[test]
+fn ssgi_near_uniform_fast_path_respects_rgb_spread_and_bounds_discontinuity() {
+    // Issue #241 regression: `eval_ssgi_at`'s fast path must gate on per-channel RGB spread
+    // rather than scalar peak magnitude alone, eliminating the ~0.25 mixed-hue step across
+    // adjacent binary16 inputs while preserving the uniform-surface fast path and bounding
+    // any fast-path boundary delta by `<= 0.2 * min(w_sum, 1.0) * rgb_spread`.
+    const CEIL: f32 = 4.0;
+    const TRIM_ALPHA: f32 = 0.20;
+
+    fn compress(raw: [f32; 3]) -> [f32; 3] {
+        let peak = dmath::max(raw[0], dmath::max(raw[1], raw[2]));
+        let denom = 1.0 + peak / CEIL;
+        [raw[0] / denom, raw[1] / denom, raw[2] / denom]
+    }
+
+    fn eval_reduction(taps: &[([f32; 3], f32)]) -> (bool, [f32; 3], [f32; 3]) {
+        let mut flat = [0.0f32; 3];
+        let mut lo_mag = CEIL;
+        let mut lo_rgb = [CEIL; 3];
+        let mut hi_rgb = [0.0f32; 3];
+        let mut w_sum = 0.0f32;
+        let mut comp = Vec::with_capacity(taps.len());
+        for &(raw, w) in taps {
+            let c = compress(raw);
+            let mg = dmath::max(c[0], dmath::max(c[1], c[2]));
+            for ch in 0..3 {
+                flat[ch] += c[ch] * w;
+            }
+            if w > 0.0 {
+                lo_mag = dmath::min(lo_mag, mg);
+                for ch in 0..3 {
+                    lo_rgb[ch] = dmath::min(lo_rgb[ch], c[ch]);
+                    hi_rgb[ch] = dmath::max(hi_rgb[ch], c[ch]);
+                }
+            }
+            w_sum += w;
+            comp.push((c, mg, w));
+        }
+        let mut hi = dmath::max(hi_rgb[0], dmath::max(hi_rgb[1], hi_rgb[2]));
+        let rgb_spread = dmath::max(
+            hi_rgb[0] - lo_rgb[0],
+            dmath::max(hi_rgb[1] - lo_rgb[1], hi_rgb[2] - lo_rgb[2]),
+        );
+        let fast_hit = rgb_spread <= dmath::max(hi * 0.02, 1e-4);
+        let fast_out = [
+            flat[0] / dmath::max(w_sum, 1.0),
+            flat[1] / dmath::max(w_sum, 1.0),
+            flat[2] / dmath::max(w_sum, 1.0),
+        ];
+
+        // Full 8-step trimmed path matching `post_fx.wgsl::eval_ssgi_at`.
+        let trim_budget = TRIM_ALPHA * w_sum;
+        let mut lo = lo_mag;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let above_w: f32 = comp
+                .iter()
+                .filter(|&&(_, mg, _)| mg > mid)
+                .map(|&(_, _, w)| w)
+                .sum();
+            if above_w > trim_budget {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let tau = 0.5 * (lo + hi);
+        let band = dmath::max((hi - lo) * 2.0, 1e-6);
+        let v_hi = tau + band;
+        let v_lo = tau - band;
+        let drop_w: f32 = comp
+            .iter()
+            .filter(|&&(_, mg, _)| mg > v_hi)
+            .map(|&(_, _, w)| w)
+            .sum();
+        let tie_w: f32 = comp
+            .iter()
+            .filter(|&&(_, mg, _)| mg <= v_hi && mg >= v_lo)
+            .map(|&(_, _, w)| w)
+            .sum();
+        let keep_scale =
+            1.0 - dmath::clamp((trim_budget - drop_w) / dmath::max(tie_w, 1e-6), 0.0, 1.0);
+        let mut bounce = [0.0f32; 3];
+        let mut keep_w = 0.0f32;
+        for &(c, mg, w) in &comp {
+            let kw = if mg >= v_lo {
+                if mg > v_hi { 0.0 } else { w * keep_scale }
+            } else {
+                w
+            };
+            keep_w += kw;
+            for ch in 0..3 {
+                bounce[ch] += c[ch] * kw;
+            }
+        }
+        let denom = if w_sum < 1.0 {
+            dmath::max(keep_w, 1.0 - TRIM_ALPHA)
+        } else {
+            keep_w
+        };
+        let d = dmath::max(denom, 1e-4);
+        let trim_out = [bounce[0] / d, bounce[1] / d, bounce[2] / d];
+        (
+            fast_hit,
+            if fast_hit { fast_out } else { trim_out },
+            trim_out,
+        )
+    }
+
+    // 1. Exact Issue #241 mixed-hue binary16 threshold pair: neither takes the fast path,
+    //    and output stays continuous across the adjacent f16 step.
+    let g_lo = 3934.0_f32 / 1024.0; // exact binary16 3.841796875
+    let g_hi = 3936.0_f32 / 1024.0; // exact next binary16 3.84375
+    let (hit_lo, out_lo, _) = eval_reduction(&[([4.0, 0.0, 0.0], 0.5), ([0.0, g_lo, 0.0], 0.5)]);
+    let (hit_hi, out_hi, _) = eval_reduction(&[([4.0, 0.0, 0.0], 0.5), ([0.0, g_hi, 0.0], 0.5)]);
+    assert!(
+        !hit_lo && !hit_hi,
+        "mixed-hue taps must bypass the uniform fast path (hit_lo={hit_lo}, hit_hi={hit_hi})"
+    );
+    assert!((out_lo[0] - 0.75).abs() < 1e-4 && (out_lo[1] - 1.224_782).abs() < 1e-3);
+    assert!((out_hi[0] - 0.75).abs() < 1e-4 && (out_hi[1] - 1.225_1).abs() < 1e-3);
+    let mixed_step = (0..3)
+        .map(|ch| (out_hi[ch] - out_lo[ch]).abs())
+        .fold(0.0f32, dmath::max);
+    assert!(
+        mixed_step < 0.001,
+        "adjacent binary16 mixed-hue pair must not jump (delta={mixed_step}, lo={out_lo:?}, hi={out_hi:?})"
+    );
+
+    // 2. Equal-color control: still takes the uniform fast path and obeys `<= 0.004 * hi`.
+    let (hit_eq, out_eq, trim_eq) =
+        eval_reduction(&[([4.0, 0.0, 0.0], 0.5), ([g_hi, 0.0, 0.0], 0.5)]);
+    assert!(hit_eq, "same-hue within 2% spread must keep the fast path");
+    for ch in 0..3 {
+        assert!(
+            (out_eq[ch] - trim_eq[ch]).abs() <= 0.004 * 2.0 + 1e-4,
+            "equal-color fast-path delta exceeded proven 0.4% bound on ch={ch}: fast={out_eq:?} trim={trim_eq:?}"
+        );
+    }
+
+    // 3. Partial-weight (`W = 0.5 < 1.0`) control right inside the 2% threshold:
+    //    `|fast - trim| <= 0.2 * min(W, 1.0) * rgb_spread`.
+    let (hit_pw, out_pw, trim_pw) =
+        eval_reduction(&[([4.0, 0.0, 0.0], 0.1), ([g_hi, 0.0, 0.0], 0.4)]);
+    assert!(hit_pw, "partial-weight same-hue pair must keep fast path");
+    let expected_spread = compress([4.0, 0.0, 0.0])[0] - compress([g_hi, 0.0, 0.0])[0];
+    let pw_bound = 0.2 * 0.5 * expected_spread + 1e-5;
+    for ch in 0..3 {
+        assert!(
+            (out_pw[ch] - trim_pw[ch]).abs() <= pw_bound,
+            "W<1 fast-path delta exceeded bound {pw_bound}: fast={out_pw:?} trim={trim_pw:?}"
+        );
+    }
+
+    // 4. Live GPU regression through the half-res SSGI gather (shared `eval_ssgi_at`
+    //    also used by the inline orphan fallback): two coplanar halves meeting at x = 0
+    //    with emissive (4, 0, 0) vs (0, g, 0) at adjacent binary16 inputs g_lo = 3.841796875
+    //    and g_hi = 3.84375. Under the old scalar-only shortcut, pixels straddling the seam
+    //    jumped sharply as green crossed the 2% scalar-peak threshold.
+    let (w, h) = (96u32, 64u32);
+    let mut r = test_renderer(w, h);
+    let render_split = |r: &mut Renderer, left: [f32; 3], right: [f32; 3], ssgi: bool| {
+        let frame = Frame {
+            camera: Camera {
+                eye: Vec3::Z * 0.55,
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 40.0,
+                near: 0.01,
+                far: 100.0,
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                ..DirectionalLight::default()
+            },
+            environment: Environment {
+                fog_density: 0.0,
+                ambient_intensity: 0.0,
+                ..Environment::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::Reinhard,
+                ssgi: SsgiConfig {
+                    enabled: ssgi,
+                    radius_px: 14.0,
+                    intensity: 1.0,
+                    depth_falloff: 2.0,
+                },
+                ..PostFxConfig::default()
+            },
+            instances: vec![
+                Instance::new(
+                    1,
+                    "left_half",
+                    Primitive::cube(0.5, 1.0, 0.001),
+                    Vec3::new(-0.5, 0.0, 0.0),
+                    Material {
+                        albedo: [0.0, 0.0, 0.0, 1.0],
+                        emissive: left,
+                        ..Material::default()
+                    },
+                )
+                .with_cast_shadow(false),
+                Instance::new(
+                    2,
+                    "right_half",
+                    Primitive::cube(0.5, 1.0, 0.001),
+                    Vec3::new(0.5, 0.0, 0.0),
+                    Material {
+                        albedo: [0.0, 0.0, 0.0, 1.0],
+                        emissive: right,
+                        ..Material::default()
+                    },
+                )
+                .with_cast_shadow(false),
+            ],
+            ..Frame::default()
+        };
+        r.render(&frame).unwrap()
+    };
+
+    let mixed_off = render_split(&mut r, [4.0, 0.0, 0.0], [0.0, g_lo, 0.0], false);
+    let mixed_lo = render_split(&mut r, [4.0, 0.0, 0.0], [0.0, g_lo, 0.0], true);
+    let mixed_hi = render_split(&mut r, [4.0, 0.0, 0.0], [0.0, g_hi, 0.0], true);
+
+    // Non-vacuous check: SSGI actually bleeds red/green across the vertical seam at x = w/2.
+    let mut seam_bleed = 0u8;
+    let mut max_mixed_delta = 0u8;
+    for y in 12..(h - 12) {
+        for x in (w / 2 - 12)..(w / 2 + 12) {
+            let p_off = mixed_off.pixel(x, y).unwrap();
+            let p_lo = mixed_lo.pixel(x, y).unwrap();
+            let p_hi = mixed_hi.pixel(x, y).unwrap();
+            for ch in 0..3 {
+                seam_bleed = seam_bleed.max(p_lo[ch].abs_diff(p_off[ch]));
+                max_mixed_delta = max_mixed_delta.max(p_hi[ch].abs_diff(p_lo[ch]));
+            }
+        }
+    }
+    assert!(
+        seam_bleed >= 20,
+        "test must produce visible mixed-hue SSGI bounce across the seam (seam_bleed={seam_bleed})"
+    );
+    assert!(
+        max_mixed_delta <= 1,
+        "adjacent binary16 mixed-hue SSGI seam jumped by {max_mixed_delta} sRGB levels (expected <= 1)"
+    );
+
+    // Equal-color GPU control: also stays smooth across the same binary16 threshold.
+    let eq_lo = render_split(&mut r, [4.0, 0.0, 0.0], [g_lo, 0.0, 0.0], true);
+    let eq_hi = render_split(&mut r, [4.0, 0.0, 0.0], [g_hi, 0.0, 0.0], true);
+    let mut max_eq_delta = 0u8;
+    for y in 12..(h - 12) {
+        for x in (w / 2 - 12)..(w / 2 + 12) {
+            let p_lo = eq_lo.pixel(x, y).unwrap();
+            let p_hi = eq_hi.pixel(x, y).unwrap();
+            for ch in 0..3 {
+                max_eq_delta = max_eq_delta.max(p_hi[ch].abs_diff(p_lo[ch]));
+            }
+        }
+    }
+    assert!(
+        max_eq_delta <= 2,
+        "equal-color SSGI seam jumped by {max_eq_delta} sRGB levels (expected <= 2)"
+    );
+}
