@@ -1970,3 +1970,1112 @@ fn emits_if_registered_optional_event_contract() {
         assert_eq!(log.last_seq, 2);
     }
 }
+
+#[test]
+fn reads_and_writes_if_registered_optional_access_contract() {
+    reflect! {
+        pub struct OptRes {
+            pub count: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct OptComp {
+            pub value: i32 = 0,
+        }
+    }
+    reflect! {
+        pub struct OptEvt {
+            pub code: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct OptCmd {
+            pub tag: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct OptOpaque {
+            pub raw: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct OptLog {
+            pub saw_can_read_res: bool = false,
+            pub saw_can_write_res: bool = false,
+            pub saw_can_read_comp: bool = false,
+            pub saw_can_write_comp: bool = false,
+            pub saw_can_read_evt: bool = false,
+            pub saw_can_write_evt: bool = false,
+            pub saw_can_emit_evt: bool = false,
+            pub saw_can_read_cmd: bool = false,
+            pub saw_can_write_cmd: bool = false,
+            pub observed_res: u32 = 0,
+            pub observed_comp: i32 = 0,
+            pub observed_evt: u32 = 0,
+            pub observed_cmd: u32 = 0,
+        }
+    }
+
+    fn opt_writer(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let can_rr = ctx.can_read::<OptRes>();
+        let can_wr = ctx.can_write::<OptRes>();
+        let can_rc = ctx.can_read::<OptComp>();
+        let can_wc = ctx.can_write::<OptComp>();
+        let can_re = ctx.can_read::<OptEvt>();
+        let can_we = ctx.can_write::<OptEvt>();
+        let can_ee = ctx.can_emit::<OptEvt>();
+        let can_rm = ctx.can_read::<OptCmd>();
+        let can_wm = ctx.can_write::<OptCmd>();
+        {
+            let mut log = ctx.res_mut::<OptLog>()?;
+            log.saw_can_read_res = can_rr;
+            log.saw_can_write_res = can_wr;
+            log.saw_can_read_comp = can_rc;
+            log.saw_can_write_comp = can_wc;
+            log.saw_can_read_evt = can_re;
+            log.saw_can_write_evt = can_we;
+            log.saw_can_emit_evt = can_ee;
+            log.saw_can_read_cmd = can_rm;
+            log.saw_can_write_cmd = can_wm;
+        }
+        if can_wr {
+            ctx.res_mut::<OptRes>()?.count += 10;
+        }
+        if can_wc {
+            let mut col = ctx.write::<OptComp>()?;
+            let entries: Vec<_> = col.entities().to_vec();
+            for e in entries {
+                if let Some(mut c) = col.get_mut(e) {
+                    c.value += 5;
+                }
+            }
+        }
+        if can_we {
+            ctx.send(OptEvt {
+                code: ctx.tick() as u32 + 100,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn opt_reader(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let res_val = if ctx.can_read::<OptRes>() {
+            ctx.res::<OptRes>()?.count
+        } else {
+            0
+        };
+        let comp_val = if ctx.can_read::<OptComp>() {
+            let col = ctx.read::<OptComp>()?;
+            col.entities()
+                .iter()
+                .filter_map(|&e| col.get(e).map(|c| c.value))
+                .sum()
+        } else {
+            0
+        };
+        let evt_val = if ctx.can_read::<OptEvt>() {
+            ctx.events::<OptEvt>()?.into_iter().map(|e| e.code).sum()
+        } else {
+            0
+        };
+        let cmd_val: u32 = ctx
+            .commands::<OptCmd>()?
+            .into_iter()
+            .map(|c| c.command.tag)
+            .sum();
+        let mut log = ctx.res_mut::<OptLog>()?;
+        log.observed_res = res_val;
+        log.observed_comp = comp_val;
+        log.observed_evt = evt_val;
+        log.observed_cmd += cmd_val;
+        Ok(())
+    }
+
+    fn spawn_opt_comp(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        if ctx.can_write::<OptComp>() {
+            let e = ctx.spawn()?;
+            ctx.insert(e, OptComp { value: 2 })?;
+        }
+        Ok(())
+    }
+
+    fn add_opaque(app: &mut App) {
+        app.opaque(
+            "opt::opaque",
+            |_| OptOpaque::default(),
+            |v| v.raw.to_le_bytes().to_vec(),
+            |bytes, _| {
+                let raw = u32::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| Error::snapshot("invalid opt::opaque bytes"))?,
+                );
+                Ok(OptOpaque { raw })
+            },
+        );
+    }
+
+    // 1. Unregistered optional reads/writes (including a Command type not registered in World)
+    //    have zero store/schema/describe()/snapshot/hash impact, and can_read/can_write return false.
+    let mut app_base = App::new();
+    app_base.resource(OptLog::default());
+    app_base.command::<OptCmd>("optional command");
+    app_base.system("opt::write", opt_writer).writes::<OptLog>();
+    app_base.system("opt::read", opt_reader).writes::<OptLog>();
+    app_base
+        .schedule(
+            r#"
+            [[tick]]
+            name = "opt::write"
+            [[tick]]
+            name = "opt::read"
+            after = ["opt::write"]
+            "#,
+        )
+        .unwrap();
+
+    let mut app_off = App::new();
+    app_off.resource(OptLog::default());
+    app_off.command::<OptCmd>("optional command");
+    app_off
+        .system("opt::write", opt_writer)
+        .writes::<OptLog>()
+        .writes_if_registered::<OptRes>()
+        .writes_if_registered::<OptComp>()
+        .writes_if_registered::<OptEvt>()
+        .writes_if_registered::<OptCmd>();
+    app_off
+        .system("opt::read", opt_reader)
+        .writes::<OptLog>()
+        .reads_if_registered::<OptRes>()
+        .reads_if_registered::<OptComp>()
+        .reads_if_registered::<OptEvt>()
+        .reads_if_registered::<OptCmd>();
+    app_off
+        .schedule(
+            r#"
+            [[tick]]
+            name = "opt::write"
+            [[tick]]
+            name = "opt::read"
+            after = ["opt::write"]
+            "#,
+        )
+        .unwrap();
+
+    assert_eq!(
+        app_base.describe(&Overrides::default()).unwrap(),
+        app_off.describe(&Overrides::default()).unwrap()
+    );
+    let mut sim_base = app_base.build(&Config::default()).unwrap();
+    let mut sim_off = app_off.build(&Config::default()).unwrap();
+    sim_base.step().unwrap();
+    sim_off.step().unwrap();
+    assert_eq!(sim_base.hash().unwrap(), sim_off.hash().unwrap());
+    assert_eq!(sim_base.snapshot(), sim_off.snapshot());
+    let off_log = sim_off.world.resource::<OptLog>();
+    assert!(!off_log.saw_can_read_res);
+    assert!(!off_log.saw_can_write_res);
+    assert!(!off_log.saw_can_read_comp);
+    assert!(!off_log.saw_can_write_comp);
+    assert!(!off_log.saw_can_read_evt);
+    assert!(!off_log.saw_can_write_evt);
+    assert!(!off_log.saw_can_emit_evt);
+    assert!(!off_log.saw_can_read_cmd);
+    assert!(!off_log.saw_can_write_cmd);
+
+    // Accessing unregistered stores via Ctx fails loudly with E-ACCESS.
+    fn try_read_res(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.res::<OptRes>()?;
+        Ok(())
+    }
+    fn try_write_res(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.res_mut::<OptRes>()?;
+        Ok(())
+    }
+    fn try_read_comp(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.read::<OptComp>()?;
+        Ok(())
+    }
+    fn try_write_comp(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.write::<OptComp>()?;
+        Ok(())
+    }
+    fn try_read_evt(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.events::<OptEvt>()?;
+        Ok(())
+    }
+    fn try_send_evt(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        ctx.send(OptEvt { code: 1 })
+    }
+    fn try_insert_comp(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        ctx.insert(Entity::new(0, 0), OptComp { value: 1 })
+    }
+    fn try_observe_evt(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let mut cursor = 0;
+        let _ = ctx.observe_events::<OptEvt>(&mut cursor)?;
+        Ok(())
+    }
+    fn try_event_tick_start(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let _ = ctx.event_tick_start::<OptEvt>()?;
+        Ok(())
+    }
+    for (name, f, is_write) in [
+        (
+            "bad::r_res",
+            try_read_res as fn(&mut Ctx<'_>) -> Result<(), Error>,
+            false,
+        ),
+        ("bad::w_res", try_write_res, true),
+        ("bad::r_comp", try_read_comp, false),
+        ("bad::w_comp", try_write_comp, true),
+        ("bad::i_comp", try_insert_comp, true),
+        ("bad::r_evt", try_read_evt, false),
+        ("bad::obs_evt", try_observe_evt, false),
+        ("bad::ets_evt", try_event_tick_start, false),
+        ("bad::w_evt", try_send_evt, true),
+    ] {
+        let mut app_err = App::new();
+        let decl = app_err.system(name, f);
+        if is_write {
+            decl.writes_if_registered::<OptRes>()
+                .writes_if_registered::<OptComp>()
+                .writes_if_registered::<OptEvt>();
+        } else {
+            decl.reads_if_registered::<OptRes>()
+                .reads_if_registered::<OptComp>()
+                .reads_if_registered::<OptEvt>();
+        }
+        app_err
+            .schedule(&format!("[[tick]]\nname = \"{name}\""))
+            .unwrap();
+        let mut sim_err = app_err.build(&Config::default()).unwrap();
+        let err = sim_err.step().unwrap_err();
+        assert_eq!(err.code, "E-ACCESS", "{name}: {err}");
+    }
+
+    // 2. Registered Component, Resource, and Event participate identically to reads/writes:
+    //    deterministic mutation, observation, and snapshot/restore parity across ticks.
+    //    Command remains outside World (can_read/can_write == false, ctx.commands works).
+    let mut app_on = App::new();
+    app_on
+        .resource(OptLog::default())
+        .resource(OptRes::default())
+        .component::<OptComp>()
+        .event::<OptEvt>()
+        .command::<OptCmd>("optional command");
+    app_on
+        .system("opt::start", spawn_opt_comp)
+        .writes_if_registered::<OptComp>();
+    app_on
+        .system("opt::write", opt_writer)
+        .writes::<OptLog>()
+        .writes_if_registered::<OptRes>()
+        .writes_if_registered::<OptComp>()
+        .writes_if_registered::<OptEvt>()
+        .writes_if_registered::<OptCmd>();
+    app_on
+        .system("opt::read", opt_reader)
+        .writes::<OptLog>()
+        .reads_if_registered::<OptRes>()
+        .reads_if_registered::<OptComp>()
+        .reads_if_registered::<OptEvt>()
+        .reads_if_registered::<OptCmd>()
+        .auto_schedule();
+    app_on
+        .schedule(
+            r#"
+            startup = ["opt::start"]
+            [[tick]]
+            name = "opt::write"
+            "#,
+        )
+        .unwrap();
+
+    let cfg = Config {
+        commands: vec![Command {
+            tick: 0,
+            from: 0,
+            name: "opt_cmd".into(),
+            data: json!({ "tag": 7 }),
+        }],
+        ..Config::default()
+    };
+    let mut sim_on = app_on.build(&cfg).unwrap();
+    sim_on.step().unwrap();
+    let snap = sim_on.snapshot();
+    let hash_after_t0 = sim_on.hash().unwrap();
+    {
+        let log = sim_on.world.resource::<OptLog>();
+        assert!(log.saw_can_read_res);
+        assert!(log.saw_can_write_res);
+        assert!(log.saw_can_read_comp);
+        assert!(log.saw_can_write_comp);
+        assert!(log.saw_can_read_evt);
+        assert!(log.saw_can_write_evt);
+        assert!(log.saw_can_emit_evt);
+        assert!(!log.saw_can_read_cmd);
+        assert!(!log.saw_can_write_cmd);
+        assert_eq!(log.observed_res, 10);
+        assert_eq!(log.observed_comp, 7);
+        assert_eq!(log.observed_evt, 100);
+        assert_eq!(log.observed_cmd, 7);
+    }
+    sim_on.step().unwrap();
+    let hash_after_t1 = sim_on.hash().unwrap();
+    {
+        let log = sim_on.world.resource::<OptLog>();
+        assert_eq!(log.observed_res, 20);
+        assert_eq!(log.observed_comp, 12);
+        assert_eq!(log.observed_evt, 101);
+        assert_eq!(log.observed_cmd, 7);
+    }
+    sim_on.restore(&snap).unwrap();
+    assert_eq!(sim_on.hash().unwrap(), hash_after_t0);
+    sim_on.step().unwrap();
+    assert_eq!(sim_on.hash().unwrap(), hash_after_t1);
+
+    // 3. Kind checks: Event allowed on reads_if_registered & writes_if_registered (matching
+    //    reads/writes, since emits aliases writes), while Kind::Opaque is rejected loudly with
+    //    E-SCHEDULE for BOTH reads_if_registered and writes_if_registered (including startup,
+    //    auto_schedule, and when paired with reads_opaque/writes_opaque).
+    fn ev_reader_only(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<OptEvt>());
+        assert!(!ctx.can_write::<OptEvt>());
+        assert!(!ctx.can_emit::<OptEvt>());
+        let _ = ctx.events::<OptEvt>()?;
+        let err = ctx.send(OptEvt { code: 1 }).unwrap_err();
+        assert_eq!(err.code, "E-ACCESS");
+        Ok(())
+    }
+    fn ev_writer_insert_rejected(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<OptEvt>());
+        assert!(ctx.can_write::<OptEvt>());
+        assert!(ctx.can_emit::<OptEvt>());
+        ctx.send(OptEvt { code: 42 })?;
+        let err = ctx
+            .insert(Entity::new(0, 0), OptEvt { code: 1 })
+            .unwrap_err();
+        assert_eq!(err.code, "E-ACCESS");
+        assert!(err.message.contains("not a component"));
+        Ok(())
+    }
+    let mut app_ev = App::new();
+    app_ev.event::<OptEvt>();
+    app_ev
+        .system("ev::r", ev_reader_only)
+        .reads_if_registered::<OptEvt>();
+    app_ev
+        .system("ev::w", ev_writer_insert_rejected)
+        .writes_if_registered::<OptEvt>();
+    app_ev
+        .schedule(
+            r#"
+            [[tick]]
+            name = "ev::r"
+            [[tick]]
+            name = "ev::w"
+            after = ["ev::r"]
+            "#,
+        )
+        .unwrap();
+    app_ev.build(&Config::default()).unwrap().step().unwrap();
+
+    fn noop(_: &mut Ctx<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    for case in [
+        "read_tick",
+        "write_tick",
+        "read_paired",
+        "write_paired",
+        "read_startup",
+        "write_startup",
+        "read_auto",
+        "write_auto",
+        "emit_opaque",
+    ] {
+        let mut app_op = App::new();
+        add_opaque(&mut app_op);
+        let decl = app_op.system("op::sys", noop);
+        match case {
+            "read_tick" => {
+                decl.reads_if_registered::<OptOpaque>();
+                app_op.schedule("[[tick]]\nname = \"op::sys\"").unwrap();
+            }
+            "write_tick" => {
+                decl.writes_if_registered::<OptOpaque>();
+                app_op.schedule("[[tick]]\nname = \"op::sys\"").unwrap();
+            }
+            "read_paired" => {
+                decl.reads_opaque::<OptOpaque>()
+                    .reads_if_registered::<OptOpaque>();
+                app_op.schedule("[[tick]]\nname = \"op::sys\"").unwrap();
+            }
+            "write_paired" => {
+                decl.writes_opaque::<OptOpaque>()
+                    .writes_if_registered::<OptOpaque>();
+                app_op.schedule("[[tick]]\nname = \"op::sys\"").unwrap();
+            }
+            "read_startup" => {
+                decl.reads_if_registered::<OptOpaque>();
+                app_op.schedule("startup = [\"op::sys\"]").unwrap();
+            }
+            "write_startup" => {
+                decl.writes_if_registered::<OptOpaque>();
+                app_op.schedule("startup = [\"op::sys\"]").unwrap();
+            }
+            "read_auto" => {
+                decl.reads_if_registered::<OptOpaque>().auto_schedule();
+                app_op.system("op::base", noop);
+                app_op.schedule("[[tick]]\nname = \"op::base\"").unwrap();
+            }
+            "write_auto" => {
+                decl.writes_if_registered::<OptOpaque>().auto_schedule();
+                app_op.system("op::base", noop);
+                app_op.schedule("[[tick]]\nname = \"op::base\"").unwrap();
+            }
+            "emit_opaque" => {
+                decl.emits_if_registered::<OptOpaque>();
+                app_op.schedule("[[tick]]\nname = \"op::sys\"").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let err = app_op.build(&Config::default()).unwrap_err();
+        assert_eq!(err.code, "E-SCHEDULE", "{case}: {err}");
+        let desc_err = app_op.describe(&Overrides::default()).unwrap_err();
+        assert_eq!(desc_err.code, "E-SCHEDULE", "{case} describe: {desc_err}");
+        if case == "emit_opaque" {
+            assert!(err.message.contains("not an event"), "{case}: {err}");
+            assert!(
+                desc_err.message.contains("not an event"),
+                "{case} describe: {desc_err}"
+            );
+        } else {
+            assert!(err.message.contains("opaque"), "{case}: {err}");
+            assert!(
+                desc_err.message.contains("opaque"),
+                "{case} describe: {desc_err}"
+            );
+        }
+
+        // Disabled/unscheduled systems are skipped by resolve(), so describe() succeeds
+        // and omits optional opaque declarations from systems[].reads/writes.
+        let disable_target = if matches!(case, "read_auto" | "write_auto") {
+            "op::base"
+        } else {
+            "op::sys"
+        };
+        let ov = Overrides {
+            disable: vec![disable_target.into()],
+            ..Overrides::default()
+        };
+        let desc_dis = app_op.describe(&ov).unwrap();
+        let sys_op = desc_dis["systems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "op::sys")
+            .unwrap();
+        let reads = sys_op["reads"].as_array().unwrap();
+        let writes = sys_op["writes"].as_array().unwrap();
+        match case {
+            "read_paired" => {
+                assert_eq!(reads, &vec![json!("opt::opaque")], "{case}");
+                assert!(writes.is_empty(), "{case}");
+            }
+            "write_paired" => {
+                assert!(reads.is_empty(), "{case}");
+                assert_eq!(writes, &vec![json!("opt::opaque")], "{case}");
+            }
+            _ => {
+                assert!(reads.is_empty(), "{case}: reads={reads:?}");
+                assert!(writes.is_empty(), "{case}: writes={writes:?}");
+            }
+        }
+        assert!(
+            !desc_dis["schedule"]["tick"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "op::sys"),
+            "{case}: op::sys should not be in tick"
+        );
+        assert!(
+            !desc_dis["schedule"]["startup"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "op::sys"),
+            "{case}: op::sys should not be in startup"
+        );
+    }
+
+    // 4. Conflict detection: unordered RW/WW via optional declarations (and mixed explicit-vs-
+    //    optional declarations) fail with E-SCHEDULE when registered, and succeed when
+    //    unregistered; RR is always allowed.
+    for is_comp in [false, true] {
+        for (register, ww, expect_err) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut app_c = App::new();
+            if register {
+                if is_comp {
+                    app_c.component::<OptComp>();
+                } else {
+                    app_c.resource(OptRes::default());
+                }
+            }
+            let a = app_c.system("c::a", noop);
+            if is_comp {
+                a.writes_if_registered::<OptComp>();
+            } else {
+                a.writes_if_registered::<OptRes>();
+            }
+            let b = app_c.system("c::b", noop);
+            match (is_comp, ww) {
+                (false, false) => {
+                    b.reads_if_registered::<OptRes>();
+                }
+                (false, true) => {
+                    b.writes_if_registered::<OptRes>();
+                }
+                (true, false) => {
+                    b.reads_if_registered::<OptComp>();
+                }
+                (true, true) => {
+                    b.writes_if_registered::<OptComp>();
+                }
+            }
+            app_c
+                .schedule(
+                    r#"
+                    [[tick]]
+                    name = "c::a"
+                    [[tick]]
+                    name = "c::b"
+                    "#,
+                )
+                .unwrap();
+            let res = app_c.build(&Config::default());
+            if expect_err {
+                assert_eq!(
+                    res.unwrap_err().code,
+                    "E-SCHEDULE",
+                    "is_comp={is_comp} register={register} ww={ww}"
+                );
+            } else {
+                assert!(res.is_ok(), "is_comp={is_comp} register={register} ww={ww}");
+            }
+        }
+
+        let mut app_rr = App::new();
+        if is_comp {
+            app_rr.component::<OptComp>();
+            app_rr
+                .system("rr::a", noop)
+                .reads_if_registered::<OptComp>();
+            app_rr
+                .system("rr::b", noop)
+                .reads_if_registered::<OptComp>();
+        } else {
+            app_rr.resource(OptRes::default());
+            app_rr.system("rr::a", noop).reads_if_registered::<OptRes>();
+            app_rr.system("rr::b", noop).reads_if_registered::<OptRes>();
+        }
+        app_rr
+            .schedule(
+                r#"
+                [[tick]]
+                name = "rr::a"
+                [[tick]]
+                name = "rr::b"
+                "#,
+            )
+            .unwrap();
+        app_rr.build(&Config::default()).unwrap();
+
+        for mode in ["exp_w_opt_r", "opt_w_exp_r", "exp_w_opt_w", "exp_r_opt_r"] {
+            let mut app_mix = App::new();
+            if is_comp {
+                app_mix.component::<OptComp>();
+            } else {
+                app_mix.resource(OptRes::default());
+            }
+            match (is_comp, mode) {
+                (false, "exp_w_opt_r") => {
+                    app_mix.system("m::a", noop).writes::<OptRes>();
+                    app_mix.system("m::b", noop).reads_if_registered::<OptRes>();
+                }
+                (false, "opt_w_exp_r") => {
+                    app_mix
+                        .system("m::a", noop)
+                        .writes_if_registered::<OptRes>();
+                    app_mix.system("m::b", noop).reads::<OptRes>();
+                }
+                (false, "exp_w_opt_w") => {
+                    app_mix.system("m::a", noop).writes::<OptRes>();
+                    app_mix
+                        .system("m::b", noop)
+                        .writes_if_registered::<OptRes>();
+                }
+                (false, "exp_r_opt_r") => {
+                    app_mix.system("m::a", noop).reads::<OptRes>();
+                    app_mix.system("m::b", noop).reads_if_registered::<OptRes>();
+                }
+                (true, "exp_w_opt_r") => {
+                    app_mix.system("m::a", noop).writes::<OptComp>();
+                    app_mix
+                        .system("m::b", noop)
+                        .reads_if_registered::<OptComp>();
+                }
+                (true, "opt_w_exp_r") => {
+                    app_mix
+                        .system("m::a", noop)
+                        .writes_if_registered::<OptComp>();
+                    app_mix.system("m::b", noop).reads::<OptComp>();
+                }
+                (true, "exp_w_opt_w") => {
+                    app_mix.system("m::a", noop).writes::<OptComp>();
+                    app_mix
+                        .system("m::b", noop)
+                        .writes_if_registered::<OptComp>();
+                }
+                (true, "exp_r_opt_r") => {
+                    app_mix.system("m::a", noop).reads::<OptComp>();
+                    app_mix
+                        .system("m::b", noop)
+                        .reads_if_registered::<OptComp>();
+                }
+                _ => unreachable!(),
+            }
+            app_mix
+                .schedule(
+                    r#"
+                    [[tick]]
+                    name = "m::a"
+                    [[tick]]
+                    name = "m::b"
+                    "#,
+                )
+                .unwrap();
+            let res = app_mix.build(&Config::default());
+            if mode == "exp_r_opt_r" {
+                assert!(res.is_ok(), "is_comp={is_comp} mode={mode}");
+            } else {
+                assert_eq!(
+                    res.unwrap_err().code,
+                    "E-SCHEDULE",
+                    "is_comp={is_comp} mode={mode}"
+                );
+            }
+        }
+    }
+
+    // 5. auto_schedule edge insertion: zero extra edges when unregistered; exact W->R, R->W,
+    //    W->W, and emits_if_registered->reads_if_registered edges when registered; no R->R edge.
+    let mut app_auto_off = App::new();
+    app_auto_off
+        .system("a::first", noop)
+        .writes_if_registered::<OptRes>();
+    app_auto_off
+        .system("a::second", noop)
+        .reads_if_registered::<OptRes>()
+        .auto_schedule();
+    app_auto_off
+        .schedule("[[tick]]\nname = \"a::first\"")
+        .unwrap();
+    let desc_auto_off = app_auto_off.describe(&Overrides::default()).unwrap();
+    let second_after_off = desc_auto_off["schedule"]["tick"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "a::second")
+        .unwrap()["after"]
+        .as_array()
+        .unwrap();
+    assert!(second_after_off.is_empty());
+
+    let mut app_auto_on = App::new();
+    app_auto_on.resource(OptRes::default()).event::<OptEvt>();
+    app_auto_on
+        .system("a::w_res", noop)
+        .writes_if_registered::<OptRes>();
+    app_auto_on
+        .system("a::r_res", noop)
+        .reads_if_registered::<OptRes>();
+    app_auto_on
+        .system("a::e_evt", noop)
+        .emits_if_registered::<OptEvt>();
+    app_auto_on
+        .system("a::auto_r_res", noop)
+        .reads_if_registered::<OptRes>()
+        .auto_schedule();
+    app_auto_on
+        .system("a::auto_w_res", noop)
+        .writes_if_registered::<OptRes>()
+        .auto_schedule();
+    app_auto_on
+        .system("a::auto_r_evt", noop)
+        .reads_if_registered::<OptEvt>()
+        .auto_schedule();
+    app_auto_on
+        .schedule(
+            r#"
+            [[tick]]
+            name = "a::w_res"
+            [[tick]]
+            name = "a::r_res"
+            after = ["a::w_res"]
+            [[tick]]
+            name = "a::e_evt"
+            "#,
+        )
+        .unwrap();
+    let desc_auto_on = app_auto_on.describe(&Overrides::default()).unwrap();
+    let after_of = |name: &str| -> Vec<String> {
+        desc_auto_on["schedule"]["tick"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["after"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(after_of("a::auto_r_res"), vec!["a::w_res"]);
+    assert_eq!(
+        after_of("a::auto_w_res"),
+        vec!["a::w_res", "a::r_res", "a::auto_r_res"]
+    );
+    assert_eq!(after_of("a::auto_r_evt"), vec!["a::e_evt"]);
+
+    let mut app_auto_rr = App::new();
+    app_auto_rr.resource(OptRes::default());
+    app_auto_rr
+        .system("rr::first", noop)
+        .reads_if_registered::<OptRes>();
+    app_auto_rr
+        .system("rr::second", noop)
+        .reads_if_registered::<OptRes>()
+        .auto_schedule();
+    app_auto_rr
+        .schedule("[[tick]]\nname = \"rr::first\"")
+        .unwrap();
+    let desc_auto_rr = app_auto_rr.describe(&Overrides::default()).unwrap();
+    let rr_after = desc_auto_rr["schedule"]["tick"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "rr::second")
+        .unwrap()["after"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rr_after.is_empty(),
+        "read-read must not insert an auto_schedule edge"
+    );
+
+    // 6. describe() deduplication across explicit + optional + namespaced declarations.
+    let mut app_dup = App::new();
+    app_dup
+        .resource(OptRes::default())
+        .component_in::<OptComp>("ns")
+        .event::<OptEvt>();
+    app_dup
+        .system("dup::sys", noop)
+        .reads::<OptRes>()
+        .reads_if_registered::<OptRes>()
+        .reads_if_registered::<OptRes>()
+        .reads::<OptComp>()
+        .reads_if_registered::<OptComp>()
+        .writes::<OptRes>()
+        .writes_if_registered::<OptRes>()
+        .writes_if_registered::<OptRes>()
+        .writes::<OptEvt>()
+        .emits_if_registered::<OptEvt>()
+        .writes_if_registered::<OptEvt>();
+    app_dup
+        .system("dup::opt_only", noop)
+        .reads_if_registered::<OptComp>()
+        .writes_if_registered::<OptComp>();
+    app_dup
+        .schedule(
+            r#"
+            [[tick]]
+            name = "dup::sys"
+            [[tick]]
+            name = "dup::opt_only"
+            after = ["dup::sys"]
+            "#,
+        )
+        .unwrap();
+    let desc_dup = app_dup.describe(&Overrides::default()).unwrap();
+    let sys_entry = desc_dup["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "dup::sys")
+        .unwrap();
+    let tick_entry = desc_dup["schedule"]["tick"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "dup::sys")
+        .unwrap();
+    for entry in [sys_entry, tick_entry] {
+        let reads = entry["reads"].as_array().unwrap();
+        let writes = entry["writes"].as_array().unwrap();
+        assert_eq!(reads, &vec![json!("opt_res"), json!("ns::opt_comp")]);
+        assert_eq!(writes, &vec![json!("opt_res"), json!("opt_evt")]);
+    }
+    let opt_only_sys = desc_dup["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "dup::opt_only")
+        .unwrap();
+    let opt_only_tick = desc_dup["schedule"]["tick"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "dup::opt_only")
+        .unwrap();
+    for entry in [opt_only_sys, opt_only_tick] {
+        let reads = entry["reads"].as_array().unwrap();
+        let writes = entry["writes"].as_array().unwrap();
+        assert_eq!(reads, &vec![json!("ns::opt_comp")]);
+        assert_eq!(writes, &vec![json!("ns::opt_comp")]);
+    }
+}
+
+#[test]
+fn ctx_can_read_and_can_write_truth_table() {
+    reflect! {
+        pub struct TRes {
+            pub v: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct TComp {
+            pub v: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct TUnreg {
+            pub v: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct TEv {
+            pub v: u32 = 0,
+        }
+    }
+    reflect! {
+        pub struct TOpaque {
+            pub v: u32 = 0,
+        }
+    }
+
+    fn expect_none(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(!ctx.can_read::<TRes>());
+        assert!(!ctx.can_write::<TRes>());
+        assert!(!ctx.can_read::<TComp>());
+        assert!(!ctx.can_write::<TComp>());
+        assert!(!ctx.can_read::<TUnreg>());
+        assert!(!ctx.can_write::<TUnreg>());
+        assert!(!ctx.can_read::<TEv>());
+        assert!(!ctx.can_write::<TEv>());
+        assert!(!ctx.can_emit::<TEv>());
+        assert!(!ctx.can_read::<TOpaque>());
+        assert!(!ctx.can_write::<TOpaque>());
+        Ok(())
+    }
+
+    fn expect_read_only(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TRes>());
+        assert!(!ctx.can_write::<TRes>());
+        assert!(!ctx.can_read::<TUnreg>());
+        assert!(!ctx.can_write::<TUnreg>());
+        Ok(())
+    }
+
+    fn expect_write_implies_read(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TRes>());
+        assert!(ctx.can_write::<TRes>());
+        assert!(!ctx.can_read::<TUnreg>());
+        assert!(!ctx.can_write::<TUnreg>());
+        Ok(())
+    }
+
+    fn expect_comp_read_only(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TComp>());
+        assert!(!ctx.can_write::<TComp>());
+        assert!(!ctx.can_emit::<TComp>());
+        assert!(!ctx.can_read::<TUnreg>());
+        assert!(!ctx.can_write::<TUnreg>());
+        Ok(())
+    }
+
+    fn expect_comp_write_implies_read(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TComp>());
+        assert!(ctx.can_write::<TComp>());
+        assert!(!ctx.can_emit::<TComp>());
+        assert!(!ctx.can_read::<TUnreg>());
+        assert!(!ctx.can_write::<TUnreg>());
+        Ok(())
+    }
+
+    fn expect_read_ev(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TEv>());
+        assert!(!ctx.can_write::<TEv>());
+        assert!(!ctx.can_emit::<TEv>());
+        Ok(())
+    }
+
+    fn expect_emit_ev(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(ctx.can_read::<TEv>());
+        assert!(ctx.can_write::<TEv>());
+        assert!(ctx.can_emit::<TEv>());
+        Ok(())
+    }
+
+    fn expect_opaque_read_false(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        // Opaque stores are accessed via opaque()/opaque_mut(), never reflected can_read/can_write.
+        assert!(!ctx.can_read::<TOpaque>());
+        assert!(!ctx.can_write::<TOpaque>());
+        assert!(!ctx.can_emit::<TOpaque>());
+        let _ = ctx.opaque::<TOpaque>()?.v;
+        Ok(())
+    }
+
+    fn expect_opaque_write_false(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        assert!(!ctx.can_read::<TOpaque>());
+        assert!(!ctx.can_write::<TOpaque>());
+        assert!(!ctx.can_emit::<TOpaque>());
+        ctx.opaque_mut::<TOpaque>()?.v += 1;
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.resource(TRes::default())
+        .component::<TComp>()
+        .event::<TEv>();
+    app.opaque(
+        "t::opaque",
+        |_| TOpaque::default(),
+        |v| v.v.to_le_bytes().to_vec(),
+        |b, _| {
+            Ok(TOpaque {
+                v: u32::from_le_bytes(b.try_into().map_err(|_| Error::snapshot("bad bytes"))?),
+            })
+        },
+    );
+    app.system("tt::start_none", expect_none);
+    app.system("tt::start_opt_w", expect_write_implies_read)
+        .writes_if_registered::<TRes>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::none", expect_none);
+    app.system("tt::r_req", expect_read_only)
+        .reads::<TRes>()
+        .reads_if_registered::<TUnreg>();
+    app.system("tt::r_opt", expect_read_only)
+        .reads_if_registered::<TRes>()
+        .reads_if_registered::<TUnreg>();
+    app.system("tt::w_req", expect_write_implies_read)
+        .writes::<TRes>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::w_opt", expect_write_implies_read)
+        .writes_if_registered::<TRes>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::rw_opt", expect_write_implies_read)
+        .reads_if_registered::<TRes>()
+        .writes_if_registered::<TRes>()
+        .reads_if_registered::<TUnreg>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::c_r_req", expect_comp_read_only)
+        .reads::<TComp>()
+        .reads_if_registered::<TUnreg>();
+    app.system("tt::c_r_opt", expect_comp_read_only)
+        .reads_if_registered::<TComp>()
+        .reads_if_registered::<TUnreg>();
+    app.system("tt::c_w_opt", expect_comp_write_implies_read)
+        .writes_if_registered::<TComp>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::c_rw_opt", expect_comp_write_implies_read)
+        .reads_if_registered::<TComp>()
+        .writes_if_registered::<TComp>()
+        .reads_if_registered::<TUnreg>()
+        .writes_if_registered::<TUnreg>();
+    app.system("tt::e_r_req", expect_read_ev).reads::<TEv>();
+    app.system("tt::e_w_req", expect_emit_ev).writes::<TEv>();
+    app.system("tt::e_e_req", expect_emit_ev).emits::<TEv>();
+    app.system("tt::e_opt", expect_emit_ev)
+        .emits_if_registered::<TEv>();
+    app.system("tt::e_rw_opt", expect_emit_ev)
+        .reads_if_registered::<TEv>()
+        .writes_if_registered::<TEv>();
+    app.system("tt::opaque_r", expect_opaque_read_false)
+        .reads_opaque::<TOpaque>();
+    app.system("tt::opaque", expect_opaque_write_false)
+        .writes_opaque::<TOpaque>();
+    app.schedule(
+        r#"
+        startup = ["tt::start_none", "tt::start_opt_w"]
+        [[tick]]
+        name = "tt::none"
+        [[tick]]
+        name = "tt::r_req"
+        [[tick]]
+        name = "tt::r_opt"
+        [[tick]]
+        name = "tt::w_req"
+        after = ["tt::r_req", "tt::r_opt"]
+        [[tick]]
+        name = "tt::w_opt"
+        after = ["tt::w_req"]
+        [[tick]]
+        name = "tt::rw_opt"
+        after = ["tt::w_opt"]
+        [[tick]]
+        name = "tt::c_r_req"
+        [[tick]]
+        name = "tt::c_r_opt"
+        [[tick]]
+        name = "tt::c_w_opt"
+        after = ["tt::c_r_req", "tt::c_r_opt"]
+        [[tick]]
+        name = "tt::c_rw_opt"
+        after = ["tt::c_w_opt"]
+        [[tick]]
+        name = "tt::e_r_req"
+        [[tick]]
+        name = "tt::e_w_req"
+        after = ["tt::e_r_req"]
+        [[tick]]
+        name = "tt::e_e_req"
+        after = ["tt::e_w_req"]
+        [[tick]]
+        name = "tt::e_opt"
+        after = ["tt::e_e_req"]
+        [[tick]]
+        name = "tt::e_rw_opt"
+        after = ["tt::e_opt"]
+        [[tick]]
+        name = "tt::opaque_r"
+        [[tick]]
+        name = "tt::opaque"
+        after = ["tt::opaque_r"]
+        "#,
+    )
+    .unwrap();
+    let mut sim = app.build(&Config::default()).unwrap();
+    sim.step().unwrap();
+    assert_eq!(sim.world.opaque::<TOpaque>().v, 1);
+}

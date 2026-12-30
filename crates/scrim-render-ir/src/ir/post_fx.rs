@@ -411,6 +411,36 @@ pub struct PostFxConfig {
     /// Opt-in shadowed directional sun shafts (requires `hdr_pipeline = true` and `sun.casts_shadow = true`).
     #[serde(default, skip_serializing_if = "is_default_sun_shafts")]
     pub sun_shafts: SunShaftsConfig,
+    /// Opt-in stateless hardware multisampling sample count (`1` = disabled/default, `4` = 4× MSAA).
+    ///
+    /// Supported on both SDR (`hdr_pipeline = false`) and linear HDR (`hdr_pipeline = true`) paths
+    /// across `render()`, `render_to_view*()`, and `MultiviewCapture`. Always keeps
+    /// `alpha_to_coverage_enabled = false` (`alpha_cutoff` cutouts stay standard crisp alpha-tested).
+    /// When depth-reading passes are active (HDR post-FX, HDR screen-space refraction, or
+    /// `occluded_highlight`), multisampled `Depth32Float` resolves via nearest covering sample
+    /// (`min(d0..d3)`), keeping silhouettes sharp and preventing false self-occlusion while slightly
+    /// favoring foreground subpixel coverage for depth-based post effects (`contact_ao`, `ssgi`,
+    /// `dof`, `depth_fog`, `sun_shafts`, `outline`). On SDR targets, hardware resolve averages in
+    /// the target format's storage space (`*Srgb` targets resolve linearly; linear `*Unorm` targets
+    /// resolve in tonemapped sRGB space). Auxiliary passes (shadow maps, Pass 0r planar
+    /// reflections, baked reflection probes) always render at `1×`. Unsupported MSAA on an
+    /// otherwise supported path falls back cleanly to `1×` at runtime (reported via
+    /// `FrameRenderingTelemetry::msaa_fallback_reason`). When `hdr_pipeline = true` and HDR itself
+    /// is unsupported, `render()` returns `Err`, while `Renderer::msaa_4x_supported(true)` returns
+    /// `false` and `FrameRenderingTelemetry` reports `msaa_samples = 1` with `hdr_caps.reason`.
+    #[serde(
+        default = "default_msaa_samples",
+        skip_serializing_if = "is_default_msaa_samples"
+    )]
+    pub msaa_samples: u32,
+}
+
+const fn default_msaa_samples() -> u32 {
+    1
+}
+
+fn is_default_msaa_samples(v: &u32) -> bool {
+    *v == default_msaa_samples()
 }
 
 impl Default for PostFxConfig {
@@ -430,6 +460,7 @@ impl Default for PostFxConfig {
             dither: false,
             fog_max_distance: None,
             sun_shafts: SunShaftsConfig::default(),
+            msaa_samples: default_msaa_samples(),
         }
     }
 }
@@ -475,6 +506,7 @@ impl PostFxConfig {
             && is_default_bloom_spread(&self.bloom.spread)
             && self.is_quality_default()
             && self.is_atmosphere_default()
+            && is_default_msaa_samples(&self.msaa_samples)
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -656,6 +688,12 @@ impl PostFxConfig {
             return Err(render_err(format!(
                 "post_fx.sun_shafts.steps = {} must be in 1..={MAX_SUN_SHAFT_STEPS}",
                 ss.steps
+            )));
+        }
+        if self.msaa_samples != 1 && self.msaa_samples != 4 {
+            return Err(render_err(format!(
+                "post_fx.msaa_samples = {} must be 1 or 4",
+                self.msaa_samples
             )));
         }
         Ok(())

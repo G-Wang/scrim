@@ -73,6 +73,12 @@ impl Renderer {
             .any(|inst| inst.material.reflection_strength > 0.0);
         let refl_active =
             frame.planar_reflection.is_some() && self.hdr_caps.supported && has_refl_receiver;
+        let main_sample_count =
+            if frame.post_fx.msaa_samples == 4 && self.msaa_4x_supported(use_hdr) {
+                4
+            } else {
+                1
+            };
         let needs_skinned = frame
             .instances
             .iter()
@@ -96,6 +102,7 @@ impl Renderer {
             use_hdr,
             transparent_bg,
             refl_active,
+            main_sample_count,
         )?;
         let referenced_modules = surface_stage.referenced_modules();
         let referenced_pipelines = surface_stage.referenced_pipelines();
@@ -273,6 +280,8 @@ impl Renderer {
         let has_refractive_instance = draw_items.iter().any(|d| d.refractive);
         let refraction_enabled =
             use_hdr && self.hdr_caps.refraction_supported() && has_refractive_instance;
+        let msaa_active = frame.post_fx.msaa_samples == 4 && self.msaa_4x_supported(use_hdr);
+        let main_sample_count = if msaa_active { 4 } else { 1 };
         let staged_skin_bgl = if skin_plan.is_some() && self.skin_bgl.is_none() {
             Some(skin::create_skin_bgl(&self.device))
         } else {
@@ -293,6 +302,7 @@ impl Renderer {
             use_hdr,
             transparent_bg,
             refl_enabled.is_some(),
+            main_sample_count,
         )?;
 
         // All fallible preparation passed. Commit staged shader/mesh/primitive resources
@@ -356,7 +366,13 @@ impl Renderer {
             self.ensure_sun_shadow_pass(desired_shadow_dims, two_split_active, &mut setup_rec);
         let mut need_resource_bg_rebuild = false;
         if use_hdr {
-            if self.ensure_hdr_pass(cfg, &frame.post_fx, refl_enabled.is_some(), &mut setup_rec) {
+            if self.ensure_hdr_pass(
+                cfg,
+                &frame.post_fx,
+                refl_enabled.is_some(),
+                !msaa_active,
+                &mut setup_rec,
+            ) {
                 need_builtin_bg_rebuild = true;
             }
         } else {
@@ -368,7 +384,15 @@ impl Renderer {
         let has_skinned_translucent = draw_items
             .iter()
             .any(|d| d.translucent && d.skin_palette.is_some());
-        if transparent_bg && has_static_translucent {
+        self.ensure_msaa_pass(
+            cfg,
+            use_hdr,
+            transparent_bg,
+            has_static_translucent,
+            msaa_active,
+            &mut setup_rec,
+        );
+        if transparent_bg && has_static_translucent && !msaa_active {
             self.ensure_transparent_translucent_pass(&mut setup_rec);
         }
         let skin_upload = if let Some(plan) = skin_plan {
@@ -377,6 +401,7 @@ impl Renderer {
                 transparent_bg,
                 has_skinned_translucent,
                 refl_enabled.is_some(),
+                msaa_active,
                 &mut setup_rec,
             );
             let skin_state = self.skin.as_ref().expect("skin state initialized");
@@ -413,7 +438,7 @@ impl Renderer {
             let skinned = selected
                 .iter()
                 .any(|(i, _)| draw_items[*i].skin_palette.is_some());
-            self.ensure_highlight_pass(cfg, skinned, &mut setup_rec);
+            self.ensure_highlight_pass(cfg, skinned, msaa_active, &mut setup_rec);
         }
         let custom_hits = custom_stage.hits;
         let custom_misses = custom_stage.misses;
@@ -583,6 +608,9 @@ impl Renderer {
         // Each camera gets its own submit before the next uniform write. Meshes,
         // instances, materials, skin palettes, and the light-space shadow textures are shared.
         let next_frame_seq = self.timing.frame_seq.saturating_add(1);
+        let prev_latest_gpu = timing_on
+            .then(|| self.timing.latest_gpu_report.clone())
+            .flatten();
         let mut frame_stats = FrameRenderStats {
             views: cameras.len(),
             instance_count: instances.len(),
@@ -782,27 +810,40 @@ impl Renderer {
 
             // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
             // (split into Pass 1a opaque -> color+depth snapshot -> Pass 1b refraction when active).
-            let (color_draws, view_translucent_draws, depth_prime_draws, view_refraction_passes) =
-                self.encode_main_scene_pass(
-                    &mut encoder,
-                    &mut gpu_rec,
-                    view,
-                    use_hdr,
-                    transparent_bg,
-                    has_static_translucent,
-                    has_skinned_translucent,
-                    refraction_active_for_view,
-                    final_color_view,
-                    &ephemeral_surface_pipelines,
-                    &draw_items,
-                    &pending,
-                    skin_upload.as_ref(),
-                    instances,
-                    camera.eye,
-                    &visible_mask,
-                    &world_aabbs,
-                );
+            let (
+                color_draws,
+                view_translucent_draws,
+                depth_prime_draws,
+                view_refraction_passes,
+                view_msaa_resolves,
+            ) = self.encode_main_scene_pass(
+                &mut encoder,
+                &mut gpu_rec,
+                view,
+                use_hdr,
+                msaa_active,
+                main_sample_count,
+                cue.is_some(),
+                transparent_bg,
+                has_static_translucent,
+                has_skinned_translucent,
+                refraction_active_for_view,
+                final_color_view,
+                &ephemeral_surface_pipelines,
+                &draw_items,
+                &pending,
+                skin_upload.as_ref(),
+                instances,
+                camera.eye,
+                &visible_mask,
+                &world_aabbs,
+            );
             frame_stats.refraction_passes += view_refraction_passes;
+            frame_stats.msaa_depth_resolves += view_msaa_resolves;
+            #[cfg(test)]
+            {
+                self.passes.msaa_depth_resolves += view_msaa_resolves;
+            }
 
             let view_opaque_draws = color_draws + depth_prime_draws;
             let view_main_draws = view_opaque_draws + view_translucent_draws;
@@ -831,10 +872,11 @@ impl Renderer {
 
             // Optional occluded highlight silhouette depth + composite
             if let Some(cue) = cue
-                && self.encode_highlight_pass(
+                && let Some(hl_resolves) = self.encode_highlight_pass(
                     &mut encoder,
                     &mut gpu_rec,
                     view,
+                    msaa_active,
                     main_depth_view,
                     final_color_view,
                     camera,
@@ -845,9 +887,11 @@ impl Renderer {
                     skin_upload.as_ref(),
                 )
             {
+                frame_stats.msaa_depth_resolves += hl_resolves;
                 #[cfg(test)]
                 {
                     self.passes.highlight_passes += 2;
+                    self.passes.msaa_depth_resolves += hl_resolves;
                 }
             }
             if let Some(rec) = gpu_rec.as_ref() {
@@ -857,26 +901,43 @@ impl Renderer {
                 cpu_timing.encode_ms += sw.elapsed_ms();
             }
 
-            if target.is_some() {
+            let view_res: Result<(), Error> = if target.is_some() {
                 let submit_sw = timing_on.then(scrim_core::time::StopWatch::start);
-                let submitted = self.submit_encoder(encoder)?;
-                if let Some(sw) = submit_sw {
-                    cpu_timing.submit_ms += sw.elapsed_ms();
+                match self.submit_encoder(encoder) {
+                    Ok(submitted) => {
+                        if let Some(sw) = submit_sw {
+                            cpu_timing.submit_ms += sw.elapsed_ms();
+                        }
+                        if let Some(rec) = gpu_rec {
+                            self.timing.finish_submit(rec.into_submitted());
+                        }
+                        if timing_on {
+                            self.timing.poll_harvest(&self.device);
+                        }
+                        submission = submitted;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                if let Some(rec) = gpu_rec {
-                    self.timing.finish_submit(rec.into_submitted());
-                }
-                if timing_on {
-                    let _ = self.timing.poll_harvest(&self.device);
-                }
-                submission = submitted;
             } else {
-                images.push(
-                    self.readback_timed(encoder, gpu_rec, timing_on, &mut cpu_timing)
-                        .map_err(|e| {
-                            render_err(format!("camera index {view} (zero-based): {}", e.message))
-                        })?,
-                );
+                match self
+                    .readback_timed(encoder, gpu_rec, timing_on, &mut cpu_timing)
+                    .map_err(|e| {
+                        render_err(format!("camera index {view} (zero-based): {}", e.message))
+                    }) {
+                    Ok(img) => {
+                        images.push(img);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = view_res {
+                if timing_on {
+                    self.timing
+                        .rollback_aborted_frame(next_frame_seq, prev_latest_gpu);
+                }
+                return Err(e);
             }
 
             frame_stats.main_draws += view_main_draws;
@@ -1343,6 +1404,7 @@ impl Renderer {
                 surface_shader::SurfaceTargetFormat::Hdr,
                 surface_shader::SurfaceBlendMode::Translucent,
                 true,
+                1,
                 &refl.reflection_pass_shadow_bg,
                 draw_items,
                 pending,
@@ -1372,6 +1434,9 @@ impl Renderer {
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
         view: usize,
         use_hdr: bool,
+        msaa_active: bool,
+        main_sample_count: u32,
+        cue_active: bool,
         transparent_bg: bool,
         has_static_translucent: bool,
         has_skinned_translucent: bool,
@@ -1385,16 +1450,59 @@ impl Renderer {
         camera_eye: Vec3,
         visible_mask: &[bool],
         world_aabbs: &[Option<Aabb>],
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize) {
         let hdr_state = if use_hdr { self.hdr.as_ref() } else { None };
+        let msaa_state = if msaa_active {
+            self.msaa.as_ref()
+        } else {
+            None
+        };
         let (main_color_view, main_depth_view, sky_pipe, opaque_pipe, translucent_pipe) =
             if let Some(hdr) = hdr_state {
+                if msaa_active {
+                    let mp = hdr
+                        .msaa_pipelines
+                        .as_ref()
+                        .expect("hdr msaa pipelines initialized");
+                    (
+                        &hdr.scene_hdr_view,
+                        &hdr.scene_depth_view,
+                        &mp.sky_pipeline,
+                        &mp.opaque_pipeline,
+                        &mp.translucent_pipeline,
+                    )
+                } else {
+                    (
+                        &hdr.scene_hdr_view,
+                        &hdr.scene_depth_view,
+                        &hdr.hdr_sky_pipeline,
+                        &hdr.hdr_opaque_pipeline,
+                        &hdr.hdr_translucent_pipeline,
+                    )
+                }
+            } else if msaa_active {
+                let mp = self
+                    .msaa_sdr
+                    .as_ref()
+                    .expect("sdr msaa pipelines initialized");
+                debug_assert!(
+                    !transparent_bg
+                        || !has_static_translucent
+                        || mp.transparent_translucent_pipeline.is_some()
+                );
+                let translucent = if transparent_bg {
+                    mp.transparent_translucent_pipeline
+                        .as_ref()
+                        .unwrap_or(&mp.translucent_pipeline)
+                } else {
+                    &mp.translucent_pipeline
+                };
                 (
-                    &hdr.scene_hdr_view,
-                    &hdr.scene_depth_view,
-                    &hdr.hdr_sky_pipeline,
-                    &hdr.hdr_opaque_pipeline,
-                    &hdr.hdr_translucent_pipeline,
+                    final_color_view,
+                    &self.depth_view,
+                    &mp.sky_pipeline,
+                    &mp.opaque_pipeline,
+                    translucent,
                 )
             } else {
                 debug_assert!(
@@ -1417,28 +1525,48 @@ impl Renderer {
                     translucent,
                 )
             };
-        let (skin_opaque_pipe, skin_translucent_pipe) = match (self.skin.as_ref(), use_hdr) {
-            (Some(s), true) => (
-                s.hdr_opaque_pipeline.as_ref(),
-                s.hdr_translucent_pipeline.as_ref(),
-            ),
-            (Some(s), false) => {
-                debug_assert!(
-                    !transparent_bg
-                        || !has_skinned_translucent
-                        || s.transparent_translucent_pipeline.is_some()
-                );
-                let translucent = if transparent_bg {
-                    s.transparent_translucent_pipeline
-                        .as_ref()
-                        .unwrap_or(&s.translucent_pipeline)
-                } else {
-                    &s.translucent_pipeline
-                };
-                (Some(&s.opaque_pipeline), Some(translucent))
-            }
-            (None, _) => (None, None),
-        };
+        let (skin_opaque_pipe, skin_translucent_pipe) =
+            match (self.skin.as_ref(), use_hdr, msaa_active) {
+                (Some(s), true, true) => (
+                    s.msaa_hdr_opaque_pipeline.as_ref(),
+                    s.msaa_hdr_translucent_pipeline.as_ref(),
+                ),
+                (Some(s), true, false) => (
+                    s.hdr_opaque_pipeline.as_ref(),
+                    s.hdr_translucent_pipeline.as_ref(),
+                ),
+                (Some(s), false, true) => {
+                    debug_assert!(
+                        !transparent_bg
+                            || !has_skinned_translucent
+                            || s.msaa_transparent_translucent_pipeline.is_some()
+                    );
+                    let translucent = if transparent_bg {
+                        s.msaa_transparent_translucent_pipeline
+                            .as_ref()
+                            .or(s.msaa_translucent_pipeline.as_ref())
+                    } else {
+                        s.msaa_translucent_pipeline.as_ref()
+                    };
+                    (s.msaa_opaque_pipeline.as_ref(), translucent)
+                }
+                (Some(s), false, false) => {
+                    debug_assert!(
+                        !transparent_bg
+                            || !has_skinned_translucent
+                            || s.transparent_translucent_pipeline.is_some()
+                    );
+                    let translucent = if transparent_bg {
+                        s.transparent_translucent_pipeline
+                            .as_ref()
+                            .unwrap_or(&s.translucent_pipeline)
+                    } else {
+                        &s.translucent_pipeline
+                    };
+                    (Some(&s.opaque_pipeline), Some(translucent))
+                }
+                (None, _, _) => (None, None),
+            };
         let clear_color = if transparent_bg {
             wgpu::Color::TRANSPARENT
         } else {
@@ -1454,6 +1582,7 @@ impl Renderer {
         } else {
             surface_shader::SurfaceBlendMode::Translucent
         };
+        let need_depth_resolve = msaa_active && (use_hdr || cue_active);
 
         if refraction_active_for_view
             && let (Some(hdr), Some(refr_shadow_bg)) =
@@ -1463,7 +1592,32 @@ impl Renderer {
                 hdr.refraction_depth_view.as_ref(),
             )
         {
+            let (
+                p1a_color_view,
+                p1a_resolve_target,
+                p1a_depth_view,
+                p1b_color_store,
+                p1b_depth_store,
+            ) = if let Some(msaa) = msaa_state {
+                (
+                    msaa.color_view(),
+                    Some(main_color_view),
+                    msaa.depth_view(),
+                    wgpu::StoreOp::Discard,
+                    wgpu::StoreOp::Discard,
+                )
+            } else {
+                (
+                    main_color_view,
+                    None,
+                    main_depth_view,
+                    wgpu::StoreOp::Store,
+                    wgpu::StoreOp::Store,
+                )
+            };
+
             // Pass 1a: Sky backdrop + Opaque PBR into linear HDR scene color + depth targets.
+            // Under 4x MSAA, both attachments use `StoreOp::Store` so Pass 1b can resume them.
             let primed;
             let (opaque_draws, mut translucent_order) = {
                 let timestamp_writes = gpu_rec
@@ -1472,16 +1626,16 @@ impl Renderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-main-opaque-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: main_color_view,
+                        view: p1a_color_view,
                         depth_slice: None,
-                        resolve_target: None,
+                        resolve_target: p1a_resolve_target,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: main_depth_view,
+                        view: p1a_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -1499,14 +1653,20 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
 
-                primed = self.prime_depth(
-                    &mut pass,
-                    draw_items,
-                    visible_mask,
-                    pending,
-                    world_aabbs,
-                    None,
-                );
+                // Skip Pass 1a depth priming under 4x MSAA: the primer is 1x and pixel-center
+                // `@builtin(frag_depth)` cannot safely upper-bound sloped per-subsample depths.
+                primed = if !msaa_active {
+                    self.prime_depth(
+                        &mut pass,
+                        draw_items,
+                        visible_mask,
+                        pending,
+                        world_aabbs,
+                        None,
+                    )
+                } else {
+                    0
+                };
                 self.encode_opaque_draws(
                     &mut pass,
                     opaque_pipe,
@@ -1514,6 +1674,7 @@ impl Renderer {
                     ephemeral_surface_pipelines,
                     main_target,
                     false,
+                    main_sample_count,
                     &self.shadow_bind_group,
                     draw_items,
                     pending,
@@ -1523,6 +1684,21 @@ impl Renderer {
                     visible_mask,
                 )
             };
+
+            let mut msaa_depth_resolves = 0usize;
+            if let Some(msaa) = msaa_state {
+                // Resolve scene depth ONCE after Pass 1a (Pass 1b never writes depth).
+                let timestamp_writes = gpu_rec
+                    .as_mut()
+                    .and_then(|t| t.next_pass_writes("msaa_depth_resolve", view));
+                msaa.encode_scene_depth_resolve(
+                    encoder,
+                    &hdr.scene_depth_view,
+                    self.label_passes,
+                    timestamp_writes,
+                );
+                msaa_depth_resolves = 1;
+            }
 
             // Snapshot the completed opaque HDR color & depth targets for read-only sampling in Pass 1b.
             let color_tex = hdr.scene_hdr_view.texture();
@@ -1551,19 +1727,19 @@ impl Renderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: self.label_passes.then_some("scrim-refraction-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: main_color_view,
+                        view: p1a_color_view,
                         depth_slice: None,
-                        resolve_target: None,
+                        resolve_target: p1a_resolve_target,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
+                            store: p1b_color_store,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: main_depth_view,
+                        view: p1a_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
+                            store: p1b_depth_store,
                         }),
                         stencil_ops: None,
                     }),
@@ -1580,6 +1756,7 @@ impl Renderer {
                     main_target,
                     main_translucent_blend,
                     false,
+                    main_sample_count,
                     refr_shadow_bg,
                     draw_items,
                     &mut translucent_order,
@@ -1587,74 +1764,134 @@ impl Renderer {
                     skin_upload,
                 )
             };
-            return (opaque_draws, translucent_draws, primed, 1);
+            return (
+                opaque_draws,
+                translucent_draws,
+                primed,
+                1,
+                msaa_depth_resolves,
+            );
         }
 
-        let timestamp_writes = gpu_rec
-            .as_mut()
-            .and_then(|t| t.next_pass_writes("main", view));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: self.label_passes.then_some("scrim-main-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: main_color_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
-                    store: wgpu::StoreOp::Store,
+        let (
+            pass_color_view,
+            pass_resolve_target,
+            pass_color_store,
+            pass_depth_view,
+            pass_depth_store,
+        ) = if let Some(msaa) = msaa_state {
+            (
+                msaa.color_view(),
+                Some(main_color_view),
+                wgpu::StoreOp::Discard,
+                msaa.depth_view(),
+                if need_depth_resolve {
+                    wgpu::StoreOp::Store
+                } else {
+                    wgpu::StoreOp::Discard
                 },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: main_depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        // Sky gradient backdrop (writes alpha = 1.0 across entire target; skipped when transparent)
-        if !transparent_bg {
-            pass.set_pipeline(sky_pipe);
-            pass.set_bind_group(0, &self.frame_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        let primed = if use_hdr {
-            self.prime_depth(
-                &mut pass,
-                draw_items,
-                visible_mask,
-                pending,
-                world_aabbs,
-                None,
             )
         } else {
-            0
+            (
+                main_color_view,
+                None,
+                wgpu::StoreOp::Store,
+                main_depth_view,
+                wgpu::StoreOp::Store,
+            )
         };
-        let (opaque_draws, translucent_draws) = self.encode_scene_draws(
-            &mut pass,
-            opaque_pipe,
-            translucent_pipe,
-            skin_opaque_pipe,
-            skin_translucent_pipe,
-            ephemeral_surface_pipelines,
-            main_target,
-            main_translucent_blend,
-            false,
-            &self.shadow_bind_group,
-            draw_items,
-            pending,
-            skin_upload,
-            instances,
-            camera_eye,
-            visible_mask,
-        );
-        (opaque_draws, translucent_draws, primed, 0)
+
+        let primed;
+        let (opaque_draws, translucent_draws) = {
+            let timestamp_writes = gpu_rec
+                .as_mut()
+                .and_then(|t| t.next_pass_writes("main", view));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: self.label_passes.then_some("scrim-main-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: pass_color_view,
+                    depth_slice: None,
+                    resolve_target: pass_resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: pass_color_store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: pass_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: pass_depth_store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // Sky gradient backdrop (writes alpha = 1.0 across entire target; skipped when transparent)
+            if !transparent_bg {
+                pass.set_pipeline(sky_pipe);
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Skip Pass 1 depth priming under 4x MSAA: the primer is 1x and pixel-center
+            // `@builtin(frag_depth)` cannot safely upper-bound sloped per-subsample depths.
+            primed = if use_hdr && !msaa_active {
+                self.prime_depth(
+                    &mut pass,
+                    draw_items,
+                    visible_mask,
+                    pending,
+                    world_aabbs,
+                    None,
+                )
+            } else {
+                0
+            };
+            self.encode_scene_draws(
+                &mut pass,
+                opaque_pipe,
+                translucent_pipe,
+                skin_opaque_pipe,
+                skin_translucent_pipe,
+                ephemeral_surface_pipelines,
+                main_target,
+                main_translucent_blend,
+                false,
+                main_sample_count,
+                &self.shadow_bind_group,
+                draw_items,
+                pending,
+                skin_upload,
+                instances,
+                camera_eye,
+                visible_mask,
+            )
+        };
+
+        let mut msaa_depth_resolves = 0usize;
+        if need_depth_resolve && let Some(msaa) = msaa_state {
+            let timestamp_writes = gpu_rec
+                .as_mut()
+                .and_then(|t| t.next_pass_writes("msaa_depth_resolve", view));
+            msaa.encode_scene_depth_resolve(
+                encoder,
+                main_depth_view,
+                self.label_passes,
+                timestamp_writes,
+            );
+            msaa_depth_resolves = 1;
+        }
+        (
+            opaque_draws,
+            translucent_draws,
+            primed,
+            0,
+            msaa_depth_resolves,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1663,6 +1900,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         gpu_rec: &mut Option<timing::ActiveSubmitTiming>,
         view: usize,
+        msaa_active: bool,
         main_depth_view: &wgpu::TextureView,
         final_color_view: &wgpu::TextureView,
         camera: &Camera,
@@ -1671,15 +1909,27 @@ impl Renderer {
         draw_items: &[DrawItem],
         pending: &BTreeMap<String, GpuMesh>,
         skin_upload: Option<&skin::SkinFrameUpload>,
-    ) -> bool {
-        let Some(h) = self.highlight.as_ref() else {
-            return false;
+    ) -> Option<usize> {
+        let h = self.highlight.as_ref()?;
+        let (depth_view, rigid_pipe, skinned_pipe) = if msaa_active {
+            (
+                &h.selected_msaa
+                    .as_ref()
+                    .expect("highlight msaa target initialized")
+                    .2,
+                h.rigid_msaa
+                    .as_ref()
+                    .expect("highlight msaa rigid pipeline initialized"),
+                h.skinned_msaa.as_ref(),
+            )
+        } else {
+            (&h.selected, &h.rigid, h.skinned.as_ref())
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: self.label_passes.then_some("scrim-highlight-depth"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &h.selected,
+                view: depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -1692,8 +1942,8 @@ impl Renderer {
             ..Default::default()
         });
         let mut silhouette = RunEmitter::new(
-            &h.rigid,
-            h.skinned.as_ref(),
+            rigid_pipe,
+            skinned_pipe,
             None,
             &self.frame_bg,
             Some(&self.shadow_bind_group),
@@ -1710,6 +1960,26 @@ impl Renderer {
             }
         }
         drop(pass);
+        let mut msaa_resolves = 0usize;
+        if msaa_active {
+            let msaa = self.msaa.as_ref().expect("msaa state initialized");
+            let resolve_bg = h
+                .selected_msaa_resolve_bg
+                .as_ref()
+                .expect("highlight msaa resolve bind group initialized");
+            let resolve_ts = gpu_rec
+                .as_mut()
+                .and_then(|r| r.next_pass_writes("highlight_depth_resolve", view));
+            msaa.encode_depth_resolve_bg(
+                encoder,
+                resolve_bg,
+                &h.selected,
+                self.label_passes,
+                "scrim-highlight-depth-resolve",
+                resolve_ts,
+            );
+            msaa_resolves = 1;
+        }
         let comp_ts = gpu_rec
             .as_mut()
             .and_then(|r| r.next_pass_writes("highlight_composite", view));
@@ -1722,7 +1992,7 @@ impl Renderer {
             cue,
             comp_ts,
         );
-        true
+        Some(msaa_resolves)
     }
 
     // Native wgpu-core can reject a submit under a validation error scope.
@@ -1829,7 +2099,7 @@ impl Renderer {
             cpu_timing.readback_ms += sw.elapsed_ms();
         }
         if timing_on {
-            let _ = self.timing.poll_harvest(&self.device);
+            self.timing.poll_harvest(&self.device);
         }
 
         RenderedImage::new(self.cfg.width, self.cfg.height, rgba)
@@ -2076,6 +2346,7 @@ impl Renderer {
         ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
         surface_target: surface_shader::SurfaceTargetFormat,
         reflection_cw: bool,
+        sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
         pending: &'a BTreeMap<String, GpuMesh>,
@@ -2096,6 +2367,7 @@ impl Renderer {
                 target: surface_target,
                 blend: surface_shader::SurfaceBlendMode::Opaque,
                 reflection_cw,
+                sample_count,
             }),
             &self.frame_bg,
             Some(shadow_bg),
@@ -2148,6 +2420,7 @@ impl Renderer {
         surface_target: surface_shader::SurfaceTargetFormat,
         translucent_blend: surface_shader::SurfaceBlendMode,
         reflection_cw: bool,
+        sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
         translucent_order: &mut [(f32, usize)],
@@ -2173,6 +2446,7 @@ impl Renderer {
                 target: surface_target,
                 blend: translucent_blend,
                 reflection_cw,
+                sample_count,
             }),
             &self.frame_bg,
             Some(shadow_bg),
@@ -2230,6 +2504,7 @@ impl Renderer {
         surface_target: surface_shader::SurfaceTargetFormat,
         translucent_blend: surface_shader::SurfaceBlendMode,
         reflection_cw: bool,
+        sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
         pending: &'a BTreeMap<String, GpuMesh>,
@@ -2248,6 +2523,7 @@ impl Renderer {
             ephemeral_surface_pipelines,
             surface_target,
             reflection_cw,
+            sample_count,
             shadow_bg,
             draw_items,
             pending,
@@ -2264,6 +2540,7 @@ impl Renderer {
             surface_target,
             translucent_blend,
             reflection_cw,
+            sample_count,
             shadow_bg,
             draw_items,
             &mut translucent_order,

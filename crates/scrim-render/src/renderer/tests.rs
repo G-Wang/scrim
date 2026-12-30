@@ -121,7 +121,7 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
     .expect("splice minimal field-reading SurfaceShader")
     .wgsl;
 
-    // Exact live binding ledger across all 6 WGSL modules + spliced SurfaceShader (Stewardship Rule 2).
+    // Exact live binding ledger across all 7 WGSL modules + spliced SurfaceShader (Stewardship Rule 2).
     // Update intentionally alongside docs/DESIGN.md & required_limits when refactoring passes.
     let shaders: &[ShaderBudgetSpec<'_>] = &[
         ShaderBudgetSpec {
@@ -237,6 +237,20 @@ fn all_wgsl_shaders_stay_within_downlevel_budget() {
                 storage_textures: 0,
                 samplers: 0,
                 ubos: 1,
+                storage_buffers: 0,
+            },
+        },
+        ShaderBudgetSpec {
+            name: "depth_resolve.wgsl",
+            src: include_str!("../depth_resolve.wgsl"),
+            groups: 1,
+            group_counts: [1, 0, 0, 0],
+            vs: StageUsage::default(),
+            fs: StageUsage {
+                sampled_textures: 1,
+                storage_textures: 0,
+                samplers: 0,
+                ubos: 0,
                 storage_buffers: 0,
             },
         },
@@ -491,6 +505,7 @@ fn build_light_view_proj_stays_finite_at_large_world_offset() {
 fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() {
     let mut frame = Frame::default();
     frame.post_fx.hdr_pipeline = true;
+    frame.post_fx.msaa_samples = 4;
     frame.post_fx.bloom.enabled = true;
     frame.post_fx.bloom.intensity = 0.5;
     frame.post_fx.bloom.mip_levels = 3;
@@ -547,11 +562,30 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
         copy_src_depth: false,
         reason: "Rgba16Float render attachment is unsupported on this adapter",
     };
-    let fallback = compute_frame_rendering_telemetry("Gl", unsupported, 2048, 320, 180, &frame);
+    let msaa_unsupported = msaa::MsaaCaps {
+        hdr_supported: false,
+        hdr_reason: "Rgba16Float lacks 4x MSAA or MULTISAMPLE_RESOLVE support",
+        sdr_supported: false,
+        sdr_reason: "render target format lacks 4x MSAA or MULTISAMPLE_RESOLVE support",
+    };
+    let fallback = compute_frame_rendering_telemetry(
+        "Gl",
+        unsupported,
+        msaa_unsupported,
+        2048,
+        320,
+        180,
+        &frame,
+    );
     assert_eq!(fallback.backend, "Gl");
     assert!(!fallback.hdr_active);
     assert_eq!(
         fallback.hdr_fallback_reason.as_deref(),
+        Some("Rgba16Float render attachment is unsupported on this adapter")
+    );
+    assert_eq!(fallback.msaa_samples, 1);
+    assert_eq!(
+        fallback.msaa_fallback_reason.as_deref(),
         Some("Rgba16Float render attachment is unsupported on this adapter")
     );
     assert!(!fallback.bloom);
@@ -582,10 +616,26 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
         copy_src_depth: true,
         reason: "",
     };
-    let active = compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &frame);
+    let msaa_supported = msaa::MsaaCaps {
+        hdr_supported: true,
+        hdr_reason: "",
+        sdr_supported: true,
+        sdr_reason: "",
+    };
+    let active = compute_frame_rendering_telemetry(
+        "Vulkan",
+        supported,
+        msaa_supported,
+        2048,
+        320,
+        180,
+        &frame,
+    );
     assert_eq!(active.backend, "Vulkan");
     assert!(active.hdr_active);
     assert_eq!(active.hdr_fallback_reason, None);
+    assert_eq!(active.msaa_samples, 4);
+    assert_eq!(active.msaa_fallback_reason, None);
     assert!(active.bloom);
     assert!(active.contact_ao);
     assert!(active.ssgi);
@@ -605,15 +655,29 @@ fn frame_rendering_telemetry_reports_hdr_fallback_reason_and_disables_post_fx() 
 
     let mut cascaded = frame.clone();
     cascaded.sun.shadow_cascade = Some(crate::DirectionalShadowCascadeConfig::new(1.5));
-    let active_csm =
-        compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &cascaded);
+    let active_csm = compute_frame_rendering_telemetry(
+        "Vulkan",
+        supported,
+        msaa_supported,
+        2048,
+        320,
+        180,
+        &cascaded,
+    );
     assert_eq!(active_csm.sun_shadow_cascades, 2);
 
     // Disabling sun shadows disables sun shafts telemetry while keeping local fog active.
     let mut no_shadow = cascaded;
     no_shadow.sun.casts_shadow = false;
-    let active_no_shadow =
-        compute_frame_rendering_telemetry("Vulkan", supported, 2048, 320, 180, &no_shadow);
+    let active_no_shadow = compute_frame_rendering_telemetry(
+        "Vulkan",
+        supported,
+        msaa_supported,
+        2048,
+        320,
+        180,
+        &no_shadow,
+    );
     assert_eq!(active_no_shadow.local_fog_volumes, 1);
     assert_eq!(active_no_shadow.sun_shaft_steps, 0);
     assert_eq!(active_no_shadow.area_lights, 1);

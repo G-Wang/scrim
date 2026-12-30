@@ -21,10 +21,19 @@ does no work. If the **entire** first sweep leaves all state untouched, later
 sweeps would receive identical inputs. A friction visit conservatively keeps
 the loop running. There is no tolerance-based exit.
 
-One or two sweeps use temporary rows. Longer solves use a vector in contact
+One or two sweeps use the serial pass. Longer solves use a vector in contact
 order, skipping sensors. We only reuse capacity across substeps in a tick.
 All-sensor and empty lists bypass preparation. The linear-only plugin and
 position corrections are unchanged.
+
+**With distance constraints.** Keep the entire joint solve on the existing
+serial path. A moving pin can load a contact that was quiet on the first
+visit. The next contact pass must see that load. The moving-pin regression
+starts a unit mass at rest on the floor. The pin sets a downward speed of
+1 m/s after every floor visit. The accumulated support impulse after k passes
+is k−1 N·s. Lean checks both quantities. The Rust test reads the impulse
+trace and final velocity. A missing last pin update leaves this trace
+unchanged but the mass at rest.
 
 ## Checks and assumptions
 
@@ -40,7 +49,7 @@ arithmetic assumption is needed for these scheduling arguments.
 A source guard checks the [Rust schedule](../crates/scrim-physics/src/solver/contact_plan.rs)
 and rejects two deliberate mutations. The guard cannot establish that each
 visit uses the right fields. [Compiled tests](../crates/scrim-physics/src/solver/contact_plan/tests.rs)
-compare velocity and impulse bits with the frozen serial equations and
+compare velocity and impulse bits with the joint solver’s serial pass and
 exercise shared bodies, late friction, stale geometry and quiet rows.
 
 ```sh
@@ -51,46 +60,38 @@ cargo test --release --locked -p scrim-physics --lib stacked_contact_budget -- -
 cargo test --release --locked -p scrim-physics --test contact_plan contact_tick_cost -- --ignored --nocapture
 ```
 
-## Two different questions
+## Reading the benchmarks
 
-**Same sweeps, lower cost.** The first manual benchmark compares the old
-and prepared loops, checks exact state, and alternates order for 12 pairs.
-Modes 0 through 5 cover mixed, coupled, frictionless, zero effective mass,
-separating and sensor-only rows. Inspect `plan_bytes` and the small cases.
-For long solves the extra storage is one plan per solid contact plus spare capacity.
-Setup and memory traffic can outweigh reuse.
+**Cost at equal sweeps.** The first benchmark checks exact state, then
+alternates order for 12 pairs. Modes 0–5 cover mixed, coupled, frictionless,
+zero effective mass, separating and sensor-only rows. Check `plan_bytes`.
+Setup and one packet per solid contact plus spare capacity can erase a win.
 
-**Same budget, less residual motion.** The second benchmark compares six
-serial sweeps against several prepared counts. Each batch contains 256
-floor-first centered contacts in stacks of two, four or eight unit masses moving down at
-1 m/s. No bounce or lateral motion. Friction is active. These tests include
-plan allocation and release. Before timing, we check state bits against
-the serial solver for every stack height at each matching sweep count.
-Timings exclude resetting the fixture, detecting contacts, correcting positions, other systems and rendering.
+**Residual speed within a budget.** The second compares six serial sweeps
+with several prepared counts. It checks state bits at matching counts
+before timing. Each batch has 256 floor-first stacks of two, four or eight
+unit masses falling at 1 m/s with friction, no bounce or lateral motion.
+Times include plan allocation and release. They exclude fixture resets,
+contact detection, position correction, other systems and rendering.
 
-For two masses in this fixture, the floor first stops the lower one. The pair
-then shares its remaining speed equally. The simultaneous inelastic solution
-is zero. Lean's `twoMasses` proves the recurrence in scaled integer units.
-The Rust test checks both velocities and both accumulated normal impulses
-for all supported counts. Going from six to ten sweeps cuts the residual from 1/64 to
-1/1024 m/s. Taller stacks converge differently. Compare elapsed time in each
-pair before drawing a budget conclusion. Changing the number of sweeps is a
-separate gameplay and replay decision. No iteration counts change here.
+For two masses the floor stops the lower one, then the pair shares the
+remaining speed equally. The simultaneous inelastic solution is zero.
+Lean’s `twoMasses` proves this recurrence in scaled integers. Rust checks
+both velocities and normal impulses at all 32 counts. Going from six to ten
+sweeps cuts residual speed from 1/64 to 1/1024 m/s. Compare times within pairs.
+Taller stacks converge differently. Changing counts would affect replays.
 
-**Contact order matters.** The [whole-tick test](../crates/scrim-physics/tests/contact_plan.rs)
-uses two spheres and a support. Spawning a static support first puts that
-contact first. The analytic floor instead follows body pairs. The first
-sweep then stops only the lower mass. After k sweeps the upper speed is
-2^(1−k) m/s, twice the floor-first residual. Lean's `floorLast` proves this
-second recurrence. We test both orders through `Sim::step` at all 32 counts.
+**Order matters.** The [whole-tick test](../crates/scrim-physics/tests/contact_plan.rs)
+spawns a static support first or uses an analytic floor after body pairs.
+In the latter case only the lower mass stops on sweep one. Lean’s
+`floorLast` gives upper speed 2^(1−k) m/s after k sweeps, twice the
+floor-first residual. Rust tests both orders at all 32 counts.
 
-For a full simulation control, copy just the integration test into a clean
-base checkout. Run the last command above in both revisions in alternating
-order. Each row averages 32 whole ticks after four warmups on the same
-128-column input restored before each tick. Snapshot restoration and
-validation are outside the timer. Compare state hashes at equal sweep
-counts and the same support type. The two support types have different
-numbers of entities. These are controlled collisions without a renderer.
+Copy the integration test into a clean base checkout. Alternate the last
+command above between revisions. Each row averages 32 whole ticks after
+four warmups, restoring 128 columns before each tick. Restoration and
+validation are untimed. Compare hashes at equal counts and support types.
+The supports have different entity counts. No renderer runs.
 
 ## What can these tests miss?
 

@@ -47,6 +47,9 @@ mod light_filter_tests;
 mod mesh_cache;
 #[cfg(test)]
 mod mesh_cache_tests;
+mod msaa;
+#[cfg(test)]
+mod msaa_tests;
 mod passes;
 #[cfg(test)]
 mod pbr_material_tests;
@@ -134,6 +137,7 @@ pub struct Renderer {
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     refraction_shadow_bind_group: Option<wgpu::BindGroup>,
+    sky_pl: wgpu::PipelineLayout,
     main_pl: wgpu::PipelineLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_mask_pipeline: wgpu::RenderPipeline,
@@ -141,6 +145,7 @@ pub struct Renderer {
     opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     transparent_translucent_pipeline: Option<wgpu::RenderPipeline>,
+    msaa_sdr: Option<msaa::MsaaSdrPipelines>,
     uniform_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
     inst_buf_cap: usize,
@@ -176,6 +181,8 @@ pub struct Renderer {
     textures: texture::TextureCache,
     hdr_caps: post_fx::HdrCaps,
     hdr: Option<post_fx::HdrState>,
+    msaa_caps: msaa::MsaaCaps,
+    msaa: Option<msaa::MsaaState>,
     skin_bgl: Option<wgpu::BindGroupLayout>,
     skin: Option<skin::SkinState>,
     surface_shaders: surface_shader::SurfaceShaderCache,
@@ -192,6 +199,7 @@ pub(crate) struct PassCounts {
     pub(crate) instance_uploads: usize,
     pub(crate) skin_uploads: usize,
     pub(crate) highlight_passes: usize,
+    pub(crate) msaa_depth_resolves: usize,
     pub(crate) shadows: usize,
     pub(crate) shadow_draws: usize,
     pub(crate) main_draws: usize,
@@ -258,6 +266,24 @@ impl Renderer {
         (!self.hdr_caps.supported).then_some(self.hdr_caps.reason)
     }
 
+    /// Returns `true` when this device supports opt-in 4× hardware MSAA (`PostFxConfig::msaa_samples = 4`)
+    /// on the selected path (`hdr_pipeline == true` for linear `Rgba16Float`, `false` for SDR target).
+    #[inline]
+    pub fn msaa_4x_supported(&self, hdr_pipeline: bool) -> bool {
+        (!hdr_pipeline || self.hdr_caps.supported) && self.msaa_caps.supported(hdr_pipeline)
+    }
+
+    /// Returns the human-readable reason why 4× hardware MSAA is unavailable on the selected path,
+    /// or `None` when supported.
+    #[inline]
+    pub fn msaa_4x_fallback_reason(&self, hdr_pipeline: bool) -> Option<&'static str> {
+        if hdr_pipeline && !self.hdr_caps.supported {
+            Some(self.hdr_caps.reason)
+        } else {
+            self.msaa_caps.fallback_reason(hdr_pipeline)
+        }
+    }
+
     /// Computes active-path and fallback rendering telemetry for `frame` on this [`Renderer`],
     /// matching the live GPU pass and shader execution predicates 1:1.
     ///
@@ -272,6 +298,7 @@ impl Renderer {
         compute_frame_rendering_telemetry(
             &self.adapter_summary.backend,
             self.hdr_caps,
+            self.msaa_caps,
             self.device.limits().max_texture_dimension_2d,
             self.cfg.width,
             self.cfg.height,
@@ -341,11 +368,38 @@ impl Renderer {
     }
 
     /// Non-blockingly harvests any completed GPU pass timestamp reports from prior submissions
-    /// (`device.poll(PollType::Poll)`). On Metal an initial poll may submit a
-    /// deferred counter resolve. Continue polling to collect its mapped result.
+    /// (`device.poll(PollType::Poll)`) and drains all buffered reports in monotonic
+    /// `(frame_seq, view_index)` order.
+    ///
+    /// Completed samples harvested internally during [`Self::render`], [`Self::render_prepared`],
+    /// [`Self::render_to_view`], [`Self::render_to_view_prepared`], [`Self::render_to_view_paced`],
+    /// [`Self::render_to_view_prepared_paced`], and [`crate::MultiviewCapture::capture_frame`] are
+    /// retained in a bounded queue (up to 64 reports, evicting the oldest by
+    /// `(frame_seq, view_index)` on overflow) so callers correlating per-frame submissions never
+    /// lose reports to internal slot recycling, while [`Self::last_frame_timing`] continues
+    /// exposing the newest snapshot independently. Both queued reports and still-in-flight slots
+    /// remain drainable after calling [`Self::set_timing_enabled`]`(false)`. On Metal an initial
+    /// poll may submit a deferred counter resolve; continue polling to collect its mapped result.
     /// Never blocks or waits synchronously for the GPU.
     pub fn poll_gpu_timings(&mut self) -> Vec<GpuTimingReport> {
-        self.timing.poll_harvest(&self.device)
+        self.timing.drain_gpu_timings(&self.device)
+    }
+
+    /// Returns the cumulative number of completed GPU timing reports evicted (oldest by
+    /// `(frame_seq, view_index)`) from the bounded [`Self::poll_gpu_timings`] queue because the
+    /// caller did not drain it before the 64-report cap filled.
+    #[inline]
+    pub fn gpu_timing_dropped_count(&self) -> u64 {
+        self.timing.dropped_queue_reports
+    }
+
+    /// Returns the cumulative number of timed view submissions whose GPU pass timestamps were
+    /// skipped because all `4` in-flight GPU timestamp query slots
+    /// (`MAX_IN_FLIGHT_GPU_TIMING_SLOTS`) were still occupied at submission time (non-blocking
+    /// backpressure; rendered output is unaffected).
+    #[inline]
+    pub fn gpu_timing_skipped_count(&self) -> u64 {
+        self.timing.skipped_slot_exhaustions
     }
 
     /// Only the single-view offline clip exporter needs to drain each sample.
@@ -362,6 +416,9 @@ impl Renderer {
                 && gpu.status != GpuTimingStatus::Pending
         };
         if !self.gpu_timestamps_supported() || matches(&report.gpu) {
+            if self.gpu_timestamps_supported() {
+                let _ = self.poll_gpu_timings();
+            }
             return Ok(Some(report));
         }
         // Metal can require two polls, one for the draw and one for its resolve.
@@ -409,11 +466,11 @@ impl Renderer {
     ///
     /// Uses the exact same variant key selection as [`Self::render`] and
     /// [`Self::render_to_view`] across HDR/SDR target format, opaque/translucent/
-    /// transparent-background blend mode, static/skinned vertex layout, and Pass 0r
-    /// mirrored planar-reflection winding.
+    /// transparent-background blend mode, static/skinned vertex layout, Pass 0r
+    /// mirrored planar-reflection winding, and main-pass `sample_count` (`1×` vs `4×` MSAA).
     ///
     /// Build a single representative `Frame` containing dummy instances covering every
-    /// `(surface_shader, blend/opacity, skinned, planar_reflection)` combination your
+    /// `(surface_shader, blend/opacity, skinned, planar_reflection, sample_count)` combination your
     /// scene uses (within [`crate::MAX_FRAME_SURFACE_SHADERS`] per call; call repeatedly
     /// if warming more distinct shaders across passes) and pass it here before frame 0
     /// so subsequent live frames hit `0` module and pipeline misses. Up to
@@ -451,8 +508,9 @@ impl Renderer {
     /// screen-space refraction targets, horizontal planar reflections (`PlanarReflectionState`
     /// and optional roughness filter-mip blur pipeline), 2-split directional sun shadow CSM
     /// atlas, point-light cube shadow atlas, built-in skinned render pipelines, SDR
-    /// `transparent_background` translucent pipeline, SDR depth resize/upgrade, and
-    /// occluded-highlight pipelines/depth target.
+    /// `transparent_background` translucent pipeline, SDR depth resize/upgrade,
+    /// occluded-highlight pipelines/depth target, and 4× hardware MSAA pipelines and
+    /// color/depth/resolve targets.
     ///
     /// Uses the exact same pipeline keys, target dimensions, and bind-group refresh rules as
     /// [`Self::render`] and [`Self::render_to_view`] (evaluating 2-split CSM sizing for

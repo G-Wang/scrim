@@ -262,20 +262,18 @@ def expectedRust := r#"pub(super) fn sweep_contacts(
     rows: &mut Vec<ContactPlan>,
 ) {
     rows.clear();
+    // Reuse the joint solver's serial pass for short solves.
+    if iterations <= 2 {
+        for _ in 0..iterations {
+            solve_contact_pgs_f64(contacts, bodies, vel_f64);
+        }
+        return;
+    }
+
     // Mixed sensor and solid lists can be large. Skip the same no-op
     // rows in every sweep and keep only one packet per solid contact.
     let count = contacts.iter().filter(|c| !c.sensor).count();
     if count == 0 {
-        return;
-    }
-
-    // For one or two visits, keep the coefficient packet on the stack.
-    if iterations <= 2 {
-        for _ in 0..iterations {
-            for c in contacts.iter_mut().filter(|c| !c.sensor) {
-                ContactPlan::prepare(c, bodies).visit(c, bodies, vel_f64);
-            }
-        }
         return;
     }
 
@@ -307,6 +305,47 @@ def expectedRust := r#"pub(super) fn sweep_contacts(
 #[cfg(test)]
 mod tests;
 "#
+def dispatch := r#"        } else if prepared_constraints.is_empty() {
+            // 6-DOF rotational normal + anisotropic 2x2 Coulomb friction solve strictly in f64
+            // so linear velocity and angular velocity share identical f64 precision across all
+            // PGS iterations (avoiding sub-ULP f32 linear loss on fast light props).
+            let mut vel_f64: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.vel)).collect();
+            // With no intervening constraints an unchanged first contact
+            // sweep is a fixed point. A joint impulse could wake a quiet row.
+            contact_plan::sweep_contacts(
+                &mut bodies,
+                &mut contacts,
+                &mut vel_f64,
+                cfg.solver_iterations,
+                &mut contact_plan,
+            );
+            for (b, v) in bodies.iter_mut().zip(vel_f64) {
+                if b.kind == BodyKind::Dynamic {
+                    b.vel = f64_to_v3(v);
+                }
+            }
+        } else {
+            // Joint contact + constraint PGS solve strictly in f64.
+            let mut vel_f64: Vec<[f64; 3]> = bodies
+                .iter()
+                .map(|b| {
+                    if b.kind == BodyKind::Static {
+                        [0.0; 3]
+                    } else {
+                        v3_to_f64(b.vel)
+                    }
+                })
+                .collect();
+            for _ in 0..cfg.solver_iterations {
+                solve_contact_pgs_f64(&mut contacts, &mut bodies, &mut vel_f64);
+                for c in &mut prepared_constraints {
+"#
+def parent := include_str "../crates/scrim-physics/src/solver.rs"
+def guarded (s : String) := (s.splitOn dispatch).length == 2 &&
+  (s.splitOn "contact_plan::sweep_contacts(").length == 2
+#guard guarded parent
+#guard !(guarded (parent.replace "else if prepared_constraints.is_empty()" "else if true"))
+
 def rust := include_str "../crates/scrim-physics/src/solver/contact_plan.rs"
 def wired (s : String) := s.endsWith expectedRust &&
   (s.splitOn "fn sweep_contacts(").length == 2
@@ -314,6 +353,23 @@ def wired (s : String) := s.endsWith expectedRust &&
 #guard wired rust
 #guard !(wired (rust.replace "touched |= row.visit" "touched = row.visit"))
 #guard !(wired (rust.replace "zip(rows.iter_mut())" "zip(rows.iter_mut().rev())"))
+-- Why joint solves stay serial. A moving pin resets the downward speed
+-- of a unit mass to one after each floor visit. Initially the mass rests
+-- on the floor, so the first floor visit alone makes no change. The next
+-- visit must record another unit of support impulse.
+def pin : Nat → Nat × Nat
+  | 0 => (0,0)
+  | k+1 =>
+    let s := pin k
+    (1, s.2 + s.1)
+
+theorem movingPin (k : Nat) : pin (k+1) = (1,k) := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [pin, ih]
+
+#print axioms movingPin
 end ContactPlan
 
 namespace ContactPlan.Coverage

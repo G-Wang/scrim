@@ -91,6 +91,12 @@ a PR is merged.
   Erin Catto ("Iterative Dynamics with Temporal Coherence", *GDC*, 2005), implemented cleanly
   from published equations.
 
+- **Extended Position-Based Dynamics (XPBD) Compliance Formulation** (`crates/scrim-physics/src/constraints.rs`):
+  Time-step-independent compliance (`α = compliance / h²`) and Rayleigh damping (`γ = compliance · damping / h`)
+  velocity-level formulation published by Miles Macklin, Matthias Müller, and Nuttapong Chentanez
+  ("XPBD: Position-Based Simulation of Compliant Constrained Dynamics", *Motion in Games*, 2016),
+  implemented cleanly from published equations.
+
 - **Point-to-Triangle Voronoi Closest Point** (`crates/scrim-nav/src/mesh.rs`):
   Standard 3D computational geometry algorithm from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.5), implemented cleanly from published equations.

@@ -2,7 +2,9 @@
 //! resolution.
 //!
 //! Systems are registered in Rust with explicit data and structural access
-//! (`.reads::<T>()`, `.writes::<T>()`, `.emits::<T>()`, `.reads_opaque::<T>()`,
+//! (`.reads::<T>()`, `.writes::<T>()`, `.emits::<T>()`,
+//! `.reads_if_registered::<T>()`, `.writes_if_registered::<T>()`,
+//! `.emits_if_registered::<T>()`, `.reads_opaque::<T>()`,
 //! `.writes_opaque::<T>()`, `.spawns()`), while execution order is declared in
 //! TOML (`startup = [...]`, `[[tick]] name, after, before, substeps`).
 //!
@@ -40,6 +42,8 @@ pub struct SystemDecl {
     pub f: SystemFn,
     pub(crate) reads: Vec<(TypeId, String)>,
     pub(crate) writes: Vec<(TypeId, String)>,
+    pub(crate) optional_reads: Vec<(TypeId, String)>,
+    pub(crate) optional_writes: Vec<(TypeId, String)>,
     pub(crate) optional_emits: Vec<(TypeId, String)>,
     pub(crate) spawns: bool,
     pub(crate) auto_schedule: bool,
@@ -88,6 +92,46 @@ impl SystemDecl {
     /// Alias for [`Self::writes`] expressing that this system emits event type `T`.
     pub fn emits<T: Reflect>(&mut self) -> &mut Self {
         self.writes::<T>()
+    }
+
+    /// Declares conditional read access to reflected store `T` (component column,
+    /// resource, or event) whenever `T` is registered in the built [`World`].
+    ///
+    /// When `T` is not registered, this declaration has zero effect on store layout,
+    /// `describe()` output, conflict edges, snapshots, or `Sim::hash()`. When `T` is
+    /// registered as a component, resource, or event, it participates identically to
+    /// [`Self::reads`] in DAG conflict validation, `auto_schedule` edge insertion,
+    /// `describe()` (deduplicated if also declared via [`Self::reads`]), and runtime
+    /// [`Ctx::can_read`] / `Ctx` read checks. Fails loudly with `E-SCHEDULE` if `T` is
+    /// registered as a [`crate::Kind::Opaque`] store (use [`Self::reads_opaque`]
+    /// instead). This `Kind::Opaque` rejection is checked during schedule resolution for
+    /// live (enabled, scheduled) systems; disabled or unscheduled systems are skipped by
+    /// `resolve()`.
+    pub fn reads_if_registered<T: Reflect>(&mut self) -> &mut Self {
+        self.optional_reads
+            .push((TypeId::of::<T>(), snake_case(T::type_name())));
+        self
+    }
+
+    /// Declares conditional write access to reflected store `T` (component column,
+    /// resource, or event) whenever `T` is registered in the built [`World`].
+    ///
+    /// When `T` is not registered, this declaration has zero effect on store layout,
+    /// `describe()` output, conflict edges, snapshots, or `Sim::hash()`. When `T` is
+    /// registered as a component, resource, or event, it participates identically to
+    /// [`Self::writes`] in DAG conflict validation, `auto_schedule` edge insertion,
+    /// `describe()` (deduplicated if also declared via [`Self::writes`] or
+    /// [`Self::emits`]), and runtime [`Ctx::can_write`] / [`Ctx::can_read`] / `Ctx`
+    /// write checks (write access implies read access). Fails loudly with `E-SCHEDULE`
+    /// if `T` is registered as a [`crate::Kind::Opaque`] store (use
+    /// [`Self::writes_opaque`] instead). This `Kind::Opaque` rejection is checked during
+    /// schedule resolution for live (enabled, scheduled) systems; disabled or unscheduled
+    /// systems are skipped by `resolve()`. For optional event emission that must also
+    /// reject components and resources, prefer [`Self::emits_if_registered`].
+    pub fn writes_if_registered<T: Reflect>(&mut self) -> &mut Self {
+        self.optional_writes
+            .push((TypeId::of::<T>(), snake_case(T::type_name())));
+        self
     }
 
     /// Declares conditional event emit access to `T` whenever event store `T` is registered
@@ -214,6 +258,20 @@ fn resolve_access(d: &SystemDecl, world: &World) -> Result<Access, Error> {
             reads.push(idx);
         }
     }
+    for (tid, _label) in &d.optional_reads {
+        if let Some(idx) = world.index_of(*tid) {
+            let info = &world.info()[idx];
+            if info.kind == crate::world::Kind::Opaque {
+                return Err(Error::schedule(format!(
+                    "`{}` declares optional read of `{}`, which is registered as an opaque store; use `.reads_opaque()` instead",
+                    d.name, info.name
+                )));
+            }
+            if !reads.contains(&idx) {
+                reads.push(idx);
+            }
+        }
+    }
     let mut writes = Vec::new();
     for (tid, label) in &d.writes {
         let idx = world.index_of(*tid).ok_or_else(|| {
@@ -224,6 +282,20 @@ fn resolve_access(d: &SystemDecl, world: &World) -> Result<Access, Error> {
         })?;
         if !writes.contains(&idx) {
             writes.push(idx);
+        }
+    }
+    for (tid, _label) in &d.optional_writes {
+        if let Some(idx) = world.index_of(*tid) {
+            let info = &world.info()[idx];
+            if info.kind == crate::world::Kind::Opaque {
+                return Err(Error::schedule(format!(
+                    "`{}` declares optional write of `{}`, which is registered as an opaque store; use `.writes_opaque()` instead",
+                    d.name, info.name
+                )));
+            }
+            if !writes.contains(&idx) {
+                writes.push(idx);
+            }
         }
     }
     for (tid, _label) in &d.optional_emits {
@@ -301,13 +373,29 @@ pub fn resolve(
     // disabled, or replaced via `ov.replace`.
     let has_live_tick = entries.iter().any(|e| !disabled.contains(&e.name));
     if has_live_tick {
+        let is_registered_reflected = |tid: &TypeId| {
+            world
+                .index_of(*tid)
+                .is_some_and(|idx| world.info()[idx].kind != crate::world::Kind::Opaque)
+        };
         let is_registered_event = |tid: &TypeId| {
             world
                 .index_of(*tid)
                 .is_some_and(|idx| world.info()[idx].kind == crate::world::Kind::Event)
         };
+        let has_effective_read = |sys: &SystemDecl, tid: &TypeId| {
+            sys.reads.iter().any(|(rt, _)| rt == tid)
+                || sys
+                    .optional_reads
+                    .iter()
+                    .any(|(rt, _)| rt == tid && is_registered_reflected(rt))
+        };
         let has_effective_write = |sys: &SystemDecl, tid: &TypeId| {
             sys.writes.iter().any(|(wt, _)| wt == tid)
+                || sys
+                    .optional_writes
+                    .iter()
+                    .any(|(wt, _)| wt == tid && is_registered_reflected(wt))
                 || sys
                     .optional_emits
                     .iter()
@@ -327,18 +415,27 @@ pub fn resolve(
                     systems.iter().find(|d| d.name == e.name).is_some_and(|d| {
                         s.spawns
                             || d.spawns
-                            || s.reads.iter().any(|(t, _)| has_effective_write(d, t))
+                            || s.reads
+                                .iter()
+                                .chain(
+                                    s.optional_reads
+                                        .iter()
+                                        .filter(|(rt, _)| is_registered_reflected(rt)),
+                                )
+                                .any(|(t, _)| has_effective_write(d, t))
                             || s.writes
                                 .iter()
+                                .chain(
+                                    s.optional_writes
+                                        .iter()
+                                        .filter(|(wt, _)| is_registered_reflected(wt)),
+                                )
                                 .chain(
                                     s.optional_emits
                                         .iter()
                                         .filter(|(wt, _)| is_registered_event(wt)),
                                 )
-                                .any(|(t, _)| {
-                                    d.reads.iter().any(|(rt, _)| rt == t)
-                                        || has_effective_write(d, t)
-                                })
+                                .any(|(t, _)| has_effective_read(d, t) || has_effective_write(d, t))
                     })
                 })
                 .map(|e| e.name.clone())

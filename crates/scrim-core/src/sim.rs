@@ -294,6 +294,8 @@ impl App {
             f,
             reads: Vec::new(),
             writes: Vec::new(),
+            optional_reads: Vec::new(),
+            optional_writes: Vec::new(),
             optional_emits: Vec::new(),
             spawns: false,
             auto_schedule: false,
@@ -493,7 +495,28 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                 };
+                let mut reads = resolve_names(&s.reads);
+                for (tid, _) in &s.optional_reads {
+                    if let Some(idx) = world.index_of(*tid)
+                        && world.info()[idx].kind != Kind::Opaque
+                    {
+                        let name = &world.info()[idx].name;
+                        if !reads.iter().any(|existing| existing == name) {
+                            reads.push(name.clone());
+                        }
+                    }
+                }
                 let mut writes = resolve_names(&s.writes);
+                for (tid, _) in &s.optional_writes {
+                    if let Some(idx) = world.index_of(*tid)
+                        && world.info()[idx].kind != Kind::Opaque
+                    {
+                        let name = &world.info()[idx].name;
+                        if !writes.iter().any(|existing| existing == name) {
+                            writes.push(name.clone());
+                        }
+                    }
+                }
                 for (tid, _) in &s.optional_emits {
                     if let Some(idx) = world.index_of(*tid)
                         && world.info()[idx].kind == Kind::Event
@@ -507,7 +530,7 @@ impl App {
                 json!({
                     "name": s.name,
                     "doc": s.doc,
-                    "reads": resolve_names(&s.reads),
+                    "reads": reads,
                     "writes": writes,
                     "spawns": s.spawns,
                     "auto_schedule": s.auto_schedule,

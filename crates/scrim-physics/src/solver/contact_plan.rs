@@ -183,20 +183,18 @@ pub(super) fn sweep_contacts(
     rows: &mut Vec<ContactPlan>,
 ) {
     rows.clear();
+    // Reuse the joint solver's serial pass for short solves.
+    if iterations <= 2 {
+        for _ in 0..iterations {
+            solve_contact_pgs_f64(contacts, bodies, vel_f64);
+        }
+        return;
+    }
+
     // Mixed sensor and solid lists can be large. Skip the same no-op
     // rows in every sweep and keep only one packet per solid contact.
     let count = contacts.iter().filter(|c| !c.sensor).count();
     if count == 0 {
-        return;
-    }
-
-    // For one or two visits, keep the coefficient packet on the stack.
-    if iterations <= 2 {
-        for _ in 0..iterations {
-            for c in contacts.iter_mut().filter(|c| !c.sensor) {
-                ContactPlan::prepare(c, bodies).visit(c, bodies, vel_f64);
-            }
-        }
         return;
     }
 

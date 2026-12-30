@@ -965,8 +965,21 @@ fn refraction_coexists_with_planar_reflection_probe_bake_multiview_resize_and_ti
         copy_src_depth: false,
         reason: "",
     };
-    let cap_tele =
-        compute_frame_rendering_telemetry("Vulkan", no_depth_copy, 2048, 160, 90, &frame);
+    let msaa_supported = msaa::MsaaCaps {
+        hdr_supported: true,
+        hdr_reason: "",
+        sdr_supported: true,
+        sdr_reason: "",
+    };
+    let cap_tele = compute_frame_rendering_telemetry(
+        "Vulkan",
+        no_depth_copy,
+        msaa_supported,
+        2048,
+        160,
+        90,
+        &frame,
+    );
     assert!(!cap_tele.refraction_active);
     assert!(cap_tele.refraction_fallback_reason.is_some());
 

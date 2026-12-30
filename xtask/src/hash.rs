@@ -629,6 +629,14 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::physics_substep_contact_event_hash".to_string(),
         case_m8_physics_substep_contact_event_hash(),
     );
+    cases.insert(
+        "m8::render_ir_msaa_4x_hash".to_string(),
+        case_m8_render_ir_msaa_4x_hash(),
+    );
+    cases.insert(
+        "m8::physics_distance_constraint_hash".to_string(),
+        case_m8_physics_distance_constraint_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -9639,6 +9647,619 @@ fn case_m8_physics_substep_contact_event_hash() -> u64 {
     h.finish()
 }
 
+/// 48th golden gate (Issue #156): opt-in stateless 4× hardware MSAA Render IR hash gating,
+/// verifying `msaa_samples == 1` preserves default wire omission and `ir_hash`,
+/// `msaa_samples == 4` validates cleanly across HDR/SDR and perturbs `ir_hash` deterministically,
+/// and invalid sample counts fail loudly with `E-RENDER`.
+fn case_m8_render_ir_msaa_4x_hash() -> u64 {
+    use scrim_render::{Frame, Instance, Material, Primitive};
+
+    let mut h = Fnv1a64::new();
+
+    let mut frame = Frame::default();
+    frame.post_fx.hdr_pipeline = true;
+    frame.instances.push(Instance::new(
+        1,
+        "lead_bar",
+        Primitive::cube(0.01, 1.0, 0.01),
+        Vec3::new(0.0, 0.5, 0.0),
+        Material::matte(0.2, 0.25, 0.3, 0.5),
+    ));
+    frame.validate().expect("1x frame validates");
+    let ir_hash_1x = frame.ir_hash().expect("1x ir_hash");
+    let json_1x = serde_json::to_string(&frame).expect("serialize 1x frame");
+    assert!(
+        !json_1x.contains("msaa_samples"),
+        "default msaa_samples=1 must be omitted from canonical JSON"
+    );
+
+    let mut frame_4x = frame.clone();
+    frame_4x.post_fx.msaa_samples = 4;
+    frame_4x.validate().expect("4x HDR frame validates");
+    let ir_hash_4x = frame_4x.ir_hash().expect("4x HDR ir_hash");
+    assert_ne!(ir_hash_1x, ir_hash_4x);
+    let rt_4x: Frame =
+        serde_json::from_str(&serde_json::to_string(&frame_4x).expect("serialize 4x"))
+            .expect("deserialize 4x");
+    assert_eq!(rt_4x.ir_hash().expect("round-trip 4x ir_hash"), ir_hash_4x);
+
+    let mut sdr_4x = frame_4x.clone();
+    sdr_4x.post_fx.hdr_pipeline = false;
+    sdr_4x.validate().expect("4x SDR frame validates");
+    let ir_hash_sdr_4x = sdr_4x.ir_hash().expect("4x SDR ir_hash");
+    assert_ne!(ir_hash_sdr_4x, ir_hash_4x);
+
+    let mut bad = frame.clone();
+    bad.post_fx.msaa_samples = 2;
+    let err = bad.validate().expect_err("msaa_samples=2 must fail");
+    assert_eq!(err.code, "E-RENDER");
+
+    h.write_str(&ir_hash_1x);
+    h.write_str(&ir_hash_4x);
+    h.write_str(&ir_hash_sdr_4x);
+    h.write_str(err.code);
+    h.finish()
+}
+
+/// 49th golden gate (Issue #240 PR 2): opt-in deterministic `DistanceConstraint` /
+/// `CONSTRAINTS_PLUGIN` solver coverage across moving `Kinematic` payout with off-center
+/// `anchor_local` + `floor_y` joint contact/constraint PGS, mid-payout `snapshot()`/`restore()`,
+/// hash-invisible `ConstraintTrace`, compliant + rigid `last_tension` (N), `FixedLength`
+/// dynamic-dynamic rod, 3-DOF pin (`length = 0.0`), detaching (`enabled = false`) with
+/// bit-exact free-step parity, and off-diagonal ill-conditioned 3-DOF pin fallback.
+fn case_m8_physics_distance_constraint_hash() -> u64 {
+    use scrim_core::Sim;
+    use scrim_physics::{
+        ANGULAR_PLUGIN, AngularBody, BodyKind, CONSTRAINTS_PLUGIN, Collider, DistanceConstraint,
+        PhysicsConfig, PhysicsTelemetry, RigidBody, attach_constraint_trace, constraint_trace,
+    };
+
+    reflect! {
+        struct PayoutTag {
+            pub active: bool = true,
+        }
+    }
+
+    fn ramp_payout(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let base = 0.78 + (ctx.tick() as f32) * 0.02;
+        let tags = ctx.read::<PayoutTag>()?;
+        let mut cons = ctx.write::<DistanceConstraint>()?;
+        for (e, _) in tags.iter() {
+            if let Some(mut con) = cons.get_mut(e) {
+                con.length_start = base;
+                con.length_end = base + 0.02;
+            }
+        }
+        Ok(())
+    }
+
+    let mut h = Fnv1a64::new();
+
+    // 1. Moving Kinematic socket paying out rigid + compliant MaxLength tethers with off-center
+    //    anchor_local while dynamic spheres contact floor_y = 0.0 (joint contact + constraint PGS),
+    //    plus mid-payout snapshot/restore parity and hash-invisible ConstraintTrace.
+    {
+        let build_payout_sim = || {
+            let mut app = App::new();
+            app.tick_hz = 60;
+            app.plugin(&ANGULAR_PLUGIN)
+                .plugin(&CONSTRAINTS_PLUGIN)
+                .component::<PayoutTag>();
+            app.system("gate::payout", ramp_payout)
+                .reads::<PayoutTag>()
+                .writes::<DistanceConstraint>();
+            app.schedule(
+                r#"
+                [[tick]]
+                name = "gate::payout"
+                before = ["physics::step"]
+                "#,
+            )
+            .expect("schedule");
+
+            let mut sim = app.build(&Config::default()).expect("build payout");
+            *sim.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+                floor_y: Some(0.0),
+                substeps: 4,
+                ..PhysicsConfig::default()
+            };
+
+            let spawn_lane = |s: &mut Sim, z: f32, compliance: f32, damping: f32| {
+                let socket = s.world.spawn();
+                s.world.insert(
+                    socket,
+                    Transform::from_translation(Vec3::new(0.45, 0.85, z)),
+                );
+                s.world.insert(socket, Collider::sphere(0.05));
+                s.world.insert(
+                    socket,
+                    RigidBody::kinematic().with_velocity(Vec3::new(1.5, 0.0, 0.0)),
+                );
+                assert_eq!(
+                    s.world
+                        .try_column::<RigidBody>()
+                        .expect("rb col")
+                        .get(socket)
+                        .expect("socket rb")
+                        .kind,
+                    BodyKind::Kinematic
+                );
+
+                let ball = s.world.spawn();
+                s.world
+                    .insert(ball, Transform::from_translation(Vec3::new(0.0, 0.115, z)));
+                s.world.insert(ball, Collider::sphere(0.12));
+                s.world.insert(ball, AngularBody::solid_sphere(1.0, 0.12));
+                s.world.insert(
+                    ball,
+                    RigidBody::dynamic(1.0)
+                        .with_friction(0.5)
+                        .with_damping(0.05),
+                );
+                s.world.insert(ball, PayoutTag { active: true });
+                s.world.insert(
+                    ball,
+                    DistanceConstraint::new_max_length(0.78)
+                        .with_target_entity(socket)
+                        .with_anchor_local(Vec3::new(-0.08, 0.08, 0.0))
+                        .with_compliance(compliance)
+                        .with_damping(damping),
+                );
+                ball
+            };
+
+            let rigid_ball = spawn_lane(&mut sim, 0.0, 0.0, 0.0);
+            let soft_ball = spawn_lane(&mut sim, 2.0, 0.02, 1.5);
+            (sim, rigid_ball, soft_ball)
+        };
+
+        let (mut sim, rigid_ball, soft_ball) = build_payout_sim();
+        let mut saw_floor_contact = false;
+        let mut snap_mid = None;
+        for step in 0..6 {
+            sim.step().expect("payout step");
+            if sim
+                .world
+                .try_resource::<PhysicsTelemetry>()
+                .expect("tel")
+                .contact_count
+                > 0
+            {
+                saw_floor_contact = true;
+            }
+            if step == 2 {
+                snap_mid = Some(sim.snapshot());
+            }
+        }
+        assert!(saw_floor_contact, "expected joint floor contact");
+        let h_untraced = sim.hash().expect("untraced hash");
+        let rigid_tension = sim
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(rigid_ball)
+            .expect("rigid con")
+            .last_tension;
+        let soft_tension = sim
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(soft_ball)
+            .expect("soft con")
+            .last_tension;
+        assert!(rigid_tension > 0.0 && rigid_tension.is_finite());
+        assert!(soft_tension > 0.0 && soft_tension.is_finite());
+
+        // Mid-payout snapshot/restore parity.
+        sim.restore(snap_mid.as_ref().expect("mid snapshot"))
+            .expect("restore mid");
+        for _ in 0..3 {
+            sim.step().expect("restored step");
+        }
+        assert_eq!(sim.hash().expect("restored hash"), h_untraced);
+
+        // Hash-invisible ConstraintTrace parity and restore clear.
+        let (mut traced, _, _) = build_payout_sim();
+        attach_constraint_trace(&mut traced);
+        let mut snap_traced_mid = None;
+        for step in 0..6 {
+            traced.step().expect("traced step");
+            if step == 2 {
+                snap_traced_mid = Some(traced.snapshot());
+            }
+        }
+        assert_eq!(traced.hash().expect("traced hash"), h_untraced);
+        let samples: Vec<_> = constraint_trace(&traced)
+            .expect("trace attached")
+            .samples()
+            .iter()
+            .copied()
+            .collect();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().any(|s| s.active && s.tension > 0.0));
+        assert!(samples.iter().any(|s| !s.is_pin));
+
+        traced
+            .restore(snap_traced_mid.as_ref().expect("traced mid snap"))
+            .expect("restore traced");
+        assert!(
+            constraint_trace(&traced)
+                .expect("trace still attached")
+                .samples()
+                .is_empty()
+        );
+
+        h.write_str(&h_untraced);
+        h.write_f32(rigid_tension);
+        h.write_f32(soft_tension);
+        for s in &samples {
+            s.hash_into(&mut h);
+        }
+    }
+
+    // 2. FixedLength dynamic-dynamic rod with off-center anchors.
+    {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.plugin(&ANGULAR_PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build rod");
+        *sim.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+            gravity: Vec3::ZERO,
+            floor_y: None,
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-0.5, 0.0, 0.0)));
+        sim.world.insert(a, Collider::sphere(0.1));
+        sim.world.insert(a, AngularBody::solid_sphere(1.0, 0.1));
+        sim.world.insert(
+            a,
+            RigidBody::dynamic(1.0)
+                .with_velocity(Vec3::new(2.0, 1.0, 0.0))
+                .with_damping(0.0),
+        );
+
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(0.5, 0.0, 0.0)));
+        sim.world.insert(b, Collider::sphere(0.1));
+        sim.world.insert(b, AngularBody::solid_sphere(2.0, 0.1));
+        sim.world.insert(
+            b,
+            RigidBody::dynamic(2.0)
+                .with_velocity(Vec3::new(-1.0, 0.0, 0.5))
+                .with_damping(0.0),
+        );
+
+        sim.world.insert(
+            a,
+            DistanceConstraint::new_fixed_length(1.0)
+                .with_target_entity(b)
+                .with_anchor_local(Vec3::new(0.0, 0.05, 0.0))
+                .with_target_anchor_local(Vec3::new(0.0, -0.05, 0.0)),
+        );
+
+        attach_constraint_trace(&mut sim);
+        for _ in 0..8 {
+            sim.step().expect("rod step");
+        }
+        let tension = sim
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(a)
+            .expect("rod con")
+            .last_tension;
+        assert!(tension > 0.0 && tension.is_finite());
+        let samples: Vec<_> = constraint_trace(&sim)
+            .expect("trace")
+            .samples()
+            .iter()
+            .copied()
+            .collect();
+        assert!(samples.iter().any(|s| s.active && !s.is_pin));
+
+        h.write_str(&sim.hash().expect("rod hash"));
+        h.write_f32(tension);
+        for s in &samples {
+            s.hash_into(&mut h);
+        }
+    }
+
+    // 3. 3-DOF ball-socket pin (target_length == 0.0) solved via Cholesky.
+    {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.plugin(&ANGULAR_PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build pin");
+        *sim.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+            floor_y: None,
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+
+        let anchor = sim.world.spawn();
+        sim.world.insert(
+            anchor,
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        );
+        sim.world.insert(anchor, Collider::sphere(0.05));
+        sim.world.insert(anchor, RigidBody::static_body());
+
+        let arm = sim.world.spawn();
+        sim.world
+            .insert(arm, Transform::from_translation(Vec3::new(0.3, 1.0, 0.0)));
+        sim.world.insert(arm, Collider::cuboid(0.3, 0.06, 0.06));
+        sim.world
+            .insert(arm, AngularBody::solid_box(1.5, Vec3::new(0.3, 0.06, 0.06)));
+        sim.world
+            .insert(arm, RigidBody::dynamic(1.5).with_damping(0.0));
+        sim.world.insert(
+            arm,
+            DistanceConstraint::pin_to_entity(anchor, Vec3::new(-0.3, 0.0, 0.0), Vec3::ZERO),
+        );
+
+        attach_constraint_trace(&mut sim);
+        for _ in 0..10 {
+            sim.step().expect("pin step");
+        }
+        let tension = sim
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(arm)
+            .expect("pin con")
+            .last_tension;
+        assert!(tension > 0.0 && tension.is_finite());
+        let samples: Vec<_> = constraint_trace(&sim)
+            .expect("trace")
+            .samples()
+            .iter()
+            .copied()
+            .collect();
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.is_pin && s.active && s.tension > 0.0 && !s.used_fallback)
+        );
+
+        h.write_str(&sim.hash().expect("pin hash"));
+        h.write_f32(tension);
+        for s in &samples {
+            s.hash_into(&mut h);
+        }
+    }
+
+    // 4. Detaching (`enabled = false`) clears last_tension and preserves bit-exact free-step parity.
+    {
+        let mut detached_app = App::new();
+        detached_app.tick_hz = 60;
+        detached_app
+            .plugin(&ANGULAR_PLUGIN)
+            .plugin(&CONSTRAINTS_PLUGIN);
+        let mut detached = detached_app
+            .build(&Config::default())
+            .expect("build detached");
+        *detached
+            .world
+            .try_resource_mut::<PhysicsConfig>()
+            .expect("cfg") = PhysicsConfig {
+            floor_y: None,
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+
+        let body_d = detached.world.spawn();
+        detached.world.insert(body_d, Transform::default());
+        detached.world.insert(body_d, Collider::sphere(0.1));
+        detached
+            .world
+            .insert(body_d, AngularBody::solid_sphere(1.0, 0.1));
+        detached
+            .world
+            .insert(body_d, RigidBody::dynamic(1.0).with_damping(0.0));
+        detached.world.insert(
+            body_d,
+            DistanceConstraint::new_max_length(1.0).with_target_point(Vec3::new(0.0, 1.0, 0.0)),
+        );
+
+        detached.step().expect("taut tick");
+        let taut_tension = detached
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(body_d)
+            .expect("con")
+            .last_tension;
+        assert!(taut_tension > 0.0 && taut_tension.is_finite());
+
+        let tf0 = detached
+            .world
+            .try_column::<Transform>()
+            .expect("tf")
+            .get(body_d)
+            .expect("tf d")
+            .clone();
+        let rb0 = detached
+            .world
+            .try_column::<RigidBody>()
+            .expect("rb")
+            .get(body_d)
+            .expect("rb d")
+            .clone();
+        let ang0 = detached
+            .world
+            .try_column::<AngularBody>()
+            .expect("ang")
+            .get(body_d)
+            .expect("ang d")
+            .clone();
+
+        detached
+            .world
+            .try_column_mut::<DistanceConstraint>()
+            .expect("con mut")
+            .get_mut(body_d)
+            .expect("con")
+            .enabled = false;
+
+        let mut free_app = App::new();
+        free_app.tick_hz = 60;
+        free_app.plugin(&ANGULAR_PLUGIN);
+        let mut free = free_app.build(&Config::default()).expect("build free");
+        *free.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+            floor_y: None,
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+        let body_f = free.world.spawn();
+        free.world.insert(body_f, tf0);
+        free.world.insert(body_f, Collider::sphere(0.1));
+        free.world.insert(body_f, ang0);
+        free.world.insert(body_f, rb0);
+
+        for _ in 0..5 {
+            detached.step().expect("detached step");
+            free.step().expect("free step");
+        }
+
+        let detached_tension = detached
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(body_d)
+            .expect("con")
+            .last_tension;
+        assert_eq!(detached_tension.to_bits(), 0.0_f32.to_bits());
+
+        let tf_d = detached
+            .world
+            .try_column::<Transform>()
+            .expect("tf")
+            .get(body_d)
+            .expect("tf d")
+            .clone();
+        let tf_f = free
+            .world
+            .try_column::<Transform>()
+            .expect("tf")
+            .get(body_f)
+            .expect("tf f")
+            .clone();
+        let rb_d = detached
+            .world
+            .try_column::<RigidBody>()
+            .expect("rb")
+            .get(body_d)
+            .expect("rb d")
+            .clone();
+        let rb_f = free
+            .world
+            .try_column::<RigidBody>()
+            .expect("rb")
+            .get(body_f)
+            .expect("rb f")
+            .clone();
+        let ang_d = detached
+            .world
+            .try_column::<AngularBody>()
+            .expect("ang")
+            .get(body_d)
+            .expect("ang d")
+            .clone();
+        let ang_f = free
+            .world
+            .try_column::<AngularBody>()
+            .expect("ang")
+            .get(body_f)
+            .expect("ang f")
+            .clone();
+
+        for (a, b) in [
+            (tf_d.translation.x, tf_f.translation.x),
+            (tf_d.translation.y, tf_f.translation.y),
+            (tf_d.translation.z, tf_f.translation.z),
+            (tf_d.rotation.x, tf_f.rotation.x),
+            (tf_d.rotation.y, tf_f.rotation.y),
+            (tf_d.rotation.z, tf_f.rotation.z),
+            (tf_d.rotation.w, tf_f.rotation.w),
+            (rb_d.velocity.x, rb_f.velocity.x),
+            (rb_d.velocity.y, rb_f.velocity.y),
+            (rb_d.velocity.z, rb_f.velocity.z),
+            (ang_d.angular_velocity.x, ang_f.angular_velocity.x),
+            (ang_d.angular_velocity.y, ang_f.angular_velocity.y),
+            (ang_d.angular_velocity.z, ang_f.angular_velocity.z),
+        ] {
+            assert_eq!(a.to_bits(), b.to_bits(), "detached must match free step");
+        }
+
+        h.write_str(&detached.hash().expect("detached hash"));
+        h.write_str(&free.hash().expect("free hash"));
+        h.write_f32(taut_tension);
+        h.write_f32(detached_tension);
+    }
+
+    // 5. Off-diagonal ill-conditioned 3-DOF pin fallback (Schur-complement cancellation guard).
+    {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.plugin(&ANGULAR_PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build ill pin");
+        *sim.world.try_resource_mut::<PhysicsConfig>().expect("cfg") = PhysicsConfig {
+            floor_y: None,
+            substeps: 4,
+            ..PhysicsConfig::default()
+        };
+
+        let anchor = Vec3::new(10_000.0, 1.0, 0.0);
+        let body = sim.world.spawn();
+        sim.world.insert(body, Transform::default());
+        sim.world.insert(body, Collider::sphere(0.1));
+        sim.world
+            .insert(body, AngularBody::new(Vec3::splat(1.0e-9)));
+        sim.world
+            .insert(body, RigidBody::dynamic(50_000.0).with_damping(0.0));
+        sim.world
+            .insert(body, DistanceConstraint::pin_to_point(anchor, anchor));
+
+        attach_constraint_trace(&mut sim);
+        for _ in 0..4 {
+            sim.step().expect("ill pin step");
+        }
+        let tension = sim
+            .world
+            .try_column::<DistanceConstraint>()
+            .expect("col")
+            .get(body)
+            .expect("ill pin con")
+            .last_tension;
+        assert!(tension > 0.0 && tension.is_finite());
+        let samples: Vec<_> = constraint_trace(&sim)
+            .expect("trace")
+            .samples()
+            .iter()
+            .copied()
+            .collect();
+        assert!(!samples.is_empty());
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.is_pin && s.active && s.used_fallback && s.tension > 0.0)
+        );
+
+        h.write_str(&sim.hash().expect("ill pin hash"));
+        h.write_f32(tension);
+        for s in &samples {
+            s.hash_into(&mut h);
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -10022,7 +10643,15 @@ mod tests {
             report.cases.get("m8::physics_substep_contact_event_hash"),
             Some(&0x9627_db7d_3bb1_e702)
         );
-        assert_eq!(report.aggregate_hash, 0xa701_8ed4_dbca_0d98);
+        assert_eq!(
+            report.cases.get("m8::render_ir_msaa_4x_hash"),
+            Some(&0x0bca_af0e_6669_4b6c)
+        );
+        assert_eq!(
+            report.cases.get("m8::physics_distance_constraint_hash"),
+            Some(&0x3510_3714_fcf4_b85f)
+        );
+        assert_eq!(report.aggregate_hash, 0x8d91_a1a6_b009_45ce);
     }
 
     #[test]
