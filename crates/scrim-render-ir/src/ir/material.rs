@@ -67,7 +67,7 @@ pub struct Material {
     /// Key into [`Frame::textures`](super::Frame::textures) (`Srgb`). Samples multiply linear base color and alpha.
     #[serde(default)]
     pub base_color_texture: Option<u64>,
-    /// Repeating, bilinearly sampled UVs are scaled before translation (shared across all maps).
+    /// Repeating, bilinearly (or isotropically trilinearly with [`TextureData::with_mips`](super::TextureData::with_mips)`(true)`) sampled UVs are scaled before translation (shared across all maps).
     #[serde(default = "default_uv_scale")]
     pub uv_scale: [f32; 2],
     #[serde(default)]

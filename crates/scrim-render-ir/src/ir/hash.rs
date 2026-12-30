@@ -595,6 +595,16 @@ impl Frame {
             h.write_str("scrim-render-ir-msaa-v1");
             h.write_u32(self.post_fx.msaa_samples);
         }
+
+        // Gated Issue #256 opt-in texture mipmap block (preserves all 51 prior golden digests when unused).
+        if self.textures.values().any(|t| t.generate_mips()) {
+            h.write_str("scrim-render-ir-texture-mips-v1");
+            h.write_u64(self.textures.len() as u64);
+            for (&key, t) in &self.textures {
+                h.write_u64(key);
+                h.write_bool(t.generate_mips());
+            }
+        }
         format!("{:016x}", h.finish())
     }
 }

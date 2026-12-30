@@ -20,7 +20,8 @@ pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum registered images, including those unused by this view.
 pub const MAX_TEXTURES: usize = 256;
-/// Logical byte cap across all registered keys, even shared or unused images.
+/// Logical resident byte cap across all registered keys (using `resident_byte_size()`,
+/// including generated mip levels), even shared or unused images.
 pub const MAX_REGISTERED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute limit on a texture scale, offset or sampled source UV. This leaves
 /// headroom for interpolation, affine transforms and the sampler's derivatives.
@@ -28,7 +29,8 @@ pub const MAX_UV_MAGNITUDE: f32 = 1_048_576.;
 /// Maximum distinct texture keys referenced across `sun.light_filter`, `surface_field`,
 /// and all six `Material` texture slots in one frame.
 pub const MAX_FRAME_TEXTURES: usize = 128;
-/// Maximum total bytes of distinct images used by one frame.
+/// Maximum total resident bytes (`resident_byte_size()`, including generated mip levels)
+/// of distinct images used by one frame.
 pub const MAX_FRAME_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of largest referenced textures returned by [`TextureBudget::largest_referenced`].
 pub const MAX_TEXTURE_BUDGET_LARGEST_KEYS: usize = 16;
@@ -57,7 +59,9 @@ pub struct TextureBudgetEntry {
     pub height: u32,
     /// Color-space interpretation (`srgb` or `linear`).
     pub color_space: TextureColorSpace,
-    /// Budgeted byte footprint for this texture (`TextureData::byte_size() as u64`).
+    /// Budgeted byte footprint for this texture (`TextureData::resident_byte_size() as u64`,
+    /// which equals `byte_size()` when `generate_mips` is `false` and includes all mip levels
+    /// when `true`).
     pub bytes: u64,
 }
 
@@ -189,13 +193,24 @@ impl TextureBudget {
 /// `Frame::validate_and_collect()`, and `bounded_textures` deserialization.
 #[inline]
 pub(crate) fn budget_byte_size(tex: &TextureData) -> usize {
-    tex.byte_size()
+    tex.resident_byte_size()
 }
 
 /// Immutable pixels, left-to-right and top-to-bottom, UV (0,0) at the top left.
 /// The game is responsible for decoding. Color maps use [`TextureColorSpace::Srgb`]
 /// (sRGB RGB + straight linear alpha) and data maps use [`TextureColorSpace::Linear`].
 /// Cloning shares storage. Neither validation nor hashing a frame scans the pixels.
+///
+/// By default (`generate_mips == false`), textures upload mip 0 only. Call
+/// [`Self::with_mips`]`(true)` to opt in to deterministic CPU mipmap generation
+/// (full chain down to `1×1` via an exact NPOT polyphase separable box filter)
+/// and isotropic (`1×`) trilinear filtering when minified on implicit-derivative
+/// material slots (`base_color`, `normal`, `metallic_roughness`, `emissive`, plus
+/// cutout shadow / occluded-highlight `base_color`); explicit-LOD `0.0` slots
+/// (`micro_detail`, `lightmap`, `sun.light_filter`, `surface_field`) remain mip-0-only
+/// (though enabling `with_mips(true)` on them or on unreferenced textures still budgets
+/// full `resident_byte_size()` and uploads the full chain when referenced). Alpha-coverage
+/// preservation for `alpha_cutoff` cutouts and Toksvig/renormalized normal mips are not performed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureData {
     width: u32,
@@ -204,6 +219,7 @@ pub struct TextureData {
     rgba: std::sync::Arc<[u8]>,
     content_hash: [u64; 2],
     has_alpha: bool,
+    generate_mips: bool,
 }
 
 impl TextureData {
@@ -248,6 +264,7 @@ impl TextureData {
             rgba,
             has_alpha,
             content_hash: [a.finish(), b.finish()],
+            generate_mips: false,
         })
     }
 
@@ -269,6 +286,26 @@ impl TextureData {
         Ok(())
     }
 
+    /// Enables or disables deterministic CPU mipmap generation for this texture (default `false`).
+    ///
+    /// When enabled, the renderer allocates a full mip chain down to `1×1` (`mip_level_count()`
+    /// levels) via an exact NPOT polyphase separable box filter (premultiplied linear light for
+    /// `Srgb`; per-channel independent for `Linear`), budgets the full [`Self::resident_byte_size`]
+    /// against [`MAX_REGISTERED_TEXTURE_BYTES`] and [`MAX_FRAME_TEXTURE_BYTES`], and applies
+    /// isotropic (`1×`) trilinear filtering on implicit-derivative material slots (`base_color`,
+    /// `normal`, `metallic_roughness`, `emissive`, plus cutout shadow / occluded-highlight
+    /// `base_color`). Explicit-LOD `0.0` slots (`micro_detail`, `lightmap`, `sun.light_filter`,
+    /// `surface_field`) remain mip-0-only (enabling `with_mips(true)` on them or on unreferenced
+    /// textures still charges full `resident_byte_size()` and uploads the full chain when
+    /// referenced), and alpha-coverage preservation for `alpha_cutoff` cutouts and
+    /// Toksvig/renormalized normal mips are not performed.
+    #[inline]
+    #[must_use]
+    pub fn with_mips(mut self, enabled: bool) -> Self {
+        self.generate_mips = enabled;
+        self
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -281,13 +318,45 @@ impl TextureData {
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
     }
+    /// Mip-0 RGBA8 byte size (`width * height * 4`).
     pub fn byte_size(&self) -> usize {
         self.rgba.len()
+    }
+    /// Whether this texture opts in to full mipmap generation (`false` by default).
+    #[inline]
+    pub fn generate_mips(&self) -> bool {
+        self.generate_mips
+    }
+    /// Number of mip levels allocated for this texture (`1` when `generate_mips` is `false`,
+    /// otherwise `floor(log2(max(width, height))) + 1`).
+    #[inline]
+    pub fn mip_level_count(&self) -> u32 {
+        if !self.generate_mips {
+            return 1;
+        }
+        u32::BITS - self.width.max(self.height).leading_zeros()
+    }
+    /// Total GPU-resident RGBA8 byte footprint across all mip levels (`byte_size()` when
+    /// `generate_mips` is `false`, or the exact sum of `w_l * h_l * 4` down to `1×1` when `true`).
+    pub fn resident_byte_size(&self) -> usize {
+        if !self.generate_mips {
+            return self.byte_size();
+        }
+        let mut w = self.width as usize;
+        let mut h = self.height as usize;
+        let mut total = 0usize;
+        for _ in 0..self.mip_level_count() {
+            total += w * h * 4;
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        total
     }
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
     }
-    /// Two FNV-1a lanes over the pixel bytes. Dimensions and color space are separate cache inputs.
+    /// Two FNV-1a lanes over the pixel bytes. Dimensions, color space, and `generate_mips`
+    /// are separate cache inputs.
     pub fn content_hash(&self) -> [u64; 2] {
         self.content_hash
     }
@@ -296,17 +365,18 @@ impl TextureData {
 impl Serialize for TextureData {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let field_count = if self.color_space == TextureColorSpace::Srgb {
-            3
-        } else {
-            4
-        };
+        let field_count = 3
+            + usize::from(self.color_space != TextureColorSpace::Srgb)
+            + usize::from(self.generate_mips);
         let mut fields = s.serialize_struct("TextureData", field_count)?;
         fields.serialize_field("width", &self.width)?;
         fields.serialize_field("height", &self.height)?;
         fields.serialize_field("rgba", self.rgba())?;
         if self.color_space != TextureColorSpace::Srgb {
             fields.serialize_field("color_space", &self.color_space)?;
+        }
+        if self.generate_mips {
+            fields.serialize_field("generate_mips", &self.generate_mips)?;
         }
         fields.end()
     }
@@ -323,9 +393,12 @@ impl<'de> Deserialize<'de> for TextureData {
             rgba: Vec<u8>,
             #[serde(default)]
             color_space: TextureColorSpace,
+            #[serde(default)]
+            generate_mips: bool,
         }
         let p = Pixels::deserialize(d)?;
         Self::from_rgba_with_space(p.width, p.height, p.rgba, p.color_space)
+            .map(|tex| tex.with_mips(p.generate_mips))
             .map_err(serde::de::Error::custom)
     }
 }
