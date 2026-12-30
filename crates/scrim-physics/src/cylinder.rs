@@ -66,15 +66,17 @@ fn canonical_toi(t: f32) -> f32 {
 }
 
 /// Computes the exact tight world-space [`Aabb3`] of a flat-ended cylinder.
+///
+/// Precondition: `half_height >= 0.0` and `radius >= 0.0`.
 pub(crate) fn cylinder_aabb(center: Vec3, half_height: f32, radius: f32, rotation: Quat) -> Aabb3 {
     let q = quat_to_f64(rotation);
     let [_, ay, _] = quat_basis_columns(q);
     let hh = f64::from(half_height);
     let r = f64::from(radius);
     let ext = [
-        ay[0].abs() * hh + dmath::max_f64(0.0, 1.0 - ay[0] * ay[0]).sqrt() * r,
-        ay[1].abs() * hh + dmath::max_f64(0.0, 1.0 - ay[1] * ay[1]).sqrt() * r,
-        ay[2].abs() * hh + dmath::max_f64(0.0, 1.0 - ay[2] * ay[2]).sqrt() * r,
+        ay[0].abs() * hh + (ay[1] * ay[1] + ay[2] * ay[2]).sqrt() * r,
+        ay[1].abs() * hh + (ay[0] * ay[0] + ay[2] * ay[2]).sqrt() * r,
+        ay[2].abs() * hh + (ay[0] * ay[0] + ay[1] * ay[1]).sqrt() * r,
     ];
     let c = v3_to_f64(center);
     Aabb3 {
@@ -83,11 +85,18 @@ pub(crate) fn cylinder_aabb(center: Vec3, half_height: f32, radius: f32, rotatio
     }
 }
 
-/// Computes the lowest world-space contact point on a flat-ended cylinder (`min y`).
+/// Computes the lowest world-space contact point on a flat-ended cylinder (`min y`, matching
+/// [`cylinder_aabb`]'s `min.y` bit-for-bit).
 ///
-/// When the cylinder axis is vertical (`|ay.y| ≈ 1`), returns the bottom cap center so
-/// flat coins resting on the floor receive zero spurious tipping torque. When tilted,
-/// returns the exact lowest point on the sharp circular rim.
+/// Precondition: `half_height >= 0.0` and `radius >= 0.0`.
+///
+/// - When the cylinder axis is nearly vertical (`sin(tilt) <= 1e-3` and `2 * r * sin(tilt) <= 1e-4`),
+///   projects `center` straight down onto the bottom flat cap (exact `(center.x, center.z)` when
+///   `hh * sin(tilt) <= r * |ay.y|`, clamping to the low rim for overhanging slender needles).
+/// - When the cylinder axis is nearly horizontal (`|ay.y| <= 1e-3` and `2 * hh * |ay.y| <= 1e-4`),
+///   projects `center` onto the bottom cylindrical generator segment (exact `(center.x, center.z)`
+///   when `r * |ay.y| / sin(tilt) <= hh`, clamping to the end rim for overhanging thin disks).
+/// - Otherwise returns the exact lowest point on the sharp circular rim.
 pub(crate) fn cylinder_lowest_point(
     center: Vec3,
     half_height: f32,
@@ -100,18 +109,56 @@ pub(crate) fn cylinder_lowest_point(
     let hh = f64::from(half_height);
     let r = f64::from(radius);
 
-    let cap_sign = if ay[1] >= 0.0 { -1.0 } else { 1.0 };
-    let cap_center = add3(c, scale3(ay, cap_sign * hh));
+    let flat_h = f64::from(crate::geometry::FLOOR_FLAT_HEIGHT_EPS);
+    let flat_s = f64::from(crate::geometry::FLOOR_FLAT_SIN_EPS);
 
-    // Projection of world `-Y` perpendicular to unit axis `ay`:
-    // (-Y) - dot(-Y, ay) * ay = (ay.x * ay.y, ay.y^2 - 1, ay.z * ay.y).
-    let down_perp = [ay[0] * ay[1], ay[1] * ay[1] - 1.0, ay[2] * ay[1]];
-    let len = len3(down_perp);
-    if len > 1e-7 {
-        f64_to_v3(add3(cap_center, scale3(down_perp, r / len)))
+    // Cancellation-free `sin(tilt)` from world vertical; identical to `cylinder_aabb().min.y`.
+    let horiz_len = (ay[0] * ay[0] + ay[2] * ay[2]).sqrt();
+    let min_y = c[1] - (ay[1].abs() * hh + horiz_len * r);
+
+    let upright_flat = horiz_len <= flat_s && 2.0 * horiz_len * r <= flat_h;
+    let sideways_flat = ay[1].abs() <= flat_s && 2.0 * ay[1].abs() * hh <= flat_h;
+
+    let (dx, dz) = if upright_flat {
+        if hh * horiz_len <= r * ay[1].abs() || horiz_len <= 1e-15 {
+            (0.0, 0.0)
+        } else {
+            let cap_sign = if ay[1] > 0.0 { -1.0 } else { 1.0 };
+            let hx = ay[0] / horiz_len;
+            let hz = ay[2] / horiz_len;
+            (
+                ay[0] * (cap_sign * hh) + hx * (ay[1] * r),
+                ay[2] * (cap_sign * hh) + hz * (ay[1] * r),
+            )
+        }
+    } else if sideways_flat {
+        if horiz_len <= 1e-15 {
+            (0.0, 0.0)
+        } else {
+            let u_star = -r * ay[1] / horiz_len;
+            if u_star.abs() <= hh {
+                (0.0, 0.0)
+            } else {
+                let u = dmath::clamp_f64(u_star, -hh, hh);
+                let hx = ay[0] / horiz_len;
+                let hz = ay[2] / horiz_len;
+                (ay[0] * u + hx * (ay[1] * r), ay[2] * u + hz * (ay[1] * r))
+            }
+        }
     } else {
-        f64_to_v3(cap_center)
-    }
+        let cap_sign = if ay[1] > 0.0 { -1.0 } else { 1.0 };
+        if horiz_len > 1e-15 {
+            let hx = ay[0] / horiz_len;
+            let hz = ay[2] / horiz_len;
+            (
+                ay[0] * (cap_sign * hh) + hx * (ay[1] * r),
+                ay[2] * (cap_sign * hh) + hz * (ay[1] * r),
+            )
+        } else {
+            (ay[0] * (cap_sign * hh), ay[2] * (cap_sign * hh))
+        }
+    };
+    f64_to_v3([c[0] + dx, min_y, c[2] + dz])
 }
 
 // ---------------------------------------------------------------------------
