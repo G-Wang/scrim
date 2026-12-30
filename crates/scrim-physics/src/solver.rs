@@ -9,6 +9,11 @@ use crate::angular::{
     integrate_dynamic_angular_substep, mat3_mul_vec3, point_velocity_f64, quat_exp_step_f64,
     quat_to_f64, scale3, sub3, tangent_basis_f64, v3_to_f64, world_tensor_from_principal,
 };
+use crate::constraints::{
+    ConstraintSample, ConstraintTrace, DistanceConstraint, MAX_CONSTRAINT_TENSION,
+    PreparedConstraint, constraint_impulse_a, constraint_pos_correction_live_f64,
+    constraint_tension, prepare_constraint_substep, solve_constraint_velocity_f64,
+};
 use crate::geometry::{
     Aabb3, ContactManifold, WorldShape, clamp_vec3_length, collide_shape_floor, collide_shapes,
     try_normalize_vec3, vec3_dot, vec3_len, vec3_len_sq,
@@ -154,6 +159,14 @@ struct Obstacle {
     sensor: bool,
 }
 
+#[derive(Clone, Debug)]
+struct ConstraintSpec {
+    owner: Entity,
+    owner_idx: usize,
+    target_idx: Option<usize>,
+    con: DistanceConstraint,
+}
+
 /// Main deterministic linear-only physics tick system (`PLUGIN` `physics::step`).
 pub(crate) fn step_physics(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     step_physics_inner(ctx, false)
@@ -176,8 +189,10 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
         )));
     }
 
+    let constraints_enabled = ctx.can_write::<DistanceConstraint>();
+
     // 1. Snapshot and validate canonical sorted entities (even when paused so bad state fails fast).
-    let (mut bodies, mut chars) = {
+    let (mut bodies, mut chars, active_constraints, disabled_constraint_owners) = {
         let transforms = ctx.read::<Transform>()?;
         let rigid_bodies = ctx.read::<RigidBody>()?;
         let colliders = ctx.read::<Collider>()?;
@@ -455,20 +470,92 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             }
         }
 
-        (bodies, chars)
+        let mut active_constraints: Vec<ConstraintSpec> = Vec::new();
+        let mut disabled_constraint_owners: Vec<Entity> = Vec::new();
+        if constraints_enabled {
+            let constraints_col = ctx.read::<DistanceConstraint>()?;
+            let mut owner_entities: Vec<Entity> = constraints_col.entities().to_vec();
+            owner_entities.sort_unstable();
+
+            for owner in owner_entities {
+                let con = constraints_col
+                    .get(owner)
+                    .expect("constraint exists")
+                    .clone();
+                con.validate(owner)?;
+                if !con.enabled {
+                    disabled_constraint_owners.push(owner);
+                    continue;
+                }
+                let Ok(owner_idx) = bodies.binary_search_by_key(&owner, |b| b.entity) else {
+                    return Err(physics_err(format!(
+                        "entity {:?} has DistanceConstraint without Transform and RigidBody",
+                        owner
+                    )));
+                };
+                if !bodies[owner_idx].has_rigid_body || bodies[owner_idx].is_character_proxy {
+                    return Err(physics_err(format!(
+                        "entity {:?} DistanceConstraint requires a RigidBody owner (not a bare Collider or CharacterController)",
+                        owner
+                    )));
+                }
+                let target_idx = match con.target_entity {
+                    Some(target_e) => {
+                        if target_e == owner {
+                            return Err(physics_err(format!(
+                                "entity {:?} DistanceConstraint cannot constrain entity to itself",
+                                owner
+                            )));
+                        }
+                        let Ok(idx) = bodies.binary_search_by_key(&target_e, |b| b.entity) else {
+                            return Err(physics_err(format!(
+                                "entity {:?} DistanceConstraint target_entity {:?} does not exist or lacks Transform paired with RigidBody or Collider",
+                                owner, target_e
+                            )));
+                        };
+                        if bodies[idx].is_character_proxy {
+                            return Err(physics_err(format!(
+                                "entity {:?} DistanceConstraint cannot target CharacterController entity {:?}",
+                                owner, target_e
+                            )));
+                        }
+                        Some(idx)
+                    }
+                    None => None,
+                };
+                active_constraints.push(ConstraintSpec {
+                    owner,
+                    owner_idx,
+                    target_idx,
+                    con,
+                });
+            }
+        }
+
+        (
+            bodies,
+            chars,
+            active_constraints,
+            disabled_constraint_owners,
+        )
     };
 
     let tick = ctx.tick();
     if dt == 0.0 {
         // Paused: entities validated, queued forces/impulses/torques/jumps preserved, world frozen cleanly.
         ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_empty_tick(tick))?;
+        ctx.observe::<ConstraintTrace>(|trace| trace.commit_empty_tick(tick))?;
         return Ok(());
     }
 
     ctx.observe::<ContactImpulseTrace>(|trace| trace.begin_staged(tick))?;
+    ctx.observe::<ConstraintTrace>(|trace| trace.begin_staged(tick))?;
     let substeps = cfg.substeps.max(1);
     let sub_dt = dt / (substeps as f32);
-    let sub_dt_f64 = f64::from(dt) / f64::from(substeps);
+    let dt_f64 = f64::from(dt);
+    let sub_dt_f64 = dt_f64 / f64::from(substeps);
+    let mut max_tensions = vec![0.0_f64; active_constraints.len()];
+    let mut substep_tensions = vec![0.0_f32; active_constraints.len()];
     let mut contact_map: BTreeMap<(Entity, Option<Entity>), ContactEvent> = BTreeMap::new();
     let emit_substep_contacts = ctx.can_emit::<SubstepContactEvent>();
     let mut substep_contacts: Vec<SubstepContactEvent> = Vec::new();
@@ -476,6 +563,17 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
 
     // 2. Step RigidBody + Static/Kinematic Collider world over `cfg.substeps`.
     for step_idx in 0..substeps {
+        // Snapshot start-of-substep poses only when constraints exist (for compliant implicit
+        // backward-Euler evaluation).
+        let (pre_2a_pos, pre_2a_rot) = if !active_constraints.is_empty() {
+            (
+                bodies.iter().map(|b| v3_to_f64(b.pos)).collect::<Vec<_>>(),
+                bodies.iter().map(|b| b.rot_f64).collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         // 2a. Reset per-substep grounded flag and integrate linear/angular velocity and tentative poses.
         for b in &mut bodies {
             b.grounded = false;
@@ -665,8 +763,51 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             }
         }
 
+        // 2c-constraints. Prepare active distance/pin constraints in canonical owner order.
+        let mut prepared_constraints: Vec<PreparedConstraint> =
+            Vec::with_capacity(active_constraints.len());
+        for spec in &active_constraints {
+            let ba = &bodies[spec.owner_idx];
+            let (pre_pos_b, pre_rot_b, pos_b, rot_b) = match spec.target_idx {
+                Some(ib) => {
+                    let bb = &bodies[ib];
+                    (
+                        pre_2a_pos[ib],
+                        pre_2a_rot[ib],
+                        v3_to_f64(bb.pos),
+                        bb.rot_f64,
+                    )
+                }
+                None => (
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                ),
+            };
+            prepared_constraints.push(prepare_constraint_substep(
+                &spec.con,
+                spec.owner,
+                spec.owner_idx,
+                spec.target_idx,
+                pre_2a_pos[spec.owner_idx],
+                pre_2a_rot[spec.owner_idx],
+                pre_pos_b,
+                pre_rot_b,
+                v3_to_f64(ba.pos),
+                ba.rot_f64,
+                pos_b,
+                rot_b,
+                step_idx,
+                substeps,
+                dt_f64,
+                sub_dt_f64,
+            ));
+        }
+
         // 2d. Projected Gauss-Seidel (Sequential Impulse) velocity solver.
-        if !angular_enabled {
+        let use_f64_pgs = angular_enabled || !prepared_constraints.is_empty();
+        if !use_f64_pgs {
             for _ in 0..cfg.solver_iterations {
                 for c in &mut contacts {
                     if c.sensor {
@@ -718,119 +859,73 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                     }
                 }
             }
-        } else {
+        } else if prepared_constraints.is_empty() {
             // 6-DOF rotational normal + anisotropic 2x2 Coulomb friction solve strictly in f64
             // so linear velocity and angular velocity share identical f64 precision across all
             // PGS iterations (avoiding sub-ULP f32 linear loss on fast light props).
             let mut vel_f64: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.vel)).collect();
             for _ in 0..cfg.solver_iterations {
-                for c in &mut contacts {
-                    if c.sensor {
-                        continue;
+                solve_contact_pgs_f64(&mut contacts, &mut bodies, &mut vel_f64);
+            }
+            for (b, v) in bodies.iter_mut().zip(vel_f64) {
+                if b.kind == BodyKind::Dynamic {
+                    b.vel = f64_to_v3(v);
+                }
+            }
+        } else {
+            // Joint contact + constraint PGS solve strictly in f64.
+            let mut vel_f64: Vec<[f64; 3]> = bodies
+                .iter()
+                .map(|b| {
+                    if b.kind == BodyKind::Static {
+                        [0.0; 3]
+                    } else {
+                        v3_to_f64(b.vel)
                     }
-                    let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
-                    let inv_mb = c.idx_b.map_or(0.0, |ib| f64::from(bodies[ib].inv_mass));
-                    let inv_ia = bodies[c.idx_a].inv_inertia_world;
-                    let inv_ib = c.idx_b.map_or(ZERO_MAT3, |ib| bodies[ib].inv_inertia_world);
-
-                    let n = v3_to_f64(c.normal);
-                    let p = v3_to_f64(c.point);
-                    let ra = sub3(p, v3_to_f64(bodies[c.idx_a].pos));
-                    let rb = c
-                        .idx_b
-                        .map_or([0.0; 3], |ib| sub3(p, v3_to_f64(bodies[ib].pos)));
-
-                    let rn_a = cross3(ra, n);
-                    let rn_b = cross3(rb, n);
-                    let k_n = inv_ma
-                        + inv_mb
-                        + dot3(rn_a, mat3_mul_vec3(inv_ia, rn_a))
-                        + dot3(rn_b, mat3_mul_vec3(inv_ib, rn_b));
-                    if k_n <= 0.0 {
-                        continue;
-                    }
-
-                    let va = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
-                    let vb = c.idx_b.map_or([0.0; 3], |ib| {
-                        point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
-                    });
-                    let vn = dot3(sub3(va, vb), n);
-                    let dj = (f64::from(c.bounce_bias) - vn) / k_n;
-                    let new_j = dmath::max_f64(c.acc_normal_f64 + dj, 0.0);
-                    let delta_j = new_j - c.acc_normal_f64;
-                    c.acc_normal_f64 = new_j;
-                    c.acc_normal_impulse = angular::canon_f32(new_j as f32);
-
-                    if delta_j != 0.0 {
-                        let imp_n = scale3(n, delta_j);
-                        vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(imp_n, inv_ma));
-                        bodies[c.idx_a].omega = add3(
-                            bodies[c.idx_a].omega,
-                            mat3_mul_vec3(inv_ia, cross3(ra, imp_n)),
-                        );
-                        if let Some(ib) = c.idx_b {
-                            vel_f64[ib] = sub3(vel_f64[ib], scale3(imp_n, inv_mb));
-                            bodies[ib].omega =
-                                sub3(bodies[ib].omega, mat3_mul_vec3(inv_ib, cross3(rb, imp_n)));
+                })
+                .collect();
+            for _ in 0..cfg.solver_iterations {
+                solve_contact_pgs_f64(&mut contacts, &mut bodies, &mut vel_f64);
+                for c in &mut prepared_constraints {
+                    let ia = c.owner_idx;
+                    let (va, omega_a, inv_ma, inv_ia) = (
+                        vel_f64[ia],
+                        bodies[ia].omega,
+                        f64::from(bodies[ia].inv_mass),
+                        bodies[ia].inv_inertia_world,
+                    );
+                    let (vb, omega_b, inv_mb, inv_ib) = match c.target_idx {
+                        Some(ib) if bodies[ib].kind == BodyKind::Static => {
+                            ([0.0; 3], [0.0; 3], 0.0, ZERO_MAT3)
+                        }
+                        Some(ib) => (
+                            vel_f64[ib],
+                            bodies[ib].omega,
+                            f64::from(bodies[ib].inv_mass),
+                            bodies[ib].inv_inertia_world,
+                        ),
+                        None => ([0.0; 3], [0.0; 3], 0.0, ZERO_MAT3),
+                    };
+                    let dj = solve_constraint_velocity_f64(
+                        c, va, omega_a, inv_ma, inv_ia, vb, omega_b, inv_mb, inv_ib, sub_dt_f64,
+                    );
+                    if bodies[ia].kind == BodyKind::Dynamic {
+                        vel_f64[ia] = add3(vel_f64[ia], scale3(dj, inv_ma));
+                        if bodies[ia].has_angular {
+                            bodies[ia].omega =
+                                add3(bodies[ia].omega, mat3_mul_vec3(inv_ia, cross3(c.r_a, dj)));
                         }
                     }
-
-                    if c.friction > 0.0
-                        && (c.acc_normal_f64 > 0.0
-                            || dot3(c.acc_tangent_f64, c.acc_tangent_f64) > 0.0)
+                    if let Some(ib) = c.target_idx
+                        && bodies[ib].kind == BodyKind::Dynamic
                     {
-                        let (t1, t2) = tangent_basis_f64(n);
-                        let va2 = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
-                        let vb2 = c.idx_b.map_or([0.0; 3], |ib| {
-                            point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
-                        });
-                        let rv2 = sub3(va2, vb2);
-                        let vt1 = dot3(rv2, t1);
-                        let vt2 = dot3(rv2, t2);
-
-                        let rt1_a = cross3(ra, t1);
-                        let rt2_a = cross3(ra, t2);
-                        let rt1_b = cross3(rb, t1);
-                        let rt2_b = cross3(rb, t2);
-                        let inv_m_sum = inv_ma + inv_mb;
-                        let a00 = inv_m_sum
-                            + dot3(rt1_a, mat3_mul_vec3(inv_ia, rt1_a))
-                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt1_b));
-                        let a11 = inv_m_sum
-                            + dot3(rt2_a, mat3_mul_vec3(inv_ia, rt2_a))
-                            + dot3(rt2_b, mat3_mul_vec3(inv_ib, rt2_b));
-                        let a01 = dot3(rt1_a, mat3_mul_vec3(inv_ia, rt2_a))
-                            + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt2_b));
-                        let det = a00 * a11 - a01 * a01;
-
-                        let (dj1, dj2) = if det > 1.0e-24 {
-                            (
-                                -(a11 * vt1 - a01 * vt2) / det,
-                                -(-a01 * vt1 + a00 * vt2) / det,
-                            )
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let cand_t =
-                            add3(c.acc_tangent_f64, add3(scale3(t1, dj1), scale3(t2, dj2)));
-                        let max_t = f64::from(c.friction) * c.acc_normal_f64;
-                        let clamped_t = clamp_len3(cand_t, max_t);
-                        let delta_t = sub3(clamped_t, c.acc_tangent_f64);
-                        c.acc_tangent_f64 = clamped_t;
-
-                        if dot3(delta_t, delta_t) > 0.0 {
-                            vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(delta_t, inv_ma));
-                            bodies[c.idx_a].omega = add3(
-                                bodies[c.idx_a].omega,
-                                mat3_mul_vec3(inv_ia, cross3(ra, delta_t)),
+                        let neg_dj = scale3(dj, -1.0);
+                        vel_f64[ib] = add3(vel_f64[ib], scale3(neg_dj, inv_mb));
+                        if bodies[ib].has_angular {
+                            bodies[ib].omega = add3(
+                                bodies[ib].omega,
+                                mat3_mul_vec3(inv_ib, cross3(c.r_b, neg_dj)),
                             );
-                            if let Some(ib) = c.idx_b {
-                                vel_f64[ib] = sub3(vel_f64[ib], scale3(delta_t, inv_mb));
-                                bodies[ib].omega = sub3(
-                                    bodies[ib].omega,
-                                    mat3_mul_vec3(inv_ib, cross3(rb, delta_t)),
-                                );
-                            }
                         }
                     }
                 }
@@ -852,7 +947,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                         let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
                         let raw_ra = c.point - bodies[c.idx_a].pos;
                         let raw_rb = c.idx_b.map(|ib| c.point - bodies[ib].pos);
-                        let raw_tangent = if angular_enabled {
+                        let raw_tangent = if use_f64_pgs {
                             f64_to_v3(c.acc_tangent_f64)
                         } else {
                             c.acc_tangent_impulse
@@ -926,46 +1021,264 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             }
         }
 
-        // 2e. Baumgarte positional depenetration, ground status, and contact recording.
-        for c in &contacts {
-            let ent_a = bodies[c.idx_a].entity;
-            let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+        if !prepared_constraints.is_empty() {
+            for (idx, c) in prepared_constraints.iter().enumerate() {
+                let t = constraint_tension(c, sub_dt_f64);
+                if !t.is_finite() {
+                    return Err(physics_err(format!(
+                        "entity {:?} DistanceConstraint produced non-finite tension",
+                        c.owner
+                    )));
+                }
+                substep_tensions[idx] = clamp_tension_f32(t);
+                max_tensions[idx] = dmath::max_f64(max_tensions[idx], t);
+            }
+            ctx.observe::<ConstraintTrace>(|trace| {
+                trace.stage_substep_with(prepared_constraints.len(), |out| {
+                    for (c, &t_f32) in prepared_constraints.iter().zip(&substep_tensions) {
+                        out.push(ConstraintSample {
+                            tick,
+                            substep: step_idx,
+                            owner: c.owner,
+                            target: c.target,
+                            mode: c.mode,
+                            is_pin: c.is_pin,
+                            active: c.active,
+                            target_length: angular::canon_f32(c.target_length as f32),
+                            distance: angular::canon_f32(c.distance as f32),
+                            anchor_a: canon_vec3_zero(f64_to_v3(c.anchor_a)),
+                            anchor_b: canon_vec3_zero(f64_to_v3(c.anchor_b)),
+                            r_a: canon_vec3_zero(f64_to_v3(c.r_a)),
+                            r_b: canon_vec3_zero(f64_to_v3(c.r_b)),
+                            impulse_a: canon_vec3_zero(f64_to_v3(constraint_impulse_a(c))),
+                            tension: t_f32,
+                            used_fallback: c.used_fallback,
+                        });
+                    }
+                });
+            })?;
+        }
 
-            if !c.sensor {
-                let inv_ma = bodies[c.idx_a].inv_mass;
-                let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
-                let inv_sum = inv_ma + inv_mb;
-                if inv_sum > 0.0 {
-                    let corr_mag = dmath::max(c.depth - cfg.slop, 0.0) * cfg.baumgarte / inv_sum;
-                    if corr_mag > 0.0 {
-                        let corr = c.normal * corr_mag;
-                        bodies[c.idx_a].pos += corr * inv_ma;
-                        if let Some(ib) = c.idx_b {
-                            bodies[ib].pos -= corr * inv_mb;
+        // 2e. Baumgarte positional depenetration, constraint projection, ground status, and contact recording.
+        if prepared_constraints.is_empty() {
+            for c in &contacts {
+                let ent_a = bodies[c.idx_a].entity;
+                let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+
+                if !c.sensor {
+                    let inv_ma = bodies[c.idx_a].inv_mass;
+                    let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
+                    let inv_sum = inv_ma + inv_mb;
+                    if inv_sum > 0.0 {
+                        let corr_mag =
+                            dmath::max(c.depth - cfg.slop, 0.0) * cfg.baumgarte / inv_sum;
+                        if corr_mag > 0.0 {
+                            let corr = c.normal * corr_mag;
+                            bodies[c.idx_a].pos += corr * inv_ma;
+                            if let Some(ib) = c.idx_b {
+                                bodies[ib].pos -= corr * inv_mb;
+                            }
+                        }
+                        if inv_ma > 0.0 && c.normal.y >= cfg.min_ground_ny {
+                            bodies[c.idx_a].grounded = true;
+                        }
+                        if let Some(ib) = c.idx_b
+                            && inv_mb > 0.0
+                            && -c.normal.y >= cfg.min_ground_ny
+                        {
+                            bodies[ib].grounded = true;
                         }
                     }
-                    if inv_ma > 0.0 && c.normal.y >= cfg.min_ground_ny {
-                        bodies[c.idx_a].grounded = true;
+                }
+
+                record_contact(
+                    &mut contact_map,
+                    ent_a,
+                    ent_b,
+                    c.normal,
+                    c.point,
+                    c.depth,
+                    c.acc_normal_impulse,
+                    c.sensor,
+                );
+            }
+        } else {
+            // Snapshot post-2a poses before compliant sync and rigid GS projection so live
+            // contact penetration accounts for both displacements.
+            let pos_post_2a: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.pos)).collect();
+            let mut pos_f64 = pos_post_2a.clone();
+
+            // Step 1: Apply compliant (`compliance > 0.0`) post-2d implicit-Euler position +
+            // rotation sync so `x_next = x_free + h * inv_m * J_compliant = x_k + h * v_next`.
+            let mut dv_comp = vec![[0.0_f64; 3]; bodies.len()];
+            let mut d_omega_comp = vec![[0.0_f64; 3]; bodies.len()];
+            let mut any_comp = false;
+            for c in &prepared_constraints {
+                if c.compliance <= 0.0 || !c.active {
+                    continue;
+                }
+                let j = constraint_impulse_a(c);
+                if j == [0.0; 3] {
+                    continue;
+                }
+                let ia = c.owner_idx;
+                if bodies[ia].kind == BodyKind::Dynamic {
+                    let inv_ma = f64::from(bodies[ia].inv_mass);
+                    dv_comp[ia] = add3(dv_comp[ia], scale3(j, inv_ma));
+                    if bodies[ia].has_angular {
+                        d_omega_comp[ia] = add3(
+                            d_omega_comp[ia],
+                            mat3_mul_vec3(bodies[ia].inv_inertia_world, cross3(c.r_a, j)),
+                        );
                     }
-                    if let Some(ib) = c.idx_b
-                        && inv_mb > 0.0
-                        && -c.normal.y >= cfg.min_ground_ny
-                    {
-                        bodies[ib].grounded = true;
+                    any_comp = true;
+                }
+                if let Some(ib) = c.target_idx
+                    && bodies[ib].kind == BodyKind::Dynamic
+                {
+                    let neg_j = scale3(j, -1.0);
+                    let inv_mb = f64::from(bodies[ib].inv_mass);
+                    dv_comp[ib] = add3(dv_comp[ib], scale3(neg_j, inv_mb));
+                    if bodies[ib].has_angular {
+                        d_omega_comp[ib] = add3(
+                            d_omega_comp[ib],
+                            mat3_mul_vec3(bodies[ib].inv_inertia_world, cross3(c.r_b, neg_j)),
+                        );
+                    }
+                    any_comp = true;
+                }
+            }
+            if any_comp {
+                for (i, b) in bodies.iter_mut().enumerate() {
+                    if b.kind != BodyKind::Dynamic {
+                        continue;
+                    }
+                    if dv_comp[i] != [0.0; 3] {
+                        pos_f64[i] = add3(pos_f64[i], scale3(dv_comp[i], sub_dt_f64));
+                    }
+                    if b.has_angular && d_omega_comp[i] != [0.0; 3] {
+                        b.rot_f64 = quat_exp_step_f64(b.rot_f64, d_omega_comp[i], sub_dt_f64);
+                        b.rot = f64_to_quat(b.rot_f64);
                     }
                 }
             }
 
-            record_contact(
-                &mut contact_map,
-                ent_a,
-                ent_b,
-                c.normal,
-                c.point,
-                c.depth,
-                c.acc_normal_impulse,
-                c.sensor,
-            );
+            // Step 2: Live deterministic Gauss-Seidel rigid projection + contact depenetration.
+            const POS_GS_ITERS: usize = 4;
+            let slop_f64 = f64::from(cfg.slop);
+            let baumgarte_f64 = f64::from(cfg.baumgarte);
+            for _ in 0..POS_GS_ITERS {
+                for c in &prepared_constraints {
+                    if c.compliance != 0.0 {
+                        continue;
+                    }
+                    let ia = c.owner_idx;
+                    let inv_ma = if bodies[ia].kind == BodyKind::Dynamic {
+                        f64::from(bodies[ia].inv_mass)
+                    } else {
+                        0.0
+                    };
+                    let (pos_b, rot_b, inv_mb) = match c.target_idx {
+                        Some(ib) => {
+                            let imb = if bodies[ib].kind == BodyKind::Dynamic {
+                                f64::from(bodies[ib].inv_mass)
+                            } else {
+                                0.0
+                            };
+                            (pos_f64[ib], bodies[ib].rot_f64, imb)
+                        }
+                        None => ([0.0; 3], [0.0, 0.0, 0.0, 1.0], 0.0),
+                    };
+                    let (dp_a, dp_b) = constraint_pos_correction_live_f64(
+                        c,
+                        pos_f64[ia],
+                        bodies[ia].rot_f64,
+                        pos_b,
+                        rot_b,
+                        inv_ma,
+                        inv_mb,
+                    );
+                    if bodies[ia].kind == BodyKind::Dynamic && dp_a != [0.0; 3] {
+                        pos_f64[ia] = add3(pos_f64[ia], dp_a);
+                    }
+                    if let Some(ib) = c.target_idx
+                        && bodies[ib].kind == BodyKind::Dynamic
+                        && dp_b != [0.0; 3]
+                    {
+                        pos_f64[ib] = add3(pos_f64[ib], dp_b);
+                    }
+                }
+                for c in &contacts {
+                    if c.sensor {
+                        continue;
+                    }
+                    let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
+                    let inv_mb = c.idx_b.map_or(0.0, |ib| f64::from(bodies[ib].inv_mass));
+                    let inv_sum = inv_ma + inv_mb;
+                    if inv_sum <= 0.0 {
+                        continue;
+                    }
+                    let n = v3_to_f64(c.normal);
+                    let dp_a = sub3(pos_f64[c.idx_a], pos_post_2a[c.idx_a]);
+                    let dp_b = c
+                        .idx_b
+                        .map_or([0.0; 3], |ib| sub3(pos_f64[ib], pos_post_2a[ib]));
+                    // `c.normal` points from b toward a, so `(dp_a - dp_b) · n` increases separation.
+                    let sep_delta = dot3(sub3(dp_a, dp_b), n);
+                    let pen_live = f64::from(c.depth) - sep_delta;
+                    let init_uncorrected =
+                        dmath::max_f64(f64::from(c.depth) - slop_f64, 0.0) * (1.0 - baumgarte_f64);
+                    let corr_need = (pen_live - slop_f64) - init_uncorrected;
+                    if corr_need > 0.0 {
+                        let corr_mag = corr_need / inv_sum;
+                        let corr = scale3(n, corr_mag);
+                        if bodies[c.idx_a].kind == BodyKind::Dynamic {
+                            pos_f64[c.idx_a] = add3(pos_f64[c.idx_a], scale3(corr, inv_ma));
+                        }
+                        if let Some(ib) = c.idx_b
+                            && bodies[ib].kind == BodyKind::Dynamic
+                        {
+                            pos_f64[ib] = sub3(pos_f64[ib], scale3(corr, inv_mb));
+                        }
+                    }
+                }
+            }
+            for (b, p) in bodies.iter_mut().zip(pos_f64) {
+                if b.kind == BodyKind::Dynamic {
+                    b.pos = f64_to_v3(p);
+                }
+            }
+
+            // Step 3: Ground status flags and contact event recording.
+            for c in &contacts {
+                let ent_a = bodies[c.idx_a].entity;
+                let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
+                if !c.sensor {
+                    let inv_ma = bodies[c.idx_a].inv_mass;
+                    let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
+                    if inv_ma + inv_mb > 0.0 {
+                        if inv_ma > 0.0 && c.normal.y >= cfg.min_ground_ny {
+                            bodies[c.idx_a].grounded = true;
+                        }
+                        if let Some(ib) = c.idx_b
+                            && inv_mb > 0.0
+                            && -c.normal.y >= cfg.min_ground_ny
+                        {
+                            bodies[ib].grounded = true;
+                        }
+                    }
+                }
+                record_contact(
+                    &mut contact_map,
+                    ent_a,
+                    ent_b,
+                    c.normal,
+                    c.point,
+                    c.depth,
+                    c.acc_normal_impulse,
+                    c.sensor,
+                );
+            }
         }
 
         for b in &mut bodies {
@@ -1055,6 +1368,28 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                 ch.entity
             )));
         }
+    }
+
+    let mut tension_updates: Vec<(Entity, f32)> =
+        Vec::with_capacity(active_constraints.len() + disabled_constraint_owners.len());
+    for (spec, &t) in active_constraints.iter().zip(&max_tensions) {
+        if !t.is_finite() {
+            return Err(physics_err(format!(
+                "entity {:?} DistanceConstraint produced non-finite tension",
+                spec.owner
+            )));
+        }
+        let next_tension = clamp_tension_f32(t);
+        if !next_tension.is_finite() {
+            return Err(physics_err(format!(
+                "entity {:?} DistanceConstraint produced non-finite clamped tension",
+                spec.owner
+            )));
+        }
+        tension_updates.push((spec.owner, next_tension));
+    }
+    for &owner in &disabled_constraint_owners {
+        tension_updates.push((owner, 0.0));
     }
 
     {
@@ -1150,6 +1485,19 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                 *cc = ch.cc.clone();
             }
         }
+
+        if constraints_enabled && !tension_updates.is_empty() {
+            let mut constraints_col = ctx.write::<DistanceConstraint>()?;
+            for (owner, next_tension) in tension_updates {
+                if constraints_col
+                    .get(owner)
+                    .is_some_and(|con| con.last_tension.to_bits() != next_tension.to_bits())
+                    && let Some(mut con) = constraints_col.get_mut(owner)
+                {
+                    con.last_tension = next_tension;
+                }
+            }
+        }
     }
 
     // 5. Emit canonical sorted ContactEvents (and opt-in SubstepContactEvents) and update PhysicsTelemetry.
@@ -1178,7 +1526,122 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
     }
 
     ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_staged())?;
+    ctx.observe::<ConstraintTrace>(|trace| trace.commit_staged())?;
     Ok(())
+}
+
+/// One PGS sweep over all non-sensor contacts strictly in `f64` (normal + anisotropic 2x2
+/// Coulomb friction), shared between the 6-DOF contact-only path and the joint constraint path.
+fn solve_contact_pgs_f64(
+    contacts: &mut [SolverContact],
+    bodies: &mut [BodyState],
+    vel_f64: &mut [[f64; 3]],
+) {
+    for c in contacts {
+        if c.sensor {
+            continue;
+        }
+        let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
+        let inv_mb = c.idx_b.map_or(0.0, |ib| f64::from(bodies[ib].inv_mass));
+        let inv_ia = bodies[c.idx_a].inv_inertia_world;
+        let inv_ib = c.idx_b.map_or(ZERO_MAT3, |ib| bodies[ib].inv_inertia_world);
+
+        let n = v3_to_f64(c.normal);
+        let p = v3_to_f64(c.point);
+        let ra = sub3(p, v3_to_f64(bodies[c.idx_a].pos));
+        let rb = c
+            .idx_b
+            .map_or([0.0; 3], |ib| sub3(p, v3_to_f64(bodies[ib].pos)));
+
+        let rn_a = cross3(ra, n);
+        let rn_b = cross3(rb, n);
+        let k_n = inv_ma
+            + inv_mb
+            + dot3(rn_a, mat3_mul_vec3(inv_ia, rn_a))
+            + dot3(rn_b, mat3_mul_vec3(inv_ib, rn_b));
+        if k_n <= 0.0 {
+            continue;
+        }
+
+        let va = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
+        let vb = c.idx_b.map_or([0.0; 3], |ib| {
+            point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
+        });
+        let vn = dot3(sub3(va, vb), n);
+        let dj = (f64::from(c.bounce_bias) - vn) / k_n;
+        let new_j = dmath::max_f64(c.acc_normal_f64 + dj, 0.0);
+        let delta_j = new_j - c.acc_normal_f64;
+        c.acc_normal_f64 = new_j;
+        c.acc_normal_impulse = angular::canon_f32(new_j as f32);
+
+        if delta_j != 0.0 {
+            let imp_n = scale3(n, delta_j);
+            vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(imp_n, inv_ma));
+            bodies[c.idx_a].omega = add3(
+                bodies[c.idx_a].omega,
+                mat3_mul_vec3(inv_ia, cross3(ra, imp_n)),
+            );
+            if let Some(ib) = c.idx_b {
+                vel_f64[ib] = sub3(vel_f64[ib], scale3(imp_n, inv_mb));
+                bodies[ib].omega = sub3(bodies[ib].omega, mat3_mul_vec3(inv_ib, cross3(rb, imp_n)));
+            }
+        }
+
+        if c.friction > 0.0
+            && (c.acc_normal_f64 > 0.0 || dot3(c.acc_tangent_f64, c.acc_tangent_f64) > 0.0)
+        {
+            let (t1, t2) = tangent_basis_f64(n);
+            let va2 = point_velocity_f64(vel_f64[c.idx_a], bodies[c.idx_a].omega, ra);
+            let vb2 = c.idx_b.map_or([0.0; 3], |ib| {
+                point_velocity_f64(vel_f64[ib], bodies[ib].omega, rb)
+            });
+            let rv2 = sub3(va2, vb2);
+            let vt1 = dot3(rv2, t1);
+            let vt2 = dot3(rv2, t2);
+
+            let rt1_a = cross3(ra, t1);
+            let rt2_a = cross3(ra, t2);
+            let rt1_b = cross3(rb, t1);
+            let rt2_b = cross3(rb, t2);
+            let inv_m_sum = inv_ma + inv_mb;
+            let a00 = inv_m_sum
+                + dot3(rt1_a, mat3_mul_vec3(inv_ia, rt1_a))
+                + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt1_b));
+            let a11 = inv_m_sum
+                + dot3(rt2_a, mat3_mul_vec3(inv_ia, rt2_a))
+                + dot3(rt2_b, mat3_mul_vec3(inv_ib, rt2_b));
+            let a01 = dot3(rt1_a, mat3_mul_vec3(inv_ia, rt2_a))
+                + dot3(rt1_b, mat3_mul_vec3(inv_ib, rt2_b));
+            let det = a00 * a11 - a01 * a01;
+
+            let (dj1, dj2) = if det > 1.0e-24 {
+                (
+                    -(a11 * vt1 - a01 * vt2) / det,
+                    -(-a01 * vt1 + a00 * vt2) / det,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let cand_t = add3(c.acc_tangent_f64, add3(scale3(t1, dj1), scale3(t2, dj2)));
+            let max_t = f64::from(c.friction) * c.acc_normal_f64;
+            let clamped_t = clamp_len3(cand_t, max_t);
+            let delta_t = sub3(clamped_t, c.acc_tangent_f64);
+            c.acc_tangent_f64 = clamped_t;
+
+            if dot3(delta_t, delta_t) > 0.0 {
+                vel_f64[c.idx_a] = add3(vel_f64[c.idx_a], scale3(delta_t, inv_ma));
+                bodies[c.idx_a].omega = add3(
+                    bodies[c.idx_a].omega,
+                    mat3_mul_vec3(inv_ia, cross3(ra, delta_t)),
+                );
+                if let Some(ib) = c.idx_b {
+                    vel_f64[ib] = sub3(vel_f64[ib], scale3(delta_t, inv_mb));
+                    bodies[ib].omega =
+                        sub3(bodies[ib].omega, mat3_mul_vec3(inv_ib, cross3(rb, delta_t)));
+                }
+            }
+        }
+    }
 }
 
 /// Evaluates true post-step residual solid penetration on final rigid-body poses.
@@ -1273,6 +1736,19 @@ fn record_contact(
             normal_impulse: clean_imp,
             sensor,
         });
+}
+
+#[inline]
+fn clamp_tension_f32(t: f64) -> f32 {
+    if !t.is_finite() {
+        return f32::NAN;
+    }
+    let clamped_f64 = dmath::max_f64(0.0, dmath::min_f64(t, f64::from(MAX_CONSTRAINT_TENSION)));
+    angular::canon_f32(dmath::clamp(
+        clamped_f64 as f32,
+        0.0,
+        MAX_CONSTRAINT_TENSION,
+    ))
 }
 
 #[inline]
