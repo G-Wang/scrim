@@ -71,8 +71,9 @@ pub use perf::{
 pub use record::{Channel, Detector, Expect, Expecting, MAX_CHANNEL_DEPTH, Recording, Watching};
 pub use reflect::{
     DecodeCtx, DecodeLimits, Field, FieldInfo, MAX_JSON_DEPTH, MAX_SNAPSHOT_ALLOC_BYTES,
-    MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, dec_json_depth, has_range,
-    parse_value, range_error, set_object, snake_case, take_bytes, unknown_field_error, walk_type,
+    MAX_SNAPSHOT_DEPTH, MAX_ZERO_BYTE_ITEMS, Num, Range, Reflect, SchemaHashFn, dec_json_depth,
+    has_range, parse_value, range_error, set_object, snake_case, take_bytes, unknown_field_error,
+    visit_type_once, walk_type,
 };
 pub use scene::{
     EntitySpec, MAX_CHILD_DEPTH, MAX_PREFAB_DEPTH, MAX_SCENE_DEPTH, MAX_SCENE_ENTITIES,

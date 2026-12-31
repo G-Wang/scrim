@@ -361,16 +361,37 @@ fn control_state_all_13_methods_and_pause_hash_semantics() {
 
     // 1. describe
     let desc = rpc(&mut st, 1, "describe", json!({}));
-    assert_eq!(
-        desc["result"]["methods"].as_array().unwrap().len(),
-        CONTROL_METHODS.len()
+    let desc_methods = desc["result"]["methods"].as_array().unwrap();
+    assert_eq!(desc_methods.len(), CONTROL_METHODS.len());
+    assert!(
+        desc_methods.iter().find(|m| m["name"] == "status").unwrap()["doc"]
+            .as_str()
+            .unwrap()
+            .contains("layout_id")
+    );
+    assert!(
+        desc_methods
+            .iter()
+            .find(|m| m["name"] == "describe")
+            .unwrap()["doc"]
+            .as_str()
+            .unwrap()
+            .contains("layout_id")
     );
     assert!(desc["result"]["schema"]["components"].is_array());
     assert_eq!(desc["result"]["seed"], 7);
+    assert_eq!(
+        desc["result"]["layout_id"].as_str().unwrap(),
+        st.sim().layout_id()
+    );
 
     // 2. status
     let status0 = rpc(&mut st, 2, "status", json!({}));
     let hash0 = status0["result"]["hash"].as_str().unwrap().to_owned();
+    assert_eq!(
+        status0["result"]["layout_id"].as_str().unwrap(),
+        st.sim().layout_id()
+    );
     assert_eq!(status0["result"]["tick"], 0);
     assert_eq!(status0["result"]["seed"], 7);
     assert_eq!(status0["result"]["host_paused"], false);
@@ -757,6 +778,16 @@ fn snapshot_and_restore_path_confinement_symlinks_and_atomicity() {
             resp.get("error").is_some(),
             "expected failure for {bad_hex}"
         );
+        if bad_hex == "534352534e4150310000" {
+            assert_eq!(resp["error"]["data"]["code"], "E-SNAPSHOT");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SCRSNAP1/SCRSNPT1"),
+                "expected legacy format diagnostic for SCRSNAP1 hex, got: {resp}"
+            );
+        }
         assert_eq!(st.sim().tick(), tick_before);
         assert_eq!(st.sim().hash().unwrap(), hash_before);
     }
@@ -853,6 +884,7 @@ fn tcp_loopback_server_ctl_param_str_attach_repl_and_hostile_clients() {
     let s0 = ctl_call(&addr, "status", json!({}), 5_000).unwrap();
     assert_eq!(s0["ok"], true);
     assert_eq!(s0["result"]["tick"], 0);
+    let expected_layout_id = s0["result"]["layout_id"].as_str().unwrap().to_owned();
 
     let st5 = ctl_call(&addr, "step", json!({ "ticks": 5 }), 5_000).unwrap();
     let h5 = st5["result"]["hash"].as_str().unwrap().to_owned();
@@ -981,6 +1013,7 @@ exit
     assert_eq!(ready["ok"], true);
     assert_eq!(ready["event"], "listening");
     assert_eq!(ready["addr"], addr);
+    assert_eq!(ready["layout_id"], expected_layout_id);
 }
 
 #[test]
@@ -1176,6 +1209,21 @@ fn mcp_ndjson_stdio_versions_structured_content_notifications_and_utf8() {
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), CONTROL_METHODS.len());
         assert!(tools[0].get("outputSchema").is_some());
+        assert!(
+            tools
+                .iter()
+                .find(|t| t["name"] == "scrim_describe")
+                .unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .contains("layout_id")
+        );
+        assert!(
+            tools.iter().find(|t| t["name"] == "scrim_status").unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .contains("layout_id")
+        );
         // 2025-06-18 includes structuredContent on both success and isError: true
         assert_eq!(resps[4]["result"]["isError"], false);
         assert_eq!(resps[4]["result"]["structuredContent"]["tick"], 4);

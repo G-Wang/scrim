@@ -61,10 +61,34 @@ pub(crate) struct CommandKind {
     plugin: &'static str,
     pub(crate) type_id: TypeId,
     pub(crate) fields: &'static [FieldInfo],
+    schema_hash: u64,
     parse: fn(&Value) -> Result<Vec<u8>, Error>,
     show: fn(&[u8], &mut DecodeCtx) -> Result<Value, Error>,
     validate: fn(&[u8], &mut DecodeCtx) -> Result<Value, Error>,
     hash: fn(&[u8], &mut DecodeCtx, &mut Fnv1a64) -> Result<(), Error>,
+}
+
+fn compute_command_schema_hash(name: &str, fields: &[FieldInfo]) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str("scrim-command-schema-3");
+    h.write_str(name);
+    h.write_u64(fields.len() as u64);
+    let mut visited = std::collections::BTreeMap::new();
+    for f in fields {
+        h.write_str(f.name);
+        (f.hash_schema)(&mut h, &mut visited);
+    }
+    h.finish()
+}
+
+impl CommandKind {
+    /// Cached canonical 64-bit FNV-1a layout fingerprint of this registered command:
+    /// covers its canonical name and every reflected field's `(name, recursive schema)`
+    /// in declaration order.
+    #[inline]
+    pub(crate) fn schema_hash(&self) -> u64 {
+        self.schema_hash
+    }
 }
 
 /// Decoded pending commands validated during snapshot restore prior to commit.
@@ -130,23 +154,27 @@ fn compute_input_schema<'a>(
 }
 
 fn approx_json_bytes(v: &Value) -> usize {
-    let mut total = std::mem::size_of::<Value>();
-    match v {
-        Value::String(s) => total = total.saturating_add(s.len()),
-        Value::Array(arr) => {
-            for item in arr {
-                total = total.saturating_add(approx_json_bytes(item));
+    let mut total = 0usize;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        total = total.saturating_add(std::mem::size_of::<Value>());
+        match cur {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
             }
-        }
-        Value::Object(map) => {
-            for (k, val) in map {
-                total = total
-                    .saturating_add(k.len())
-                    .saturating_add(std::mem::size_of::<String>())
-                    .saturating_add(approx_json_bytes(val));
+            Value::Object(map) => {
+                for (k, val) in map {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(std::mem::size_of::<String>());
+                    stack.push(val);
+                }
             }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
     total
 }
@@ -168,6 +196,11 @@ impl App {
 
     /// 64-bit schema fingerprint covering all registered actions and commands
     /// (matches [`Sim::input_schema`] before `App::build` executes startup systems).
+    ///
+    /// Note: unlike [`Sim::schema_hash`] / [`Sim::layout_id`], `input_schema`
+    /// preserves the legacy `scrim-input-1` text expansion over [`crate::Field::schema`]
+    /// for existing [`crate::InputRecord`] compatibility; avoid deeply branching
+    /// diamond-DAG types inside recorded command payloads.
     pub fn input_schema(&self) -> u64 {
         compute_input_schema(
             self.actions.iter().map(|(n, _, d)| (n.as_str(), *d)),
@@ -226,12 +259,14 @@ impl App {
             ));
             return self;
         }
+        let schema_hash = compute_command_schema_hash(&name, T::fields());
         self.commands.push(CommandKind {
             name,
             doc,
             plugin: self.building,
             type_id: tid,
             fields: T::fields(),
+            schema_hash,
             parse: |v| {
                 let mut t = T::default();
                 set_object(&mut t, v)?;
@@ -405,7 +440,9 @@ impl CommandState {
             u32::try_from(self.queue.len()).expect("E-SNAPSHOT: pending commands exceed u32::MAX");
         count.put(out);
         for q in &self.queue {
-            self.kinds[q.kind].name.put(out);
+            let kind = &self.kinds[q.kind];
+            kind.name.put(out);
+            kind.schema_hash().put(out);
             q.from.put(out);
             q.sent.put(out);
             (q.bytes.len() as u64).put(out);
@@ -422,8 +459,8 @@ impl CommandState {
         ctx: &mut DecodeCtx,
     ) -> Result<DecodedPendingCommands, Error> {
         let count = u32::take_with(input, ctx)? as usize;
-        // Minimum wire size per queued command: 4 (empty name) + 4 (from) + 8 (sent) + 8 (len) = 24 bytes.
-        let min_bytes = count.checked_mul(24).ok_or_else(|| {
+        // Minimum wire size per queued command: 4 (empty name) + 8 (schema_hash) + 4 (from) + 8 (sent) + 8 (len) = 32 bytes.
+        let min_bytes = count.checked_mul(32).ok_or_else(|| {
             Error::snapshot(format!("pending command count {count} overflows wire size"))
         })?;
         if min_bytes > input.len() {
@@ -445,8 +482,16 @@ impl CommandState {
         let mut log = Vec::with_capacity(cap);
         for _ in 0..count {
             let name = String::take_with(input, ctx)?;
+            let snap_schema = u64::take_with(input, ctx)?;
             let from = u32::take_with(input, ctx)?;
             let sent = u64::take_with(input, ctx)?;
+            let k = self.kind(&name).map_err(|e| Error::snapshot(e.message))?;
+            let expected_schema = self.kinds[k].schema_hash();
+            if snap_schema != expected_schema {
+                return Err(Error::snapshot(format!(
+                    "pending command `{name}` schema mismatch (snapshot={snap_schema:016x}, sim={expected_schema:016x}): command or nested reflected type layout changed; compare Sim::layout_id() before restoring"
+                )));
+            }
             if sent > tick {
                 return Err(Error::snapshot(format!(
                     "pending command `{name}` has sent tick {sent} beyond snapshot tick {tick}"
@@ -467,7 +512,6 @@ impl CommandState {
             let (raw, rest) = input.split_at(len);
             *input = rest;
 
-            let k = self.kind(&name).map_err(|e| Error::snapshot(e.message))?;
             let shown = (self.kinds[k].validate)(raw, ctx)
                 .map_err(|e| Error::snapshot(format!("pending command `{name}`: {}", e.message)))?;
 
@@ -635,6 +679,11 @@ impl Sim {
 
     /// 64-bit schema fingerprint covering all registered actions (name + kind)
     /// and all registered commands (name + field names/types/order).
+    ///
+    /// Note: unlike [`Sim::schema_hash`] / [`Sim::layout_id`], `input_schema`
+    /// preserves the legacy `scrim-input-1` text expansion over [`crate::Field::schema`]
+    /// for existing [`crate::InputRecord`] compatibility; avoid deeply branching
+    /// diamond-DAG types inside recorded command payloads.
     pub fn input_schema(&self) -> u64 {
         compute_input_schema(
             self.action_names()

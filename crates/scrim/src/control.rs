@@ -55,12 +55,12 @@ pub const CONTROL_METHODS: &[(&str, &str, &str)] = &[
     (
         "describe",
         "{}",
-        "Return reflected simulation schema, registered stores/actions/commands, and live control methods",
+        "Return reflected simulation schema, snapshot layout_id, registered stores/actions/commands, and live control methods",
     ),
     (
         "status",
         "{}",
-        "Return current tick, elapsed_s, entity count, canonical Sim::hash, host_paused/sim_paused flags, and snapshot slots",
+        "Return current tick, elapsed_s, entity count, canonical Sim::hash, snapshot layout_id, host_paused/sim_paused flags, and snapshot slots",
     ),
     (
         "pause",
@@ -307,6 +307,7 @@ impl ControlState {
             "elapsed_s": self.sim.try_elapsed()?,
             "entities": self.sim.world.live_entities(),
             "hash": self.sim.hash()?,
+            "layout_id": self.sim.layout_id(),
             "host_paused": self.host_paused,
             "sim_paused": self.sim_paused()?,
             "slots": slot_names,
@@ -341,6 +342,7 @@ impl ControlState {
                     "seed": self.sim.seed(),
                     "tick_hz": self.meta.tick_hz,
                     "parallel": self.meta.parallel,
+                    "layout_id": self.sim.layout_id(),
                     "methods": methods,
                     "schema": self.meta.schema_json,
                 }))
@@ -1249,6 +1251,7 @@ pub fn serve_tcp_on_listener_with_timeout<W: Write>(
         "tick_hz": state.meta.tick_hz,
         "tick": state.sim.tick(),
         "hash": state.sim.hash()?,
+        "layout_id": state.sim.layout_id(),
     });
     write_ndjson_line(ready_out, &ready)?;
 
@@ -1364,12 +1367,12 @@ fn mcp_tools_list(include_output_schema: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "scrim_describe",
-            "description": "Return reflected simulation schema, stores, actions, commands, and control methods.",
+            "description": "Return reflected simulation schema, layout_id, stores, actions, commands, and control methods.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
             "name": "scrim_status",
-            "description": "Return current tick, elapsed_s, entity count, Sim::hash, host_paused/sim_paused flags, and snapshot slots.",
+            "description": "Return current tick, elapsed_s, entity count, Sim::hash, layout_id, host_paused/sim_paused flags, and snapshot slots.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({

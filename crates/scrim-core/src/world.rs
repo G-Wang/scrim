@@ -425,11 +425,6 @@ pub(crate) trait Store: Send {
         self.out_of_range()
     }
 
-    /// Returns `true` iff the stored type (or any reachable nested struct) declares ranges.
-    fn ranged(&self) -> bool {
-        false
-    }
-
     /// Unhashed presentation tail encoding (event stores only).
     fn put_tail(&self, _out: &mut Vec<u8>) {}
     fn decode_tail_fresh(
@@ -660,10 +655,6 @@ impl<T: Reflect> Store for Column<T> {
             .find_map(|(e, t)| t.out_of_range().map(|f| (Some(e), f)))
     }
 
-    fn ranged(&self) -> bool {
-        T::has_ranges()
-    }
-
     fn out_of_range_in(&self, run: u64) -> Option<(Option<Entity>, String)> {
         self.iter()
             .zip(self.stamps())
@@ -741,10 +732,6 @@ impl<T: Reflect> Store for Res<T> {
 
     fn out_of_range(&self) -> Option<(Option<Entity>, String)> {
         self.0.out_of_range().map(|f| (None, f))
-    }
-
-    fn ranged(&self) -> bool {
-        T::has_ranges()
     }
 
     fn validate_json(&self, v: &Value) -> Result<(), Error> {
@@ -838,6 +825,22 @@ pub struct StoreInfo {
     pub kind: Kind,
     pub doc: &'static str,
     pub fields: &'static [FieldInfo],
+    schema_hash: u64,
+    ranged: bool,
+}
+
+fn compute_store_schema_hash(name: &str, kind: Kind, fields: &[FieldInfo]) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str("scrim-store-schema-3");
+    h.write_str(name);
+    h.write_u8(kind.tag());
+    h.write_u64(fields.len() as u64);
+    let mut visited = std::collections::BTreeMap::new();
+    for f in fields {
+        h.write_str(f.name);
+        (f.hash_schema)(&mut h, &mut visited);
+    }
+    h.finish()
 }
 
 /// Serializes one [`FieldInfo`] to JSON for CLI `describe` introspection.
@@ -848,7 +851,7 @@ pub fn field_json(f: &FieldInfo) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("name".into(), Value::String(f.name.into()));
     map.insert("type".into(), Value::String((f.ty)()));
-    map.insert("schema".into(), Value::String((f.schema)()));
+    map.insert("schema".into(), Value::String((f.describe_schema)()));
     map.insert("unit".into(), Value::String(f.unit.into()));
     map.insert("doc".into(), Value::String(f.doc.into()));
 
@@ -889,6 +892,29 @@ pub fn field_json(f: &FieldInfo) -> Value {
 }
 
 impl StoreInfo {
+    /// Cached canonical 64-bit FNV-1a layout fingerprint of this store: covers its
+    /// canonical registration name, store [`Kind`], and every reflected field's
+    /// `(name, recursive schema)` in declaration order.
+    ///
+    /// Nested `reflect!` structs, `reflect_enum!` variant lists, fixed arrays,
+    /// `Vec<T>`, and `Option<T>` wrappers are hashed recursively with DFS
+    /// discovery-ID hashing via [`crate::Field::hash_schema_with`]. Doc comments,
+    /// inline units, and `[lo..=hi]` ranges are excluded so non-layout metadata
+    /// tweaks do not invalidate binary-compatible snapshots.
+    ///
+    /// [`Kind::Opaque`] stores have no reflected fields (`fields` is empty):
+    /// they contribute `(name, Kind::Opaque)` and remain responsible for
+    /// validating their own internal binary codec version inside [`LoadFn`].
+    #[inline]
+    pub fn schema_hash(&self) -> u64 {
+        self.schema_hash
+    }
+
+    /// Lowercase 16-hex-digit layout fingerprint matching [`Self::schema_hash`].
+    pub fn layout_id(&self) -> String {
+        format!("{:016x}", self.schema_hash())
+    }
+
     /// Emits a structured JSON description of this store for coding-agent inspection.
     pub fn describe(&self) -> Value {
         let fields: Vec<Value> = self.fields.iter().map(field_json).collect();
@@ -1088,6 +1114,9 @@ impl World {
         }
 
         let idx = self.stores.len();
+        let fields = T::fields();
+        let schema_hash = compute_store_schema_hash(&canonical, kind, fields);
+        let ranged = T::has_ranges();
         self.by_type.insert(tid, idx);
         self.by_name.insert(canonical.clone(), idx);
         self.info.push(StoreInfo {
@@ -1096,7 +1125,9 @@ impl World {
             short_name,
             kind,
             doc: T::doc(),
-            fields: T::fields(),
+            fields,
+            schema_hash,
+            ranged,
         });
         self.stores.push(RefCell::new(store));
         Ok(idx)
@@ -1193,6 +1224,7 @@ impl World {
             None => (None, name.to_string()),
         };
         let idx = self.stores.len();
+        let schema_hash = compute_store_schema_hash(name, Kind::Opaque, &[]);
         self.by_type.insert(tid, idx);
         self.by_name.insert(name.to_string(), idx);
         self.info.push(StoreInfo {
@@ -1202,6 +1234,8 @@ impl World {
             kind: Kind::Opaque,
             doc: "opaque state persisted via plugin save/load callbacks",
             fields: &[],
+            schema_hash,
+            ranged: false,
         });
         self.stores
             .push(RefCell::new(Box::new(Opaque { value, save, load })));
@@ -1871,7 +1905,7 @@ impl World {
                 self.info[store].name
             ))
         })?;
-        if !s.ranged() {
+        if !self.info[store].ranged {
             return Ok(None);
         }
         Ok(s.out_of_range_in(run).map(|(e, why)| {
@@ -2167,7 +2201,36 @@ impl World {
     // Atomic binary snapshots (state + unhashed event presentation tails)
     // -----------------------------------------------------------------------
 
-    /// Fallibly encodes the deterministic world state (entities + every store) to `out`.
+    /// Canonical 64-bit FNV-1a layout fingerprint of every registered store in
+    /// registration order (store name, [`Kind`], and recursive reflected field
+    /// schemas via [`StoreInfo::schema_hash`]).
+    ///
+    /// Independent of live entities, component values, doc comments, units, and
+    /// `[lo..=hi]` ranges. Compare [`Self::layout_id`] before restoring
+    /// standalone [`Self::to_bytes`] buffers across builds.
+    ///
+    /// Note: [`Kind::Opaque`] stores carry no reflected field list and
+    /// contribute `(name, Kind::Opaque)`; opaque plugins remain responsible for
+    /// validating their own internal binary codec version inside [`LoadFn`].
+    pub fn schema_hash(&self) -> u64 {
+        let mut h = Fnv1a64::new();
+        h.write_str("scrim-world-schema-1");
+        h.write_u64(self.info.len() as u64);
+        for info in &self.info {
+            h.write_u64(info.schema_hash());
+        }
+        h.finish()
+    }
+
+    /// Lowercase 16-hex-digit layout fingerprint matching [`Self::schema_hash`].
+    pub fn layout_id(&self) -> String {
+        format!("{:016x}", self.schema_hash())
+    }
+
+    /// Fallibly encodes the deterministic world state (entities + every store
+    /// with its embedded [`StoreInfo::schema_hash`]) to `out`.
+    ///
+    /// World snapshots are **same-layout only** (see [`Self::layout_id`]).
     pub fn try_put(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         let ents = self
             .entities
@@ -2188,6 +2251,7 @@ impl World {
         for (guard, info) in guards.iter().zip(&self.info) {
             info.name.put(out);
             info.kind.tag().put(out);
+            info.schema_hash().put(out);
             scratch.clear();
             guard.put(&mut scratch);
             (scratch.len() as u64).put(out);
@@ -2205,14 +2269,16 @@ impl World {
         self.try_put(out).expect("World::put");
     }
 
-    /// Fallibly encodes the entire deterministic world state into a standalone byte buffer.
+    /// Fallibly encodes the entire deterministic world state into a standalone
+    /// byte buffer (same-layout only; see [`Self::layout_id`]).
     pub fn try_to_bytes(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.try_put(&mut out)?;
         Ok(out)
     }
 
-    /// Encodes the entire deterministic world state into a standalone byte buffer.
+    /// Encodes the entire deterministic world state into a standalone byte
+    /// buffer (same-layout only; see [`Self::layout_id`]).
     ///
     /// # Panics
     /// Panics if any store is currently mutably borrowed; use [`Self::try_to_bytes`]
@@ -2250,6 +2316,13 @@ impl World {
                     "snapshot store `{name}` has kind tag {kind_tag}, expected {} ({})",
                     info.kind.tag(),
                     info.kind.name()
+                )));
+            }
+            let snap_schema = u64::take_with(input, ctx)?;
+            let expected_schema = info.schema_hash();
+            if snap_schema != expected_schema {
+                return Err(Error::snapshot(format!(
+                    "store `{name}` schema mismatch (snapshot={snap_schema:016x}, world={expected_schema:016x}): store or nested reflected type layout changed (or buffer uses the legacy pre-v2 format without embedded schema hashes); compare Sim::layout_id() / World::layout_id() before restoring"
                 )));
             }
             let len_u64 = u64::take_with(input, ctx)?;
@@ -2314,6 +2387,13 @@ impl World {
                     return Err(Error::snapshot(format!(
                         "event tail store `{name}` does not match expected `{}`",
                         info.name
+                    )));
+                }
+                let snap_schema = u64::take_with(&mut input, ctx)?;
+                let expected_schema = info.schema_hash();
+                if snap_schema != expected_schema {
+                    return Err(Error::snapshot(format!(
+                        "event tail store `{name}` schema mismatch (snapshot={snap_schema:016x}, world={expected_schema:016x}): event or nested reflected type layout changed (or buffer uses the legacy pre-v2 format without embedded schema hashes); compare Sim::layout_id() / World::layout_id() before restoring"
                     )));
                 }
                 let len_u64 = u64::take_with(&mut input, ctx)?;
@@ -2381,18 +2461,20 @@ impl World {
         }
     }
 
-    /// Atomically decodes world state from `input` under `ctx`.
+    /// Atomically decodes same-layout world state from `input` under `ctx`
+    /// (see [`Self::layout_id`]).
     ///
-    /// If any entity table, store header, payload, or budget check fails, `self`
-    /// is left completely untouched.
+    /// If any entity table, store header, schema fingerprint, payload, or
+    /// budget check fails, `self` is left completely untouched.
     pub fn take_with(&mut self, input: &mut &[u8], ctx: &mut DecodeCtx) -> Result<(), Error> {
         let staged = self.decode_staged(input, ctx)?;
         self.commit_staged(staged, None);
         Ok(())
     }
 
-    /// Atomically restores deterministic world state from a standalone byte buffer,
-    /// rejecting trailing bytes without mutating `self`.
+    /// Atomically restores same-layout deterministic world state from a
+    /// standalone byte buffer (see [`Self::layout_id`]), rejecting schema
+    /// mismatches and trailing bytes without mutating `self`.
     pub fn from_bytes_with_limits(
         &mut self,
         mut bytes: &[u8],
@@ -2410,12 +2492,14 @@ impl World {
         Ok(())
     }
 
-    /// Atomically restores deterministic world state using default [`DecodeLimits`].
+    /// Atomically restores same-layout deterministic world state using default
+    /// [`DecodeLimits`] (see [`Self::layout_id`]).
     pub fn from_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.from_bytes_with_limits(bytes, DecodeLimits::default())
     }
 
-    /// Fallibly encodes unhashed presentation event tails (empty when no cursor is alive).
+    /// Fallibly encodes unhashed presentation event tails (empty when no cursor
+    /// is alive), embedding each event store's [`StoreInfo::schema_hash`].
     pub fn try_put_tail(&self) -> Result<Vec<u8>, Error> {
         let mut guards = Vec::new();
         let mut any_tail = false;
@@ -2444,6 +2528,7 @@ impl World {
         let mut scratch = Vec::new();
         for (guard, info) in guards {
             info.name.put(&mut out);
+            info.schema_hash().put(&mut out);
             scratch.clear();
             guard.put_tail(&mut scratch);
             (scratch.len() as u64).put(&mut out);

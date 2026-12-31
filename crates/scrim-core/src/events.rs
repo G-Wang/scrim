@@ -540,10 +540,6 @@ impl<T: Reflect> Store for Events<T> {
             .find_map(|e| e.event.non_finite().map(|f| (None, f)))
     }
 
-    fn ranged(&self) -> bool {
-        T::has_ranges()
-    }
-
     fn out_of_range(&self) -> Option<(Option<Entity>, String)> {
         self.sent
             .iter()

@@ -168,14 +168,27 @@ pub fn dec_json_depth(depth_left: usize) -> Result<usize, Error> {
         .ok_or_else(|| Error::path("JSON nesting depth exceeded safe limit"))
 }
 
+/// Streaming cycle- and DAG-safe structural layout hasher function pointer used
+/// by [`FieldInfo::hash_schema`] and [`Field::hash_schema_with`].
+pub type SchemaHashFn = fn(&mut Fnv1a64, &mut std::collections::BTreeMap<TypeId, u64>);
+
 /// Metadata for one field of a reflected struct (used by CLI introspection and schemas).
 #[derive(Clone, Copy, Debug)]
 pub struct FieldInfo {
     pub name: &'static str,
     /// Human/CLI type display name (`f32`, `Vec3`, `[u32; 4]`, `Option<i32>`, `enum Phase`).
     pub ty: fn() -> String,
-    /// Structural layout string including nested struct fields (detects schema drift).
+    /// Structural layout string including nested struct fields (preserves uncollapsed tree
+    /// expansion for `scrim-input-1` compatibility; may expand exponentially on diamond-DAG
+    /// structs — prefer [`Self::describe_schema`] for introspection and [`Self::hash_schema`]
+    /// for snapshot layout fingerprints).
     pub schema: fn() -> String,
+    /// DAG-safe structural layout string for `describe()` introspection (expands each nested
+    /// `reflect!` struct at most once so acyclic and cyclic diamond DAGs stay linear).
+    pub describe_schema: fn() -> String,
+    /// Streaming `O((V + E) log V)` cycle- and DAG-safe structural layout hasher
+    /// (avoids exponential expansion on acyclic and cyclic diamond-DAG structs).
+    pub hash_schema: SchemaHashFn,
     /// Variant names if the field is a `reflect_enum!`, else empty.
     pub variants: fn() -> &'static [&'static str],
     /// Subfield metadata if the field is (or wraps) a reflected struct, else empty.
@@ -321,6 +334,18 @@ pub trait Field: Sized + 'static {
 
     /// Structural schema string (recursively expands nested reflected structs while
     /// guarding self-referential cycles via `seen`).
+    ///
+    /// Preserves uncollapsed tree expansion for `scrim-input-1` `InputRecord`
+    /// compatibility and therefore may expand exponentially on diamond-DAG nested
+    /// structs; use [`Self::describe_schema`] for bounded human/CLI introspection
+    /// and [`Self::hash_schema_with`] for linear snapshot schema fingerprinting.
+    ///
+    /// Manual [`Field`] implementations that override `schema_with` (because their
+    /// binary layout carries more structure than [`Self::ty`]) MUST also override
+    /// [`Self::hash_schema_with`] so snapshot schema fingerprints track layout edits,
+    /// and generic container/wrapper implementations delegating to `T::schema_with(seen)`
+    /// MUST also override [`Self::describe_schema_with`] to delegate to
+    /// `T::describe_schema_with(seen)`.
     fn schema_with(_seen: &mut Vec<TypeId>) -> String {
         Self::ty()
     }
@@ -329,6 +354,39 @@ pub trait Field: Sized + 'static {
     fn schema() -> String {
         let mut seen = Vec::new();
         Self::schema_with(&mut seen)
+    }
+
+    /// DAG-safe structural schema string for `describe()` introspection: expands
+    /// each nested `reflect!` struct at most once per call (replacing subsequent
+    /// diamond/cyclic references with the type name) so acyclic and cyclic diamond
+    /// DAGs avoid exponential expansion.
+    ///
+    /// Manual container/wrapper [`Field`] implementations that override
+    /// [`Self::schema_with`] to recurse into `T::schema_with(seen)` MUST also
+    /// override `describe_schema_with` to recurse into `T::describe_schema_with(seen)`.
+    fn describe_schema_with(seen: &mut Vec<TypeId>) -> String {
+        Self::schema_with(seen)
+    }
+
+    /// Convenience wrapper for [`Self::describe_schema_with`] with a fresh visited list.
+    fn describe_schema() -> String {
+        let mut seen = Vec::new();
+        Self::describe_schema_with(&mut seen)
+    }
+
+    /// Streams an `O((V + E) log V)` cycle- and DAG-safe structural layout hash into
+    /// `h` using DFS pre-order discovery IDs in `visited` (never hashing or iterating
+    /// `TypeId`).
+    ///
+    /// Distinct leading byte tags (`0` = primitive/custom leaf, `1` = first struct
+    /// visit, `2` = revisited/cyclic struct discovery ID, `3` = enum, `4` = array,
+    /// `5` = `Vec`, `6` = `Option`) keep the stream unambiguously prefix-free.
+    /// Manual [`Field`] implementations that override [`Self::schema_with`] MUST
+    /// also override `hash_schema_with` (and generic wrappers MUST also override
+    /// [`Self::describe_schema_with`]).
+    fn hash_schema_with(h: &mut Fnv1a64, _visited: &mut std::collections::BTreeMap<TypeId, u64>) {
+        h.write_u8(0);
+        h.write_str(&Self::ty());
     }
 
     /// Serializes this value to JSON.
@@ -376,7 +434,7 @@ pub trait Field: Sized + 'static {
         false
     }
 
-    /// Convenience wrapper for [`Self::holds_ranges_with`] with a fresh cycle stack.
+    /// Convenience wrapper for [`Self::holds_ranges_with`] with a fresh visited list.
     fn holds_ranges() -> bool {
         let mut seen = Vec::new();
         Self::holds_ranges_with(&mut seen)
@@ -529,7 +587,7 @@ pub trait Reflect: Clone + Default + Send + Sync + 'static {
     /// Returns `true` iff this struct (or any reachable nested struct) declares a range.
     fn has_ranges_with(seen: &mut Vec<TypeId>) -> bool;
 
-    /// Convenience wrapper for [`Self::has_ranges_with`] with a fresh cycle stack.
+    /// Convenience wrapper for [`Self::has_ranges_with`] with a fresh visited list.
     fn has_ranges() -> bool {
         let mut seen = Vec::new();
         Self::has_ranges_with(&mut seen)
@@ -633,6 +691,22 @@ pub fn walk_type<T: 'static, R>(
     let result = visit(seen);
     seen.pop();
     result
+}
+
+/// Non-popping DAG/cycle traversal helper used by `reflect!` for `has_ranges_with`
+/// and `describe_schema_with` so diamond-DAG structs expand each type at most once.
+#[doc(hidden)]
+pub fn visit_type_once<T: 'static, R>(
+    seen: &mut Vec<TypeId>,
+    on_revisit: impl FnOnce() -> R,
+    visit: impl FnOnce(&mut Vec<TypeId>) -> R,
+) -> R {
+    let id = TypeId::of::<T>();
+    if seen.contains(&id) {
+        return on_revisit();
+    }
+    seen.push(id);
+    visit(seen)
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,6 +1282,8 @@ macro_rules! __reflect_struct {
                     name: ::core::stringify!($f),
                     ty: <$t as $crate::Field>::ty,
                     schema: <$t as $crate::Field>::schema,
+                    describe_schema: <$t as $crate::Field>::describe_schema,
+                    hash_schema: <$t as $crate::Field>::hash_schema_with,
                     variants: <$t as $crate::Field>::variants,
                     subfields: <$t as $crate::Field>::subfields,
                     unit: $crate::__unit_str!($($unit)?),
@@ -1283,7 +1359,7 @@ macro_rules! __reflect_struct {
             }
             #[allow(unused_variables)]
             fn has_ranges_with(seen: &mut ::std::vec::Vec<::core::any::TypeId>) -> bool {
-                $crate::walk_type::<$name, bool>(
+                $crate::visit_type_once::<$name, bool>(
                     seen,
                     || false,
                     |seen| {
@@ -1348,6 +1424,48 @@ macro_rules! __reflect_struct {
                         ::std::format!("{}{{{}}}", ::core::stringify!($name), fields.join(","))
                     },
                 )
+            }
+            #[allow(unused_variables)]
+            fn describe_schema_with(
+                seen: &mut ::std::vec::Vec<::core::any::TypeId>,
+            ) -> ::std::string::String {
+                $crate::visit_type_once::<$name, ::std::string::String>(
+                    seen,
+                    || ::std::string::ToString::to_string(::core::stringify!($name)),
+                    |seen| {
+                        let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![$(
+                            ::std::format!(
+                                "{}:{}",
+                                ::core::stringify!($f),
+                                <$t as $crate::Field>::describe_schema_with(seen)
+                            )
+                        ),*];
+                        ::std::format!("{}{{{}}}", ::core::stringify!($name), fields.join(","))
+                    },
+                )
+            }
+            #[allow(unused_variables)]
+            fn hash_schema_with(
+                h: &mut $crate::scrim_math::hash::Fnv1a64,
+                visited: &mut ::std::collections::BTreeMap<::core::any::TypeId, u64>,
+            ) {
+                let tid = ::core::any::TypeId::of::<$name>();
+                if let ::core::option::Option::Some(&disc_id) = visited.get(&tid) {
+                    h.write_u8(2);
+                    h.write_u64(disc_id);
+                    return;
+                }
+                let disc_id = visited.len() as u64;
+                visited.insert(tid, disc_id);
+                h.write_u8(1);
+                h.write_u64(disc_id);
+                h.write_str("reflect-struct-1");
+                h.write_str(::core::stringify!($name));
+                h.write_u64(<$name as $crate::Reflect>::fields().len() as u64);
+                $({
+                    h.write_str(::core::stringify!($f));
+                    <$t as $crate::Field>::hash_schema_with(h, visited);
+                })*
             }
             fn to_json(&self) -> $crate::Value {
                 <$name as $crate::Reflect>::to_json(self)

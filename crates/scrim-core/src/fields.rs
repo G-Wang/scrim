@@ -230,6 +230,14 @@ impl<T: Field + Default, const N: usize> Field for [T; N] {
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("[{}; {N}]", T::schema_with(seen))
     }
+    fn describe_schema_with(seen: &mut Vec<TypeId>) -> String {
+        format!("[{}; {N}]", T::describe_schema_with(seen))
+    }
+    fn hash_schema_with(h: &mut Fnv1a64, visited: &mut std::collections::BTreeMap<TypeId, u64>) {
+        h.write_u8(4);
+        h.write_u64(N as u64);
+        T::hash_schema_with(h, visited);
+    }
     fn to_json(&self) -> Value {
         Value::Array(self.iter().map(Field::to_json).collect())
     }
@@ -316,6 +324,13 @@ impl<T: Field> Field for Vec<T> {
     }
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("Vec<{}>", T::schema_with(seen))
+    }
+    fn describe_schema_with(seen: &mut Vec<TypeId>) -> String {
+        format!("Vec<{}>", T::describe_schema_with(seen))
+    }
+    fn hash_schema_with(h: &mut Fnv1a64, visited: &mut std::collections::BTreeMap<TypeId, u64>) {
+        h.write_u8(5);
+        T::hash_schema_with(h, visited);
     }
     fn to_json(&self) -> Value {
         Value::Array(self.iter().map(Field::to_json).collect())
@@ -434,6 +449,13 @@ impl<T: Field> Field for Option<T> {
     }
     fn schema_with(seen: &mut Vec<TypeId>) -> String {
         format!("Option<{}>", T::schema_with(seen))
+    }
+    fn describe_schema_with(seen: &mut Vec<TypeId>) -> String {
+        format!("Option<{}>", T::describe_schema_with(seen))
+    }
+    fn hash_schema_with(h: &mut Fnv1a64, visited: &mut std::collections::BTreeMap<TypeId, u64>) {
+        h.write_u8(6);
+        T::hash_schema_with(h, visited);
     }
     fn to_json(&self) -> Value {
         self.as_ref().map_or(Value::Null, Field::to_json)
@@ -576,6 +598,17 @@ macro_rules! reflect_enum {
                     ::core::stringify!($name),
                     Self::VARIANTS.join("|")
                 )
+            }
+            fn hash_schema_with(
+                h: &mut $crate::scrim_math::hash::Fnv1a64,
+                _visited: &mut ::std::collections::BTreeMap<::core::any::TypeId, u64>,
+            ) {
+                h.write_u8(3);
+                h.write_str(::core::stringify!($name));
+                h.write_u64(Self::VARIANTS.len() as u64);
+                for &v in Self::VARIANTS {
+                    h.write_str(v);
+                }
             }
             fn to_json(&self) -> $crate::Value {
                 $crate::Value::String(::std::string::String::from(self.name()))
