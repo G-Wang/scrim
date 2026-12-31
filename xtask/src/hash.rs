@@ -11009,7 +11009,8 @@ mod tests {
             report
                 .cases
                 .get("m5::anim_skeleton_blend_ik_spring_and_snapshot"),
-            Some(&0x0eaa_ae0f_fca5_e8ab)
+            // Updated for #283 moving-pivot AnimSpringBone tip_vel rod-constraint projection + snapshot-persisted prev_origin/tip_rel (dev == release bit-identical).
+            Some(&0x66c3_e677_7fa4_c84e)
         );
         assert_eq!(
             report
@@ -11169,7 +11170,7 @@ mod tests {
             report.cases.get("m8::render_ir_texture_mips_hash"),
             Some(&0xa625_34a7_5b16_b525)
         );
-        assert_eq!(report.aggregate_hash, 0xed92_78c9_7edf_ad7e);
+        assert_eq!(report.aggregate_hash, 0x606a_f47f_52a0_738e);
     }
 
     #[test]

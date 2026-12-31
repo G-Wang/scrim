@@ -1383,3 +1383,1040 @@ fn adversarial_pass1_regressions() {
         );
     }
 }
+
+#[test]
+fn issue_283_spring_bone_moving_pivot_tip_vel_and_halt_regressions() {
+    use scrim_anim::{ModelPose, step_spring_bone};
+    use scrim_math::spatial::quat_from_rotation_z;
+
+    let sk = Skeleton::new("bar", vec![Bone::new("rod", None, Trs::IDENTITY)]).unwrap();
+    let dt = 1.0_f32 / 30.0;
+
+    // 1. Exact #283 repro across still, +Y (along), -Y (anti-along), +X (across), oblique 3D,
+    //    and substeps = 1, 3, 8: reported `spring.tip_vel` must match measured world displacement
+    //    velocity `(tip - last) / dt`, conserve rod length `0.4 m`, and keep `(tip_vel - v_pivot) · dir == 0`
+    //    on every transient tick `k = 1..=120`.
+    for substeps in [1u32, 3, 8] {
+        for (name, axis) in [
+            ("still", Vec3::ZERO),
+            ("along_pos", Vec3::Y),
+            ("along_neg", Vec3::NEG_Y),
+            ("across", Vec3::X),
+            ("oblique", Vec3::new(0.6, 0.8, -0.5)),
+        ] {
+            let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+            spring.gravity = Vec3::ZERO;
+            spring.stiffness = 320.0;
+            spring.damping = 16.0;
+            let mut last_tip = Vec3::ZERO;
+            let mut prev_base = Vec3::ZERO;
+
+            for k in 0..=120 {
+                let base = axis * (k as f32 * dt);
+                let mut local = sk.bind_local_pose();
+                let mut model = ModelPose::default();
+                sk.eval_model_pose(&local, &mut model);
+                step_spring_bone(
+                    &sk,
+                    &mut local,
+                    &mut model,
+                    0,
+                    base,
+                    Quat::IDENTITY,
+                    &mut spring,
+                    dt,
+                    substeps,
+                )
+                .unwrap();
+                let tip = base + model.bones[0].transform_point(spring.tip_offset);
+                if k >= 1 {
+                    let v_pivot = (base - prev_base) / dt;
+                    let dir = spring.tip_rel.normalize();
+                    let rel_radial = (spring.tip_vel - v_pivot).dot(dir).abs();
+                    assert!(
+                        rel_radial < 1e-4,
+                        "{name} (substeps={substeps}, k={k}): relative radial speed must be 0, got {rel_radial}"
+                    );
+                }
+                if k == 120 {
+                    let measured = (tip - last_tip) / dt;
+                    let gap = (measured - spring.tip_vel).length();
+                    let length = (tip - base).length();
+                    let offset = (tip - (base + spring.tip_offset)).length();
+                    assert!(
+                        spring.tip_vel.is_finite() && gap < 1e-4,
+                        "{name} (substeps={substeps}): measured={measured:?} reported={:?} gap={gap}",
+                        spring.tip_vel
+                    );
+                    assert!(
+                        (length - 0.4).abs() < 1e-5,
+                        "{name} (substeps={substeps}): rod length drifted to {length}"
+                    );
+                    if name == "still" || name.starts_with("along") {
+                        assert!(
+                            offset < 1e-5,
+                            "{name} (substeps={substeps}): axial motion must not deflect rod, offset={offset}"
+                        );
+                    } else {
+                        assert!(
+                            offset > 0.02,
+                            "{name} (substeps={substeps}): transverse motion should trail behind under drag, offset={offset}"
+                        );
+                    }
+                }
+                last_tip = tip;
+                prev_base = base;
+            }
+        }
+    }
+
+    // 1b. Zero stiffness and zero damping axial motion imparts exact +Y velocity on tick 1.
+    {
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::ZERO;
+        spring.stiffness = 0.0;
+        spring.damping = 0.0;
+        for k in 0..=2 {
+            let base = Vec3::Y * (k as f32 * dt);
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                base,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            if k >= 1 {
+                assert!(
+                    spring.tip_vel.is_finite() && (spring.tip_vel - Vec3::Y).length() < 1e-4,
+                    "zero-stiffness/zero-damping rod must carry exact +Y pivot velocity on tick {k}, got {:?}",
+                    spring.tip_vel
+                );
+            }
+        }
+    }
+
+    // 2. Steady axial translation followed by sudden stop: tip_vel holds 1 m/s along +Y, then
+    //    drops immediately to 0 on the very first stationary tick without drift or bounce.
+    {
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::ZERO;
+        spring.stiffness = 320.0;
+        spring.damping = 16.0;
+        let mut base = Vec3::ZERO;
+        for k in 0..=40 {
+            if k <= 20 {
+                base = Vec3::Y * (k as f32 * dt);
+            }
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                base,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            if k == 20 {
+                assert!(
+                    spring.tip_vel.is_finite() && (spring.tip_vel - Vec3::Y).length() < 1e-4,
+                    "moving axial tip_vel must be +Y, got {:?}",
+                    spring.tip_vel
+                );
+            }
+            if k >= 21 {
+                assert!(
+                    spring.tip_vel.is_finite() && spring.tip_vel.length() < 1e-5,
+                    "stopped axial tip_vel at k={k} must be 0, got {:?}",
+                    spring.tip_vel
+                );
+            }
+        }
+    }
+
+    // 3. Steady transverse translation followed by sudden stop: tip carries genuine forward
+    //    tangential swing momentum (`tip_vel · dir == 0`) on the stop tick and settles cleanly.
+    {
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::ZERO;
+        spring.stiffness = 320.0;
+        spring.damping = 16.0;
+        let mut base = Vec3::ZERO;
+        for k in 0..=120 {
+            if k <= 60 {
+                base = Vec3::X * (k as f32 * dt);
+            }
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                base,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            if k == 60 {
+                assert!(
+                    spring.tip_vel.is_finite() && (spring.tip_vel - Vec3::X).length() < 1e-4,
+                    "steady transverse tip_vel must be +X, got {:?}",
+                    spring.tip_vel
+                );
+            }
+            if k == 61 {
+                let dir = spring.tip_rel.normalize();
+                assert!(
+                    spring.tip_vel.x > 0.4 && spring.tip_vel.dot(dir).abs() < 1e-4,
+                    "sudden transverse stop must preserve purely tangential forward inertia, vel={:?} dir={dir:?}",
+                    spring.tip_vel
+                );
+            }
+        }
+        assert!(
+            spring.tip_vel.is_finite() && spring.tip_vel.length() < 1e-3,
+            "transverse swing must settle after halt, got {:?}",
+            spring.tip_vel
+        );
+    }
+
+    // 4. Cone-clamped steady transverse motion (`max_angle_deg = 3.0`, `0.0`, and obtuse `120.0`
+    //    where `cos_max < 0`), transient wall-contact `outward <= 0` + azimuthal rim sliding, and
+    //    exact antiparallel `dir == -rest_dir`.
+    for max_angle_deg in [3.0_f32, 0.0_f32] {
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::ZERO;
+        spring.stiffness = 100.0;
+        spring.damping = 25.0;
+        spring.max_angle_deg = max_angle_deg;
+        let cos_limit = scrim_math::dmath::cos(max_angle_deg.to_radians()) - 1e-4;
+        let mut last_tip = Vec3::ZERO;
+        let mut hit_cone_wall = false;
+        for k in 0..=120 {
+            let base = Vec3::X * (k as f32 * dt * 2.0);
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                base,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            let dir = spring.tip_rel.normalize();
+            let d = dir.dot(Vec3::NEG_Y);
+            assert!(
+                d >= cos_limit,
+                "cone limit violated for max_angle_deg={max_angle_deg} at k={k}: dot={d}"
+            );
+            if max_angle_deg > 0.0 && d <= cos_limit + 5e-4 {
+                hit_cone_wall = true;
+            }
+            let tip = base + model.bones[0].transform_point(spring.tip_offset);
+            if k == 120 {
+                let measured = (tip - last_tip) / dt;
+                let gap = (measured - spring.tip_vel).length();
+                assert!(
+                    spring.tip_vel.is_finite() && gap < 1e-3,
+                    "cone-clamped (max_angle_deg={max_angle_deg}): measured={measured:?} reported={:?} gap={gap}",
+                    spring.tip_vel
+                );
+            }
+            last_tip = tip;
+        }
+        if max_angle_deg > 0.0 {
+            assert!(
+                hit_cone_wall,
+                "test setup for max_angle_deg={max_angle_deg} must actually engage the cone wall"
+            );
+        }
+    }
+
+    // 4b. Obtuse cone (`max_angle_deg = 120.0`, `cos_max = -0.5`) pushed by upward wind + lateral
+    //     azimuthal velocity: angle clamps to `<= 120°`, outward normal velocity `<= 0`, while
+    //     azimuthal Z sliding velocity is preserved cleanly; also check antiparallel `dir == -rest`.
+    {
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::new(30.0, 95.0, 0.0);
+        spring.stiffness = 1.0;
+        spring.damping = 0.5;
+        spring.max_angle_deg = 120.0;
+        let mut local = sk.bind_local_pose();
+        let mut model = ModelPose::default();
+        sk.eval_model_pose(&local, &mut model);
+        step_spring_bone(
+            &sk,
+            &mut local,
+            &mut model,
+            0,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            &mut spring,
+            dt,
+            3,
+        )
+        .unwrap();
+        // Inject azimuthal +Z velocity once initialized so rim sliding is non-zero.
+        spring.tip_vel = Vec3::new(0.0, 0.0, 3.0);
+        let mut hit_obtuse_wall = false;
+        for _ in 0..40 {
+            local = sk.bind_local_pose();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            let dir = spring.tip_rel.normalize();
+            let d = dir.dot(Vec3::NEG_Y);
+            assert!(
+                d >= -0.5 - 1e-4,
+                "120 deg obtuse cone violated: dot={d} dir={dir:?}"
+            );
+            if d <= -0.49 {
+                hit_obtuse_wall = true;
+                // Outward cone tangent at 120 deg: p_unit * cos(120) - rest * sin(120).
+                let perp = (dir - Vec3::NEG_Y * d).normalize();
+                let out_n = (perp * (-0.5) - Vec3::NEG_Y * (3.0_f32.sqrt() * 0.5)).normalize();
+                assert!(
+                    spring.tip_vel.dot(out_n) <= 1e-4,
+                    "obtuse cone wall leaked outward velocity: {}",
+                    spring.tip_vel.dot(out_n)
+                );
+            }
+        }
+        assert!(
+            hit_obtuse_wall,
+            "test setup must actually engage the 120 deg obtuse cone wall"
+        );
+        assert!(
+            spring.tip_vel.z.abs() > 0.05,
+            "azimuthal rim sliding velocity must not be zeroed by cone wall, got {:?}",
+            spring.tip_vel
+        );
+
+        // Exact antiparallel `dir == -rest_dir` (+Y when rest is -Y) remains finite, conserved,
+        // and clamped inside the 120 deg cone.
+        spring.tip_rel = Vec3::Y * 0.4;
+        spring.tip_pos = Vec3::Y * 0.4;
+        spring.tip_vel = Vec3::ZERO;
+        spring.gravity = Vec3::ZERO;
+        local = sk.bind_local_pose();
+        sk.eval_model_pose(&local, &mut model);
+        step_spring_bone(
+            &sk,
+            &mut local,
+            &mut model,
+            0,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            &mut spring,
+            dt,
+            3,
+        )
+        .unwrap();
+        assert!(spring.tip_pos.is_finite() && spring.tip_vel.is_finite());
+        assert!((spring.tip_rel.length() - 0.4).abs() < 1e-5);
+        assert!(
+            spring.tip_rel.normalize().dot(Vec3::NEG_Y) >= -0.5 - 1e-4,
+            "antiparallel fallback must lie within the 120 deg cone, got {:?}",
+            spring.tip_rel
+        );
+    }
+
+    // 5. Rotating parent pivot (stationary body_pos, spinning body_rot with offset child bone):
+    //    `(tip_vel - v_pivot) · dir == 0` holds strictly across the circular arc.
+    {
+        let arm = Skeleton::new(
+            "arm",
+            vec![
+                Bone::new("root", None, Trs::IDENTITY),
+                Bone::new("tassel", Some(0), Trs::from_translation(Vec3::X * 0.6)),
+            ],
+        )
+        .unwrap();
+        let mut spring = AnimSpringBone::new("tassel", Vec3::NEG_Y * 0.35);
+        spring.gravity = Vec3::new(0.0, -9.81, 0.0);
+        spring.stiffness = 120.0;
+        spring.damping = 8.0;
+        let omega = 2.0_f32;
+        let mut prev_origin = Vec3::ZERO;
+        for k in 0..=60 {
+            let rot = quat_from_rotation_y(omega * (k as f32) * dt);
+            let mut local = arm.bind_local_pose();
+            let mut model = ModelPose::default();
+            arm.eval_model_pose(&local, &mut model);
+            let origin = quat_rotate_vec3(rot, model.bones[1].translation);
+            step_spring_bone(
+                &arm,
+                &mut local,
+                &mut model,
+                1,
+                Vec3::ZERO,
+                rot,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+            if k >= 1 {
+                let v_pivot = (origin - prev_origin) / dt;
+                let dir = spring.tip_rel.normalize();
+                let rel_radial = (spring.tip_vel - v_pivot).dot(dir).abs();
+                assert!(
+                    rel_radial < 1e-4,
+                    "rotating pivot k={k}: relative radial velocity must be 0, got {rel_radial}"
+                );
+            }
+            prev_origin = origin;
+        }
+    }
+
+    // 6. Paused `dt == 0.0` semantics (uninitialized no-op; initialized preserves state AND
+    //    cone-clamps pose even across a 180° body flip) + atomic `E-ANIM` rejection of invalid
+    //    dt, degenerate quaternions (`body_rot`, bone rotation, AND parent rotation), and bad fields.
+    {
+        // Uninitialized `dt == 0.0` leaves spring untouched.
+        let mut uninit = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        let uninit_before = uninit.clone();
+        let mut local = sk.bind_local_pose();
+        let mut model = ModelPose::default();
+        sk.eval_model_pose(&local, &mut model);
+        step_spring_bone(
+            &sk,
+            &mut local,
+            &mut model,
+            0,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            &mut uninit,
+            0.0,
+            3,
+        )
+        .unwrap();
+        assert_eq!(uninit, uninit_before);
+
+        // Initialized `dt == 0.0` preserves state AND enforces `max_angle_deg` if body rotates.
+        let mut spring = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        spring.gravity = Vec3::ZERO;
+        spring.max_angle_deg = 15.0;
+        step_spring_bone(
+            &sk,
+            &mut local,
+            &mut model,
+            0,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            &mut spring,
+            dt,
+            3,
+        )
+        .unwrap();
+        step_spring_bone(
+            &sk,
+            &mut local,
+            &mut model,
+            0,
+            Vec3::Y * dt,
+            Quat::IDENTITY,
+            &mut spring,
+            dt,
+            3,
+        )
+        .unwrap();
+        let before_pause = spring.clone();
+        assert!((before_pause.tip_vel - Vec3::Y).length() < 1e-4);
+
+        // 90° and 180° body flips at `dt == 0.0`: state stays identical AND solved bone stays <= 15°.
+        for flip_rot in [
+            quat_from_rotation_z(std::f32::consts::FRAC_PI_2),
+            quat_from_rotation_x(std::f32::consts::PI),
+        ] {
+            let mut local_p = sk.bind_local_pose();
+            let mut model_p = ModelPose::default();
+            sk.eval_model_pose(&local_p, &mut model_p);
+            step_spring_bone(
+                &sk,
+                &mut local_p,
+                &mut model_p,
+                0,
+                Vec3::new(0.0, -1.0, 0.0),
+                flip_rot,
+                &mut spring,
+                0.0,
+                3,
+            )
+            .unwrap();
+            assert_eq!(
+                spring, before_pause,
+                "dt == 0.0 must preserve tip_pos, tip_vel, tip_rel, and prev_origin"
+            );
+            let solved_dir = quat_rotate_vec3(
+                scrim_math::spatial::quat_mul(flip_rot, model_p.bones[0].rotation),
+                Vec3::NEG_Y,
+            )
+            .normalize();
+            let rest_dir = quat_rotate_vec3(flip_rot, Vec3::NEG_Y).normalize();
+            assert!(
+                solved_dir.dot(rest_dir) >= scrim_math::dmath::cos(15.0_f32.to_radians()) - 1e-4,
+                "dt == 0.0 pose violated max_angle_deg=15: dot={}",
+                solved_dir.dot(rest_dir)
+            );
+        }
+
+        // Invalid dt and bad spring state fail atomically.
+        let before_all = (local.clone(), model.clone(), spring.clone());
+        for bad_dt in [-0.01_f32, f32::NAN, f32::INFINITY] {
+            let err = step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                Vec3::Y * dt,
+                Quat::IDENTITY,
+                &mut spring,
+                bad_dt,
+                3,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "E-ANIM");
+            assert_eq!((local.clone(), model.clone(), spring.clone()), before_all);
+        }
+
+        // Standalone negative checks for initialized `prev_origin`/`tip_pos` bounds & NaN fields,
+        // plus invalid scalar parameters (`tip_offset`, `stiffness`, `damping`, `max_angle_deg`).
+        let mut bad_cases = Vec::new();
+        let mut s_inf_origin = spring.clone();
+        s_inf_origin.prev_origin = Vec3::new(f32::INFINITY, 0.0, 0.0);
+        bad_cases.push(s_inf_origin);
+        let mut s_oob_origin = spring.clone();
+        s_oob_origin.prev_origin = Vec3::new(2e9, 0.0, 0.0);
+        bad_cases.push(s_oob_origin);
+        let mut s_oob_pos = spring.clone();
+        s_oob_pos.tip_pos = Vec3::new(2e9, 0.0, 0.0);
+        bad_cases.push(s_oob_pos);
+        let mut s_nan_rel = spring.clone();
+        s_nan_rel.tip_rel = Vec3::new(f32::NAN, 0.0, 0.0);
+        bad_cases.push(s_nan_rel);
+        let mut s_nan_vel = spring.clone();
+        s_nan_vel.tip_vel = Vec3::new(0.0, f32::NAN, 0.0);
+        bad_cases.push(s_nan_vel);
+        let mut s_nan_pos = spring.clone();
+        s_nan_pos.tip_pos = Vec3::new(0.0, 0.0, f32::NAN);
+        bad_cases.push(s_nan_pos);
+        let mut s_tiny_off = spring.clone();
+        s_tiny_off.tip_offset = Vec3::new(1e-6, 0.0, 0.0);
+        bad_cases.push(s_tiny_off);
+        let mut s_neg_k = spring.clone();
+        s_neg_k.stiffness = -1.0;
+        bad_cases.push(s_neg_k);
+        let mut s_neg_c = spring.clone();
+        s_neg_c.damping = -1.0;
+        bad_cases.push(s_neg_c);
+        let mut s_bad_ang = spring.clone();
+        s_bad_ang.max_angle_deg = 200.0;
+        bad_cases.push(s_bad_ang);
+        for mut bad_spring in bad_cases {
+            let (l0, m0) = (local.clone(), model.clone());
+            let expected_bits = (
+                bad_spring.tip_pos.to_array().map(f32::to_bits),
+                bad_spring.tip_vel.to_array().map(f32::to_bits),
+                bad_spring.prev_origin.to_array().map(f32::to_bits),
+                bad_spring.tip_rel.to_array().map(f32::to_bits),
+            );
+            let err = step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                Vec3::Y * dt,
+                Quat::IDENTITY,
+                &mut bad_spring,
+                dt,
+                3,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "E-ANIM");
+            assert_eq!((local.clone(), model.clone()), (l0, m0));
+            assert_eq!(
+                (
+                    bad_spring.tip_pos.to_array().map(f32::to_bits),
+                    bad_spring.tip_vel.to_array().map(f32::to_bits),
+                    bad_spring.prev_origin.to_array().map(f32::to_bits),
+                    bad_spring.tip_rel.to_array().map(f32::to_bits),
+                ),
+                expected_bits
+            );
+        }
+
+        // Degenerate quaternions (zero, NaN, 1e-20, 1e20, and exact Pass 2 P1 #1 pairwise-dot4
+        // overflow quaternion) on body_rot, bone, AND parent fail atomically across `dt > 0` and `0`.
+        let chain = Skeleton::new(
+            "chain",
+            vec![
+                Bone::new("root", None, Trs::IDENTITY),
+                Bone::new("child", Some(0), Trs::from_translation(Vec3::X * 0.5)),
+            ],
+        )
+        .unwrap();
+        let bad_quats = [
+            Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+            Quat::from_xyzw(1e-20, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(1e20, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(
+                f32::from_bits(0x5f7f_ffff),
+                f32::from_bits(0x5980_0000),
+                f32::from_bits(0x5900_0000),
+                f32::from_bits(0x5900_0000),
+            ),
+        ];
+        let trs_bit_eq = |a: &Trs, b: &Trs| -> bool {
+            a.translation.to_array().map(f32::to_bits) == b.translation.to_array().map(f32::to_bits)
+                && a.rotation.to_array().map(f32::to_bits)
+                    == b.rotation.to_array().map(f32::to_bits)
+                && a.scale.to_array().map(f32::to_bits) == b.scale.to_array().map(f32::to_bits)
+        };
+        for test_dt in [dt, 0.0] {
+            for &bq in &bad_quats {
+                let mut sp = AnimSpringBone::new("child", Vec3::NEG_Y * 0.3);
+                sp.initialized = true;
+                sp.tip_rel = Vec3::NEG_Y * 0.3;
+                sp.tip_pos = Vec3::new(0.5, -0.3, 0.0);
+                sp.prev_origin = Vec3::new(0.5, 0.0, 0.0);
+
+                // Bad body_rot
+                let mut l = chain.bind_local_pose();
+                let mut m = ModelPose::default();
+                chain.eval_model_pose(&l, &mut m);
+                let snap = (l.clone(), m.clone(), sp.clone());
+                let err = step_spring_bone(
+                    &chain,
+                    &mut l,
+                    &mut m,
+                    1,
+                    Vec3::ZERO,
+                    bq,
+                    &mut sp,
+                    test_dt,
+                    3,
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "E-ANIM");
+                assert!(err.message.contains("body_rot"), "{}", err.message);
+                assert_eq!((l, m, sp.clone()), snap);
+
+                // Bad bone rotation
+                let mut l = chain.bind_local_pose();
+                let mut m = ModelPose::default();
+                chain.eval_model_pose(&l, &mut m);
+                m.bones[1].rotation = bq;
+                let (l0, m0, sp0) = (l.clone(), m.clone(), sp.clone());
+                let err = step_spring_bone(
+                    &chain,
+                    &mut l,
+                    &mut m,
+                    1,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    &mut sp,
+                    test_dt,
+                    3,
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "E-ANIM");
+                assert!(
+                    err.message.contains("model bone rotation"),
+                    "{}",
+                    err.message
+                );
+                assert_eq!(l, l0);
+                assert_eq!(sp, sp0);
+                assert!(m.bones.iter().zip(&m0.bones).all(|(a, b)| trs_bit_eq(a, b)));
+
+                // Bad parent rotation
+                let mut l = chain.bind_local_pose();
+                let mut m = ModelPose::default();
+                chain.eval_model_pose(&l, &mut m);
+                m.bones[0].rotation = bq;
+                let (l0, m0, sp0) = (l.clone(), m.clone(), sp.clone());
+                let err = step_spring_bone(
+                    &chain,
+                    &mut l,
+                    &mut m,
+                    1,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    &mut sp,
+                    test_dt,
+                    3,
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "E-ANIM");
+                assert!(
+                    err.message.contains("parent model bone rotation"),
+                    "{}",
+                    err.message
+                );
+                assert_eq!(l, l0);
+                assert_eq!(sp, sp0);
+                assert!(m.bones.iter().zip(&m0.bones).all(|(a, b)| trs_bit_eq(a, b)));
+            }
+        }
+    }
+
+    // 7. Full ECS Sim snapshot/restore mid-motion + paused `Time::paused = true` with moving
+    //    `Transform` + `AnimSpringBone` reflection JSON get/set & `E-RANGE` bounds.
+    {
+        let app = anim_app(30);
+        let mut lib = AnimLibrary::new();
+        lib.add_skeleton(sk.clone()).unwrap();
+        lib.add_clip(AnimClip::new("idle", 1.0, None, vec![], vec![]).unwrap())
+            .unwrap();
+
+        let make_sim = || {
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<AnimLibrary>()
+                .unwrap()
+                .replace(lib.clone());
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::default());
+            sim.world.insert(e, AnimPlayer::new("bar", "idle"));
+            let mut sb = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+            sb.gravity = Vec3::ZERO;
+            sb.stiffness = 320.0;
+            sb.damping = 16.0;
+            sim.world.insert(e, sb);
+            (sim, e)
+        };
+
+        let (mut full, e_full) = make_sim();
+        let (mut split, e_split) = make_sim();
+        for k in 0..40 {
+            let y = (k as f32) * dt;
+            full.world
+                .try_column_mut::<Transform>()
+                .unwrap()
+                .get_mut(e_full)
+                .unwrap()
+                .translation
+                .y = y;
+            full.step().unwrap();
+        }
+        for k in 0..20 {
+            let y = (k as f32) * dt;
+            split
+                .world
+                .try_column_mut::<Transform>()
+                .unwrap()
+                .get_mut(e_split)
+                .unwrap()
+                .translation
+                .y = y;
+            split.step().unwrap();
+        }
+        let snap = split.snapshot();
+        let (mut restored, _) = make_sim();
+        restored.restore(&snap).unwrap();
+        for k in 20..40 {
+            let y = (k as f32) * dt;
+            restored
+                .world
+                .try_column_mut::<Transform>()
+                .unwrap()
+                .get_mut(e_split)
+                .unwrap()
+                .translation
+                .y = y;
+            restored.step().unwrap();
+        }
+        assert_eq!(restored.hash().unwrap(), full.hash().unwrap());
+        let sb_full = full
+            .world
+            .try_column::<AnimSpringBone>()
+            .unwrap()
+            .get(e_full)
+            .unwrap()
+            .clone();
+        let sb_rest = restored
+            .world
+            .try_column::<AnimSpringBone>()
+            .unwrap()
+            .get(e_split)
+            .unwrap()
+            .clone();
+        assert_eq!(sb_rest, sb_full);
+        assert!(
+            sb_full.tip_vel.is_finite() && (sb_full.tip_vel - Vec3::Y).length() < 1e-4,
+            "ECS moving spring tip_vel must track +Y velocity, got {:?}",
+            sb_full.tip_vel
+        );
+
+        // Paused ECS tick leaves spring state unchanged even if Transform moves while paused.
+        full.world.try_resource_mut::<Time>().unwrap().paused = true;
+        full.world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(e_full)
+            .unwrap()
+            .translation
+            .y += 1.0;
+        full.step().unwrap();
+        let sb_paused = full
+            .world
+            .try_column::<AnimSpringBone>()
+            .unwrap()
+            .get(e_full)
+            .unwrap()
+            .clone();
+        assert_eq!(sb_paused, sb_full);
+
+        // Reflected JSON get/set and E-RANGE check on `prev_origin` and `tip_rel`.
+        let mut rsb = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        rsb.set("prev_origin", &json!([100_000.5, 0.0, 0.0]))
+            .unwrap();
+        assert_eq!(
+            rsb.get("prev_origin").unwrap(),
+            json!([100_000.5, 0.0, 0.0])
+        );
+        assert_eq!(
+            rsb.set("prev_origin", &json!([2_000_000_000.0, 0.0, 0.0]))
+                .unwrap_err()
+                .code,
+            "E-RANGE"
+        );
+        assert_eq!(
+            rsb.set("tip_rel", &json!([25.0, 0.0, 0.0]))
+                .unwrap_err()
+                .code,
+            "E-RANGE"
+        );
+    }
+
+    // 8. Pass 1 P1 #1 boundary coordinates (`MAX_ANIM_COORD = 100_000 m`), tiny `1 mm` tip at
+    //    large coordinates, `MAX_POSE_COORD` explicit rejection, and teleport + post-teleport settling.
+    {
+        // Exact Pass 1 P1 #1 counterexample: stationary at `(100_000.0, 0, 0)` with `tip_offset = (0.4, -0.3, 0)`
+        // and `max_angle_deg = 10.0`: zero phantom velocity, exact 0.5 m rod length, and 0° deflection.
+        let mut spring = AnimSpringBone::new("rod", Vec3::new(0.4, -0.3, 0.0));
+        spring.gravity = Vec3::ZERO;
+        spring.stiffness = 320.0;
+        spring.damping = 16.0;
+        spring.max_angle_deg = 10.0;
+        let boundary = Vec3::new(100_000.0, 0.0, 0.0);
+        for _ in 0..=20 {
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                boundary,
+                Quat::IDENTITY,
+                &mut spring,
+                dt,
+                3,
+            )
+            .unwrap();
+        }
+        assert!(
+            spring.tip_vel.length() < 1e-6,
+            "stationary boundary bone must have zero tip_vel, got {:?}",
+            spring.tip_vel
+        );
+        assert!(
+            (spring.tip_rel.length() - 0.5).abs() < 1e-5,
+            "boundary bone must preserve 0.5 m rod length, got {}",
+            spring.tip_rel.length()
+        );
+        let rest_dir = Vec3::new(0.4, -0.3, 0.0).normalize();
+        assert!(
+            spring.tip_rel.normalize().dot(rest_dir)
+                >= scrim_math::dmath::cos(10.0_f32.to_radians()),
+            "boundary bone violated 10 deg cone limit: rel={:?}",
+            spring.tip_rel
+        );
+
+        // Moving ALONG the large X axis across `100_000.0 -> 100_004.0` with a tiny `1 mm` tip:
+        // `tip_rel` preserves exact `1 mm` length without `f32` collapse and `tip_vel` tracks +X.
+        let mut tiny = AnimSpringBone::new("rod", Vec3::new(0.001, 0.0, 0.0));
+        tiny.gravity = Vec3::ZERO;
+        tiny.stiffness = 320.0;
+        tiny.damping = 16.0;
+        for k in 0..=60 {
+            // Move by 1/8 m per tick (exact in f32 at 100_000 m, speed = 3.75 m/s).
+            let base = Vec3::new(100_000.0 + (k as f32) * 0.125, 0.0, 0.0);
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                base,
+                Quat::IDENTITY,
+                &mut tiny,
+                dt,
+                3,
+            )
+            .unwrap();
+        }
+        assert!(
+            (tiny.tip_rel.length() - 0.001).abs() < 1e-6,
+            "1 mm tip at 100_000 m must not collapse, got {}",
+            tiny.tip_rel.length()
+        );
+        assert!(
+            (tiny.tip_vel - Vec3::new(3.75, 0.0, 0.0)).length() < 1e-3,
+            "large-X moving tip_vel must track 3.75 m/s along +X, got {:?}",
+            tiny.tip_vel
+        );
+
+        // Exceeding exact `f64` `MAX_POSE_COORD - tip_len` fails loudly and atomically with E-ANIM
+        // (including `f32`-absorbed `(1e9, 0, 0) + (10, 10, 10)` and `(999_999_872, 0, 0) + (0, 160, 0)`).
+        for (pos_oob, off_oob) in [
+            (Vec3::new(2e9, 0.0, 0.0), Vec3::new(0.001, 0.0, 0.0)),
+            (Vec3::new(1e9, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)),
+            (
+                Vec3::new(999_999_872.0, 0.0, 0.0),
+                Vec3::new(0.0, 160.0, 0.0),
+            ),
+        ] {
+            let mut local = sk.bind_local_pose();
+            let mut model = ModelPose::default();
+            sk.eval_model_pose(&local, &mut model);
+            let mut sp = AnimSpringBone::new("rod", off_oob);
+            let snap = (local.clone(), model.clone(), sp.clone());
+            let err = step_spring_bone(
+                &sk,
+                &mut local,
+                &mut model,
+                0,
+                pos_oob,
+                Quat::IDENTITY,
+                &mut sp,
+                dt,
+                3,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "E-ANIM");
+            assert_eq!((local, model, sp), snap);
+        }
+
+        // Instantaneous 1000 m teleport clamps velocity <= 500 m/s, conserves rod length,
+        // and settles smoothly on subsequent ticks `k + 1..`.
+        let mut tele = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        tele.gravity = Vec3::ZERO;
+        tele.stiffness = 320.0;
+        tele.damping = 16.0;
+        let tele_start = Vec3::new(50_000.0, 0.0, 0.0);
+        let mut l = sk.bind_local_pose();
+        let mut m = ModelPose::default();
+        sk.eval_model_pose(&l, &mut m);
+        step_spring_bone(
+            &sk,
+            &mut l,
+            &mut m,
+            0,
+            tele_start,
+            Quat::IDENTITY,
+            &mut tele,
+            dt,
+            3,
+        )
+        .unwrap();
+
+        let tele_end = Vec3::new(51_000.0, 1.0, 0.0);
+        for step_i in 0..=60 {
+            l = sk.bind_local_pose();
+            sk.eval_model_pose(&l, &mut m);
+            step_spring_bone(
+                &sk,
+                &mut l,
+                &mut m,
+                0,
+                tele_end,
+                Quat::IDENTITY,
+                &mut tele,
+                dt,
+                3,
+            )
+            .unwrap();
+            assert!(
+                tele.tip_vel.is_finite() && tele.tip_vel.length() <= 500.0 + 1e-3,
+                "post-teleport step {step_i}: tip_vel must stay clamped <= 500 m/s, got {:?}",
+                tele.tip_vel
+            );
+            assert!(
+                (tele.tip_rel.length() - 0.4).abs() < 1e-5,
+                "post-teleport step {step_i}: rod length must stay 0.4 m, got {}",
+                tele.tip_rel.length()
+            );
+        }
+        assert!(
+            tele.tip_vel.length() < 0.05,
+            "post-teleport spring must settle smoothly, got {:?}",
+            tele.tip_vel
+        );
+
+        // `AnimSpringBone::validate` rejects out-of-range `prev_origin` and `tip_rel`.
+        let mut bad_sb = AnimSpringBone::new("rod", Vec3::NEG_Y * 0.4);
+        bad_sb.prev_origin = Vec3::new(2e9, 0.0, 0.0);
+        assert_eq!(
+            bad_sb
+                .validate(scrim_core::Entity {
+                    index: 0,
+                    generation: 0,
+                })
+                .unwrap_err()
+                .code,
+            "E-ANIM"
+        );
+        bad_sb.prev_origin = Vec3::ZERO;
+        bad_sb.tip_rel = Vec3::new(25.0, 0.0, 0.0);
+        assert_eq!(
+            bad_sb
+                .validate(scrim_core::Entity {
+                    index: 0,
+                    generation: 0,
+                })
+                .unwrap_err()
+                .code,
+            "E-ANIM"
+        );
+    }
+}

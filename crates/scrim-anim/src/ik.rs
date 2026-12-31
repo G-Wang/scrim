@@ -3,17 +3,19 @@
 
 use scrim_core::Error;
 use scrim_math::dmath;
-use scrim_math::glam::{Quat, Vec3};
+use scrim_math::glam::{DVec3, Quat, Vec3};
 use scrim_math::spatial::{
-    normalize4, quat_from_axis_angle, quat_from_rotation_arc, quat_mul, quat_rotate_vec3, slerp,
+    dot4, normalize4, quat_from_axis_angle, quat_from_rotation_arc, quat_mul, quat_rotate_vec3,
+    slerp,
 };
 
 use crate::anim_err;
+use crate::metrics::MAX_POSE_COORD;
 use crate::skeleton::{
     LocalPose, ModelPose, Skeleton, quat_conjugate, try_normalize_vec3, vec3_cross, vec3_dot,
     vec3_len,
 };
-use crate::types::{AnimSpringBone, MAX_ANIM_COORD};
+use crate::types::{AnimSpringBone, MAX_ANIM_COORD, canon_vec3, vec3_in_range};
 
 mod socket;
 pub use socket::{
@@ -351,9 +353,24 @@ pub fn solve_look_at(
 /// Steps a deterministic fixed-substep secondary-motion spring bone and applies its
 /// cone-clamped swing rotation to `bone_idx`, refreshing `model`.
 ///
-/// Both poses must match the skeleton. Evaluate `model` from `local`
-/// with [`Skeleton::eval_model_pose`] before the first solve. Mismatched
-/// bone counts return `E-ANIM` before any state is changed.
+/// The rod-length velocity projection accounts for moving-pivot velocity
+/// `v_pivot = clamp((origin_w - spring.prev_origin) / dt, 500.0)` so the inextensible constraint
+/// enforces `(tip_vel - v_pivot) · dir == 0` (up to the `500 m/s` velocity saturation cap),
+/// preserving axial and transverse world-space velocity when translating and stopping cleanly on
+/// sudden halt. Integration operates in pivot-relative `f64` coordinates (`spring.tip_rel`) so rod
+/// length, cone limits, and stationary velocity remain accurate even at large world coordinates
+/// (`|origin_w| <= MAX_POSE_COORD - tip_len`). `tip_offset` is interpreted in unscaled bone-local
+/// meters, and `substeps` is clamped to `1..=8`.
+///
+/// When `dt == 0.0`, an uninitialized spring is left untouched (`initialized` remains `false`); an
+/// already-initialized spring preserves `tip_pos`, `tip_vel`, `tip_rel`, and `prev_origin` intact
+/// while re-applying its cone-clamped orientation to `local` and `model`. Reset `spring.initialized
+/// = false` across teleports or disable/re-enable gaps to avoid single-tick pivot-velocity spikes.
+///
+/// Both poses must match the skeleton. Evaluate `model` from `local` with
+/// [`Skeleton::eval_model_pose`] before the first solve. Mismatched bone counts, non-finite or
+/// degenerate quaternions (including `bone_idx`'s parent rotation), out-of-range coordinates, or
+/// invalid scalar parameters return `E-ANIM` before any state is changed.
 #[allow(clippy::too_many_arguments)]
 pub fn step_spring_bone(
     skeleton: &Skeleton,
@@ -374,78 +391,295 @@ pub fn step_spring_bone(
             bones.len()
         )));
     }
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(anim_err(format!(
+            "step_spring_bone: dt={dt} must be finite and >= 0"
+        )));
+    }
+    if !spring.stiffness.is_finite() || spring.stiffness < 0.0 {
+        return Err(anim_err(format!(
+            "step_spring_bone: stiffness={} must be finite and >= 0",
+            spring.stiffness
+        )));
+    }
+    if !spring.damping.is_finite() || spring.damping < 0.0 {
+        return Err(anim_err(format!(
+            "step_spring_bone: damping={} must be finite and >= 0",
+            spring.damping
+        )));
+    }
+    if !spring.max_angle_deg.is_finite() || !(0.0..=180.0).contains(&spring.max_angle_deg) {
+        return Err(anim_err(format!(
+            "step_spring_bone: max_angle_deg={} must be finite in [0, 180]",
+            spring.max_angle_deg
+        )));
+    }
+    if !vec3_is_finite(spring.gravity)
+        || !vec3_is_finite(spring.tip_offset)
+        || !vec3_is_finite(body_pos)
+    {
+        return Err(anim_err(
+            "step_spring_bone: gravity, tip_offset, and body_pos must be finite",
+        ));
+    }
+    let Some(body_rot_n) = validate_unit_quat(body_rot) else {
+        return Err(anim_err(
+            "step_spring_bone: body_rot must be a finite non-zero quaternion",
+        ));
+    };
 
-    let tip_len = vec3_len(spring.tip_offset);
-    if tip_len < 1e-4 {
-        return Err(anim_err("step_spring_bone: tip_offset must be non-zero"));
+    let tip_len_d = dvec3_len(spring.tip_offset.as_dvec3());
+    let max_pose_d = f64::from(MAX_POSE_COORD);
+    if !tip_len_d.is_finite() || (tip_len_d as f32) < 1e-4 || tip_len_d > max_pose_d {
+        return Err(anim_err(
+            "step_spring_bone: tip_offset must be finite with length in [1e-4, MAX_POSE_COORD]",
+        ));
     }
 
     let bone_model = model.bones[bone_idx];
-    let origin_w = body_pos + quat_rotate_vec3(body_rot, bone_model.translation);
-    let anim_rot_w = normalize4(quat_mul(body_rot, bone_model.rotation));
+    if !vec3_is_finite(bone_model.translation) {
+        return Err(anim_err(
+            "step_spring_bone: model bone translation must be finite",
+        ));
+    }
+    let Some(bone_rot_n) = validate_unit_quat(bone_model.rotation) else {
+        return Err(anim_err(
+            "step_spring_bone: model bone rotation must be a finite non-zero quaternion",
+        ));
+    };
+    let parent_rot_model = match bones[bone_idx].parent {
+        Some(p) => {
+            let Some(pq_n) = validate_unit_quat(model.bones[p as usize].rotation) else {
+                return Err(anim_err(
+                    "step_spring_bone: parent model bone rotation must be a finite non-zero quaternion",
+                ));
+            };
+            pq_n
+        }
+        None => Quat::IDENTITY,
+    };
+    if spring.initialized
+        && (!vec3_in_range(spring.tip_pos, -MAX_POSE_COORD, MAX_POSE_COORD)
+            || !vec3_in_range(spring.prev_origin, -MAX_POSE_COORD, MAX_POSE_COORD)
+            || !vec3_is_finite(spring.tip_vel)
+            || !vec3_is_finite(spring.tip_rel))
+    {
+        return Err(anim_err(
+            "step_spring_bone: initialized tip_pos/prev_origin must be within MAX_POSE_COORD and tip_vel/tip_rel must be finite",
+        ));
+    }
+
+    let origin_w = body_pos + quat_rotate_vec3(body_rot_n, bone_model.translation);
+    let anim_rot_w = normalize4(quat_mul(body_rot_n, bone_rot_n));
     let rest_offset_w = quat_rotate_vec3(anim_rot_w, spring.tip_offset);
     let rest_tip_w = origin_w + rest_offset_w;
+    let max_origin_coord_d = max_pose_d - tip_len_d;
+    let origin_in_bounds = vec3_is_finite(origin_w)
+        && f64::from(origin_w.x).abs() <= max_origin_coord_d
+        && f64::from(origin_w.y).abs() <= max_origin_coord_d
+        && f64::from(origin_w.z).abs() <= max_origin_coord_d;
+    if !origin_in_bounds || !vec3_in_range(rest_tip_w, -MAX_POSE_COORD, MAX_POSE_COORD) {
+        return Err(anim_err(
+            "step_spring_bone: world-space bone origin or rest tip exceeds MAX_POSE_COORD bounds",
+        ));
+    }
     let rest_dir_w = try_normalize_vec3(rest_offset_w).unwrap_or(Vec3::NEG_Y);
+    let rest_offset_d = rest_offset_w.as_dvec3();
+    let rest_dir_d = try_normalize_dvec3(rest_offset_d).unwrap_or(rest_dir_w.as_dvec3());
 
     if !spring.initialized {
-        spring.tip_pos = clamp_vec3(rest_tip_w, -MAX_ANIM_COORD, MAX_ANIM_COORD);
+        if dt == 0.0 {
+            return Ok(());
+        }
+        spring.tip_rel = canon_vec3(rest_offset_w);
+        spring.tip_pos = canon_vec3(rest_tip_w);
         spring.tip_vel = Vec3::ZERO;
+        spring.prev_origin = canon_vec3(origin_w);
         spring.initialized = true;
         return Ok(());
     }
 
-    let n_sub = substeps.clamp(1, 8);
-    let sub_dt = dt / (n_sub as f32);
     let max_angle = spring.max_angle_deg * (std::f32::consts::PI / 180.0);
-    let cos_max = dmath::cos(max_angle);
-    let sin_max = dmath::sin(max_angle);
+    let cos_max_d = f64::from(dmath::cos(max_angle));
+    let sin_max_d = f64::from(dmath::sin(max_angle));
 
-    let mut pos = spring.tip_pos;
-    let mut vel = spring.tip_vel;
+    let origin_d = origin_w.as_dvec3();
+    let prev_origin_d = spring.prev_origin.as_dvec3();
+    let mut rel_d = if dvec3_len(spring.tip_rel.as_dvec3()) > 1e-12 {
+        spring.tip_rel.as_dvec3()
+    } else {
+        spring.tip_pos.as_dvec3() - prev_origin_d
+    };
 
-    for _ in 0..n_sub {
-        // Unconditionally A-stable backward-Euler spring-damper (`denom >= 1.0` for all
-        // `stiffness, damping, sub_dt >= 0`), preventing oscillation or blow-up at low tick rates.
-        let force = (rest_tip_w - pos) * spring.stiffness + spring.gravity;
-        let denom = 1.0 + spring.damping * sub_dt + spring.stiffness * sub_dt * sub_dt;
-        vel = clamp_vec3_len((vel + force * sub_dt) / denom, 500.0);
-        pos += vel * sub_dt;
+    if dt > 0.0 {
+        let n_sub = substeps.clamp(1, 8);
+        let dt_d = f64::from(dt);
+        let sub_dt_d = dt_d / f64::from(n_sub);
 
-        // Enforce constant bone length `tip_len` and cone half-angle `max_angle` around `rest_dir_w`.
-        let mut dir = try_normalize_vec3(pos - origin_w).unwrap_or(rest_dir_w);
-        let d = dmath::clamp(vec3_dot(dir, rest_dir_w), -1.0, 1.0);
-        if d < cos_max {
-            let perp = dir - rest_dir_w * d;
-            if let Some(p_unit) = try_normalize_vec3(perp) {
-                dir = try_normalize_vec3(rest_dir_w * cos_max + p_unit * sin_max)
-                    .unwrap_or(rest_dir_w);
+        let disp_d = origin_d - prev_origin_d;
+        let disp_len = dvec3_len(disp_d);
+        let v_pivot_d = if disp_len > 0.0 {
+            if disp_len > 500.0 * dt_d {
+                (disp_d / disp_len) * 500.0
             } else {
-                dir = rest_dir_w;
+                disp_d / dt_d
             }
+        } else {
+            DVec3::ZERO
+        };
+
+        let step_disp_d = disp_d / f64::from(n_sub);
+        let stiffness_d = f64::from(spring.stiffness);
+        let damping_d = f64::from(spring.damping);
+        let gravity_d = spring.gravity.as_dvec3();
+
+        let mut vel_d = spring.tip_vel.as_dvec3();
+
+        for _ in 0..n_sub {
+            // Advance pivot by `step_disp_d`: relative to the new substep pivot, the prior tip
+            // offset is `rel_before = rel_d - step_disp_d`, preserving full sub-micron precision
+            // without subtracting large world origins.
+            let rel_before = rel_d - step_disp_d;
+
+            // Unconditionally A-stable backward-Euler spring-damper (`denom >= 1.0` for all
+            // `stiffness, damping, sub_dt >= 0`), preventing oscillation or blow-up at low tick rates.
+            let force_d = (rest_offset_d - rel_before) * stiffness_d + gravity_d;
+            let denom_d = 1.0 + damping_d * sub_dt_d + stiffness_d * sub_dt_d * sub_dt_d;
+            vel_d = clamp_dvec3_len((vel_d + force_d * sub_dt_d) / denom_d, 500.0);
+            rel_d = rel_before + vel_d * sub_dt_d;
+
+            // Enforce constant bone length `tip_len_d` and cone half-angle `max_angle` around `rest_dir_d`.
+            let raw_dir_d = try_normalize_dvec3(rel_d).unwrap_or(rest_dir_d);
+            let (dir_d, cone_out_d, lock_cone_tangent) =
+                clamp_dir_to_cone(raw_dir_d, rest_dir_d, max_angle, cos_max_d, sin_max_d);
+            rel_d = dir_d * tip_len_d;
+
+            // Project tip velocity relative to the moving pivot onto the tangent plane of the
+            // inextensible rod constraint sphere (`(tip_vel - v_pivot) · dir == 0`), and cancel
+            // outward relative velocity into an active cone boundary.
+            let mut rel_vel_d = vel_d - v_pivot_d;
+            if lock_cone_tangent {
+                rel_vel_d = DVec3::ZERO;
+            } else {
+                let radial = dvec3_dot(rel_vel_d, dir_d);
+                rel_vel_d -= dir_d * radial;
+                if let Some(out_n) = cone_out_d {
+                    let outward = dvec3_dot(rel_vel_d, out_n);
+                    if outward > 0.0 {
+                        rel_vel_d -= out_n * outward;
+                    }
+                }
+            }
+            vel_d = clamp_dvec3_len(v_pivot_d + rel_vel_d, 500.0);
         }
-        let constrained = origin_w + dir * tip_len;
-        // Project tip velocity onto the tangent plane of the inextensible rod constraint sphere.
-        let radial = vec3_dot(vel, dir);
-        vel -= dir * radial;
-        vel = clamp_vec3_len(vel, 500.0);
-        pos = clamp_vec3(constrained, -MAX_ANIM_COORD, MAX_ANIM_COORD);
+
+        spring.tip_rel = canon_vec3(rel_d.as_vec3());
+        spring.tip_pos = clamp_vec3(
+            canon_vec3((origin_d + rel_d).as_vec3()),
+            -MAX_POSE_COORD,
+            MAX_POSE_COORD,
+        );
+        spring.tip_vel = clamp_vec3(canon_vec3(vel_d.as_vec3()), -500.0, 500.0);
+        spring.prev_origin = canon_vec3(origin_w);
     }
 
-    spring.tip_pos = pos;
-    spring.tip_vel = vel;
+    // Clamp final pose direction to the cone even on `dt == 0.0` (e.g. if `body_rot` changed while paused).
+    let raw_cur_dir_d = try_normalize_dvec3(rel_d).unwrap_or(rest_dir_d);
+    let (cur_dir_d, _, _) =
+        clamp_dir_to_cone(raw_cur_dir_d, rest_dir_d, max_angle, cos_max_d, sin_max_d);
+    let cur_dir_w = try_normalize_vec3(cur_dir_d.as_vec3()).unwrap_or(rest_dir_w);
 
-    let cur_dir_w = try_normalize_vec3(pos - origin_w).unwrap_or(rest_dir_w);
     let dq_world = quat_from_rotation_arc(rest_dir_w, cur_dir_w);
     let target_rot_w = normalize4(quat_mul(dq_world, anim_rot_w));
-    let target_rot_model = normalize4(quat_mul(quat_conjugate(body_rot), target_rot_w));
-    let parent_rot_model = bones[bone_idx]
-        .parent
-        .map_or(Quat::IDENTITY, |p| model.bones[p as usize].rotation);
+    let target_rot_model = normalize4(quat_mul(quat_conjugate(body_rot_n), target_rot_w));
     local.bones[bone_idx].rotation =
         normalize4(quat_mul(quat_conjugate(parent_rot_model), target_rot_model));
 
     skeleton.eval_model_pose(local, model);
     Ok(())
+}
+
+#[inline]
+fn clamp_dir_to_cone(
+    dir_d: DVec3,
+    rest_dir_d: DVec3,
+    max_angle: f32,
+    cos_max_d: f64,
+    sin_max_d: f64,
+) -> (DVec3, Option<DVec3>, bool) {
+    if max_angle <= 1e-6 {
+        return (rest_dir_d, None, true);
+    }
+    let d = dmath::clamp_f64(dvec3_dot(dir_d, rest_dir_d), -1.0, 1.0);
+    if d < cos_max_d {
+        let perp = dir_d - rest_dir_d * d;
+        if let Some(p_unit) = try_normalize_dvec3(perp) {
+            let clamped = try_normalize_dvec3(rest_dir_d * cos_max_d + p_unit * sin_max_d)
+                .unwrap_or(rest_dir_d);
+            let cone_out = try_normalize_dvec3(p_unit * cos_max_d - rest_dir_d * sin_max_d);
+            (clamped, cone_out, false)
+        } else {
+            (rest_dir_d, None, false)
+        }
+    } else {
+        (dir_d, None, false)
+    }
+}
+
+#[inline]
+fn validate_unit_quat(q: Quat) -> Option<Quat> {
+    if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
+        return None;
+    }
+    let len_sq = dot4(q, q);
+    if !len_sq.is_finite() || len_sq < 1e-6 {
+        return None;
+    }
+    let unit = if (len_sq - 1.0).abs() <= 2e-6 {
+        q
+    } else {
+        normalize4(q)
+    };
+    (unit.x.is_finite()
+        && unit.y.is_finite()
+        && unit.z.is_finite()
+        && unit.w.is_finite()
+        && dot4(unit, unit) >= 0.5)
+        .then_some(unit)
+}
+
+#[inline]
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+fn dvec3_dot(a: DVec3, b: DVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+#[inline]
+fn dvec3_len(v: DVec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+#[inline]
+fn try_normalize_dvec3(v: DVec3) -> Option<DVec3> {
+    let l = dvec3_len(v);
+    if !l.is_finite() || l <= 1e-12 {
+        None
+    } else {
+        Some(v / l)
+    }
+}
+
+#[inline]
+fn clamp_dvec3_len(v: DVec3, max_len: f64) -> DVec3 {
+    let l = dvec3_len(v);
+    if !l.is_finite() || l <= 0.0 {
+        return DVec3::ZERO;
+    }
+    if l > max_len { v * (max_len / l) } else { v }
 }
 
 #[inline]
@@ -455,13 +689,4 @@ fn clamp_vec3(v: Vec3, lo: f32, hi: f32) -> Vec3 {
         dmath::clamp(v.y, lo, hi),
         dmath::clamp(v.z, lo, hi),
     )
-}
-
-#[inline]
-fn clamp_vec3_len(v: Vec3, max_len: f32) -> Vec3 {
-    let l = vec3_len(v);
-    if !l.is_finite() || l <= 0.0 {
-        return Vec3::ZERO;
-    }
-    if l > max_len { v * (max_len / l) } else { v }
 }

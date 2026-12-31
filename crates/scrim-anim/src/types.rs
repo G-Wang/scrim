@@ -6,6 +6,7 @@ use scrim_math::glam::{Quat, Vec3};
 use scrim_math::spatial::{dot4, normalize4};
 
 use crate::anim_err;
+use crate::metrics::MAX_POSE_COORD;
 
 /// Maximum finite coordinate magnitude allowed for animation poses and targets (`m`).
 pub const MAX_ANIM_COORD: f32 = 100_000.0;
@@ -512,14 +513,18 @@ reflect! {
         pub gravity: Vec3 ["m/s^2"] [-100.0..=100.0] = Vec3::new(0.0, -9.81, 0.0),
         /// Maximum deflection cone half-angle (`deg`, in `[1.0, 120.0]`).
         pub max_angle_deg: f32 ["deg"] [1.0..=120.0] = 45.0,
-        /// Bone-local vector from bone origin to the simulated tip (`m`, non-zero).
+        /// Bone-local vector from bone origin to the simulated tip (`m`, non-zero; interpreted in unscaled bone-local meters).
         pub tip_offset: Vec3 ["m"] [-10.0..=10.0] = Vec3::new(0.0, -0.3, 0.0),
-        /// Internal initialization flag (`false` initializes `tip_pos` on first step without pop).
+        /// Internal initialization flag (`false` initializes `tip_pos`, `tip_rel`, and `prev_origin` on the first `dt > 0` step without pop; reset to `false` across teleports or disable/re-enable gaps).
         pub initialized: bool = false,
-        /// Simulated world-space tip position (`m`, snapshot-persisted).
-        pub tip_pos: Vec3 ["m"] [-100_000.0..=100_000.0] = Vec3::ZERO,
-        /// Simulated world-space tip velocity (`m/s`, snapshot-persisted).
+        /// Simulated world-space tip position (`m`, snapshot-persisted; updated from `origin + tip_rel` on each step, so when `initialized == true` and `tip_rel` is non-zero, `tip_rel` takes precedence over manual edits to `tip_pos`).
+        pub tip_pos: Vec3 ["m"] [-1_000_000_000.0..=1_000_000_000.0] = Vec3::ZERO,
+        /// Simulated world-space tip velocity (`m/s`, snapshot-persisted; satisfies `(tip_vel - v_pivot) · dir == 0` along the rod up to the `500 m/s` velocity saturation cap).
         pub tip_vel: Vec3 ["m/s"] [-500.0..=500.0] = Vec3::ZERO,
+        /// Previous solved world-space bone pivot position (`m`, snapshot-persisted; used to compute moving-pivot velocity across ticks).
+        pub prev_origin: Vec3 ["m"] [-1_000_000_000.0..=1_000_000_000.0] = Vec3::ZERO,
+        /// Simulated world-space offset from bone pivot to tip (`m`, snapshot-persisted; preserves sub-micron rod length and deflection precision at large world coordinates and takes precedence over `tip_pos` when `initialized == true` and non-zero).
+        pub tip_rel: Vec3 ["m"] [-20.0..=20.0] = Vec3::ZERO,
     }
 }
 
@@ -581,11 +586,13 @@ impl AnimSpringBone {
                 entity.index, entity.generation
             )));
         }
-        if !vec3_in_range(self.tip_pos, -MAX_ANIM_COORD, MAX_ANIM_COORD)
+        if !vec3_in_range(self.tip_pos, -MAX_POSE_COORD, MAX_POSE_COORD)
             || !vec3_in_range(self.tip_vel, -500.0, 500.0)
+            || !vec3_in_range(self.prev_origin, -MAX_POSE_COORD, MAX_POSE_COORD)
+            || !vec3_in_range(self.tip_rel, -20.0, 20.0)
         {
             return Err(anim_err(format!(
-                "entity {}:{} AnimSpringBone tip_pos/tip_vel out of valid range",
+                "entity {}:{} AnimSpringBone tip_pos/tip_vel/prev_origin/tip_rel out of valid range",
                 entity.index, entity.generation
             )));
         }
