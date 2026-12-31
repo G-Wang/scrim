@@ -259,6 +259,22 @@ a PR is merged.
   Parallax-Corrected Cubemap" (*ACM SIGGRAPH Talks*, 2012). Zero third-party code or probe
   assets were copied.
 
+## Workflow Skills Inspired by Published Techniques
+
+- **PhotoSkin Image-Guided Multi-State Material Authoring Workflow** (`skills/scrim-photoskin/SKILL.md`):
+  Model-agnostic Scrim surface-authoring workflow skill inspired by Ediz Ege Mercan,
+  "PhotoSkin: from picture to code" (<https://lab.edizegemercan.com/posts/photoskin/>) and
+  `EddizEge/photoskin` (<https://github.com/EddizEge/photoskin>), Copyright (c) 2026 Ediz Ege
+  Mercan, MIT License. Zero third-party code, weights, or assets were copied.
+
+- **SceneAnything Observation-Grounded Reconstruction, Visibility-Based LOD & Blind Visual Judging Protocol** (`skills/scrim-photoskin/SKILL.md`):
+  Workflow protocol concepts (camera-grounded visual iteration, visibility- and fit-based LOD
+  with explicit `inferred` tagging for unobserved regions, programmatic checks, and independent
+  blind visual comparisons) adapted from Bowen Xue, Saeed Hadadan, Fabrice Rousselle, Zahra
+  Montazeri, Ravi Ramamoorthi, and Milos Hasan, "SceneAnything: Agentic Reconstruction of
+  Large-Scale Mesh Scenes from a Single Video" (arXiv:2611.25340, Nov 2026,
+  <https://arxiv.org/abs/2611.25340>). Zero third-party code, prompts, or assets were copied.
+
 ## Optional Browser Example Dependencies (Not Linked into Rust Core)
 
 - **Three.js `0.174.0`** (`examples/web-three/index.html`, `examples/web-three/fetch-three.sh`):
