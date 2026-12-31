@@ -35,7 +35,8 @@ This runs, in order:
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 4. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`
 5. `cargo test --workspace --locked`
-6. `cargo xtask hash` self-consistency check
+6. Isolated feature-subset checks (`scrim-gltf` `--no-default-features --features render` clippy/test without `anim` or `jpeg`; `scrim-kit` `--no-default-features` clippy & `-D warnings` doc, `--no-default-features --features <feat>` clippy for each of `qa`/`physics-handoff`/`rig-helpers`/`surface-presets`, and `--no-default-features --features surface-presets` test)
+7. Determinism hash double-run self-consistency check (`hash::run_suite` × 2)
 
 ## Engine Stewardship Mantra (Triage & Scope Discipline)
 
@@ -43,7 +44,7 @@ Every engine agent reviewing PRs, triaging `[agent-friction]` issues, or scoping
 
 1. **Route every capability to the right layer — push back on core bloat:**
    - **Core crates (simulation crates, native CLI/host `scrim`, `scrim-render-ir`, `scrim-render`, and opt-in desktop runner `scrim-platform`):** Accept only when the engine hides internal state, breaks an invariant, fixes a real bug/perf bottleneck, or adds a clean, general-purpose primitive.
-   - **Opt-in companion / kit crates (cross-crate importers like `scrim-gltf`, `scrim-kit`, and planned `scrim-platform` feature bridges):** Route reusable cross-crate glue, QA helpers, procedural builders, and shader presets here — never into `scrim-math` or `examples/sandbox`.
+   - **Opt-in companion / kit crates (cross-crate importers like `scrim-gltf`, `scrim-kit`, and opt-in `scrim-platform` feature bridges such as `ui`):** Route reusable cross-crate glue, QA helpers, procedural builders, and shader presets here — never into `scrim-math` or `examples/sandbox`.
    - **Game repo:** Push back single-game art direction, specific rigs/assets, and scene-specific hacks (e.g. hardcoding `N = 2` planar reflection heights) to game code, or replace them with a general primitive.
 2. **Protect `scrim-render` hardware budgets and decompose before adding:**
    - Verify remaining `wgpu::Limits::downlevel_defaults()` and Scrim `required_limits()` headroom (`<= 16` fragment sampled textures, `<= 16` samplers/stage, `<= 12` UBOs/stage at `<= 16 KiB`, `<= 4` bind groups, `<= 1` storage buffer, default `Features::empty()`) across `shader.wgsl` and secondary shaders (`post_fx.wgsl`, etc.) before accepting any render feature.
@@ -69,3 +70,4 @@ Every engine agent reviewing PRs, triaging `[agent-friction]` issues, or scoping
 - [Build games](skills/scrim/SKILL.md) with the engine, CLI and scenarios.
 - [Maintain Scrim](skills/scrim-steward/SKILL.md) when triaging requests or reviewing engine changes.
 - [Optimize with Lean](skills/scrim-lean-perf/SKILL.md) when an engine bottleneck calls for a cheaper algorithm or higher fidelity at a fixed cost.
+- [Author image-guided surfaces](skills/scrim-photoskin/SKILL.md) with an optional, model-agnostic PBR baking / `SurfaceFieldConfig` look-dev and blind visual judging workflow.

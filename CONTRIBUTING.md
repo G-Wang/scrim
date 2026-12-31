@@ -26,9 +26,9 @@ Resolve all `P0`/`P1` findings before requesting merge.
 cargo xtask verify
 ```
 
-This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, and a determinism hash self-check.
+This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, isolated feature-subset checks for `scrim-gltf` (`--no-default-features --features render`) and `scrim-kit` (`--no-default-features` clippy/doc, per-feature clippy, and `surface-presets` test), and a determinism hash self-check.
 
-CI enforces these 10 checks on every pull request:
+On-demand CI (`workflow_dispatch`, or applying the `run-ci` label to a pull request targeting `main`; new pushes do not auto-trigger — re-apply `run-ci` or run `workflow_dispatch`) runs these 11 checks:
 - `Check, lint & test (x86_64)`
 - `Determinism (x86_64)` (Linux x86_64)
 - `Determinism (arm64)` (Linux ARM64)
@@ -36,6 +36,7 @@ CI enforces these 10 checks on every pull request:
 - `Determinism (windows-x86_64)` (Windows x86_64)
 - `Cross-arch bit-exact hash diff (x86_64 == arm64)` (4-way Linux/macOS/Windows, dev == release)
 - `Supply-chain & license check (cargo-deny)`
+- `Opt-in desktop platform workspace (crates/scrim-platform)`
 - `Out-of-tree game workspace (examples/outside)`
 - `Standalone Three.js viewer WASM bridge (examples/web-three)`
 - `Headless visual closed-loop smoke (Lavapipe)`
