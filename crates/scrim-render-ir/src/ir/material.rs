@@ -172,7 +172,9 @@ pub struct Material {
     /// When [`TransmissionConfig::factor`] `> 0.0` and `post_fx.hdr_pipeline` is enabled, the
     /// renderer snapshots the resolved opaque linear HDR color and depth before rendering
     /// translucent geometry and evaluates Snell refraction + view-space depth foreground
-    /// rejection from the final shaded normal (including `SurfaceShader::normal_offset`).
+    /// rejection from the final shaded normal (including `SurfaceShader::normal_offset`),
+    /// optionally applying per-tap Beer–Lambert depth absorption when
+    /// [`TransmissionConfig::attenuation_distance`] is `Some(distance)`.
     /// Only opaque scene geometry enters the refraction snapshot (single-pass approximation:
     /// at `factor == 1.0` and `alpha >= 0.05`, the refractive surface writes `eff_alpha = 1.0`
     /// and replaces other translucent surfaces behind it rather than double-refracting). In
@@ -201,6 +203,12 @@ fn is_default_contact_fold_frequency(v: &f32) -> bool {
 pub const MAX_TRANSMISSION_IOR: f32 = 3.0;
 /// Maximum allowed effective optical thickness (world meters) on [`TransmissionConfig::thickness`].
 pub const MAX_TRANSMISSION_THICKNESS: f32 = 16.0;
+/// Minimum allowed positive attenuation distance (world meters) on
+/// [`TransmissionConfig::attenuation_distance`] (`0.1 mm`, keeping `1.0 / distance` strictly finite).
+pub const MIN_TRANSMISSION_ATTENUATION_DISTANCE: f32 = 1e-4;
+/// Maximum allowed attenuation distance (world meters) on
+/// [`TransmissionConfig::attenuation_distance`] (`10 km`).
+pub const MAX_TRANSMISSION_ATTENUATION_DISTANCE: f32 = 10_000.0;
 
 const fn default_transmission_ior() -> f32 {
     1.5
@@ -221,9 +229,34 @@ fn is_default_transmission_attenuation_color(v: &[f32; 3]) -> bool {
 /// Opt-in glTF-style depth-aware screen-space refraction / transmission parameters on [`Material`].
 ///
 /// At [`Self::DEFAULT`] (`factor = 0.0`, `ior = 1.5`, `thickness = 0.0`,
-/// `attenuation_color = [1.0; 3]`), the renderer skips opaque scene copies and split translucent
-/// passes entirely and `Frame::ir_hash` omits the transmission extension block so existing scenes
-/// stay bit-identical.
+/// `attenuation_color = [1.0; 3]`, `attenuation_distance = None`), the renderer skips opaque scene
+/// copies and split translucent passes entirely and `Frame::ir_hash` omits the transmission
+/// extension blocks so existing scenes stay bit-identical.
+///
+/// # Open-Water Depth Absorption Limits (`attenuation_distance = Some(d)`)
+///
+/// When `attenuation_distance` is `Some(distance)` in the linear HDR refraction pass, each
+/// accepted opaque sample attenuates transmitted background radiance by Beer–Lambert transmittance
+/// `T(path) = attenuation_color ^ (path / distance)` (evaluating `exp(max(log(c) * exponent, -80.0))`
+/// with `T = 1` when `exponent == 0` or `c >= 1`, `T = 0` when `c <= 0 && exponent > 0`), where
+/// `path = min(max(z_bg - z_frag, 0), 1e15) / max(dot(-v, cam_fwd), 0.05)` is the bounded
+/// view-ray path estimate (in meters) from the refracting surface to the accepted opaque hit
+/// (exact along the camera ray at `base_coord`, and reusing the fragment's `cos_view` across
+/// Snell-displaced taps when `thickness > 1e-6 && ior > 1.0001`; respecting the Pass 1b foreground
+/// rejection mask and leaving specular/planar reflections untouched). Because this is a
+/// single-opaque-snapshot screen-space open-water approximation:
+/// - **Foreground occluders** strictly closer than the water fragment are rejected per tap (and
+///   fall back to the unrefracted pixel `base_coord` behind the water when all 4 taps are blocked).
+/// - **Off-screen refracted UVs** clamp to the viewport half-texel border before depth lookup.
+/// - **No opaque hit / sky** (`opaque_depth == 1.0`) linearizes to `camera.far`, yielding a large
+///   bounded path `min(max(far - z_frag, 0), 1e15) / max(dot(-v, cam_fwd), 0.05)` that absorbs
+///   non-white channels (`< 1.0`) toward `0` while passing pure white (`1.0`) unattenuated.
+/// - **Streaming seabed stability:** To prevent distant seabed chunk eviction from visibly popping
+///   when cleared sky depth is exposed, either choose `attenuation_distance` / `attenuation_color`
+///   so `T(stream_out_radius) < 0.01`, or place a cheap deep abyss plane beneath the water at fixed
+///   depth beyond the stream radius.
+/// - **Non-HDR passes (SDR, Pass 0r planar reflections, reflection probe bakes)** retain the
+///   existing dielectric Fresnel alpha fallback without depth-based absorption.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransmissionConfig {
@@ -242,12 +275,18 @@ pub struct TransmissionConfig {
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub thickness: f32,
     /// Linear RGB tint multiplied into transmitted background radiance (`[0.0, 1.0]` per channel,
-    /// default `[1.0, 1.0, 1.0]` clear).
+    /// default `[1.0, 1.0, 1.0]` clear). When [`Self::attenuation_distance`] is `Some(d)`, each
+    /// channel is interpreted as optical transmittance at distance `d` meters.
     #[serde(
         default = "default_transmission_attenuation_color",
         skip_serializing_if = "is_default_transmission_attenuation_color"
     )]
     pub attenuation_color: [f32; 3],
+    /// Optional Beer–Lambert attenuation distance in world meters in
+    /// `[MIN_TRANSMISSION_ATTENUATION_DISTANCE, MAX_TRANSMISSION_ATTENUATION_DISTANCE]`
+    /// (default `None` = constant `attenuation_color` tint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attenuation_distance: Option<f32>,
 }
 
 impl Default for TransmissionConfig {
@@ -263,6 +302,7 @@ impl TransmissionConfig {
         ior: default_transmission_ior(),
         thickness: 0.0,
         attenuation_color: default_transmission_attenuation_color(),
+        attenuation_distance: None,
     };
 
     /// Creates a clear transmissive configuration with `factor ∈ [0, 1]`, `ior ∈ [1, 3]`,
@@ -274,6 +314,7 @@ impl TransmissionConfig {
             ior,
             thickness,
             attenuation_color: default_transmission_attenuation_color(),
+            attenuation_distance: None,
         }
     }
 
@@ -281,6 +322,15 @@ impl TransmissionConfig {
     #[must_use]
     pub const fn with_attenuation_color(mut self, color: [f32; 3]) -> Self {
         self.attenuation_color = color;
+        self
+    }
+
+    /// Enables opt-in Beer–Lambert depth-based absorption on transmitted HDR radiance where
+    /// `attenuation_color` is the linear RGB transmittance at `distance` world meters
+    /// (`T(d) = attenuation_color ^ (d / distance)`).
+    #[must_use]
+    pub const fn with_attenuation_distance(mut self, distance: f32) -> Self {
+        self.attenuation_distance = Some(distance);
         self
     }
 
@@ -293,6 +343,7 @@ impl TransmissionConfig {
             && self.attenuation_color[0] == 1.0
             && self.attenuation_color[1] == 1.0
             && self.attenuation_color[2] == 1.0
+            && self.attenuation_distance.is_none()
     }
 
     /// Returns `true` when transmission is enabled (`factor > 0.0`).
@@ -329,6 +380,15 @@ impl TransmissionConfig {
                     "{ctx}.transmission.attenuation_color[{c}] = {v} must be finite in [0.0, 1.0]"
                 )));
             }
+        }
+        if let Some(dist) = self.attenuation_distance
+            && (!dist.is_finite()
+                || !(MIN_TRANSMISSION_ATTENUATION_DISTANCE..=MAX_TRANSMISSION_ATTENUATION_DISTANCE)
+                    .contains(&dist))
+        {
+            return Err(render_err(format!(
+                "{ctx}.transmission.attenuation_distance = {dist} must be finite in [{MIN_TRANSMISSION_ATTENUATION_DISTANCE}, {MAX_TRANSMISSION_ATTENUATION_DISTANCE}] meters"
+            )));
         }
         Ok(())
     }

@@ -1094,6 +1094,7 @@ mod highlight_ir_tests {
             ior: 1.5,
             thickness: -0.0,
             attenuation_color: [1.0; 3],
+            attenuation_distance: None,
         };
         assert!(
             f_default_neg.instances[0]
@@ -1107,12 +1108,64 @@ mod highlight_ir_tests {
         f_tint.instances[0].material.transmission.attenuation_color = [1.0, 0.5, 0.5];
         assert_ne!(f_tint.ir_hash().unwrap(), h_trans);
 
+        // Opt-in Beer-Lambert `attenuation_distance`: None preserves exact prior hash; Some(d)
+        // mutates ir_hash, round-trips through serde, and sets is_default() == false even at factor 0.
+        let mut f_dist = trans_frame.clone();
+        f_dist.instances[0].material.transmission = f_dist.instances[0]
+            .material
+            .transmission
+            .with_attenuation_distance(2.5);
+        assert_eq!(
+            f_dist.instances[0]
+                .material
+                .transmission
+                .attenuation_distance,
+            Some(2.5)
+        );
+        let h_dist = f_dist.ir_hash().unwrap();
+        assert_ne!(h_dist, h_trans);
+        let dist_json = serde_json::to_string(&f_dist.instances[0].material.transmission).unwrap();
+        assert!(dist_json.contains("attenuation_distance"));
+        let dist_rt: TransmissionConfig = serde_json::from_str(&dist_json).unwrap();
+        assert_eq!(dist_rt, f_dist.instances[0].material.transmission);
+        // Legacy JSON without `attenuation_distance` deserializes to None and matches h_trans.
+        let legacy_json =
+            serde_json::to_string(&trans_frame.instances[0].material.transmission).unwrap();
+        assert!(!legacy_json.contains("attenuation_distance"));
+        let legacy_rt: TransmissionConfig = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy_rt.attenuation_distance, None);
+        // Setting attenuation_distance at factor == 0 makes is_default() false and changes ir_hash.
+        let mut f_dist_inactive = base.clone();
+        f_dist_inactive.instances[0].material.transmission =
+            TransmissionConfig::DEFAULT.with_attenuation_distance(1.0);
+        assert!(
+            !f_dist_inactive.instances[0]
+                .material
+                .transmission
+                .is_default()
+        );
+        assert!(f_dist_inactive.validate().is_ok());
+        assert_ne!(f_dist_inactive.ir_hash().unwrap(), base_hash);
+        // Boundary min/max distances validate cleanly.
+        assert!(
+            TransmissionConfig::new(0.5, 1.333, 0.04)
+                .with_attenuation_distance(crate::MIN_TRANSMISSION_ATTENUATION_DISTANCE)
+                .validate("min_dist")
+                .is_ok()
+        );
+        assert!(
+            TransmissionConfig::new(0.5, 1.333, 0.04)
+                .with_attenuation_distance(crate::MAX_TRANSMISSION_ATTENUATION_DISTANCE)
+                .validate("max_dist")
+                .is_ok()
+        );
+
         // Clearing back to default restores exact baseline hash.
         let mut cleared = trans_frame.clone();
         cleared.instances[0].material.transmission = TransmissionConfig::DEFAULT;
         assert_eq!(cleared.ir_hash().unwrap(), base_hash);
 
-        // 3. Negative bounds and invariant rejections (including alpha_cutoff + transmission).
+        // 3. Negative bounds and invariant rejections (including alpha_cutoff + transmission & attenuation_distance).
         let bad_configs = [
             TransmissionConfig::new(-0.01, 1.5, 0.1),
             TransmissionConfig::new(1.01, 1.5, 0.1),
@@ -1127,6 +1180,19 @@ mod highlight_ir_tests {
             TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([-0.01, 1.0, 1.0]),
             TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([1.0, 1.01, 1.0]),
             TransmissionConfig::new(0.5, 1.5, 0.1).with_attenuation_color([1.0, 1.0, f32::NAN]),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(0.0),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(-0.0),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(-1.0),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(f32::NAN),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(f32::INFINITY),
+            TransmissionConfig::new(0.5, 1.333, 0.04).with_attenuation_distance(f32::NEG_INFINITY),
+            TransmissionConfig::new(0.5, 1.333, 0.04)
+                .with_attenuation_distance(crate::MIN_TRANSMISSION_ATTENUATION_DISTANCE * 0.5),
+            TransmissionConfig::new(0.5, 1.333, 0.04)
+                .with_attenuation_distance(crate::MAX_TRANSMISSION_ATTENUATION_DISTANCE + 1.0),
+            // Invalid attenuation_distance must still fail loudly even when factor == 0.0.
+            TransmissionConfig::DEFAULT.with_attenuation_distance(0.0),
+            TransmissionConfig::DEFAULT.with_attenuation_distance(f32::NAN),
         ];
         for bad in bad_configs {
             assert!(
@@ -1136,6 +1202,24 @@ mod highlight_ir_tests {
             let mut f = base.clone();
             f.instances[0].material.transmission = bad;
             assert!(f.validate().is_err(), "Frame::validate must reject {bad:?}");
+        }
+
+        // Reserved Beer-Lambert WGSL symbols must fail SurfaceShaderData::new preflight.
+        for sym in [
+            "RefractionSample",
+            "eval_beer_lambert_channel",
+            "eval_beer_lambert",
+        ] {
+            let snippet = format!(
+                "fn {sym}() -> f32 {{ return 1.0; }}\n\
+                 fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ \
+                 return surface_output_from_input(in); }}"
+            );
+            assert_eq!(
+                crate::SurfaceShaderData::new(&snippet).unwrap_err().code,
+                "E-RENDER",
+                "reserved symbol {sym} must be rejected"
+            );
         }
 
         // Unknown fields rejected (`deny_unknown_fields`).

@@ -606,6 +606,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
                 ior: 1.33,
                 thickness: 0.2,
                 attenuation_color: [1.0, 1.0, 1.0],
+                attenuation_distance: None,
             })
             .with_surface_shader(1, [[0.0; 4]; 4]);
         glass_mat.albedo = [0.2, 0.2, 0.2, 1.0];

@@ -295,6 +295,7 @@ fn warm_passes_for_size_resizes_only_size_dependent_targets_with_zero_pipeline_r
         ior: 1.5,
         thickness: 0.1,
         attenuation_color: [0.95, 0.98, 1.0],
+        attenuation_distance: None,
     });
     frame.instances.push(Instance::new(
         3,

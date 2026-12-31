@@ -669,6 +669,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_custom_mesh_budget_hash".to_string(),
         case_m8_render_ir_custom_mesh_budget_hash(),
     );
+    cases.insert(
+        "m8::render_ir_transmission_absorption_hash".to_string(),
+        case_m8_render_ir_transmission_absorption_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -11856,6 +11860,153 @@ fn case_m8_render_ir_custom_mesh_budget_hash() -> u64 {
     h.finish()
 }
 
+/// Cross-architecture determinism golden for opt-in Beer–Lambert transmission depth absorption
+/// (#298): covers gated `ir_hash` preservation when `attenuation_distance == None`, active &
+/// inactive `Some(distance)` canonical hashing, serde omission & legacy-JSON compatibility,
+/// exact `[MIN, MAX]` bounds, `-0.0`/non-finite/out-of-range `E-RENDER` rejection, and
+/// `SurfaceShader` internal symbol reservation (`RefractionSample`, `eval_beer_lambert*`).
+fn case_m8_render_ir_transmission_absorption_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        Frame, Instance, MAX_TRANSMISSION_ATTENUATION_DISTANCE,
+        MIN_TRANSMISSION_ATTENUATION_DISTANCE, Material, PostFxConfig, Primitive,
+        SurfaceShaderData, TonemapMode, TransmissionConfig,
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-transmission-absorption-v1");
+
+    let mut base = Frame {
+        post_fx: PostFxConfig {
+            hdr_pipeline: true,
+            tonemap: TonemapMode::AgX,
+            ..PostFxConfig::default()
+        },
+        ..Frame::default()
+    };
+    base.instances.push(Instance::new(
+        1,
+        "submerged_card",
+        Primitive::cube(4.0, 4.0, 0.01),
+        Vec3::new(0.0, 0.0, -2.0),
+        Material::emissive(1.0, 1.0, 1.0, 1.0),
+    ));
+    let mut water_mat = Material::matte(0.0, 0.0, 0.0, 0.09).with_transmission(
+        TransmissionConfig::new(0.86, 1.333, 0.04).with_attenuation_color([0.19, 0.54, 0.87]),
+    );
+    water_mat.albedo[3] = 0.34;
+    base.instances.push(
+        Instance::new(
+            2,
+            "water_sheet",
+            Primitive::cube(1.5, 1.0, 0.01),
+            Vec3::ZERO,
+            water_mat,
+        )
+        .with_cast_shadow(false),
+    );
+
+    // 1. Constant-tint baseline (`attenuation_distance = None`) omits the wire field and matches
+    //    clearing `attenuation_distance` back to `None`.
+    let h_const = base.ir_hash().unwrap();
+    let wire_const = serde_json::to_string(&base).unwrap();
+    assert!(!wire_const.contains("attenuation_distance"));
+    h.write_str(&h_const);
+
+    // 2. Opt-in `attenuation_distance = Some(d)` changes `ir_hash`, survives JSON round-trip,
+    //    and differentiates distinct distances & exact boundary constants.
+    let mut prev_h = h_const.clone();
+    for dist in [
+        MIN_TRANSMISSION_ATTENUATION_DISTANCE,
+        0.5_f32,
+        2.0,
+        MAX_TRANSMISSION_ATTENUATION_DISTANCE,
+    ] {
+        let mut f = base.clone();
+        f.instances[1].material.transmission = f.instances[1]
+            .material
+            .transmission
+            .with_attenuation_distance(dist);
+        let hd = f.ir_hash().unwrap();
+        assert_ne!(hd, h_const);
+        assert_ne!(hd, prev_h);
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("attenuation_distance"));
+        let rt: Frame = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt.ir_hash().unwrap(), hd);
+        h.write_f32(dist);
+        h.write_str(&hd);
+        prev_h = hd;
+    }
+
+    // Clearing back to None restores exact constant-tint hash.
+    let mut cleared = base.clone();
+    cleared.instances[1].material.transmission = cleared.instances[1]
+        .material
+        .transmission
+        .with_attenuation_distance(2.0);
+    cleared.instances[1]
+        .material
+        .transmission
+        .attenuation_distance = None;
+    assert_eq!(cleared.ir_hash().unwrap(), h_const);
+
+    // 3. Inactive (`factor = 0.0`) with valid `attenuation_distance` hashes distinctly from DEFAULT
+    //    yet still rejects invalid distances in `Frame::validate()`.
+    let mut inactive = base.clone();
+    inactive.instances[1].material.transmission = TransmissionConfig::DEFAULT;
+    let h_default = inactive.ir_hash().unwrap();
+    inactive.instances[1].material.transmission =
+        TransmissionConfig::DEFAULT.with_attenuation_distance(2.0);
+    let h_inactive_dist = inactive.ir_hash().unwrap();
+    assert_ne!(h_inactive_dist, h_default);
+    h.write_str(&h_default);
+    h.write_str(&h_inactive_dist);
+
+    // 4. Deterministic negative `E-RENDER` validation across active & inactive factor.
+    let mut rejects = 0u32;
+    for factor in [0.86_f32, 0.0] {
+        for bad_dist in [
+            0.0_f32,
+            -0.0,
+            -1.5,
+            MIN_TRANSMISSION_ATTENUATION_DISTANCE * 0.5,
+            MAX_TRANSMISSION_ATTENUATION_DISTANCE + 0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut bad = base.clone();
+            bad.instances[1].material.transmission = TransmissionConfig::new(factor, 1.333, 0.04)
+                .with_attenuation_color([0.19, 0.54, 0.87])
+                .with_attenuation_distance(bad_dist);
+            let err = bad.validate().unwrap_err();
+            assert_eq!(err.code, "E-RENDER");
+            assert!(err.message.contains("attenuation_distance"));
+            rejects += 1;
+        }
+    }
+    h.write_u32(rejects);
+
+    // 5. Reserved WGSL Beer-Lambert helper symbols rejected at preflight.
+    let mut reserved_rejects = 0u32;
+    for sym in [
+        "RefractionSample",
+        "eval_beer_lambert_channel",
+        "eval_beer_lambert",
+    ] {
+        let src = format!(
+            "fn {sym}() -> f32 {{ return 0.0; }}\nfn eval_surface(in: SurfaceInput) -> SurfaceOutput {{ return surface_output_from_input(in); }}"
+        );
+        let err = SurfaceShaderData::new(src).unwrap_err();
+        assert_eq!(err.code, "E-RENDER");
+        reserved_rejects += 1;
+    }
+    h.write_u32(reserved_rejects);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -12281,7 +12432,13 @@ mod tests {
             report.cases.get("m8::render_ir_custom_mesh_budget_hash"),
             Some(&0xceb3_3aa0_293f_59e9)
         );
-        assert_eq!(report.aggregate_hash, 0xf864_6ab3_c252_cb42);
+        assert_eq!(
+            report
+                .cases
+                .get("m8::render_ir_transmission_absorption_hash"),
+            Some(&0x98a3_5225_7bc8_ef18)
+        );
+        assert_eq!(report.aggregate_hash, 0x64a0_d4a1_3e1c_c812);
     }
 
     #[test]

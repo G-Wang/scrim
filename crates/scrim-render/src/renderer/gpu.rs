@@ -580,7 +580,14 @@ pub(super) fn build_instance_gpu(
             inst.material.transmission.attenuation_color[0],
             inst.material.transmission.attenuation_color[1],
             inst.material.transmission.attenuation_color[2],
-            0.0,
+            if inst.material.transmission.is_active() {
+                inst.material
+                    .transmission
+                    .attenuation_distance
+                    .map_or(0.0, |d| 1.0 / d)
+            } else {
+                0.0
+            },
         ],
     }
 }
