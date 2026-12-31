@@ -16,7 +16,7 @@ use crate::ir::{
 use crate::mesh::{Aabb, generate_primitive};
 use bytemuck::Zeroable;
 use scrim_core::Error;
-use scrim_core::glam::Mat4;
+use scrim_core::glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
@@ -695,6 +695,11 @@ impl Renderer {
                 } else {
                     surface_shader::SurfaceTargetFormat::Sdr
                 };
+                let face_fwd = Vec3::new(
+                    uniforms.cam_fwd[0],
+                    uniforms.cam_fwd[1],
+                    uniforms.cam_fwd[2],
+                );
                 let _ = self.encode_scene_draws(
                     &mut pass,
                     opaque_pipe,
@@ -711,7 +716,9 @@ impl Renderer {
                     &pending,
                     skin_upload.as_ref(),
                     instances,
+                    &world_aabbs,
                     camera.eye,
+                    face_fwd,
                     &visible_mask,
                 );
             }
