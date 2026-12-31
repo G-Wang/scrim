@@ -8139,3 +8139,941 @@ fn issue_275_small_arrival_tolerance_and_snapped_frontier_regressions() {
         }
     }
 }
+
+#[test]
+fn issue_279_non_coplanar_slope_portal_refinement_and_safety_regressions() {
+    use scrim_math::dmath;
+
+    let polyline_len = |wps: &[Vec3]| -> f32 {
+        wps.windows(2)
+            .map(|ab| (ab[1] - ab[0]).length())
+            .sum::<f32>()
+    };
+    let max_xz_turn_deg = |wps: &[Vec3]| -> f32 {
+        let mut worst = 0.0_f32;
+        for tri in wps.windows(3) {
+            let d0 = Vec3::new(tri[1].x - tri[0].x, 0.0, tri[1].z - tri[0].z);
+            let d1 = Vec3::new(tri[2].x - tri[1].x, 0.0, tri[2].z - tri[1].z);
+            let l0 = d0.length();
+            let l1 = d1.length();
+            if l0 > 1e-5 && l1 > 1e-5 {
+                let cos_a = dmath::clamp((d0.x * d1.x + d0.z * d1.z) / (l0 * l1), -1.0, 1.0);
+                let deg = dmath::acos(cos_a).to_degrees();
+                worst = dmath::max(worst, deg);
+            }
+        }
+        worst
+    };
+    let assert_segments_clear = |wps: &[Vec3], obs: &[ObstacleFootprint], r: f32, label: &str| {
+        for ab in wps.windows(2) {
+            for o in obs {
+                if o.blocks_path {
+                    assert!(
+                        o.blocked_interval_on_segment(ab[0], ab[1], r).is_none(),
+                        "{label}: segment {:?} -> {:?} penetrates obstacle {:?} (wps={wps:?})",
+                        ab[0],
+                        ab[1],
+                        o.center
+                    );
+                }
+            }
+        }
+    };
+
+    // 1. Exact #279 reproducer matrix: flat (0), gentle rise (+0.01), downward drop (-0.14),
+    // with off-route on-mesh obstacle (x=5) and off-mesh obstacle (x=30) across z in {0.0, 2.5}.
+    for rise in [0.0_f32, 0.01, -0.14] {
+        let p = |x: f32, z: f32| Vec3::new(x, if x > 0.0 { x * rise / 7.0 } else { 0.0 }, z);
+        let vertices = vec![
+            p(-7.0, -3.5),
+            p(-7.0, 3.5),
+            p(0.0, 3.5),
+            p(0.0, -3.5),
+            p(7.0, 3.5),
+            p(7.0, -3.5),
+        ];
+        let mesh = NavMesh::from_polys(
+            vertices,
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let tree = NavObstacle::cylinder(0.26, 1.0);
+        for (z, x) in [(0.0_f32, 5.0_f32), (2.5, 5.0), (2.5, 30.0)] {
+            let obstacles = [ObstacleFootprint::from_pose(
+                p(x, -2.4),
+                Quat::IDENTITY,
+                tree.kind,
+                tree.half_extents,
+                true,
+            )];
+            let from = p(-0.6, z);
+            let to = p(0.6, z);
+            let path = find_path(
+                &mesh,
+                from,
+                to,
+                &PathQuery {
+                    agent_radius: 0.34,
+                    obstacles: &obstacles,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(path.status, PathStatus::Complete);
+            let dist = polyline_len(&path.waypoints);
+            let edge = p(0.0, z);
+            let direct = (edge - from).length() + (to - edge).length();
+            assert!(
+                (dist - direct).abs() < 1e-4,
+                "rise={rise} x={x} z={z}: expected direct length {direct:.5}, got {dist:.5} (wps={:?})",
+                path.waypoints
+            );
+            assert!(
+                max_xz_turn_deg(&path.waypoints) < 1.0,
+                "rise={rise} x={x} z={z}: unexpected hairpin turn (wps={:?})",
+                path.waypoints
+            );
+            if rise != 0.0 && x < 7.0 {
+                assert!(
+                    path.waypoints
+                        .iter()
+                        .any(|w| w.x.abs() <= 1e-5 && (w.z - z).abs() <= 1e-4),
+                    "rise={rise} z={z}: expected grade-change surface waypoint at (0, 0, {z}), got {:?}",
+                    path.waypoints
+                );
+            }
+            assert_segments_clear(&path.waypoints, &obstacles, 0.34, "repro_279");
+        }
+    }
+
+    // 2. Multi-quad rolling terrain (12 alternating uphill/downhill quads) with an off-route
+    // obstacle on quad 10: global XZ funnel must refine ALL 11 portals in O(R) to z = 2.8.
+    {
+        let mut verts = Vec::new();
+        let mut polys = Vec::new();
+        let ys = [
+            0.0_f32, 0.12, 0.04, 0.22, 0.10, 0.35, 0.18, 0.40, 0.25, 0.50, 0.32, 0.60, 0.45,
+        ];
+        for (i, &y) in ys.iter().enumerate() {
+            let x = (i as f32) * 2.0;
+            verts.push(Vec3::new(x, y, -3.5));
+            verts.push(Vec3::new(x, y, 3.5));
+        }
+        for i in 0..12usize {
+            let a = (i * 2) as u32;
+            polys.push(PolyInput::new(vec![a, a + 1, a + 3, a + 2]));
+        }
+        let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(21.0, 0.4, -2.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.3, 1.0, 0.3),
+            true,
+        )];
+        let from = Vec3::new(0.5, mesh.poly_surface_y(0, 0.5, 2.8), 2.8);
+        let to = Vec3::new(23.5, mesh.poly_surface_y(11, 23.5, 2.8), 2.8);
+        let path = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.3,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        for wp in &path.waypoints {
+            assert!(
+                (wp.z - 2.8).abs() < 1e-3,
+                "rolling terrain waypoint bowed off z=2.8: {wp:?} (all={:?})",
+                path.waypoints
+            );
+        }
+        assert!(max_xz_turn_deg(&path.waypoints) < 0.5);
+        assert_segments_clear(&path.waypoints, &obs, 0.3, "rolling_12");
+    }
+
+    // 3. L-shaped non-coplanar corridor with a shared inner-corner vertex across 3 quads
+    // (verifies multi-segment XZ funnel apex tracking + shared-vertex fan portals).
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0), // 0
+                Vec3::new(0.0, 0.0, 4.0), // 1
+                Vec3::new(4.0, 0.0, 4.0), // 2 (shared inner corner)
+                Vec3::new(4.0, 0.0, 0.0), // 3
+                Vec3::new(8.0, 0.2, 4.0), // 4 (corner outer)
+                Vec3::new(8.0, 0.2, 0.0), // 5
+                Vec3::new(4.0, 0.4, 8.0), // 6
+                Vec3::new(8.0, 0.4, 8.0), // 7
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // west flat
+                PolyInput::new(vec![3, 2, 4, 5]), // elbow ramp
+                PolyInput::new(vec![2, 6, 7, 4]), // north ramp
+            ],
+        )
+        .unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(7.2, 0.2, 0.8),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        )];
+        let from = Vec3::new(1.0, 0.0, 3.6);
+        let to = Vec3::new(4.4, mesh.poly_surface_y(2, 4.4, 7.2), 7.2);
+        let path = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        let dist = polyline_len(&path.waypoints);
+        // Tight inner-corner wrap around (4, 0, 4): ~3.03 + ~3.23 ≈ 6.26 m (midpoint detour would be > 7.6 m).
+        assert!(
+            dist < 6.45,
+            "L-corridor should wrap tightly around inner corner (4, 0, 4), got dist={dist:.4} wps={:?}",
+            path.waypoints
+        );
+        assert_segments_clear(&path.waypoints, &obs, 0.2, "l_corridor");
+    }
+
+    // 4. Partially obstructed 3-quad slope (Pass 1 global XZ funnel blocked -> Pass 2 bisection
+    // backoff): pillar on quad 1 sits just south of z=2.5 blocking the straight line, so Pass 2
+    // slides portal crossings north/clear around the pillar instead of falling back to z=0.
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-6.0, 0.0, -4.0),
+                Vec3::new(-6.0, 0.0, 4.0),
+                Vec3::new(-2.0, 0.0, 4.0),
+                Vec3::new(-2.0, 0.0, -4.0),
+                Vec3::new(2.0, 0.15, 4.0),
+                Vec3::new(2.0, 0.15, -4.0),
+                Vec3::new(6.0, 0.15, 4.0),
+                Vec3::new(6.0, 0.15, -4.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+                PolyInput::new(vec![5, 4, 6, 7]),
+            ],
+        )
+        .unwrap();
+        // Pillar centered at (0, 0.075, 2.2) with radius 0.4 + agent 0.3 = 0.7 -> blocks z in [1.5, 2.9] at x=0,
+        // while z in [3.0, 4.0] and z in [-4.0, 1.4] remain clear.
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.1, 2.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.4, 1.0, 0.4),
+            true,
+        )];
+        let from = Vec3::new(-5.0, 0.0, 2.5);
+        let to = Vec3::new(5.0, 0.15, 2.5);
+        let path = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.3,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        assert_segments_clear(&path.waypoints, &obs, 0.3, "partial_obs_backoff");
+        let dist = polyline_len(&path.waypoints);
+        // Unrefined midpoint detour via (-2, 0, 0) -> (2, 0.15, 0) is ~11.8 m; refined path is < 10.7 m.
+        assert!(
+            dist < 10.7,
+            "partially obstructed slope should beat midpoint detour cleanly, got dist={dist:.4} wps={:?}",
+            path.waypoints
+        );
+    }
+
+    // 5. Heterogeneous `cost_mul` sloped boundary (grass 1.0 -> sloped mud 10.0):
+    // Pass 2 must minimize weighted traversal cost (Snell refraction) rather than taking the
+    // unweighted XZ straight line (`z = 1.25`) or portal midpoint (`z = 0.0`).
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-4.0, 0.0, -4.0),
+                Vec3::new(-4.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, -4.0),
+                Vec3::new(4.0, 0.2, 4.0),
+                Vec3::new(4.0, 0.2, -4.0),
+            ],
+            &[
+                PolyInput {
+                    cost_mul: 1.0,
+                    ..PolyInput::new(vec![0, 1, 2, 3])
+                },
+                PolyInput {
+                    cost_mul: 10.0,
+                    ..PolyInput::new(vec![3, 2, 4, 5])
+                },
+            ],
+        )
+        .unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(3.0, 0.15, -3.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        )];
+        let from = Vec3::new(-1.0, 0.0, 0.0);
+        let to = Vec3::new(1.0, 0.05, 2.5);
+        let path = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(path.status, PathStatus::Complete);
+        let portal_wp = path
+            .waypoints
+            .iter()
+            .copied()
+            .find(|w| w.x.abs() <= 1e-4)
+            .expect("expected portal crossing waypoint at x=0");
+        // Straight XZ crossing would be at z=1.25 (weighted cost ~17.6); Snell optimum bends to z > 2.1 (weighted cost ~12.6).
+        let straight_pt = Vec3::new(0.0, 0.0, 1.25);
+        let straight_cost = (straight_pt - from).length() + 10.0 * (to - straight_pt).length();
+        let actual_cost = (portal_wp - from).length() + 10.0 * (to - portal_wp).length();
+        assert!(
+            portal_wp.z > 2.0 && actual_cost + 2.0 < straight_cost,
+            "Snell mud refraction expected z > 2.0 and cost << {straight_cost:.3}, got wp={portal_wp:?} cost={actual_cost:.3}"
+        );
+        assert_segments_clear(&path.waypoints, &obs, 0.2, "snell_mud");
+    }
+
+    // 6. Stepped upper deck portal: (a) clear riser refines cleanly to z=2.2,
+    // (b) obstacle hanging on the vertical riser at z=2.2 is strictly rejected!
+    {
+        let mut builder = NavMeshBuilder::new(NavBuildConfig {
+            cell_size: 0.5,
+            cell_height: 0.1,
+            agent_radius: 0.25,
+            agent_height: 1.8,
+            max_climb: 0.5,
+            max_slope_deg: 45.0,
+            max_cells: 16_384,
+        });
+        builder
+            .add_ground_plane(-4.0, 4.0, -3.5, 3.5, 0.0)
+            .expect("lower deck");
+        builder
+            .add_box(
+                Vec3::new(2.0, 0.2, 0.0),
+                Vec3::new(2.0, 0.2, 3.5),
+                Quat::IDENTITY,
+            )
+            .expect("upper deck");
+        let mesh = builder.build().expect("build stepped deck");
+        let off_route = [ObstacleFootprint::from_pose(
+            Vec3::new(2.5, 0.4, -2.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 0.8, 0.25),
+            true,
+        )];
+        let from = Vec3::new(-1.5, 0.0, 2.2);
+        let to = Vec3::new(1.5, 0.4, 2.2);
+        let p_clear = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.25,
+                obstacles: &off_route,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_clear.status, PathStatus::Complete);
+        let dist_clear = polyline_len(&p_clear.waypoints);
+        // Straight across at z=2.2: 3.0 m horizontal + 0.4 m vertical riser ≈ 3.4 m (midpoint hairpin would be > 5.2 m).
+        assert!(
+            dist_clear < 3.55,
+            "clear stepped riser should refine cleanly to z=2.2 (len~3.4), got {dist_clear:.5} wps={:?}",
+            p_clear.waypoints
+        );
+        assert!(max_xz_turn_deg(&p_clear.waypoints) < 2.0);
+        assert_segments_clear(&p_clear.waypoints, &off_route, 0.25, "stepped_clear");
+
+        // Now hang a blocker strictly on the vertical riser at (0, 0.2, 2.2) and verify it
+        // genuinely intersects `p_clear` before testing the detour.
+        let riser_blocker = [
+            off_route[0],
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.2, 2.2),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.35, 0.1, 0.4),
+                true,
+            ),
+        ];
+        assert!(
+            p_clear.waypoints.windows(2).any(|ab| {
+                riser_blocker[1]
+                    .blocked_interval_on_segment(ab[0], ab[1], 0.25)
+                    .is_some()
+            }),
+            "test setup: riser_blocker must intersect the clear stepped path {:?}",
+            p_clear.waypoints
+        );
+        let p_riser = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.25,
+                obstacles: &riser_blocker,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_riser.status, PathStatus::Complete);
+        assert_segments_clear(
+            &p_riser.waypoints,
+            &riser_blocker,
+            0.25,
+            "stepped_riser_blocked",
+        );
+        for ab in p_riser.waypoints.windows(2) {
+            for s in 0..=16 {
+                let t = (s as f32) / 16.0;
+                let pt = ab[0] + (ab[1] - ab[0]) * t;
+                for (oi, o) in riser_blocker.iter().enumerate() {
+                    assert!(
+                        o.blocked_interval_on_segment(pt, pt, 0.25).is_none(),
+                        "stepped_riser_blocked sample {s} hit obstacle {oi} at {pt:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. Non-planar twisted saddle quad stitched to a flat quad:
+    // (a) off-route obstacle -> refines cleanly to (0, 0, 2.5);
+    // (b) obstacle sitting on the bent internal diagonal along z=2.5 -> rejected cleanly!
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-4.0, 0.0, -3.5),
+                Vec3::new(-4.0, 0.0, 3.5),
+                Vec3::new(0.0, 0.0, 3.5),
+                Vec3::new(0.0, 0.0, -3.5),
+                Vec3::new(4.0, 0.8, 3.5),
+                Vec3::new(4.0, -0.8, -3.5),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let off_route = [ObstacleFootprint::from_pose(
+            Vec3::new(3.0, -0.5, -2.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 0.5, 0.25),
+            true,
+        )];
+        let from = Vec3::new(-0.8, 0.0, 2.5);
+        let to = Vec3::new(2.0, mesh.poly_surface_y(1, 2.0, 2.5), 2.5);
+        let p_saddle = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &off_route,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_saddle.status, PathStatus::Complete);
+        assert_segments_clear(&p_saddle.waypoints, &off_route, 0.2, "twisted_saddle_clear");
+        let portal_wp = p_saddle
+            .waypoints
+            .iter()
+            .copied()
+            .find(|w| w.x.abs() <= 1e-4)
+            .expect("expected saddle portal crossing");
+        assert!(
+            (portal_wp.z - 2.5).abs() < 0.05,
+            "twisted saddle clear crossing should refine near z=2.5, got {portal_wp:?} wps={:?}",
+            p_saddle.waypoints
+        );
+
+        // Place an obstacle right on the bent saddle surface at (1.0, y_surf, 2.5).
+        let y_mid = mesh.poly_surface_y(1, 1.0, 2.5);
+        let saddle_blocker = [ObstacleFootprint::from_pose(
+            Vec3::new(1.0, y_mid, 2.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.35, 0.15, 0.35),
+            true,
+        )];
+        let p_saddle_blk = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &saddle_blocker,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_saddle_blk.status, PathStatus::Complete);
+        assert_segments_clear(
+            &p_saddle_blk.waypoints,
+            &saddle_blocker,
+            0.2,
+            "twisted_saddle_blocked_3d",
+        );
+        // Sample consecutive bent surface segments along the twisted quad to confirm zero penetration.
+        for ab in p_saddle_blk.waypoints.windows(2) {
+            let mut prev_pt: Option<Vec3> = None;
+            for s in 0..=32 {
+                let t = (s as f32) / 32.0;
+                let x = ab[0].x + (ab[1].x - ab[0].x) * t;
+                let z = ab[0].z + (ab[1].z - ab[0].z) * t;
+                let poly_i = if x < 0.0 { 0 } else { 1 };
+                let pt = Vec3::new(x, mesh.poly_surface_y(poly_i, x, z), z);
+                if let Some(pp) = prev_pt {
+                    assert!(
+                        saddle_blocker[0]
+                            .blocked_interval_on_segment(pp, pt, 0.2)
+                            .is_none(),
+                        "twisted saddle path penetrated surface obstacle between {pp:?} and {pt:?} (wps={:?})",
+                        p_saddle_blk.waypoints
+                    );
+                }
+                prev_pt = Some(pt);
+            }
+        }
+    }
+
+    // 8. Large-coordinate (x0 = 99_990 m) sloped quad + non-dyadic Pass 2 Snell forward/reverse symmetry.
+    {
+        let x0 = 99_990.0_f32;
+        let p =
+            |dx: f32, z: f32| Vec3::new(x0 + dx, if dx > 0.0 { dx * 0.01 / 7.0 } else { 0.0 }, z);
+        let mesh = NavMesh::from_polys(
+            vec![
+                p(-7.0, -3.5),
+                p(-7.0, 3.5),
+                p(0.0, 3.5),
+                p(0.0, -3.5),
+                p(7.0, 3.5),
+                p(7.0, -3.5),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            p(5.0, -2.4),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.26, 1.0, 0.26),
+            true,
+        )];
+        let from = p(-0.6, 2.5);
+        let to = p(0.6, 2.5);
+        let fwd = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.34,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rev = find_path(
+            &mesh,
+            to,
+            from,
+            &PathQuery {
+                agent_radius: 0.34,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fwd.status, PathStatus::Complete);
+        assert_eq!(rev.status, PathStatus::Complete);
+        let df = polyline_len(&fwd.waypoints);
+        let dr = polyline_len(&rev.waypoints);
+        let edge = p(0.0, 2.5);
+        let direct = (edge - from).length() + (to - edge).length();
+        assert!(
+            (df - direct).abs() < 1e-4 && (dr - direct).abs() < 1e-4,
+            "large-coord direct length mismatch: direct={direct:.5} df={df:.5} dr={dr:.5} fwd={:?} rev={:?}",
+            fwd.waypoints,
+            rev.waypoints
+        );
+        let rev_reversed: Vec<Vec3> = rev.waypoints.iter().copied().rev().collect();
+        assert_eq!(
+            fwd.waypoints, rev_reversed,
+            "large-coord forward and reversed waypoints must match bit-for-bit"
+        );
+
+        // Non-dyadic Pass 2 Snell refraction forward/reverse symmetry on heterogeneous costs (1.0 vs 3.0).
+        let cost_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-4.0, 0.0, -4.0),
+                Vec3::new(-4.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, -4.0),
+                Vec3::new(4.0, 1.0, 4.0),
+                Vec3::new(4.0, 1.0, -4.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput {
+                    cost_mul: 3.0,
+                    ..PolyInput::new(vec![3, 2, 4, 5])
+                },
+            ],
+        )
+        .unwrap();
+        let cost_obs = [ObstacleFootprint::from_pose(
+            Vec3::new(-3.0, 0.0, -3.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        )];
+        let c_from = Vec3::new(-2.0, 0.0, -1.0);
+        let c_to = Vec3::new(2.0, 0.5, 3.0);
+        let c_fwd = find_path(
+            &cost_mesh,
+            c_from,
+            c_to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &cost_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c_rev = find_path(
+            &cost_mesh,
+            c_to,
+            c_from,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &cost_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c_rev_rev: Vec<Vec3> = c_rev.waypoints.iter().copied().rev().collect();
+        assert_eq!(
+            c_fwd.waypoints, c_rev_rev,
+            "non-dyadic Pass 2 Snell forward/reverse waypoints must match bit-for-bit"
+        );
+    }
+
+    // 9. `Partial` path on a sloped 5-quad strip (`max_expansions = 4`): refines earlier portals
+    // cleanly while staying obstacle-free and terminating on its frontier polygon surface.
+    {
+        let mut verts = Vec::new();
+        let mut polys = Vec::new();
+        let ys = [0.0_f32, 0.0, 0.1, 0.25, 0.15, 0.35];
+        for (i, &y) in ys.iter().enumerate() {
+            let x = (i as f32) * 2.0;
+            verts.push(Vec3::new(x, y, -3.5));
+            verts.push(Vec3::new(x, y, 3.5));
+        }
+        for i in 0..5usize {
+            let a = (i * 2) as u32;
+            polys.push(PolyInput::new(vec![a, a + 1, a + 3, a + 2]));
+        }
+        let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(1.0, 0.0, -2.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        )];
+        let from = Vec3::new(0.5, 0.0, 2.8);
+        let to = Vec3::new(9.5, 0.3, 2.8);
+        let p_partial = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.25,
+                obstacles: &obs,
+                max_expansions: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_partial.status, PathStatus::Partial);
+        assert!(p_partial.waypoints.len() >= 2);
+        assert_segments_clear(&p_partial.waypoints, &obs, 0.25, "partial_sloped");
+        let first_portal = p_partial
+            .waypoints
+            .iter()
+            .find(|w| (w.x - 2.0).abs() <= 1e-4)
+            .unwrap_or_else(|| {
+                panic!(
+                    "partial sloped path should include first portal crossing at x=2, got {:?}",
+                    p_partial.waypoints
+                )
+            });
+        assert!(
+            first_portal.z > 1.8,
+            "partial sloped path should refine intermediate portal above z=1.8, got {first_portal:?} wps={:?}",
+            p_partial.waypoints
+        );
+        let last_wp = *p_partial.waypoints.last().unwrap();
+        let last_poly = *p_partial.poly_corridor.last().unwrap();
+        let expected_y = mesh.poly_surface_y(last_poly, last_wp.x, last_wp.z);
+        assert!(
+            (last_wp.y - expected_y).abs() <= 1e-4,
+            "partial frontier waypoint {last_wp:?} must lie on frontier polygon {last_poly} surface y={expected_y}"
+        );
+    }
+
+    // 10. Pass 1 P1 #1 regression: 3-quad strip with a steep non-planar saddle (`poly 2`, diagonal
+    //     trough `x = z` at `y = 0`) and a Pass-1 blocker strictly inside `poly 0`. Pass 2 must
+    //     minimize exact walkable-surface length (`poly_surface_segment_len_f64`), landing near
+    //     `z ~ 2.0` instead of the 3D-chord decoy `z ~ 3.88`.
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, 0.0),   // 0
+                Vec3::new(-10.0, 10.0, 10.0), // 1
+                Vec3::new(-5.0, 10.0, 10.0),  // 2
+                Vec3::new(-5.0, 0.0, 0.0),    // 3
+                Vec3::new(0.0, 10.0, 10.0),   // 4
+                Vec3::new(0.0, 0.0, 0.0),     // 5
+                Vec3::new(10.0, 0.0, 10.0),   // 6
+                Vec3::new(10.0, 10.0, 0.0),   // 7
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // poly 0: [-10, -5], planar y = z
+                PolyInput::new(vec![3, 2, 4, 5]), // poly 1: [-5, 0], planar y = z
+                PolyInput::new(vec![5, 4, 6, 7]), // poly 2: [0, 10], saddle trough x = z at y = 0
+            ],
+        )
+        .unwrap();
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(-6.5, 4.2, 4.2),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.2, 2.0, 0.2),
+            true,
+        )];
+        let from = Vec3::new(-9.0, 5.0, 5.0);
+        let to = Vec3::new(5.0, 5.0, 0.0);
+        let p = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.0,
+                obstacles: &obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.status, PathStatus::Complete);
+        assert_segments_clear(&p.waypoints, &obs, 0.0, "saddle_trough_pass2");
+
+        // Compute exact walkable-surface length along the returned waypoints (splitting poly 2 on x = z).
+        let mut surface_len = 0.0_f64;
+        for ab in p.waypoints.windows(2) {
+            let a = ab[0];
+            let b = ab[1];
+            if a.x >= -1e-4 && b.x >= -1e-4 {
+                let da = f64::from(a.x) - f64::from(a.z);
+                let db = f64::from(b.x) - f64::from(b.z);
+                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                    let t = (-da) / (db - da);
+                    let mx = f64::from(a.x) + (f64::from(b.x) - f64::from(a.x)) * t;
+                    let mz = f64::from(a.z) + (f64::from(b.z) - f64::from(a.z)) * t;
+                    let mid = Vec3::new(
+                        mx as f32,
+                        mesh.poly_surface_y(2, mx as f32, mz as f32),
+                        mz as f32,
+                    );
+                    surface_len += f64::from((mid - a).length()) + f64::from((b - mid).length());
+                } else {
+                    surface_len += f64::from((b - a).length());
+                }
+            } else {
+                surface_len += f64::from((b - a).length());
+            }
+        }
+        let saddle_portal = p
+            .waypoints
+            .iter()
+            .copied()
+            .find(|w| w.x.abs() <= 1e-4)
+            .expect("expected portal crossing at x=0 into saddle poly 2");
+        assert!(
+            saddle_portal.z < 2.8,
+            "Pass 2 exact surface objective should pull saddle crossing near z~2.0 (not 3D chord decoy 3.88), got {saddle_portal:?} surface_len={surface_len:.4} wps={:?}",
+            p.waypoints
+        );
+        assert!(
+            surface_len < 19.7,
+            "expected saddle surface length < 19.7 m (exact optimum ~19.4 m vs decoy ~20.15 m), got {surface_len:.4} wps={:?}",
+            p.waypoints
+        );
+    }
+
+    // 11. `has_revisited_poly == true` (split polygon forcing exit into sloped poly 1 and re-entry
+    //     into poly 0): Pass 1 is skipped cleanly while Pass 2 refines BOTH crossings tightly toward
+    //     the wall gap instead of hairpinning through the distant sub-portal midpoints.
+    {
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, -5.0),   // 0
+                Vec3::new(0.0, 0.0, 5.0),    // 1
+                Vec3::new(10.0, 0.0, 5.0),   // 2
+                Vec3::new(10.0, 0.0, -5.0),  // 3
+                Vec3::new(10.0, 0.5, -10.0), // 4
+                Vec3::new(0.0, 0.5, -10.0),  // 5
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // poly 0: flat z in [-5, 5]
+                PolyInput::new(vec![0, 3, 4, 5]), // poly 1: sloped z in [-10, -5]
+            ],
+        )
+        .unwrap();
+        let wall = [ObstacleFootprint::from_pose(
+            Vec3::new(5.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.5, 5.2),
+            true,
+        )];
+        let from = Vec3::new(3.8, 0.0, 1.0);
+        let to = Vec3::new(6.2, 0.0, 1.0);
+        let p = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.2,
+                obstacles: &wall,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.status, PathStatus::Complete);
+        assert_eq!(
+            p.poly_corridor,
+            vec![0, 1, 0],
+            "wall must force revisited-polygon corridor [0, 1, 0]"
+        );
+        assert_segments_clear(&p.waypoints, &wall, 0.2, "revisited_split_poly");
+        let len = polyline_len(&p.waypoints);
+        assert!(
+            len < 15.8,
+            "Pass 2 on revisited-poly corridor should trim midpoint hairpin (len < 15.8 m), got {len:.4} wps={:?}",
+            p.waypoints
+        );
+    }
+
+    // 12. Stepped portal across heterogeneous `cost_mul` (1.0 low deck -> 10.0 upper deck):
+    //     Pass 2 refracts the stepped crossing strongly toward the target's Z (Snell's law)
+    //     while preserving riser weighting (`riser * cost_a`) and obstacle clearance.
+    {
+        let mut builder = NavMeshBuilder::new(NavBuildConfig {
+            cell_size: 0.5,
+            cell_height: 0.1,
+            agent_radius: 0.25,
+            agent_height: 1.8,
+            max_climb: 0.5,
+            max_slope_deg: 45.0,
+            max_cells: 16_384,
+        });
+        builder.add_ground_plane(0.0, 4.0, 0.0, 8.0, 0.0).unwrap();
+        builder
+            .add_box(
+                Vec3::new(6.0, 0.2, 4.0),
+                Vec3::new(2.0, 0.2, 4.0),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+        builder
+            .add_area_volume(Vec3::new(4.0, 0.1, 0.0), Vec3::new(8.0, 1.0, 8.0), 2, 10.0)
+            .unwrap();
+        let mesh = builder.build().unwrap();
+        let off_route = [ObstacleFootprint::from_pose(
+            Vec3::new(1.0, 0.0, 7.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.25, 1.0, 0.25),
+            true,
+        )];
+        let from = Vec3::new(1.0, 0.0, 1.0);
+        let to = Vec3::new(7.0, 0.4, 7.0);
+        let p = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.25,
+                obstacles: &off_route,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.status, PathStatus::Complete);
+        assert_segments_clear(&p.waypoints, &off_route, 0.25, "stepped_snell");
+        let step_wp = p
+            .waypoints
+            .iter()
+            .copied()
+            .find(|w| (w.x - 4.0).abs() <= 0.6 && w.y >= 0.3)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected stepped upper-deck entry near x=4.0, got {:?}",
+                    p.waypoints
+                )
+            });
+        assert!(
+            step_wp.z > 5.8,
+            "stepped 1x->10x boundary must refract strongly toward z=7.0 (z > 5.8), got {step_wp:?} wps={:?}",
+            p.waypoints
+        );
+    }
+}
