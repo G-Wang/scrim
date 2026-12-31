@@ -2849,24 +2849,20 @@ fn poly_newell_normal_f64(verts: &[Vec3], poly: &NavPoly) -> Option<[f64; 3]> {
     Some([nx * inv_len, ny * inv_len, nz * inv_len])
 }
 
-/// Returns `true` iff `poly`'s unit `f64` Newell normal agrees with `ref_normal` AND every vertex
-/// of `poly` lies within vertical deviation `COPLANAR_PLANE_DIST_EPS` (`|dist| <= eps * ref_normal.y`)
-/// of the global plane `(ref_pt, ref_normal)`.
-fn poly_coplanar_with_plane(
+/// Core coplanarity test assuming `poly_n = poly_newell_normal_f64(verts, poly)` was already
+/// computed and the caller verified `ref_normal[1] > 0.0 && ref_normal[1].is_finite()`.
+#[inline]
+fn poly_coplanar_with_plane_given_normal(
     verts: &[Vec3],
     poly: &NavPoly,
+    poly_n: [f64; 3],
     ref_pt: [f64; 3],
     ref_normal: [f64; 3],
 ) -> bool {
-    if !(ref_normal[1] > 0.0 && ref_normal[1].is_finite()) {
-        return false;
-    }
-    let Some(n) = poly_newell_normal_f64(verts, poly) else {
-        return false;
-    };
-    let dnx = n[0] - ref_normal[0];
-    let dny = n[1] - ref_normal[1];
-    let dnz = n[2] - ref_normal[2];
+    debug_assert!(ref_normal[1] > 0.0 && ref_normal[1].is_finite());
+    let dnx = poly_n[0] - ref_normal[0];
+    let dny = poly_n[1] - ref_normal[1];
+    let dnz = poly_n[2] - ref_normal[2];
     if dnx * dnx + dny * dny + dnz * dnz > COPLANAR_NORMAL_DIFF_SQ_EPS {
         return false;
     }
@@ -2895,6 +2891,47 @@ fn poly_coplanar_with_plane(
     true
 }
 
+/// Returns `true` iff `poly`'s unit `f64` Newell normal agrees with `ref_normal` AND every vertex
+/// of `poly` lies within vertical deviation `COPLANAR_PLANE_DIST_EPS` (`|dist| <= eps * ref_normal.y`)
+/// of the global plane `(ref_pt, ref_normal)`.
+fn poly_coplanar_with_plane(
+    verts: &[Vec3],
+    poly: &NavPoly,
+    ref_pt: [f64; 3],
+    ref_normal: [f64; 3],
+) -> bool {
+    if !(ref_normal[1] > 0.0 && ref_normal[1].is_finite()) {
+        return false;
+    }
+    let Some(n) = poly_newell_normal_f64(verts, poly) else {
+        return false;
+    };
+    poly_coplanar_with_plane_given_normal(verts, poly, n, ref_pt, ref_normal)
+}
+
+/// Returns `true` iff `poly` is planar within vertical deviation `COPLANAR_PLANE_DIST_EPS`
+/// using a precomputed `poly_newell_normal_f64(verts, poly)` result.
+#[inline]
+fn poly_is_planar_given_normal(verts: &[Vec3], poly: &NavPoly, normal: Option<[f64; 3]>) -> bool {
+    if poly.verts.len() <= 3 || poly.aabb_min.y == poly.aabb_max.y {
+        return true;
+    }
+    let Some(ref_normal) = normal else {
+        return false;
+    };
+    if !(ref_normal[1] > 0.0 && ref_normal[1].is_finite()) {
+        return false;
+    }
+    let v0 = verts[poly.verts[0] as usize];
+    poly_coplanar_with_plane_given_normal(
+        verts,
+        poly,
+        ref_normal,
+        [v0.x as f64, v0.y as f64, v0.z as f64],
+        ref_normal,
+    )
+}
+
 /// Returns `true` iff `poly` is planar within vertical deviation `COPLANAR_PLANE_DIST_EPS`
 /// (triangles and horizontal polygons are always planar).
 #[inline]
@@ -2902,16 +2939,7 @@ fn poly_is_planar(verts: &[Vec3], poly: &NavPoly) -> bool {
     if poly.verts.len() <= 3 || poly.aabb_min.y == poly.aabb_max.y {
         return true;
     }
-    let Some(ref_normal) = poly_newell_normal_f64(verts, poly) else {
-        return false;
-    };
-    let v0 = verts[poly.verts[0] as usize];
-    poly_coplanar_with_plane(
-        verts,
-        poly,
-        [v0.x as f64, v0.y as f64, v0.z as f64],
-        ref_normal,
-    )
+    poly_is_planar_given_normal(verts, poly, poly_newell_normal_f64(verts, poly))
 }
 
 /// Returns `poly.center` bit-identically for planar polygons, or projects `(center.x, center.z)`
@@ -4410,22 +4438,17 @@ fn find_path_with_obstacles(
     }
     state_chain.reverse();
 
-    // Build deduplicated polygon corridor, recorded sub-portals, and coplanarity flags.
+    // Build deduplicated polygon corridor, recorded sub-portals, planarity, and coplanarity flags
+    // (computing each polygon's Newell normal at most once per `state_chain` entry).
     let mut corridor: Vec<u32> = Vec::with_capacity(state_chain.len());
     let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(state_chain.len());
     let mut has_revisited_poly = false;
-    let first_poly_ref = &polys[states[state_chain[0]].poly as usize];
-    let corridor_ref_plane = if poly_is_planar(verts, first_poly_ref) {
-        poly_newell_normal_f64(verts, first_poly_ref).map(|n| {
-            let v0 = verts[first_poly_ref.verts[0] as usize];
-            ([v0.x as f64, v0.y as f64, v0.z as f64], n)
-        })
-    } else {
-        None
-    };
-    let mut has_non_coplanar_edge = corridor_ref_plane.is_none();
+    let mut chain_planar: Vec<bool> = Vec::with_capacity(state_chain.len());
+    let mut corridor_ref_plane: Option<([f64; 3], [f64; 3])> = None;
+    let mut has_non_coplanar_edge = false;
     let mut seen_corridor_polys: BTreeSet<u32> = BTreeSet::new();
     let mut edge_coplanar_flags: Vec<bool> = vec![true; state_chain.len()];
+    let mut prev_poly_normal: Option<[f64; 3]> = None;
 
     for (pos_i, &s_idx) in state_chain.iter().enumerate() {
         let st = &states[s_idx];
@@ -4435,37 +4458,65 @@ fn find_path_with_obstacles(
             }
             corridor.push(st.poly);
         }
-        if pos_i > 0 {
+        let cur_poly_ref = &polys[st.poly as usize];
+        let cur_normal = poly_newell_normal_f64(verts, cur_poly_ref);
+        let cur_planar = poly_is_planar_given_normal(verts, cur_poly_ref, cur_normal);
+        chain_planar.push(cur_planar);
+
+        if pos_i == 0 {
+            if cur_planar && let Some(rn) = cur_normal {
+                let v0 = verts[cur_poly_ref.verts[0] as usize];
+                corridor_ref_plane = Some(([v0.x as f64, v0.y as f64, v0.z as f64], rn));
+            } else {
+                has_non_coplanar_edge = true;
+            }
+        } else {
             let parent_poly = states[state_chain[pos_i - 1]].poly;
             if let Some(portal) = st.portal {
                 portals.push(portal);
             }
             let parent_poly_ref = &polys[parent_poly as usize];
-            let parent_planar = poly_is_planar(verts, parent_poly_ref);
+            let parent_planar = chain_planar[pos_i - 1];
             let stepped = st.entry_pos != st.step_pos;
-            let cur_poly_ref = &polys[st.poly as usize];
             if let Some((ref_pt, ref_n)) = corridor_ref_plane {
-                if !poly_coplanar_with_plane(verts, cur_poly_ref, ref_pt, ref_n) {
+                let coplanar_with_ref = ref_n[1] > 0.0
+                    && ref_n[1].is_finite()
+                    && cur_normal.is_some_and(|cn| {
+                        poly_coplanar_with_plane_given_normal(
+                            verts,
+                            cur_poly_ref,
+                            cn,
+                            ref_pt,
+                            ref_n,
+                        )
+                    });
+                if !coplanar_with_ref {
                     has_non_coplanar_edge = true;
                 }
             } else {
                 has_non_coplanar_edge = true;
             }
             let edge_coplanar = parent_planar
-                && poly_newell_normal_f64(verts, parent_poly_ref).is_some_and(|pn| {
-                    let pv0 = verts[parent_poly_ref.verts[0] as usize];
-                    poly_coplanar_with_plane(
-                        verts,
-                        cur_poly_ref,
-                        [pv0.x as f64, pv0.y as f64, pv0.z as f64],
-                        pn,
-                    )
+                && prev_poly_normal.is_some_and(|pn| {
+                    pn[1] > 0.0
+                        && pn[1].is_finite()
+                        && cur_normal.is_some_and(|cn| {
+                            let pv0 = verts[parent_poly_ref.verts[0] as usize];
+                            poly_coplanar_with_plane_given_normal(
+                                verts,
+                                cur_poly_ref,
+                                cn,
+                                [pv0.x as f64, pv0.y as f64, pv0.z as f64],
+                                pn,
+                            )
+                        })
                 });
             edge_coplanar_flags[pos_i] = edge_coplanar;
             if st.stepped_portal || stepped || !edge_coplanar {
                 has_non_coplanar_edge = true;
             }
         }
+        prev_poly_normal = cur_normal;
     }
 
     // For `Partial` paths on a non-start frontier polygon, advance to the frontier polygon center
@@ -4530,6 +4581,7 @@ fn find_path_with_obstacles(
             mesh,
             &states,
             &state_chain,
+            &chain_planar,
             &mut refined_steps,
             partial_tail.as_ref().map(|(_, c, p)| (c.as_slice(), *p)),
             has_revisited_poly,
@@ -4961,6 +5013,161 @@ fn funnel_portal_crossings_xz(start: Vec3, end: Vec3, portals: &[(Vec3, Vec3)]) 
     crossings
 }
 
+#[cfg(test)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct PortalRefineStats {
+    pass1_runs_skipped_unchanged: usize,
+    pass1_runs_verified: usize,
+    pass2_portals_skipped_optimal: usize,
+    pass2_portals_golden_searched: usize,
+    pass2_passes_run: usize,
+}
+
+/// Returns `true` iff the exact 3D weighted Euclidean objective
+/// `F(u) = cost_a * ||q(u) - prev_pt||_2 + cost_b * ||q(u) - next_pt||_2` on the planar,
+/// non-stepped portal segment `q(u) = (1 - u) * p0 + u * p1` (`u in [0, 1]`) cannot improve
+/// upon `cur_cost` by more than `improve_eps` at any `u in [0, 1]` (accounting for
+/// `lerp_portal_f64` per-axis `f32` quantization and `f64` rounding).
+///
+/// Because `F(u)` is convex on `[0, 1]`, at any differentiable `u0 in [0, 1]`,
+/// `F(u) >= F(u0) + F'(u0) * (u - u0)` for all `u in [0, 1]`, so the maximum real-valued
+/// decrease on `[0, 1]` is bounded above by `max(0, F'(u0) * u0, -F'(u0) * (1 - u0))`.
+#[allow(clippy::too_many_arguments)]
+fn planar_portal_already_optimal(
+    p0: Vec3,
+    p1: Vec3,
+    portal_len: f64,
+    prev_pt: Vec3,
+    next_pt: Vec3,
+    cur_step: Vec3,
+    cur_la: f64,
+    cur_lb: f64,
+    cost_a: f64,
+    cost_b: f64,
+    cur_cost: f64,
+    improve_eps: f64,
+) -> bool {
+    if !(cost_a > 0.0 && cost_b > 0.0 && cost_a.is_finite() && cost_b.is_finite()) {
+        return false;
+    }
+    let p0x = f64::from(p0.x);
+    let p0y = f64::from(p0.y);
+    let p0z = f64::from(p0.z);
+    let p1x = f64::from(p1.x);
+    let p1y = f64::from(p1.y);
+    let p1z = f64::from(p1.z);
+    let ax = f64::from(prev_pt.x);
+    let ay = f64::from(prev_pt.y);
+    let az = f64::from(prev_pt.z);
+    let bx = f64::from(next_pt.x);
+    let by = f64::from(next_pt.y);
+    let bz = f64::from(next_pt.z);
+
+    let ex = p1x - p0x;
+    let ey = p1y - p0y;
+    let ez = p1z - p0z;
+    let len_sq = ex * ex + ey * ey + ez * ez;
+    if !(len_sq > 1e-24 && len_sq.is_finite()) {
+        return false;
+    }
+
+    let csx = f64::from(cur_step.x);
+    let csy = f64::from(cur_step.y);
+    let csz = f64::from(cur_step.z);
+    let u0 = dmath::clamp_f64(
+        ((csx - p0x) * ex + (csy - p0y) * ey + (csz - p0z) * ez) / len_sq,
+        0.0,
+        1.0,
+    );
+    let om0 = 1.0 - u0;
+    let q0x = if p0.x == p1.x {
+        p0x
+    } else {
+        p0x * om0 + p1x * u0
+    };
+    let q0y = if p0.y == p1.y {
+        p0y
+    } else {
+        p0y * om0 + p1y * u0
+    };
+    let q0z = if p0.z == p1.z {
+        p0z
+    } else {
+        p0z * om0 + p1z * u0
+    };
+
+    let vax = q0x - ax;
+    let vay = q0y - ay;
+    let vaz = q0z - az;
+    let vbx = q0x - bx;
+    let vby = q0y - by;
+    let vbz = q0z - bz;
+
+    // Reuse already-computed `cur_la` / `cur_lb` when `q0 == cur_step` (zero extra `sqrt`s).
+    let (r_a, r_b, f_u0) = if q0x == csx && q0y == csy && q0z == csz {
+        (cur_la, cur_lb, cur_cost)
+    } else {
+        let ra = (vax * vax + vay * vay + vaz * vaz).sqrt();
+        let rb = (vbx * vbx + vby * vby + vbz * vbz).sqrt();
+        (ra, rb, ra * cost_a + rb * cost_b)
+    };
+
+    let max_p0 = dmath::max_f64(dmath::max_f64(p0x.abs(), p0y.abs()), p0z.abs());
+    let max_p1 = dmath::max_f64(dmath::max_f64(p1x.abs(), p1y.abs()), p1z.abs());
+    let max_a = dmath::max_f64(dmath::max_f64(ax.abs(), ay.abs()), az.abs());
+    let max_b = dmath::max_f64(dmath::max_f64(bx.abs(), by.abs()), bz.abs());
+    let coord_scale = dmath::max_f64(
+        1.0,
+        dmath::max_f64(
+            dmath::max_f64(dmath::max_f64(max_p0, max_p1), dmath::max_f64(max_a, max_b)),
+            portal_len,
+        ),
+    );
+
+    // Stay clear of the non-differentiable kinks at `q(u0) == prev_pt` or `next_pt`.
+    let min_r = 1e-6 * coord_scale;
+    if !(r_a > min_r && r_b > min_r && r_a.is_finite() && r_b.is_finite()) {
+        return false;
+    }
+
+    let grad = cost_a * ((vax * ex + vay * ey + vaz * ez) / r_a)
+        + cost_b * ((vbx * ex + vby * ey + vbz * ez) / r_b);
+    let max_real_drop = if grad > 0.0 { grad * u0 } else { (-grad) * om0 };
+
+    // Per-axis upper bound on `||lerp_portal_f64(p0, p1, u) - q(u)||_2` over all `u in [0, 1]`.
+    // Constant axes (`p0.c == p1.c`) copy verbatim with 0 rounding error in `lerp_portal_f64`;
+    // varying axes round to nearest `f32` (`<= 0.5 * max(|p0.c|, |p1.c|) * f32::EPSILON` for
+    // normals, `< 1e-44` for subnormals). `0.55` + `1e-30` keeps >10% margin, and L1 bounds L2.
+    let q_err_x = if p0.x == p1.x {
+        0.0
+    } else {
+        0.55 * dmath::max_f64(p0x.abs(), p1x.abs()) * f64::from(f32::EPSILON) + 1e-30
+    };
+    let q_err_y = if p0.y == p1.y {
+        0.0
+    } else {
+        0.55 * dmath::max_f64(p0y.abs(), p1y.abs()) * f64::from(f32::EPSILON) + 1e-30
+    };
+    let q_err_z = if p0.z == p1.z {
+        0.0
+    } else {
+        0.55 * dmath::max_f64(p0z.abs(), p1z.abs()) * f64::from(f32::EPSILON) + 1e-30
+    };
+    let cost_sum = cost_a + cost_b;
+    let quant_cost_err = cost_sum * (q_err_x + q_err_y + q_err_z);
+
+    // Conservative `f64` rounding slack covering `q0`, `cur_cost`, `f_u0`, `grad`, and `eval_obj`.
+    let fp_err = 128.0
+        * f64::EPSILON
+        * (cur_cost
+            + f_u0
+            + cost_sum * (coord_scale + portal_len * (coord_scale / r_a + coord_scale / r_b)));
+
+    let max_possible_gain =
+        dmath::max_f64(0.0, cur_cost - f_u0) + max_real_drop + quant_cost_err + fp_err;
+    max_possible_gain.is_finite() && max_possible_gain < improve_eps
+}
+
 /// Deterministically refines portal crossings in `refined_steps` strictly along each transition's
 /// recorded clear sub-portal `(sub_l, sub_r)`, accepting a move only when every affected
 /// intra-polygon walkable-surface leg, stepped vertical riser, obstacle clearance check, and
@@ -4970,6 +5177,7 @@ fn refine_state_chain_portals(
     mesh: &NavMesh,
     states: &[SearchState],
     state_chain: &[usize],
+    chain_planar: &[bool],
     refined_steps: &mut [(Vec3, Vec3)],
     partial_tail: Option<(&[Vec3], Vec3)>,
     has_revisited_poly: bool,
@@ -4977,19 +5185,59 @@ fn refine_state_chain_portals(
     local_obs_cache: &mut BTreeMap<u32, Vec<usize>>,
     query: &PathQuery<'_>,
 ) {
+    refine_state_chain_portals_inner(
+        mesh,
+        states,
+        state_chain,
+        chain_planar,
+        refined_steps,
+        partial_tail,
+        has_revisited_poly,
+        active_obs,
+        local_obs_cache,
+        query,
+        #[cfg(test)]
+        true,
+        #[cfg(test)]
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_state_chain_portals_inner(
+    mesh: &NavMesh,
+    states: &[SearchState],
+    state_chain: &[usize],
+    chain_planar: &[bool],
+    refined_steps: &mut [(Vec3, Vec3)],
+    partial_tail: Option<(&[Vec3], Vec3)>,
+    has_revisited_poly: bool,
+    active_obs: &[ActiveObstacle],
+    local_obs_cache: &mut BTreeMap<u32, Vec<usize>>,
+    query: &PathQuery<'_>,
+    #[cfg(test)] use_fast_paths: bool,
+    #[cfg(test)] mut stats: Option<&mut PortalRefineStats>,
+) {
     let n = state_chain.len();
     if n < 2 {
         return;
     }
 
     let polys = mesh.polys();
-    let verts = mesh.vertices();
 
-    // Populate `local_obs_cache` upfront for every polygon in `state_chain` so we can read
-    // adjacent polygons' local obstacle slices simultaneously without extra allocations.
+    // Populate `local_obs_cache` upfront for every polygon in `state_chain` and pre-index
+    // per-step obstacle slices so Pass 1 and Pass 2 avoid repeated `BTreeMap` lookups.
     for &s_idx in state_chain {
         let _ = poly_local_obs(mesh, active_obs, local_obs_cache, states[s_idx].poly);
     }
+    let chain_local_obs: Vec<&[usize]> = state_chain
+        .iter()
+        .map(|&s_idx| {
+            local_obs_cache
+                .get(&states[s_idx].poly)
+                .map_or(&[][..], Vec::as_slice)
+        })
+        .collect();
 
     let is_movable_portal = |pos_i: usize| -> bool {
         if pos_i == 0 || pos_i >= n {
@@ -5054,6 +5302,37 @@ fn refine_state_chain_portals(
             let crossings = funnel_portal_crossings_xz(anchor_a, anchor_b, &run_portals);
 
             cand_steps.clear();
+            let mut any_changed = false;
+            for (offset, pos_k) in (r_start..=r_end).enumerate() {
+                let st = &states[state_chain[pos_k]];
+                let (sub_l, sub_r) = run_portals[offset];
+                let q_step = lerp_portal_f64(sub_l, sub_r, crossings[offset]);
+                let q_entry = portal_entry_pos(mesh, st.poly, st.stepped_portal, q_step);
+                if (q_step, q_entry) != refined_steps[pos_k] {
+                    any_changed = true;
+                }
+                cand_steps.push((q_step, q_entry));
+            }
+
+            #[cfg(test)]
+            let skip_unchanged = use_fast_paths && !any_changed;
+            #[cfg(not(test))]
+            let skip_unchanged = !any_changed;
+
+            if skip_unchanged {
+                #[cfg(test)]
+                if let Some(st_out) = stats.as_deref_mut() {
+                    st_out.pass1_runs_skipped_unchanged += 1;
+                }
+                i = r_end + 1;
+                continue;
+            }
+
+            #[cfg(test)]
+            if let Some(st_out) = stats.as_deref_mut() {
+                st_out.pass1_runs_verified += 1;
+            }
+
             let mut all_valid = true;
             let mut orig_cost = 0.0_f64;
             let mut cand_cost = 0.0_f64;
@@ -5061,17 +5340,11 @@ fn refine_state_chain_portals(
             let mut prev_cand = anchor_a;
 
             for (offset, pos_k) in (r_start..=r_end).enumerate() {
-                let st = &states[state_chain[pos_k]];
                 let parent_poly = states[state_chain[pos_k - 1]].poly;
-                let child_poly = st.poly;
-                let parent_planar = poly_is_planar(verts, &polys[parent_poly as usize]);
+                let parent_planar = chain_planar[pos_k - 1];
                 let parent_cost = f64::from(polys[parent_poly as usize].cost_mul);
-                let parent_local = local_obs_cache
-                    .get(&parent_poly)
-                    .map_or(&[][..], Vec::as_slice);
-                let child_local = local_obs_cache
-                    .get(&child_poly)
-                    .map_or(&[][..], Vec::as_slice);
+                let parent_local = chain_local_obs[pos_k - 1];
+                let child_local = chain_local_obs[pos_k];
 
                 let (orig_step, orig_entry) = refined_steps[pos_k];
                 let orig_leg = poly_surface_segment_len_f64(
@@ -5085,9 +5358,7 @@ fn refine_state_chain_portals(
                 orig_cost += (orig_leg + orig_riser) * parent_cost;
                 prev_orig = orig_entry;
 
-                let (sub_l, sub_r) = run_portals[offset];
-                let q_step = lerp_portal_f64(sub_l, sub_r, crossings[offset]);
-                let q_entry = portal_entry_pos(mesh, child_poly, st.stepped_portal, q_step);
+                let (q_step, q_entry) = cand_steps[offset];
                 if !portal_crossing_clear(
                     active_obs,
                     query,
@@ -5114,17 +5385,14 @@ fn refine_state_chain_portals(
                 };
                 let cand_riser = (f64::from(q_entry.y) - f64::from(q_step.y)).abs();
                 cand_cost += (cand_leg + cand_riser) * parent_cost;
-                cand_steps.push((q_step, q_entry));
                 prev_cand = q_entry;
             }
 
             if all_valid {
                 let last_poly = states[state_chain[r_end]].poly;
-                let last_planar = poly_is_planar(verts, &polys[last_poly as usize]);
+                let last_planar = chain_planar[r_end];
                 let last_cost = f64::from(polys[last_poly as usize].cost_mul);
-                let last_local = local_obs_cache
-                    .get(&last_poly)
-                    .map_or(&[][..], Vec::as_slice);
+                let last_local = chain_local_obs[r_end];
                 orig_cost +=
                     poly_surface_segment_len_f64(mesh, last_poly, last_planar, prev_orig, anchor_b)
                         * last_cost;
@@ -5161,6 +5429,11 @@ fn refine_state_chain_portals(
 
     let pass_count = if n <= 2 { 1 } else { 2 };
     for pass in 0..pass_count {
+        #[cfg(test)]
+        if let Some(st_out) = stats.as_deref_mut() {
+            st_out.pass2_passes_run += 1;
+        }
+        let mut pass_changed = false;
         let mut idx = if pass == 0 { 1 } else { n - 1 };
         loop {
             if is_movable_portal(idx)
@@ -5180,16 +5453,12 @@ fn refine_state_chain_portals(
                     let prev_pt = prev_anchor_for(refined_steps, idx);
                     let parent_poly = states[state_chain[idx - 1]].poly;
                     let child_poly = st.poly;
-                    let parent_planar = poly_is_planar(verts, &polys[parent_poly as usize]);
-                    let child_planar = poly_is_planar(verts, &polys[child_poly as usize]);
+                    let parent_planar = chain_planar[idx - 1];
+                    let child_planar = chain_planar[idx];
                     let cost_a = f64::from(polys[parent_poly as usize].cost_mul);
                     let cost_b = f64::from(polys[child_poly as usize].cost_mul);
-                    let parent_local = local_obs_cache
-                        .get(&parent_poly)
-                        .map_or(&[][..], Vec::as_slice);
-                    let child_local = local_obs_cache
-                        .get(&child_poly)
-                        .map_or(&[][..], Vec::as_slice);
+                    let parent_local = chain_local_obs[idx - 1];
+                    let child_local = chain_local_obs[idx];
 
                     let (cur_step, cur_entry) = refined_steps[idx];
                     let cur_la = poly_surface_segment_len_f64(
@@ -5210,132 +5479,171 @@ fn refine_state_chain_portals(
                     let cur_cost = (cur_la + cur_riser) * cost_a + cur_lb * cost_b;
                     let improve_eps = 1e-6 * dmath::max_f64(1.0, cur_cost);
 
-                    let eval_obj = |u: f64| -> f64 {
-                        let qs = lerp_portal_f64(p0, p1, u);
-                        let qe = portal_entry_pos(mesh, child_poly, st.stepped_portal, qs);
-                        let la = poly_surface_segment_len_f64(
-                            mesh,
-                            parent_poly,
-                            parent_planar,
-                            prev_pt,
-                            qs,
-                        );
-                        let riser = (f64::from(qe.y) - f64::from(qs.y)).abs();
-                        let lb = poly_surface_segment_len_f64(
-                            mesh,
-                            child_poly,
-                            child_planar,
-                            qe,
-                            next_pt,
-                        );
-                        (la + riser) * cost_a + lb * cost_b
+                    let skip_optimal = {
+                        #[cfg(test)]
+                        let enabled = use_fast_paths;
+                        #[cfg(not(test))]
+                        let enabled = true;
+                        enabled
+                            && parent_planar
+                            && child_planar
+                            && !st.stepped_portal
+                            && cur_entry == cur_step
+                            && planar_portal_already_optimal(
+                                p0,
+                                p1,
+                                portal_len,
+                                prev_pt,
+                                next_pt,
+                                cur_step,
+                                cur_la,
+                                cur_lb,
+                                cost_a,
+                                cost_b,
+                                cur_cost,
+                                improve_eps,
+                            )
                     };
 
-                    // 34-step golden-section search on [0, 1] (bracket width <= 8e-8).
-                    let mut lo = 0.0_f64;
-                    let mut hi = 1.0_f64;
-                    let mut m1 = lo + INV_PHI2 * (hi - lo);
-                    let mut m2 = lo + INV_PHI * (hi - lo);
-                    let mut f1 = eval_obj(m1);
-                    let mut f2 = eval_obj(m2);
-                    for _ in 0..34 {
-                        if f1 <= f2 {
-                            hi = m2;
-                            m2 = m1;
-                            f2 = f1;
-                            m1 = lo + INV_PHI2 * (hi - lo);
-                            f1 = eval_obj(m1);
-                        } else {
-                            lo = m1;
-                            m1 = m2;
-                            f1 = f2;
-                            m2 = lo + INV_PHI * (hi - lo);
-                            f2 = eval_obj(m2);
+                    if skip_optimal {
+                        #[cfg(test)]
+                        if let Some(st_out) = stats.as_deref_mut() {
+                            st_out.pass2_portals_skipped_optimal += 1;
                         }
-                    }
-                    let u_gs = 0.5 * (lo + hi);
-                    let u_xz = intersect_segment_portal_xz_f64(prev_pt, next_pt, p0, p1);
-                    let mut u_opt = u_gs;
-                    let mut f_opt = eval_obj(u_gs);
-                    for u_cand in [u_xz, 0.0_f64, 1.0_f64] {
-                        let fc = eval_obj(u_cand);
-                        if fc < f_opt {
-                            f_opt = fc;
-                            u_opt = u_cand;
+                    } else {
+                        #[cfg(test)]
+                        if let Some(st_out) = stats.as_deref_mut() {
+                            st_out.pass2_portals_golden_searched += 1;
                         }
-                    }
+                        let eval_obj = |u: f64| -> f64 {
+                            let qs = lerp_portal_f64(p0, p1, u);
+                            let qe = portal_entry_pos(mesh, child_poly, st.stepped_portal, qs);
+                            let la = poly_surface_segment_len_f64(
+                                mesh,
+                                parent_poly,
+                                parent_planar,
+                                prev_pt,
+                                qs,
+                            );
+                            let riser = (f64::from(qe.y) - f64::from(qs.y)).abs();
+                            let lb = poly_surface_segment_len_f64(
+                                mesh,
+                                child_poly,
+                                child_planar,
+                                qe,
+                                next_pt,
+                            );
+                            (la + riser) * cost_a + lb * cost_b
+                        };
 
-                    let try_cand = |u: f64| -> Option<(Vec3, Vec3, f64)> {
-                        let qs = lerp_portal_f64(p0, p1, u);
-                        let qe = portal_entry_pos(mesh, child_poly, st.stepped_portal, qs);
-                        if !portal_crossing_clear(
-                            active_obs,
-                            query,
-                            parent_local,
-                            child_local,
-                            qs,
-                            qe,
-                        ) {
-                            return None;
-                        }
-                        let la = poly_surface_segment_clear_len_f64(
-                            mesh,
-                            parent_poly,
-                            parent_planar,
-                            query.obstacles,
-                            parent_local,
-                            prev_pt,
-                            qs,
-                            query.agent_radius,
-                        )?;
-                        let lb = poly_surface_segment_clear_len_f64(
-                            mesh,
-                            child_poly,
-                            child_planar,
-                            query.obstacles,
-                            child_local,
-                            qe,
-                            next_pt,
-                            query.agent_radius,
-                        )?;
-                        let riser = (f64::from(qe.y) - f64::from(qs.y)).abs();
-                        let cost = (la + riser) * cost_a + lb * cost_b;
-                        Some((qs, qe, cost))
-                    };
-
-                    match try_cand(u_opt) {
-                        Some((qs, qe, cost)) => {
-                            if cost + improve_eps < cur_cost {
-                                refined_steps[idx] = (qs, qe);
+                        // 34-step golden-section search on [0, 1] (bracket width <= 8e-8).
+                        let mut lo = 0.0_f64;
+                        let mut hi = 1.0_f64;
+                        let mut m1 = lo + INV_PHI2 * (hi - lo);
+                        let mut m2 = lo + INV_PHI * (hi - lo);
+                        let mut f1 = eval_obj(m1);
+                        let mut f2 = eval_obj(m2);
+                        for _ in 0..34 {
+                            if f1 <= f2 {
+                                hi = m2;
+                                m2 = m1;
+                                f2 = f1;
+                                m1 = lo + INV_PHI2 * (hi - lo);
+                                f1 = eval_obj(m1);
+                            } else {
+                                lo = m1;
+                                m1 = m2;
+                                f1 = f2;
+                                m2 = lo + INV_PHI * (hi - lo);
+                                f2 = eval_obj(m2);
                             }
                         }
-                        None if f_opt + improve_eps < cur_cost => {
-                            // Optimal crossing was blocked by an obstacle; bisect deterministically
-                            // from the known-clear current parameter toward `u_opt`.
-                            let u_cur = closest_param_on_segment_3d_f64(p0, p1, cur_step);
-                            let mut b_lo = u_cur;
-                            let mut b_hi = u_opt;
-                            let mut best: Option<(Vec3, Vec3, f64)> = None;
-                            for _ in 0..5 {
-                                let mid = 0.5 * (b_lo + b_hi);
-                                if let Some((qs, qe, cost)) = try_cand(mid) {
-                                    let beats = match best {
-                                        None => cost + improve_eps < cur_cost,
-                                        Some((_, _, best_cost)) => cost < best_cost,
-                                    };
-                                    if beats {
-                                        best = Some((qs, qe, cost));
-                                    }
-                                    b_lo = mid;
-                                } else {
-                                    b_hi = mid;
+                        let u_gs = 0.5 * (lo + hi);
+                        let u_xz = intersect_segment_portal_xz_f64(prev_pt, next_pt, p0, p1);
+                        let mut u_opt = u_gs;
+                        let mut f_opt = eval_obj(u_gs);
+                        for u_cand in [u_xz, 0.0_f64, 1.0_f64] {
+                            let fc = eval_obj(u_cand);
+                            if fc < f_opt {
+                                f_opt = fc;
+                                u_opt = u_cand;
+                            }
+                        }
+
+                        let try_cand = |u: f64| -> Option<(Vec3, Vec3, f64)> {
+                            let qs = lerp_portal_f64(p0, p1, u);
+                            let qe = portal_entry_pos(mesh, child_poly, st.stepped_portal, qs);
+                            if !portal_crossing_clear(
+                                active_obs,
+                                query,
+                                parent_local,
+                                child_local,
+                                qs,
+                                qe,
+                            ) {
+                                return None;
+                            }
+                            let la = poly_surface_segment_clear_len_f64(
+                                mesh,
+                                parent_poly,
+                                parent_planar,
+                                query.obstacles,
+                                parent_local,
+                                prev_pt,
+                                qs,
+                                query.agent_radius,
+                            )?;
+                            let lb = poly_surface_segment_clear_len_f64(
+                                mesh,
+                                child_poly,
+                                child_planar,
+                                query.obstacles,
+                                child_local,
+                                qe,
+                                next_pt,
+                                query.agent_radius,
+                            )?;
+                            let riser = (f64::from(qe.y) - f64::from(qs.y)).abs();
+                            let cost = (la + riser) * cost_a + lb * cost_b;
+                            Some((qs, qe, cost))
+                        };
+
+                        match try_cand(u_opt) {
+                            Some((qs, qe, cost)) => {
+                                if cost + improve_eps < cur_cost {
+                                    refined_steps[idx] = (qs, qe);
+                                    pass_changed = true;
                                 }
                             }
-                            if let Some((qs, qe, _)) = best {
-                                refined_steps[idx] = (qs, qe);
+                            None if f_opt + improve_eps < cur_cost => {
+                                // Optimal crossing was blocked by an obstacle; bisect deterministically
+                                // from the known-clear current parameter toward `u_opt`.
+                                let u_cur = closest_param_on_segment_3d_f64(p0, p1, cur_step);
+                                let mut b_lo = u_cur;
+                                let mut b_hi = u_opt;
+                                let mut best: Option<(Vec3, Vec3, f64)> = None;
+                                for _ in 0..5 {
+                                    let mid = 0.5 * (b_lo + b_hi);
+                                    if let Some((qs, qe, cost)) = try_cand(mid) {
+                                        let beats = match best {
+                                            None => cost + improve_eps < cur_cost,
+                                            Some((_, _, best_cost)) => cost < best_cost,
+                                        };
+                                        if beats {
+                                            best = Some((qs, qe, cost));
+                                        }
+                                        b_lo = mid;
+                                    } else {
+                                        b_hi = mid;
+                                    }
+                                }
+                                if let Some((qs, qe, _)) = best {
+                                    refined_steps[idx] = (qs, qe);
+                                    pass_changed = true;
+                                }
                             }
+                            None => {}
                         }
-                        None => {}
                     }
                 }
             }
@@ -5351,6 +5659,13 @@ fn refine_state_chain_portals(
                 }
                 idx -= 1;
             }
+        }
+        #[cfg(test)]
+        let break_unchanged = use_fast_paths && !pass_changed;
+        #[cfg(not(test))]
+        let break_unchanged = !pass_changed;
+        if break_unchanged {
+            break;
         }
     }
 }
@@ -5589,6 +5904,23 @@ fn shortcut_safe_chain(
     active_obs: &[ActiveObstacle],
     query: &PathQuery<'_>,
 ) -> Vec<Vec3> {
+    shortcut_safe_chain_inner(
+        mesh,
+        chain,
+        active_obs,
+        query,
+        #[cfg(test)]
+        true,
+    )
+}
+
+fn shortcut_safe_chain_inner(
+    mesh: &NavMesh,
+    chain: &[(Vec3, u32, bool)],
+    active_obs: &[ActiveObstacle],
+    query: &PathQuery<'_>,
+    #[cfg(test)] use_fast_clamp: bool,
+) -> Vec<Vec3> {
     let n = chain.len();
     if n <= 2 {
         let mut out = Vec::with_capacity(n);
@@ -5609,70 +5941,88 @@ fn shortcut_safe_chain(
     while i + 1 < n {
         let a = chain[i].0;
         let poly_a = chain[i].1;
-        if !poly_is_planar(verts, &polys[poly_a as usize]) {
-            let next_pt = chain[i + 1].0;
-            if out.last().copied() != Some(next_pt) {
-                out.push(next_pt);
-            }
-            i += 1;
-            continue;
-        }
         let base_cost = polys[poly_a as usize].cost_mul;
-        let max_j = (n - 1).min(i + SHORTCUT_WINDOW);
+        // Any intermediate vertex `k in (i + 1)..j` with `is_step_boundary` or a different
+        // traversal cost disqualifies every shortcut `j > k`; clamp `max_j` upfront so
+        // non-coplanar hinges skip both `poly_is_planar` and the candidate window in O(1).
+        let mut max_j = (n - 1).min(i.saturating_add(SHORTCUT_WINDOW));
+        #[cfg(test)]
+        let do_clamp = use_fast_clamp;
+        #[cfg(not(test))]
+        let do_clamp = true;
+        if do_clamp {
+            for (offset, item) in chain[(i + 1)..max_j].iter().enumerate() {
+                if item.2 || (polys[item.1 as usize].cost_mul - base_cost).abs() > 1e-5 {
+                    max_j = i + 1 + offset;
+                    break;
+                }
+            }
+        }
         let mut chosen = i + 1;
 
-        for j in ((i + 2)..=max_j).rev() {
-            let b = chain[j].0;
-            let ab_xz_sq = dist_sq_xz(a, b);
-            if ab_xz_sq <= 1e-10 {
-                continue;
-            }
-            // Keep uniform traversal cost, stepped portal endpoints, and coplanar Y across all
-            // skipped vertices so shortcuts never cut through mud or shave off elevation steps.
-            let mut cost_and_y_ok = true;
-            for k in (i + 1)..j {
-                if chain[k].2 || (polys[chain[k].1 as usize].cost_mul - base_cost).abs() > 1e-5 {
-                    cost_and_y_ok = false;
-                    break;
+        if max_j >= i + 2 && poly_is_planar(verts, &polys[poly_a as usize]) {
+            for j in ((i + 2)..=max_j).rev() {
+                let b = chain[j].0;
+                let ab_xz_sq = dist_sq_xz(a, b);
+                if ab_xz_sq <= 1e-10 {
+                    continue;
                 }
-                let pk = chain[k].0;
-                let t = dmath::clamp(
-                    ((pk.x - a.x) * (b.x - a.x) + (pk.z - a.z) * (b.z - a.z)) / ab_xz_sq,
-                    0.0,
-                    1.0,
-                );
-                let y_line = a.y + (b.y - a.y) * t;
-                if (pk.y - y_line).abs() > 1e-3 {
-                    cost_and_y_ok = false;
-                    break;
+                // Keep coplanar Y across all skipped vertices so shortcuts never shave off
+                // elevation inflections (step boundaries and cost changes were bounded by `max_j`
+                // when `do_clamp` is active).
+                let mut y_ok = true;
+                for item in &chain[(i + 1)..j] {
+                    if !do_clamp
+                        && (item.2 || (polys[item.1 as usize].cost_mul - base_cost).abs() > 1e-5)
+                    {
+                        y_ok = false;
+                        break;
+                    }
+                    let pk = item.0;
+                    let t = dmath::clamp(
+                        ((pk.x - a.x) * (b.x - a.x) + (pk.z - a.z) * (b.z - a.z)) / ab_xz_sq,
+                        0.0,
+                        1.0,
+                    );
+                    let y_line = a.y + (b.y - a.y) * t;
+                    if (pk.y - y_line).abs() > 1e-3 {
+                        y_ok = false;
+                        break;
+                    }
                 }
-            }
-            if !cost_and_y_ok {
-                continue;
-            }
-            if segment_blocked_by_active_obs(active_obs, query.obstacles, a, b, query.agent_radius)
-            {
-                continue;
-            }
-            let end_poly_b = if (polys[chain[j].1 as usize].cost_mul - base_cost).abs() <= 1e-5 {
-                chain[j].1
-            } else {
-                chain[j - 1].1
-            };
-            let same_poly = chain[i..=j].iter().all(|&(_, p, _)| p == poly_a);
-            let surface_ok = same_poly
-                || raycast_in_allowed_polys(
-                    mesh,
+                if !y_ok {
+                    continue;
+                }
+                if segment_blocked_by_active_obs(
+                    active_obs,
+                    query.obstacles,
                     a,
-                    poly_a,
                     b,
-                    &chain[i..j],
-                    [chain[j - 1].1, end_poly_b],
-                    query.area_mask,
-                );
-            if surface_ok {
-                chosen = j;
-                break;
+                    query.agent_radius,
+                ) {
+                    continue;
+                }
+                let end_poly_b = if (polys[chain[j].1 as usize].cost_mul - base_cost).abs() <= 1e-5
+                {
+                    chain[j].1
+                } else {
+                    chain[j - 1].1
+                };
+                let same_poly = chain[i..=j].iter().all(|&(_, p, _)| p == poly_a);
+                let surface_ok = same_poly
+                    || raycast_in_allowed_polys(
+                        mesh,
+                        a,
+                        poly_a,
+                        b,
+                        &chain[i..j],
+                        [chain[j - 1].1, end_poly_b],
+                        query.area_mask,
+                    );
+                if surface_ok {
+                    chosen = j;
+                    break;
+                }
             }
         }
 
@@ -9944,6 +10294,1330 @@ mod tests {
                 exact_sub.to_bits(),
                 "sub-filter adaptive tri_area_xz_exact_f64 must match exact Exp bit-for-bit"
             );
+        }
+    }
+
+    #[test]
+    fn planar_portal_already_optimal_matches_dense_oracle_and_boundaries() {
+        use super::*;
+        let eval_planar_oracle = |p0: Vec3,
+                                  p1: Vec3,
+                                  prev_pt: Vec3,
+                                  next_pt: Vec3,
+                                  cost_a: f64,
+                                  cost_b: f64|
+         -> (f64, f64) {
+            let eval = |u: f64| -> f64 {
+                let q = lerp_portal_f64(p0, p1, u);
+                dist_3d_f64(prev_pt, q) * cost_a + dist_3d_f64(q, next_pt) * cost_b
+            };
+            let mut best_u = 0.0_f64;
+            let mut best_f = eval(0.0);
+            for k in 1..=512u32 {
+                let u = f64::from(k) / 512.0;
+                let f = eval(u);
+                if f < best_f {
+                    best_f = f;
+                    best_u = u;
+                }
+            }
+            // Refine around best grid bracket with 40-step golden section.
+            let mut lo = dmath::max_f64(0.0, best_u - 1.0 / 256.0);
+            let mut hi = dmath::min_f64(1.0, best_u + 1.0 / 256.0);
+            const INV_PHI: f64 = 0.618_033_988_749_894_9;
+            const INV_PHI2: f64 = 0.381_966_011_250_105_1;
+            let mut m1 = lo + INV_PHI2 * (hi - lo);
+            let mut m2 = lo + INV_PHI * (hi - lo);
+            let mut f1 = eval(m1);
+            let mut f2 = eval(m2);
+            for _ in 0..40 {
+                if f1 <= f2 {
+                    hi = m2;
+                    m2 = m1;
+                    f2 = f1;
+                    m1 = lo + INV_PHI2 * (hi - lo);
+                    f1 = eval(m1);
+                } else {
+                    lo = m1;
+                    m1 = m2;
+                    f1 = f2;
+                    m2 = lo + INV_PHI * (hi - lo);
+                    f2 = eval(m2);
+                }
+            }
+            let u_mid = 0.5 * (lo + hi);
+            let f_mid = eval(u_mid);
+            if f_mid < best_f {
+                best_f = f_mid;
+                best_u = u_mid;
+            }
+            let u_xz = intersect_segment_portal_xz_f64(prev_pt, next_pt, p0, p1);
+            let f_xz = eval(u_xz);
+            if f_xz < best_f {
+                best_f = f_xz;
+                best_u = u_xz;
+            }
+            (best_u, best_f)
+        };
+
+        let check_case = |label: &str,
+                          p0: Vec3,
+                          p1: Vec3,
+                          prev_pt: Vec3,
+                          next_pt: Vec3,
+                          cur_step: Vec3,
+                          cost_a: f64,
+                          cost_b: f64|
+         -> bool {
+            let portal_len = dist_3d_f64(p0, p1);
+            let cur_la = dist_3d_f64(prev_pt, cur_step);
+            let cur_lb = dist_3d_f64(cur_step, next_pt);
+            let cur_cost = cur_la * cost_a + cur_lb * cost_b;
+            let improve_eps = 1e-6 * dmath::max_f64(1.0, cur_cost);
+            let skipped = planar_portal_already_optimal(
+                p0,
+                p1,
+                portal_len,
+                prev_pt,
+                next_pt,
+                cur_step,
+                cur_la,
+                cur_lb,
+                cost_a,
+                cost_b,
+                cur_cost,
+                improve_eps,
+            );
+            if skipped {
+                let (best_u, best_f) = eval_planar_oracle(p0, p1, prev_pt, next_pt, cost_a, cost_b);
+                assert!(
+                    best_f.is_finite() && best_f + improve_eps >= cur_cost,
+                    "{label}: FALSE SKIP! cur_cost={cur_cost:.12} best_f={best_f:.12} at u={best_u:.8} (drop={:.3e} > improve_eps={improve_eps:.3e})",
+                    cur_cost - best_f,
+                );
+            }
+            skipped
+        };
+
+        // 1. Symmetric rolling-strip portal at exact midpoint -> MUST skip.
+        assert!(check_case(
+            "rolling_mid",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.07, 0.0),
+            1.0,
+            1.0,
+        ));
+
+        // 2. Endpoint-clamped optima: u = 0 with grad > 0 skips; u = 1 with grad < 0 skips;
+        //    suboptimal endpoint u = 0 with grad < 0 MUST NOT skip.
+        assert!(check_case(
+            "clamped_u0_opt",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, -8.0),
+            Vec3::new(14.0, 0.0, -8.0),
+            Vec3::new(7.0, 0.07, -3.5),
+            1.0,
+            1.0,
+        ));
+        assert!(check_case(
+            "clamped_u1_opt",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(14.0, 0.0, 8.0),
+            Vec3::new(7.0, 0.07, 3.5),
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "clamped_u0_subopt",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(14.0, 0.0, 8.0),
+            Vec3::new(7.0, 0.07, -3.5),
+            1.0,
+            1.0,
+        ));
+
+        // 3. Tight certificate threshold bracketing right around `max_possible_gain == improve_eps`:
+        //    on `rolling_mid`, `improve_eps = 1.40007e-5`, `quant_cost_err = 4.59e-7`, and
+        //    `max_real_drop ≈ z`, placing the certificate cutoff at `z ≈ 1.354e-5`.
+        assert!(check_case(
+            "cert_just_below_threshold",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.07, 1.2e-5),
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "cert_just_above_threshold",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.07, 1.5e-5),
+            1.0,
+            1.0,
+        ));
+        // True cost improvement also above `improve_eps` (z = 0.011 -> drop ~1.73e-5 > 1.4e-5).
+        assert!(!check_case(
+            "true_drop_above_eps",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.07, 0.011),
+            1.0,
+            1.0,
+        ));
+
+        // 4. Off-segment `cur_step` MUST NOT skip in either direction:
+        //    (a) `cur_cost > f_u0` (farther from endpoints than portal segment);
+        //    (b) `cur_cost < f_u0` (closer to endpoints than portal segment, where a negative
+        //        `cur_cost - f_u0` would mask `max_real_drop` if `max_f64(0.0, ...)` were dropped!).
+        assert!(!check_case(
+            "off_segment_cur_cost_gt_fu0",
+            Vec3::new(7.0, 0.07, -3.5),
+            Vec3::new(7.0, 0.07, 3.5),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.5, 0.0),
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "off_segment_cur_cost_lt_fu0",
+            Vec3::new(7.0, 0.0, -3.5),
+            Vec3::new(7.0, 0.0, 3.5),
+            Vec3::new(0.0, 2.0, 0.02),
+            Vec3::new(14.0, 2.0, 0.02),
+            Vec3::new(7.0, 0.25, 0.0), // cur_cost - f_u0 ≈ -0.13 < 0, while max_real_drop ≈ 0.02 >> improve_eps
+            1.0,
+            1.0,
+        ));
+
+        // 5. Large-coordinate axis-aligned vs diagonal, opposite-sign ±50_000, signed zero,
+        //    and extreme NavMesh domain bounds (`MAX_NAV_COORD = 100_000`, `100_000:1` cost_mul).
+        assert!(check_case(
+            "large_coord_axis_aligned",
+            Vec3::new(50_000.0, 0.07, -3.5),
+            Vec3::new(50_000.0, 0.07, 3.5),
+            Vec3::new(49_993.0, 0.0, 0.0),
+            Vec3::new(50_007.0, 0.0, 0.0),
+            Vec3::new(50_000.0, 0.07, 0.0),
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "large_coord_diagonal_quant_guard",
+            Vec3::new(49_998.0, 0.07, -3.5),
+            Vec3::new(50_002.0, 0.07, 3.5),
+            Vec3::new(49_993.0, 0.0, 0.0),
+            Vec3::new(50_007.0, 0.0, 0.0),
+            Vec3::new(50_000.0, 0.07, 0.0),
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "opposite_sign_50k_quant_guard",
+            Vec3::new(-50_000.0, 0.0, 0.0),
+            Vec3::new(50_000.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -50.0),
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+        ));
+        assert!(check_case(
+            "signed_zero_constant_axes",
+            Vec3::new(-0.0, -0.0, -3.5),
+            Vec3::new(0.0, 0.0, 3.5),
+            Vec3::new(-7.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.0, 0.0),
+            Vec3::new(-0.0, 0.0, -0.0),
+            1.0,
+            1.0,
+        ));
+        assert!(check_case(
+            "max_nav_coord_extreme_cost_ratio_opt",
+            Vec3::new(100_000.0, 0.0, -3.5),
+            Vec3::new(100_000.0, 0.0, 3.5),
+            Vec3::new(99_993.0, 0.0, 0.0),
+            Vec3::new(99_993.0, 0.0, 0.0),
+            Vec3::new(100_000.0, 0.0, 0.0),
+            1000.0,
+            0.01,
+        ));
+        assert!(!check_case(
+            "max_nav_coord_extreme_cost_ratio_subopt",
+            Vec3::new(100_000.0, 0.0, -3.5),
+            Vec3::new(100_000.0, 0.0, 3.5),
+            Vec3::new(99_993.0, 0.0, -2.0),
+            Vec3::new(99_993.0, 0.0, 2.0),
+            Vec3::new(100_000.0, 0.0, 0.0),
+            1000.0,
+            0.01,
+        ));
+
+        // 6. Near-kink (`r_a <= min_r` vs `r_a = 1.01 * min_r`), `len_sq <= 1e-24` vs
+        //    `portal_len = 1.01e-6`, and non-positive / non-finite guards.
+        assert!(!check_case(
+            "kink_prev_on_portal",
+            Vec3::new(7.0, 0.0, -3.5),
+            Vec3::new(7.0, 0.0, 3.5),
+            Vec3::new(7.0, 0.0, 0.0),
+            Vec3::new(14.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.0, 0.0),
+            1.0,
+            1.0,
+        ));
+        // For `p0 = (0,0,-0.5), p1 = (0,0,0.5), next = (1,0,0)`, `coord_scale = 1.0`, `min_r = 1e-6`.
+        // Note: `-1e-6_f32 as f64 = -9.99999997e-7 < 1e-6` and `5e-13_f32 as f64` gives
+        // `len_sq = 9.99999957e-25 < 1e-24`, bracketing just below vs. just above each guard.
+        assert!(!check_case(
+            "kink_ra_just_below_min_r",
+            Vec3::new(0.0, 0.0, -0.5),
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(-1e-6, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::ZERO,
+            1.0,
+            1.0,
+        ));
+        assert!(check_case(
+            "kink_ra_just_above_min_r",
+            Vec3::new(0.0, 0.0, -0.5),
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(-1.01e-6, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::ZERO,
+            1.0,
+            1.0,
+        ));
+        assert!(!check_case(
+            "tiny_portal_len_sq_just_below_1e_24",
+            Vec3::new(0.0, 0.0, -5e-13),
+            Vec3::new(0.0, 0.0, 5e-13),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::ZERO,
+            1.0,
+            1.0,
+        ));
+        assert!(check_case(
+            "tiny_portal_len_1_01e_6",
+            Vec3::new(0.0, 0.0, -5.05e-7),
+            Vec3::new(0.0, 0.0, 5.05e-7),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::ZERO,
+            1.0,
+            1.0,
+        ));
+        for (cur_s, ca, cb, cc, eps) in [
+            (Vec3::ZERO, 0.0, 1.0, 7.0, 1e-5),
+            (Vec3::ZERO, -1.0, 1.0, 7.0, 1e-5),
+            (Vec3::ZERO, f64::INFINITY, 1.0, 14.0, 1e-5),
+            (Vec3::ZERO, f64::NAN, 1.0, 14.0, 1e-5),
+            (Vec3::ZERO, 1.0, 1.0, f64::INFINITY, 1e-5),
+            (Vec3::ZERO, 1.0, 1.0, f64::NAN, 1e-5),
+            (Vec3::ZERO, 1.0, 1.0, 14.0, 0.0),
+            (Vec3::ZERO, 1.0, 1.0, 14.0, f64::NAN),
+            (Vec3::NAN, 1.0, 1.0, 14.0, 1e-5),
+            (Vec3::splat(f32::INFINITY), 1.0, 1.0, 14.0, 1e-5),
+        ] {
+            assert!(!planar_portal_already_optimal(
+                Vec3::new(0.0, 0.0, -3.5),
+                Vec3::new(0.0, 0.0, 3.5),
+                7.0,
+                Vec3::new(-7.0, 0.0, 0.0),
+                Vec3::new(7.0, 0.0, 0.0),
+                cur_s,
+                7.0,
+                7.0,
+                ca,
+                cb,
+                cc,
+                eps,
+            ));
+        }
+
+        // 7. Deterministic 600-case randomized stress sweep against dense + golden-section oracle
+        //    covering scales up to `MAX_NAV_COORD` and full `MIN_COST_MUL..=MAX_COST_MUL`.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut next_f = |lo: f64, hi: f64| -> f64 {
+            let u = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            lo + (hi - lo) * u
+        };
+        const COST_DECADES: [f64; 5] = [0.01, 0.1, 1.0, 10.0, 100.0];
+
+        let mut skipped_count = 0usize;
+        for case_idx in 0..600usize {
+            let scale = match case_idx % 5 {
+                0 => 10.0,
+                1 => 200.0,
+                2 => 1000.0,
+                3 => 50_000.0,
+                _ => 50.0,
+            };
+            let cx = next_f(-scale, scale);
+            let cy = next_f(-20.0, 20.0);
+            let cz = next_f(-scale, scale);
+            let (p0, p1) = if case_idx % 3 == 0 {
+                // Axis-aligned portal (common in grid/strip meshes).
+                let hz = next_f(0.5, 10.0);
+                (
+                    Vec3::new(cx as f32, cy as f32, (cz - hz) as f32),
+                    Vec3::new(cx as f32, cy as f32, (cz + hz) as f32),
+                )
+            } else {
+                // General tilted 3D portal.
+                let dx = next_f(-8.0, 8.0);
+                let dy = next_f(-3.0, 3.0);
+                let dz = next_f(-8.0, 8.0);
+                (
+                    Vec3::new((cx - dx) as f32, (cy - dy) as f32, (cz - dz) as f32),
+                    Vec3::new((cx + dx) as f32, (cy + dy) as f32, (cz + dz) as f32),
+                )
+            };
+            if dist_3d_f64(p0, p1) <= 1e-3 {
+                continue;
+            }
+            let prev_pt = Vec3::new(
+                (cx + next_f(-15.0, 15.0)) as f32,
+                (cy + next_f(-5.0, 5.0)) as f32,
+                (cz + next_f(-15.0, 15.0)) as f32,
+            );
+            let next_pt = Vec3::new(
+                (cx + next_f(-15.0, 15.0)) as f32,
+                (cy + next_f(-5.0, 5.0)) as f32,
+                (cz + next_f(-15.0, 15.0)) as f32,
+            );
+            let cost_a = dmath::clamp_f64(
+                COST_DECADES[case_idx % COST_DECADES.len()] * next_f(1.0, 10.0),
+                0.01,
+                1000.0,
+            );
+            let cost_b = if case_idx % 2 == 0 {
+                cost_a
+            } else {
+                dmath::clamp_f64(
+                    COST_DECADES[(case_idx / 2) % COST_DECADES.len()] * next_f(1.0, 10.0),
+                    0.01,
+                    1000.0,
+                )
+            };
+            // Mix oracle-optimal, slightly perturbed, endpoint, and random `cur_step` candidates.
+            let (opt_u, _) = eval_planar_oracle(p0, p1, prev_pt, next_pt, cost_a, cost_b);
+            let cur_step = match case_idx % 5 {
+                0 => lerp_portal_f64(p0, p1, opt_u),
+                1 => lerp_portal_f64(
+                    p0,
+                    p1,
+                    dmath::clamp_f64(opt_u + next_f(-1e-4, 1e-4), 0.0, 1.0),
+                ),
+                2 => lerp_portal_f64(
+                    p0,
+                    p1,
+                    dmath::clamp_f64(opt_u + next_f(-0.02, 0.02), 0.0, 1.0),
+                ),
+                3 => lerp_portal_f64(p0, p1, next_f(0.0, 1.0)),
+                _ => {
+                    let base = lerp_portal_f64(p0, p1, opt_u);
+                    Vec3::new(
+                        base.x + next_f(-0.05, 0.05) as f32,
+                        base.y + next_f(-0.05, 0.05) as f32,
+                        base.z + next_f(-0.05, 0.05) as f32,
+                    )
+                }
+            };
+            let label = format!("random_sweep[{case_idx}]");
+            if check_case(&label, p0, p1, prev_pt, next_pt, cur_step, cost_a, cost_b) {
+                skipped_count += 1;
+            }
+        }
+        assert!(
+            skipped_count >= 100,
+            "expected >= 100 fast-path skips across 600 randomized cases (got {skipped_count})"
+        );
+    }
+
+    #[test]
+    fn refine_state_chain_portals_fast_paths_bit_identical_to_reference_oracle() {
+        use super::*;
+        use crate::{NavObstacle, PolyInput};
+        let assert_steps_bit_eq = |label: &str, fast: &[(Vec3, Vec3)], ref_out: &[(Vec3, Vec3)]| {
+            assert_eq!(fast.len(), ref_out.len(), "{label}: length mismatch");
+            for (k, (&(fs, fe), &(rs, re))) in fast.iter().zip(ref_out.iter()).enumerate() {
+                assert_eq!(
+                    (
+                        fs.x.to_bits(),
+                        fs.y.to_bits(),
+                        fs.z.to_bits(),
+                        fe.x.to_bits(),
+                        fe.y.to_bits(),
+                        fe.z.to_bits(),
+                    ),
+                    (
+                        rs.x.to_bits(),
+                        rs.y.to_bits(),
+                        rs.z.to_bits(),
+                        re.x.to_bits(),
+                        re.y.to_bits(),
+                        re.z.to_bits(),
+                    ),
+                    "{label}: step {k} diverged: fast=({fs:?},{fe:?}) ref=({rs:?},{re:?})"
+                );
+            }
+        };
+
+        let run_differential = |label: &str,
+                                mesh: &NavMesh,
+                                states: &[SearchState],
+                                state_chain: &[usize],
+                                partial_tail: Option<(&[Vec3], Vec3)>,
+                                has_revisited_poly: bool,
+                                obs: &[ObstacleFootprint],
+                                agent_radius: f32|
+         -> (PortalRefineStats, Vec<(Vec3, Vec3)>) {
+            let polys = mesh.polys();
+            let verts = mesh.vertices();
+            let chain_planar: Vec<bool> = state_chain
+                .iter()
+                .map(|&s_idx| poly_is_planar(verts, &polys[states[s_idx].poly as usize]))
+                .collect();
+            let (m_min, m_max) = mesh.bounds();
+            let active_obs = build_active_obstacles(obs, agent_radius, m_min, m_max);
+            let q = PathQuery {
+                agent_radius,
+                obstacles: obs,
+                ..Default::default()
+            };
+            let initial: Vec<(Vec3, Vec3)> = state_chain
+                .iter()
+                .map(|&s_idx| (states[s_idx].step_pos, states[s_idx].entry_pos))
+                .collect();
+
+            let mut fast_steps = initial.clone();
+            let mut fast_cache = BTreeMap::new();
+            let mut stats = PortalRefineStats::default();
+            refine_state_chain_portals_inner(
+                mesh,
+                states,
+                state_chain,
+                &chain_planar,
+                &mut fast_steps,
+                partial_tail,
+                has_revisited_poly,
+                &active_obs,
+                &mut fast_cache,
+                &q,
+                true,
+                Some(&mut stats),
+            );
+
+            let mut ref_steps = initial;
+            let mut ref_cache = BTreeMap::new();
+            refine_state_chain_portals_inner(
+                mesh,
+                states,
+                state_chain,
+                &chain_planar,
+                &mut ref_steps,
+                partial_tail,
+                has_revisited_poly,
+                &active_obs,
+                &mut ref_cache,
+                &q,
+                false,
+                None,
+            );
+
+            assert_steps_bit_eq(label, &fast_steps, &ref_steps);
+            (stats, fast_steps)
+        };
+
+        // Helper building a simple linear search state chain along an N-quad strip.
+        let build_strip_chain = |mesh: &NavMesh, start: Vec3, goal: Vec3| {
+            let n = mesh.polys().len();
+            let mut states = Vec::with_capacity(n + 1);
+            states.push(SearchState {
+                poly: 0,
+                entry_edge: u8::MAX,
+                gap_idx: 0,
+                g_score: 0.0,
+                parent: None,
+                portal: None,
+                step_pos: start,
+                entry_pos: start,
+                stepped_portal: false,
+                leg_corners: Vec::new(),
+                closed: true,
+            });
+            for i in 1..n {
+                let (sub_l, sub_r) = mesh.portal_vertices((i - 1) as u32, i as u32).unwrap();
+                let mid = lerp_portal_f64(sub_l, sub_r, 0.5);
+                states.push(SearchState {
+                    poly: i as u32,
+                    entry_edge: 0,
+                    gap_idx: 0,
+                    g_score: i as f32,
+                    parent: Some(i - 1),
+                    portal: Some((sub_l, sub_r)),
+                    step_pos: mid,
+                    entry_pos: mid,
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                });
+            }
+            states.push(SearchState {
+                poly: (n - 1) as u32,
+                entry_edge: u8::MAX,
+                gap_idx: 0,
+                g_score: n as f32,
+                parent: Some(n - 1),
+                portal: None,
+                step_pos: goal,
+                entry_pos: goal,
+                stepped_portal: false,
+                leg_corners: Vec::new(),
+                closed: true,
+            });
+            let chain: Vec<usize> = (0..states.len()).collect();
+            (states, chain)
+        };
+
+        // Case A: Exact #288 48-quad rolling strip (already optimal -> Pass 1 & Pass 2 fast paths fire).
+        {
+            let n = 48u32;
+            let rise = 0.07_f32;
+            let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let c = NavObstacle::cylinder(0.26, 1.0);
+            let obs = [ObstacleFootprint::from_pose(
+                p(n - 1, -2.4) + Vec3::X * 2.5,
+                Quat::IDENTITY,
+                c.kind,
+                c.half_extents,
+                true,
+            )];
+            let a = p(0, 0.0).lerp(p(1, 0.0), 0.4);
+            let b = p(n, 0.0).lerp(p(n - 1, 0.0), 0.4);
+            let (states, chain) = build_strip_chain(&mesh, a, b);
+            let (stats, _) = run_differential(
+                "rolling_48_optimal",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &obs,
+                0.34,
+            );
+            assert_eq!(stats.pass1_runs_skipped_unchanged, 1);
+            assert_eq!(stats.pass1_runs_verified, 0);
+            assert_eq!(stats.pass2_portals_skipped_optimal, 47);
+            assert_eq!(stats.pass2_portals_golden_searched, 0);
+            assert_eq!(stats.pass2_passes_run, 1);
+        }
+
+        // Case B: Off-center endpoints on rolling 12-quad strip (Pass 1 moves portals; Pass 2 skips).
+        {
+            let n = 12u32;
+            let rise = 0.07_f32;
+            let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let a = p(0, -2.5).lerp(p(1, -2.5), 0.4);
+            let b = p(n, 2.5).lerp(p(n - 1, 2.5), 0.4);
+            let (states, chain) = build_strip_chain(&mesh, a, b);
+            let (stats, _) = run_differential(
+                "rolling_12_offcenter",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats.pass1_runs_verified, 1);
+            assert_eq!(stats.pass2_portals_skipped_optimal, 11);
+            assert_eq!(stats.pass2_portals_golden_searched, 0);
+            assert_eq!(stats.pass2_passes_run, 1);
+        }
+
+        // Case C: Heterogeneous cost_mul Snell refraction (Pass 2 MUST run golden-section).
+        {
+            let n = 8u32;
+            let rise = 0.07_f32;
+            let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut pi = PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]);
+                    pi.cost_mul = if i % 2 == 0 { 1.0 } else { 4.0 };
+                    pi
+                })
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let a = p(0, -2.5).lerp(p(1, -2.5), 0.4);
+            let b = p(n, 2.5).lerp(p(n - 1, 2.5), 0.4);
+            let (states, chain) = build_strip_chain(&mesh, a, b);
+            let (stats, _) = run_differential(
+                "snell_weighted_8",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            assert!(stats.pass2_portals_golden_searched > 0);
+            assert_eq!(stats.pass2_passes_run, 2);
+        }
+
+        // Case D: Genuinely stepped 2-deck mesh (`poly 1` at y = 0.0, `poly 2` tilted in Z from
+        // y = 0.65 at z = -3.5 down to y = 0.15 at z = +3.5) so `portal_entry_pos` preserves a
+        // true non-zero vertical riser into Pass 2 and golden-section shifts the crossing toward +Z.
+        {
+            let verts = vec![
+                // Lower deck: poly 0 (x in [0, 7]), poly 1 (x in [7, 14]), flat y = 0.0
+                Vec3::new(0.0, 0.0, -3.5),
+                Vec3::new(0.0, 0.0, 3.5),
+                Vec3::new(7.0, 0.0, -3.5),
+                Vec3::new(7.0, 0.0, 3.5),
+                Vec3::new(14.0, 0.0, -3.5),
+                Vec3::new(14.0, 0.0, 3.5),
+                // Upper deck: poly 2 (x in [14, 21]) and poly 3 (x in [21, 28]), tilted in Z
+                Vec3::new(14.0, 0.65, -3.5),
+                Vec3::new(14.0, 0.15, 3.5),
+                Vec3::new(21.0, 0.65, -3.5),
+                Vec3::new(21.0, 0.15, 3.5),
+                Vec3::new(28.0, 0.65, -3.5),
+                Vec3::new(28.0, 0.15, 3.5),
+            ];
+            let polys = vec![
+                PolyInput::new(vec![0, 1, 3, 2]),
+                PolyInput::new(vec![2, 3, 5, 4]),
+                PolyInput::new(vec![6, 7, 9, 8]),
+                PolyInput::new(vec![8, 9, 11, 10]),
+            ];
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let p1 = (Vec3::new(7.0, 0.0, 3.5), Vec3::new(7.0, 0.0, -3.5));
+            let p2 = (Vec3::new(14.0, 0.0, 3.5), Vec3::new(14.0, 0.0, -3.5));
+            let p3 = (Vec3::new(21.0, 0.15, 3.5), Vec3::new(21.0, 0.65, -3.5));
+            let mut states = vec![
+                SearchState {
+                    poly: 0,
+                    entry_edge: u8::MAX,
+                    gap_idx: 0,
+                    g_score: 0.0,
+                    parent: None,
+                    portal: None,
+                    step_pos: Vec3::new(2.8, 0.0, 0.0),
+                    entry_pos: Vec3::new(2.8, 0.0, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 1,
+                    entry_edge: 0,
+                    gap_idx: 0,
+                    g_score: 1.0,
+                    parent: Some(0),
+                    portal: Some(p1),
+                    step_pos: Vec3::new(7.0, 0.0, 0.0),
+                    entry_pos: Vec3::new(7.0, 0.0, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 2,
+                    entry_edge: 0,
+                    gap_idx: 0,
+                    g_score: 2.0,
+                    parent: Some(1),
+                    portal: Some(p2),
+                    step_pos: Vec3::new(14.0, 0.0, 0.0),
+                    entry_pos: Vec3::new(14.0, 0.40, 0.0),
+                    stepped_portal: true,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 3,
+                    entry_edge: 0,
+                    gap_idx: 0,
+                    g_score: 3.0,
+                    parent: Some(2),
+                    portal: Some(p3),
+                    step_pos: Vec3::new(21.0, 0.40, 0.0),
+                    entry_pos: Vec3::new(21.0, 0.40, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 3,
+                    entry_edge: u8::MAX,
+                    gap_idx: 0,
+                    g_score: 4.0,
+                    parent: Some(3),
+                    portal: None,
+                    step_pos: Vec3::new(25.2, 0.40, 0.0),
+                    entry_pos: Vec3::new(25.2, 0.40, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+            ];
+            let chain: Vec<usize> = (0..states.len()).collect();
+            let (stats, out) = run_differential(
+                "stepped_two_deck_tilted_riser",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            // Stepped portal retained a real non-zero riser and shifted toward +Z (lower riser).
+            assert!(
+                (out[2].1.y - out[2].0.y).abs() > 0.1,
+                "expected stepped portal riser preserved, got {:?}",
+                out[2]
+            );
+            assert!(
+                out[2].0.z > 0.05,
+                "expected stepped portal to shift toward lower +Z riser, got {:?}",
+                out[2]
+            );
+            assert!(stats.pass2_portals_golden_searched >= 1);
+            assert_eq!(stats.pass2_passes_run, 2);
+
+            // Case D2: Direct check of the `cur_entry == cur_step` guard in Pass 2 when
+            // `stepped_portal == false` and Pass 1 is bypassed (`has_revisited_poly = true`).
+            states[2].stepped_portal = false;
+            let (stats_d2, out_d2) = run_differential(
+                "cur_entry_ne_cur_step_guard",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                true,
+                &[],
+                0.34,
+            );
+            assert!(stats_d2.pass2_portals_golden_searched >= 1);
+            assert_eq!(out_d2[2].0, out_d2[2].1);
+
+            // Case D3: Independent check of the `!st.stepped_portal` guard when
+            // `cur_entry == cur_step` (crossed-slope stepped portal where `grad == 0.0` at z = 0,
+            // yet moving toward +Z lowers the heavy child-polygon leg by > 1,100x `improve_eps`).
+            let verts_d3 = vec![
+                // poly 0 (flat, y = 0.40, cost_mul = 1.0): x in [7, 14], z in [-3.5, 3.5]
+                Vec3::new(7.0, 0.40, -3.5),
+                Vec3::new(7.0, 0.40, 3.5),
+                Vec3::new(14.0, 0.40, -3.5),
+                Vec3::new(14.0, 0.40, 3.5),
+                // poly 1 (planar crossed slope, cost_mul = 100.0): y(14, 0) = 0.40, tilted in X and Z
+                Vec3::new(14.0, 0.90, -3.5),
+                Vec3::new(14.0, -0.10, 3.5),
+                Vec3::new(14.5, -0.50, 3.5),
+                Vec3::new(14.5, 0.50, -3.5),
+            ];
+            let mut p1_d3 = PolyInput::new(vec![4, 5, 6, 7]);
+            p1_d3.cost_mul = 100.0;
+            let mesh_d3 =
+                NavMesh::from_polys(verts_d3, &[PolyInput::new(vec![0, 1, 3, 2]), p1_d3]).unwrap();
+            assert!(poly_is_planar(mesh_d3.vertices(), &mesh_d3.polys()[0]));
+            assert!(poly_is_planar(mesh_d3.vertices(), &mesh_d3.polys()[1]));
+            let states_d3 = vec![
+                SearchState {
+                    poly: 0,
+                    entry_edge: u8::MAX,
+                    gap_idx: 0,
+                    g_score: 0.0,
+                    parent: None,
+                    portal: None,
+                    step_pos: Vec3::new(7.0, 0.40, 0.0),
+                    entry_pos: Vec3::new(7.0, 0.40, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 1,
+                    entry_edge: 0,
+                    gap_idx: 0,
+                    g_score: 7.0,
+                    parent: Some(0),
+                    portal: Some((Vec3::new(14.0, 0.40, 3.5), Vec3::new(14.0, 0.40, -3.5))),
+                    step_pos: Vec3::new(14.0, 0.40, 0.0),
+                    entry_pos: Vec3::new(14.0, 0.40, 0.0),
+                    stepped_portal: true,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+                SearchState {
+                    poly: 1,
+                    entry_edge: u8::MAX,
+                    gap_idx: 0,
+                    g_score: 10.0,
+                    parent: Some(1),
+                    portal: None,
+                    step_pos: Vec3::new(14.5, 0.0, 0.0),
+                    entry_pos: Vec3::new(14.5, 0.0, 0.0),
+                    stepped_portal: false,
+                    leg_corners: Vec::new(),
+                    closed: true,
+                },
+            ];
+            let chain_d3: Vec<usize> = vec![0, 1, 2];
+            let (stats_d3, out_d3) = run_differential(
+                "stepped_portal_zero_initial_riser_guard",
+                &mesh_d3,
+                &states_d3,
+                &chain_d3,
+                None,
+                true,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats_d3.pass2_portals_skipped_optimal, 0);
+            assert!(stats_d3.pass2_portals_golden_searched >= 1);
+            assert!(
+                out_d3[1].0.z > 0.05 && out_d3[1].1.y < out_d3[1].0.y,
+                "expected crossed-slope stepped portal to shift toward +Z and descend, got {:?}",
+                out_d3[1]
+            );
+        }
+
+        // Case E: Twisted non-planar saddle quads (and mixed planar/non-planar boundary) MUST NOT
+        // take the planar fast path, and still hit `!pass_changed` early exit after sweep 0 when
+        // golden-section makes zero moves.
+        {
+            let n = 4u32;
+            let mut verts = Vec::new();
+            for i in 0..=n {
+                let y_lo = if i % 2 == 0 { 0.0 } else { 0.3 };
+                let y_hi = if i % 2 == 0 { 0.3 } else { 0.0 };
+                verts.push(Vec3::new(7.0 * i as f32, y_lo, -3.5));
+                verts.push(Vec3::new(7.0 * i as f32, y_hi, 3.5));
+            }
+            let polys: Vec<_> = (0..n)
+                .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let a = Vec3::new(2.8, 0.15, 0.0);
+            let b = Vec3::new(7.0 * n as f32 - 2.8, 0.15, 0.0);
+            let (mut states, chain) = build_strip_chain(&mesh, a, b);
+            let (stats, out_e) = run_differential(
+                "saddle_nonplanar_4",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats.pass2_portals_skipped_optimal, 0);
+            assert_eq!(stats.pass2_portals_golden_searched, 6);
+            assert_eq!(stats.pass2_passes_run, 2);
+
+            // Re-running from the already-converged saddle crossings still golden-searches all 3
+            // non-planar portals on sweep 0 (`0` skips) and exits early via `!pass_changed`.
+            for (st, &(sp, ep)) in states.iter_mut().zip(out_e.iter()) {
+                st.step_pos = sp;
+                st.entry_pos = ep;
+            }
+            let (stats_conv, _) = run_differential(
+                "saddle_nonplanar_4_converged",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats_conv.pass2_portals_skipped_optimal, 0);
+            assert_eq!(stats_conv.pass2_portals_golden_searched, 3);
+            assert_eq!(stats_conv.pass2_passes_run, 1);
+
+            // Mixed planarity: flat poly 0 -> twisted saddle poly 1 -> flat poly 2.
+            let mixed_verts = vec![
+                Vec3::new(0.0, 0.0, -3.5),
+                Vec3::new(0.0, 0.0, 3.5),
+                Vec3::new(7.0, 0.0, -3.5),
+                Vec3::new(7.0, 0.0, 3.5),
+                Vec3::new(14.0, 0.3, -3.5),
+                Vec3::new(14.0, -0.3, 3.5),
+                Vec3::new(21.0, 0.3, -3.5),
+                Vec3::new(21.0, -0.3, 3.5),
+            ];
+            let mixed_mesh = NavMesh::from_polys(
+                mixed_verts,
+                &[
+                    PolyInput::new(vec![0, 1, 3, 2]),
+                    PolyInput::new(vec![2, 3, 5, 4]),
+                    PolyInput::new(vec![4, 5, 7, 6]),
+                ],
+            )
+            .unwrap();
+            assert!(poly_is_planar(
+                mixed_mesh.vertices(),
+                &mixed_mesh.polys()[0]
+            ));
+            assert!(!poly_is_planar(
+                mixed_mesh.vertices(),
+                &mixed_mesh.polys()[1]
+            ));
+            assert!(poly_is_planar(
+                mixed_mesh.vertices(),
+                &mixed_mesh.polys()[2]
+            ));
+            let (m_states, m_chain) = build_strip_chain(
+                &mixed_mesh,
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(19.0, 0.0, 0.0),
+            );
+            let (m_stats, _) = run_differential(
+                "mixed_planar_nonplanar",
+                &mixed_mesh,
+                &m_states,
+                &m_chain,
+                None,
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(m_stats.pass2_portals_skipped_optimal, 0);
+            assert!(m_stats.pass2_portals_golden_searched >= 2);
+        }
+
+        // Case F: Obstacle blocking optimal crossing (triggers bisection backoff) + revisited poly.
+        {
+            let n = 4u32;
+            let rise = 0.07_f32;
+            let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let c = NavObstacle::cylinder(0.6, 1.0);
+            let obs = [ObstacleFootprint::from_pose(
+                Vec3::new(14.0, 0.0, 1.2),
+                Quat::IDENTITY,
+                c.kind,
+                c.half_extents,
+                true,
+            )];
+            let a = p(0, 2.5).lerp(p(1, 2.5), 0.4);
+            let b = p(n, 2.5).lerp(p(n - 1, 2.5), 0.4);
+            let (states, chain) = build_strip_chain(&mesh, a, b);
+            let initial_z2 = states[2].step_pos.z;
+            let (stats, out) = run_differential(
+                "obstructed_bisect_revisited",
+                &mesh,
+                &states,
+                &chain,
+                None,
+                true,
+                &obs,
+                0.34,
+            );
+            assert_eq!(stats.pass1_runs_skipped_unchanged, 0);
+            assert_eq!(stats.pass1_runs_verified, 0);
+            assert!(stats.pass2_portals_golden_searched > 0);
+            assert_eq!(stats.pass2_passes_run, 2);
+            assert!(
+                (out[2].0.z - initial_z2).abs() > 0.05 && out[2].0.z < 1.2 - 0.6 - 0.34,
+                "expected portal 2 to advance via bisection backoff while respecting radius+obstacle clearance, got {:?}",
+                out[2]
+            );
+        }
+
+        // Case G: `partial_tail = Some(...)` makes the final chain entry movable (`pos_i + 1 == n`).
+        {
+            let n = 4u32;
+            let rise = 0.07_f32;
+            let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                .collect();
+            let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+            let a_opt = p(0, 0.0).lerp(p(1, 0.0), 0.4);
+            let tail_opt = p(n, 0.0).lerp(p(n - 1, 0.0), 0.4);
+            let (mut states_opt, _) = build_strip_chain(&mesh, a_opt, tail_opt);
+            states_opt.pop(); // Final state is now the last portal (`pos_i + 1 == n`).
+            let chain_opt: Vec<usize> = (0..states_opt.len()).collect();
+            let (stats_opt, _) = run_differential(
+                "partial_tail_optimal",
+                &mesh,
+                &states_opt,
+                &chain_opt,
+                Some((&[], tail_opt)),
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats_opt.pass1_runs_skipped_unchanged, 1);
+            assert_eq!(stats_opt.pass2_portals_skipped_optimal, 3);
+            assert_eq!(stats_opt.pass2_portals_golden_searched, 0);
+            assert_eq!(stats_opt.pass2_passes_run, 1);
+
+            let a_off = p(0, -2.0).lerp(p(1, -2.0), 0.4);
+            let tail_off = p(n, 2.0).lerp(p(n - 1, 2.0), 0.4);
+            let (mut states_off, _) = build_strip_chain(&mesh, a_off, tail_off);
+            states_off.pop();
+            let chain_off: Vec<usize> = (0..states_off.len()).collect();
+            let (stats_off, out_off) = run_differential(
+                "partial_tail_offcenter",
+                &mesh,
+                &states_off,
+                &chain_off,
+                Some((&[], tail_off)),
+                false,
+                &[],
+                0.34,
+            );
+            assert_eq!(stats_off.pass1_runs_verified, 1);
+            assert!(
+                out_off.last().unwrap().0.z > 0.5,
+                "expected final portal to shift toward off-center partial_tail, got {:?}",
+                out_off.last()
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_safe_chain_max_j_clamp_bit_identical_to_reference_and_boundaries() {
+        use super::*;
+        use crate::PolyInput;
+
+        let build_flat_strip = |n: u32, cost_at: &dyn Fn(u32) -> f32| -> NavMesh {
+            let p = |i: u32, z: f32| Vec3::new(4.0 * i as f32, 0.0, z);
+            let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+            let polys: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut pi = PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]);
+                    pi.cost_mul = cost_at(i);
+                    pi
+                })
+                .collect();
+            NavMesh::from_polys(verts, &polys).unwrap()
+        };
+
+        let assert_vec_bit_eq = |label: &str, fast: &[Vec3], ref_out: &[Vec3]| {
+            assert_eq!(fast.len(), ref_out.len(), "{label}: len mismatch");
+            for (k, (&f, &r)) in fast.iter().zip(ref_out.iter()).enumerate() {
+                assert_eq!(
+                    (f.x.to_bits(), f.y.to_bits(), f.z.to_bits()),
+                    (r.x.to_bits(), r.y.to_bits(), r.z.to_bits()),
+                    "{label}: pt {k} mismatch fast={f:?} ref={r:?}"
+                );
+            }
+        };
+
+        let check = |label: &str, mesh: &NavMesh, chain: &[(Vec3, u32, bool)]| -> Vec<Vec3> {
+            let q = PathQuery::default();
+            let fast = shortcut_safe_chain_inner(mesh, chain, &[], &q, true);
+            let ref_out = shortcut_safe_chain_inner(mesh, chain, &[], &q, false);
+            assert_vec_bit_eq(label, &fast, &ref_out);
+            fast
+        };
+
+        // Helper building a collinear chain of length `n + 1` along `z = 0`.
+        let make_chain = |n: usize, boundary_at: Option<usize>| -> Vec<(Vec3, u32, bool)> {
+            let mut ch = Vec::with_capacity(n + 1);
+            ch.push((Vec3::new(1.0, 0.0, 0.0), 0, false));
+            for k in 1..n {
+                ch.push((
+                    Vec3::new(4.0 * k as f32, 0.0, 0.0),
+                    k as u32,
+                    boundary_at == Some(k),
+                ));
+            }
+            ch.push((
+                Vec3::new(4.0 * (n - 1) as f32 + 3.0, 0.0, 0.0),
+                (n - 1) as u32,
+                boundary_at == Some(n),
+            ));
+            ch
+        };
+
+        // (a) k* = i + 1 (step boundary AND cost_mul change) -> cannot shortcut past index 1.
+        {
+            let mesh_step = build_flat_strip(5, &|_| 1.0);
+            let out_step = check("k_star_i_plus_1_step", &mesh_step, &make_chain(5, Some(1)));
+            assert_eq!(out_step[1], Vec3::new(4.0, 0.0, 0.0));
+
+            let mesh_cost = build_flat_strip(5, &|idx| if idx == 1 { 3.0 } else { 1.0 });
+            let out_cost = check("k_star_i_plus_1_cost", &mesh_cost, &make_chain(5, None));
+            assert_eq!(out_cost[1], Vec3::new(4.0, 0.0, 0.0));
+        }
+
+        // (b) k* = i + 2 (step boundary AND cost_mul change) -> MUST shortcut straight to index 2
+        //     (skipping index 1) while blocking index 3! Catches off-by-one `max_j = i + offset`.
+        {
+            let mesh_step = build_flat_strip(5, &|_| 1.0);
+            let out_step = check("k_star_i_plus_2_step", &mesh_step, &make_chain(5, Some(2)));
+            assert_eq!(out_step[0], Vec3::new(1.0, 0.0, 0.0));
+            assert_eq!(out_step[1], Vec3::new(8.0, 0.0, 0.0));
+
+            let mesh_cost = build_flat_strip(5, &|idx| if idx == 2 { 3.0 } else { 1.0 });
+            let out_cost = check("k_star_i_plus_2_cost", &mesh_cost, &make_chain(5, None));
+            assert_eq!(out_cost[0], Vec3::new(1.0, 0.0, 0.0));
+            assert_eq!(out_cost[1], Vec3::new(8.0, 0.0, 0.0));
+        }
+
+        // (c) k* = orig_max_j (step boundary AND cost_mul change on the window's final endpoint)
+        //     -> MUST still shortcut straight from 0 to `orig_max_j`, guarding against erroneously
+        //     shrinking `max_j` when `chain[orig_max_j]` is a boundary or cost transition.
+        {
+            let n = SHORTCUT_WINDOW;
+            let mesh_step = build_flat_strip(n as u32, &|_| 1.0);
+            let chain_step = make_chain(n, Some(n));
+            let out_step = check("k_star_orig_max_j_step", &mesh_step, &chain_step);
+            assert_eq!(out_step.len(), 2);
+            assert_eq!(out_step[0], chain_step[0].0);
+            assert_eq!(out_step[1], chain_step[n].0);
+
+            let mesh_cost = build_flat_strip(n as u32, &|idx| {
+                if idx == (n - 1) as u32 { 3.0 } else { 1.0 }
+            });
+            // Place `chain_cost[n]` on the shared boundary portal entering high-cost poly `n - 1`
+            // (with `chain_cost[0..n]` strictly inside cost-1.0 polys `0..=(n - 2)`).
+            let mut chain_cost = Vec::with_capacity(n + 1);
+            chain_cost.push((Vec3::new(1.0, 0.0, 0.0), 0, false));
+            chain_cost.push((Vec3::new(2.0, 0.0, 0.0), 0, false));
+            for k in 2..n {
+                chain_cost.push((
+                    Vec3::new(4.0 * (k - 1) as f32, 0.0, 0.0),
+                    (k - 1) as u32,
+                    false,
+                ));
+            }
+            chain_cost.push((
+                Vec3::new(4.0 * (n - 1) as f32, 0.0, 0.0),
+                (n - 1) as u32,
+                false,
+            ));
+            let out_cost = check("k_star_orig_max_j_cost", &mesh_cost, &chain_cost);
+            assert_eq!(out_cost.len(), 2);
+            assert_eq!(out_cost[0], chain_cost[0].0);
+            assert_eq!(out_cost[1], chain_cost[n].0);
+        }
+
+        // (d) `orig_max_j == i + 1` (final 2-vertex tail) for both step boundary and cost change.
+        {
+            let mesh_step = build_flat_strip(3, &|_| 1.0);
+            let out_step = check(
+                "orig_max_j_eq_i_plus_1_step",
+                &mesh_step,
+                &make_chain(2, Some(1)),
+            );
+            assert_eq!(out_step.len(), 3);
+
+            let mesh_cost = build_flat_strip(3, &|idx| if idx == 1 { 3.0 } else { 1.0 });
+            let out_cost = check(
+                "orig_max_j_eq_i_plus_1_cost",
+                &mesh_cost,
+                &make_chain(2, None),
+            );
+            assert_eq!(out_cost.len(), 3);
+        }
+    }
+
+    #[test]
+    fn issue_288_rolling_strip_repro_complete_and_symmetric() {
+        use super::*;
+        use crate::{NavObstacle, PolyInput};
+        for rise in [0.0_f32, 0.07_f32] {
+            for n in [2u32, 12, 48] {
+                let p = |i: u32, z: f32| Vec3::new(7.0 * i as f32, rise * (i % 2) as f32, z);
+                let verts: Vec<Vec3> = (0..=n).flat_map(|i| [p(i, -3.5), p(i, 3.5)]).collect();
+                let polys: Vec<_> = (0..n)
+                    .map(|i| PolyInput::new(vec![i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2]))
+                    .collect();
+                let mesh = NavMesh::from_polys(verts, &polys).unwrap();
+                let c = NavObstacle::cylinder(0.26, 1.0);
+                let obs = [ObstacleFootprint::from_pose(
+                    p(n - 1, -2.4) + Vec3::X * 2.5,
+                    Quat::IDENTITY,
+                    c.kind,
+                    c.half_extents,
+                    true,
+                )];
+                let q = PathQuery {
+                    agent_radius: 0.34,
+                    obstacles: &obs,
+                    ..Default::default()
+                };
+                let a = p(0, 0.0).lerp(p(1, 0.0), 0.4);
+                let b = p(n, 0.0).lerp(p(n - 1, 0.0), 0.4);
+
+                let fwd = find_path(&mesh, a, b, &q).unwrap();
+                let rev = find_path(&mesh, b, a, &q).unwrap();
+                assert_eq!(fwd.status, PathStatus::Complete);
+                assert_eq!(rev.status, PathStatus::Complete);
+                if rise == 0.0 {
+                    assert_eq!(fwd.waypoints, vec![a, b]);
+                } else {
+                    assert_eq!(fwd.waypoints.len(), n as usize + 1);
+                    for (k, wp) in fwd.waypoints.iter().enumerate() {
+                        assert!(
+                            wp.z.abs() < 1e-6,
+                            "rise={rise} n={n} wp[{k}]={wp:?} drifted off z=0"
+                        );
+                        if k > 0 && k < n as usize {
+                            let expected_y = rise * (k as u32 % 2) as f32;
+                            assert!(
+                                (wp.y - expected_y).abs() < 1e-6,
+                                "rise={rise} n={n} wp[{k}]={wp:?} expected y={expected_y}"
+                            );
+                        }
+                    }
+                }
+                let mut rev_flipped = rev.waypoints;
+                rev_flipped.reverse();
+                assert_eq!(
+                    fwd.waypoints, rev_flipped,
+                    "rise={rise} n={n}: forward and reversed paths must match exactly"
+                );
+            }
         }
     }
 }
