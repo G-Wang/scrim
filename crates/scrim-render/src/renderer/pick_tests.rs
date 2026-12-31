@@ -930,8 +930,8 @@ fn pick_preserves_rule3_observer_isolation_bit_for_bit() {
 }
 
 /// Covers 1x1 targets, target resizes, MSAA 4x frames, empty/all-translucent/frustum-culled
-/// frames, verified zero-recompile warm `SurfaceShader` module reuse, `NaN` `out.alpha` fallback
-/// parity, and catching invalid WGSL on opaque instances even when behind the camera.
+/// frames, verified zero-recompile warm `SurfaceShader` module reuse, `NaN`/`±Inf` `out.alpha`
+/// fallback parity, and catching invalid WGSL on opaque instances even when behind the camera.
 #[test]
 fn pick_edge_cases_1x1_msaa4_warm_reuse_nan_alpha_and_offscreen_errors() {
     let mut renderer = make_pick_renderer(64, 64);
@@ -979,17 +979,20 @@ fn pick_edge_cases_1x1_msaa4_warm_reuse_nan_alpha_and_offscreen_errors() {
         "all-translucent frame must leave PickState unallocated"
     );
 
-    // 2. Warm `SurfaceShader` module reuse + NaN `out.alpha` fallback + MSAA 4x frame + 1x1 resize.
+    // 2. Warm `SurfaceShader` module reuse + NaN/±Inf `out.alpha` fallback + MSAA 4x frame + 1x1 resize.
     let nan_wgsl = r#"
 fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     var out = surface_output_from_input(in);
-    let z = in.params[0].x;
-    // When params[0].x == 0.0, `0.0 / 0.0` is NaN -> falls back to base_alpha (1.0 >= 0.5, kept).
-    // When params[0].x > 0.5, returns 0.0 -> discarded.
-    if z > 0.5 {
+    let mode = in.params[0].x;
+    let use_inf = in.params[0].y;
+    // Construct runtime quiet NaN / ±Inf via bitcast<f32> instead of `z / z` so Metal fast-math
+    // cannot fold `z / z` to `1.0` when `z == 0.0` (#303) and Naga cannot const-eval the bits.
+    if mode > 0.5 {
         out.alpha = 0.0;
     } else {
-        out.alpha = z / z;
+        let nan_bits = select(0x7fc00000u, 0xffc00001u, mode < 0.0);
+        let inf_bits = select(0x7f800000u, 0xff800000u, mode < 0.0);
+        out.alpha = bitcast<f32>(select(nan_bits, inf_bits, use_inf > 0.5));
     }
     return out;
 }
@@ -1036,7 +1039,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     assert_eq!(warm.compiled_modules, 1);
     let ss_stats_after_warm = renderer.surface_shader_cache_stats();
 
-    // NaN out.alpha falls back to base_alpha (1.0 >= 0.5) -> hits front box 80, even at 1x1 viewport!
+    // Canonical +qNaN (0x7fc00000u) falls back to base_alpha (1.0 >= 0.5) -> front box 80, even at 1x1!
     let cam = front_camera();
     let hit_1x1 = renderer
         .pick_visible_instance_at(&frame, &cam, 1, 1, 0, 0)
@@ -1044,18 +1047,41 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         .expect("expected front box at 1x1");
     assert_eq!(hit_1x1.id, 80);
 
-    // Discriminating mirror case: with base_alpha = 0.0 (< 0.5) and NaN out.alpha, the finiteness
-    // guard must fall back to base_alpha (0.0 < 0.5 -> discard -> rear box 81). Without the guard,
-    // IEEE-754/WGSL `NaN < 0.5 == false` would falsely keep front box 80!
+    // Discriminating mirror case: with base_alpha = 0.0 (< 0.5) and +qNaN (0x7fc00000u) or signed
+    // non-canonical -qNaN (0xffc00001u), the finiteness guard must fall back to base_alpha (0.0 -> 81).
+    // Without the guard, IEEE-754/WGSL `NaN < 0.5 == false` would falsely keep front box 80!
     frame.instances[0].material.albedo[3] = 0.0;
     let hit_nan_zero = renderer
         .pick_visible_instance(&frame, 32, 32)
-        .expect("64x64 pick with base_alpha=0 and NaN out.alpha")
-        .expect("expected rear box when NaN falls back to base_alpha=0");
+        .expect("64x64 pick with base_alpha=0 and +qNaN out.alpha")
+        .expect("expected rear box when +qNaN falls back to base_alpha=0");
     assert_eq!(hit_nan_zero.id, 81);
-    frame.instances[0].material.albedo[3] = 1.0;
+    frame.instances[0].material.surface_params[0][0] = -1.0;
+    let hit_neg_nan_zero = renderer
+        .pick_visible_instance(&frame, 32, 32)
+        .expect("64x64 pick with base_alpha=0 and -qNaN out.alpha")
+        .expect("expected rear box when -qNaN falls back to base_alpha=0");
+    assert_eq!(hit_neg_nan_zero.id, 81);
 
-    // Resize back to 64x64 and flip params[0].x = 1.0 -> discards to rear box 81.
+    // +Inf (0x7f800000u) with base_alpha = 0.0 must fall back to base_alpha (discard -> 81, not clamp 1.0),
+    // and -Inf (0xff800000u) with base_alpha = 1.0 must fall back to base_alpha (keep -> 80, not clamp 0.0).
+    frame.instances[0].material.surface_params[0][0] = 0.0;
+    frame.instances[0].material.surface_params[0][1] = 1.0;
+    let hit_pos_inf_zero = renderer
+        .pick_visible_instance(&frame, 32, 32)
+        .expect("64x64 pick with base_alpha=0 and +Inf out.alpha")
+        .expect("expected rear box when +Inf falls back to base_alpha=0");
+    assert_eq!(hit_pos_inf_zero.id, 81);
+    frame.instances[0].material.albedo[3] = 1.0;
+    frame.instances[0].material.surface_params[0][0] = -1.0;
+    let hit_neg_inf_one = renderer
+        .pick_visible_instance(&frame, 32, 32)
+        .expect("64x64 pick with base_alpha=1 and -Inf out.alpha")
+        .expect("expected front box when -Inf falls back to base_alpha=1");
+    assert_eq!(hit_neg_inf_one.id, 80);
+
+    // Reset use_inf and flip mode = 1.0 (`out.alpha = 0.0`) -> discards to rear box 81.
+    frame.instances[0].material.surface_params[0][1] = 0.0;
     frame.instances[0].material.surface_params[0][0] = 1.0;
     let hit_64 = renderer
         .pick_visible_instance(&frame, 32, 32)
