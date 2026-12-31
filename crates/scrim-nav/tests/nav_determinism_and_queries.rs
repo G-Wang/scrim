@@ -11349,3 +11349,431 @@ fn issue_286_graceful_mid_route_stop_and_safety_regressions() {
         }
     }
 }
+
+#[test]
+fn issue_293_periodic_replan_around_cylinder_preserves_forward_progress() {
+    use scrim_nav::query::{ObstacleFootprint, PathQuery, PathStatus, find_path};
+    use scrim_nav::{ObstacleShape, PolyInput};
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let quad_mesh = NavMesh::from_polys(
+        vec![p(-12.0, -8.0), p(-12.0, 8.0), p(12.0, 8.0), p(12.0, -8.0)],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .expect("flat 24x16 quad mesh");
+
+    // 1. Exact Issue #293 standalone reproduction at 30 Hz and 60 Hz across intervals
+    //    (including every-tick `1/30 s`, `0.1`, `0.5`, `1.9`, `2.0`, `2.1`, `3.0`, and `0.0` control).
+    for (tick_hz, max_ticks_tol) in [(30_u32, 165_u32), (60_u32, 325_u32)] {
+        let dt = 1.0_f32 / (tick_hz as f32);
+        let intervals = [0.0_f32, dt, 0.1, 0.5, 1.0, 1.5, 1.9, 2.0, 2.1, 3.0];
+        let mut control_ticks = 0u32;
+        for interval in intervals {
+            let app = nav_app(tick_hz);
+            let run_once = || {
+                let mut s = default_sim(&app);
+                s.world
+                    .try_opaque_mut::<NavMesh>()
+                    .unwrap()
+                    .replace(quad_mesh.clone());
+                let o = s.world.spawn();
+                s.world.insert(o, Transform::from_translation(Vec3::ZERO));
+                s.world.insert(o, NavObstacle::cylinder(2.0, 1.5));
+                let e = s.world.spawn();
+                let mut a = NavAgent::new(0.35, 4.0).with_target(p(9.0, 0.0));
+                a.max_accel = 8.0;
+                a.repath_interval = interval;
+                s.world.insert(e, Transform::from_translation(p(-9.0, 0.0)));
+                s.world.insert(e, a);
+
+                let mut prev_x = -9.0_f32;
+                let mut prev_v = Vec3::ZERO;
+                let mut back = 0.0_f32;
+                let mut min_center_dist = f32::MAX;
+                let mut peak_accel = 0.0_f32;
+                let mut arrived_tick = None;
+                let mut ev_cursor = 0u64;
+                let mut repath_events = 0usize;
+                for k in 1..=500_u32 {
+                    s.step().unwrap();
+                    repath_events += s
+                        .world
+                        .try_events::<NavEvent>()
+                        .unwrap()
+                        .read_from(&mut ev_cursor)
+                        .into_iter()
+                        .filter(|ev| ev.kind == NavEventKind::Repathed)
+                        .count();
+                    let pos = s
+                        .world
+                        .try_column::<Transform>()
+                        .unwrap()
+                        .get(e)
+                        .unwrap()
+                        .translation;
+                    let ag = s
+                        .world
+                        .try_column::<NavAgent>()
+                        .unwrap()
+                        .get(e)
+                        .unwrap()
+                        .clone();
+                    if prev_x > pos.x {
+                        back += prev_x - pos.x;
+                    }
+                    prev_x = pos.x;
+                    let d = (pos.x * pos.x + pos.z * pos.z).sqrt();
+                    if d < min_center_dist {
+                        min_center_dist = d;
+                    }
+                    if ag.status == NavAgentStatus::Arrived {
+                        arrived_tick = Some(k);
+                        break;
+                    }
+                    let dvx = ag.velocity.x - prev_v.x;
+                    let dvz = ag.velocity.z - prev_v.z;
+                    let acc = (dvx * dvx + dvz * dvz).sqrt() / dt;
+                    if acc > peak_accel {
+                        peak_accel = acc;
+                    }
+                    prev_v = ag.velocity;
+                }
+                let ticks = arrived_tick.expect("agent must arrive within 500 ticks");
+                if interval > 0.0 {
+                    assert!(
+                        repath_events >= 1,
+                        "hz={tick_hz} interval={interval}: expected periodic NavEventKind::Repathed to fire"
+                    );
+                }
+                assert_eq!(
+                    back, 0.0,
+                    "hz={tick_hz} interval={interval}: unexpected backwards travel {back:.4} m (ticks={ticks})"
+                );
+                assert!(
+                    ticks <= max_ticks_tol,
+                    "hz={tick_hz} interval={interval}: arrival took {ticks} ticks (> {max_ticks_tol})"
+                );
+                assert!(
+                    min_center_dist >= 2.35 - 1e-4,
+                    "hz={tick_hz} interval={interval}: obstacle clearance violated (min_dist={min_center_dist:.5})"
+                );
+                assert!(
+                    peak_accel <= 8.0 + 1e-3,
+                    "hz={tick_hz} interval={interval}: acceleration ceiling violated (peak_accel={peak_accel:.4})"
+                );
+                (ticks, s.hash().unwrap())
+            };
+            let (ticks_a, hash_a) = run_once();
+            let (ticks_b, hash_b) = run_once();
+            assert_eq!(ticks_a, ticks_b);
+            assert_eq!(hash_a, hash_b, "deterministic replay mismatch");
+            if interval == 0.0 {
+                control_ticks = ticks_a;
+            } else {
+                let diff = ticks_a.abs_diff(control_ticks);
+                assert!(
+                    diff <= (control_ticks / 10) + 4,
+                    "hz={tick_hz} interval={interval}: ticks={ticks_a} diverged too far from control={control_ticks}"
+                );
+            }
+        }
+    }
+
+    // 2. Direct single-query shoulder & exact grazing-rim sweep: no rim blind spots or backward
+    //    waypoints at any shoulder position (including exact #293 tick-123 (-0.15, 2.38) & 2.43).
+    {
+        let obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_core::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        let pq = PathQuery {
+            area_mask: u32::MAX,
+            max_vertical_snap: 2.0,
+            max_expansions: 256,
+            agent_radius: 0.35,
+            obstacles: std::slice::from_ref(&obs),
+        };
+        let goal = p(9.0, 0.0);
+        // `2.35_f32 < (2.0_f32 as f64) + (0.35_f32 as f64)` by 8.9e-8, so `r_rim` is the exact
+        // tightest unblocked `f32` boundary coordinate outside `B(0, 2.0 + 0.35)`.
+        let r_rim = 2.35_f32.next_up();
+        assert!(obs.push_out_xz(p(0.0, r_rim), 0.35).is_none());
+
+        // Specific #293 shoulder points on both north and south sides.
+        for start in [
+            p(-0.15, 2.38),
+            p(-0.15, 2.43),
+            p(-0.15, -2.38),
+            p(0.0, r_rim),
+            p(-0.5, (r_rim * r_rim - 0.25).sqrt() + 1e-4),
+            p(-1.5, (r_rim * r_rim - 2.25).sqrt() + 1e-4),
+        ] {
+            let res = find_path(&quad_mesh, start, goal, &pq).unwrap();
+            assert_eq!(res.status, PathStatus::Complete, "start={start:?}");
+            assert!(res.waypoints.len() >= 2);
+            let wp1 = res.waypoints[1];
+            assert!(
+                wp1.x > start.x,
+                "start={start:?}: first waypoint {wp1:?} reversed backwards on X"
+            );
+            for seg in res.waypoints.windows(2) {
+                assert!(
+                    obs.blocked_interval_on_segment(seg[0], seg[1], 0.35)
+                        .is_none(),
+                    "start={start:?}: segment {:?}->{:?} penetrated cylinder",
+                    seg[0],
+                    seg[1]
+                );
+            }
+        }
+
+        // Exact zero-ULP dyadic rim contact (`r = 2.0 + 0.5 = 2.5_f32` exact in binary32 & binary64).
+        let pq_exact = PathQuery {
+            agent_radius: 0.5,
+            ..pq
+        };
+        for start in [p(0.0, 2.5), p(-1.5, 2.0), p(0.0, -2.5)] {
+            assert!(obs.push_out_xz(start, 0.5).is_none());
+            let res = find_path(&quad_mesh, start, goal, &pq_exact).unwrap();
+            assert_eq!(res.status, PathStatus::Complete, "dyadic start={start:?}");
+            assert!(res.waypoints.len() >= 2, "dyadic start={start:?}");
+            assert!(res.waypoints[1].x > start.x);
+            for seg in res.waypoints.windows(2) {
+                assert!(
+                    obs.blocked_interval_on_segment(seg[0], seg[1], 0.5)
+                        .is_none()
+                );
+            }
+        }
+
+        // Full angular rim & near-rim sweep around the cylinder toward goal=(9, 0).
+        let mut sweep_checked = 0usize;
+        let mut shoulder_checked = 0usize;
+        for deg in (0..360).step_by(10) {
+            let rad = (deg as f32) * (std::f32::consts::PI / 180.0);
+            let ux = scrim_math::dmath::cos(rad);
+            let uz = scrim_math::dmath::sin(rad);
+            for extra_d in [0.0_f32, 0.001, 0.03, 0.10, 0.50] {
+                let d = r_rim + extra_d;
+                let start = p(ux * d, uz * d);
+                if obs.push_out_xz(start, 0.35).is_some() {
+                    continue;
+                }
+                sweep_checked += 1;
+                let res = find_path(&quad_mesh, start, goal, &pq).unwrap();
+                assert_eq!(
+                    res.status,
+                    PathStatus::Complete,
+                    "deg={deg} extra_d={extra_d}: expected Complete"
+                );
+                for seg in res.waypoints.windows(2) {
+                    assert!(
+                        obs.blocked_interval_on_segment(seg[0], seg[1], 0.35)
+                            .is_none(),
+                        "deg={deg} extra_d={extra_d}: segment {:?}->{:?} blocked",
+                        seg[0],
+                        seg[1]
+                    );
+                }
+                // Whenever start is on the northern or southern shoulder (`|x| < 1.8`), the first
+                // waypoint must advance strictly in +X (never backtracking around the back corner).
+                if start.x.abs() < 1.8 && start.z.abs() > 0.5 {
+                    shoulder_checked += 1;
+                    assert!(res.waypoints.len() >= 2);
+                    let wp1 = res.waypoints[1];
+                    assert!(
+                        wp1.x > start.x,
+                        "deg={deg} extra_d={extra_d} start={start:?}: wp1={wp1:?} went backwards"
+                    );
+                }
+            }
+        }
+        assert!(
+            sweep_checked >= 140,
+            "sweep evaluated too few points: {sweep_checked}"
+        );
+        assert!(
+            shoulder_checked >= 70,
+            "shoulder sweep evaluated too few points: {shoulder_checked}"
+        );
+    }
+
+    // 3. Opposite-rim 180-deg symmetry, wall-blocked far-wrap (>180 deg and >270 deg),
+    //    large-coordinate exact grazing rim, and dynamic obstacle move replanning.
+    {
+        let obs_center = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_core::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        // 3a. Exact opposite-rim 180-deg endpoints (-r_rim, 0) -> (+r_rim, 0).
+        let r_rim = 2.35_f32.next_up();
+        let pq_180 = PathQuery {
+            area_mask: u32::MAX,
+            max_vertical_snap: 2.0,
+            max_expansions: 256,
+            agent_radius: 0.35,
+            obstacles: std::slice::from_ref(&obs_center),
+        };
+        let r180 = find_path(&quad_mesh, p(-r_rim, 0.0), p(r_rim, 0.0), &pq_180).unwrap();
+        assert_eq!(r180.status, PathStatus::Complete);
+        for seg in r180.waypoints.windows(2) {
+            assert!(
+                obs_center
+                    .blocked_interval_on_segment(seg[0], seg[1], 0.35)
+                    .is_none()
+            );
+        }
+
+        // 3b. Wall-blocked short side forcing >180-deg and >270-deg long-way wrap around cylinder.
+        //     Inflated wall covers X in [-0.05, 1.25], Z in [1.85, 8.55], sealing the north lane
+        //     against the cylinder (`z = sqrt(2.35^2 - 0.6^2) ≈ 2.27 > 1.85`) while leaving
+        //     start/goal outside.
+        let wall_north = ObstacleFootprint::from_pose(
+            Vec3::new(0.6, 0.0, 5.2),
+            scrim_core::glam::Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.3, 1.5, 3.0),
+            true,
+        );
+        let obs_pair = [obs_center, wall_north];
+        let pq_wrap = PathQuery {
+            area_mask: u32::MAX,
+            max_vertical_snap: 2.0,
+            max_expansions: 256,
+            agent_radius: 0.35,
+            obstacles: &obs_pair,
+        };
+        // >180 deg wrap: north shoulder (-0.15, 2.38) -> (9.0, 0.0) with north passage sealed.
+        assert!(
+            obs_pair
+                .iter()
+                .all(|o| o.push_out_xz(p(-0.15, 2.38), 0.35).is_none())
+        );
+        let r_wrap180 = find_path(&quad_mesh, p(-0.15, 2.38), p(9.0, 0.0), &pq_wrap).unwrap();
+        assert_eq!(r_wrap180.status, PathStatus::Complete);
+        assert!(
+            r_wrap180.waypoints.iter().any(|w| w.z < -2.35),
+            "expected south wrap-around when north passage is sealed, got {:?}",
+            r_wrap180.waypoints
+        );
+        // >270 deg wrap: both endpoints on north rim straddling the north sealing wall.
+        assert!(
+            obs_pair
+                .iter()
+                .all(|o| o.push_out_xz(p(-0.8, 2.25), 0.35).is_none())
+        );
+        assert!(
+            obs_pair
+                .iter()
+                .all(|o| o.push_out_xz(p(1.6, 1.80), 0.35).is_none())
+        );
+        let r_wrap270 = find_path(&quad_mesh, p(-0.8, 2.25), p(1.6, 1.80), &pq_wrap).unwrap();
+        assert_eq!(r_wrap270.status, PathStatus::Complete);
+        assert!(
+            r_wrap270.waypoints.iter().any(|w| w.z < -2.35),
+            "expected >270 deg south wrap-around, got {:?}",
+            r_wrap270.waypoints
+        );
+        for res in [&r_wrap180, &r_wrap270] {
+            for seg in res.waypoints.windows(2) {
+                for o in &obs_pair {
+                    assert!(
+                        o.blocked_interval_on_segment(seg[0], seg[1], 0.35)
+                            .is_none()
+                    );
+                }
+            }
+        }
+
+        // 3c. Large-coordinate exact grazing rim (world_scale ~ 10_000 m).
+        let base_x = 10_000.0_f32;
+        let base_z = -10_000.0_f32;
+        let big_mesh = NavMesh::from_polys(
+            vec![
+                p(base_x - 12.0, base_z - 8.0),
+                p(base_x - 12.0, base_z + 8.0),
+                p(base_x + 12.0, base_z + 8.0),
+                p(base_x + 12.0, base_z - 8.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let big_obs = ObstacleFootprint::from_pose(
+            p(base_x, base_z),
+            scrim_core::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        let pq_big = PathQuery {
+            area_mask: u32::MAX,
+            max_vertical_snap: 2.0,
+            max_expansions: 256,
+            agent_radius: 0.35,
+            obstacles: std::slice::from_ref(&big_obs),
+        };
+        let mut big_z = base_z + 2.35;
+        while big_obs.push_out_xz(p(base_x, big_z), 0.35).is_some() {
+            big_z = big_z.next_up();
+        }
+        let big_start = p(base_x, big_z);
+        let big_goal = p(base_x + 9.0, base_z);
+        let r_big = find_path(&big_mesh, big_start, big_goal, &pq_big).unwrap();
+        assert_eq!(r_big.status, PathStatus::Complete);
+        assert!(r_big.waypoints.len() >= 2);
+        assert!(r_big.waypoints[1].x > big_start.x);
+        for seg in r_big.waypoints.windows(2) {
+            assert!(
+                big_obs
+                    .blocked_interval_on_segment(seg[0], seg[1], 0.35)
+                    .is_none()
+            );
+        }
+
+        // 3d. Dynamic obstacle shift mid-route still triggers clean replanning to Arrived.
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(quad_mesh.clone());
+        let o = s.world.spawn();
+        s.world.insert(o, Transform::from_translation(Vec3::ZERO));
+        s.world.insert(o, NavObstacle::cylinder(2.0, 1.5));
+        let e = s.world.spawn();
+        let mut a = NavAgent::new(0.35, 4.0).with_target(p(9.0, 0.0));
+        a.max_accel = 8.0;
+        a.repath_interval = 2.0;
+        s.world.insert(e, Transform::from_translation(p(-9.0, 0.0)));
+        s.world.insert(e, a);
+        s.steps(45).unwrap();
+        // Shift cylinder into the agent's northern lane: must replan cleanly and arrive.
+        s.world
+            .try_column_mut::<Transform>()
+            .unwrap()
+            .get_mut(o)
+            .unwrap()
+            .translation = p(3.0, 2.2);
+        s.steps(220).unwrap();
+        assert_eq!(
+            s.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+        let no_ov = run_assertion(&app, "nav::no_overlap", &s, json!({ "max": 0.001 })).unwrap();
+        assert!(
+            no_ov["pass"].as_bool().unwrap(),
+            "expected no overlap: {no_ov}"
+        );
+    }
+}
