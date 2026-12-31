@@ -11002,8 +11002,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            // Updated for #265 multi-polygon intra-polygon obstacle routing & portal-keyed A* (Part 3 active rotated cuboid obstacle in multi-poly courtyard; dev == release bit-identical).
-            Some(&0x8671_3f1f_3abb_388a)
+            // Updated for #279 non-coplanar / obstructed-corridor portal crossing refinement in Part 3 crowd sim (dev == release bit-identical).
+            Some(&0x94e8_108d_e4be_9eb0)
         );
         assert_eq!(
             report
@@ -11169,7 +11169,7 @@ mod tests {
             report.cases.get("m8::render_ir_texture_mips_hash"),
             Some(&0xa625_34a7_5b16_b525)
         );
-        assert_eq!(report.aggregate_hash, 0xbac2_687e_ec12_478d);
+        assert_eq!(report.aggregate_hash, 0xed92_78c9_7edf_ad7e);
     }
 
     #[test]
