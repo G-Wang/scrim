@@ -26,9 +26,11 @@
 //!   string-pulling when obstacle-free, and bounded portal-keyed obstacle-aware A*
 //!   retaining up to `8` widest clipped portal gaps (`>= max(1e-3 m, 1e-6 * portal_len)`
 //!   when obstacles clip a shared edge—including stepped multi-level risers) with
-//!   `48`-candidate intra-polygon detour legs, fan-surface checks on non-planar
-//!   polygons, wall-sealing across multi-polygon floors, and coplanar/surface-verified
-//!   shortcutting when active blocking obstacles overlap the mesh).
+//!   `48`-candidate intra-polygon detour legs (using exact `f64` zero-trig
+//!   tangent-arc corners around direct-blocking cylinders), fan-surface checks on
+//!   non-planar polygons, wall-sealing across multi-polygon floors, and
+//!   coplanar/surface-verified shortcutting when active blocking obstacles overlap
+//!   the mesh).
 //! - **Steering & local avoidance ([`steering`]):** Budgeted per-tick replanning,
 //!   smooth arrival braking, controlled mid-route braking
 //!   ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]), reciprocal

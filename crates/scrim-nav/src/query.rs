@@ -2809,6 +2809,539 @@ fn obstacle_detour_corners_xz(
     }
 }
 
+/// Intersects two outward-normal tangent lines `{ x : (x - c) · a = r_tan }` and
+/// `{ x : (x - c) · b = r_tan }` in `f64` for unit normals with `1 + a · b >= 0.5`
+/// (`a · b >= -0.5`, angle `<= 120°`), nudging the intersection outward along the unit bisector by
+/// `3 * f32::EPSILON * coord_scale` (giving `>= 1.5 * f32::EPSILON * coord_scale` outward
+/// projection along both normals at `denom = 0.5` and `>= 2.12 * f32::EPSILON * coord_scale`
+/// for `a · b >= 0`, strictly dominating worst-case `0.7071 * f32::EPSILON * coord_scale` `f32`
+/// cast rounding) so `f32` rounding can never dip inside the blocking disk even at exact grazing
+/// rim contact `||start - c|| == R` or near `MAX_NAV_COORD`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn tangent_intersection_xz(
+    cx: f64,
+    cz: f64,
+    r_tan: f64,
+    ax: f64,
+    az: f64,
+    bx: f64,
+    bz: f64,
+) -> Option<(f32, f32)> {
+    let denom = 1.0 + (ax * bx + az * bz);
+    if !denom.is_finite() || denom < 0.5 {
+        return None;
+    }
+    let mx = ax + bx;
+    let mz = az + bz;
+    let mlen = (mx * mx + mz * mz).sqrt();
+    if !mlen.is_finite() || mlen <= 1e-12 {
+        return None;
+    }
+    let base_scale = r_tan / denom;
+    let raw_x = cx + mx * base_scale;
+    let raw_z = cz + mz * base_scale;
+    if !raw_x.is_finite() || !raw_z.is_finite() {
+        return None;
+    }
+    let coord_scale = dmath::max_f64(1.0, dmath::max_f64(raw_x.abs(), raw_z.abs()));
+    let pad = (3.0 * f32::EPSILON as f64) * coord_scale;
+    let scale = base_scale + pad / mlen;
+    let rx = (cx + mx * scale) as f32;
+    let rz = (cz + mz * scale) as f32;
+    if rx.is_finite() && rz.is_finite() {
+        Some((rx, rz))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `pt` lies inside the closed XZ bounding box of `[a, b]`.
+#[inline]
+fn on_segment_bbox_xz(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let min_x = dmath::min_f64(a[0], b[0]);
+    let max_x = dmath::max_f64(a[0], b[0]);
+    let min_z = dmath::min_f64(a[1], b[1]);
+    let max_z = dmath::max_f64(a[1], b[1]);
+    pt[0] >= min_x && pt[0] <= max_x && pt[1] >= min_z && pt[1] <= max_z
+}
+
+/// Center-to-center XZ segment and overlapping 3D vertical band for a `< 1e-3 m` pinched pair
+/// of blocking cylinders inside a polygon.
+#[derive(Clone, Copy)]
+struct PinchSeg {
+    a: [f64; 2],
+    b: [f64; 2],
+    y_lo: f64,
+    y_hi: f64,
+}
+
+/// Exact closed XZ segment-segment intersection via `orient2d_sign` (adaptive `f64` + Shewchuk
+/// expansion fallback), used to reject Dijkstra detour edges that thread a `< 1e-3 m` pinched
+/// two-cylinder center-to-center segment `[c_a, c_b]`.
+///
+/// Closed-endpoint touches (`o1 == 0` / `o2 == 0` inside `[a, b]`) are intentionally sealed so
+/// a two-hop detour `side_a -> vertex_on_pinch -> side_b` cannot step across `[c_a, c_b]` (whereas
+/// unobstructed direct straight chords—including post-A* funnel pulling, portal refinement, and
+/// shortcutting—bypass Dijkstra detours).
+#[inline]
+fn segments_intersect_xz_exact(p: [f64; 2], q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    if dmath::max_f64(p[0], q[0]) < dmath::min_f64(a[0], b[0])
+        || dmath::max_f64(a[0], b[0]) < dmath::min_f64(p[0], q[0])
+        || dmath::max_f64(p[1], q[1]) < dmath::min_f64(a[1], b[1])
+        || dmath::max_f64(a[1], b[1]) < dmath::min_f64(p[1], q[1])
+    {
+        return false;
+    }
+    let o1 = orient2d_sign(a, b, p);
+    let o2 = orient2d_sign(a, b, q);
+    let o3 = orient2d_sign(p, q, a);
+    let o4 = orient2d_sign(p, q, b);
+    if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
+        return true;
+    }
+    (o1 == 0 && on_segment_bbox_xz(p, a, b))
+        || (o2 == 0 && on_segment_bbox_xz(q, a, b))
+        || (o3 == 0 && on_segment_bbox_xz(a, p, q))
+        || (o4 == 0 && on_segment_bbox_xz(b, p, q))
+}
+
+/// Tests whether planar 3D surface segment `[u, v]` intersects `pinch`'s 3D vertical slab
+/// `[y_lo, y_hi]` across `[a, b]` in XZ.
+///
+/// Endpoints are canonically ordered (`u.y <= v.y`) so results are bit-identical under
+/// `(u, v) <-> (v, u)`. Horizontal segments inside `[y_lo, y_hi]` test `[u, v]` directly with zero
+/// divisions; sloped segments clip `[u, v]` linearly to `[y_lo, y_hi]` before testing
+/// `segments_intersect_xz_exact`, avoiding false-positive pinch rejection on open under-cylinder
+/// or over-cylinder ramp lanes.
+#[inline]
+fn segment_crosses_pinch_3d(u: Vec3, v: Vec3, pinch: &PinchSeg) -> bool {
+    let (u, v) = if (
+        f32_total_order_key(u.y),
+        f32_total_order_key(u.x),
+        f32_total_order_key(u.z),
+    ) <= (
+        f32_total_order_key(v.y),
+        f32_total_order_key(v.x),
+        f32_total_order_key(v.z),
+    ) {
+        (u, v)
+    } else {
+        (v, u)
+    };
+    let y0 = u.y as f64;
+    let y1 = v.y as f64;
+    if y1 < pinch.y_lo || y0 > pinch.y_hi {
+        return false;
+    }
+    let p = [u.x as f64, u.z as f64];
+    let q = [v.x as f64, v.z as f64];
+    if dmath::max_f64(p[0], q[0]) < dmath::min_f64(pinch.a[0], pinch.b[0])
+        || dmath::max_f64(pinch.a[0], pinch.b[0]) < dmath::min_f64(p[0], q[0])
+        || dmath::max_f64(p[1], q[1]) < dmath::min_f64(pinch.a[1], pinch.b[1])
+        || dmath::max_f64(pinch.a[1], pinch.b[1]) < dmath::min_f64(p[1], q[1])
+    {
+        return false;
+    }
+    if y0 >= pinch.y_lo && y1 <= pinch.y_hi {
+        return segments_intersect_xz_exact(p, q, pinch.a, pinch.b);
+    }
+    let dy = y1 - y0;
+    let dy_tol = 1e-12 * dmath::max_f64(1.0, y0.abs() + y1.abs());
+    if dy <= dy_tol {
+        return segments_intersect_xz_exact(p, q, pinch.a, pinch.b);
+    }
+    let t_lo = dmath::max_f64(0.0, (pinch.y_lo - y0) / dy - 4.0 * f64::EPSILON);
+    let t_hi = dmath::min_f64(1.0, (pinch.y_hi - y0) / dy + 4.0 * f64::EPSILON);
+    if t_lo > t_hi {
+        return false;
+    }
+    let ps = if t_lo == 0.0 {
+        p
+    } else {
+        [p[0] + t_lo * (q[0] - p[0]), p[1] + t_lo * (q[1] - p[1])]
+    };
+    let qs = if t_hi == 1.0 {
+        q
+    } else {
+        [p[0] + t_hi * (q[0] - p[0]), p[1] + t_hi * (q[1] - p[1])]
+    };
+    segments_intersect_xz_exact(ps, qs, pinch.a, pinch.b)
+}
+
+#[inline]
+fn segment_crosses_any_pinch_3d(u: Vec3, v: Vec3, pinched_segments: &[PinchSeg]) -> bool {
+    pinched_segments
+        .iter()
+        .any(|pinch| segment_crosses_pinch_3d(u, v, pinch))
+}
+
+/// Collects center-to-center pinch segments [`PinchSeg`] via X-axis sweep-and-prune for every pair
+/// of blocking cylinders in `local_obs` whose inflated clear gap lies in `[gap_lo, 1e-3)` meters
+/// (with `gap_lo = -max(1e-12, 16 * f64::EPSILON * (dist + ra + rb))` so `f64` rounding near
+/// `MAX_NAV_COORD` cannot miss a sub-millimeter open gap), whose overlapping vertical band touches
+/// `poly_idx`'s Y span, and whose gap midpoint lies within `poly_idx`'s padded XZ AABB.
+///
+/// Any obstacle-clear planar surface sub-segment inside `poly_idx` that crosses `[c_a, c_b]` while
+/// inside `[y_lo, y_hi]` must thread the `< 1e-3 m` gap between the two open disks `B(c_a, ra)` and
+/// `B(c_b, rb)` (every other point of `[c_a, c_b]` inside `[y_lo, y_hi]` lies strictly inside one
+/// of the 3D cylinders). Caching this list per polygon in `find_path_with_obstacles` enforces
+/// `#265`'s `1e-3 m` two-cylinder pinch floor across all local cylinders and every Dijkstra pass
+/// without truncating dense scenes or false-blocking open sides or sloped under-/over-cylinder lanes.
+fn collect_pinched_cylinder_segments(
+    mesh: &NavMesh,
+    poly_idx: u32,
+    obstacles: &[ObstacleFootprint],
+    local_obs: &[usize],
+    agent_radius: f32,
+) -> Vec<PinchSeg> {
+    let poly = &mesh.polys()[poly_idx as usize];
+    let poly_min_x = poly.aabb_min.x as f64;
+    let poly_max_x = poly.aabb_max.x as f64;
+    let poly_min_y = poly.aabb_min.y as f64;
+    let poly_max_y = poly.aabb_max.y as f64;
+    let poly_min_z = poly.aabb_min.z as f64;
+    let poly_max_z = poly.aabb_max.z as f64;
+    let r = dmath::max_f64(agent_radius as f64, 0.0);
+
+    struct CylEntry {
+        min_x: f64,
+        max_x: f64,
+        cx: f64,
+        cz: f64,
+        ra: f64,
+        y_lo: f64,
+        y_hi: f64,
+    }
+    let mut cyls: Vec<CylEntry> = Vec::new();
+    for &oi in local_obs {
+        let o = &obstacles[oi];
+        if o.kind != ObstacleShape::Cylinder
+            || !o.blocks_path
+            || o.half_extents.x < 0.0
+            || !o.is_finite_footprint()
+        {
+            continue;
+        }
+        let Some((y_lo, y_hi)) = o.vertical_band_f64(0.5) else {
+            continue;
+        };
+        if y_hi < poly_min_y || y_lo > poly_max_y {
+            continue;
+        }
+        let cx = o.center.x as f64;
+        let cz = o.center.z as f64;
+        let ra = o.half_extents.x as f64 + r;
+        if !cx.is_finite() || !cz.is_finite() || !ra.is_finite() || ra <= 0.0 {
+            continue;
+        }
+        cyls.push(CylEntry {
+            min_x: cx - ra,
+            max_x: cx + ra,
+            cx,
+            cz,
+            ra,
+            y_lo,
+            y_hi,
+        });
+    }
+    if cyls.len() < 2 {
+        return Vec::new();
+    }
+
+    cyls.sort_unstable_by(|a, b| {
+        a.min_x
+            .total_cmp(&b.min_x)
+            .then_with(|| a.cx.total_cmp(&b.cx))
+            .then_with(|| a.cz.total_cmp(&b.cz))
+            .then_with(|| a.ra.total_cmp(&b.ra))
+            .then_with(|| a.y_lo.total_cmp(&b.y_lo))
+            .then_with(|| a.y_hi.total_cmp(&b.y_hi))
+    });
+
+    let mut out = Vec::new();
+    for i in 0..cyls.len() {
+        let ca = &cyls[i];
+        let x_limit = ca.max_x + 1e-3 + 16.0 * f64::EPSILON * (1.0 + ca.cx.abs() + ca.ra);
+        for cb in &cyls[(i + 1)..] {
+            if cb.min_x > x_limit {
+                break;
+            }
+            let pair_y_lo = dmath::max_f64(ca.y_lo, cb.y_lo);
+            let pair_y_hi = dmath::min_f64(ca.y_hi, cb.y_hi);
+            if pair_y_lo > pair_y_hi || pair_y_hi < poly_min_y || pair_y_lo > poly_max_y {
+                continue;
+            }
+            let dx = cb.cx - ca.cx;
+            let dz = cb.cz - ca.cz;
+            let dist_sq = dx * dx + dz * dz;
+            if !dist_sq.is_finite() || dist_sq == 0.0 {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            if !dist.is_finite() || dist == 0.0 {
+                continue;
+            }
+            let gap = dist - (ca.ra + cb.ra);
+            let gap_lo = -dmath::max_f64(1e-12, 16.0 * f64::EPSILON * (dist + ca.ra + cb.ra));
+            if !(gap >= gap_lo && gap < 1e-3) {
+                continue;
+            }
+            let mid_x = ca.cx + (dx / dist) * (ca.ra + 0.5 * dmath::max_f64(gap, 0.0));
+            let mid_z = ca.cz + (dz / dist) * (ca.ra + 0.5 * dmath::max_f64(gap, 0.0));
+            let mid_scale =
+                dmath::max_f64(mid_x.abs() + mid_z.abs(), ca.cx.abs() + ca.cz.abs() + ca.ra);
+            let mid_pad = 1e-3 + 16.0 * f64::EPSILON * (1.0 + mid_scale);
+            if !mid_x.is_finite()
+                || !mid_z.is_finite()
+                || mid_x < poly_min_x - mid_pad
+                || mid_x > poly_max_x + mid_pad
+                || mid_z < poly_min_z - mid_pad
+                || mid_z > poly_max_z + mid_pad
+            {
+                continue;
+            }
+            out.push(PinchSeg {
+                a: [ca.cx, ca.cz],
+                b: [cb.cx, cb.cz],
+                y_lo: pair_y_lo,
+                y_hi: pair_y_hi,
+            });
+        }
+    }
+    out
+}
+
+/// Short-side (`θ_side <= 180°`, at most 2 corners per side) and deferred far-wrap
+/// (`θ_side > 180°`, up to 4 corners) exact `f64` tangent detour corners for a direct-blocking
+/// cylinder.
+struct CylinderTangentCorners {
+    /// `true` when `obs` is a valid cylinder with both endpoints on/outside `B(c, r0)`.
+    eligible: bool,
+    short: [(f32, f32); 4],
+    short_len: usize,
+    long: [(f32, f32); 4],
+    long_len: usize,
+}
+
+impl CylinderTangentCorners {
+    #[inline]
+    fn ineligible() -> Self {
+        Self {
+            eligible: false,
+            short: [(0.0, 0.0); 4],
+            short_len: 0,
+            long: [(0.0, 0.0); 4],
+            long_len: 0,
+        }
+    }
+
+    #[inline]
+    fn short_slice(&self) -> &[(f32, f32)] {
+        &self.short[..self.short_len]
+    }
+
+    #[inline]
+    fn long_slice(&self) -> &[(f32, f32)] {
+        &self.long[..self.long_len]
+    }
+}
+
+/// Generates exact `f64` tangent-arc detour corners around a direct-blocking
+/// [`ObstacleShape::Cylinder`] for `(start, end)` with up to `extra_world` meters of radial
+/// clearance outside the `agent_radius`-inflated disk `B(c, R)` (clamped to `[R, min(d_s, d_e)]`
+/// when an endpoint already lies inside `R + extra_world`), split into short-side (`θ_side <= 180°`)
+/// and deferred far-wrap (`θ_side > 180°`) chains so far-side wraps never starve closer blockers or
+/// polygon vertices out of `MAX_DETOUR_CANDIDATES`.
+///
+/// Precondition: intended for direct-blocking chords whose straight XZ segment `(start, end)`
+/// passes inside `B(c, r_tan)` (so `Δφ >= 0`); non-blocking far chords with `s_se < -1e-9` on the
+/// short side safely emit 0 corners for that side without panicking.
+///
+/// Unlike a fixed 4-corner circumscribed square (whose `45°` visibility cone creates rim blind
+/// spots that force periodic replanning backward around the cylinder shoulder, #293), anchoring
+/// each side's polygonal chain to `start`'s and `end`'s true tangent rays guarantees a strictly
+/// forward, obstacle-clear tangent waypoint for every endpoint down to exact rim contact
+/// (`||start - c|| == R`) with zero trigonometric calls.
+fn cylinder_tangent_detour_corners_xz(
+    obs: &ObstacleFootprint,
+    start: Vec3,
+    end: Vec3,
+    agent_radius: f32,
+    extra_world: f32,
+) -> CylinderTangentCorners {
+    if obs.kind != ObstacleShape::Cylinder
+        || !start.x.is_finite()
+        || !start.z.is_finite()
+        || !end.x.is_finite()
+        || !end.z.is_finite()
+        || !obs.center.x.is_finite()
+        || !obs.center.z.is_finite()
+        || !agent_radius.is_finite()
+        || !extra_world.is_finite()
+    {
+        return CylinderTangentCorners::ineligible();
+    }
+    let hr = obs.half_extents.x as f64;
+    if !hr.is_finite() || hr < 0.0 {
+        return CylinderTangentCorners::ineligible();
+    }
+    let cx = obs.center.x as f64;
+    let cz = obs.center.z as f64;
+    let r = dmath::max_f64(agent_radius as f64, 0.0);
+    let r0 = hr + r;
+    if !r0.is_finite() || r0 <= 1e-12 {
+        return CylinderTangentCorners::ineligible();
+    }
+    let px = start.x as f64 - cx;
+    let pz = start.z as f64 - cz;
+    let qx = end.x as f64 - cx;
+    let qz = end.z as f64 - cz;
+    let ds = (px * px + pz * pz).sqrt();
+    let de = (qx * qx + qz * qz).sqrt();
+    // Skip if either endpoint projects strictly inside the 2D XZ disk (e.g. passing vertically
+    // over/under a cylinder on a multi-level ramp/bridge); allow `16 * f64::EPSILON` slack so
+    // exact rim points `px^2 + pz^2 == r0^2` whose `f64::sqrt` rounded down by 1 ULP stay eligible.
+    let rim_tol = 16.0 * f64::EPSILON * dmath::max_f64(1.0, r0);
+    if !ds.is_finite()
+        || !de.is_finite()
+        || ds + rim_tol < r0
+        || de + rim_tol < r0
+        || ds <= 1e-12
+        || de <= 1e-12
+    {
+        return CylinderTangentCorners::ineligible();
+    }
+
+    let ew = dmath::max_f64(extra_world as f64, 0.0);
+    let world_scale = dmath::max_f64(1.0, dmath::max_f64(cx.abs() + r0 + ew, cz.abs() + r0 + ew));
+    let r_eff = r0 + dmath::max_f64(ew, (2.0 * f32::EPSILON as f64) * world_scale);
+    let r_tan = dmath::max_f64(r0, dmath::min_f64(r_eff, dmath::min_f64(ds, de)));
+    if !r_tan.is_finite() || r_tan <= 0.0 {
+        return CylinderTangentCorners::ineligible();
+    }
+
+    let upx = px / ds;
+    let upz = pz / ds;
+    let uqx = qx / de;
+    let uqz = qz / de;
+    let dot_pq = upx * uqx + upz * uqz;
+    let cos_a = dmath::clamp_f64(r_tan / ds, 0.0, 1.0);
+    let sin_a = dmath::max_f64(0.0, 1.0 - cos_a * cos_a).sqrt();
+    let cos_b = dmath::clamp_f64(r_tan / de, 0.0, 1.0);
+    let sin_b = dmath::max_f64(0.0, 1.0 - cos_b * cos_b).sqrt();
+
+    let mut res = CylinderTangentCorners {
+        eligible: true,
+        short: [(0.0, 0.0); 4],
+        short_len: 0,
+        long: [(0.0, 0.0); 4],
+        long_len: 0,
+    };
+
+    // Emit `+Z`/left side (`side = -1.0`) first, then `-Z`/right side (`side = +1.0`),
+    // matching `obstacle_detour_corners_xz`'s deterministic symmetry tie-break handedness.
+    for side in [-1.0_f64, 1.0_f64] {
+        let tpx = -side * upz;
+        let tpz = side * upx;
+        let nsx = cos_a * upx + sin_a * tpx;
+        let nsz = cos_a * upz + sin_a * tpz;
+        let dirx = -side * nsz;
+        let dirz = side * nsx;
+
+        let tqx = side * uqz;
+        let tqz = -side * uqx;
+        let nex = cos_b * uqx + sin_b * tqx;
+        let nez = cos_b * uqz + sin_b * tqz;
+
+        let c_se = nsx * nex + nsz * nez;
+        let s_se = dirx * nex + dirz * nez;
+        // Signed sine of the central sweep `θ_side` from `u_p` to `u_q` along `side`.
+        // Treat both sides of opposite-side collinear endpoints (`dot_pq < 0`, `|cross_pq| <= 1e-12`)
+        // symmetrically as `short` so unequal-distance diagonal collinear endpoints never flip one
+        // `180°` side into `long` on `±1e-16` rounding, while keeping near-`360°` same-side wraps
+        // (`dot_pq >= 0`, `cross_pq < 0`) strictly in `long`.
+        let cross_pq = tpx * uqx + tpz * uqz;
+        let is_short_side = cross_pq >= 0.0 || (dot_pq < 0.0 && cross_pq >= -1e-12);
+
+        let mut arcs = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); 4];
+        let n_arcs = if is_short_side {
+            if c_se >= 0.0 {
+                // `Δφ <= 90°` (including near-zero grazing): single exact tangent intersection.
+                arcs[0] = (nsx, nsz, nex, nez);
+                1
+            } else if s_se >= -1e-9 {
+                // `is_short_side` guarantees `θ_side <= π + 1e-12`, hence `Δφ <= π + 1e-12` on
+                // direct-blocking chords: bisect into two `<= 90°` sub-arcs via unit midpoint
+                // normal (`-1e-9` provides 1000× margin over `±1e-12` rounding while returning 0
+                // without panicking if called directly on a non-blocking chord).
+                let mx = nsx + nex;
+                let mz = nsz + nez;
+                let mlen = (mx * mx + mz * mz).sqrt();
+                let (midx, midz) = if mlen > 1e-6 {
+                    (mx / mlen, mz / mlen)
+                } else {
+                    (dirx, dirz)
+                };
+                arcs[0] = (nsx, nsz, midx, midz);
+                arcs[1] = (midx, midz, nex, nez);
+                2
+            } else {
+                0
+            }
+        } else if s_se >= 0.0 && c_se >= 0.0 {
+            // `0° <= Δφ <= 90°` on the `θ_side > 180°` branch: single exact tangent intersection.
+            arcs[0] = (nsx, nsz, nex, nez);
+            1
+        } else if s_se >= -1e-12 && c_se < 0.0 {
+            // `90° < Δφ <= 180°`: bisect into two `<= 90°` sub-arcs via unit midpoint normal
+            // (restricting the `-1e-12` slack to `c_se < 0`, never near `360°`).
+            let mx = nsx + nex;
+            let mz = nsz + nez;
+            let mlen = (mx * mx + mz * mz).sqrt();
+            let (midx, midz) = if mlen > 1e-6 {
+                (mx / mlen, mz / mlen)
+            } else {
+                (dirx, dirz)
+            };
+            arcs[0] = (nsx, nsz, midx, midz);
+            arcs[1] = (midx, midz, nex, nez);
+            2
+        } else if c_se <= 0.0 {
+            // `180° < Δφ <= 270°` (long wrap around opposite side if short side is wall-blocked):
+            // split into 3 `<= 90°` sub-arcs `n_s -> dir_s -> -n_s -> n_e`.
+            arcs[0] = (nsx, nsz, dirx, dirz);
+            arcs[1] = (dirx, dirz, -nsx, -nsz);
+            arcs[2] = (-nsx, -nsz, nex, nez);
+            3
+        } else {
+            // `270° < Δφ < 360°`: split into 4 `<= 90°` sub-arcs
+            // `n_s -> dir_s -> -n_s -> -dir_s -> n_e`.
+            arcs[0] = (nsx, nsz, dirx, dirz);
+            arcs[1] = (dirx, dirz, -nsx, -nsz);
+            arcs[2] = (-nsx, -nsz, -dirx, -dirz);
+            arcs[3] = (-dirx, -dirz, nex, nez);
+            4
+        };
+
+        let (dst, dst_len) = if is_short_side {
+            (&mut res.short, &mut res.short_len)
+        } else {
+            (&mut res.long, &mut res.long_len)
+        };
+        for &(ax, az, bx, bz) in &arcs[..n_arcs] {
+            if let Some(p) = tangent_intersection_xz(cx, cz, r_tan, ax, az, bx, bz)
+                && *dst_len < dst.len()
+            {
+                dst[*dst_len] = p;
+                *dst_len += 1;
+            }
+        }
+    }
+
+    res
+}
+
 /// Maximum perpendicular distance (meters) from a reference plane for a polygon to be treated
 /// as coplanar with that plane (tight enough to catch shallow multi-poly curves, long shallow
 /// hinges, and warped/saddle quads, while tolerating `f32` vertex quantization on flat ramps).
@@ -3070,9 +3603,10 @@ fn poly_surface_segment_points(
 }
 
 /// Returns `Some(surface_3d_len)` iff segment `[a, b]` along `poly_idx`'s exact walkable surface
-/// clears every obstacle in `obs_indices`, or `None` if any sub-segment is blocked.
+/// clears every obstacle in `obs_indices` and crosses no `< 1e-3 m` 3D pinch in `pinched_segments`,
+/// or `None` if any planar sub-segment is blocked.
 #[allow(clippy::too_many_arguments)]
-fn poly_surface_segment_clear_len(
+fn poly_surface_segment_clear_len_with_pinches(
     mesh: &NavMesh,
     poly_idx: u32,
     poly_planar: bool,
@@ -3081,8 +3615,12 @@ fn poly_surface_segment_clear_len(
     a: Vec3,
     b: Vec3,
     agent_radius: f32,
+    pinched_segments: &[PinchSeg],
 ) -> Option<f32> {
     if poly_planar {
+        if !pinched_segments.is_empty() && segment_crosses_any_pinch_3d(a, b, pinched_segments) {
+            return None;
+        }
         return (!segment_blocked_by_obs_indices(obstacles, obs_indices, a, b, agent_radius))
             .then(|| vec3_len(b - a));
     }
@@ -3090,6 +3628,11 @@ fn poly_surface_segment_clear_len(
     let m = poly_surface_segment_points(mesh, poly_idx, false, a, b, &mut pts);
     let mut total = 0.0_f32;
     for seg in pts[..m].windows(2) {
+        if !pinched_segments.is_empty()
+            && segment_crosses_any_pinch_3d(seg[0], seg[1], pinched_segments)
+        {
+            return None;
+        }
         if segment_blocked_by_obs_indices(obstacles, obs_indices, seg[0], seg[1], agent_radius) {
             return None;
         }
@@ -3101,6 +3644,7 @@ fn poly_surface_segment_clear_len(
 /// Runs deterministic `O(V^2)` Dijkstra over `[start, candidates..., end]` (`V <= MAX_LEG_NODES`)
 /// inside a single convex polygon, verifying each edge along `poly_idx`'s walkable surface against
 /// `local_obs`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn solve_leg_dijkstra(
     mesh: &NavMesh,
@@ -3112,6 +3656,37 @@ fn solve_leg_dijkstra(
     local_obs: &[usize],
     obstacles: &[ObstacleFootprint],
     agent_radius: f32,
+) -> Option<(Vec<Vec3>, f32)> {
+    solve_leg_dijkstra_with_pinches(
+        mesh,
+        poly_idx,
+        poly_planar,
+        start,
+        end,
+        candidates,
+        local_obs,
+        obstacles,
+        agent_radius,
+        &[],
+    )
+}
+
+/// Runs deterministic `O(V^2)` Dijkstra over `[start, candidates..., end]` (`V <= MAX_LEG_NODES`)
+/// inside a single convex polygon, verifying each edge along `poly_idx`'s walkable surface against
+/// `local_obs` and rejecting any planar surface sub-segment that crosses a `< 1e-3 m` 3D pinched
+/// two-cylinder slab in `pinched_segments`.
+#[allow(clippy::too_many_arguments)]
+fn solve_leg_dijkstra_with_pinches(
+    mesh: &NavMesh,
+    poly_idx: u32,
+    poly_planar: bool,
+    start: Vec3,
+    end: Vec3,
+    candidates: &[Vec3],
+    local_obs: &[usize],
+    obstacles: &[ObstacleFootprint],
+    agent_radius: f32,
+    pinched_segments: &[PinchSeg],
 ) -> Option<(Vec<Vec3>, f32)> {
     if candidates.is_empty() {
         return None;
@@ -3160,7 +3735,7 @@ fn solve_leg_dijkstra(
             if du + vec3_len(nodes[v] - pu) >= dist[v] {
                 continue;
             }
-            let Some(edge_len) = poly_surface_segment_clear_len(
+            let Some(edge_len) = poly_surface_segment_clear_len_with_pinches(
                 mesh,
                 poly_idx,
                 poly_planar,
@@ -3169,6 +3744,7 @@ fn solve_leg_dijkstra(
                 pu,
                 nodes[v],
                 agent_radius,
+                pinched_segments,
             ) else {
                 continue;
             };
@@ -3247,6 +3823,7 @@ fn point_segment_dist_sq_xz(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// penetrations with any obstacle in `local_obs` along `poly_idx`'s exact walkable surface, or
 /// `None` if `local_obs` seals `start` from `end` within `poly_idx` (or either endpoint lies
 /// strictly inside an obstacle).
+#[allow(clippy::too_many_arguments)]
 fn poly_obstacle_leg(
     mesh: &NavMesh,
     poly_idx: u32,
@@ -3255,6 +3832,7 @@ fn poly_obstacle_leg(
     local_obs: &[usize],
     obstacles: &[ObstacleFootprint],
     agent_radius: f32,
+    pinch_cache: &mut BTreeMap<u32, Vec<PinchSeg>>,
 ) -> Option<(Vec<Vec3>, f32)> {
     if local_obs.is_empty() {
         return Some((Vec::new(), vec3_len(end - start)));
@@ -3336,7 +3914,30 @@ fn poly_obstacle_leg(
         candidates.push(p);
         true
     };
-    let push_obs_pass = |candidates: &mut Vec<Vec3>, want_direct: bool, extra_world: f32| {
+    let pinched_segments: &[PinchSeg] = if local_obs.len() >= 2 {
+        pinch_cache
+            .entry(poly_idx)
+            .or_insert_with(|| {
+                collect_pinched_cylinder_segments(
+                    mesh,
+                    poly_idx,
+                    obstacles,
+                    local_obs,
+                    agent_radius,
+                )
+            })
+            .as_slice()
+    } else {
+        &[]
+    };
+    let mut deferred_long_wide: Vec<(f32, f32)> = Vec::new();
+    let mut deferred_long_tight: Vec<(f32, f32)> = Vec::new();
+    let push_obs_pass = |candidates: &mut Vec<Vec3>,
+                         want_direct: bool,
+                         extra_world: f32,
+                         prefer_cylinder_tangents: bool,
+                         mut deferred_long: Option<&mut Vec<(f32, f32)>>,
+                         mut eligible_cyl_slots: Option<&mut Vec<usize>>| {
         for &slot in &ordered_slots {
             if direct_flags[slot] != want_direct {
                 continue;
@@ -3344,14 +3945,29 @@ fn poly_obstacle_leg(
             if candidates.len() >= MAX_DETOUR_CANDIDATES {
                 break;
             }
-            let oi = local_obs[slot];
-            if let Some(corners) = obstacle_detour_corners_xz(
-                &obstacles[oi],
-                seg_dir,
-                seg_perp,
-                agent_radius,
-                extra_world,
-            ) {
+            let obs = &obstacles[local_obs[slot]];
+            if prefer_cylinder_tangents && obs.kind == ObstacleShape::Cylinder {
+                let tc =
+                    cylinder_tangent_detour_corners_xz(obs, start, end, agent_radius, extra_world);
+                if tc.eligible {
+                    if let Some(slots) = eligible_cyl_slots.as_deref_mut() {
+                        slots.push(slot);
+                    }
+                    for &(rx, rz) in tc.short_slice() {
+                        try_push_candidate(candidates, rx, rz);
+                        if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                            break;
+                        }
+                    }
+                    if let Some(long_buf) = deferred_long.as_deref_mut() {
+                        long_buf.extend_from_slice(tc.long_slice());
+                    }
+                    continue;
+                }
+            }
+            if let Some(corners) =
+                obstacle_detour_corners_xz(obs, seg_dir, seg_perp, agent_radius, extra_world)
+            {
                 for &(rx, rz) in &corners {
                     try_push_candidate(candidates, rx, rz);
                     if candidates.len() >= MAX_DETOUR_CANDIDATES {
@@ -3375,18 +3991,44 @@ fn poly_obstacle_leg(
         }
     };
 
-    // Strict 4-pass candidate priority:
-    //   Pass 1: wide (`+0.15 m`) corners of direct blockers
-    //   Pass 2: unblocked vertices of `poly_idx` (never starved by distant non-direct pillars)
+    // Strict candidate priority:
+    //   Pass 1: wide (`+0.15 m`) short-side exact `f64` tangent corners for direct cylinders
+    //           (<= 2 corners per side; immediate 4-corner fallback only on 3D overpasses where
+    //           `d_s < r0 || d_e < r0`) interleaved with 4-corner direct boxes in `ordered_slots`
+    //           proximity order
+    //   Pass 2: unblocked vertices of `poly_idx` (never starved by far-side wraps or distant pillars)
     //   Pass 3: wide (`+0.15 m`) corners of nearest non-direct local obstacles (chicanes / S-curves)
-    //   Pass 4: tight (`+0.02 m`) fallback corners (direct first, then nearest non-direct)
-    push_obs_pass(&mut candidates, true, 0.15);
+    //   Pass 4: tight (`+0.02 m`) short-side direct + non-direct corners, followed by deferred
+    //           far-wrap (`θ_side > 180°`) cylinder tangent chains (`+0.15 m`, then `+0.02 m`)
+    //           for wall-blocked `>180°`/`>270°` routes
+    let mut eligible_direct_cyl_slots: Vec<usize> = Vec::new();
+    push_obs_pass(
+        &mut candidates,
+        true,
+        0.15,
+        true,
+        Some(&mut deferred_long_wide),
+        Some(&mut eligible_direct_cyl_slots),
+    );
     push_poly_verts(&mut candidates);
-    push_obs_pass(&mut candidates, false, 0.15);
-    push_obs_pass(&mut candidates, true, 0.02);
-    push_obs_pass(&mut candidates, false, 0.02);
+    push_obs_pass(&mut candidates, false, 0.15, false, None, None);
+    push_obs_pass(
+        &mut candidates,
+        true,
+        0.02,
+        true,
+        Some(&mut deferred_long_tight),
+        None,
+    );
+    push_obs_pass(&mut candidates, false, 0.02, false, None, None);
+    for &(rx, rz) in deferred_long_wide.iter().chain(deferred_long_tight.iter()) {
+        if candidates.len() >= MAX_DETOUR_CANDIDATES {
+            break;
+        }
+        try_push_candidate(&mut candidates, rx, rz);
+    }
 
-    if let Some(found) = solve_leg_dijkstra(
+    if let Some(found) = solve_leg_dijkstra_with_pinches(
         mesh,
         poly_idx,
         poly_planar,
@@ -3396,8 +4038,50 @@ fn poly_obstacle_leg(
         local_obs,
         obstacles,
         agent_radius,
+        pinched_segments,
     ) {
         return Some(found);
+    }
+
+    // Secondary 4-corner fallback for eligible direct cylinders (only if primary Dijkstra failed
+    // and candidate budget remains — zero extra Dijkstra work on normal open/single-cylinder legs
+    // and never duplicates 3D-overpass squares already emitted in Pass 1).
+    if !eligible_direct_cyl_slots.is_empty() && candidates.len() < MAX_DETOUR_CANDIDATES {
+        let prev_len = candidates.len();
+        for extra_world in [0.15_f32, 0.02_f32] {
+            for &slot in &eligible_direct_cyl_slots {
+                if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                    break;
+                }
+                let obs = &obstacles[local_obs[slot]];
+                if let Some(corners) =
+                    obstacle_detour_corners_xz(obs, seg_dir, seg_perp, agent_radius, extra_world)
+                {
+                    for &(rx, rz) in &corners {
+                        try_push_candidate(&mut candidates, rx, rz);
+                        if candidates.len() >= MAX_DETOUR_CANDIDATES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.len() > prev_len
+            && let Some(found) = solve_leg_dijkstra_with_pinches(
+                mesh,
+                poly_idx,
+                poly_planar,
+                start,
+                end,
+                &candidates,
+                local_obs,
+                obstacles,
+                agent_radius,
+                pinched_segments,
+            )
+        {
+            return Some(found);
+        }
     }
 
     // Narrow-gap fallback pass (only when primary `wide`/`tight` detours found no route):
@@ -3670,9 +4354,9 @@ fn poly_obstacle_leg(
             (pair.mid_z - pair.pz * pair.throat_off) as f32,
         );
     }
-    push_obs_pass(&mut candidates, true, 2.5e-4);
-    push_obs_pass(&mut candidates, false, 2.5e-4);
-    solve_leg_dijkstra(
+    push_obs_pass(&mut candidates, true, 2.5e-4, false, None, None);
+    push_obs_pass(&mut candidates, false, 2.5e-4, false, None, None);
+    solve_leg_dijkstra_with_pinches(
         mesh,
         poly_idx,
         poly_planar,
@@ -3682,6 +4366,7 @@ fn poly_obstacle_leg(
         local_obs,
         obstacles,
         agent_radius,
+        pinched_segments,
     )
 }
 
@@ -3991,6 +4676,7 @@ fn find_path_with_obstacles(
     let verts = mesh.vertices();
     let min_cost = mesh.min_cost_mul();
     let mut local_obs_cache: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut pinch_cache: BTreeMap<u32, Vec<PinchSeg>> = BTreeMap::new();
 
     // Early reject if start or goal itself lies strictly inside an active blocking obstacle.
     {
@@ -4177,6 +4863,7 @@ fn find_path_with_obstacles(
                 &cur_local_buf,
                 query.obstacles,
                 query.agent_radius,
+                &mut pinch_cache,
             )
         {
             relax_search_state(
@@ -4386,6 +5073,7 @@ fn find_path_with_obstacles(
                     &cur_local_buf,
                     query.obstacles,
                     query.agent_radius,
+                    &mut pinch_cache,
                 ) else {
                     continue;
                 };
@@ -4536,6 +5224,7 @@ fn find_path_with_obstacles(
             &f_local,
             query.obstacles,
             query.agent_radius,
+            &mut pinch_cache,
         ) {
             end_pos = center;
             partial_tail = Some((f_poly, leg_corners, center));
@@ -11616,6 +12305,1693 @@ mod tests {
                 assert_eq!(
                     fwd.waypoints, rev_flipped,
                     "rise={rise} n={n}: forward and reversed paths must match exactly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cylinder_tangent_detour_corners_and_edge_cases() {
+        use super::*;
+        use crate::PolyInput;
+        let obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        let r_agent = 0.35_f32;
+        let r0 = 2.0_f64 + r_agent as f64;
+        let verify_chain_clear = |o: &ObstacleFootprint,
+                                  r: f32,
+                                  start: Vec3,
+                                  corners: &[(f32, f32)],
+                                  end: Vec3,
+                                  label: &str| {
+            let mut prev = start;
+            for &(rx, rz) in corners {
+                let p = Vec3::new(rx, 0.0, rz);
+                assert!(
+                    o.push_out_xz(p, r).is_none(),
+                    "{label}: emitted corner {p:?} penetrated B(c, r0)"
+                );
+                assert!(
+                    o.blocked_interval_on_segment(prev, p, r).is_none(),
+                    "{label}: chain leg {prev:?} -> {p:?} penetrated B(c, r0)"
+                );
+                prev = p;
+            }
+            assert!(
+                o.blocked_interval_on_segment(prev, end, r).is_none(),
+                "{label}: closing leg {prev:?} -> {end:?} penetrated B(c, r0)"
+            );
+        };
+
+        // 1. Direct `tangent_intersection_xz` guards (`denom < 0.5`, `0.51`, zero, NaN)
+        //    and extreme coordinates / radii (`MAX_NAV_COORD`, `50_000 m`, `1e-5 m`).
+        assert!(tangent_intersection_xz(0.0, 0.0, 2.35, 1.0, 0.0, -1.0, 0.0).is_none());
+        // `denom = 1 + (-0.51) = 0.49 < 0.5` rejected; `denom = 1 + (-0.49) = 0.51 >= 0.5` accepted.
+        let s49 = (1.0_f64 - 0.51 * 0.51).sqrt();
+        let s51 = (1.0_f64 - 0.49 * 0.49).sqrt();
+        assert!(tangent_intersection_xz(0.0, 0.0, 2.35, 1.0, 0.0, -0.51, s49).is_none());
+        assert!(tangent_intersection_xz(0.0, 0.0, 2.35, 1.0, 0.0, -0.49, s51).is_some());
+        assert!(tangent_intersection_xz(0.0, 0.0, 2.35, 0.0, 0.0, 0.0, 0.0).is_none());
+        assert!(tangent_intersection_xz(f64::NAN, 0.0, 2.35, 1.0, 0.0, 0.0, 1.0).is_none());
+        let big_pt = tangent_intersection_xz(99_000.0, -99_000.0, 2.35, 0.0, 1.0, 1.0, 0.0)
+            .expect("90-deg intersection at 99 km");
+        assert!(big_pt.0 as f64 - 99_000.0 > 2.35);
+        assert!(big_pt.1 as f64 - (-99_000.0) > 2.35);
+        let huge_obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(50_000.0, 1.5, 50_000.0),
+            true,
+        );
+        let huge_tc = cylinder_tangent_detour_corners_xz(
+            &huge_obs,
+            Vec3::new(0.0, 0.0, 50_000.5),
+            Vec3::new(90_000.0, 0.0, 0.0),
+            0.5,
+            0.15,
+        );
+        assert!(huge_tc.eligible && huge_tc.short_len == 1);
+        verify_chain_clear(
+            &huge_obs,
+            0.5,
+            Vec3::new(0.0, 0.0, 50_000.5),
+            huge_tc.short_slice(),
+            Vec3::new(90_000.0, 0.0, 0.0),
+            "r_obs=50_000m",
+        );
+        let tiny_obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(1e-5, 1.5, 1e-5),
+            true,
+        );
+        let tiny_tc = cylinder_tangent_detour_corners_xz(
+            &tiny_obs,
+            Vec3::new(-1e-4, 0.0, 0.0),
+            Vec3::new(1e-4, 0.0, 0.0),
+            0.0,
+            0.0,
+        );
+        assert!(tiny_tc.eligible && tiny_tc.short_len == 2);
+        verify_chain_clear(
+            &tiny_obs,
+            0.0,
+            Vec3::new(-1e-4, 0.0, 0.0),
+            &tiny_tc.short_slice()[..1],
+            Vec3::new(1e-4, 0.0, 0.0),
+            "r_obs=1e-5m agent_radius=0 +Z",
+        );
+        verify_chain_clear(
+            &tiny_obs,
+            0.0,
+            Vec3::new(-1e-4, 0.0, 0.0),
+            &tiny_tc.short_slice()[1..2],
+            Vec3::new(1e-4, 0.0, 0.0),
+            "r_obs=1e-5m agent_radius=0 -Z",
+        );
+
+        // 2. Non-cylinder, negative half-extent, tiny `r0 <= 1e-12`, all NaN inputs, and interior
+        //    XZ overpass (`ds < r0` or `de < r0`) return ineligible; `zero_cyl` with positive
+        //    `agent_radius`, `agent_radius = 0`, and negative `extra_world` remain valid.
+        let box_obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &box_obs,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        let mut neg_cyl = obs;
+        neg_cyl.half_extents.x = -0.1;
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &neg_cyl,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        let mut zero_cyl = obs;
+        zero_cyl.half_extents.x = 0.0;
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &zero_cyl,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                0.0,
+                0.15,
+            )
+            .eligible
+        );
+        let zero_cyl_r = cylinder_tangent_detour_corners_xz(
+            &zero_cyl,
+            Vec3::new(-5.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            0.5,
+            0.15,
+        );
+        assert!(zero_cyl_r.eligible && zero_cyl_r.short_len == 2 && zero_cyl_r.long_len == 0);
+        verify_chain_clear(
+            &zero_cyl,
+            0.5,
+            Vec3::new(-5.0, 0.0, 0.0),
+            &zero_cyl_r.short_slice()[..1],
+            Vec3::new(5.0, 0.0, 0.0),
+            "zero_cyl r=0.5 +Z",
+        );
+        verify_chain_clear(
+            &zero_cyl,
+            0.5,
+            Vec3::new(-5.0, 0.0, 0.0),
+            &zero_cyl_r.short_slice()[1..2],
+            Vec3::new(5.0, 0.0, 0.0),
+            "zero_cyl r=0.5 -Z",
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, f32::NAN),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                f32::NAN,
+                0.15,
+            )
+            .eligible
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                f32::NAN,
+            )
+            .eligible
+        );
+        let mut nan_center_cyl = obs;
+        nan_center_cyl.center.x = f32::NAN;
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &nan_center_cyl,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        let mut nan_radius_cyl = obs;
+        nan_radius_cyl.half_extents.x = f32::NAN;
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &nan_radius_cyl,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(0.5, 5.0, 0.5),
+                Vec3::new(5.0, 0.0, 0.0),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        assert!(
+            !cylinder_tangent_detour_corners_xz(
+                &obs,
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(0.5, 5.0, 0.5),
+                r_agent,
+                0.15,
+            )
+            .eligible
+        );
+        let neg_extra = cylinder_tangent_detour_corners_xz(
+            &obs,
+            Vec3::new(-5.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            0.0,
+            -0.5,
+        );
+        assert!(neg_extra.eligible && neg_extra.short_len == 2);
+        verify_chain_clear(
+            &obs,
+            0.0,
+            Vec3::new(-5.0, 0.0, 0.0),
+            &neg_extra.short_slice()[..1],
+            Vec3::new(5.0, 0.0, 0.0),
+            "negative extra_world + agent_radius=0 +Z",
+        );
+        verify_chain_clear(
+            &obs,
+            0.0,
+            Vec3::new(-5.0, 0.0, 0.0),
+            &neg_extra.short_slice()[1..2],
+            Vec3::new(5.0, 0.0, 0.0),
+            "negative extra_world + agent_radius=0 -Z",
+        );
+
+        // 3. Symmetry handedness (`(-9, 0) -> (+9, 0)` emits `+Z` first then `-Z` in `short`)
+        //    plus unequal-distance diagonal collinear endpoints (`(-3, -7) -> (9, 21)` and
+        //    `(-5, -11) -> (15, 33)`) staying symmetric in `short` (`long_len == 0`) despite
+        //    `±1e-16` normalization rounding.
+        let sym = cylinder_tangent_detour_corners_xz(
+            &obs,
+            Vec3::new(-9.0, 0.0, 0.0),
+            Vec3::new(9.0, 0.0, 0.0),
+            r_agent,
+            0.15,
+        );
+        assert!(sym.eligible && sym.short_len == 2 && sym.long_len == 0);
+        let sym_pts = sym.short_slice();
+        assert!(sym_pts[0].1 > 0.0 && sym_pts[1].1 < 0.0);
+        assert!((sym_pts[0].0).abs() < 1e-5 && (sym_pts[1].0).abs() < 1e-5);
+        assert!((sym_pts[0].1 + sym_pts[1].1).abs() < 1e-5);
+        for (diag_s, diag_e) in [
+            (Vec3::new(-3.0, 0.0, -7.0), Vec3::new(9.0, 0.0, 21.0)),
+            (Vec3::new(-5.0, 0.0, -11.0), Vec3::new(15.0, 0.0, 33.0)),
+        ] {
+            let diag = cylinder_tangent_detour_corners_xz(&obs, diag_s, diag_e, r_agent, 0.15);
+            assert!(
+                diag.eligible && diag.short_len == 2 && diag.long_len == 0,
+                "unequal-distance diagonal collinear endpoints ({diag_s:?} -> {diag_e:?}) must keep both 180-deg sides in short: {:?}",
+                (diag.short_len, diag.long_len)
+            );
+            verify_chain_clear(
+                &obs,
+                r_agent,
+                diag_s,
+                &diag.short_slice()[..1],
+                diag_e,
+                "diag collinear side 0",
+            );
+            verify_chain_clear(
+                &obs,
+                r_agent,
+                diag_s,
+                &diag.short_slice()[1..2],
+                diag_e,
+                "diag collinear side 1",
+            );
+        }
+
+        // 4. All 4 angular regimes + near-zero grazing guard + full segment clearance on EVERY leg:
+        //    Note `2.35_f32 < (2.0_f32 as f64) + (0.35_f32 as f64)` by 8.9e-8, so `r_rim` is the
+        //    exact tightest unblocked `f32` rim coordinate outside `B(0, 2.0 + 0.35)`.
+        let r_rim = 2.35_f32.next_up();
+        assert!(
+            obs.push_out_xz(Vec3::new(0.0, 0.0, r_rim), r_agent)
+                .is_none()
+        );
+        //    4a. Grazing `(0, r_rim) -> (9, r_rim ± 1e-5)`: short side emits 1 corner (not 4),
+        //        deferred long side emits 3 corners (`209°` wrap), every chain segment clear.
+        let g_start = Vec3::new(0.0, 0.0, r_rim);
+        let g_clear_end = Vec3::new(9.0, 0.0, r_rim + 1e-5);
+        let graze = cylinder_tangent_detour_corners_xz(&obs, g_start, g_clear_end, r_agent, 0.0);
+        assert_eq!((graze.short_len, graze.long_len), (1, 3));
+        assert!(
+            graze.short[0].0.abs() < 1e-4 && graze.short[0].1 > r_rim,
+            "slightly-clear grazing corner must stay at +Z rim: {:?}",
+            graze.short[0]
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            graze.short_slice(),
+            g_clear_end,
+            "4a clear short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            graze.long_slice(),
+            g_clear_end,
+            "4a clear long",
+        );
+
+        let g_blk_end = Vec3::new(9.0, 0.0, r_rim - 1e-5);
+        let blk_graze = cylinder_tangent_detour_corners_xz(&obs, g_start, g_blk_end, r_agent, 0.0);
+        assert_eq!((blk_graze.short_len, blk_graze.long_len), (1, 3));
+        assert!(
+            blk_graze.short[0].0 > 0.0 && blk_graze.short[0].1 > r_rim,
+            "slightly-blocked grazing corner must advance strictly in +X: {:?}",
+            blk_graze.short[0]
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            blk_graze.short_slice(),
+            g_blk_end,
+            "4a blk short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            blk_graze.long_slice(),
+            g_blk_end,
+            "4a blk long",
+        );
+
+        //    4a'. Close-rim `(0, r_rim) -> (0.5, r_rim)` (`Δφ_long > 270°`): 1 short + 4 long.
+        let w4_end = Vec3::new(0.5, 0.0, r_rim);
+        let wrap4 = cylinder_tangent_detour_corners_xz(&obs, g_start, w4_end, r_agent, 0.0);
+        assert_eq!((wrap4.short_len, wrap4.long_len), (1, 4));
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            wrap4.short_slice(),
+            w4_end,
+            "4a' short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            g_start,
+            wrap4.long_slice(),
+            w4_end,
+            "4a' long",
+        );
+
+        //    4b. Exact antipodal rim `(-r_rim, 0) -> (+r_rim, 0)`: `Δφ == 180°` on both sides
+        //        emits 2 + 2 = 4 corners in `short` (both sides have `cross_pq == 0.0`), 0 in `long`.
+        let anti_s = Vec3::new(-r_rim, 0.0, 0.0);
+        let anti_e = Vec3::new(r_rim, 0.0, 0.0);
+        let anti = cylinder_tangent_detour_corners_xz(&obs, anti_s, anti_e, r_agent, 0.0);
+        assert_eq!((anti.short_len, anti.long_len), (4, 0));
+        verify_chain_clear(&obs, r_agent, anti_s, &anti.short[0..2], anti_e, "4b +Z");
+        verify_chain_clear(&obs, r_agent, anti_s, &anti.short[2..4], anti_e, "4b -Z");
+
+        //    4c. `90°` short + `270°` long: `(-r_rim, 0) -> (0, r_rim)` emits 1 short + 3 long,
+        //        with every corner and chain leg verified clear.
+        let q_end = Vec3::new(0.0, 0.0, r_rim);
+        let q = cylinder_tangent_detour_corners_xz(&obs, anti_s, q_end, r_agent, 0.0);
+        assert_eq!((q.short_len, q.long_len), (1, 3));
+        assert!(
+            q.short[0].0 < -r_rim && q.short[0].1 > r_rim,
+            "short 90° corner must sit in NW quadrant: {:?}",
+            q.short[0]
+        );
+        verify_chain_clear(&obs, r_agent, anti_s, q.short_slice(), q_end, "4c short");
+        verify_chain_clear(&obs, r_agent, anti_s, q.long_slice(), q_end, "4c long");
+
+        //    4d. Exact closed-rim points (`3-4-5` Pythagorean triple on `r0 = 2.5` + non-dyadic
+        //        `next_up` rim point) stay eligible and emit clear chains.
+        let r_exact_agent = 0.5_f32;
+        let p_rim = Vec3::new(1.5, 0.0, 2.0);
+        let rim_goal = Vec3::new(-9.0, 0.0, 0.0);
+        assert!(obs.push_out_xz(p_rim, r_exact_agent).is_none());
+        let rim = cylinder_tangent_detour_corners_xz(&obs, p_rim, rim_goal, r_exact_agent, 0.15);
+        assert!(rim.eligible && rim.short_len == 1 && rim.long_len == 2);
+        verify_chain_clear(
+            &obs,
+            r_exact_agent,
+            p_rim,
+            rim.short_slice(),
+            rim_goal,
+            "4d pythagorean short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_exact_agent,
+            p_rim,
+            rim.long_slice(),
+            rim_goal,
+            "4d pythagorean long",
+        );
+
+        let rx_rim = 1.41_f32;
+        let mut rz_rim = ((r0 * r0 - (rx_rim as f64) * (rx_rim as f64)).sqrt()) as f32;
+        while obs
+            .push_out_xz(Vec3::new(rx_rim, 0.0, rz_rim), r_agent)
+            .is_some()
+        {
+            rz_rim = rz_rim.next_up();
+        }
+        let p_rim2 = Vec3::new(rx_rim, 0.0, rz_rim);
+        let rim2 = cylinder_tangent_detour_corners_xz(&obs, p_rim2, rim_goal, r_agent, 0.15);
+        assert!(rim2.eligible && rim2.short_len == 1 && rim2.long_len == 2);
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            p_rim2,
+            rim2.short_slice(),
+            rim_goal,
+            "4d rim2 short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            p_rim2,
+            rim2.long_slice(),
+            rim_goal,
+            "4d rim2 long",
+        );
+
+        //    4e. `!is_short_side` 1-arc branch (`0° <= Δφ <= 90°`) + near-`360°` guard
+        //        (`s_se ≈ -4e-13 ∈ (-1e-12, 0.0)` with `c_se ≈ +1.0` must emit 4 long arcs, not 1 or 2).
+        let long1_s = Vec3::new(-10.0, 0.0, 0.5);
+        let long1_e = Vec3::new(10.0, 0.0, 0.5);
+        let long1 = cylinder_tangent_detour_corners_xz(&obs, long1_s, long1_e, r_agent, 0.0);
+        assert_eq!((long1.short_len, long1.long_len), (1, 1));
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            long1_s,
+            long1.short_slice(),
+            long1_e,
+            "4e long1 short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_agent,
+            long1_s,
+            long1.long_slice(),
+            long1_e,
+            "4e long1 long",
+        );
+
+        let n360_s = Vec3::new(0.0, 0.0, 2.5);
+        let n360_e = Vec3::new(1e-12_f32, 0.0, 2.5);
+        let n360 = cylinder_tangent_detour_corners_xz(&obs, n360_s, n360_e, r_exact_agent, 0.0);
+        assert_eq!(
+            (n360.short_len, n360.long_len),
+            (1, 4),
+            "near-360-deg wrap (s_se ≈ -4e-13, c_se ≈ +1) must emit 4 long arcs"
+        );
+        verify_chain_clear(
+            &obs,
+            r_exact_agent,
+            n360_s,
+            n360.short_slice(),
+            n360_e,
+            "4e n360 short",
+        );
+        verify_chain_clear(
+            &obs,
+            r_exact_agent,
+            n360_s,
+            n360.long_slice(),
+            n360_e,
+            "4e n360 long",
+        );
+
+        // 5a. Narrow `0.005 m` corridor between cylinder and polygon wall (`z = 2.355`, south sealed):
+        //     Pass 1's rim-clamped tangent corner (clamped to `z = 2.355`) + Pass 2 polygon vertices
+        //     solve the shoulder strictly forward without backtracking.
+        let narrow_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -4.0),
+                Vec3::new(-10.0, 0.0, 2.355),
+                Vec3::new(10.0, 0.0, 2.355),
+                Vec3::new(10.0, 0.0, -4.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let south_seal = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, -3.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        );
+        let narrow_obs = [obs, south_seal];
+        let narrow_path = find_path(
+            &narrow_mesh,
+            Vec3::new(-0.15, 0.0, 2.352),
+            Vec3::new(9.0, 0.0, 0.0),
+            &PathQuery {
+                agent_radius: r_agent,
+                obstacles: &narrow_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(narrow_path.status, PathStatus::Complete);
+        assert!(narrow_path.waypoints.len() >= 2);
+        assert!(
+            narrow_path.waypoints[1].x > -0.15,
+            "narrow cylinder-wall shoulder must move strictly forward: {:?}",
+            narrow_path.waypoints
+        );
+        for seg in narrow_path.waypoints.windows(2) {
+            for o in &narrow_obs {
+                assert!(
+                    o.blocked_interval_on_segment(seg[0], seg[1], r_agent)
+                        .is_none(),
+                    "narrow corridor leg {seg:?} intersected obstacle"
+                );
+            }
+        }
+
+        // 5b. Two-cylinder `< 1e-3 m` pinch floor consistency (#265 + Pass 1/Pass 2 P1s):
+        //     exact dyadic gap `1/2048 = 0.00048828125 m < 1e-3 m` between `obs_south` and
+        //     `obs_north` (`r = 2.0, agent_radius = 0.5 -> r0 = 2.5`) remains `Unreachable` across
+        //     all tangent legs, far-wraps, secondary 4-corner fallback, and narrow-gap passes,
+        //     while widening to `0.002 m >= 1e-3 m`, routing around open south, or navigating
+        //     behind `obs_north` all succeed with zero false positives.
+        let pinch_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -4.0),
+                Vec3::new(-10.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, -4.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let half_sub_mm = 1.0_f32 / 4096.0; // gap = 1/2048 = 0.00048828125 m < 1e-3 m
+        let z_off = 2.5 + half_sub_mm;
+        let pinch_obs = [
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, -z_off),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 1.5, 2.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, z_off),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 1.5, 2.0),
+                true,
+            ),
+        ];
+        let pinch_goal = Vec3::new(9.0, 0.0, -z_off);
+        let pinch_cases = [
+            ("distant", Vec3::new(-0.5, 0.0, 0.0), pinch_goal),
+            ("rim-hug", Vec3::new(-0.02, 0.0, -0.00005), pinch_goal),
+            ("throat-edge", Vec3::new(-0.0001, 0.0, 0.0), pinch_goal),
+            // Exact tangent-leg bypass regressions (`(u_p, n_s)` / `(n_e, u_q)` + secondary 4-corner):
+            (
+                "short-tangent-leg",
+                Vec3::new(-0.1, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, -z_off + 1.5),
+            ),
+            (
+                "short-tangent-leg-rev",
+                Vec3::new(2.0, 0.0, -z_off + 1.5),
+                Vec3::new(-0.1, 0.0, 0.0),
+            ),
+            (
+                "secondary-4-corner-fallback",
+                Vec3::new(-0.1, 0.0, 0.0),
+                Vec3::new(9.0, 0.0, -0.5012),
+            ),
+        ];
+        for (label, start, goal) in pinch_cases {
+            assert!(
+                pinch_obs
+                    .iter()
+                    .all(|o| o.push_out_xz(start, 0.5).is_none()
+                        && o.push_out_xz(goal, 0.5).is_none()),
+                "{label}: test endpoints must lie outside both inflated cylinders"
+            );
+            let res = find_path(
+                &pinch_mesh,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &pinch_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.status,
+                PathStatus::Unreachable,
+                "0.488 mm two-cylinder pinch ({label}) must remain Unreachable, got {:?}",
+                res.waypoints
+            );
+        }
+        // West-sealed `long`-branch pinch bypass: sealing the short west arc around `obs_south`
+        // forces Dijkstra to try the `long` east wrap through the 0.488 mm pinch, which must fail.
+        let open_south_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -10.0),
+                Vec3::new(-10.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let west_seal = ObstacleFootprint::from_pose(
+            Vec3::new(-5.5, 0.0, -5.5),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(4.5, 1.5, 4.5),
+            true,
+        );
+        let west_sealed_obs = [pinch_obs[0], pinch_obs[1], west_seal];
+        let long_start = Vec3::new(-0.1, 0.0, 0.0);
+        let long_goal = Vec3::new(0.0, 0.0, -(5.0 + half_sub_mm));
+        assert!(
+            west_sealed_obs
+                .iter()
+                .all(|o| o.push_out_xz(long_start, 0.5).is_none()
+                    && o.push_out_xz(long_goal, 0.5).is_none())
+        );
+        let long_pinch = find_path(
+            &open_south_mesh,
+            long_start,
+            long_goal,
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &west_sealed_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            long_pinch.status,
+            PathStatus::Unreachable,
+            "west-sealed long-branch pinch must stay Unreachable, got {:?}",
+            long_pinch.waypoints
+        );
+        // Widening the gap to 0.002 m >= 1e-3 m restores passability cleanly.
+        let wide_gap_obs = [
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, -2.501),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 1.5, 2.0),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, 2.501),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 1.5, 2.0),
+                true,
+            ),
+        ];
+        let wide_res = find_path(
+            &pinch_mesh,
+            Vec3::new(-0.02, 0.0, -0.00005),
+            Vec3::new(9.0, 0.0, -2.501),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &wide_gap_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(wide_res.status, PathStatus::Complete);
+        // Opening the south wall while keeping the 0.488 mm north pinch routes around open south.
+        let south_wrap = find_path(
+            &open_south_mesh,
+            Vec3::new(-0.02, 0.0, -0.00005),
+            pinch_goal,
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &pinch_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(south_wrap.status, PathStatus::Complete);
+        assert!(
+            south_wrap.waypoints.iter().any(|w| w.z < -5.0),
+            "pinched north side must force wrap around open south: {:?}",
+            south_wrap.waypoints
+        );
+        // Zero false positives on the open side behind `obs_north` while `pinched_segments` is active.
+        let open_both_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -10.0),
+                Vec3::new(-10.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        for (start, goal) in [
+            (Vec3::new(0.0, 0.0, 7.0), Vec3::new(5.0, 0.0, 4.0)),
+            (Vec3::new(-3.0, 0.0, 4.8), Vec3::new(3.0, 0.0, 4.8)),
+        ] {
+            let open_res = find_path(
+                &open_both_mesh,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &pinch_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                open_res.status,
+                PathStatus::Complete,
+                "open side behind obs_north ({start:?} -> {goal:?}) must have zero pinch false positives"
+            );
+            assert!(
+                open_res.waypoints.iter().all(|w| w.z > 2.5),
+                "open-side route must stay north of obs_north: {:?}",
+                open_res.waypoints
+            );
+        }
+
+        // 5c. Sloped ramp with an overhead cylinder whose vertical band overlaps the polygon's Y
+        //     AABB and the ground pillar's tall band, yet sits strictly above the local surface at
+        //     the gap midpoint (`mid_y = 5.0 < pair_y_lo = 7.0`): must NOT trigger a false pinch.
+        let ramp_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -10.0),
+                Vec3::new(-10.0, 0.0, 10.0),
+                Vec3::new(10.0, 10.0, 10.0),
+                Vec3::new(10.0, 10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let ramp_obs = [
+            // Ground pillar blocking the ramp at `(0, 5, 0)`.
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 5.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 5.0, 2.0),
+                true,
+            ),
+            // Overhead cylinder `0.0004 m` in XZ from the pillar, but hovering at `y ∈ [7.5, 9.5]`
+            // (`vertical_band_f64(0.5) = [7.0, 10.0]`) well above `poly_surface_y(0, 0, 2.5) = 5.0`.
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 8.5, 5.0004),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 1.0, 2.0),
+                true,
+            ),
+            // Seal the south lane (`z <= 0`) so the route MUST pass north under the overhead cylinder.
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 5.0, -5.5),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(2.0, 5.0, 5.0),
+                true,
+            ),
+        ];
+        let ramp_path = find_path(
+            &ramp_mesh,
+            Vec3::new(-5.0, 2.5, 2.0),
+            Vec3::new(5.0, 7.5, 2.0),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &ramp_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ramp_path.status,
+            PathStatus::Complete,
+            "overhead cylinder above sloped ramp must not trigger a false pinch"
+        );
+        assert!(
+            ramp_path.waypoints.iter().all(|w| w.z > 0.0),
+            "ramp detour must pass cleanly on the open north lane: {:?}",
+            ramp_path.waypoints
+        );
+        for seg in ramp_path.waypoints.windows(2) {
+            for o in &ramp_obs {
+                assert!(
+                    o.blocked_interval_on_segment(seg[0], seg[1], 0.5).is_none(),
+                    "ramp leg {seg:?} intersected obstacle"
+                );
+            }
+        }
+
+        // 5d. Sloped 45° ramp (`y = x + 5.0`) with thin pinched cylinders A & B at `(±2.5002, 5.0, 0.0)`
+        //     (`y_band = [4.3, 5.7]`, `gap = 0.0004 < 1e-3`): open lanes strictly underneath Cylinder A
+        //     (`x ∈ (-2.5, -0.8), y < 4.3`) and strictly above Cylinder B (`x ∈ (0.8, 2.5), y > 5.7`)
+        //     must remain `Complete` even when edges cross `[c_a, c_b]` in 2D XZ, while the true
+        //     on-ramp `< 1e-3 m` pinch at `(0, 5.0, 0)` stays `Unreachable`.
+        let ramp45 = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, -5.0, -10.0),
+                Vec3::new(-10.0, -5.0, 10.0),
+                Vec3::new(10.0, 15.0, 10.0),
+                Vec3::new(10.0, 15.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let thin_cyl_a = ObstacleFootprint::from_pose(
+            Vec3::new(-2.5002, 5.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 0.2, 2.0),
+            true,
+        );
+        let thin_cyl_b = ObstacleFootprint::from_pose(
+            Vec3::new(2.5002, 5.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 0.2, 2.0),
+            true,
+        );
+        // Under Cylinder A open lane (`x ∈ (-2.5, -0.8), y ∈ (2.5, 4.2) < 4.3`):
+        let under_obs = [
+            thin_cyl_a,
+            thin_cyl_b,
+            ObstacleFootprint::from_pose(
+                Vec3::new(-6.5, 1.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(3.5, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(4.85, 9.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(5.15, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(-1.6, 3.4, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            ),
+        ];
+        let under_path = find_path(
+            &ramp45,
+            Vec3::new(-1.6, 3.4, -5.0),
+            Vec3::new(-1.6, 3.4, 5.0),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &under_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            under_path.status,
+            PathStatus::Complete,
+            "open ramp lane strictly under Cylinder A must not be false-blocked by 2D pinch segment"
+        );
+        for seg in under_path.waypoints.windows(2) {
+            for o in &under_obs {
+                assert!(o.blocked_interval_on_segment(seg[0], seg[1], 0.5).is_none());
+            }
+        }
+        // Over Cylinder B open lane (`x ∈ (0.8, 2.5), y ∈ (5.8, 7.5) > 5.7`):
+        let over_obs = [
+            thin_cyl_a,
+            thin_cyl_b,
+            ObstacleFootprint::from_pose(
+                Vec3::new(-4.85, 1.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(5.15, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(6.5, 9.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(3.5, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(1.6, 6.6, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            ),
+        ];
+        let over_path = find_path(
+            &ramp45,
+            Vec3::new(1.6, 6.6, -5.0),
+            Vec3::new(1.6, 6.6, 5.0),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &over_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            over_path.status,
+            PathStatus::Complete,
+            "open ramp lane strictly above Cylinder B must not be false-blocked by 2D pinch segment"
+        );
+        for seg in over_path.waypoints.windows(2) {
+            for o in &over_obs {
+                assert!(o.blocked_interval_on_segment(seg[0], seg[1], 0.5).is_none());
+            }
+        }
+        // True on-ramp pinch at `(0.0, 5.0, 0.0)` with `x <= -0.5` and `x >= 0.5` sealed (so the
+        // entire unsealed band `x ∈ [-0.5, 0.5]` has `y ∈ [4.5, 5.5] ⊂ [4.3, 5.7]`) stays
+        // `Unreachable` for any direct-blocked query entering `poly_obstacle_leg` Dijkstra:
+        let ramp_pinch_obs = [
+            thin_cyl_a,
+            thin_cyl_b,
+            ObstacleFootprint::from_pose(
+                Vec3::new(-5.75, 5.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(4.75, 12.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(5.75, 5.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(4.75, 12.0, 10.5),
+                true,
+            ),
+        ];
+        for (start, goal) in [
+            (Vec3::new(-0.2, 4.8, -5.0), Vec3::new(0.2, 5.2, 5.0)),
+            (Vec3::new(-0.02, 4.98, -0.5), Vec3::new(0.02, 5.02, 0.5)),
+        ] {
+            assert!(
+                ramp_pinch_obs
+                    .iter()
+                    .any(|o| o.blocked_interval_on_segment(start, goal, 0.5).is_some()),
+                "ramp pinch query {start:?} -> {goal:?} must enter Dijkstra"
+            );
+            let ramp_pinch = find_path(
+                &ramp45,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &ramp_pinch_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                ramp_pinch.status,
+                PathStatus::Unreachable,
+                "true on-ramp 0.4 mm pinch ({start:?} -> {goal:?}) at y = 5.0 ∈ [4.3, 5.7] must remain Unreachable, got {:?}",
+                ramp_pinch.waypoints
+            );
+        }
+        // Z-sloped ramp (`y = z + 5.0`) straddling `[y_lo, y_hi] = [4.3, 5.7]` from `y0 = 4.0 < 4.3`
+        // to `y1 = 6.0 > 5.7` in BOTH directions (`dy > 0` and `dy < 0`) genuinely exercises the
+        // linear Y-slab clipping branch of `segment_crosses_pinch_3d` and stays `Unreachable`:
+        let ramp_z = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, -5.0, -10.0),
+                Vec3::new(-10.0, 15.0, 10.0),
+                Vec3::new(10.0, 15.0, 10.0),
+                Vec3::new(10.0, -5.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        for (start, goal) in [
+            (Vec3::new(-0.2, 4.0, -1.0), Vec3::new(0.2, 6.0, 1.0)),
+            (Vec3::new(0.2, 6.0, 1.0), Vec3::new(-0.2, 4.0, -1.0)),
+        ] {
+            assert!(
+                ramp_pinch_obs
+                    .iter()
+                    .any(|o| o.blocked_interval_on_segment(start, goal, 0.5).is_some()),
+                "Z-sloped straddling pinch {start:?} -> {goal:?} must enter Dijkstra"
+            );
+            let z_pinch = find_path(
+                &ramp_z,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.5,
+                    obstacles: &ramp_pinch_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                z_pinch.status,
+                PathStatus::Unreachable,
+                "Z-sloped straddling 0.4 mm pinch ({start:?} -> {goal:?}) must remain Unreachable, got {:?}",
+                z_pinch.waypoints
+            );
+        }
+        // Two-leg ramp route on `ramp45` whose overall trajectory straddles `y_lo = 4.3` (crossing
+        // `z = 0` strictly under Cylinder A before climbing to `y = 4.4 > 4.3`, while single-edge
+        // straddling-miss clipping is verified directly by `"straddle-lo-miss"` below):
+        let straddle_pass_obs = [
+            thin_cyl_a,
+            thin_cyl_b,
+            ObstacleFootprint::from_pose(
+                Vec3::new(-6.5, 1.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(3.5, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(5.3, 9.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(4.7, 10.0, 10.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(-1.1, 3.9, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            ),
+        ];
+        let straddle_pass = find_path(
+            &ramp45,
+            Vec3::new(-1.6, 3.4, -5.0),
+            Vec3::new(-0.6, 4.4, 5.0),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &straddle_pass_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            straddle_pass.status,
+            PathStatus::Complete,
+            "ramp route crossing z=0 below y_lo before climbing above y_lo must stay Complete"
+        );
+        for seg in straddle_pass.waypoints.windows(2) {
+            for o in &straddle_pass_obs {
+                assert!(o.blocked_interval_on_segment(seg[0], seg[1], 0.5).is_none());
+            }
+        }
+        // Direct unit checks on `segment_crosses_pinch_3d` covering `dy > 0`, `dy < 0`, `dy == 0`,
+        // `|dy| <= dy_tol`, `t_lo == 0`, `t_hi == 1`, grazing `y == y_lo` / `y == y_hi`, straddling
+        // pass-below / pass-above misses, and bit-exact `(u, v) <-> (v, u)` symmetry:
+        let slab_pinch = PinchSeg {
+            a: [-2.5002, 0.0],
+            b: [2.5002, 0.0],
+            y_lo: 4.3,
+            y_hi: 5.7,
+        };
+        let slab_cases = [
+            // Straddling both bounds across `(0, 5.0, 0)` -> true
+            (
+                "straddle-both-hit",
+                Vec3::new(-0.2, 4.0, -1.0),
+                Vec3::new(0.2, 6.0, 1.0),
+                true,
+            ),
+            // Straddling `y_lo` (`t_hi == 1`), crossing `z = 0` at `y = 3.9 < 4.3` -> false
+            (
+                "straddle-lo-miss",
+                Vec3::new(-1.6, 3.4, -5.0),
+                Vec3::new(-0.6, 4.4, 5.0),
+                false,
+            ),
+            // Straddling `y_lo` (`t_hi == 1`), crossing `z = 0` at `y = 4.5 ∈ [4.3, 5.7]` -> true
+            (
+                "straddle-lo-hit",
+                Vec3::new(-1.0, 4.0, -1.0),
+                Vec3::new(0.0, 5.0, 1.0),
+                true,
+            ),
+            // Straddling `y_hi` (`t_lo == 0`), crossing `z = 0` at `y = 6.1 > 5.7` -> false
+            (
+                "straddle-hi-miss",
+                Vec3::new(0.6, 5.6, -5.0),
+                Vec3::new(1.6, 6.6, 5.0),
+                false,
+            ),
+            // Straddling `y_hi` (`t_lo == 0`), crossing `z = 0` at `y = 5.5 ∈ [4.3, 5.7]` -> true
+            (
+                "straddle-hi-hit",
+                Vec3::new(0.0, 5.0, -1.0),
+                Vec3::new(1.0, 6.0, 1.0),
+                true,
+            ),
+            // Grazing right at `y == y_lo` and `y == y_hi` at `z = 0` -> true
+            (
+                "graze-y-lo",
+                Vec3::new(0.0, 3.3, -1.0),
+                Vec3::new(0.0, 5.3, 1.0),
+                true,
+            ),
+            (
+                "graze-y-hi",
+                Vec3::new(0.0, 4.7, -1.0),
+                Vec3::new(0.0, 6.7, 1.0),
+                true,
+            ),
+            // Horizontal `dy == 0` inside vs outside slab
+            (
+                "horiz-inside",
+                Vec3::new(0.0, 5.0, -1.0),
+                Vec3::new(0.0, 5.0, 1.0),
+                true,
+            ),
+            (
+                "horiz-below",
+                Vec3::new(0.0, 4.2, -1.0),
+                Vec3::new(0.0, 4.2, 1.0),
+                false,
+            ),
+            // Two-ULP linear clip straddling `y_lo = 4.3` (`dy ≈ 9.54e-7 > dy_tol`)
+            (
+                "two-ulp-linear-clip",
+                Vec3::new(0.0, 4.3_f32.next_down(), -1.0),
+                Vec3::new(0.0, 4.3_f32.next_up(), 1.0),
+                true,
+            ),
+        ];
+        for (label, u, v, expected) in slab_cases {
+            let fwd = segment_crosses_pinch_3d(u, v, &slab_pinch);
+            let rev = segment_crosses_pinch_3d(v, u, &slab_pinch);
+            assert_eq!(
+                fwd, expected,
+                "segment_crosses_pinch_3d ({label}) fwd mismatch"
+            );
+            assert_eq!(
+                fwd, rev,
+                "segment_crosses_pinch_3d ({label}) symmetry mismatch"
+            );
+        }
+        // True `dy <= dy_tol` (`4e-13 <= 1e-12`) straddling `y_lo = 0.0` against a diagonal
+        // `PinchSeg` whose XZ AABB strictly encloses both segments so the miss genuinely reaches
+        // `if dy <= dy_tol { return segments_intersect_xz_exact(...) }`:
+        let diag_zero_slab = PinchSeg {
+            a: [-2.0, -2.0],
+            b: [2.0, 2.0],
+            y_lo: 0.0,
+            y_hi: 1.0,
+        };
+        assert!((2e-13_f32 as f64 - (-2e-13_f32 as f64)) <= 1e-12);
+        for (label, u, v, expected) in [
+            (
+                "tiny-dy-diag-hit",
+                Vec3::new(-1.0, -2e-13, 1.0),
+                Vec3::new(1.0, 2e-13, -1.0),
+                true,
+            ),
+            (
+                "tiny-dy-diag-miss",
+                Vec3::new(-1.0, -2e-13, 1.0),
+                Vec3::new(-0.5, 2e-13, 1.5),
+                false,
+            ),
+            (
+                "tiny-dy-aabb-reject",
+                Vec3::new(5.0, -2e-13, -1.0),
+                Vec3::new(5.0, 2e-13, 1.0),
+                false,
+            ),
+        ] {
+            let fwd = segment_crosses_pinch_3d(u, v, &diag_zero_slab);
+            let rev = segment_crosses_pinch_3d(v, u, &diag_zero_slab);
+            assert_eq!(
+                fwd, expected,
+                "segment_crosses_pinch_3d ({label}) fwd mismatch"
+            );
+            assert_eq!(
+                fwd, rev,
+                "segment_crosses_pinch_3d ({label}) symmetry mismatch"
+            );
+        }
+
+        // 5e. Scaled `gap_lo` lower tolerance near `MAX_NAV_COORD`: two large diagonal cylinders
+        //     whose exact real-arithmetic gap is strictly positive (`+6.07e-14 m`) while `f64`
+        //     `dist - (ra + rb)` rounds down to `-2.91e-11 < -1e-12` must still be collected as
+        //     pinched and remain `Unreachable` (Pass 3 P1 #3).
+        {
+            let ca = ObstacleFootprint::from_pose(
+                Vec3::new(-90_000.0, 0.0, -90_000.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(102_635.52, 1.5, 102_635.52),
+                true,
+            );
+            let cb = ObstacleFootprint::from_pose(
+                Vec3::new(0.015_719_f32, 0.0, 90_000.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(98_610.6, 1.5, 98_610.6),
+                true,
+            );
+            let r_ag = 2.366_091_6e-6_f32;
+            let dx = cb.center.x as f64 - ca.center.x as f64;
+            let dz = cb.center.z as f64 - ca.center.z as f64;
+            let dist_f64 = (dx * dx + dz * dz).sqrt();
+            let ra = ca.half_extents.x as f64 + r_ag as f64;
+            let rb = cb.half_extents.x as f64 + r_ag as f64;
+            let gap_f64 = dist_f64 - (ra + rb);
+            assert!(
+                gap_f64 < -1e-12,
+                "witness must have f64 gap < -1e-12, got {gap_f64:e}"
+            );
+            let mx = (ca.center.x as f64 + (dx / dist_f64) * ra) as f32;
+            let mz = (ca.center.z as f64 + (dz / dist_f64) * ra) as f32;
+            let huge_pinch_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(mx - 20.0, 0.0, mz - 20.0),
+                    Vec3::new(mx - 20.0, 0.0, mz + 20.0),
+                    Vec3::new(mx + 20.0, 0.0, mz + 20.0),
+                    Vec3::new(mx + 20.0, 0.0, mz - 20.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let pair_obs = [ca, cb];
+            let pinches =
+                collect_pinched_cylinder_segments(&huge_pinch_mesh, 0, &pair_obs, &[0, 1], r_ag);
+            assert_eq!(
+                pinches.len(),
+                1,
+                "scaled gap_lo must capture gap_f64={gap_f64:e} < -1e-12"
+            );
+            let start = Vec3::new(mx - 10.0, 0.0, mz + 5.0);
+            let goal = Vec3::new(mx + 10.0, 0.0, mz - 5.0);
+            assert!(pair_obs.iter().all(
+                |o| o.push_out_xz(start, r_ag).is_none() && o.push_out_xz(goal, r_ag).is_none()
+            ));
+            assert!(
+                pair_obs
+                    .iter()
+                    .any(|o| o.blocked_interval_on_segment(start, goal, r_ag).is_some())
+            );
+            let res = find_path(
+                &huge_pinch_mesh,
+                start,
+                goal,
+                &PathQuery {
+                    agent_radius: r_ag,
+                    obstacles: &pair_obs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.status,
+                PathStatus::Unreachable,
+                "large-coord diagonal pinch (gap_f64={gap_f64:e}) must remain Unreachable, got {:?}",
+                res.waypoints
+            );
+        }
+
+        // 5f. Dense scene (`N = 100` cylinders) with 98 filler cylinders placed strictly BEFORE
+        //     the `0.488 mm` pinched pair in BOTH input order (indices `0..98`) AND X-sorted sweep
+        //     order (`x < -10.0`): sweep-and-prune must not truncate or miss the pinch past index 64.
+        let dense_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-140.0, 0.0, -4.0),
+                Vec3::new(-140.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, 4.0),
+                Vec3::new(10.0, 0.0, -4.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut dense_obs: Vec<ObstacleFootprint> = (0..98)
+            .map(|i| {
+                ObstacleFootprint::from_pose(
+                    Vec3::new(-135.0 + i as f32 * 1.25, 0.0, 3.2),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.5, 0.2),
+                    true,
+                )
+            })
+            .collect();
+        dense_obs.push(pinch_obs[0]);
+        dense_obs.push(pinch_obs[1]);
+        let dense_res = find_path(
+            &dense_mesh,
+            Vec3::new(-0.1, 0.0, 0.0),
+            Vec3::new(9.0, 0.0, -z_off),
+            &PathQuery {
+                agent_radius: 0.5,
+                obstacles: &dense_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            dense_res.status,
+            PathStatus::Unreachable,
+            "pinched pair at indices 98..100 must remain Unreachable in dense 100-cylinder scene, got {:?}",
+            dense_res.waypoints
+        );
+
+        // 6. Sloped non-planar warped quad + `MAX_NAV_COORD = 100_000 m` shoulder query.
+        let warped = NavMesh::from_polys(
+            vec![
+                Vec3::new(-12.0, 0.0, -12.0),
+                Vec3::new(-12.0, 0.0, 12.0),
+                Vec3::new(12.0, 4.0, 12.0),
+                Vec3::new(12.0, 4.05, -12.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        assert!(!poly_is_planar(warped.vertices(), &warped.polys()[0]));
+        let slope_obs = [ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 2.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 5.0, 2.0),
+            true,
+        )];
+        let s_start = Vec3::new(-0.15, warped.poly_surface_y(0, -0.15, 2.38), 2.38);
+        let s_goal = Vec3::new(9.0, warped.poly_surface_y(0, 9.0, 0.0), 0.0);
+        let s_path = find_path(
+            &warped,
+            s_start,
+            s_goal,
+            &PathQuery {
+                agent_radius: r_agent,
+                obstacles: &slope_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s_path.status, PathStatus::Complete);
+        assert!(s_path.waypoints.len() >= 2);
+        assert!(
+            s_path.waypoints[1].x > s_start.x,
+            "sloped warped shoulder must move strictly forward: {:?}",
+            s_path.waypoints
+        );
+        for seg in s_path.waypoints.windows(2) {
+            assert!(
+                slope_obs[0]
+                    .blocked_interval_on_segment(seg[0], seg[1], r_agent)
+                    .is_none()
+            );
+        }
+        // `MAX_NAV_COORD` boundary (`cx = 99_980, cz = -99_980`, polygon right up to `±100_000`).
+        let max_c = 99_980.0_f32;
+        let max_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(max_c - 15.0, 0.0, -max_c - 15.0),
+                Vec3::new(max_c - 15.0, 0.0, -max_c + 15.0),
+                Vec3::new(max_c + 15.0, 0.0, -max_c + 15.0),
+                Vec3::new(max_c + 15.0, 0.0, -max_c - 15.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let max_obs = [ObstacleFootprint::from_pose(
+            Vec3::new(max_c, 0.0, -max_c),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.5, 2.0),
+            true,
+        )];
+        let mut max_z = -max_c + 2.35;
+        while max_obs[0]
+            .push_out_xz(Vec3::new(max_c, 0.0, max_z), r_agent)
+            .is_some()
+        {
+            max_z = max_z.next_up();
+        }
+        let max_path = find_path(
+            &max_mesh,
+            Vec3::new(max_c, 0.0, max_z),
+            Vec3::new(max_c + 10.0, 0.0, -max_c),
+            &PathQuery {
+                agent_radius: r_agent,
+                obstacles: &max_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(max_path.status, PathStatus::Complete);
+        assert!(max_path.waypoints.len() >= 2);
+        assert!(max_path.waypoints[1].x > max_c);
+        for seg in max_path.waypoints.windows(2) {
+            assert!(
+                max_obs[0]
+                    .blocked_interval_on_segment(seg[0], seg[1], r_agent)
+                    .is_none()
+            );
+        }
+
+        // 7a. Non-vacuous deferred far-wrap symmetry & non-starvation (Pass 1 P1 #2 + Pass 3 P1 #1):
+        //     16 direct cylinders of radius 49.65 m (`r0 = 50.0 m`) centered at `(-4.5 + 0.6*i, ±49.9)`
+        //     produce strictly `>= MAX_DETOUR_CANDIDATES (48)` distinct unblocked far-side `long`
+        //     corners (asserted directly below). A non-direct chicane box (`|z| ∈ [0.05, 7.95]`)
+        //     blocks all 16 short-side tangent corners and narrow-gap south chords, a thin far-side
+        //     divider seals `x = 0` on the far side (`|z| >= 29.65`) without touching the far-side
+        //     `long` corners, and 4 corner caps seal `poly_verts` at `(±200, ±200)`. Reverting
+        //     `deferred_long` fills all 48 Pass 1 slots with `long` corners and starves the Pass 3/4b
+        //     chicane box to `Unreachable`.
+        let big_arena = NavMesh::from_polys(
+            vec![
+                Vec3::new(-200.0, 0.0, -200.0),
+                Vec3::new(-200.0, 0.0, 200.0),
+                Vec3::new(200.0, 0.0, 200.0),
+                Vec3::new(200.0, 0.0, -200.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut sym_lens = [0.0_f64; 2];
+        for (si, &sign) in [1.0_f32, -1.0_f32].iter().enumerate() {
+            let mut obs_16 = Vec::new();
+            for i in 0..16 {
+                obs_16.push(ObstacleFootprint::from_pose(
+                    Vec3::new(-4.5 + i as f32 * 0.6, 0.0, sign * 49.9),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(49.65, 1.5, 49.65),
+                    true,
+                ));
+            }
+            // Non-direct chicane box (`|0 - (-4.0)| = 4.0 > 3.6 + 0.35 = 3.95`): Pass 3 (`+0.15 m`)
+            // corners sit at `(±5.50, -sign * 8.10)` and Pass 4b (`+0.02 m`) at `(±5.37, -sign * 7.97)`.
+            obs_16.push(ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, -sign * 4.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(5.0, 1.5, 3.6),
+                true,
+            ));
+            // Far-side vertical divider sealing `x = 0` on the `+sign` half-plane (`|z| >= 29.65`).
+            obs_16.push(ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, sign * 120.0),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(2.0, 1.5, 90.0),
+                true,
+            ));
+            // Seal all four `poly_verts` so only non-direct chicane corners can route the leg.
+            for (vx, vz) in [
+                (-200.0_f32, -200.0_f32),
+                (-200.0, 200.0),
+                (200.0, 200.0),
+                (200.0, -200.0),
+            ] {
+                obs_16.push(ObstacleFootprint::from_pose(
+                    Vec3::new(vx, 0.0, vz),
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(1.0, 1.5, 1.0),
+                    true,
+                ));
+            }
+            // Explicit non-vacuity guard: confirm distinct unblocked far-side `long` corners alone
+            // exceed `MAX_DETOUR_CANDIDATES = 48` so reverting `deferred_long` starves Pass 3 & 4b.
+            let mut long_unblocked: Vec<(f32, f32)> = Vec::new();
+            for o in &obs_16[..16] {
+                let tc = cylinder_tangent_detour_corners_xz(
+                    o,
+                    Vec3::new(-10.0, 0.0, 0.0),
+                    Vec3::new(10.0, 0.0, 0.0),
+                    r_agent,
+                    0.15,
+                );
+                assert!(tc.eligible);
+                for &(rx, rz) in tc.long_slice() {
+                    let p = Vec3::new(rx, 0.0, rz);
+                    if !obs_16.iter().any(|ob| ob.push_out_xz(p, r_agent).is_some())
+                        && !long_unblocked.iter().any(|&(qx, qz)| qx == rx && qz == rz)
+                    {
+                        long_unblocked.push((rx, rz));
+                    }
+                }
+            }
+            assert!(
+                long_unblocked.len() >= MAX_DETOUR_CANDIDATES,
+                "sign={sign}: vacuity guard failed — only {} unblocked long corners (< {MAX_DETOUR_CANDIDATES})",
+                long_unblocked.len()
+            );
+            let res = find_path(
+                &big_arena,
+                Vec3::new(-10.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                &PathQuery {
+                    agent_radius: r_agent,
+                    obstacles: &obs_16,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.status, PathStatus::Complete, "sign={sign}");
+            let mut path_len = 0.0_f64;
+            for seg in res.waypoints.windows(2) {
+                let dx = seg[1].x as f64 - seg[0].x as f64;
+                let dz = seg[1].z as f64 - seg[0].z as f64;
+                path_len += (dx * dx + dz * dz).sqrt();
+                for o in &obs_16 {
+                    assert!(
+                        o.blocked_interval_on_segment(seg[0], seg[1], r_agent)
+                            .is_none()
+                    );
+                }
+            }
+            assert_eq!(
+                res.waypoints
+                    .iter()
+                    .filter(|w| (w.z - (-sign * 7.97)).abs() < 0.05)
+                    .count(),
+                2,
+                "sign={sign}: must route via both Pass 4b (+0.02 m) non-direct chicane corners at z ≈ -sign * 7.97: {:?}",
+                res.waypoints
+            );
+            assert!(
+                res.waypoints.iter().all(|w| w.z.abs() < 10.0),
+                "sign={sign}: far-wraps starved Pass 3/4b chicane corners: {:?}",
+                res.waypoints
+            );
+            sym_lens[si] = path_len;
+        }
+        assert!(
+            (sym_lens[0] - sym_lens[1]).abs() < 1e-4,
+            "±49.9 clusters must be symmetric: {sym_lens:?}"
+        );
+
+        // 7b. Non-vacuous `MAX_DETOUR_CANDIDATES = 48` direct-blocker `ordered_slots` interleaving:
+        //     48 offset direct-blocking cylinders (`48 * 1 = 48` short corners alone fill the
+        //     entire Pass 1 budget!) placed before a centered direct-blocking box (`x = -2.0,
+        //     z = 0.0`, `dist_sq = 0.0 < 0.25`, Pass 1 corner `|z| = 4.50` vs Pass 4 `4.37`) with
+        //     north/south walls sealing `poly_verts` (`z = ±6.0`). Because Pass 1 saturates all
+        //     48 slots, Pass 4 gets 0 slots and ONLY interleaved `ordered_slots` lets the centered
+        //     box claim its Pass 1 `+0.15 m` (`|z| = 4.50`) corners.
+        let sealed_hall = NavMesh::from_polys(
+            vec![
+                Vec3::new(-12.0, 0.0, -6.0),
+                Vec3::new(-12.0, 0.0, 6.0),
+                Vec3::new(75.0, 0.0, 6.0),
+                Vec3::new(75.0, 0.0, -6.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut mixed_obs = Vec::new();
+        for i in 0..48 {
+            mixed_obs.push(ObstacleFootprint::from_pose(
+                Vec3::new(8.0 + i as f32 * 1.25, 0.0, -0.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.4, 1.5, 0.4),
+                true,
+            ));
+        }
+        // Closer direct-blocking box at `x = -2.0, z = 0.0` (`dist_sq = 0.0 < 0.25`, appended
+        // AFTER all 48 cylinders so only true `ordered_slots` interleaving puts it in Pass 1).
+        mixed_obs.push(ObstacleFootprint::from_pose(
+            Vec3::new(-2.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.5, 4.0),
+            true,
+        ));
+        // Seal `poly_verts` at `z = ±6.0` (inflated inner edge `|z| = 5.45 > 4.50`, so `z = ±6`
+        // vertices are blocked while Pass 1 box corners at `|z| = 4.50` stay clear).
+        for side_z in [-6.0_f32, 6.0_f32] {
+            mixed_obs.push(ObstacleFootprint::from_pose(
+                Vec3::new(31.5, 0.0, side_z),
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(45.0, 1.5, 0.2),
+                true,
+            ));
+        }
+        let mixed_path = find_path(
+            &sealed_hall,
+            Vec3::new(-8.0, 0.0, 0.0),
+            Vec3::new(73.0, 0.0, 0.0),
+            &PathQuery {
+                agent_radius: r_agent,
+                obstacles: &mixed_obs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mixed_path.status, PathStatus::Complete);
+        assert!(
+            mixed_path
+                .waypoints
+                .iter()
+                .any(|w| (w.z.abs() - 4.50).abs() < 0.02),
+            "closer box must take its Pass 1 (+0.15 m -> |z| == 4.50) corner ahead of 48 distant cylinders: {:?}",
+            mixed_path.waypoints
+        );
+        for seg in mixed_path.waypoints.windows(2) {
+            for o in &mixed_obs {
+                assert!(
+                    o.blocked_interval_on_segment(seg[0], seg[1], r_agent)
+                        .is_none()
                 );
             }
         }

@@ -661,6 +661,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::nav_graceful_stop_hash".to_string(),
         case_m8_nav_graceful_stop_hash(),
     );
+    cases.insert(
+        "m8::nav_cylinder_tangent_repath_hash".to_string(),
+        case_m8_nav_cylinder_tangent_repath_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -11475,6 +11479,220 @@ fn case_m8_nav_graceful_stop_hash() -> u64 {
     h.finish()
 }
 
+/// Cross-architecture determinism golden for exact `f64` zero-trig cylinder tangent detour corners
+/// (#293): covers 30 Hz periodic `2.0 s` replanning around a fixed cylinder with `back == 0.0` and
+/// mid-shoulder snapshot/restore parity, direct shoulder & exact grazing rim queries, wall-blocked
+/// `>180°`/`>270°` far-wraps, and large-coordinate (`10_000 m`) grazing rim queries.
+fn case_m8_nav_cylinder_tangent_repath_hash() -> u64 {
+    use scrim_math::glam::Quat;
+    use scrim_nav::{
+        NavAgent, NavAgentStatus, NavMesh, NavObstacle, ObstacleFootprint, ObstacleShape,
+        PathQuery, PathStatus, PolyInput, find_path,
+    };
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let quad_mesh = NavMesh::from_polys(
+        vec![p(-12.0, -8.0), p(-12.0, 8.0), p(12.0, 8.0), p(12.0, -8.0)],
+        &[PolyInput {
+            verts: vec![0, 1, 2, 3],
+            area_mask: 1,
+            cost_mul: 1.0,
+        }],
+    )
+    .expect("quad mesh");
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_cylinder_tangent_repath_hash");
+
+    // 1. Exact #293 30 Hz periodic `repath_interval = 2.0 s` repro + mid-shoulder snapshot parity.
+    let mut app = App::new();
+    app.tick_hz = 30;
+    app.plugin(&scrim_nav::PLUGIN);
+    let mut sim = app.build(&Config::default()).expect("sim");
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(quad_mesh.clone());
+    let obs_e = sim.world.spawn();
+    sim.world
+        .insert(obs_e, Transform::from_translation(Vec3::ZERO));
+    sim.world.insert(obs_e, NavObstacle::cylinder(2.0, 1.5));
+    let ag_e = sim.world.spawn();
+    let mut ag = NavAgent::new(0.35, 4.0).with_target(p(9.0, 0.0));
+    ag.max_accel = 8.0;
+    ag.repath_interval = 2.0;
+    sim.world
+        .insert(ag_e, Transform::from_translation(p(-9.0, 0.0)));
+    sim.world.insert(ag_e, ag);
+
+    let mut prev_x = -9.0_f32;
+    let mut back = 0.0_f32;
+    let mut min_d = f32::INFINITY;
+    let mut arrived_tick = None;
+    let mut snap_mid: Option<Vec<u8>> = None;
+    for tick in 1..=200_u32 {
+        sim.step().unwrap();
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(ag_e)
+            .unwrap()
+            .translation;
+        let cur = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(ag_e)
+            .unwrap()
+            .clone();
+        if prev_x > pos.x {
+            back += prev_x - pos.x;
+        }
+        prev_x = pos.x;
+        let d = (pos.x * pos.x + pos.z * pos.z).sqrt();
+        if d < min_d {
+            min_d = d;
+        }
+        h.write_u64(sim.state_hash().unwrap());
+        if tick == 90 {
+            snap_mid = Some(sim.try_snapshot().expect("mid-shoulder snapshot"));
+        }
+        if cur.status == NavAgentStatus::Arrived {
+            arrived_tick = Some(tick);
+            break;
+        }
+    }
+    let ticks = arrived_tick.expect("agent must arrive within 200 ticks");
+    assert_eq!(back, 0.0, "expected zero backwards travel, got {back}");
+    assert!(
+        (91..=165).contains(&ticks),
+        "expected timely arrival in 91..=165 ticks, got {ticks}"
+    );
+    assert!(min_d >= 2.35 - 1e-4, "clearance violated: {min_d}");
+    h.write_u32(ticks);
+
+    // Mid-shoulder snapshot/restore parity across periodic replan ticks.
+    let mut sim_rt = app.build(&Config::default()).expect("sim_rt");
+    sim_rt
+        .restore(snap_mid.as_ref().expect("mid snapshot"))
+        .expect("restore mid-shoulder");
+    sim_rt.steps((ticks - 90) as u64).unwrap();
+    assert_eq!(sim_rt.hash().unwrap(), sim.hash().unwrap());
+    h.write_u64(sim_rt.state_hash().unwrap());
+
+    // 2. Direct shoulder & exact grazing rim queries (including exact dyadic r = 2.5).
+    let cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.0, 1.5, 2.0),
+        true,
+    );
+    let r_rim = 2.35_f32.next_up();
+    let pq = PathQuery {
+        agent_radius: 0.35,
+        obstacles: std::slice::from_ref(&cyl),
+        ..Default::default()
+    };
+    for start in [p(-0.15, 2.38), p(-0.15, -2.38), p(0.0, r_rim)] {
+        let r = find_path(&quad_mesh, start, p(9.0, 0.0), &pq).expect("shoulder path");
+        assert_eq!(r.status, PathStatus::Complete);
+        assert!(r.waypoints.len() >= 2);
+        assert!(r.waypoints[1].x > start.x);
+        h.write_u64(r.waypoints.len() as u64);
+        for &w in &r.waypoints {
+            h.write_vec3(w);
+        }
+    }
+    let pq_dyadic = PathQuery {
+        agent_radius: 0.5,
+        obstacles: std::slice::from_ref(&cyl),
+        ..Default::default()
+    };
+    let r_dy = find_path(&quad_mesh, p(0.0, 2.5), p(9.0, 0.0), &pq_dyadic).expect("dyadic rim");
+    assert_eq!(r_dy.status, PathStatus::Complete);
+    assert!(r_dy.waypoints.len() >= 2);
+    assert!(r_dy.waypoints[1].x > 0.0);
+    h.write_u64(r_dy.waypoints.len() as u64);
+    for &w in &r_dy.waypoints {
+        h.write_vec3(w);
+    }
+
+    // 3. Wall-blocked >180° and >270° far-wraps around the north-sealed cylinder.
+    let wall_north = ObstacleFootprint::from_pose(
+        Vec3::new(0.6, 0.0, 5.2),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.3, 1.5, 3.0),
+        true,
+    );
+    let obs_pair = [cyl, wall_north];
+    let pq_wrap = PathQuery {
+        agent_radius: 0.35,
+        obstacles: &obs_pair,
+        ..Default::default()
+    };
+    for (start, goal) in [(p(-0.15, 2.38), p(9.0, 0.0)), (p(-0.8, 2.25), p(1.6, 1.80))] {
+        let rw = find_path(&quad_mesh, start, goal, &pq_wrap).expect("far wrap");
+        assert_eq!(rw.status, PathStatus::Complete);
+        assert!(rw.waypoints.iter().any(|w| w.z < -2.35));
+        h.write_u64(rw.waypoints.len() as u64);
+        for &w in &rw.waypoints {
+            h.write_vec3(w);
+        }
+    }
+
+    // 4. Large-coordinate (`10_000 m`) grazing-rim shoulder query.
+    let base_x = 10_000.0_f32;
+    let base_z = -10_000.0_f32;
+    let big_mesh = NavMesh::from_polys(
+        vec![
+            p(base_x - 12.0, base_z - 8.0),
+            p(base_x - 12.0, base_z + 8.0),
+            p(base_x + 12.0, base_z + 8.0),
+            p(base_x + 12.0, base_z - 8.0),
+        ],
+        &[PolyInput {
+            verts: vec![0, 1, 2, 3],
+            area_mask: 1,
+            cost_mul: 1.0,
+        }],
+    )
+    .expect("big mesh");
+    let big_cyl = ObstacleFootprint::from_pose(
+        p(base_x, base_z),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.0, 1.5, 2.0),
+        true,
+    );
+    let mut big_z = base_z + 2.35;
+    while big_cyl.push_out_xz(p(base_x, big_z), 0.35).is_some() {
+        big_z = big_z.next_up();
+    }
+    let r_big = find_path(
+        &big_mesh,
+        p(base_x, big_z),
+        p(base_x + 9.0, base_z),
+        &PathQuery {
+            agent_radius: 0.35,
+            obstacles: std::slice::from_ref(&big_cyl),
+            ..Default::default()
+        },
+    )
+    .expect("big rim");
+    assert_eq!(r_big.status, PathStatus::Complete);
+    assert!(r_big.waypoints.len() >= 2);
+    assert!(r_big.waypoints[1].x > base_x);
+    h.write_u64(r_big.waypoints.len() as u64);
+    for &w in &r_big.waypoints {
+        h.write_vec3(w);
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -11892,7 +12110,11 @@ mod tests {
             report.cases.get("m8::nav_graceful_stop_hash"),
             Some(&0xea6d_e851_4a86_b1be)
         );
-        assert_eq!(report.aggregate_hash, 0xe9e0_abe2_c8d6_2077);
+        assert_eq!(
+            report.cases.get("m8::nav_cylinder_tangent_repath_hash"),
+            Some(&0x6416_766c_c748_ff5e)
+        );
+        assert_eq!(report.aggregate_hash, 0xbcc8_b929_b25a_3523);
     }
 
     #[test]
