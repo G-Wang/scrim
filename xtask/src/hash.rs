@@ -665,6 +665,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::nav_cylinder_tangent_repath_hash".to_string(),
         case_m8_nav_cylinder_tangent_repath_hash(),
     );
+    cases.insert(
+        "m8::render_ir_custom_mesh_budget_hash".to_string(),
+        case_m8_render_ir_custom_mesh_budget_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -11693,6 +11697,165 @@ fn case_m8_nav_cylinder_tangent_repath_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_render_ir_custom_mesh_budget_hash() -> u64 {
+    use scrim_core::glam::Vec3;
+    use scrim_render::{
+        CustomMeshBudget, CustomMeshTrim, Frame, Instance, LightmapUvData,
+        MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES, MAX_CUSTOM_MESHES, Material, MeshData, PreparedMesh,
+        Primitive, SkinInfluence, SkinInfluenceData, Vertex,
+    };
+    assert_eq!(MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES, 16);
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::render_ir_custom_mesh_budget_hash");
+
+    let tri = MeshData {
+        vertices: [Vec3::ZERO, Vec3::X, Vec3::Y]
+            .into_iter()
+            .map(|p| Vertex::new(p.to_array(), [0.0, 0.0, 1.0], [0.0, 0.0]))
+            .collect(),
+        indices: vec![0, 1, 2],
+    };
+    let tri_pm = PreparedMesh::new(tri.clone()).expect("prepared tri");
+    let skin = SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 3]).expect("skin3");
+    let lm = LightmapUvData::new([[0.0, 0.0]; 3]).expect("lm3");
+
+    // 1. Exact #297 over-cap reproduction: 1,025 prepared meshes + 1 used + unused streams.
+    let mut repro = Frame::default();
+    for i in 0..=MAX_CUSTOM_MESHES {
+        repro.prepared_meshes.insert(i.to_string(), tri_pm.clone());
+    }
+    repro.instances.push(Instance::new(
+        1,
+        "used",
+        Primitive::Custom("0".into()),
+        Vec3::ZERO,
+        Material::matte(1.0, 1.0, 1.0, 1.0),
+    ));
+    repro.skin_influences.insert("1".into(), skin.clone());
+    repro.lightmap_uvs.insert("2".into(), lm.clone());
+
+    let b_before = repro.custom_mesh_budget();
+    assert_eq!(b_before.registered_prepared, MAX_CUSTOM_MESHES + 1);
+    assert_eq!(b_before.referenced, 1);
+    assert_eq!(b_before.unused_total, MAX_CUSTOM_MESHES);
+    assert!(!b_before.is_within_limits());
+    let cap_err = repro.validate().unwrap_err();
+    assert!(cap_err.message.contains("1 referenced, 1024 unused"));
+    h.write_str(&serde_json::to_string(&b_before).expect("budget json"));
+
+    let trim = repro.retain_referenced_custom_meshes();
+    assert_eq!(
+        trim,
+        CustomMeshTrim {
+            custom_meshes: 0,
+            prepared_meshes: MAX_CUSTOM_MESHES,
+            skin_influences: 1,
+            lightmap_uvs: 1,
+        }
+    );
+    assert_eq!(
+        repro.retain_referenced_custom_meshes(),
+        CustomMeshTrim::default()
+    );
+    let repro_ir = repro.ir_hash().expect("trimmed repro ir_hash");
+    h.write_str(&serde_json::to_string(&trim).expect("trim json"));
+    h.write_str(&repro_ir);
+
+    // 2. Mixed raw + prepared + offscreen caster + retained streams + duplicate/missing telemetry.
+    let mut mixed = Frame::default();
+    mixed.custom_meshes.insert("raw_a".into(), tri.clone());
+    mixed.custom_meshes.insert("raw_drop".into(), tri.clone());
+    mixed.custom_meshes.insert("dup_drop".into(), tri.clone());
+    mixed
+        .prepared_meshes
+        .insert("dup_drop".into(), tri_pm.clone());
+    mixed
+        .prepared_meshes
+        .insert("prep_a".into(), tri_pm.clone());
+    mixed
+        .prepared_meshes
+        .insert("caster_b".into(), tri_pm.clone());
+    mixed.skin_influences.insert("raw_a".into(), skin.clone());
+    mixed.skin_influences.insert("raw_drop".into(), skin);
+    mixed.lightmap_uvs.insert("prep_a".into(), lm.clone());
+    mixed.lightmap_uvs.insert("orphan_lm".into(), lm);
+    mixed.instances.push(Instance::new(
+        10,
+        "a1",
+        Primitive::Custom("raw_a".into()),
+        Vec3::ZERO,
+        Material::default(),
+    ));
+    mixed.instances.push(Instance::new(
+        11,
+        "a2",
+        Primitive::Custom("raw_a".into()),
+        Vec3::X,
+        Material::default(),
+    ));
+    mixed.instances.push(Instance::new(
+        12,
+        "p1",
+        Primitive::Custom("prep_a".into()),
+        Vec3::Y,
+        Material::default(),
+    ));
+    mixed.instances.push(Instance::new(
+        13,
+        "offscreen_caster",
+        Primitive::Custom("caster_b".into()),
+        Vec3::new(0.0, 2.0, 150.0),
+        Material::default(),
+    ));
+
+    let mb: CustomMeshBudget = mixed.custom_mesh_budget();
+    assert_eq!(mb.duplicate_count, 1);
+    assert_eq!(mb.orphan_lightmap_uv_count, 1);
+    let mt = mixed.retain_referenced_custom_meshes();
+    assert_eq!(
+        mt,
+        CustomMeshTrim {
+            custom_meshes: 2,
+            prepared_meshes: 1,
+            skin_influences: 1,
+            lightmap_uvs: 1,
+        }
+    );
+    let mixed_ir = mixed.ir_hash().expect("trimmed mixed ir_hash");
+    assert!(mixed.custom_mesh_budget().is_within_limits());
+    h.write_str(&serde_json::to_string(&mb).expect("mixed budget json"));
+    h.write_str(&serde_json::to_string(&mt).expect("mixed trim json"));
+    h.write_str(&mixed_ir);
+
+    // 3. Dangling + duplicate referenced names stay rejected after trim.
+    let mut strict = Frame::default();
+    strict.custom_meshes.insert("ambig".into(), tri);
+    strict.prepared_meshes.insert("ambig".into(), tri_pm);
+    strict.instances.push(Instance::new(
+        1,
+        "ambig",
+        Primitive::Custom("ambig".into()),
+        Vec3::ZERO,
+        Material::default(),
+    ));
+    strict.instances.push(Instance::new(
+        2,
+        "ghost",
+        Primitive::Custom("ghost".into()),
+        Vec3::X,
+        Material::default(),
+    ));
+    assert!(strict.retain_referenced_custom_meshes().is_empty());
+    let sb = strict.custom_mesh_budget();
+    assert_eq!(sb.duplicate_count, 1);
+    assert_eq!(sb.missing_count, 1);
+    assert!(strict.validate().is_err());
+    h.write_str(&serde_json::to_string(&sb).expect("strict budget json"));
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -12114,7 +12277,11 @@ mod tests {
             report.cases.get("m8::nav_cylinder_tangent_repath_hash"),
             Some(&0x6416_766c_c748_ff5e)
         );
-        assert_eq!(report.aggregate_hash, 0xbcc8_b929_b25a_3523);
+        assert_eq!(
+            report.cases.get("m8::render_ir_custom_mesh_budget_hash"),
+            Some(&0xceb3_3aa0_293f_59e9)
+        );
+        assert_eq!(report.aggregate_hash, 0xf864_6ab3_c252_cb42);
     }
 
     #[test]

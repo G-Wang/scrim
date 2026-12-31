@@ -3637,4 +3637,882 @@ mod highlight_ir_tests {
             "bounded_textures must reject resident_byte_size overflow: {de_err}"
         );
     }
+
+    #[test]
+    fn issue_297_custom_mesh_budget_and_retain_referenced_trim_regressions() {
+        let make_tri = |dx: f32| MeshData {
+            vertices: [
+                Vec3::new(dx, 0.0, 0.0),
+                Vec3::new(dx + 1.0, 0.0, 0.0),
+                Vec3::new(dx, 1.0, 0.0),
+            ]
+            .into_iter()
+            .map(|p| crate::Vertex::new(p.to_array(), [0.0, 0.0, 1.0], [0.0, 0.0]))
+            .collect(),
+            indices: vec![0, 1, 2],
+        };
+        let tri_mesh = make_tri(0.0);
+        let tri_prepared = PreparedMesh::new(tri_mesh.clone()).unwrap();
+        let skin3 = SkinInfluenceData::new(vec![SkinInfluence::rigid(0); 3]).unwrap();
+        let lm3 = LightmapUvData::new([[0.0, 0.0]; 3]).unwrap();
+
+        // 1. Exact #297 over-cap reproduction: 1,025 prepared meshes + 1 used + unused skin/lightmap streams.
+        let mut repro = Frame::default();
+        for i in 0..=MAX_CUSTOM_MESHES {
+            repro
+                .prepared_meshes
+                .insert(i.to_string(), tri_prepared.clone());
+        }
+        repro.instances.push(Instance::new(
+            1,
+            "used",
+            Primitive::Custom("0".into()),
+            Vec3::ZERO,
+            Material::matte(1.0, 1.0, 1.0, 1.0),
+        ));
+        repro.skin_influences.insert("1".into(), skin3.clone());
+        repro.lightmap_uvs.insert("2".into(), lm3.clone());
+
+        let before_ptr = repro.prepared_meshes["0"].mesh() as *const MeshData;
+        let budget_before = repro.custom_mesh_budget();
+        assert_eq!(budget_before.registered_raw, 0);
+        assert_eq!(budget_before.registered_prepared, MAX_CUSTOM_MESHES + 1);
+        assert_eq!(budget_before.registered_total, MAX_CUSTOM_MESHES + 1);
+        assert_eq!(budget_before.max_registered, MAX_CUSTOM_MESHES);
+        assert_eq!(budget_before.referenced, 1);
+        assert_eq!(budget_before.unused_raw, 0);
+        assert_eq!(budget_before.unused_prepared, MAX_CUSTOM_MESHES);
+        assert_eq!(budget_before.unused_total, MAX_CUSTOM_MESHES);
+        assert_eq!(budget_before.missing_count, 0);
+        assert!(budget_before.missing_names.is_empty());
+        assert_eq!(budget_before.duplicate_count, 0);
+        assert!(budget_before.duplicate_names.is_empty());
+        assert_eq!(budget_before.skin_influence_count, 1);
+        assert_eq!(budget_before.unused_skin_influence_count, 1);
+        assert_eq!(budget_before.orphan_skin_influence_count, 0);
+        assert_eq!(budget_before.lightmap_uv_count, 1);
+        assert_eq!(budget_before.unused_lightmap_uv_count, 1);
+        assert_eq!(budget_before.orphan_lightmap_uv_count, 0);
+        assert_eq!(budget_before.remaining_registered(), 0);
+        assert_eq!(budget_before.over_registered(), 1);
+        assert!(!budget_before.is_within_limits());
+
+        let cap_err = repro.validate().unwrap_err();
+        assert_eq!(cap_err.code, "E-RENDER");
+        assert!(
+            cap_err.message.contains("1025 custom meshes")
+                && cap_err.message.contains("0 raw, 1025 prepared")
+                && cap_err.message.contains("1 referenced, 1024 unused")
+                && cap_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected cap error: {}",
+            cap_err.message
+        );
+
+        // Build manual-trim oracle to prove bit-exact ir_hash parity.
+        let mut manual = repro.clone();
+        manual.prepared_meshes.retain(|k, _| k == "0");
+        manual.skin_influences.clear();
+        manual.lightmap_uvs.clear();
+        let manual_hash = manual.ir_hash().unwrap();
+
+        let trim = repro.retain_referenced_custom_meshes();
+        assert_eq!(
+            trim,
+            CustomMeshTrim {
+                custom_meshes: 0,
+                prepared_meshes: MAX_CUSTOM_MESHES,
+                skin_influences: 1,
+                lightmap_uvs: 1,
+            }
+        );
+        assert_eq!(trim.meshes_removed(), MAX_CUSTOM_MESHES);
+        assert_eq!(trim.total_removed(), MAX_CUSTOM_MESHES + 2);
+        assert!(!trim.is_empty());
+        // Shared PreparedMesh Arc storage must be preserved in-place without cloning/reallocating.
+        assert!(std::ptr::eq(
+            before_ptr,
+            repro.prepared_meshes["0"].mesh() as *const MeshData
+        ));
+        repro.validate().expect("trimmed repro must validate");
+        assert_eq!(repro.ir_hash().unwrap(), manual_hash);
+
+        let budget_after = repro.custom_mesh_budget();
+        assert_eq!(budget_after.registered_prepared, 1);
+        assert_eq!(budget_after.referenced, 1);
+        assert_eq!(budget_after.unused_total, 0);
+        assert_eq!(budget_after.skin_influence_count, 0);
+        assert_eq!(budget_after.lightmap_uv_count, 0);
+        assert_eq!(budget_after.remaining_registered(), MAX_CUSTOM_MESHES - 1);
+        assert_eq!(budget_after.over_registered(), 0);
+        assert!(budget_after.is_within_limits());
+
+        // Second trim must be a strict no-op.
+        let second_trim = repro.retain_referenced_custom_meshes();
+        assert_eq!(second_trim, CustomMeshTrim::default());
+        assert!(second_trim.is_empty());
+        assert_eq!(second_trim.total_removed(), 0);
+        assert_eq!(repro.ir_hash().unwrap(), manual_hash);
+
+        // 2. Mixed raw + prepared registries, repeated references, offscreen shadow casters,
+        //    retained skin & lightmap streams on referenced meshes, and orphan stream cleanup.
+        let mut mixed = Frame::default();
+        mixed.custom_meshes.insert("raw_used".into(), make_tri(0.0));
+        mixed
+            .custom_meshes
+            .insert("raw_unused".into(), make_tri(1.0));
+        mixed
+            .prepared_meshes
+            .insert("prep_used".into(), tri_prepared.clone());
+        mixed
+            .prepared_meshes
+            .insert("prep_caster".into(), tri_prepared.clone());
+        mixed
+            .prepared_meshes
+            .insert("prep_unused".into(), tri_prepared.clone());
+        mixed
+            .skin_influences
+            .insert("raw_used".into(), skin3.clone());
+        mixed
+            .skin_influences
+            .insert("prep_unused".into(), skin3.clone());
+        mixed
+            .skin_influences
+            .insert("orphan_skin".into(), skin3.clone());
+        mixed.lightmap_uvs.insert("prep_used".into(), lm3.clone());
+        mixed.lightmap_uvs.insert("raw_unused".into(), lm3.clone());
+        mixed.lightmap_uvs.insert("orphan_lm".into(), lm3.clone());
+        // Repeated references to `raw_used`, a `prep_used` instance, plus an offscreen behind-camera
+        // shadow caster referencing `prep_caster` (must be retained!).
+        mixed.instances.push(Instance::new(
+            10,
+            "raw_a",
+            Primitive::Custom("raw_used".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        mixed.instances.push(Instance::new(
+            11,
+            "raw_b",
+            Primitive::Custom("raw_used".into()),
+            Vec3::X * 2.0,
+            Material::default(),
+        ));
+        mixed.instances.push(
+            Instance::new(
+                12,
+                "prep_no_shadow",
+                Primitive::Custom("prep_used".into()),
+                Vec3::Y,
+                Material::default(),
+            )
+            .with_cast_shadow(false),
+        );
+        mixed.instances.push(Instance::new(
+            13,
+            "offscreen_caster",
+            Primitive::Custom("prep_caster".into()),
+            Vec3::new(0.0, 2.0, 200.0), // behind default camera eye (0, 8, 14) looking at (0, 1, 0)
+            Material::default(),
+        ));
+        let mb_before = mixed.custom_mesh_budget();
+        assert_eq!(mb_before.registered_raw, 2);
+        assert_eq!(mb_before.registered_prepared, 3);
+        assert_eq!(mb_before.registered_total, 5);
+        assert_eq!(mb_before.referenced, 3);
+        assert_eq!(mb_before.unused_raw, 1);
+        assert_eq!(mb_before.unused_prepared, 1);
+        assert_eq!(mb_before.unused_total, 2);
+        assert_eq!(mb_before.skin_influence_count, 3);
+        assert_eq!(mb_before.unused_skin_influence_count, 2);
+        assert_eq!(mb_before.orphan_skin_influence_count, 1);
+        assert_eq!(mb_before.lightmap_uv_count, 3);
+        assert_eq!(mb_before.unused_lightmap_uv_count, 2);
+        assert_eq!(mb_before.orphan_lightmap_uv_count, 1);
+        assert!(!mb_before.is_within_limits());
+
+        let mut mixed_manual = mixed.clone();
+        mixed_manual.custom_meshes.retain(|k, _| k == "raw_used");
+        mixed_manual
+            .prepared_meshes
+            .retain(|k, _| k == "prep_used" || k == "prep_caster");
+        mixed_manual.skin_influences.retain(|k, _| k == "raw_used");
+        mixed_manual.lightmap_uvs.retain(|k, _| k == "prep_used");
+        let mixed_manual_hash = mixed_manual.ir_hash().unwrap();
+
+        let m_trim = mixed.retain_referenced_custom_meshes();
+        assert_eq!(
+            m_trim,
+            CustomMeshTrim {
+                custom_meshes: 1,
+                prepared_meshes: 1,
+                skin_influences: 2,
+                lightmap_uvs: 2,
+            }
+        );
+        assert!(mixed.custom_meshes.contains_key("raw_used"));
+        assert!(mixed.prepared_meshes.contains_key("prep_used"));
+        assert!(mixed.prepared_meshes.contains_key("prep_caster"));
+        assert!(mixed.skin_influences.contains_key("raw_used"));
+        assert!(mixed.lightmap_uvs.contains_key("prep_used"));
+        assert_eq!(mixed.skin_influences.len(), 1);
+        assert_eq!(mixed.lightmap_uvs.len(), 1);
+        mixed.validate().expect("trimmed mixed frame must validate");
+        assert_eq!(mixed.ir_hash().unwrap(), mixed_manual_hash);
+        assert!(mixed.custom_mesh_budget().is_within_limits());
+        assert!(mixed.retain_referenced_custom_meshes().is_empty());
+
+        // 3. Dangling referenced mesh (+ matching skin AND lightmap streams) stays rejected!
+        let mut dangling = Frame::default();
+        dangling
+            .prepared_meshes
+            .insert("unused_ok".into(), tri_prepared.clone());
+        dangling
+            .skin_influences
+            .insert("unused_ok".into(), skin3.clone());
+        dangling
+            .skin_influences
+            .insert("ghost".into(), skin3.clone());
+        dangling
+            .lightmap_uvs
+            .insert("unused_ok".into(), lm3.clone());
+        dangling.lightmap_uvs.insert("ghost".into(), lm3.clone());
+        dangling.instances.push(Instance::new(
+            1,
+            "missing_inst",
+            Primitive::Custom("ghost".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let db = dangling.custom_mesh_budget();
+        assert_eq!(db.referenced, 0);
+        assert_eq!(db.missing_count, 1);
+        assert_eq!(db.missing_names, vec!["ghost".to_string()]);
+        assert_eq!(db.unused_prepared, 1);
+        assert_eq!(db.unused_skin_influence_count, 1);
+        assert_eq!(db.orphan_skin_influence_count, 1);
+        assert_eq!(db.unused_lightmap_uv_count, 1);
+        assert_eq!(db.orphan_lightmap_uv_count, 1);
+        assert!(!db.is_within_limits());
+        let d_trim = dangling.retain_referenced_custom_meshes();
+        assert_eq!(
+            d_trim,
+            CustomMeshTrim {
+                custom_meshes: 0,
+                prepared_meshes: 1,
+                skin_influences: 1,
+                lightmap_uvs: 1,
+            }
+        );
+        // Referenced missing name & its orphan skin/lightmap streams must NOT be silently masked.
+        assert!(dangling.skin_influences.contains_key("ghost"));
+        assert!(dangling.lightmap_uvs.contains_key("ghost"));
+        assert_eq!(dangling.custom_mesh_budget().missing_count, 1);
+        assert_eq!(dangling.custom_mesh_budget().unused_lightmap_uv_count, 0);
+        assert_eq!(dangling.custom_mesh_budget().orphan_lightmap_uv_count, 1);
+        assert_eq!(dangling.validate().unwrap_err().code, "E-RENDER");
+
+        // 4. Ambiguous duplicate key: referenced duplicate stays rejected; unreferenced duplicate trims cleanly.
+        let mut dup = Frame::default();
+        dup.custom_meshes.insert("ambig".into(), make_tri(0.0));
+        dup.prepared_meshes
+            .insert("ambig".into(), tri_prepared.clone());
+        dup.custom_meshes.insert("unused_dup".into(), make_tri(1.0));
+        dup.prepared_meshes
+            .insert("unused_dup".into(), tri_prepared.clone());
+        dup.instances.push(Instance::new(
+            1,
+            "use_ambig",
+            Primitive::Custom("ambig".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let dup_b = dup.custom_mesh_budget();
+        assert_eq!(dup_b.registered_raw, 2);
+        assert_eq!(dup_b.registered_prepared, 2);
+        assert_eq!(dup_b.registered_total, 4);
+        assert_eq!(dup_b.referenced, 1);
+        assert_eq!(dup_b.unused_raw, 1);
+        assert_eq!(dup_b.unused_prepared, 1);
+        assert_eq!(dup_b.unused_total, 2);
+        assert_eq!(dup_b.duplicate_count, 2);
+        assert_eq!(
+            dup_b.duplicate_names,
+            vec!["ambig".to_string(), "unused_dup".to_string()]
+        );
+        assert!(!dup_b.is_within_limits());
+
+        let dup_trim = dup.retain_referenced_custom_meshes();
+        assert_eq!(
+            dup_trim,
+            CustomMeshTrim {
+                custom_meshes: 1,
+                prepared_meshes: 1,
+                skin_influences: 0,
+                lightmap_uvs: 0,
+            }
+        );
+        assert!(dup.custom_meshes.contains_key("ambig"));
+        assert!(dup.prepared_meshes.contains_key("ambig"));
+        assert_eq!(dup.custom_mesh_budget().duplicate_count, 1);
+        let dup_err = dup.validate().unwrap_err();
+        assert_eq!(dup_err.code, "E-RENDER");
+        assert!(dup_err.message.contains("duplicate custom mesh key"));
+
+        // 5. All 1,025 distinct names genuinely required -> trim is a no-op, validate still fails cleanly
+        //    without recommending retain_referenced_custom_meshes().
+        let mut all_req = Frame::default();
+        for i in 0..=MAX_CUSTOM_MESHES {
+            let name = format!("req_{i:04}");
+            all_req
+                .prepared_meshes
+                .insert(name.clone(), tri_prepared.clone());
+            all_req.instances.push(Instance::new(
+                i as u64 + 1,
+                name.clone(),
+                Primitive::Custom(name),
+                Vec3::X * i as f32,
+                Material::default(),
+            ));
+        }
+        let ar_b = all_req.custom_mesh_budget();
+        assert_eq!(ar_b.registered_total, MAX_CUSTOM_MESHES + 1);
+        assert_eq!(ar_b.referenced, MAX_CUSTOM_MESHES + 1);
+        assert_eq!(ar_b.unused_total, 0);
+        assert_eq!(ar_b.over_registered(), 1);
+        assert!(!ar_b.is_within_limits());
+        assert!(all_req.retain_referenced_custom_meshes().is_empty());
+        let ar_err = all_req.validate().unwrap_err();
+        assert_eq!(ar_err.code, "E-RENDER");
+        assert!(
+            ar_err.message.contains("1025 referenced, 0 unused")
+                && !ar_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "all-referenced cap error should not advise trim: {}",
+            ar_err.message
+        );
+
+        // 5b. Over-cap with unused > 0 AND referenced > MAX_CUSTOM_MESHES advises trim AND merge/stream.
+        let mut over_both = all_req.clone();
+        over_both
+            .prepared_meshes
+            .insert("extra_unused".into(), tri_prepared.clone());
+        let ob_err = over_both.validate().unwrap_err();
+        assert_eq!(ob_err.code, "E-RENDER");
+        assert!(
+            ob_err
+                .message
+                .contains("Frame::retain_referenced_custom_meshes()")
+                && ob_err.message.contains("AND merge static geometry")
+                && ob_err.message.contains("still 1025 referenced"),
+            "over-cap with both unused and >1024 referenced: {}",
+            ob_err.message
+        );
+
+        // 5c. Over-cap with 0 unused + >8 duplicate keys + >8 missing keys exercises both duplicate
+        //     and missing sample truncation (`+N more`) and duplicate-resolution guidance.
+        let mut over_dup_miss = Frame::default();
+        for i in 0..10 {
+            let d = format!("dup_{i:02}");
+            over_dup_miss.custom_meshes.insert(d.clone(), make_tri(0.0));
+            over_dup_miss
+                .prepared_meshes
+                .insert(d.clone(), tri_prepared.clone());
+            over_dup_miss.instances.push(Instance::new(
+                i as u64 + 1,
+                d.clone(),
+                Primitive::Custom(d),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        for i in 0..(MAX_CUSTOM_MESHES - 19) {
+            let n = format!("ok_{i:04}");
+            over_dup_miss
+                .prepared_meshes
+                .insert(n.clone(), tri_prepared.clone());
+            over_dup_miss.instances.push(Instance::new(
+                100 + i as u64,
+                n.clone(),
+                Primitive::Custom(n),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        for i in (0..10).rev() {
+            let m = format!("miss_{i:02}");
+            over_dup_miss.instances.push(Instance::new(
+                5000 + i as u64,
+                m.clone(),
+                Primitive::Custom(m),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        assert_eq!(over_dup_miss.custom_mesh_budget().registered_total, 1025);
+        assert_eq!(over_dup_miss.custom_mesh_budget().unused_total, 0);
+        let odm_err = over_dup_miss.validate().unwrap_err();
+        assert_eq!(odm_err.code, "E-RENDER");
+        assert!(
+            odm_err
+                .message
+                .contains("10 duplicate: [\"dup_00\", \"dup_01\", \"dup_02\", \"dup_03\", \"dup_04\", \"dup_05\", \"dup_06\", \"dup_07\", ... (+2 more)]")
+                && odm_err
+                    .message
+                    .contains("10 missing: [\"miss_00\", \"miss_01\", \"miss_02\", \"miss_03\", \"miss_04\", \"miss_05\", \"miss_06\", \"miss_07\", ... (+2 more)]")
+                && odm_err.message.contains("resolve duplicate custom_meshes/prepared_meshes keys and stay within MAX_CUSTOM_MESHES")
+                && !odm_err.message.contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected over-cap duplicate+missing error: {}",
+            odm_err.message
+        );
+
+        // 6. Reverse-inserted exact-16 boundary (non-truncated) & 20-item truncation + full sort check.
+        let mut exact16 = Frame::default();
+        for i in (0..MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES).rev() {
+            let m = format!("miss_{i:02}");
+            let d = format!("dup_{i:02}");
+            exact16.custom_meshes.insert(d.clone(), make_tri(0.0));
+            exact16.prepared_meshes.insert(d, tri_prepared.clone());
+            exact16.instances.push(Instance::new(
+                i as u64 + 1,
+                m.clone(),
+                Primitive::Custom(m),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        let expected_miss16: Vec<String> = (0..MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES)
+            .map(|i| format!("miss_{i:02}"))
+            .collect();
+        let expected_dup16: Vec<String> = (0..MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES)
+            .map(|i| format!("dup_{i:02}"))
+            .collect();
+        let eb = exact16.custom_mesh_budget();
+        assert_eq!(eb.missing_count, MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES);
+        assert_eq!(eb.missing_names, expected_miss16);
+        assert!(!eb.missing_truncated());
+        assert_eq!(eb.duplicate_count, MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES);
+        assert_eq!(eb.duplicate_names, expected_dup16);
+        assert!(!eb.duplicate_truncated());
+
+        let mut trunc = exact16;
+        for i in
+            (MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES..(MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES + 4)).rev()
+        {
+            let m = format!("miss_{i:02}");
+            let d = format!("dup_{i:02}");
+            trunc.custom_meshes.insert(d.clone(), make_tri(0.0));
+            trunc.prepared_meshes.insert(d, tri_prepared.clone());
+            trunc.instances.push(Instance::new(
+                i as u64 + 1,
+                m.clone(),
+                Primitive::Custom(m),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        let tb = trunc.custom_mesh_budget();
+        assert_eq!(tb.missing_count, MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES + 4);
+        assert_eq!(tb.missing_names, expected_miss16);
+        assert!(tb.missing_truncated());
+        assert_eq!(tb.duplicate_count, MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES + 4);
+        assert_eq!(tb.duplicate_names, expected_dup16);
+        assert!(tb.duplicate_truncated());
+
+        // Serde round-trip of CustomMeshBudget and CustomMeshTrim.
+        let tb_rt: CustomMeshBudget =
+            serde_json::from_str(&serde_json::to_string(&tb).unwrap()).unwrap();
+        assert_eq!(tb_rt, tb);
+        let trim_rt: CustomMeshTrim =
+            serde_json::from_str(&serde_json::to_string(&m_trim).unwrap()).unwrap();
+        assert_eq!(trim_rt, m_trim);
+
+        // Forged CustomMeshBudget checks across EVERY field in `is_within_limits()`.
+        let assert_forged_fails = |mutate: fn(&mut CustomMeshBudget)| {
+            let mut b = budget_after.clone();
+            mutate(&mut b);
+            assert!(!b.is_within_limits());
+        };
+        assert_forged_fails(|b| b.missing_names.push("x".into()));
+        assert_forged_fails(|b| b.missing_count = 1);
+        assert_forged_fails(|b| b.duplicate_names.push("d".into()));
+        assert_forged_fails(|b| b.duplicate_count = 1);
+        assert_forged_fails(|b| b.registered_total = MAX_CUSTOM_MESHES + 1);
+        assert_forged_fails(|b| b.registered_total = 0); // disagrees with raw + prepared == 1
+        assert_forged_fails(|b| {
+            b.registered_raw = MAX_CUSTOM_MESHES;
+            b.registered_prepared = 1;
+            b.registered_total = MAX_CUSTOM_MESHES + 1;
+        });
+        assert_forged_fails(|b| {
+            // Overflowing sum: usize::MAX + 1 must fail even when max_registered == usize::MAX!
+            b.registered_raw = usize::MAX;
+            b.registered_prepared = 1;
+            b.registered_total = usize::MAX;
+            b.max_registered = usize::MAX;
+        });
+        assert_forged_fails(|b| b.skin_influence_count = MAX_CUSTOM_MESHES + 1);
+        assert_forged_fails(|b| b.lightmap_uv_count = MAX_CUSTOM_MESHES + 1);
+        assert_forged_fails(|b| b.orphan_skin_influence_count = 1);
+        assert_forged_fails(|b| b.orphan_lightmap_uv_count = 1);
+
+        // Empty/whitespace custom mesh keys: unreferenced trims cleanly; referenced stays rejected.
+        let mut ws = Frame::default();
+        ws.custom_meshes.insert("".into(), make_tri(0.0));
+        ws.prepared_meshes
+            .insert("   ".into(), tri_prepared.clone());
+        assert_eq!(ws.custom_mesh_budget().unused_total, 2);
+        let ws_trim = ws.retain_referenced_custom_meshes();
+        assert_eq!(ws_trim.custom_meshes, 1);
+        assert_eq!(ws_trim.prepared_meshes, 1);
+        ws.validate().unwrap();
+
+        ws.prepared_meshes
+            .insert("   ".into(), tri_prepared.clone());
+        ws.instances.push(Instance::new(
+            1,
+            "blank_key",
+            Primitive::Custom("   ".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        assert!(ws.retain_referenced_custom_meshes().is_empty());
+        assert_eq!(ws.validate().unwrap_err().code, "E-RENDER");
+
+        // Empty frame and non-custom-only instances.
+        let mut empty = Frame::default();
+        assert!(empty.custom_mesh_budget().is_within_limits());
+        assert!(empty.retain_referenced_custom_meshes().is_empty());
+        empty
+            .prepared_meshes
+            .insert("p".into(), tri_prepared.clone());
+        empty.instances.push(Instance::new(
+            1,
+            "cube",
+            Primitive::cube(1.0, 1.0, 1.0),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+        let h_before = empty.ir_hash().unwrap();
+        let _ = empty.custom_mesh_budget();
+        assert_eq!(
+            empty.ir_hash().unwrap(),
+            h_before,
+            "custom_mesh_budget must never mutate frame or ir_hash"
+        );
+        let cleared = empty.retain_referenced_custom_meshes();
+        assert_eq!(cleared.prepared_meshes, 1);
+        assert_ne!(empty.ir_hash().unwrap(), h_before);
+
+        // 7. Stream cap (> MAX_CUSTOM_MESHES) breakdown on BOTH skin_influences AND lightmap_uvs
+        //    (distinct counts between maps, plus unused == 0 orphan-missing case and unused > 0 + remaining > 1024).
+        let mut skin_over = Frame::default();
+        for i in 0..=MAX_CUSTOM_MESHES {
+            skin_over
+                .skin_influences
+                .insert(format!("s{i}"), skin3.clone());
+        }
+        let s_err = skin_over.validate().unwrap_err();
+        assert_eq!(s_err.code, "E-RENDER");
+        assert!(
+            s_err.message.contains("1025 skin influence streams")
+                && s_err.message.contains("1025 unused")
+                && s_err.message.contains("1025 orphan")
+                && s_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected skin stream cap error: {}",
+            s_err.message
+        );
+        assert_eq!(
+            skin_over.retain_referenced_custom_meshes().skin_influences,
+            MAX_CUSTOM_MESHES + 1
+        );
+        skin_over.validate().unwrap();
+
+        // Distinct counts: 2 skin_influences vs 1025 lightmap_uvs so swapping fields fails!
+        let mut lm_over = Frame::default();
+        lm_over.skin_influences.insert("lm_0".into(), skin3.clone());
+        lm_over.skin_influences.insert("lm_1".into(), skin3.clone());
+        for i in 0..=MAX_CUSTOM_MESHES {
+            let name = format!("lm_{i}");
+            if i < 2 {
+                lm_over
+                    .prepared_meshes
+                    .insert(name.clone(), tri_prepared.clone());
+            }
+            lm_over.lightmap_uvs.insert(name, lm3.clone());
+        }
+        let lm_err = lm_over.validate().unwrap_err();
+        assert_eq!(lm_err.code, "E-RENDER");
+        assert!(
+            lm_err.message.contains("1025 lightmap UV streams")
+                && lm_err.message.contains("1025 unused")
+                && lm_err.message.contains("1023 orphan")
+                && lm_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected lightmap stream cap error: {}",
+            lm_err.message
+        );
+        let lm_trim = lm_over.retain_referenced_custom_meshes();
+        assert_eq!(lm_trim.prepared_meshes, 2);
+        assert_eq!(lm_trim.skin_influences, 2);
+        assert_eq!(lm_trim.lightmap_uvs, MAX_CUSTOM_MESHES + 1);
+        lm_over.validate().unwrap();
+
+        // Stream cap with 1024 valid referenced meshes + 10 unrelated missing instances (`aaa_00..aaa_09`)
+        // + 1 actual orphan stream (`zzz_orphan`): must pinpoint `"zzz_orphan"` (never hiding it behind
+        // unrelated missing mesh names), must not suggest registering a 1025th mesh, and must not advise trim.
+        let mut base_1024 = Frame::default();
+        for i in 0..MAX_CUSTOM_MESHES {
+            let name = format!("m_{i:04}");
+            base_1024
+                .prepared_meshes
+                .insert(name.clone(), tri_prepared.clone());
+            base_1024.instances.push(Instance::new(
+                i as u64 + 1,
+                name.clone(),
+                Primitive::Custom(name),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        // Exact-1024 valid cap boundary check (meshes + skin_influences + lightmap_uvs == 1024).
+        {
+            let mut exact_1024 = base_1024.clone();
+            for i in 0..MAX_CUSTOM_MESHES {
+                let name = format!("m_{i:04}");
+                exact_1024
+                    .skin_influences
+                    .insert(name.clone(), skin3.clone());
+                exact_1024.lightmap_uvs.insert(name, lm3.clone());
+            }
+            let b1024 = exact_1024.custom_mesh_budget();
+            assert_eq!(b1024.registered_total, MAX_CUSTOM_MESHES);
+            assert_eq!(b1024.skin_influence_count, MAX_CUSTOM_MESHES);
+            assert_eq!(b1024.lightmap_uv_count, MAX_CUSTOM_MESHES);
+            assert_eq!(b1024.remaining_registered(), 0);
+            assert_eq!(b1024.over_registered(), 0);
+            assert!(b1024.is_within_limits());
+            exact_1024
+                .validate()
+                .expect("exact MAX_CUSTOM_MESHES frame with matching streams must validate");
+        }
+        for i in 0..10 {
+            let miss = format!("aaa_{i:02}");
+            base_1024.instances.push(Instance::new(
+                90_000 + i as u64,
+                miss.clone(),
+                Primitive::Custom(miss),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        base_1024.instances.push(Instance::new(
+            99_999,
+            "ghost_ref",
+            Primitive::Custom("zzz_orphan".into()),
+            Vec3::ZERO,
+            Material::default(),
+        ));
+
+        let mut skin_zero_unused = base_1024.clone();
+        for i in 0..MAX_CUSTOM_MESHES {
+            skin_zero_unused
+                .skin_influences
+                .insert(format!("m_{i:04}"), skin3.clone());
+        }
+        skin_zero_unused
+            .skin_influences
+            .insert("zzz_orphan".into(), skin3.clone());
+        let sz_err = skin_zero_unused.validate().unwrap_err();
+        assert_eq!(sz_err.code, "E-RENDER");
+        assert!(
+            sz_err.message.contains("1025 skin influence streams")
+                && sz_err
+                    .message
+                    .contains("0 unused, 1 orphan: [\"zzz_orphan\"]")
+                && !sz_err.message.contains("aaa_00")
+                && sz_err.message.contains("remove orphan stream entries")
+                && !sz_err.message.contains("register matching custom meshes")
+                && !sz_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected zero-unused skin cap error: {}",
+            sz_err.message
+        );
+        // Adding 1 unused stream on top (`1026` total, `1` unused -> `1025` would remain after trim)
+        // must advise BOTH trim AND removing remaining orphan streams (never registering a 1025th mesh).
+        skin_zero_unused
+            .skin_influences
+            .insert("unused_extra".into(), skin3.clone());
+        let sz_both = skin_zero_unused.validate().unwrap_err();
+        assert!(
+            sz_both
+                .message
+                .contains("Frame::retain_referenced_custom_meshes()")
+                && sz_both.message.contains("1025 would remain")
+                && sz_both
+                    .message
+                    .contains("remove remaining orphan stream entries")
+                && !sz_both.message.contains("register matching custom meshes"),
+            "unexpected mixed skin cap error: {}",
+            sz_both.message
+        );
+
+        let mut lm_zero_unused = base_1024;
+        for i in 0..MAX_CUSTOM_MESHES {
+            lm_zero_unused
+                .lightmap_uvs
+                .insert(format!("m_{i:04}"), lm3.clone());
+        }
+        lm_zero_unused
+            .lightmap_uvs
+            .insert("zzz_orphan".into(), lm3.clone());
+        let lz_err = lm_zero_unused.validate().unwrap_err();
+        assert_eq!(lz_err.code, "E-RENDER");
+        assert!(
+            lz_err.message.contains("1025 lightmap UV streams")
+                && lz_err
+                    .message
+                    .contains("0 unused, 1 orphan: [\"zzz_orphan\"]")
+                && !lz_err.message.contains("aaa_00")
+                && lz_err.message.contains("remove orphan stream entries")
+                && !lz_err.message.contains("register matching custom meshes")
+                && !lz_err
+                    .message
+                    .contains("Frame::retain_referenced_custom_meshes()"),
+            "unexpected zero-unused lightmap cap error: {}",
+            lz_err.message
+        );
+
+        // 8. Over-cap duplicate + unused + >1024-referenced remediation matrix (inclusion-exclusion).
+        // 8a: 1000 referenced + 25 referenced duplicates + 1 unused = 1026 total (`1025` remains after trim!).
+        let mut dup_under_cap_with_unused = Frame::default();
+        for i in 0..1000 {
+            let name = format!("r_{i:04}");
+            dup_under_cap_with_unused
+                .prepared_meshes
+                .insert(name.clone(), tri_prepared.clone());
+            if i < 25 {
+                dup_under_cap_with_unused
+                    .custom_meshes
+                    .insert(name.clone(), make_tri(0.0));
+            }
+            dup_under_cap_with_unused.instances.push(Instance::new(
+                i as u64 + 1,
+                name.clone(),
+                Primitive::Custom(name),
+                Vec3::ZERO,
+                Material::default(),
+            ));
+        }
+        dup_under_cap_with_unused
+            .prepared_meshes
+            .insert("extra_unused".into(), tri_prepared.clone());
+        let d8a = dup_under_cap_with_unused.validate().unwrap_err();
+        assert!(
+            d8a.message
+                .contains("Frame::retain_referenced_custom_meshes()")
+                && d8a.message.contains(
+                    "AND resolve 25 referenced duplicate custom_meshes/prepared_meshes keys"
+                )
+                && d8a.message.contains("1025 would remain > 1024"),
+            "unexpected 8a error: {}",
+            d8a.message
+        );
+
+        // 8b: 1025 referenced + 1 referenced duplicate + 1 unused = 1027 total -> advises trim + duplicates + merge.
+        let mut dup_over_ref_unused = all_req.clone();
+        dup_over_ref_unused
+            .custom_meshes
+            .insert("req_0000".into(), make_tri(0.0));
+        dup_over_ref_unused
+            .prepared_meshes
+            .insert("extra_unused".into(), tri_prepared.clone());
+        let d8b = dup_over_ref_unused.validate().unwrap_err();
+        assert!(
+            d8b.message
+                .contains("Frame::retain_referenced_custom_meshes()")
+                && d8b.message.contains(
+                    "AND resolve 1 referenced duplicate custom_meshes/prepared_meshes keys"
+                )
+                && d8b.message.contains("AND merge static geometry")
+                && d8b
+                    .message
+                    .contains("still 1025 referenced > 1024, 1026 would remain"),
+            "unexpected 8b error: {}",
+            d8b.message
+        );
+
+        // 8c: 1025 referenced + 1 referenced duplicate + 0 unused = 1026 total -> advises duplicates + merge (no trim).
+        let mut dup_over_ref_zero = all_req;
+        dup_over_ref_zero
+            .custom_meshes
+            .insert("req_0000".into(), make_tri(0.0));
+        let d8c = dup_over_ref_zero.validate().unwrap_err();
+        assert!(
+            !d8c.message
+                .contains("Frame::retain_referenced_custom_meshes()")
+                && d8c.message.contains(
+                    "resolve duplicate custom_meshes/prepared_meshes keys AND merge static geometry"
+                )
+                && d8c.message.contains("still 1025 referenced > 1024"),
+            "unexpected 8c error: {}",
+            d8c.message
+        );
+
+        // 9. Distinct-weight CustomMeshTrim helper assertions + format_name_sample boundaries.
+        let t_distinct = CustomMeshTrim {
+            custom_meshes: 1,
+            prepared_meshes: 2,
+            skin_influences: 4,
+            lightmap_uvs: 8,
+        };
+        assert_eq!(t_distinct.meshes_removed(), 3);
+        assert_eq!(t_distinct.total_removed(), 15);
+        assert!(!t_distinct.is_empty());
+        assert!(
+            !CustomMeshTrim {
+                custom_meshes: 1,
+                ..CustomMeshTrim::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !CustomMeshTrim {
+                prepared_meshes: 1,
+                ..CustomMeshTrim::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !CustomMeshTrim {
+                skin_influences: 1,
+                ..CustomMeshTrim::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !CustomMeshTrim {
+                lightmap_uvs: 1,
+                ..CustomMeshTrim::default()
+            }
+            .is_empty()
+        );
+
+        assert_eq!(
+            super::super::frame::format_name_sample(&[], 5),
+            "[... (+5 more)]"
+        );
+        let eight: Vec<String> = (0..8).map(|i| format!("n{i}")).collect();
+        let exact_eight = super::super::frame::format_name_sample(&eight, 8);
+        assert_eq!(
+            exact_eight,
+            "[\"n0\", \"n1\", \"n2\", \"n3\", \"n4\", \"n5\", \"n6\", \"n7\"]"
+        );
+    }
 }

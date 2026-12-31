@@ -208,6 +208,156 @@ pub struct ProjectedInstance {
     pub coverage_pct: f32,
 }
 
+/// Maximum number of sorted sample names returned in [`CustomMeshBudget::missing_names`]
+/// and [`CustomMeshBudget::duplicate_names`].
+pub const MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES: usize = 16;
+
+/// Read-only CPU budget summary of registered vs. referenced custom meshes and parallel
+/// vertex streams (`skin_influences`, `lightmap_uvs`) on a [`Frame`].
+///
+/// Computed on demand by [`Frame::custom_mesh_budget`] (safe even on unvalidated, duplicate-key,
+/// missing-key, or over-cap frames) without mutating the frame or affecting [`Frame::ir_hash`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMeshBudget {
+    /// Entries currently registered in [`Frame::custom_meshes`].
+    pub registered_raw: usize,
+    /// Entries currently registered in [`Frame::prepared_meshes`].
+    pub registered_prepared: usize,
+    /// Combined registered custom mesh entries (`registered_raw + registered_prepared`).
+    pub registered_total: usize,
+    /// Maximum combined registered custom mesh entries allowed ([`MAX_CUSTOM_MESHES`]).
+    pub max_registered: usize,
+    /// Distinct registered custom mesh names referenced by at least one [`Instance`]
+    /// (`Primitive::Custom(name)`).
+    pub referenced: usize,
+    /// Entries in [`Frame::custom_meshes`] not referenced by any [`Instance`].
+    pub unused_raw: usize,
+    /// Entries in [`Frame::prepared_meshes`] not referenced by any [`Instance`].
+    pub unused_prepared: usize,
+    /// Total unused custom mesh map entries (`unused_raw + unused_prepared`).
+    pub unused_total: usize,
+    /// Total distinct custom mesh names referenced by [`Frame::instances`] that are absent
+    /// from both [`Frame::custom_meshes`] and [`Frame::prepared_meshes`].
+    pub missing_count: usize,
+    /// Sorted ascending sample of missing referenced custom mesh names
+    /// (capped at [`MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES`]).
+    pub missing_names: Vec<String>,
+    /// Total distinct custom mesh names registered in BOTH [`Frame::custom_meshes`] and
+    /// [`Frame::prepared_meshes`].
+    pub duplicate_count: usize,
+    /// Sorted ascending sample of duplicate custom mesh names
+    /// (capped at [`MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES`]).
+    pub duplicate_names: Vec<String>,
+    /// Total entries currently registered in [`Frame::skin_influences`].
+    pub skin_influence_count: usize,
+    /// Entries in [`Frame::skin_influences`] whose mesh name is not referenced by any [`Instance`].
+    pub unused_skin_influence_count: usize,
+    /// Entries in [`Frame::skin_influences`] with no matching [`Frame::custom_meshes`] or
+    /// [`Frame::prepared_meshes`] entry.
+    pub orphan_skin_influence_count: usize,
+    /// Total entries currently registered in [`Frame::lightmap_uvs`].
+    pub lightmap_uv_count: usize,
+    /// Entries in [`Frame::lightmap_uvs`] whose mesh name is not referenced by any [`Instance`].
+    pub unused_lightmap_uv_count: usize,
+    /// Entries in [`Frame::lightmap_uvs`] with no matching [`Frame::custom_meshes`] or
+    /// [`Frame::prepared_meshes`] entry.
+    pub orphan_lightmap_uv_count: usize,
+}
+
+impl CustomMeshBudget {
+    /// Remaining combined custom mesh registration slots (`max_registered.saturating_sub(registered_total)`).
+    #[inline]
+    #[must_use]
+    pub fn remaining_registered(&self) -> usize {
+        self.max_registered.saturating_sub(self.registered_total)
+    }
+
+    /// Combined registered custom mesh entries over `max_registered` (`0` if within limit).
+    #[inline]
+    #[must_use]
+    pub fn over_registered(&self) -> usize {
+        self.registered_total.saturating_sub(self.max_registered)
+    }
+
+    /// `true` when `missing_count > missing_names.len()`.
+    #[inline]
+    #[must_use]
+    pub fn missing_truncated(&self) -> bool {
+        self.missing_count > self.missing_names.len()
+    }
+
+    /// `true` when `duplicate_count > duplicate_names.len()`.
+    #[inline]
+    #[must_use]
+    pub fn duplicate_truncated(&self) -> bool {
+        self.duplicate_count > self.duplicate_names.len()
+    }
+
+    /// `true` when combined mesh count, parallel stream counts, duplicate keys, missing
+    /// referenced names, and orphan stream checks are all within valid [`Frame::validate`]
+    /// custom-mesh registry bounds.
+    ///
+    /// Note: per-mesh vertex/index validity, non-empty key names, vertex-count matching, and
+    /// stream byte caps are still checked by [`Frame::validate`].
+    #[inline]
+    #[must_use]
+    pub fn is_within_limits(&self) -> bool {
+        self.registered_raw
+            .checked_add(self.registered_prepared)
+            .is_some_and(|sum| sum == self.registered_total && sum <= self.max_registered)
+            && self.skin_influence_count <= self.max_registered
+            && self.lightmap_uv_count <= self.max_registered
+            && self.missing_count == 0
+            && self.missing_names.is_empty()
+            && self.duplicate_count == 0
+            && self.duplicate_names.is_empty()
+            && self.orphan_skin_influence_count == 0
+            && self.orphan_lightmap_uv_count == 0
+    }
+}
+
+/// Counts of unused entries removed by [`Frame::retain_referenced_custom_meshes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMeshTrim {
+    /// Entries removed from [`Frame::custom_meshes`].
+    pub custom_meshes: usize,
+    /// Entries removed from [`Frame::prepared_meshes`].
+    pub prepared_meshes: usize,
+    /// Entries removed from [`Frame::skin_influences`].
+    pub skin_influences: usize,
+    /// Entries removed from [`Frame::lightmap_uvs`].
+    pub lightmap_uvs: usize,
+}
+
+impl CustomMeshTrim {
+    /// Total geometry entries removed (`custom_meshes + prepared_meshes`).
+    #[inline]
+    #[must_use]
+    pub const fn meshes_removed(&self) -> usize {
+        self.custom_meshes.saturating_add(self.prepared_meshes)
+    }
+
+    /// Total entries removed across geometry maps and parallel vertex streams.
+    #[inline]
+    #[must_use]
+    pub const fn total_removed(&self) -> usize {
+        self.custom_meshes
+            .saturating_add(self.prepared_meshes)
+            .saturating_add(self.skin_influences)
+            .saturating_add(self.lightmap_uvs)
+    }
+
+    /// Returns `true` when no entries were removed from any map.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.custom_meshes == 0
+            && self.prepared_meshes == 0
+            && self.skin_influences == 0
+            && self.lightmap_uvs == 0
+    }
+}
+
 pub(super) type CustomBounds<'a> = BTreeMap<(&'a str, Option<u64>), Aabb>;
 type CustomMeshHashes<'a> = BTreeMap<&'a str, std::sync::OnceLock<[u64; 2]>>;
 type OwnedCustomBounds = BTreeMap<String, BTreeMap<Option<u64>, Aabb>>;
@@ -786,6 +936,155 @@ impl Frame {
         before - self.surface_shaders.len()
     }
 
+    /// Computes a read-only CPU summary of registered vs. referenced custom meshes
+    /// ([`Frame::custom_meshes`], [`Frame::prepared_meshes`]) and parallel mesh-keyed vertex
+    /// streams ([`Frame::skin_influences`], [`Frame::lightmap_uvs`]).
+    ///
+    /// Safe to call before [`Frame::validate`] — including on over-cap, duplicate-key,
+    /// missing-key, or orphan-stream frames — without mutating the frame or affecting
+    /// [`Frame::ir_hash`]. Every `Instance` in [`Frame::instances`] (including offscreen shadow
+    /// casters and secondary views) contributes its `Primitive::Custom(name)` reference.
+    #[must_use]
+    pub fn custom_mesh_budget(&self) -> CustomMeshBudget {
+        let mut referenced_registered: BTreeSet<&str> = BTreeSet::new();
+        let mut missing: BTreeSet<&str> = BTreeSet::new();
+        for inst in &self.instances {
+            if let Primitive::Custom(name) = &inst.mesh {
+                if self.has_custom_mesh(name) {
+                    referenced_registered.insert(name.as_str());
+                } else {
+                    missing.insert(name.as_str());
+                }
+            }
+        }
+
+        let mut unused_raw = 0usize;
+        let mut duplicate_count = 0usize;
+        let mut duplicate_names = Vec::new();
+        for name in self.custom_meshes.keys() {
+            if !referenced_registered.contains(name.as_str()) {
+                unused_raw += 1;
+            }
+            if self.prepared_meshes.contains_key(name) {
+                duplicate_count += 1;
+                if duplicate_names.len() < MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES {
+                    duplicate_names.push(name.clone());
+                }
+            }
+        }
+        let unused_prepared = self
+            .prepared_meshes
+            .keys()
+            .filter(|name| !referenced_registered.contains(name.as_str()))
+            .count();
+
+        let mut unused_skin_influence_count = 0usize;
+        let mut orphan_skin_influence_count = 0usize;
+        for name in self.skin_influences.keys() {
+            let k = name.as_str();
+            if !referenced_registered.contains(k) && !missing.contains(k) {
+                unused_skin_influence_count += 1;
+            }
+            if !self.has_custom_mesh(k) {
+                orphan_skin_influence_count += 1;
+            }
+        }
+
+        let mut unused_lightmap_uv_count = 0usize;
+        let mut orphan_lightmap_uv_count = 0usize;
+        for name in self.lightmap_uvs.keys() {
+            let k = name.as_str();
+            if !referenced_registered.contains(k) && !missing.contains(k) {
+                unused_lightmap_uv_count += 1;
+            }
+            if !self.has_custom_mesh(k) {
+                orphan_lightmap_uv_count += 1;
+            }
+        }
+
+        let missing_count = missing.len();
+        let missing_names = missing
+            .into_iter()
+            .take(MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES)
+            .map(str::to_owned)
+            .collect();
+
+        let registered_raw = self.custom_meshes.len();
+        let registered_prepared = self.prepared_meshes.len();
+        CustomMeshBudget {
+            registered_raw,
+            registered_prepared,
+            registered_total: registered_raw.saturating_add(registered_prepared),
+            max_registered: MAX_CUSTOM_MESHES,
+            referenced: referenced_registered.len(),
+            unused_raw,
+            unused_prepared,
+            unused_total: unused_raw.saturating_add(unused_prepared),
+            missing_count,
+            missing_names,
+            duplicate_count,
+            duplicate_names,
+            skin_influence_count: self.skin_influences.len(),
+            unused_skin_influence_count,
+            orphan_skin_influence_count,
+            lightmap_uv_count: self.lightmap_uvs.len(),
+            unused_lightmap_uv_count,
+            orphan_lightmap_uv_count,
+        }
+    }
+
+    /// Explicitly removes entries from [`Frame::custom_meshes`], [`Frame::prepared_meshes`],
+    /// [`Frame::skin_influences`], and [`Frame::lightmap_uvs`] whose mesh name is not referenced
+    /// by any [`Instance`] (`Primitive::Custom(name)`) in [`Frame::instances`], returning exact
+    /// per-map removal counts.
+    ///
+    /// # Explicit Opt-In Contract
+    ///
+    /// - Neither [`Frame::validate`], [`PreparedFrame::prepare`], [`Frame::ir_hash`], nor
+    ///   rendering ever trims custom meshes or parallel vertex streams silently.
+    /// - Retains every `Primitive::Custom(name)` across all [`Frame::instances`] (including
+    ///   offscreen shadow casters and instances visible only in secondary/reflection views) and
+    ///   preserves kept [`PreparedMesh`] `Arc` storage in-place without cloning or rehashing.
+    /// - Missing referenced names and ambiguous duplicate referenced names (registered in both
+    ///   `custom_meshes` and `prepared_meshes`) are never masked silently; [`Frame::validate`]
+    ///   continues to reject them explicitly.
+    /// - Because [`Frame::ir_hash`] hashes registered custom meshes and streams, trimming one or
+    ///   more entries intentionally changes [`Frame::ir_hash`] so the trimmed frame matches manual
+    ///   pruning bit-for-bit. A second call on an already-trimmed frame is a no-op
+    ///   (`CustomMeshTrim::default()`).
+    /// - Callers reusing a persistent geometry catalog across ticks or room transitions should
+    ///   re-insert required [`PreparedMesh`] handles (`PreparedMesh::clone` is an `Arc` refcount
+    ///   bump) from their catalog on subsequent extractions.
+    pub fn retain_referenced_custom_meshes(&mut self) -> CustomMeshTrim {
+        let Self {
+            custom_meshes,
+            prepared_meshes,
+            skin_influences,
+            lightmap_uvs,
+            instances,
+            ..
+        } = self;
+        if custom_meshes.is_empty()
+            && prepared_meshes.is_empty()
+            && skin_influences.is_empty()
+            && lightmap_uvs.is_empty()
+        {
+            return CustomMeshTrim::default();
+        }
+        let mut referenced: BTreeSet<&str> = BTreeSet::new();
+        for inst in instances.iter() {
+            if let Primitive::Custom(name) = &inst.mesh {
+                referenced.insert(name.as_str());
+            }
+        }
+        CustomMeshTrim {
+            custom_meshes: retain_by_mesh_names(custom_meshes, &referenced),
+            prepared_meshes: retain_by_mesh_names(prepared_meshes, &referenced),
+            skin_influences: retain_by_mesh_names(skin_influences, &referenced),
+            lightmap_uvs: retain_by_mesh_names(lightmap_uvs, &referenced),
+        }
+    }
+
     fn summarize_surface_shader_budget(&self) -> SurfaceShaderBudgetSummary {
         let mut referenced = BTreeSet::new();
         let mut missing = BTreeSet::new();
@@ -901,8 +1200,9 @@ impl Frame {
             .len()
             .saturating_add(self.prepared_meshes.len());
         if total_custom_meshes > MAX_CUSTOM_MESHES {
-            return Err(render_err(format!(
-                "frame has {total_custom_meshes} custom meshes (maximum is {MAX_CUSTOM_MESHES})"
+            let budget = self.custom_mesh_budget();
+            return Err(render_err(format_registered_custom_mesh_count_error(
+                &budget,
             )));
         }
         let mut custom_mesh_hashes = CustomMeshHashes::new();
@@ -945,9 +1245,14 @@ impl Frame {
             }
         }
         if self.skin_influences.len() > MAX_CUSTOM_MESHES {
-            return Err(render_err(format!(
-                "frame has {} skin influence streams (maximum is {MAX_CUSTOM_MESHES})",
-                self.skin_influences.len()
+            let budget = self.custom_mesh_budget();
+            let orphan_sample = collect_orphan_stream_sample(&self.skin_influences, self);
+            return Err(render_err(format_registered_stream_count_error(
+                "skin influence streams",
+                budget.skin_influence_count,
+                budget.unused_skin_influence_count,
+                budget.orphan_skin_influence_count,
+                &orphan_sample,
             )));
         }
         let mut remaining_skin_bytes = MAX_FRAME_SKIN_INFLUENCE_BYTES;
@@ -975,9 +1280,14 @@ impl Frame {
                 })?;
         }
         if self.lightmap_uvs.len() > MAX_CUSTOM_MESHES {
-            return Err(render_err(format!(
-                "frame has {} lightmap UV streams (maximum is {MAX_CUSTOM_MESHES})",
-                self.lightmap_uvs.len()
+            let budget = self.custom_mesh_budget();
+            let orphan_sample = collect_orphan_stream_sample(&self.lightmap_uvs, self);
+            return Err(render_err(format_registered_stream_count_error(
+                "lightmap UV streams",
+                budget.lightmap_uv_count,
+                budget.unused_lightmap_uv_count,
+                budget.orphan_lightmap_uv_count,
+                &orphan_sample,
             )));
         }
         let mut remaining_lightmap_bytes = MAX_FRAME_LIGHTMAP_UV_BYTES;
@@ -1711,5 +2021,163 @@ fn format_frame_texture_budget_error(budget: &TextureBudget) -> String {
         budget.registered_count, budget.registered_bytes
     );
     append_texture_budget_samples(&mut msg, budget);
+    msg
+}
+
+fn retain_by_mesh_names<V>(map: &mut BTreeMap<String, V>, referenced: &BTreeSet<&str>) -> usize {
+    let before = map.len();
+    if before == 0 {
+        return 0;
+    }
+    if referenced.is_empty() {
+        map.clear();
+        return before;
+    }
+    map.retain(|name, _| referenced.contains(name.as_str()));
+    before - map.len()
+}
+
+fn collect_orphan_stream_sample<V>(map: &BTreeMap<String, V>, frame: &Frame) -> Vec<String> {
+    let mut sample = Vec::with_capacity(MAX_BUDGET_KEY_SAMPLE);
+    for name in map.keys() {
+        if !frame.has_custom_mesh(name) {
+            sample.push(name.clone());
+            if sample.len() == MAX_BUDGET_KEY_SAMPLE {
+                break;
+            }
+        }
+    }
+    sample
+}
+
+pub(super) fn format_name_sample(sample: &[String], total: usize) -> String {
+    use std::fmt::Write as _;
+    let shown = sample.len().min(MAX_BUDGET_KEY_SAMPLE);
+    let mut out = String::from("[");
+    for (idx, name) in sample.iter().take(shown).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{name:?}");
+    }
+    if total > shown {
+        if shown > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "... (+{} more)", total - shown);
+    }
+    out.push(']');
+    out
+}
+
+fn format_registered_custom_mesh_count_error(budget: &CustomMeshBudget) -> String {
+    use std::fmt::Write as _;
+    let max_reg = budget.max_registered;
+    let mut msg = format!(
+        "frame has {} custom meshes (maximum is {max_reg}; {} raw, {} prepared, {} referenced, {} unused",
+        budget.registered_total,
+        budget.registered_raw,
+        budget.registered_prepared,
+        budget.referenced,
+        budget.unused_total
+    );
+    if budget.duplicate_count > 0 {
+        let _ = write!(
+            msg,
+            ", {} duplicate: {}",
+            budget.duplicate_count,
+            format_name_sample(&budget.duplicate_names, budget.duplicate_count)
+        );
+    }
+    if budget.missing_count > 0 {
+        let _ = write!(
+            msg,
+            ", {} missing: {}",
+            budget.missing_count,
+            format_name_sample(&budget.missing_names, budget.missing_count)
+        );
+    }
+    msg.push(')');
+    let remaining_after_trim = budget.registered_total.saturating_sub(budget.unused_total);
+    // By inclusion-exclusion over `custom_meshes` and `prepared_meshes`, `remaining_after_trim - referenced`
+    // is the exact count of referenced duplicate keys that trimming will keep.
+    let remaining_duplicates = remaining_after_trim.saturating_sub(budget.referenced);
+    if budget.unused_total > 0 && remaining_after_trim > max_reg {
+        msg.push_str(
+            "; call Frame::retain_referenced_custom_meshes() (opt-in; trims unused raw/prepared meshes, skin_influences, and lightmap_uvs, and changes ir_hash)",
+        );
+        if budget.referenced > max_reg && remaining_duplicates > 0 {
+            let _ = write!(
+                msg,
+                " AND resolve {remaining_duplicates} referenced duplicate custom_meshes/prepared_meshes keys AND merge static geometry or stream meshes (still {} referenced > {max_reg}, {remaining_after_trim} would remain)",
+                budget.referenced
+            );
+        } else if budget.referenced > max_reg {
+            let _ = write!(
+                msg,
+                " AND merge static geometry or stream meshes (still {} referenced > {max_reg})",
+                budget.referenced
+            );
+        } else {
+            let _ = write!(
+                msg,
+                " AND resolve {remaining_duplicates} referenced duplicate custom_meshes/prepared_meshes keys ({remaining_after_trim} would remain > {max_reg})"
+            );
+        }
+    } else if budget.unused_total > 0 {
+        msg.push_str(
+            "; call Frame::retain_referenced_custom_meshes() (opt-in; trims unused raw/prepared meshes, skin_influences, and lightmap_uvs, and changes ir_hash) or remove unused entries before validation",
+        );
+    } else if budget.duplicate_count > 0 && budget.referenced > max_reg {
+        let _ = write!(
+            msg,
+            "; resolve duplicate custom_meshes/prepared_meshes keys AND merge static geometry or stream meshes (still {} referenced > {max_reg})",
+            budget.referenced
+        );
+    } else if budget.duplicate_count > 0 {
+        msg.push_str(
+            "; resolve duplicate custom_meshes/prepared_meshes keys and stay within MAX_CUSTOM_MESHES",
+        );
+    } else {
+        msg.push_str(
+            "; all registered custom meshes are referenced by instances — merge static geometry or stream meshes within MAX_CUSTOM_MESHES",
+        );
+    }
+    msg
+}
+
+fn format_registered_stream_count_error(
+    kind: &str,
+    registered: usize,
+    unused: usize,
+    orphan: usize,
+    orphan_sample: &[String],
+) -> String {
+    use std::fmt::Write as _;
+    let mut msg =
+        format!("frame has {registered} {kind} (maximum is {MAX_CUSTOM_MESHES}; {unused} unused");
+    if orphan > 0 {
+        let _ = write!(
+            msg,
+            ", {orphan} orphan: {}",
+            format_name_sample(orphan_sample, orphan)
+        );
+    }
+    msg.push(')');
+    let remaining_after_trim = registered.saturating_sub(unused);
+    if unused > 0 && remaining_after_trim > MAX_CUSTOM_MESHES {
+        let _ = write!(
+            msg,
+            "; call Frame::retain_referenced_custom_meshes() (opt-in; trims unused meshes and parallel vertex streams, and changes ir_hash) AND remove remaining orphan stream entries or merge/replace custom meshes within MAX_CUSTOM_MESHES ({remaining_after_trim} would remain)"
+        );
+    } else if unused > 0 {
+        msg.push_str(
+            "; call Frame::retain_referenced_custom_meshes() (opt-in; trims unused meshes and parallel vertex streams, and changes ir_hash) or remove unused entries before validation",
+        );
+    } else {
+        msg.push_str(
+            "; remove orphan stream entries (or merge/replace custom meshes so total meshes and streams stay within MAX_CUSTOM_MESHES)",
+        );
+    }
     msg
 }

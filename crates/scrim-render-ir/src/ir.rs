@@ -86,7 +86,8 @@ pub use self::assets::{
 };
 pub use self::camera::{Camera, Environment};
 pub use self::frame::{
-    Frame, OwnedPreparedFrame, PreparedFrame, PreparedSkinStats, ProjectedInstance,
+    CustomMeshBudget, CustomMeshTrim, Frame, MAX_CUSTOM_MESH_BUDGET_SAMPLE_NAMES,
+    OwnedPreparedFrame, PreparedFrame, PreparedSkinStats, ProjectedInstance,
 };
 pub use self::lights::{
     AreaLight, DirectionalLight, DirectionalLightFilter, DirectionalLightFilterProjection,
