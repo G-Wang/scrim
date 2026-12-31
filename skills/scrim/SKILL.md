@@ -7,6 +7,8 @@ description: Build, inspect, test, diff, replay, fuzz, simulate 3D physics, navi
 
 Scrim is a bit-exact, cross-architecture (`x86_64 == arm64`, `dev == release`) deterministic simulation engine in Rust designed for coding agents.
 
+[Find a feature by game task](../../docs/GAME_GUIDE.md) for worked examples and checks across crates.
+
 **Output & Exit Code Contract:**
 - **stdout (pretty JSON, or NDJSON on live streaming commands):** Standard commands emit pretty JSON — both `"ok": true` (exit `0`) and check/determinism/diff/fuzz failures with `"ok": false` and `"code": "E-INVARIANT" | "E-DETERMINISM" | ...` (exit `1`). Live streaming commands (`run --serve`, `run --mcp`, `attach`) emit strict single-line NDJSON frames with zero trailing pretty JSON on exit.
 - **stderr (JSON):** CLI usage, I/O, schema, control, runner, and setup errors as `{"ok": false, "code": "E-*", "error": "..."}` (exit `1`).

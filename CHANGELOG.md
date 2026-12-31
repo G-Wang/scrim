@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- [Game development by task](docs/GAME_GUIDE.md) connects gameplay and debugging questions to runnable examples, checks and failure cases.
 - **Read-Only Unclamped Joint-Angle Measurements (`scrim-anim`, Tier 1 seam for #295):**
   - Added `JointAngleSample { frame_index, limit_index, joint, twist_deg, flex_deg, lateral_deg }` (with `const fn axis_deg(&self, axis: AngleAxis) -> f32`), `JointAngleMeasurementReport { total_frames, skipped_frames, valid_samples, ambiguous_samples, samples, ambiguous }`, and `MotionAnalyzer::measure_joint_angles(frames, limits, overrides) -> Result<JointAngleMeasurementReport, Error>` in `crates/scrim-anim/src/angle_qa.rs` (re-exported identically from `scrim_anim::angle_qa` and the `scrim_anim` crate root).
   - Factored validation, `EffectorOverride` handling, twist-then-swing measurement, and ambiguity classification into shared private `run_joint_angle_pass` so `analyze_joint_angles` (zero extra allocation) and `measure_joint_angles` guarantee identical upfront `E-ANIM` validation (including `[min, max]` limit bounds), identical `total_frames`/`skipped_frames`/`valid_samples`/`ambiguous_samples`/`ambiguous`, and bit-exact `to_bits()` angle parity while retaining every measurable in-range and out-of-range sample for caller-owned pose-conditioned coupled-bound checks (keeping humanoid profiles, task rules, and static biomechanics load solvers out of Tier 1 `scrim-anim`).
