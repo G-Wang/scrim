@@ -9,11 +9,11 @@
 > *Scrim* (n.): in theater, a translucent screen that separates the visible illusion from the machinery behind it; in games, a practice run.
 
 > [!NOTE]
-> **Early Alpha (`v0.1.0-alpha.1`):** The deterministic math kernel, headless ECS/schedule/snapshot/scene/fuzzing core, clean-room 3D physics, navmesh, skeletal animation/IK, spatial chunk-streaming, 48 kHz deterministic audio, deterministic UI (`scrim-ui`), CPU-only Render IR (`scrim-render-ir`), glTF 2.0 importer (`scrim-gltf`), opt-in Tier-3 companion crate (`scrim-kit`), agent CLI + live loopback JSON-RPC/MCP control protocol, headless 3D PBR v2 visual verification stack (HDR post-FX, skinning, 32-light point capacity, 2-split CSM atlas, directional sun light filters/gobos, LTC area lights, planar reflections, baked octahedral HDR reflection probes, depth-aware screen-space refraction, `SurfaceShader`, world-space linear `SurfaceFieldConfig`, lightmaps, L1 irradiance), opt-in desktop `scrim-platform`, and zero-bundler Three.js `Frame` viewer are implemented and verified. Public APIs may change before `1.0`.
+> **Early Alpha (`v0.1.0-alpha.1`):** All M0–M8 crates are implemented — deterministic math/ECS/CLI core, clean-room 3D physics, navmesh, animation/IK, chunk streaming, audio, UI, glTF 2.0 importer, opt-in `scrim-kit`, CPU-only Render IR (`scrim-render-ir`), headless PBR/HDR `scrim-render`, opt-in desktop `scrim-platform`, and the zero-bundler Three.js `Frame` viewer. The CPU simulation, `scrim-gltf`, `scrim-kit`, and `scrim-render-ir` crates are verified across `59` determinism goldens, while CLI, GPU rendering, `scrim-platform`, `examples/outside`, and `examples/web-three` are covered by dedicated workspace tests and on-demand CI jobs. Public APIs may change before `1.0`.
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
-[**What can I build with Scrim?**](docs/GAME_GUIDE.md) Choose a game task, find a working example and check the result.
+[**What can I build with Scrim?**](docs/GAME_GUIDE.md) Choose a game task, find a working example, and check the result.
 
 ## Showcase
 
@@ -36,10 +36,10 @@ Scrim poses, skins and renders the hand. The external study supplies the hand mo
 
 Most game engines optimize for GUI editors, visual node graphs, and manual playtesting. Coding agents work best with the opposite:
 
-- **Bit-exact cross-platform determinism:** Identical simulation hashes across **Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`)** — and between `dev` and `release` builds — verified on every pull request (`clippy.toml` bans platform `libm`, `mul_add`, native float `min`/`max`/`clamp`, and lane-divergent SIMD reductions).
+- **Bit-exact cross-platform determinism:** Identical simulation and Render IR hashes across **Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`)** — and between `dev` and `release` builds — checked against `59` determinism goldens in `dev` by `cargo xtask verify` (unit-test goldens + double-run self-check), exported via `cargo xtask hash` (compared with `cargo xtask hash-diff`), and checked for `dev == release` and 4-OS parity in on-demand CI (`run-ci` / `workflow_dispatch`), with [`clippy.toml`](clippy.toml) banning platform `libm`, `mul_add`, native float `min`/`max`/`clamp`, and lane-divergent SIMD reductions.
 - **Closed-loop headless & visual verification:** Run thousands of fixed-timestep ticks, assert domain and 3D visual invariants (failing loudly on zero samples or zero matched entities), automatically shrink failing fuzz seeds via `ddmin`, and render headless 3D frames across Vulkan/Lavapipe (Linux), Metal (macOS), and DX12/WARP (Windows) without a discrete GPU.
 - **Zero-guess introspection:** Query every component, resource, event, command, numeric `[lo..=hi]` range, unit, system access rule, schedule edge, and CLI verb as structured JSON (`describe --game game.toml`).
-- **Prescriptive diagnostics:** Stable `E-*` error codes identify the exact offending path, tick, and valid fix. Every workspace crate enforces `#![forbid(unsafe_code)]` and zero process-wide or thread-local mutable globals.
+- **Prescriptive diagnostics:** Stable `E-*` error codes identify the exact offending path, tick, and valid fix. Every workspace crate enforces `#![forbid(unsafe_code)]`, and every simulation, render, and host crate enforces zero process-wide or thread-local mutable globals.
 
 ## Agent Closed-Loop Architecture
 
@@ -48,7 +48,7 @@ flowchart LR
     Agent["Coding Agent / CLI"] --> Describe["describe --game game.toml (JSON Schema)"]
     Agent --> Sim["scrim-core Sim (x86_64 == arm64)"]
     Sim --> Verify["test / diff / fuzz + ddmin shrinker"]
-    Sim -->|"&Sim read-only"| IR["scrim-render Render IR (ir_hash + AABBs)"]
+    Sim -->|"&Sim read-only"| IR["scrim-render-ir Render IR (ir_hash + AABBs)"]
     IR --> Inspect["inspect (CPU-only geometry JSON)"]
     IR --> Clip["clip (Headless wgpu PBR + VisualCheck)"]
     Clip --> ImgDiff["img-diff (PSNR / MAE / Heatmap)"]
@@ -59,7 +59,7 @@ flowchart LR
 
 ## What Agent Output Looks Like
 
-Running `scrim-sandbox clip` on a scenario with planted visual bugs (`examples/sandbox/scenarios/visual_bugs.toml`):
+Running `scrim-sandbox clip` on a scenario with planted visual bugs ([`examples/sandbox/scenarios/visual_bugs.toml`](examples/sandbox/scenarios/visual_bugs.toml)):
 
 ```bash
 cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/visual_bugs.toml \
@@ -69,7 +69,7 @@ cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/visual_bu
   --check no_overlap:rover_0:beacon_pillar:0.0
 ```
 
-still writes the contact sheet for inspection, exits non-zero, and emits structured JSON pinning down the exact tick, instance, and geometry violation (abbreviated for readability; full output also includes `adapter`, `frames`, `max_tick`, and `viewport`):
+still writes the contact sheet for inspection, exits non-zero, and emits structured JSON pinning down the exact tick, instance, and geometry violation (abbreviated for readability; full output also includes `adapter`, `frames`, `max_tick`, `viewport`, `contact_sheet.pixel_hash`, and per-check fields such as `check` and `checked_samples`):
 
 ```json
 {
@@ -96,32 +96,49 @@ still writes the contact sheet for inspection, exits non-zero, and emits structu
 }
 ```
 
-## Crate Map
+## Architecture & Crate Map
 
-| Crate / Path | Role | Key Guarantees |
+Scrim keeps core simulation headless, stateless, and free of cross-domain coupling (for full API signatures and feature flags, see [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) and [`CHANGELOG.md`](CHANGELOG.md)):
+
+### Tier 1 — Core Deterministic Simulation & Native CLI
+
+Pure headless simulation crates (zero mutual domain dependencies, zero OS/GPU deps, bit-exact `x86_64 == arm64`; `scrim-math`, `scrim-core`, `scrim-physics`, and `scrim-anim` are also directly/transitively CI-gated on `wasm32-unknown-unknown`) plus the native agent CLI host:
+
+| Crate | Role | Key Guarantees |
 | --- | --- | --- |
-| [`crates/scrim-math`](crates/scrim-math) | Deterministic scalar transcendentals (`dmath`), canonical float bits, FNV-1a hashing, seeded RNG streams, 3D spatial math (`glam/scalar-math`) | `#![forbid(unsafe_code)]`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-core`](crates/scrim-core) | `reflect!` / `reflect_enum!`, sparse-set ECS (including conditional `reads_if_registered` / `writes_if_registered` / `can_read` / `can_write`), windowed events (including conditional `emits_if_registered` / `can_emit`), TOML schedule DAG (including `[[order]]` / `App::order_tick` / `Overrides::order` edges for already-scheduled plugins), atomic `SCRSNAP2`/`SCRSNPT2` schema-checked snapshots (`Sim::layout_id()` / `World::layout_id()`), structural diff, invariants, hash-invisible host observers, `ddmin` monkey fuzzer | Zero GPU/window deps, zero globals, DoS-safe `DecodeLimits` |
-| [`crates/scrim-physics`](crates/scrim-physics) | Clean-room deterministic 3D rigid-body physics (`PLUGIN` linear + opt-in `ANGULAR_PLUGIN` 6-DOF + opt-in replay-safe `SUBSTEP_CONTACTS_PLUGIN` / `SubstepContactEvent` + opt-in `CONSTRAINTS_PLUGIN` / `DistanceConstraint` rope/rod/pin constraints, Sphere/OBB-SAT/Capsule/Cylinder narrowphase, exact continuous `sweep_capsule_sphere` TOI, SAP broadphase, PGS impulse solver, tooling-only `ContactImpulseTrace` & `ConstraintTrace`), swept character controller (slide, slopes, step-up), spatial queries | Headless-only, zero globals, hash-invisible observers, snapshot/diff safe, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-nav`](crates/scrim-nav) | Clean-room multi-level 3D voxel heightfield navmesh builder, deterministic A* + funnel string-pulling (with bounded portal-keyed dynamic-obstacle routing and multi-polygon wall sealing), nav raycast/surface clamping, dynamic obstacles, reciprocal local avoidance, and controlled mid-route braking (`NavAgent::request_stop` / `NavAgentStatus::Stopping`) | Headless-only, opaque snapshot-persisted `NavMesh`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-anim`](crates/scrim-anim) | Clean-room flat topological skeletons, keyframe clip blending/root motion/markers, analytical 2-bone IK (including fixed, paired rigid-grip via `solve_two_bone_paired_socket_ik`, and reach-pivoting rigid socket IK), clamped look-at, spring bones, skin palettes, and motion-quality telemetry (including `MotionAnalyzer::analyze_joint_angles`, `measure_joint_angles`, and `analyze_angular_motion`) | Headless-only, opaque snapshot-persisted `AnimLibrary` & `AnimPoseStore`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-stream`](crates/scrim-stream) | Clean-room predictive spatial chunk streaming, hysteresis rings, budgeted per-tick commits, LRU memory eviction, binary checkpoints, and streaming QA detectors | Headless-only, zero OS threads/IO, opaque snapshot-persisted `StreamStore`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-audio`](crates/scrim-audio) | Clean-room `48_000` Hz / `256`-sample zero-alloc block mixer, voice governance, click-free 5 ms declick tails, PCM16 LE WAV export, `SAUD` checkpoints, and ITU-R BS.1770-4 LUFS/signal QA | Headless-only, zero OS audio devices/threads/`thread_local!`, hash-invisible `AudioCursor`, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-ui`](crates/scrim-ui) | Clean-room deterministic UI layout (`Column`/`Row`/`Stack`/`Grid`), 12 widgets, opt-in caller-supplied `R8` `GlyphAtlas` & per-glyph metrics (`advance`/`bearing`/`baseline`/non-integer scale), dirty-flag GPU-ready `UiDisplayList`, software RGBA8 rasterizer + PNG I/O, 6-way focus nav, `SUID` v1/v2 checkpoints, and WCAG 2.1 QA | Headless-only, zero-alloc steady-state paint/wrap-hit, zero OS font discovery/parsers or GPU/window deps, 3 control methods & 7 non-vacuous assertions, bit-exact `x86_64 == arm64` |
-| [`crates/scrim`](crates/scrim) | Agent-first JSON CLI (`help`, `describe`, `run`, `ctl`, `attach`, `test`, `replay`, `diff`, `fuzz`, `plot`), live loopback JSON-RPC & MCP stdio control (`--serve` / `--mcp`), `Game` host, bare `scrim` runner delegation via `game.toml` | Zero globals, loopback-only control, symlink/path-traversal safe |
-| [`crates/scrim-render-ir`](crates/scrim-render-ir) | Pure CPU-only typed Rust Render IR (`Frame`, `Frame::clear_for_reuse`/`reset_from_sim`, `TextureData::with_mips`/`resident_byte_size`, `Frame::texture_budget`/`TextureBudget`, `Frame::custom_mesh_budget`/`CustomMeshBudget`/`retain_referenced_custom_meshes`/`CustomMeshTrim`, `Frame::surface_shader_budget`/`retain_referenced_surface_shaders`, `PreparedFrame`, `OwnedPreparedFrame`, `PreparedSkinStats`, `Material`, `TransmissionConfig`, `DirectionalLightFilter`, `SurfaceFieldConfig`, `PostFxConfig`, `ReflectionProbeData`/`ReflectionProbeConfig`, `ir_hash`), deterministic procedural/lofted meshes (convex fan & opt-in planar concave `LoftCapMode::EarClip` caps), prevalidated CPU LBS/DQS skinning, deterministic CPU GGX octahedral probe prefiltering, and `SurfaceShaderData` / `SurfaceShaderBudget` preflight validation | Zero GPU/window/PNG/CLI deps, `#![forbid(unsafe_code)]`, `wasm32`-clean, re-exported identically by `scrim-render` |
-| [`crates/scrim-render`](crates/scrim-render) | Full Render IR re-exports (`scrim-render-ir`), headless `wgpu` PBR + 3×3 PCF shadows (with opt-in 2-split CSM atlas, directional sun light filters/gobos, & shadow diagnostics) + analytic sky, opt-in stateless 4× hardware MSAA (`PostFxConfig::msaa_samples = 1 \| 4`, SDR + HDR, `alpha_to_coverage_enabled = false`, `min(d0..d3)` depth resolve, 4× highlight parity, automatic VRAM release on `4× -> 1×`, `msaa_4x_supported` / `msaa_4x_fallback_reason` & `FrameRenderingTelemetry::{msaa_samples, msaa_fallback_reason}`), stateless baked octahedral HDR reflection-probe IBL (`Renderer::bake_reflection_probe`), opt-in depth-aware HDR screen-space refraction & Beer–Lambert depth absorption (`Material::transmission` / `TransmissionConfig::with_attenuation_distance`), pre-frame built-in pass & `SurfaceShader` warming (`Renderer::warm_passes` / `warm_passes_for_size` / `warm_surface_shaders` + `PassWarmStats` / `SurfaceShaderWarmStats` + `FrameRenderStats::pass_setup` & `CpuTimingBreakdown` setup/compile attribution), opt-in isolated headless pixel picking (`Renderer::pick_visible_instance*` -> `Option<PixelHit>` evaluating main-pass `alpha_cutoff` & `SurfaceShader` cutouts), and shared world-space `SurfaceFieldConfig` (`SurfaceInput.field`), PNG/contact sheets, `VisualCheck`, `render_verbs!` | Optional `gpu` and `cli` features (CPU-only IR/inspect build supported) |
-| [`crates/scrim-gltf`](crates/scrim-gltf) | Clean-room glTF 2.0 / GLB static & skinned mesh, PBR material, PNG (and opt-in pure-scalar integer ITU-T T.81 JPEG) texture, topological skeleton, and animation clip importer (including narrow `KHR_mesh_quantization` quantized-`TANGENT` validation with explicit cotangent-frame warnings) | Tier-3 opt-in (`anim` + `render` via `scrim-render-ir`, opt-in `jpeg`), `#![forbid(unsafe_code)]`, `wasm32`-clean |
-| [`crates/scrim-kit`](crates/scrim-kit) | Opt-in Tier-3 companion crate (`default = []`) with independent features: `qa` (deformed-vertex `PointSdfClearanceAccumulator`), `physics-handoff` (reflected skeleton → dynamic rigid-body release), `rig-helpers` (landmark-to-pad consistency & stale-pad drift audit), and `surface-presets` (validated pure-WGSL wet-stone, water, brushed-metal, forge-glow presets) | Pure CPU, zero GPU/window/UI runtime deps, `#![forbid(unsafe_code)]`, `wasm32`-clean, bit-exact `x86_64 == arm64` |
-| [`crates/scrim-platform`](crates/scrim-platform) | Opt-in standalone desktop presentation workspace (`LiveSession`, `FixedStepClock::alpha`, `ExtractContext`, per-tick `step_*_observing`, serial `DesktopRunner` / `with_context` / `with_renderer_init` / `with_scene_scale` / `with_pointer_capture` / `run_desktop` + opt-in bounded 2-slot `OverlappedDesktopRunner` (`with_scene_scale`, `with_pointer_capture`) / `OverlappedRenderPipeline` (`with_scene_scale`) behind `window`, and `UiOverlayRenderer` + `composite_ui_on_image` + `OverlappedRenderPipeline` behind `ui`) reusing `Renderer::from_device` / `render_to_view_prepared_paced` and exporting `InputRecord` | Excluded from root workspace (zero `winit` in core or `ui`-only builds; zero `scrim-ui` in `default`/`window`-only builds), `#![forbid(unsafe_code)]`, display-free default & `ui` offscreen tests, `30/40/45/60/120/144 Hz` observer parity + `40/42/45/60/120/144 Hz` smooth alpha + bit-exact overlapped HUD lockstep + native-res HUD with lower 3D `with_scene_scale` + `Locked -> Confined -> None` relative pointer capture (zero IR/hash impact) |
+| [`crates/scrim-math`](crates/scrim-math) | Scalar transcendentals (`dmath`), canonical float bits, FNV-1a hashing, seeded RNGs, 3D spatial math & analytic SDFs | `#![forbid(unsafe_code)]`, `wasm32`-clean, bit-exact |
+| [`crates/scrim-core`](crates/scrim-core) | `reflect!` / `reflect_enum!`, sparse-set ECS, windowed events, TOML schedule DAG, `SCRSNAP2` schema-checked snapshots (`layout_id()`), diff, invariants, `ddmin` fuzzer | Zero GPU/window deps, zero globals, DoS-safe `DecodeLimits` |
+| [`crates/scrim-physics`](crates/scrim-physics) | 3D rigid-body physics (linear `PLUGIN`, opt-in 6-DOF `ANGULAR_PLUGIN`, substep contacts, XPBD distance constraints), swept character controller, continuous capsule-vs-sphere TOI sweep & raycasts | Headless-only, hash-invisible observers, snapshot/diff safe |
+| [`crates/scrim-nav`](crates/scrim-nav) | Multi-level 3D voxel navmesh builder, deterministic A* + funnel & obstacle-aware routing, reciprocal avoidance, controlled mid-route braking (`request_stop`) | Headless-only, opaque snapshot-persisted `NavMesh` |
+| [`crates/scrim-anim`](crates/scrim-anim) | Flat topological skeletons, clip blending/root motion, analytical 2-bone & paired/pivoting socket IK, look-at, spring bones, retargeting/contact solver, `MotionAnalyzer` QA | Headless-only, opaque snapshot-persisted `AnimLibrary` & `AnimPoseStore` |
+| [`crates/scrim-stream`](crates/scrim-stream) | Predictive spatial chunk streaming, hysteresis rings, budgeted commits, LRU eviction, binary checkpoints, hitch/pop-in/thrash QA | Headless-only, zero OS threads/IO, snapshot-persisted `StreamStore` |
+| [`crates/scrim-audio`](crates/scrim-audio) | `48_000` Hz / `256`-sample zero-alloc block mixer, voice governance, click-free tails, WAV export, `SAUD` checkpoints, ITU-R BS.1770-4 LUFS/signal QA | Headless-only, zero OS audio devices, hash-invisible `AudioCursor` |
+| [`crates/scrim-ui`](crates/scrim-ui) | Deterministic UI layout & 12 widgets, opt-in `R8` `GlyphAtlas`, dirty-flag `UiDisplayList`, software RGBA8 rasterizer, 6-way focus nav, `SUID` checkpoints, WCAG 2.1 QA | Headless-only, zero-alloc steady-state paint, zero OS font parsers |
+| [`crates/scrim`](crates/scrim) | Agent JSON CLI (`help`, `describe`, `run`, `test`, `replay`, `diff`, `fuzz`, `plot`, `perf`, `metrics`, `ctl`, `attach`), loopback JSON-RPC (`--serve`) & MCP (`--mcp`), runner delegation | Native host, zero globals, loopback-only control |
+
+### Tier 2 — Stateless Presentation & Opt-In Desktop Host
+
+| Crate | Role | Key Guarantees |
+| --- | --- | --- |
+| [`crates/scrim-render-ir`](crates/scrim-render-ir) | Pure CPU Render IR (`Frame`, `PreparedFrame`, `Material`, `PostFxConfig`, `SurfaceShaderData`, `SurfaceFieldConfig`, `ReflectionProbeData`, `ir_hash`), lofted meshes, CPU LBS/DQS skinning, pre-validation texture/mesh/shader budgets | Zero GPU/window/PNG/CLI deps, `wasm32`-clean, re-exported by `scrim-render` |
+| [`crates/scrim-render`](crates/scrim-render) | Headless `wgpu` PBR renderer (linear HDR post-FX, 4× MSAA, 2-split CSM & sun light filters, LTC area lights, planar reflections, baked octahedral probes, Beer–Lambert HDR refraction, `SurfaceShader`, pixel picking, pass warming, timings), contact sheets, `VisualCheck`, `render_verbs!` | Stateless `Frame -> Image`, `downlevel_defaults()`, default `gpu`/`cli` features (opt-out) |
+| [`crates/scrim-platform`](crates/scrim-platform) | Opt-in standalone desktop host (`LiveSession`, serial & bounded 2-slot overlapped runners, lower-res 3D scaling under native-res HUD, UI overlay compositing, relative pointer capture, `InputRecord` export) | Excluded from root workspace (zero `winit` in core), display-free headless tests |
+
+### Tier 3 — Opt-In Companion & Bridge Crates
+
+| Crate | Role | Key Guarantees |
+| --- | --- | --- |
+| [`crates/scrim-gltf`](crates/scrim-gltf) | Clean-room glTF 2.0 / GLB static & skinned mesh, PBR material, PNG (and opt-in pure-scalar JPEG) texture, skeleton, and animation clip importer | Default `anim`/`render` + opt-in `jpeg` features, `#![forbid(unsafe_code)]`, `wasm32`-clean |
+| [`crates/scrim-kit`](crates/scrim-kit) | Opt-in cross-crate helpers (`default = []`): `qa` (deformed-vertex SDF clearance), `physics-handoff` (skeleton-to-rigid-body release), `rig-helpers` (landmark/pad drift audit), `surface-presets` (4 pure-WGSL surface presets) | Pure CPU, zero GPU/window/UI runtime deps, `wasm32`-clean |
+
+### Examples & Verification Tooling
+
+| Path | Role | Key Guarantees |
+| --- | --- | --- |
 | [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
-| [`examples/outside`](examples/outside) | Standalone out-of-tree Cargo workspace (`outpost-scrim`) excluded from root workspace | Proves external games build, lint, and delegate cleanly |
-| [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer (with native-only WGSL custom-surface key/hash/`surface_params` inspector & deltas) + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, bit-exact `InputRecord` replay parity |
-| [`xtask`](xtask) | Unified workspace gate (`verify`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + cross-arch canonical digest diffing |
-
-**Optional HDR depth priming.** [Headroom Z](docs/HEADROOM_Z.md) can reduce hidden shading in scenes with heavy overdraw. It starts off everywhere. After profiling, desktop games can call `renderer.set_depth_priming_enabled(true)` in `with_renderer_init` before warming. Check sparse scenes and compare final images too.
-
-**Area lights.** [Horizon Ring](docs/HORIZON_RING.md) derives the LTC clipping schedule for rectangular lights. It runs automatically. The guide includes a hardware timing test and an optional Lean check.
+| [`examples/outside`](examples/outside) | Standalone out-of-tree game workspace (`outpost-scrim`), excluded from root workspace | Proves external games build, lint, and delegate via bare `scrim` |
+| [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, replay parity |
+| [`xtask`](xtask) | Unified workspace gate (`verify`, `wasm-check`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + 59-case canonical determinism digest verification |
 
 ## Quickstart
 
@@ -170,55 +187,56 @@ cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard
 cargo test --manifest-path examples/outside/Cargo.toml --locked
 cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml
 
-# 5. Emit canonical cross-architecture determinism hashes
+# 5. Emit canonical cross-architecture determinism hashes (59 cases)
 cargo xtask hash --out .scrim-out/hashes.json
 ```
 
 ### For Coding Agents
 
-Start by reading [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — a self-contained engineering manual covering workspace templates, `reflect!`, `Ctx`/`scrim-math` APIs, declarative TOML scenarios, `scrim-physics` rigid bodies & character controllers, `scrim-nav` navmesh pathfinding & steering, `scrim-anim` skeletal animation & IK, `scrim-stream` spatial chunk streaming & QA detectors, `scrim-audio` deterministic 48 kHz mixing & signal QA, `scrim-ui` deterministic UI layout, display lists & WCAG 2.1 QA, `scrim-render` scene extraction, `--check` visual invariant syntax, and `E-*` error recovery. Always run `describe --game <path/to/game.toml>` before editing scenarios or systems.
+1. Start with [`docs/GAME_GUIDE.md`](docs/GAME_GUIDE.md) to jump straight from a gameplay, visual, or debugging task to a runnable example and check.
+2. Read [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) for workspace templates, `reflect!`, full domain APIs, Render IR contracts, `--check` grammar, and `E-*` error recovery.
+3. Always run `describe --game <path/to/game.toml>` before editing scenarios or systems.
 
-## Milestone Roadmap
+## Status & Roadmap
 
-Scrim is developed incrementally in clean, verified pull requests:
-
-| Milestone | Scope | Verification Gate | Status |
+| Phase | Scope | Verification Gate | Status |
 | --- | --- | --- | --- |
-| **M0** | Workspace foundation, `xtask`, clean-room gate, cross-arch CI, devcontainer | `cargo xtask verify` + `x86_64`/`arm64` hash diff | Done |
-| **M1** | `scrim-math`: deterministic math kernel + SIMD/libm clippy bans | 150k-op cross-arch bit-exact digest | Done |
-| **M2** | `scrim-core`: ECS, `reflect!`, TOML schedule DAG, snapshots, replay, invariants, `ddmin` shrinker | Standalone tests + 10k-tick cross-arch fuzz parity | Done |
-| **M3** | `scrim` CLI, `describe`, out-of-tree workspace smoke test, `SKILL.md` v1 | Fresh coding agent builds & verifies a headless sim from `SKILL.md` alone | Done |
-| **M4** | `scrim-render`: typed Rust Render IR + headless Lavapipe/GPU PBR + visual invariants + 3D sandbox | Headless visual closed-loop fix in CI + real-GPU parity verification | Done |
-| **M5a** | `scrim-physics`: clean-room linear 3D rigid bodies, Sphere/OBB-SAT/Capsule narrowphase, swept character controller, spatial queries | Solver/narrowphase tests + mid-run snapshot parity + `x86_64 == arm64` hash gate | Done |
-| **M5b** | `scrim-nav`: clean-room multi-level 3D voxel navmesh, A* + funnel, dynamic obstacles, local avoidance | Multi-level voxel/query/crowd tests + opaque snapshot parity + `x86_64 == arm64` hash gate | Done |
-| **M5c** | `scrim-anim`: clean-room flat skeletons, clip blending/root motion/markers, analytical 2-bone IK, look-at, spring bones, motion QA telemetry | Kinematics/IK/spring/motion-QA tests + opaque snapshot parity + `x86_64 == arm64` hash gate | Done |
-| **M5d** | `scrim-stream`: clean-room predictive spatial chunk streaming, hysteresis rings, budgeted commits, LRU eviction, binary checkpoints, streaming QA | Residency/budget/QA/checkpoint tests + opaque snapshot parity + `x86_64 == arm64` hash gate | Done |
-| **M6a** | `scrim-audio`: clean-room 48 kHz / 256-sample zero-alloc block mixer, voice governance, click-free declick tails, WAV export, `SAUD` checkpoints, ITU-R BS.1770-4 LUFS/signal QA | DSP/zero-alloc/WAV/QA/checkpoint tests + hash-invisible `AudioCursor` + 4-way cross-OS hash gate | Done |
-| **M6b** | `scrim-ui`: clean-room deterministic UI layout, dirty-flag display-list pipeline, software rasterizer, focus nav, `SUID` checkpoints, WCAG QA | Layout/zero-alloc/focus/QA/checkpoint tests + 4-way cross-OS hash gate | Done |
-| **M7a** | Declarative TOML scenes & prefabs (`[sim] scene`, `describe scene`) and live loopback JSON-RPC / MCP stdio control (`--serve`, `--mcp`, `ctl`, `attach`) | Atomic scene validation, loopback/confinement/framing/MCP tests + 4-way cross-OS hash gate | Done |
-| **M7b** | Optional standalone `examples/web-three` lightweight Three.js `Frame` viewer (`wasm32-unknown-unknown` `Sim` → `Frame`, lossless timeline scrubber, `InputRecord` export/replay, zero core JS deps) | Zero-import WASM ABI & replay hash parity in CI + native `Sim::replay` tests | Done |
-| **M7c** | `scrim-render` v2: extended PBR channels (normal/MR/emissive/`alpha_cutoff`), shared linear HDR + depth post-FX, `SkinPalette` vertex skinning, LTC area lights, planar reflections, `SurfaceShader`, lightmaps, L1 irradiance | PBR/HDR/skinning pixel-QA gates + cross-platform visual parity | Done |
-| **M8** | `scrim-gltf` importer, soft tissue / contact shading, `scrim-platform` desktop host, `scrim-render-ir` extraction (`#179`), `scrim-render` pass modularization (`#180`), opt-in Tier-3 `scrim-kit` (`#181`) | Cross-arch 4-OS hash parity + WebGPU downlevel budget gates | In Progress |
+| **M0–M3** | Workspace foundation, `xtask`, `scrim-math`, `scrim-core`, `scrim` CLI (`describe`, `test`, `replay`, `diff`, `fuzz`, plus later `plot`/`perf`/`metrics`), out-of-tree workspace, `SKILL.md` | `cargo xtask verify`, `wasm-check`, 10k-tick fuzz/replay parity | Done |
+| **M4 & M7c** | `scrim-render` PBR v2 (HDR post-FX, 4× MSAA, CSM & sun light filters, LTC area lights, planar reflections, octahedral probes, Beer–Lambert HDR refraction, `SurfaceShader`, `SurfaceFieldConfig`, lightmaps, L1 irradiance, pixel picking) | Headless Lavapipe + real-GPU visual & telemetry gates, `downlevel_defaults()` budget tests | Done |
+| **M5a–M6b** | Clean-room deterministic simulation domains: `scrim-physics`, `scrim-nav`, `scrim-anim`, `scrim-stream`, `scrim-audio`, `scrim-ui` | Domain test suites, opaque/checkpoint snapshot parity, cross-OS hash gate | Done |
+| **M7a–M7b** | Declarative TOML scenes & prefabs, live loopback JSON-RPC / MCP control (`--serve`, `--mcp`), and optional zero-bundler `examples/web-three` WASM/Three.js viewer | Atomic scene & control tests, zero-import WASM ABI & replay hash parity | Done |
+| **M8** | `scrim-gltf` importer, DQS/soft-tissue/contact shading, `scrim-platform` desktop host, `scrim-render-ir` extraction, `scrim-render` pass split, opt-in Tier-3 `scrim-kit` | 59-case CPU determinism goldens (`dev == release` & cross-arch via CI), isolated feature-matrix builds | Done |
+| **Pre-`1.0`** | Real-game dogfooding stabilization, Vulkan/Metal/DX12 parity hardening, Tier-3 `scrim-kit` ergonomics, and proof-guided performance work | Adversarial review gate + local full `cargo xtask verify` & paired benchmarks | In Progress |
 
 ## Documentation
 
-- [Game development by task](docs/GAME_GUIDE.md) — Connect engine features to gameplay, visuals and debugging.
-- [Mesh cache keys](docs/MESH_KEYS.md) — Measure CPU work for changing geometry and check the byte order used by the cache.
-- [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
-- [`skills/scrim-lean-perf/SKILL.md`](skills/scrim-lean-perf/SKILL.md) — From a slow game to a Lean proof, a tested implementation and an end-to-end comparison.
-- [`skills/scrim-photoskin/SKILL.md`](skills/scrim-photoskin/SKILL.md) — Optional model-agnostic image-guided surface authoring, PBR baking / `SurfaceFieldConfig` multi-state look-dev, and blind visual judging workflow.
-- [`skills/scrim-steward/SKILL.md`](skills/scrim-steward/SKILL.md) — Engine stewardship mantra, triage rubric, and adversarial PR review playbook for engine maintainers.
-- [`AGENTS.md`](AGENTS.md) — Repository engineering contract, stewardship mantra, and verification workflow.
-- [Angular contact solver](docs/CONTACT_PLAN.md) — Which quantities can be reused across sweeps, with a proof and a stack convergence experiment.
-- [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` isolation, and error codes.
-- [`docs/GPU_WORKFLOW.md`](docs/GPU_WORKFLOW.md) — Optional warm Vast.ai GPU helper for high-resolution hardware Vulkan clips.
-- [`examples/sandbox/README.md`](examples/sandbox/README.md) — 3D courtyard sandbox and visual CLI walkthrough.
+### Start Here & Agent Skills
+- [`docs/GAME_GUIDE.md`](docs/GAME_GUIDE.md) — Connect 12 common gameplay, visual, and debugging tasks to runnable examples and checks.
+- [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and full API quick reference.
+- [`skills/scrim-photoskin/SKILL.md`](skills/scrim-photoskin/SKILL.md) — Optional model-agnostic image-guided surface authoring, PBR baking / `SurfaceFieldConfig` look-dev, and blind visual judging workflow.
+- [`skills/scrim-lean-perf/SKILL.md`](skills/scrim-lean-perf/SKILL.md) — Proof-guided performance workflow using Lean, independent oracles, and paired measurements.
+- [`skills/scrim-steward/SKILL.md`](skills/scrim-steward/SKILL.md) — Engine stewardship mantra, triage rubric, and adversarial PR review playbook for maintainers.
+
+### Architecture & Guides
+- [`docs/DESIGN.md`](docs/DESIGN.md) — Determinism contract, `sim`/`view` isolation, and `E-*` error codes.
+- [`docs/SHOWCASE.md`](docs/SHOWCASE.md) — Dexterity hand showcase breakdown and runnable thin-prop contact test.
+- [`docs/GPU_WORKFLOW.md`](docs/GPU_WORKFLOW.md) — Local Linux Vulkan driver baseline and optional warm Vast.ai GPU helper.
+- [`AGENTS.md`](AGENTS.md) — Repository engineering contract, stewardship rules, and verification workflow.
+
+### Performance & Proof Notes
+- [`docs/HEADROOM_Z.md`](docs/HEADROOM_Z.md) — Opt-in HDR depth priming (`renderer.set_depth_priming_enabled(true)`) for scenes with heavy opaque overdraw.
+- [`docs/HORIZON_RING.md`](docs/HORIZON_RING.md) — Derived LTC rectangular area-light horizon clipping schedule, hardware timing test, and optional Lean check.
+- [`docs/MESH_KEYS.md`](docs/MESH_KEYS.md) — Interleaved custom-mesh cache key benchmarks and byte-order verification.
+- [`docs/CONTACT_PLAN.md`](docs/CONTACT_PLAN.md) — Angular contact coefficient reuse across solver sweeps, proof, and stack convergence experiment.
+
+### Examples & Project Policies
+- [`examples/sandbox/README.md`](examples/sandbox/README.md) — Zero-asset 3D courtyard sandbox and visual CLI walkthrough.
 - [`examples/outside/README.md`](examples/outside/README.md) — Standalone out-of-tree game workspace example.
 - [`examples/web-three/README.md`](examples/web-three/README.md) — Optional zero-bundler Three.js `Frame` viewer & `wasm32` bridge.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching rules, adversarial review gate, and CI checks.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching rules, adversarial review gate, and Linux Lavapipe troubleshooting.
 - [`SECURITY.md`](SECURITY.md) — Security boundaries and private vulnerability reporting.
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history.
-- [`THIRD_PARTY.md`](THIRD_PARTY.md) — Clean-room published algorithms and license notices.
+- [`THIRD_PARTY.md`](THIRD_PARTY.md) — Clean-room published algorithms and third-party notices.
 
 ## License
 
