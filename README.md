@@ -13,6 +13,8 @@
 
 Scrim separates deterministic world simulation (`sim`) from visual/audio presentation (`view`) and wraps every invariant, schedule edge, replay, structural diff, fuzz shrinker, and headless 3D render check into a tight, machine-inspectable JSON CLI loop designed for autonomous coding agents.
 
+[**What can I build with Scrim?**](docs/GAME_GUIDE.md) Choose a game task, find a working example and check the result.
+
 ## Showcase
 
 **Dexterity** · Watch the thumb return the coin beneath the fingers. The two views show the same roll. The pen pass uses the same five-finger rig.
@@ -200,6 +202,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 
 ## Documentation
 
+- [Game development by task](docs/GAME_GUIDE.md) — Connect engine features to gameplay, visuals and debugging.
 - [Mesh cache keys](docs/MESH_KEYS.md) — Measure CPU work for changing geometry and check the byte order used by the cache.
 - [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
 - [`skills/scrim-lean-perf/SKILL.md`](skills/scrim-lean-perf/SKILL.md) — From a slow game to a Lean proof, a tested implementation and an end-to-end comparison.
