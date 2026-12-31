@@ -30,8 +30,10 @@
 //!   polygons, wall-sealing across multi-polygon floors, and coplanar/surface-verified
 //!   shortcutting when active blocking obstacles overlap the mesh).
 //! - **Steering & local avoidance ([`steering`]):** Budgeted per-tick replanning,
-//!   smooth arrival braking, reciprocal predictive peer avoidance with right-hand
-//!   symmetry breaking, dynamic obstacle avoidance, and optional surface clamping.
+//!   smooth arrival braking, controlled mid-route braking
+//!   ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]), reciprocal
+//!   predictive peer avoidance with right-hand symmetry breaking, dynamic
+//!   obstacle avoidance, and optional surface clamping.
 //!   Navigation entities must keep unit `Transform::scale == Vec3::ONE` (size
 //!   footprints via `NavAgent::radius` / `NavObstacle::half_extents`; non-unit
 //!   scales fail loudly with `E-NAV`).

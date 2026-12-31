@@ -657,6 +657,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::core_snapshot_layout_id_hash".to_string(),
         case_m8_core_snapshot_layout_id_hash(),
     );
+    cases.insert(
+        "m8::nav_graceful_stop_hash".to_string(),
+        case_m8_nav_graceful_stop_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -11063,6 +11067,414 @@ fn case_m8_core_snapshot_layout_id_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises Issue #286 controlled mid-route braking (`NavAgent::request_stop` /
+/// `NavAgentStatus::Stopping`): unobstructed 30 Hz braking + `Sim::layout_id()`,
+/// giant-obstacle `f64` rear-half-disk `project_stopping_steer` deflection,
+/// `Stopping`-vs-`Moving` and two-`Stopping` (`factor = 0.5` & `1.0`, `avoidance_weight = 0.0`,
+/// and final-tick `cap == 0.0`) avoidance, repath-starved mid-brake `set_target()` resume,
+/// and mid-`Stopping` `Sim::try_snapshot()` / `Sim::restore()` bit-identical parity.
+fn case_m8_nav_graceful_stop_hash() -> u64 {
+    use scrim_nav::{
+        NavAgent, NavAgentStatus, NavConfig, NavEvent, NavMesh, NavObstacle, NavTelemetry,
+        PolyInput,
+    };
+
+    let build_flat = || {
+        let verts = vec![
+            Vec3::new(-12.0, 0.0, -12.0),
+            Vec3::new(-12.0, 0.0, 12.0),
+            Vec3::new(12.0, 0.0, 12.0),
+            Vec3::new(12.0, 0.0, -12.0),
+        ];
+        NavMesh::from_polys(
+            verts,
+            &[PolyInput {
+                verts: vec![0, 1, 2, 3],
+                area_mask: 1,
+                cost_mul: 1.0,
+            }],
+        )
+        .expect("flat mesh")
+    };
+    let make_app = || {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        app
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_graceful_stop_hash");
+
+    // 1. Exact #286 unobstructed 30 Hz braking + layout_id + zero NavEvents.
+    let app = make_app();
+    let mut sim1 = app.build(&Config::default()).expect("sim1");
+    sim1.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(build_flat());
+    let e1 = sim1.world.spawn();
+    sim1.world
+        .insert(e1, Transform::from_translation(Vec3::new(-5.0, 0.0, 0.0)));
+    let mut ag1 = NavAgent::new(0.4, 1.2).with_target(Vec3::new(5.0, 0.0, 0.0));
+    ag1.max_accel = 2.4;
+    sim1.world.insert(e1, ag1);
+    sim1.steps(30).unwrap();
+    let mut ev_cursor = 0u64;
+    let _ = sim1
+        .world
+        .try_events::<NavEvent>()
+        .unwrap()
+        .read_from(&mut ev_cursor)
+        .len();
+    let x_before_stop = sim1
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(e1)
+        .unwrap()
+        .translation
+        .x;
+    let v_before_stop = sim1
+        .world
+        .try_column::<NavAgent>()
+        .unwrap()
+        .get(e1)
+        .unwrap()
+        .velocity
+        .x;
+    assert!(
+        (v_before_stop - 1.2).abs() < 1e-4,
+        "expected full cruise speed 1.2 m/s before request_stop, got {v_before_stop}"
+    );
+    sim1.world
+        .try_column_mut::<NavAgent>()
+        .unwrap()
+        .get_mut(e1)
+        .unwrap()
+        .request_stop();
+    let mut snap_mid: Option<Vec<u8>> = None;
+    for tick in 1..=20 {
+        sim1.step().unwrap();
+        if tick == 7 {
+            assert_eq!(
+                sim1.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(e1)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Stopping
+            );
+            snap_mid = Some(sim1.try_snapshot().expect("mid-stopping snapshot"));
+        }
+        h.write_u64(sim1.state_hash().unwrap());
+    }
+    let ag1_end = sim1
+        .world
+        .try_column::<NavAgent>()
+        .unwrap()
+        .get(e1)
+        .unwrap()
+        .clone();
+    let x_after_stop = sim1
+        .world
+        .try_column::<Transform>()
+        .unwrap()
+        .get(e1)
+        .unwrap()
+        .translation
+        .x;
+    assert_eq!(ag1_end.status, NavAgentStatus::Idle);
+    assert_eq!(ag1_end.velocity, Vec3::ZERO);
+    assert_eq!(ag1_end.max_speed, 1.2);
+    assert!(
+        ((x_after_stop - x_before_stop) - 0.28).abs() < 1e-3,
+        "expected ~0.28 m discrete braking travel, got {}",
+        x_after_stop - x_before_stop
+    );
+    assert_eq!(
+        sim1.world
+            .try_events::<NavEvent>()
+            .unwrap()
+            .read_from(&mut ev_cursor)
+            .len(),
+        0
+    );
+
+    // Mid-Stopping snapshot/restore bit-identical parity.
+    let mut sim1_rt = app.build(&Config::default()).expect("sim1_rt");
+    sim1_rt
+        .restore(snap_mid.as_ref().expect("mid snapshot"))
+        .expect("restore mid-stopping");
+    sim1_rt.steps(13).unwrap();
+    assert_eq!(sim1_rt.hash().unwrap(), sim1.hash().unwrap());
+    h.write_u64(sim1.schema_hash());
+    h.write_str(&sim1.layout_id());
+    h.write_u64(sim1_rt.state_hash().unwrap());
+
+    // 2. Giant behind-shoulder obstacle + lateral obstacle on 45-degree velocity with
+    //    `integrate_transforms = false` so `f64` `project_stopping_steer` fires on every braking tick.
+    let mut sim2 = app.build(&Config::default()).expect("sim2");
+    sim2.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(build_flat());
+    sim2.world
+        .try_resource_mut::<NavConfig>()
+        .unwrap()
+        .integrate_transforms = false;
+    let e2 = sim2.world.spawn();
+    sim2.world
+        .insert(e2, Transform::from_translation(Vec3::ZERO));
+    let mut ag2 = NavAgent::new(0.4, 2.0);
+    ag2.max_accel = 3.0;
+    ag2.velocity = Vec3::new(1.0, 0.0, 1.0);
+    ag2.request_stop();
+    sim2.world.insert(e2, ag2);
+    let giant_obs = sim2.world.spawn();
+    sim2.world.insert(
+        giant_obs,
+        Transform::from_translation(Vec3::new(-10.0, 0.0, -10.0)),
+    );
+    sim2.world
+        .insert(giant_obs, NavObstacle::cylinder(1000.0, 2.0));
+    let side_obs = sim2.world.spawn();
+    sim2.world.insert(
+        side_obs,
+        Transform::from_translation(Vec3::new(-0.4, 0.0, 0.4)),
+    );
+    sim2.world.insert(side_obs, NavObstacle::cylinder(0.5, 2.0));
+    let mut prev_s = (2.0_f32).sqrt();
+    for tick in 1..=25 {
+        sim2.step().unwrap();
+        let cur = sim2
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e2)
+            .unwrap()
+            .clone();
+        let s = (cur.velocity.x * cur.velocity.x + cur.velocity.z * cur.velocity.z).sqrt();
+        if tick == 1 {
+            assert_ne!(
+                cur.velocity.x, cur.velocity.z,
+                "tick 1 must deflect laterally via non-zero project_stopping_steer, got {:?}",
+                cur.velocity
+            );
+        }
+        if prev_s > 0.0 {
+            assert!(
+                s < prev_s,
+                "tick {tick}: giant-obstacle braking speed must strictly decrease (prev={prev_s}, cur={s})"
+            );
+        } else {
+            assert_eq!(s, 0.0);
+        }
+        prev_s = s;
+        h.write_u64(sim2.state_hash().unwrap());
+    }
+    assert_eq!(
+        sim2.world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e2)
+            .unwrap()
+            .status,
+        NavAgentStatus::Idle
+    );
+
+    // 3. Multi-agent braking crowd: Stopping vs Moving, head-on two-Stopping (factor = 0.5),
+    //    same-direction overtaking two-Stopping (factor = 1.0), avoidance_weight = 0.0, and cap == 0.
+    let mut sim3 = app.build(&Config::default()).expect("sim3");
+    sim3.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(build_flat());
+    let spawn_agent = |sim: &mut scrim_core::Sim,
+                       pos: Vec3,
+                       vel: Vec3,
+                       max_speed: f32,
+                       max_accel: f32,
+                       weight: f32,
+                       target: Option<Vec3>| {
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(pos));
+        let mut ag = NavAgent::new(0.4, max_speed);
+        ag.max_accel = max_accel;
+        ag.avoidance_weight = weight;
+        ag.velocity = vel;
+        if let Some(t) = target {
+            ag.set_target(t);
+        } else {
+            ag.request_stop();
+        }
+        sim.world.insert(e, ag);
+        e
+    };
+    let s_head_a = spawn_agent(
+        &mut sim3,
+        Vec3::new(-0.9, 0.0, -3.0),
+        Vec3::new(1.8, 0.0, 0.0),
+        2.0,
+        2.0,
+        1.0,
+        None,
+    );
+    let s_head_b = spawn_agent(
+        &mut sim3,
+        Vec3::new(0.9, 0.0, -3.0),
+        Vec3::new(-1.8, 0.0, 0.0),
+        2.0,
+        2.0,
+        0.0,
+        None,
+    );
+    let s_over_trail = spawn_agent(
+        &mut sim3,
+        Vec3::new(-1.3, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        2.0,
+        2.0,
+        1.0,
+        None,
+    );
+    let s_over_lead = spawn_agent(
+        &mut sim3,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        2.0,
+        10.0,
+        1.0,
+        None,
+    );
+    let s_mov = spawn_agent(
+        &mut sim3,
+        Vec3::new(1.4, 0.0, 3.0),
+        Vec3::new(-1.5, 0.0, 0.0),
+        1.5,
+        12.0,
+        1.0,
+        Some(Vec3::new(-3.5, 0.0, 3.0)),
+    );
+    let s_cap0 = spawn_agent(
+        &mut sim3,
+        Vec3::new(-0.4, 0.0, 3.0),
+        Vec3::new(0.05, 0.0, 0.0),
+        2.0,
+        2.4,
+        1.0,
+        None,
+    );
+    for _ in 0..180 {
+        sim3.step().unwrap();
+        h.write_u64(sim3.state_hash().unwrap());
+    }
+    let agents3 = sim3.world.try_column::<NavAgent>().unwrap();
+    for e in [s_head_a, s_head_b, s_over_trail, s_over_lead, s_cap0] {
+        assert_eq!(agents3.get(e).unwrap().status, NavAgentStatus::Idle);
+    }
+    assert_eq!(agents3.get(s_mov).unwrap().status, NavAgentStatus::Arrived);
+    let tel3 = sim3.world.try_resource::<NavTelemetry>().unwrap();
+    assert!(
+        tel3.peak_agent_overlap <= 1e-3,
+        "crowd braking peak overlap too large: {}",
+        tel3.peak_agent_overlap
+    );
+
+    // 4. Repath-starved mid-brake `set_target()` resume (`max_repaths_per_tick = 1`):
+    //    reset `repath_cursor = 0` so `e_low` consumes tick 2's sole repath slot while
+    //    `e_hi` remains `Stopping` and keeps braking smoothly until tick 3 opens a slot.
+    let mut sim4 = app.build(&Config::default()).expect("sim4");
+    sim4.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(build_flat());
+    sim4.world
+        .try_resource_mut::<NavConfig>()
+        .unwrap()
+        .max_repaths_per_tick = 1;
+    let e_low = spawn_agent(
+        &mut sim4,
+        Vec3::new(0.0, 0.0, 4.0),
+        Vec3::ZERO,
+        1.5,
+        4.0,
+        1.0,
+        Some(Vec3::new(4.0, 0.0, 4.0)),
+    );
+    let e_hi = spawn_agent(
+        &mut sim4,
+        Vec3::new(-4.0, 0.0, -4.0),
+        Vec3::new(1.5, 0.0, 0.0),
+        1.5,
+        2.4,
+        1.0,
+        None,
+    );
+    sim4.step().unwrap();
+    let v_hi_tick1 = sim4
+        .world
+        .try_column::<NavAgent>()
+        .unwrap()
+        .get(e_hi)
+        .unwrap()
+        .velocity
+        .x;
+    sim4.world
+        .try_resource_mut::<NavTelemetry>()
+        .unwrap()
+        .repath_cursor = 0;
+    sim4.world
+        .try_column_mut::<NavAgent>()
+        .unwrap()
+        .get_mut(e_low)
+        .unwrap()
+        .set_target(Vec3::new(-4.0, 0.0, 4.0));
+    sim4.world
+        .try_column_mut::<NavAgent>()
+        .unwrap()
+        .get_mut(e_hi)
+        .unwrap()
+        .set_target(Vec3::new(4.0, 0.0, -4.0));
+    // Tick 2: e_low takes the 1 repath slot; e_hi must stay Stopping and brake further.
+    sim4.step().unwrap();
+    h.write_u64(sim4.state_hash().unwrap());
+    {
+        let a4 = sim4.world.try_column::<NavAgent>().unwrap();
+        let low = a4.get(e_low).unwrap();
+        let hi = a4.get(e_hi).unwrap();
+        assert_eq!(low.status, NavAgentStatus::Moving);
+        assert_eq!(hi.status, NavAgentStatus::Stopping);
+        assert!(
+            hi.velocity.x < v_hi_tick1,
+            "repath-starved Stopping agent must keep braking on tick 2 ({} vs {v_hi_tick1})",
+            hi.velocity.x
+        );
+    }
+    // Tick 3: e_hi receives its repath slot and transitions to Moving.
+    sim4.step().unwrap();
+    h.write_u64(sim4.state_hash().unwrap());
+    assert_eq!(
+        sim4.world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e_hi)
+            .unwrap()
+            .status,
+        NavAgentStatus::Moving
+    );
+    for _ in 0..220 {
+        sim4.step().unwrap();
+        h.write_u64(sim4.state_hash().unwrap());
+    }
+    let agents4 = sim4.world.try_column::<NavAgent>().unwrap();
+    assert_eq!(agents4.get(e_low).unwrap().status, NavAgentStatus::Arrived);
+    assert_eq!(agents4.get(e_hi).unwrap().status, NavAgentStatus::Arrived);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -11476,7 +11888,11 @@ mod tests {
             report.cases.get("m8::core_snapshot_layout_id_hash"),
             Some(&0xdde1_cb93_2820_8b26)
         );
-        assert_eq!(report.aggregate_hash, 0xb92e_b333_2870_d597);
+        assert_eq!(
+            report.cases.get("m8::nav_graceful_stop_hash"),
+            Some(&0xea6d_e851_4a86_b1be)
+        );
+        assert_eq!(report.aggregate_hash, 0xe9e0_abe2_c8d6_2077);
     }
 
     #[test]

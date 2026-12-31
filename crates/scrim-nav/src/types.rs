@@ -25,6 +25,9 @@ reflect_enum! {
         Unreachable,
         /// Path was partially computed or obstructed while awaiting a replan.
         Blocked,
+        /// Braking smoothly toward rest (`target == None`) under `max_accel` while keeping
+        /// local peer/obstacle avoidance and surface clamping active, before settling to `Idle`.
+        Stopping,
     }
 }
 
@@ -63,11 +66,11 @@ reflect! {
     /// `velocity` only so gameplay code or `scrim-physics` (`CharacterController::desired_velocity`)
     /// can drive movement without fighting over `Transform`.
     pub struct NavAgent {
-        /// Active world-space destination (`None` clears path, zeroes velocity, and sets `Idle`).
+        /// Active world-space destination (`None` clears path, zeroes velocity, and sets `Idle` unless `status == Stopping` via [`NavAgent::request_stop`]).
         pub target: Option<Vec3> ["m"] [-100_000.0..=100_000.0] = None,
         /// Agent horizontal footprint radius used for peer/obstacle avoidance and portal clearance.
         pub radius: f32 ["m"] [0.05..=50.0] = 0.4,
-        /// Maximum horizontal cruising speed (`m/s`).
+        /// Hard maximum horizontal cruising speed cap (`m/s`, applied after acceleration clamping; lowering it below current speed clamps immediately).
         pub max_speed: f32 ["m/s"] [0.0..=100.0] = 5.0,
         /// Horizontal steering acceleration limit (`m/s^2`).
         pub max_accel: f32 ["m/s^2"] [0.1..=500.0] = 25.0,
@@ -136,12 +139,17 @@ impl NavAgent {
     }
 
     /// Sets a new world destination unconditionally (non-finite/out-of-range targets fail loudly
-    /// with `E-NAV` on the next `nav::step`).
+    /// with `E-NAV` on the next `nav::step`). Calling this during [`NavAgentStatus::Stopping`]
+    /// resumes navigation immediately with the preserved `max_speed` and current `velocity`.
     pub fn set_target(&mut self, target: Vec3) {
         self.target = Some(target);
     }
 
-    /// Clears the destination and marks the agent idle.
+    /// Hard-cancels navigation: clears the destination and path, zeroes `velocity` immediately
+    /// (zero braking travel), and marks the agent [`NavAgentStatus::Idle`].
+    ///
+    /// For a deceleration-limited mid-route stop that respects `max_accel` and keeps obstacle/peer
+    /// safety active while preserving `max_speed`, use [`Self::request_stop`].
     pub fn clear_target(&mut self) {
         self.target = None;
         self.cached_target = None;
@@ -149,6 +157,41 @@ impl NavAgent {
         self.waypoint_index = 0;
         self.velocity = Vec3::ZERO;
         self.status = NavAgentStatus::Idle;
+    }
+
+    /// Requests a controlled mid-route stop without modifying `max_speed`.
+    ///
+    /// Clears `target`, `cached_target`, `path`, `waypoint_index`, and `repath_timer` while
+    /// preserving `velocity` and `max_speed`:
+    /// - If the agent has non-zero horizontal speed, sets `status` to [`NavAgentStatus::Stopping`]
+    ///   so subsequent `nav::step` ticks decelerate smoothly toward rest under `max_accel`
+    ///   (unobstructed discrete stopping distance `≈ v² / (2·max_accel) - v·dt/2` when `v / (max_accel·dt)`
+    ///   is an integer; any non-zero valid `velocity.y` and any overspeed `‖velocity.xz‖ > max_speed`
+    ///   clamp immediately on tick 1), keeping dynamic-obstacle and peer avoidance plus surface
+    ///   clamping active before settling to [`NavAgentStatus::Idle`] once `velocity == Vec3::ZERO`.
+    /// - If horizontal speed is already zero (and `velocity.y` is valid), zeroes `velocity` and
+    ///   transitions directly to [`NavAgentStatus::Idle`].
+    ///
+    /// Call [`Self::set_target`] at any time during braking to resume without losing `max_speed`
+    /// (replanning on the next tick, or continuing smooth braking until a repath slot opens if
+    /// `NavConfig::max_repaths_per_tick` is saturated), or [`Self::clear_target`] for an immediate
+    /// hard stop.
+    pub fn request_stop(&mut self) {
+        self.target = None;
+        self.cached_target = None;
+        self.path.clear();
+        self.waypoint_index = 0;
+        self.repath_timer = 0.0;
+        if self.velocity.x == 0.0
+            && self.velocity.z == 0.0
+            && self.velocity.y.is_finite()
+            && (-200.0..=200.0).contains(&self.velocity.y)
+        {
+            self.velocity = Vec3::ZERO;
+            self.status = NavAgentStatus::Idle;
+        } else {
+            self.status = NavAgentStatus::Stopping;
+        }
     }
 
     /// Validates all fields strictly against declared `reflect!` ranges and invariants.
