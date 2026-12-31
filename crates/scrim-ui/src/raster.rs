@@ -91,6 +91,7 @@ impl UiImage {
     }
 
     /// Atomically writes `self` as PNG to `path` (rejecting symlinks and directory targets).
+    /// On `wasm32`, returns an `E-UI` error.
     pub fn write_png(&self, path: &Path) -> Result<(), Error> {
         write_png(path, self.width, self.height, &self.rgba)
     }
@@ -628,12 +629,12 @@ pub fn decode_png(bytes: &[u8]) -> Result<UiImage, Error> {
 
 /// Atomically writes an RGBA8 PNG to `path` via a unique `O_EXCL` temp file + `sync_all` + `rename`,
 /// rejecting symlink leaves and directory targets without rejecting OS-level temp symlinks
-/// (such as `/var -> /private/var` on macOS).
+/// (such as `/var -> /private/var` on macOS). On `wasm32`, returns an `E-UI` error.
 pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Error> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (path, width, height, rgba);
-        return Err(ui_err("write_png is unavailable on wasm32"));
+        Err(ui_err("write_png is unavailable on wasm32"))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
