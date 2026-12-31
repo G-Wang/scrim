@@ -251,7 +251,7 @@ pub use renderer::{
     MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES, MAX_CUSTOM_MESH_CACHE_BYTES,
     MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
     MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES,
-    MIN_SHADOW_SIZE, PassWarmStats, RenderConfig, Renderer, SunShadowSplitDiagnostics,
+    MIN_SHADOW_SIZE, PassWarmStats, PixelHit, RenderConfig, Renderer, SunShadowSplitDiagnostics,
     SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use sss_lut::{

@@ -611,6 +611,37 @@ pub(super) fn resolve_surface_field(
     Some((field.texture, proj))
 }
 
+pub(super) struct CameraBasisGpu {
+    pub(super) view_proj: scrim_core::glam::Mat4,
+    pub(super) cam_fwd: Vec3,
+    pub(super) cam_right: Vec3,
+    pub(super) cam_up: Vec3,
+}
+
+pub(super) fn compute_camera_basis(camera: &Camera, width: u32, height: u32) -> CameraBasisGpu {
+    let view_proj = camera.view_projection(width, height);
+    let cam_fwd = (camera.target - camera.eye).normalize();
+    let s = cam_fwd.cross(camera.up.normalize()).normalize();
+    let u = s.cross(cam_fwd);
+    let aspect = (width as f32) / (height as f32);
+    let half_rad = (camera.fov_y_deg * 0.5) * (PI / 180.0);
+    let (sin_h, cos_h) = dmath::sin_cos(half_rad);
+    let tan_half = sin_h / cos_h;
+    CameraBasisGpu {
+        view_proj,
+        cam_fwd,
+        cam_right: s * (aspect * tan_half),
+        cam_up: u * tan_half,
+    }
+}
+
+pub(super) fn resolve_surface_field_uniforms(frame: &Frame) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    match resolve_surface_field(frame) {
+        Some((_, proj)) => (proj.u_row, proj.v_row, [1.0, 0.0, 0.0, 0.0]),
+        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+    }
+}
+
 pub(super) fn build_frame_uniforms(
     frame: &Frame,
     camera: &Camera,
@@ -620,17 +651,7 @@ pub(super) fn build_frame_uniforms(
     two_split_atlas: bool,
     shadow_atlas_dims: [u32; 2],
 ) -> FrameUniformsGpu {
-    let view_proj = camera.view_projection(cfg.width, cfg.height);
-    let f = (camera.target - camera.eye).normalize();
-    let s = f.cross(camera.up.normalize()).normalize();
-    let u = s.cross(f);
-    let aspect = (cfg.width as f32) / (cfg.height as f32);
-    let half_rad = (camera.fov_y_deg * 0.5) * (PI / 180.0);
-    let (sin_h, cos_h) = dmath::sin_cos(half_rad);
-    let tan_half = sin_h / cos_h;
-
-    let cam_right = s * (aspect * tan_half);
-    let cam_up = u * tan_half;
+    let basis = compute_camera_basis(camera, cfg.width, cfg.height);
     let to_sun = -frame.sun.direction.normalize();
 
     let mut point_lights = [PointLightGpu::zeroed(); MAX_POINT_LIGHTS];
@@ -696,13 +717,10 @@ pub(super) fn build_frame_uniforms(
         };
 
     let (surface_field_u_row, surface_field_v_row, surface_field_params) =
-        match resolve_surface_field(frame) {
-            Some((_, proj)) => (proj.u_row, proj.v_row, [1.0, 0.0, 0.0, 0.0]),
-            None => ([0.0; 4], [0.0; 4], [0.0; 4]),
-        };
+        resolve_surface_field_uniforms(frame);
 
     FrameUniformsGpu {
-        view_proj: view_proj.to_cols_array_2d(),
+        view_proj: basis.view_proj.to_cols_array_2d(),
         light_view_proj: sun_shadow.light_vp.to_cols_array_2d(),
         camera_pos: [
             camera.eye.x,
@@ -711,13 +729,18 @@ pub(super) fn build_frame_uniforms(
             frame.environment.fog_density,
         ],
         cam_right: [
-            cam_right.x,
-            cam_right.y,
-            cam_right.z,
+            basis.cam_right.x,
+            basis.cam_right.y,
+            basis.cam_right.z,
             f32::from(frame.post_fx.hdr_pipeline && frame.post_fx.depth_fog),
         ],
-        cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
-        cam_fwd: [f.x, f.y, f.z, f32::from(frame.post_fx.hdr_pipeline)],
+        cam_up: [basis.cam_up.x, basis.cam_up.y, basis.cam_up.z, 0.0],
+        cam_fwd: [
+            basis.cam_fwd.x,
+            basis.cam_fwd.y,
+            basis.cam_fwd.z,
+            f32::from(frame.post_fx.hdr_pipeline),
+        ],
         sun_dir: [
             to_sun.x,
             to_sun.y,

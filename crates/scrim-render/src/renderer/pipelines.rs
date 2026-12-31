@@ -1128,6 +1128,7 @@ impl Renderer {
             last_stats: None,
             last_shadow_diagnostics: Vec::new(),
             timing,
+            pick: None,
         })
     }
 

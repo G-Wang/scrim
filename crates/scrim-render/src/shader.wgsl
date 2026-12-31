@@ -1407,9 +1407,29 @@ fn sample_refraction(
     return sanitize_hdr(rgb / w_sum);
 }
 
+struct MainSurfaceIn {
+    world_pos: vec3<f32>,
+    local_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    uv: vec2<f32>,
+    inst_idx: u32,
+}
+
+struct MainSurfaceEval {
+    geo_n: vec3<f32>,
+    v: vec3<f32>,
+    n: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    sss_strength: f32,
+    sss_curvature: f32,
+    emissive: vec3<f32>,
+    alpha: f32,
+}
+
 // __SCRIM_SURFACE_HOOK_DECL__
-@fragment
-fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
+fn eval_main_surface(in: MainSurfaceIn) -> MainSurfaceEval {
     let inst = instances[in.inst_idx];
     let n_len = length(in.world_normal);
     let geo_n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / max(n_len, 1e-6), n_len > 1e-6);
@@ -1590,6 +1610,65 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
 
     var emissive = inst.emissive.xyz * emissive_texel.rgb;
     // __SCRIM_SURFACE_HOOK_CALL__
+
+    return MainSurfaceEval(
+        geo_n,
+        v,
+        n,
+        albedo,
+        metallic,
+        roughness,
+        sss_strength,
+        sss_curvature,
+        emissive,
+        alpha,
+    );
+}
+
+@fragment
+fn fs_pick_base(in: MainOut) -> @location(0) vec2<u32> {
+    let inst = instances[in.inst_idx];
+    let tex_uv = in.uv * inst.uv_transform.xy + inst.uv_transform.zw;
+    let base_texel = textureSample(base_color_tex, material_sampler, tex_uv);
+    let alpha = inst.albedo.w * base_texel.a;
+    if inst.pbr_ext.y >= 0.0 && alpha < inst.pbr_ext.y {
+        discard;
+    }
+    return vec2<u32>(in.inst_idx + 1u, bitcast<u32>(in.clip_pos.z));
+}
+
+@fragment
+fn fs_pick(in: MainOut) -> @location(0) vec2<u32> {
+    _ = eval_main_surface(MainSurfaceIn(
+        in.world_pos,
+        in.local_pos,
+        in.world_normal,
+        in.uv,
+        in.inst_idx,
+    ));
+    return vec2<u32>(in.inst_idx + 1u, bitcast<u32>(in.clip_pos.z));
+}
+
+@fragment
+fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
+    let inst = instances[in.inst_idx];
+    let surf = eval_main_surface(MainSurfaceIn(
+        in.world_pos,
+        in.local_pos,
+        in.world_normal,
+        in.uv,
+        in.inst_idx,
+    ));
+    let geo_n = surf.geo_n;
+    let v = surf.v;
+    let n = surf.n;
+    let albedo = surf.albedo;
+    let metallic = surf.metallic;
+    let roughness = surf.roughness;
+    let sss_strength = surf.sss_strength;
+    let sss_curvature = surf.sss_curvature;
+    let emissive = surf.emissive;
+    let alpha = surf.alpha;
 
     let t_factor = clamp(inst.transmission_params.x, 0.0, 1.0);
     // Early exit on exact zero coverage for eligible blended (non-cutout, non-transmissive)
