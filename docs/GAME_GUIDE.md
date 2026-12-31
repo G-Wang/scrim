@@ -139,7 +139,10 @@ A rotating tool released from a moving hand needs more than the owner's velocity
    for diagnosis. Turning tracing off must leave gameplay unchanged.
 
 Place the listener and emitter in world space. Capture the `scrim-audio` mix with
-an `AudioCursor` and a sink. Call `drain_sim` after steps and verify `blocks_missed == 0`.
+an `AudioCursor` and a sink. Keep `AudioConfig::mix_in_step` enabled (default;
+disabling it leaves the tap ring empty), drain with `drain_sim` within the
+`64`-block `TapRing` capacity (~0.34 s at 48 kHz), and verify `blocks_missed == 0`
+on each drain plus cumulative `blocks_read > 0` across the run.
 Try an impact, sustained rest and enough simultaneous
 hits to exhaust a voice budget. Check `audio::audible` alongside `audio::no_clip`
 and inspect dropped and stolen voices. A silent mix can have perfect headroom.
@@ -235,7 +238,7 @@ A drawn menu alone does not decide who gets input.
   for [UI compositing](../crates/scrim-platform/tests/ui_overlay.rs).
   Match pointer coordinates to the rendered viewport. Try a small viewport,
   doubled scale, the last item in a long list and focus loss while a key is held.
-  Check `ui::readable` and `ui::no_unreachable_focus`. Also assert the gameplay
+  Check `ui::readable` (which already checks `ui::no_unreachable_focus`). Also assert the gameplay
   consequence, such as an unchanged ammunition count.
 
 ```sh
@@ -260,13 +263,16 @@ place? Did extraction submit it? Which surface actually covered the pixel?
 
 Try a healthy scene, then run the **same checks** against a planted failure.
 The first command needs no graphics adapter. The clips need a supported adapter,
-including a suitable software Vulkan implementation on a headless host.
+including a suitable software Vulkan implementation on a headless host (pass
+`--backend software` on Linux to target Lavapipe deterministically, or `--backend auto`
+on macOS/Windows).
 
 ```sh
 mkdir -p .scrim-out
 cargo run --locked -p scrim-sandbox -- inspect examples/sandbox/scenarios/courtyard.toml --at 60
+# Linux Lavapipe; use --backend auto on macOS/Windows
 cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard.toml \
-  --at 0,60 --width 320 --height 180 --backend auto --out .scrim-out/clear.png \
+  --at 0,60 --width 320 --height 180 --backend software --out .scrim-out/clear.png \
   --check grounded:rover_0:0.0:0.05 --check no_overlap:rover_0:beacon_pillar:0.0
 ```
 
@@ -277,8 +283,9 @@ above the floor and intersects the pillar. Check `checked_samples` on both runs.
 A missing adapter or a usage error would invalidate the exercise.
 
 ```sh
+# Linux Lavapipe; use --backend auto on macOS/Windows
 cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/visual_bugs.toml \
-  --at 0,60 --width 320 --height 180 --backend auto --out .scrim-out/fault.png \
+  --at 0,60 --width 320 --height 180 --backend software --out .scrim-out/fault.png \
   --check grounded:rover_0:0.0:0.05 --check no_overlap:rover_0:beacon_pillar:0.0
 ```
 
@@ -298,9 +305,11 @@ Pair a visual check with a gameplay assertion and review the sequence.
 Start with a [`scrim-kit` surface preset](../crates/scrim-kit/src/surface_presets.rs)
 (feature `surface-presets`) before writing custom WGSL.
 For [transmission](../crates/scrim-render/src/renderer/refraction_tests.rs),
-set `frame.post_fx.hdr_pipeline = true`, use a positive transmission factor
-and a non-white tint. Check `frame_rendering_telemetry` for a fallback reason
-and `last_render_stats()` for a nonzero `refraction_passes` count.
+set `frame.post_fx.hdr_pipeline = true` and a positive transmission factor (plus
+a non-white `attenuation_color` for color tinting, and `with_attenuation_distance`
+for Beer–Lambert depth absorption). Check `frame_rendering_telemetry` for
+`refraction_active == true` and `refraction_fallback_reason == None`, and
+`last_render_stats()` for a nonzero `refraction_passes` count.
 Thickness controls refraction displacement. Attenuation distance is a separate
 control measured in meters. Compare against constant tint with the distance unset.
 Test screen edges and missing opaque receivers because this uses screen data.
