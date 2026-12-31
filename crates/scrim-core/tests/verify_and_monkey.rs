@@ -224,7 +224,7 @@ fn atomic_sim_snapshots_tails_pending_inputs_and_corruption_rollback() {
         .unwrap();
 
     // Attach a presentation EventCursor ONLY to `sim_a` so `sim_a.snapshot()` carries
-    // an unhashed presentation tail (`SCRSNPT1`), while `sim_b.snapshot()` does not (`SCRSNAP1`).
+    // an unhashed presentation tail (`SCRSNPT2`), while `sim_b.snapshot()` does not (`SCRSNAP2`).
     let mut cursor_a = sim_a
         .event_cursor::<PulseEvent>(Tail::Seconds(5.0))
         .unwrap();
@@ -274,8 +274,8 @@ fn atomic_sim_snapshots_tails_pending_inputs_and_corruption_rollback() {
     assert_eq!(sim_a.hash().unwrap(), sim_b.hash().unwrap());
     let snap_with_tail = sim_a.try_snapshot().unwrap();
     let snap_plain = sim_b.try_snapshot().unwrap();
-    assert!(snap_with_tail.starts_with(b"SCRSNPT1"));
-    assert!(snap_plain.starts_with(b"SCRSNAP1"));
+    assert!(snap_with_tail.starts_with(b"SCRSNPT2"));
+    assert!(snap_plain.starts_with(b"SCRSNAP2"));
 
     // Advance `sim_a` and `sim_b` 40 ticks into the future as ground truth.
     sim_a.steps(40).unwrap();
@@ -348,7 +348,7 @@ fn atomic_sim_snapshots_tails_pending_inputs_and_corruption_rollback() {
             .code,
         "E-SNAPSHOT"
     );
-    // 5. Corrupted tail bytes in SCRSNPT1 must NOT mutate world or state!
+    // 5. Corrupted tail bytes in SCRSNPT2 must NOT mutate world or state!
     let mut bad_tail = snap_with_tail.clone();
     *bad_tail.last_mut().unwrap() ^= 0xFF;
     assert_eq!(sim_a.restore(&bad_tail).unwrap_err().code, "E-SNAPSHOT");
@@ -364,7 +364,13 @@ fn atomic_sim_snapshots_tails_pending_inputs_and_corruption_rollback() {
     for b in &mut zero_rng[62..94] {
         *b = 0;
     }
-    assert_eq!(sim_a.restore(&zero_rng).unwrap_err().code, "E-SNAPSHOT");
+    let rng_err = sim_a.restore(&zero_rng).unwrap_err();
+    assert_eq!(rng_err.code, "E-SNAPSHOT");
+    assert!(
+        rng_err.message.contains("all-zero"),
+        "expected all-zero RNG error, got: {}",
+        rng_err.message
+    );
 
     // Verify zero state corruption after all 7 rejected restores!
     assert_eq!(sim_a.hash().unwrap(), pre_hash);
@@ -1074,12 +1080,32 @@ fn regression_p0_1_p0_2_p0_3_snapshot_bounds_future_ticks_and_seed_hash() {
     assert_eq!(sim.hash().unwrap(), pre_hash);
 
     // P0-2: Snapshot with forged future `sent` tick on a pending command (> sim.tick) must be rejected!
-    // Snapshot header tick is at bytes 8..16 (`SCRSNAP1` + tick). Roll tick backward from 3 to 0
-    // so the pending command (`sent = 3`) AND events emitted at earlier ticks violate `<= tick`!
-    let mut forged_past_tick = good_snap.clone();
-    forged_past_tick[8..16].copy_from_slice(&0u64.to_le_bytes());
-    let err = sim.restore(&forged_past_tick).unwrap_err();
-    assert_eq!(err.code, "E-SNAPSHOT");
+    // After 3 steps (`0, 1, 2`), `pulse_event` has `floor == 2` while the pending `action_cmd`
+    // has `sent == 3`. Patching header tick (`SCRSNAP2` + bytes 8..16) to `2` keeps event
+    // floors valid (`2 <= 2`) so `CommandState::decode_pending` itself catches `sent > tick`!
+    let mut forged_cmd_tick = good_snap.clone();
+    forged_cmd_tick[8..16].copy_from_slice(&2u64.to_le_bytes());
+    let err_cmd = sim.restore(&forged_cmd_tick).unwrap_err();
+    assert_eq!(err_cmd.code, "E-SNAPSHOT");
+    assert!(
+        err_cmd
+            .message
+            .contains("has sent tick 3 beyond snapshot tick 2"),
+        "expected pending-command sent>tick error, got: {}",
+        err_cmd.message
+    );
+    assert_eq!(sim.hash().unwrap(), pre_hash);
+
+    // Patching header tick to `0` fails earlier on `pulse_event` floor (`2 > 0`).
+    let mut forged_event_floor = good_snap.clone();
+    forged_event_floor[8..16].copy_from_slice(&0u64.to_le_bytes());
+    let err_floor = sim.restore(&forged_event_floor).unwrap_err();
+    assert_eq!(err_floor.code, "E-SNAPSHOT");
+    assert!(
+        err_floor.message.contains("beyond snapshot tick 0"),
+        "expected event-floor beyond snapshot tick error, got: {}",
+        err_floor.message
+    );
     assert_eq!(sim.hash().unwrap(), pre_hash);
 
     // Also test future event tick directly (world with an event at tick 4, snapshot header forged to tick 1)
@@ -1093,12 +1119,18 @@ fn regression_p0_1_p0_2_p0_3_snapshot_bounds_future_ticks_and_seed_hash() {
         ev_sim.step().unwrap();
     }
     let tailed = ev_sim.try_snapshot().unwrap();
-    assert!(tailed.starts_with(b"SCRSNPT1"));
+    assert!(tailed.starts_with(b"SCRSNPT2"));
     let mut forged_tail = tailed.clone();
-    // Wrapper: 8 (SCRSNPT1) + 8 (state_len) + 8 (SCRSNAP1) = 24 -> bytes 24..32 are `tick`!
+    // Wrapper: 8 (SCRSNPT2) + 8 (state_len) + 8 (SCRSNAP2) = 24 -> bytes 24..32 are `tick`!
     forged_tail[24..32].copy_from_slice(&1u64.to_le_bytes());
     let pre_ev_hash = ev_sim.hash().unwrap();
-    assert_eq!(ev_sim.restore(&forged_tail).unwrap_err().code, "E-SNAPSHOT");
+    let err_tail_tick = ev_sim.restore(&forged_tail).unwrap_err();
+    assert_eq!(err_tail_tick.code, "E-SNAPSHOT");
+    assert!(
+        err_tail_tick.message.contains("beyond snapshot tick 1"),
+        "expected tailed event beyond snapshot tick error, got: {}",
+        err_tail_tick.message
+    );
     assert_eq!(ev_sim.hash().unwrap(), pre_ev_hash);
 }
 

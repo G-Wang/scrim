@@ -653,6 +653,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_angular_motion_hash".to_string(),
         case_m8_anim_angular_motion_hash(),
     );
+    cases.insert(
+        "m8::core_snapshot_layout_id_hash".to_string(),
+        case_m8_core_snapshot_layout_id_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -1766,13 +1770,13 @@ fn case_m2_monkey_fuzz_10k_and_replay() -> u64 {
         );
         if tick == 4_000 {
             let bytes = sim.try_snapshot().unwrap();
-            assert!(bytes.starts_with(b"SCRSNPT1"));
+            assert!(bytes.starts_with(b"SCRSNPT2"));
             snap_4k = Some(bytes);
-            cursor = None; // drop cursor so tick 7,500 takes a plain SCRSNAP1 snapshot
+            cursor = None; // drop cursor so tick 7,500 takes a plain SCRSNAP2 snapshot
         }
         if tick == 7_500 {
             let bytes = sim.try_snapshot().unwrap();
-            assert!(bytes.starts_with(b"SCRSNAP1"));
+            assert!(bytes.starts_with(b"SCRSNAP2"));
             snap_7500 = Some(bytes);
         }
         if tick % 2_500 == 0 {
@@ -10909,6 +10913,156 @@ fn case_m8_anim_angular_motion_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_core_snapshot_layout_id_hash() -> u64 {
+    use scrim_core::{App, Config, Ctx, Error, Tail};
+
+    mod v1 {
+        use super::*;
+        reflect_enum! {
+            pub enum Mode {
+                Idle,
+                Active,
+            }
+        }
+        reflect! {
+            pub struct Inner {
+                pub pos: Vec3 = Vec3::ZERO,
+                pub mode: Mode = Mode::Idle,
+            }
+        }
+        reflect! {
+            pub struct Holder {
+                pub inner: Inner,
+                pub weight: f32 = 1.0,
+            }
+        }
+        reflect! {
+            pub struct PingEvent {
+                pub inner: Inner,
+            }
+        }
+        reflect! {
+            pub struct PingCmd {
+                pub inner: Inner,
+            }
+        }
+    }
+
+    mod v2 {
+        use super::*;
+        reflect_enum! {
+            pub enum Mode {
+                Idle,
+                Active,
+            }
+        }
+        reflect! {
+            pub struct Inner {
+                pub pos: Vec3 = Vec3::ZERO,
+                pub prev_origin: Vec3 = Vec3::ZERO,
+                pub mode: Mode = Mode::Idle,
+            }
+        }
+        reflect! {
+            pub struct Holder {
+                pub inner: Inner,
+                pub weight: f32 = 1.0,
+            }
+        }
+        reflect! {
+            pub struct PingEvent {
+                pub inner: Inner,
+            }
+        }
+        reflect! {
+            pub struct PingCmd {
+                pub inner: Inner,
+            }
+        }
+    }
+
+    fn step_v1(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let mut hs = ctx.write::<v1::Holder>()?;
+        for (_, mut h) in hs.iter_mut() {
+            h.weight += ctx.dt();
+        }
+        Ok(())
+    }
+
+    fn step_v2(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let mut hs = ctx.write::<v2::Holder>()?;
+        for (_, mut h) in hs.iter_mut() {
+            h.weight += ctx.dt();
+        }
+        Ok(())
+    }
+
+    let mut app_v1 = App::new();
+    app_v1.tick_hz = 60;
+    app_v1
+        .component::<v1::Holder>()
+        .event::<v1::PingEvent>()
+        .action("go", "Go")
+        .command::<v1::PingCmd>("Ping");
+    app_v1.system("g::step", step_v1).writes::<v1::Holder>();
+    app_v1
+        .schedule("[[tick]]\nname = \"g::step\"\n")
+        .expect("v1 schedule");
+
+    let mut app_v2 = App::new();
+    app_v2.tick_hz = 60;
+    app_v2
+        .component::<v2::Holder>()
+        .event::<v2::PingEvent>()
+        .action("go", "Go")
+        .command::<v2::PingCmd>("Ping");
+    app_v2.system("g::step", step_v2).writes::<v2::Holder>();
+    app_v2
+        .schedule("[[tick]]\nname = \"g::step\"\n")
+        .expect("v2 schedule");
+
+    let mut sim_v1 = app_v1.build(&Config::default()).expect("build v1");
+    let mut sim_v2 = app_v2.build(&Config::default()).expect("build v2");
+    let _cur = sim_v1
+        .event_cursor::<v1::PingEvent>(Tail::Seconds(5.0))
+        .expect("cursor");
+    let e = sim_v1.world.spawn();
+    sim_v1.world.insert(e, v1::Holder::default());
+    sim_v1.command(v1::PingCmd::default()).expect("cmd");
+    sim_v1.steps(3).expect("steps");
+    sim_v1.command(v1::PingCmd::default()).expect("pending cmd");
+
+    let snap_v1 = sim_v1.try_snapshot().expect("snapshot v1");
+    assert!(snap_v1.starts_with(b"SCRSNPT2"));
+
+    let mut rt_v1 = app_v1.build(&Config::default()).expect("rt v1");
+    rt_v1.restore(&snap_v1).expect("same-layout restore");
+    assert_eq!(rt_v1.hash().unwrap(), sim_v1.hash().unwrap());
+
+    let pre_v2 = sim_v2.state_hash().unwrap();
+    let err_drift = sim_v2.restore(&snap_v1).unwrap_err();
+    assert_eq!(err_drift.code, "E-SNAPSHOT");
+    assert!(err_drift.message.contains("schema mismatch"));
+    assert_eq!(sim_v2.state_hash().unwrap(), pre_v2);
+
+    let err_legacy = sim_v1.restore(b"SCRSNAP1legacy").unwrap_err();
+    assert_eq!(err_legacy.code, "E-SNAPSHOT");
+    assert!(err_legacy.message.contains("SCRSNAP1/SCRSNPT1"));
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::core_snapshot_layout_id_hash");
+    h.write_u64(sim_v1.schema_hash());
+    h.write_u64(sim_v2.schema_hash());
+    h.write_u64(sim_v1.world.schema_hash());
+    h.write_u64(sim_v2.world.schema_hash());
+    h.write_str(&sim_v1.layout_id());
+    h.write_str(&sim_v2.layout_id());
+    h.write_u64(sim_v1.world.info()[sim_v1.world.index_by_name("holder").unwrap()].schema_hash());
+    h.write_u64(sim_v2.world.info()[sim_v2.world.index_by_name("holder").unwrap()].schema_hash());
+    h.write_u64(rt_v1.state_hash().unwrap());
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -11318,7 +11472,11 @@ mod tests {
             report.cases.get("m8::anim_angular_motion_hash"),
             Some(&0x34af_9bb8_187c_4b6d)
         );
-        assert_eq!(report.aggregate_hash, 0x569d_ebe4_5728_abea);
+        assert_eq!(
+            report.cases.get("m8::core_snapshot_layout_id_hash"),
+            Some(&0xdde1_cb93_2820_8b26)
+        );
+        assert_eq!(report.aggregate_hash, 0xb92e_b333_2870_d597);
     }
 
     #[test]

@@ -819,6 +819,13 @@ fn world_atomic_snapshot_restore_validation_and_canonical_hash() {
     assert_eq!(baseline.canonical_hash(), baseline_hash);
 
     // Corrupt column referencing a DEAD entity (`e1` at index 1, gen 0) rejected atomically.
+    let mut w_one = World::new();
+    w_one.register_component::<Pos>().unwrap();
+    let pos_schema = w_one.info()[0].schema_hash();
+    let live0 = w_one.spawn();
+    w_one.insert(live0, Pos { p: Vec3::ONE });
+    let before_hash = w_one.canonical_hash();
+
     let mut dead_row_snap = Vec::new();
     let mut dead_ents = Entities::default();
     let d0 = dead_ents.alloc();
@@ -828,6 +835,7 @@ fn world_atomic_snapshot_restore_validation_and_canonical_hash() {
     1u32.put(&mut dead_row_snap); // 1 store
     String::from("pos").put(&mut dead_row_snap);
     0u8.put(&mut dead_row_snap); // Kind::Component
+    pos_schema.put(&mut dead_row_snap);
     let mut col_bytes = Vec::new();
     1u32.put(&mut col_bytes); // 1 row
     d1.put(&mut col_bytes); // DEAD entity!
@@ -836,14 +844,12 @@ fn world_atomic_snapshot_restore_validation_and_canonical_hash() {
     (col_bytes.len() as u64).put(&mut dead_row_snap);
     dead_row_snap.extend_from_slice(&col_bytes);
 
-    let mut w_one = World::new();
-    w_one.register_component::<Pos>().unwrap();
-    let live0 = w_one.spawn();
-    w_one.insert(live0, Pos { p: Vec3::ONE });
-    let before_hash = w_one.canonical_hash();
-    assert_eq!(
-        w_one.from_bytes(&dead_row_snap).unwrap_err().code,
-        "E-SNAPSHOT"
+    let dead_err = w_one.from_bytes(&dead_row_snap).unwrap_err();
+    assert_eq!(dead_err.code, "E-SNAPSHOT");
+    assert!(
+        dead_err.message.contains("dead or invalid entity"),
+        "expected dead-entity error, got: {}",
+        dead_err.message
     );
     assert_eq!(w_one.canonical_hash(), before_hash);
 
@@ -856,6 +862,7 @@ fn world_atomic_snapshot_restore_validation_and_canonical_hash() {
     1u32.put(&mut dup_row_snap);
     String::from("pos").put(&mut dup_row_snap);
     0u8.put(&mut dup_row_snap);
+    pos_schema.put(&mut dup_row_snap);
     let mut dup_col = Vec::new();
     2u32.put(&mut dup_col);
     d0.put(&mut dup_col);
@@ -866,9 +873,12 @@ fn world_atomic_snapshot_restore_validation_and_canonical_hash() {
     Reflect::put(&Pos::default(), &mut dup_col);
     (dup_col.len() as u64).put(&mut dup_row_snap);
     dup_row_snap.extend_from_slice(&dup_col);
-    assert_eq!(
-        w_one.from_bytes(&dup_row_snap).unwrap_err().code,
-        "E-SNAPSHOT"
+    let dup_err = w_one.from_bytes(&dup_row_snap).unwrap_err();
+    assert_eq!(dup_err.code, "E-SNAPSHOT");
+    assert!(
+        dup_err.message.contains("duplicate row"),
+        "expected duplicate-row error, got: {}",
+        dup_err.message
     );
     assert_eq!(w_one.canonical_hash(), before_hash);
 
@@ -1020,11 +1030,14 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
 
     // P0 #2: Calling `take_tail_with` onto a world that ALREADY holds tail events
     // (even with a forged `old = 0, floor = 6` trying to pull E@5 into the window) MUST FAIL!
+    let hit_schema = w.info()[w.index_by_name("hit_event").unwrap()].schema_hash();
+    let alt_hit_schema = w.info()[w.index_by_name("alt_hit_event").unwrap()].schema_hash();
     let mut forged_pull = Vec::new();
     10u64.put(&mut forged_pull); // orders
     2u32.put(&mut forged_pull); // 2 event stores
     // Store 0: hit_event with floor = 6, old = 0, total = 3
     String::from("hit_event").put(&mut forged_pull);
+    hit_schema.put(&mut forged_pull);
     let mut hit_tail = Vec::new();
     6u64.put(&mut hit_tail); // forged floor = 6
     0u32.put(&mut hit_tail); // old = 0
@@ -1037,6 +1050,7 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
     forged_pull.extend_from_slice(&hit_tail);
     // Store 1: alt_hit_event empty
     String::from("alt_hit_event").put(&mut forged_pull);
+    alt_hit_schema.put(&mut forged_pull);
     let mut alt_tail = Vec::new();
     10u64.put(&mut alt_tail);
     0u32.put(&mut alt_tail);
@@ -1044,11 +1058,16 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
     (alt_tail.len() as u64).put(&mut forged_pull);
     forged_pull.extend_from_slice(&alt_tail);
 
-    assert_eq!(
-        w.take_tail_with(&forged_pull, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let forged_pull_err = w
+        .take_tail_with(&forged_pull, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(forged_pull_err.code, "E-SNAPSHOT");
+    assert!(
+        forged_pull_err
+            .message
+            .contains("already contains tail events"),
+        "expected duplicate-tail rejection, got: {}",
+        forged_pull_err.message
     );
     assert_eq!(w.canonical_hash(), hash_before);
     assert_eq!(w.events::<HitEvent>().window_len(), 1);
@@ -1097,6 +1116,7 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
         orders.put(&mut buf);
         2u32.put(&mut buf);
         String::from("hit_event").put(&mut buf);
+        hit_schema.put(&mut buf);
         let mut ht = Vec::new();
         floor.put(&mut ht);
         (front.len() as u32).put(&mut ht);
@@ -1112,6 +1132,7 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
         (ht.len() as u64).put(&mut buf);
         buf.extend_from_slice(&ht);
         String::from("alt_hit_event").put(&mut buf);
+        alt_hit_schema.put(&mut buf);
         let mut at = Vec::new();
         floor.put(&mut at);
         0u32.put(&mut at);
@@ -1123,48 +1144,60 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
 
     // P0 #2: Forged floor = 11 pushes existing window event E@9 out of window -> REJECTED!
     let bad_floor_high = make_tail(10, 11, &[], &[(0.15, 0)]);
-    assert_eq!(
-        fresh
-            .take_tail_with(&bad_floor_high, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_fh = fresh
+        .take_tail_with(&bad_floor_high, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(err_fh.code, "E-SNAPSHOT");
+    assert!(
+        err_fh
+            .message
+            .contains("does not match restored simulation window"),
+        "expected floor mismatch, got: {}",
+        err_fh.message
     );
 
     // P0 #2: Forged floor = 8 < window event E@9 -> REJECTED!
     let bad_floor_low = make_tail(10, 8, &[], &[(0.15, 0)]);
-    assert_eq!(
-        fresh
-            .take_tail_with(&bad_floor_low, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_fl = fresh
+        .take_tail_with(&bad_floor_low, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(err_fl.code, "E-SNAPSHOT");
+    assert!(
+        err_fl
+            .message
+            .contains("does not match restored simulation window"),
+        "expected floor mismatch, got: {}",
+        err_fl.message
     );
 
     // P0 #2: Forged tail entry at tick 9 (inside window for floor 10) -> REJECTED!
     let bad_front_in_win = make_tail(10, 10, &[(9, HitEvent::default())], &[(0.1, 0), (0.15, 1)]);
-    assert_eq!(
-        fresh
-            .take_tail_with(&bad_front_in_win, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_fiw = fresh
+        .take_tail_with(&bad_front_in_win, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(err_fiw.code, "E-SNAPSHOT");
+    assert!(
+        err_fiw.message.contains("falls inside simulation window"),
+        "expected in-window tail rejection, got: {}",
+        err_fiw.message
     );
 
     // P1 #5: Negative time, f64::MAX time, NaN time, order >= max_orders, non-increasing order -> ALL REJECTED!
-    for bad_meta in [
-        vec![(-1.0, 0)],
-        vec![(f64::MAX, 0)],
-        vec![(f64::NAN, 0)],
-        vec![(0.15, 10)], // order == max_orders
+    for (bad_meta, expected_sub) in [
+        (vec![(-1.0, 0)], "invalid send time"),
+        (vec![(f64::MAX, 0)], "invalid send time"),
+        (vec![(f64::NAN, 0)], "invalid send time"),
+        (vec![(0.15, 10)], "out of bounds for world orders"), // order == max_orders
     ] {
         let bad = make_tail(10, 10, &[], &bad_meta);
-        assert_eq!(
-            fresh
-                .take_tail_with(&bad, &mut DecodeCtx::default())
-                .unwrap_err()
-                .code,
-            "E-SNAPSHOT"
+        let err_m = fresh
+            .take_tail_with(&bad, &mut DecodeCtx::default())
+            .unwrap_err();
+        assert_eq!(err_m.code, "E-SNAPSHOT");
+        assert!(
+            err_m.message.contains(expected_sub),
+            "expected `{expected_sub}`, got: {}",
+            err_m.message
         );
     }
     let bad_dup_order = make_tail(
@@ -1173,12 +1206,14 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
         &[(5, HitEvent::default())],
         &[(0.08, 2), (0.15, 2)], // duplicate order
     );
-    assert_eq!(
-        fresh
-            .take_tail_with(&bad_dup_order, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_dup = fresh
+        .take_tail_with(&bad_dup_order, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(err_dup.code, "E-SNAPSHOT");
+    assert!(
+        err_dup.message.contains("not strictly increasing"),
+        "expected non-increasing order error, got: {}",
+        err_dup.message
     );
 
     // Valid tail succeeds, preserves hash, and cannot be applied a second time!
@@ -1187,23 +1222,30 @@ fn events_send_validation_and_tail_forgeries_are_rejected_atomically() {
         .unwrap();
     assert_eq!(fresh.canonical_hash(), hash_before);
     assert_eq!(fresh.events::<HitEvent>().retained_len(), 3);
-    assert_eq!(
-        fresh
-            .take_tail_with(&tail, &mut DecodeCtx::default())
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_twice = fresh
+        .take_tail_with(&tail, &mut DecodeCtx::default())
+        .unwrap_err();
+    assert_eq!(err_twice.code, "E-SNAPSHOT");
+    assert!(
+        err_twice.message.contains("already contains tail events"),
+        "expected duplicate-tail rejection, got: {}",
+        err_twice.message
     );
 }
 
 #[test]
 fn events_decode_fresh_span_floor_infinity_tail_lost_and_same_world_restore() {
     // P1 #3: `Events::decode_fresh` rejects window spanning >= 2 ticks (tick 0 and tick 2).
+    let mut w = World::new();
+    let ev_store = w.register_event::<HitEvent>().unwrap();
+    let hit_schema = w.info()[ev_store].schema_hash();
+
     let mut bad_span_snap = Vec::new();
     Entities::default().put(&mut bad_span_snap);
     1u32.put(&mut bad_span_snap);
     String::from("hit_event").put(&mut bad_span_snap);
     2u8.put(&mut bad_span_snap); // Kind::Event
+    hit_schema.put(&mut bad_span_snap);
     let mut ev_bytes = Vec::new();
     2u64.put(&mut ev_bytes); // next = 2
     2u32.put(&mut ev_bytes); // n = 2
@@ -1216,9 +1258,15 @@ fn events_decode_fresh_span_floor_infinity_tail_lost_and_same_world_restore() {
     (ev_bytes.len() as u64).put(&mut bad_span_snap);
     bad_span_snap.extend_from_slice(&ev_bytes);
 
-    let mut w = World::new();
-    let ev_store = w.register_event::<HitEvent>().unwrap();
-    assert_eq!(w.from_bytes(&bad_span_snap).unwrap_err().code, "E-SNAPSHOT");
+    let err_span = w.from_bytes(&bad_span_snap).unwrap_err();
+    assert_eq!(err_span.code, "E-SNAPSHOT");
+    assert!(
+        err_span
+            .message
+            .contains("exceeds 2-tick simulation window"),
+        "expected 2-tick span error, got: {}",
+        err_span.message
+    );
 
     // Also test corrupt `seq` and regressed `tick` in `Events::decode_fresh`.
     let make_ev_snap = |next: u64, rows: &[(u64, u64)]| {
@@ -1227,6 +1275,7 @@ fn events_decode_fresh_span_floor_infinity_tail_lost_and_same_world_restore() {
         1u32.put(&mut buf);
         String::from("hit_event").put(&mut buf);
         2u8.put(&mut buf);
+        hit_schema.put(&mut buf);
         let mut eb = Vec::new();
         next.put(&mut eb);
         (rows.len() as u32).put(&mut eb);
@@ -1239,17 +1288,23 @@ fn events_decode_fresh_span_floor_infinity_tail_lost_and_same_world_restore() {
         buf.extend_from_slice(&eb);
         buf
     };
-    assert_eq!(
-        w.from_bytes(&make_ev_snap(2, &[(9, 0), (1, 0)]))
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_seq = w
+        .from_bytes(&make_ev_snap(2, &[(9, 0), (1, 0)]))
+        .unwrap_err();
+    assert_eq!(err_seq.code, "E-SNAPSHOT");
+    assert!(
+        err_seq.message.contains("has sequence"),
+        "expected corrupt sequence error, got: {}",
+        err_seq.message
     );
-    assert_eq!(
-        w.from_bytes(&make_ev_snap(2, &[(0, 5), (1, 4)]))
-            .unwrap_err()
-            .code,
-        "E-SNAPSHOT"
+    let err_reg = w
+        .from_bytes(&make_ev_snap(2, &[(0, 5), (1, 4)]))
+        .unwrap_err();
+    assert_eq!(err_reg.code, "E-SNAPSHOT");
+    assert!(
+        err_reg.message.contains("regressed below previous tick"),
+        "expected regressed tick error, got: {}",
+        err_reg.message
     );
 
     // P1 #3: `decode_fresh` restores `floor = prev_tick` so `store_out_of_range` works after tail-less restore!
@@ -1596,14 +1651,18 @@ fn world_fallible_accessors_schema_mismatches_zst_and_budgets() {
     1u32.put(&mut inner_trailing);
     String::from("pos").put(&mut inner_trailing);
     0u8.put(&mut inner_trailing);
+    w_count.info()[0].schema_hash().put(&mut inner_trailing);
     let mut col_with_extra = Vec::new();
     0u32.put(&mut col_with_extra); // 0 rows
     col_with_extra.push(0xaa); // unexpected trailing byte inside store!
     (col_with_extra.len() as u64).put(&mut inner_trailing);
     inner_trailing.extend_from_slice(&col_with_extra);
-    assert_eq!(
-        w_count.from_bytes(&inner_trailing).unwrap_err().code,
-        "E-SNAPSHOT"
+    let trailing_err = w_count.from_bytes(&inner_trailing).unwrap_err();
+    assert_eq!(trailing_err.code, "E-SNAPSHOT");
+    assert!(
+        trailing_err.message.contains("trailing bytes"),
+        "expected trailing-bytes error, got: {}",
+        trailing_err.message
     );
 
     // P2 #3: Sparse-gap `Column::decode_fresh` rejects sparse-index allocation exceeding `max_alloc_bytes`
