@@ -588,6 +588,16 @@ impl SkinUploadPlan {
             .iter()
             .filter_map(|inst| inst.skin_palette)
             .collect();
+        Self::build_for_palettes(device, frame, referenced)
+    }
+
+    /// Plans dynamic uniform offsets for an explicit set of referenced skin palette keys,
+    /// validating against device limits up front.
+    pub(super) fn build_for_palettes(
+        device: &wgpu::Device,
+        frame: &Frame,
+        referenced: BTreeSet<u64>,
+    ) -> Result<Option<Self>, Error> {
         if referenced.is_empty() {
             return Ok(None);
         }

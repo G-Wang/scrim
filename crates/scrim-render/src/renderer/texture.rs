@@ -17,6 +17,13 @@ pub(super) const MAX_CACHED_GROUPS: usize = 512;
 /// `[base_color, normal, metallic_roughness, emissive, micro_detail, lightmap]`.
 pub(super) type MaterialTextureKey = [Option<u64>; 6];
 
+#[derive(Clone, Copy)]
+pub(super) struct TexturePrepareOpts {
+    pub(super) include_sun_filter: bool,
+    pub(super) include_surface_field: bool,
+    pub(super) byte_limit: usize,
+}
+
 pub(super) fn material_key(m: &Material) -> MaterialTextureKey {
     [
         m.base_color_texture,
@@ -499,21 +506,44 @@ impl TextureCache {
         instances: &[crate::Instance],
         byte_limit: usize,
     ) {
+        self.prepare_for_keys(
+            device,
+            queue,
+            frame,
+            instances.iter().map(|inst| material_key(&inst.material)),
+            TexturePrepareOpts {
+                include_sun_filter: true,
+                include_surface_field: true,
+                byte_limit,
+            },
+        );
+    }
+
+    pub(super) fn prepare_for_keys(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &Frame,
+        material_keys: impl Iterator<Item = MaterialTextureKey>,
+        opts: TexturePrepareOpts,
+    ) {
         if frame.textures.is_empty() {
             return;
         }
         let mut used_keys = BTreeSet::new();
         let mut used_tuples = BTreeSet::new();
-        if let Some((filter_key, _)) = resolve_sun_light_filter(&frame.sun).ok().flatten()
+        if opts.include_sun_filter
+            && let Some((filter_key, _)) = resolve_sun_light_filter(&frame.sun).ok().flatten()
             && frame.textures.contains_key(&filter_key)
         {
             used_keys.insert(filter_key);
         }
-        if let Some((field_key, _)) = resolve_surface_field(frame) {
+        if opts.include_surface_field
+            && let Some((field_key, _)) = resolve_surface_field(frame)
+        {
             used_keys.insert(field_key);
         }
-        for inst in instances {
-            let tuple = material_key(&inst.material);
+        for tuple in material_keys {
             if tuple != [None; 6] {
                 used_tuples.insert(tuple);
                 for key in tuple.into_iter().flatten() {
@@ -544,7 +574,7 @@ impl TextureCache {
             bytes += image.resident_byte_size();
             count += 1;
         }
-        while count > MAX_CACHED_TEXTURES || bytes > byte_limit {
+        while count > MAX_CACHED_TEXTURES || bytes > opts.byte_limit {
             // The validated frame alone fits, so a cold entry must exist.
             let (&key, item) = self
                 .images

@@ -462,9 +462,13 @@ impl SurfaceShaderCache {
     pub(super) fn get(&self, key: &SurfacePipelineKey) -> Option<&wgpu::RenderPipeline> {
         self.pipelines.get(key).map(|entry| &entry.pipeline)
     }
+
+    pub(super) fn module(&self, hash: &[u64; 2]) -> Option<&wgpu::ShaderModule> {
+        self.modules.get(hash).map(|entry| &entry.module)
+    }
 }
 
-fn compile_surface_shader_module(
+pub(super) fn compile_surface_shader_module(
     device: &wgpu::Device,
     shader_key: u64,
     shader: &SurfaceShaderData,

@@ -55,6 +55,9 @@ mod msaa_tests;
 mod passes;
 #[cfg(test)]
 mod pbr_material_tests;
+mod pick;
+#[cfg(test)]
+mod pick_tests;
 mod pipelines;
 mod planar_reflection;
 #[cfg(test)]
@@ -99,6 +102,7 @@ pub use config::{
     SunShadowSplitDiagnostics, SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
+pub use pick::PixelHit;
 pub use surface_shader::{MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES};
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
 pub use timing::{
@@ -110,9 +114,10 @@ use config::PacerQueue;
 use config::compute_frame_rendering_telemetry;
 use gpu::{
     FrameUniformsGpu, GpuMesh, InstanceGpu, LIGHT_VIEW_PROJ_OFFSET, RunEmitter,
-    SurfacePipelineResolver, build_frame_uniforms, build_instance_gpu, diff_instance_span,
-    needs_world_overflow_check, primitive_cache_key, resolve_sun_light_filter,
-    resolve_surface_field, upload_lightmap_uv_vb, upload_mesh, upload_skin_vb,
+    SurfacePipelineResolver, build_frame_uniforms, build_instance_gpu, compute_camera_basis,
+    diff_instance_span, needs_world_overflow_check, primitive_cache_key, resolve_sun_light_filter,
+    resolve_surface_field, resolve_surface_field_uniforms, upload_lightmap_uv_vb, upload_mesh,
+    upload_skin_vb,
 };
 #[cfg(test)]
 use pipelines::{request_adapter, required_limits, should_label_passes};
@@ -192,6 +197,7 @@ pub struct Renderer {
     last_stats: Option<FrameRenderStats>,
     last_shadow_diagnostics: Vec<ViewShadowDiagnostics>,
     timing: timing::TimingState,
+    pick: Option<pick::PickState>,
 }
 
 #[cfg(test)]
