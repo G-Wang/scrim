@@ -1404,6 +1404,7 @@ dependencies = [
  "scrim-stream",
  "scrim-ui",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
 mod hash;
 mod ip_check;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -226,8 +227,8 @@ fn print_usage() {
     eprintln!(
         "Usage: cargo xtask <command> [args]\n\n\
          Commands:\n  \
-           verify [--denylist <path>]                     Run ip-check, fmt, clippy, doc, test, and determinism self-check\n  \
-           wasm-check                                    Lint and run a scrim-core tick and replay under Node.js\n  \
+           verify [--denylist <path>]                     Run ip-check, fmt, clippy, doc, test, isolated feature checks, and determinism self-check\n  \
+           wasm-check                                     Clippy-lint all workspace wasm32-clean crates and run scrim-core clockless tick/replay under Node.js\n  \
            ip-check [--root <dir>] [--denylist <path>]    Scan repository for clean-room / denylist violations\n  \
            hash [--out <path>]                            Emit canonical cross-arch determinism hashes as JSON\n  \
            hash-diff <a> <b>                              Verify two canonical hash JSON files match bit-for-bit\n  \
@@ -334,8 +335,277 @@ fn cmd_hash_diff(left: &Path, right: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Workspace crates guaranteed `wasm32-unknown-unknown`-clean under default features
+/// (all 8 Tier-1 pure simulation crates plus CPU-only Tier-2 `scrim-render-ir`).
+const WASM32_CLEAN_CRATES: &[&str] = &[
+    "scrim-math",
+    "scrim-core",
+    "scrim-physics",
+    "scrim-nav",
+    "scrim-anim",
+    "scrim-stream",
+    "scrim-audio",
+    "scrim-ui",
+    "scrim-render-ir",
+];
+
+/// Workspace Tier-3 crates guaranteed `wasm32-unknown-unknown`-clean with opt-in features enabled.
+const WASM32_FEATURE_CRATES: &[(&str, &str)] = &[("scrim-gltf", "jpeg"), ("scrim-kit", "full")];
+
+/// Workspace members intentionally excluded from `wasm32-unknown-unknown` gating (native-only hosts/tools).
+const NATIVE_ONLY_MEMBERS: &[&str] = &[
+    "crates/scrim",
+    "crates/scrim-render",
+    "examples/sandbox",
+    "xtask",
+];
+
+fn validate_crate_package_name(name: &str, context: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(format!("invalid crate package name `{name}` in {context}"));
+    }
+    Ok(())
+}
+
+fn validate_feature_list(features: &str, context: &str) -> Result<(), String> {
+    if features.trim_matches([' ', '\t']).is_empty() {
+        return Err(format!("empty --features value in {context}"));
+    }
+    let mut saw_token = false;
+    for part in features.split(',') {
+        let part = part.trim_matches([' ', '\t']);
+        if part.is_empty() {
+            return Err(format!(
+                "empty feature token in `--features {features}` ({context})"
+            ));
+        }
+        for token in part.split_ascii_whitespace() {
+            if token.starts_with('-')
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':'))
+            {
+                return Err(format!(
+                    "invalid feature token `{token}` in `--features {features}` ({context})"
+                ));
+            }
+            saw_token = true;
+        }
+    }
+    if !saw_token {
+        return Err(format!("empty --features value in {context}"));
+    }
+    Ok(())
+}
+
+fn validate_member_path(member_path: &str, context: &str) -> Result<(), String> {
+    if member_path.is_empty()
+        || member_path.starts_with('-')
+        || member_path.starts_with('/')
+        || member_path.contains('\\')
+        || member_path.chars().any(char::is_whitespace)
+        || member_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "invalid workspace member path `{member_path}` in {context}"
+        ));
+    }
+    Ok(())
+}
+
+fn wasm_clippy_args<'a>(
+    crates: &[&'a str],
+    features: Option<&'a str>,
+) -> Result<Vec<&'a str>, String> {
+    if crates.is_empty() {
+        return Err("wasm_clippy_args requires at least one workspace crate".to_string());
+    }
+    for &crate_name in crates {
+        validate_crate_package_name(crate_name, "wasm_clippy_args")?;
+    }
+    if let Some(feat) = features {
+        validate_feature_list(feat, "wasm_clippy_args")?;
+    }
+    let mut args = vec!["clippy", "--locked", "--target", "wasm32-unknown-unknown"];
+    for &crate_name in crates {
+        args.push("-p");
+        args.push(crate_name);
+    }
+    if let Some(feat) = features {
+        args.push("--features");
+        args.push(feat);
+    }
+    args.push("--");
+    args.push("-D");
+    args.push("warnings");
+    Ok(args)
+}
+
+fn parse_workspace_members(manifest: &str) -> Result<BTreeSet<String>, String> {
+    let manifest = manifest.strip_prefix('\u{feff}').unwrap_or(manifest);
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("failed to parse workspace Cargo.toml: {e}"))?;
+    let workspace = doc
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "missing `[workspace]` table in Cargo.toml".to_string())?;
+    let members_arr = workspace
+        .get("members")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| "missing `[workspace].members` array in Cargo.toml".to_string())?;
+    if members_arr.is_empty() {
+        return Err("`[workspace].members` is empty".to_string());
+    }
+
+    let mut members = BTreeSet::new();
+    for entry in members_arr {
+        let Some(path) = entry.as_str() else {
+            return Err("non-string entry in `[workspace].members`".to_string());
+        };
+        if path.is_empty() {
+            return Err("empty entry in `[workspace].members`".to_string());
+        }
+        if !members.insert(path.to_string()) {
+            return Err(format!("duplicate entry `{path}` in `[workspace].members`"));
+        }
+    }
+    Ok(members)
+}
+
+fn parse_package_name(manifest: &str) -> Result<String, String> {
+    let manifest = manifest.strip_prefix('\u{feff}').unwrap_or(manifest);
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("failed to parse member Cargo.toml: {e}"))?;
+    let name = doc
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| "missing `[package].name` in member Cargo.toml".to_string())?;
+    validate_crate_package_name(name, "[package].name")?;
+    Ok(name.to_string())
+}
+
+fn check_wasm_crate_coverage(
+    manifest: &str,
+    clean: &[&str],
+    featured: &[(&str, &str)],
+    native_only: &[&str],
+) -> Result<(), String> {
+    let members = parse_workspace_members(manifest)?;
+    let mut classified = BTreeSet::new();
+
+    for &name in clean {
+        validate_crate_package_name(name, "WASM32_CLEAN_CRATES")?;
+        let member_path = format!("crates/{name}");
+        if !classified.insert(member_path.clone()) {
+            return Err(format!(
+                "duplicate wasm32 classification for workspace member `{member_path}`"
+            ));
+        }
+    }
+    for &(name, feat) in featured {
+        validate_crate_package_name(name, "WASM32_FEATURE_CRATES")?;
+        validate_feature_list(feat, &format!("WASM32_FEATURE_CRATES ({name})"))?;
+        let member_path = format!("crates/{name}");
+        if !classified.insert(member_path.clone()) {
+            return Err(format!(
+                "duplicate or overlapping wasm32 classification for workspace member `{member_path}`"
+            ));
+        }
+    }
+    for &member_path in native_only {
+        validate_member_path(member_path, "NATIVE_ONLY_MEMBERS")?;
+        if !classified.insert(member_path.to_string()) {
+            return Err(format!(
+                "duplicate or overlapping native-only classification for workspace member `{member_path}`"
+            ));
+        }
+    }
+
+    let ungated: Vec<&str> = members
+        .difference(&classified)
+        .map(String::as_str)
+        .collect();
+    if !ungated.is_empty() {
+        return Err(format!(
+            "workspace members missing wasm32 classification in xtask: {} \
+             (add each to WASM32_CLEAN_CRATES, WASM32_FEATURE_CRATES, or NATIVE_ONLY_MEMBERS)",
+            ungated.join(", ")
+        ));
+    }
+
+    let stale: Vec<&str> = classified
+        .difference(&members)
+        .map(String::as_str)
+        .collect();
+    if !stale.is_empty() {
+        return Err(format!(
+            "xtask wasm32 classification lists non-members not in [workspace].members: {}",
+            stale.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_workspace_wasm_coverage(root: &Path) -> Result<(), String> {
+    let manifest_path = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+    check_wasm_crate_coverage(
+        &manifest,
+        WASM32_CLEAN_CRATES,
+        WASM32_FEATURE_CRATES,
+        NATIVE_ONLY_MEMBERS,
+    )?;
+
+    for &name in WASM32_CLEAN_CRATES
+        .iter()
+        .chain(WASM32_FEATURE_CRATES.iter().map(|(n, _)| n))
+    {
+        let member_manifest_path = root.join("crates").join(name).join("Cargo.toml");
+        let member_manifest = fs::read_to_string(&member_manifest_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", member_manifest_path.display()))?;
+        let pkg_name = parse_package_name(&member_manifest)?;
+        if pkg_name != name {
+            return Err(format!(
+                "workspace member `crates/{name}` declares `[package].name = \"{pkg_name}\"`, \
+                 which does not match xtask wasm32 crate `{name}`"
+            ));
+        }
+    }
+
+    for &member_path in NATIVE_ONLY_MEMBERS {
+        let member_manifest_path = root.join(member_path).join("Cargo.toml");
+        let member_manifest = fs::read_to_string(&member_manifest_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", member_manifest_path.display()))?;
+        let _ = parse_package_name(&member_manifest)?;
+    }
+
+    Ok(())
+}
+
 fn cmd_wasm_check() -> Result<(), String> {
     let root = workspace_root()?;
+    verify_workspace_wasm_coverage(&root)?;
+
+    let core_lint = wasm_clippy_args(WASM32_CLEAN_CRATES, None)?;
+    run_cargo_labeled("wasm-check", &root, &core_lint, &[])?;
+    for &(crate_name, feat) in WASM32_FEATURE_CRATES {
+        let feat_lint = wasm_clippy_args(&[crate_name], Some(feat))?;
+        run_cargo_labeled("wasm-check", &root, &feat_lint, &[])?;
+    }
+
     let target = [
         "--locked",
         "-p",
@@ -346,10 +616,11 @@ fn cmd_wasm_check() -> Result<(), String> {
         "wasm32-unknown-unknown",
     ];
     let lint = [&["clippy"][..], &target, &["--", "-D", "warnings"]].concat();
-    run_cargo(&root, &lint)?;
+    run_cargo_labeled("wasm-check", &root, &lint, &[])?;
     // Cargo supplies the executable path, including for custom target directories.
     let args = [&["run"][..], &target].concat();
-    run_cargo_with_env(
+    run_cargo_labeled(
+        "wasm-check",
         &root,
         &args,
         &[(
@@ -534,13 +805,22 @@ fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 fn run_cargo_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
+    run_cargo_labeled("verify", root, args, envs)
+}
+
+fn run_cargo_labeled(
+    label: &str,
+    root: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     if envs.is_empty() {
-        eprintln!("[xtask verify] running: cargo {}", args.join(" "));
+        eprintln!("[xtask {label}] running: cargo {}", args.join(" "));
     } else {
         let env_desc: Vec<String> = envs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
         eprintln!(
-            "[xtask verify] running: {} cargo {}",
+            "[xtask {label}] running: {} cargo {}",
             env_desc.join(" "),
             args.join(" ")
         );
@@ -831,5 +1111,241 @@ pub fn probe(a: f32, b: f64, q: Quat, v3: Vec3, v3a: Vec3A, v4: Vec4, m3a: Mat3A
             assert!(resolve_rustdoc_env(None, Some(bad.clone())).is_err());
             assert!(resolve_rustdoc_env(Some(bad), None).is_err());
         }
+    }
+
+    #[test]
+    fn wasm_check_covers_every_wasm32_clean_workspace_crate() {
+        let root = workspace_root().expect("workspace root");
+        verify_workspace_wasm_coverage(&root)
+            .expect("root Cargo.toml members and member package names must match xtask wasm32 classification");
+
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+        let members = parse_workspace_members(&manifest).expect("parse workspace members");
+        assert_eq!(
+            members.len(),
+            WASM32_CLEAN_CRATES.len() + WASM32_FEATURE_CRATES.len() + NATIVE_ONLY_MEMBERS.len()
+        );
+    }
+
+    #[test]
+    fn wasm_crate_coverage_rejects_ungated_stale_and_non_member_entries() {
+        let extra_member = "\
+[workspace]
+members = [
+    \"crates/a\",
+    \"crates/b\",
+    \"crates/scrim-extra\",
+    \"xtask\",
+]
+";
+        let err = check_wasm_crate_coverage(extra_member, &["a"], &[("b", "feat")], &["xtask"])
+            .unwrap_err();
+        assert!(
+            err.contains("crates/scrim-extra"),
+            "unexpected error: {err}"
+        );
+
+        // Entries in default-members, exclude, comments, or another section must not satisfy [workspace].members.
+        let non_member_locations = "\
+[workspace]
+members = [
+    \"crates/a\",
+    # \"crates/b\",
+    \"xtask\",
+]
+default-members = [\"crates/a\", \"crates/b\", \"xtask\"]
+exclude = [\"crates/b\"]
+
+[workspace.package]
+members = [\"crates/b\"]
+";
+        let err = check_wasm_crate_coverage(non_member_locations, &["a", "b"], &[], &["xtask"])
+            .unwrap_err();
+        assert!(
+            err.contains("non-members") && err.contains("crates/b"),
+            "unexpected error: {err}"
+        );
+
+        // Valid TOML edge cases: BOM, CRLF, multiline strings containing bracketed text,
+        // single-quoted strings, quoted/dotted keys, and subtable headers with `]`.
+        let valid_variants = [
+            "\u{feff}[workspace] # header comment\r\n\
+             default-members = [\r\n\
+                 \"crates/a\",\r\n\
+             ]\r\n\
+             members = [\r\n\
+                 \"crates/a\", # inline comment with \"crates/fake\"]\r\n\
+                 'crates/b',\r\n\
+                 \"xtask\",\r\n\
+             ] # trailing comment\r\n",
+            "[workspace]\n\
+             metadata.note = \"\"\"\n\
+             [other]\n\
+             \"\"\"\n\
+             members = [\"crates/a\", \"crates/b\", \"xtask\"]\n",
+            "[workspace]\n\
+             members = [\"crates/a\", \"crates/b\", \"xtask\"]\n\
+             [workspace.metadata]\n\
+             note = '''\n\
+             [workspace]\n\
+             '''\n",
+            "[\"workspace\"]\n\
+             \"members\" = [\"crates/a\", \"crates/b\", \"xtask\"]\n\
+             [workspace.\"a]b\"]\n\
+             k = 1\n",
+            "workspace.members = [\"crates/a\", \"crates/b\", \"xtask\"]",
+        ];
+        for manifest in valid_variants {
+            check_wasm_crate_coverage(manifest, &["a"], &[("b", "jpeg")], &["xtask"])
+                .unwrap_or_else(|e| panic!("valid manifest failed ({e}):\n{manifest}"));
+        }
+
+        let valid_manifest = valid_variants[0];
+        // Duplicates within lists, overlaps across lists, empty/invalid features, and bad native_only paths.
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a", "a"], &[("b", "jpeg")], &["xtask"])
+                .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(
+                valid_manifest,
+                &["a"],
+                &[("b", "jpeg"), ("b", "png")],
+                &["xtask"]
+            )
+            .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(
+                valid_manifest,
+                &["a"],
+                &[("b", "jpeg")],
+                &["xtask", "xtask"]
+            )
+            .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("a", "jpeg")], &["xtask"])
+                .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("b", "   ")], &["xtask"]).is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("b", "jpeg,")], &["xtask"])
+                .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a", "b"], &[], &["crates/a", "xtask"])
+                .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("b", "jpeg")], &[""]).is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("b", "jpeg")], &["../xtask"])
+                .is_err()
+        );
+        assert!(
+            check_wasm_crate_coverage(valid_manifest, &["a"], &[("b", "jpeg")], &["--flag"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_workspace_members_rejects_malformed_manifests() {
+        let cases = [
+            "[package]\nname = \"foo\"\nmembers = [\"crates/a\"]\n",
+            "[package]\nname = \"app\"\ndescription = \"\"\"\n[workspace]\nmembers = [\"crates/a\"]\n\"\"\"\n",
+            "[workspace]\nresolver = \"3\"\n",
+            "[workspace]\nmembers = []\n",
+            "[workspace]\nmembers = [\"\"]\n",
+            "[workspace]\nmembers = ['']\n",
+            "[workspace]\nmembers = [1]\n",
+            "[workspace]\nmembers = [\"crates/a\"\n",
+            "[workspace]\nmembers = [\"crates/a\"] junk\n",
+            "[workspace]\nmembers = [\"crates/a\" \"crates/b\"]\n",
+            "[workspace]\nmembers = [\"crates/a\", , \"crates/b\"]\n",
+            "[workspace]\nmembers = [crates/a]\n",
+            "[workspace]\nmembers = [[\"crates/a\"]]\n",
+            "[workspace]\nmembers = [\"crates/a\", \"crates/a\"]\n",
+            "[workspace]\nmembers = [\"crates\\/a\"]\n",
+            "[workspace]\nmembers = [\"crates/\x00a\"]\n",
+            "[workspace]\nmembers = [\"crates/\x0ca\"]\n",
+            "[]\n[workspace]\nmembers = [\"crates/a\"]\n",
+            "[[]]\n[workspace]\nmembers = [\"crates/a\"]\n",
+            "[workspace\u{00a0}]\nmembers = [\"crates/a\"]\n",
+            "[workspace]\nmembers = [\"crates/a\"]\nmembers = [\"crates/b\"]\n",
+            "[workspace]\nmembers = [\"crates/a\"]\n[workspace]\n",
+        ];
+        for bad in cases {
+            assert!(
+                parse_workspace_members(bad).is_err(),
+                "expected error for malformed manifest:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_package_name_validates_member_manifests() {
+        assert_eq!(
+            parse_package_name("\u{feff}[package]\nname = \"scrim-ui\"\n").unwrap(),
+            "scrim-ui"
+        );
+        assert!(parse_package_name("[workspace]\nmembers = [\"a\"]\n").is_err());
+        assert!(parse_package_name("[package]\nversion = \"0.1.0\"\n").is_err());
+        assert!(parse_package_name("[package]\nname = \"\"\n").is_err());
+        assert!(parse_package_name("[package]\nname = \"--bad\"\n").is_err());
+    }
+
+    #[test]
+    fn wasm_clippy_args_validates_inputs_and_formats_flags() {
+        assert_eq!(
+            wasm_clippy_args(&["scrim-math", "scrim-core"], None).unwrap(),
+            vec![
+                "clippy",
+                "--locked",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "scrim-math",
+                "-p",
+                "scrim-core",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+        assert_eq!(
+            wasm_clippy_args(&["scrim-ui"], Some("demo")).unwrap(),
+            vec![
+                "clippy",
+                "--locked",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "scrim-ui",
+                "--features",
+                "demo",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+        assert!(wasm_clippy_args(&["scrim-kit"], Some("a, b")).is_ok());
+        assert!(wasm_clippy_args(&["scrim-kit"], Some("dep/feat")).is_ok());
+        assert!(wasm_clippy_args(&[], None).is_err());
+        assert!(wasm_clippy_args(&[""], None).is_err());
+        assert!(wasm_clippy_args(&["--all"], None).is_err());
+        assert!(wasm_clippy_args(&[".."], None).is_err());
+        assert!(wasm_clippy_args(&["crates/scrim-ui"], None).is_err());
+        assert!(wasm_clippy_args(&["scrim ui"], None).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("  ")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("jpeg,")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some(",jpeg")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("a,,b")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("--all-features")).is_err());
+        assert!(wasm_clippy_args(&["scrim-ui"], Some("a\u{00a0}b")).is_err());
     }
 }

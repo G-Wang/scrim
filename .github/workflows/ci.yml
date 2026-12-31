@@ -41,11 +41,10 @@ jobs:
           echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
       - name: Run full workspace verification gate
         run: cargo run --locked --package xtask -- verify
-      - name: Check bare WebAssembly tick and replay
+      - name: Lint wasm32-clean workspace crates and check bare scrim-core tick/replay
         run: cargo run --locked --package xtask -- wasm-check
       - name: Verify scrim-render-ir and scrim-render optional feature combinations
         run: |
-          cargo clippy -p scrim-render-ir --target wasm32-unknown-unknown --locked -- -D warnings
           cargo clippy -p scrim-render-ir --features test-support --all-targets --locked -- -D warnings
           cargo test -p scrim-render-ir --features test-support --locked
           cargo clippy -p scrim-render --no-default-features --all-targets --locked -- -D warnings
@@ -55,7 +54,7 @@ jobs:
           cargo test -p scrim-render --no-default-features --features cli --locked
           cargo clippy -p scrim-render --no-default-features --features gpu --all-targets --locked -- -D warnings
           cargo test -p scrim-render --no-default-features --features gpu --locked
-      - name: Verify scrim-gltf optional feature combinations (PNG-only, jpeg, wasm32)
+      - name: Verify scrim-gltf optional feature combinations (PNG-only, jpeg)
         run: |
           cargo clippy -p scrim-gltf --no-default-features --all-targets --locked -- -D warnings
           cargo doc -p scrim-gltf --no-default-features --no-deps --locked
@@ -65,9 +64,8 @@ jobs:
           cargo clippy -p scrim-gltf --all-targets --locked -- -D warnings
           cargo test -p scrim-gltf --locked
           cargo clippy -p scrim-gltf --features jpeg --all-targets --locked -- -D warnings
-          cargo clippy -p scrim-gltf --features jpeg --target wasm32-unknown-unknown --locked -- -D warnings
           cargo test -p scrim-gltf --features jpeg --locked
-      - name: Verify scrim-kit optional feature combinations and wasm32 cleanliness
+      - name: Verify scrim-kit optional feature combinations
         run: |
           cargo clippy -p scrim-kit --no-default-features --all-targets --locked -- -D warnings
           cargo doc -p scrim-kit --no-default-features --no-deps --locked
@@ -77,7 +75,6 @@ jobs:
           cargo clippy -p scrim-kit --no-default-features --features surface-presets --all-targets --locked -- -D warnings
           cargo test -p scrim-kit --no-default-features --features surface-presets --locked
           cargo clippy -p scrim-kit --features full --all-targets --locked -- -D warnings
-          cargo clippy -p scrim-kit --features full --target wasm32-unknown-unknown --locked -- -D warnings
           cargo test -p scrim-kit --features full --locked
       - name: Run offline helper script unit tests
         run: python3 -B -m unittest discover -s scripts -p "test_*.py" -v

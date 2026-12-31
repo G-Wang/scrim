@@ -102,7 +102,7 @@ Scrim keeps core simulation headless, stateless, and free of cross-domain coupli
 
 ### Tier 1 — Core Deterministic Simulation & Native CLI
 
-Pure headless simulation crates (zero mutual domain dependencies, zero OS/GPU deps, bit-exact `x86_64 == arm64`; `scrim-math`, `scrim-core`, `scrim-physics`, and `scrim-anim` are also directly/transitively CI-gated on `wasm32-unknown-unknown`) plus the native agent CLI host:
+Pure headless simulation crates (`wasm32`-clean, zero mutual domain dependencies, zero OS/GPU deps, bit-exact `x86_64 == arm64`; all 8 gated on `wasm32-unknown-unknown` via `cargo xtask wasm-check`) plus the native agent CLI host:
 
 | Crate | Role | Key Guarantees |
 | --- | --- | --- |
@@ -160,7 +160,8 @@ Pure headless simulation crates (zero mutual domain dependencies, zero OS/GPU de
 # 1. Full workspace verification (ip-check, fmt, clippy, rustdoc -D warnings, tests, determinism self-check)
 cargo xtask verify
 
-# Optional bare WebAssembly smoke test for scrim-core (Node.js, no JS bindings)
+# Optional WebAssembly cleanliness gate (all 8 Tier-1 sim crates, scrim-render-ir, scrim-gltf --features jpeg, scrim-kit --features full)
+# plus bare clockless scrim-core tick/replay smoke test under Node.js (zero JS bindings).
 # System and range-check durations report zero here. Tick counts and checks still work.
 rustup target add wasm32-unknown-unknown
 cargo xtask wasm-check
