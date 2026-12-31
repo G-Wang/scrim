@@ -9077,3 +9077,2275 @@ fn issue_279_non_coplanar_slope_portal_refinement_and_safety_regressions() {
         );
     }
 }
+
+#[test]
+fn issue_286_graceful_mid_route_stop_and_safety_regressions() {
+    let assert_nav_pass = |app: &App, name: &str, sim: &Sim, params: serde_json::Value| {
+        let res = run_assertion(app, name, sim, params).unwrap();
+        assert_eq!(
+            res["pass"].as_bool(),
+            Some(true),
+            "assertion `{name}` failed: {res}"
+        );
+    };
+    let flat_10x10 = || {
+        NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, 0.0, -5.0),
+                Vec3::new(-5.0, 0.0, 5.0),
+                Vec3::new(5.0, 0.0, 5.0),
+                Vec3::new(5.0, 0.0, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap()
+    };
+
+    let make_repro_sim = || {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+        let mut ag = NavAgent::new(0.34, 1.2).with_target(Vec3::new(4.0, 0.0, 0.0));
+        ag.max_accel = 2.4;
+        sim.world.insert(e, ag);
+        sim.steps(30).unwrap();
+        let v = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        assert!(
+            (v.x - 1.2).abs() < 1e-5 && v.z == 0.0,
+            "expected cruising velocity (1.2, 0, 0) after 30 ticks, got {v:?}"
+        );
+        (app, sim, e)
+    };
+
+    // 1. Exact #286 30 Hz repro comparing clear_target(), max_speed = 0.0, and request_stop().
+    {
+        // 1a. Hard cancel via clear_target(): 36.0 m/s^2 single-tick drop, 0 m braking travel.
+        let (_app, mut sim, e) = make_repro_sim();
+        let x0 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        let v_before_clear = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .clear_target();
+        let ag_after_clear = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag_after_clear.status, NavAgentStatus::Idle);
+        assert_eq!(ag_after_clear.velocity, Vec3::ZERO);
+        let peak_clear_accel = (ag_after_clear.velocity - v_before_clear).length() * 30.0;
+        assert!(
+            (peak_clear_accel - 36.0).abs() < 1e-4,
+            "clear_target hard-stop accel expected 36.0 m/s^2, got {peak_clear_accel}"
+        );
+        for _ in 0..24 {
+            sim.step().unwrap();
+            let v = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .velocity;
+            assert_eq!(v, Vec3::ZERO);
+        }
+        let x1 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        assert_eq!(
+            x1, x0,
+            "clear_target must produce zero braking travel (x0={x0}, x1={x1})"
+        );
+
+        // 1b. Hard speed cap via max_speed = 0.0: 36.0 m/s^2 drop on next tick, 0 m travel.
+        let (_app, mut sim, e) = make_repro_sim();
+        let x0 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        let prev_v = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .max_speed = 0.0;
+        sim.step().unwrap();
+        let v1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        assert_eq!(v1, Vec3::ZERO);
+        assert!(
+            ((v1 - prev_v).length() * 30.0 - 36.0).abs() < 1e-4,
+            "max_speed=0 hard-cap expected 36.0 m/s^2 single-tick drop"
+        );
+        sim.steps(23).unwrap();
+        let x1 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        assert_eq!(x1, x0, "max_speed=0 hard-cap must produce 0 m travel");
+
+        // 1c. Controlled braking via request_stop(): exact 2.4 m/s^2 peak, 0.28 m travel,
+        //     settles to Idle on tick 15, preserves max_speed = 1.2, emits zero spurious events.
+        let (app, mut sim, e) = make_repro_sim();
+        let x0 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        let mut prev_v = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        {
+            let mut col = sim.world.try_column_mut::<NavAgent>().unwrap();
+            let mut ag = col.get_mut(e).unwrap();
+            ag.request_stop();
+            assert_eq!(ag.status, NavAgentStatus::Stopping);
+            assert!(ag.target.is_none());
+            assert!(ag.cached_target.is_none());
+            assert!(ag.path.is_empty());
+            assert_eq!(ag.waypoint_index, 0);
+            assert_eq!(ag.repath_timer, 0.0);
+            assert_eq!(ag.max_speed, 1.2);
+            assert_eq!(ag.velocity, prev_v);
+        }
+
+        let mut ev_cursor = 0u64;
+        let _ = sim
+            .world
+            .try_events::<NavEvent>()
+            .unwrap()
+            .read_from(&mut ev_cursor);
+        let mut peak_accel = 0.0_f32;
+        let mut settled_tick: Option<usize> = None;
+        for tick in 1..=24 {
+            sim.step().unwrap();
+            let ag = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            let tel = sim.world.try_resource::<NavTelemetry>().unwrap().clone();
+            assert_eq!(
+                tel.moving_agents, 0,
+                "Stopping/Idle agent must not count as Moving on tick {tick}"
+            );
+            let evs = sim
+                .world
+                .try_events::<NavEvent>()
+                .unwrap()
+                .read_from(&mut ev_cursor);
+            assert!(
+                evs.is_empty(),
+                "request_stop braking must not emit spurious NavEvents, got {evs:?}"
+            );
+            let accel = (ag.velocity - prev_v).length() * 30.0;
+            if accel > peak_accel {
+                peak_accel = accel;
+            }
+            assert!(
+                accel <= 2.4 + 1e-4,
+                "tick {tick}: accel {accel} exceeded max_accel=2.4"
+            );
+            assert_eq!(ag.velocity.z, 0.0);
+            assert_eq!(ag.velocity.y, 0.0);
+            assert_eq!(ag.max_speed, 1.2);
+            if tick < 15 {
+                assert_eq!(
+                    ag.status,
+                    NavAgentStatus::Stopping,
+                    "tick {tick}: expected Stopping while decelerating (vel={:?})",
+                    ag.velocity
+                );
+                assert!(
+                    ag.velocity.x > 0.0 && ag.velocity.x < prev_v.x,
+                    "tick {tick}: expected strict positive deceleration, prev={prev_v:?} cur={:?}",
+                    ag.velocity
+                );
+            } else {
+                if settled_tick.is_none() {
+                    settled_tick = Some(tick);
+                }
+                assert_eq!(
+                    ag.status,
+                    NavAgentStatus::Idle,
+                    "tick {tick}: expected Idle once settled"
+                );
+                assert_eq!(ag.velocity, Vec3::ZERO);
+                assert_eq!(ag.velocity.x.to_bits(), 0);
+                assert_eq!(ag.velocity.y.to_bits(), 0);
+                assert_eq!(ag.velocity.z.to_bits(), 0);
+            }
+            prev_v = ag.velocity;
+        }
+        assert_eq!(settled_tick, Some(15));
+        assert!(
+            (peak_accel - 2.4).abs() < 1e-3,
+            "expected peak decel ~2.4 m/s^2, got {peak_accel}"
+        );
+        let pos_end = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let travel = pos_end.x - x0;
+        assert!(
+            (travel - 0.28).abs() < 1e-4 && pos_end.z == 0.0,
+            "expected exact discrete braking travel 0.28 m along +X, got travel={travel:.6}, pos={pos_end:?}"
+        );
+        assert_nav_pass(&app, "nav::on_navmesh", &sim, json!({ "max_dist": 0.05 }));
+    }
+
+    // 2. Mid-brake set_target() resume (normal, repath-starved, and already-in-tolerance).
+    {
+        // 2a. Normal mid-brake resume preserves max_speed and accelerates smoothly from braking velocity.
+        let (_app, mut sim, e) = make_repro_sim();
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(6).unwrap();
+        let v_before = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .velocity;
+        assert!(
+            (v_before.x - 0.72).abs() < 1e-3,
+            "expected ~0.72 m/s after 6 braking ticks, got {v_before:?}"
+        );
+        let mut ev_cursor = 0u64;
+        let _ = sim
+            .world
+            .try_events::<NavEvent>()
+            .unwrap()
+            .read_from(&mut ev_cursor);
+        let new_goal = Vec3::new(4.0, 0.0, 2.0);
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .set_target(new_goal);
+        sim.step().unwrap();
+        let ag1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag1.status, NavAgentStatus::Moving);
+        assert_eq!(ag1.max_speed, 1.2);
+        let dv1 = (ag1.velocity - v_before).length() * 30.0;
+        assert!(
+            dv1 <= 2.4 + 1e-4,
+            "mid-brake resume must respect max_accel=2.4 without velocity snap, got dv1={dv1}"
+        );
+        assert!(
+            sim.world
+                .try_events::<NavEvent>()
+                .unwrap()
+                .read_from(&mut ev_cursor)
+                .iter()
+                .any(|ev| ev.agent == e && ev.kind == NavEventKind::PathComputed),
+            "mid-brake resume must emit PathComputed"
+        );
+        let mut prev_v = ag1.velocity;
+        for _ in 0..240 {
+            sim.step().unwrap();
+            let ag = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            if ag.status == NavAgentStatus::Arrived {
+                break;
+            }
+            let dv = (ag.velocity - prev_v).length() * 30.0;
+            assert!(
+                dv <= 2.4 + 1e-3,
+                "post-resume steering exceeded max_accel=2.4: dv={dv}"
+            );
+            prev_v = ag.velocity;
+        }
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+
+        // 2b. Repath-starved mid-brake resume (`max_repaths_per_tick = 1`): starved agent keeps
+        //     braking smoothly until its repath slot opens on the next tick, then reaches goal.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .max_repaths_per_tick = 1;
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-3.0, 0.0, -3.0)));
+        sim.world.insert(a, NavAgent::new(0.34, 1.2));
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(-2.0, 0.0, 3.0)));
+        let mut ag_b = NavAgent::new(0.34, 1.2).with_target(Vec3::new(4.0, 0.0, 3.0));
+        ag_b.max_accel = 2.4;
+        sim.world.insert(b, ag_b);
+        sim.steps(20).unwrap();
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(b)
+            .unwrap()
+            .request_stop();
+        sim.steps(2).unwrap();
+        // Reset round-robin cursor to 0 so `a` takes the 1 repath slot on the next tick, starving `b`.
+        sim.world
+            .try_resource_mut::<NavTelemetry>()
+            .unwrap()
+            .repath_cursor = 0;
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(a)
+            .unwrap()
+            .set_target(Vec3::new(3.0, 0.0, -3.0));
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(b)
+            .unwrap()
+            .set_target(Vec3::new(3.0, 0.0, 1.0));
+        let vb_pre = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .velocity;
+        sim.step().unwrap();
+        let ag_b1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ag_b1.status,
+            NavAgentStatus::Stopping,
+            "repath-starved agent must keep Stopping while awaiting repath budget"
+        );
+        assert!(
+            ag_b1.velocity.x < vb_pre.x
+                && ((ag_b1.velocity - vb_pre).length() * 30.0) <= 2.4 + 1e-4,
+            "repath-starved agent must keep braking smoothly under max_accel"
+        );
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .status,
+            NavAgentStatus::Moving,
+            "starved agent must resume Moving on the next tick once budget frees up"
+        );
+        sim.steps(240).unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+        assert_nav_pass(&app, "nav::all_arrived", &sim, json!({}));
+
+        // 2c. Calling set_target() with an already-in-tolerance goal during Stopping arrives immediately.
+        let (_app, mut sim, e) = make_repro_sim();
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(3).unwrap();
+        let mut ev_cursor = 0u64;
+        let _ = sim
+            .world
+            .try_events::<NavEvent>()
+            .unwrap()
+            .read_from(&mut ev_cursor);
+        let cur_p = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .set_target(cur_p);
+        sim.step().unwrap();
+        let ag = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag.status, NavAgentStatus::Arrived);
+        assert_eq!(ag.velocity, Vec3::ZERO);
+        assert!(
+            sim.world
+                .try_events::<NavEvent>()
+                .unwrap()
+                .read_from(&mut ev_cursor)
+                .iter()
+                .any(|ev| ev.agent == e && ev.kind == NavEventKind::Arrived)
+        );
+
+        // 2d. Repath-starved set_target() on the final braking tick: settles to Idle while
+        //     starved, retains target, and resumes Moving -> Arrived once budget opens.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .max_repaths_per_tick = 1;
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-3.0, 0.0, -3.0)));
+        sim.world.insert(a, NavAgent::new(0.34, 1.2));
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(-2.0, 0.0, 3.0)));
+        let mut ag_b = NavAgent::new(0.34, 1.2);
+        ag_b.max_accel = 2.4;
+        ag_b.velocity = Vec3::new(0.05, 0.0, 0.0); // stops in 1 tick (`0.05 <= 2.4 / 30 = 0.08`)
+        ag_b.request_stop();
+        sim.world.insert(b, ag_b);
+        sim.world
+            .try_resource_mut::<NavTelemetry>()
+            .unwrap()
+            .repath_cursor = 0;
+        let b_goal = Vec3::new(3.0, 0.0, 2.0);
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(a)
+            .unwrap()
+            .set_target(Vec3::new(3.0, 0.0, -3.0));
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(b)
+            .unwrap()
+            .set_target(b_goal);
+        sim.step().unwrap();
+        let ag_b1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .clone();
+        assert_eq!(ag_b1.status, NavAgentStatus::Idle);
+        assert_eq!(ag_b1.velocity, Vec3::ZERO);
+        assert_eq!(ag_b1.target, Some(b_goal));
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .status,
+            NavAgentStatus::Moving
+        );
+        sim.steps(240).unwrap();
+        assert_nav_pass(&app, "nav::all_arrived", &sim, json!({}));
+    }
+
+    // 3. Obstacle safety during Stopping: active deflection inside stopping distance, zero swerve
+    //    past stopping distance, guaranteed finite monotonic settling when wall-pinned, and f64
+    //    rear-half-disk projection immunity under huge behind-agent obstacle push-out vectors.
+    {
+        // 3a. Obstacle dead ahead inside stopping distance (`v0 = 2.0`, `max_accel = 0.5` -> 4 m stop).
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0)));
+        let mut ag = NavAgent::new(0.4, 2.0);
+        ag.max_accel = 0.5;
+        ag.velocity = Vec3::new(2.0, 0.0, 0.0);
+        ag.request_stop();
+        sim.world.insert(e, ag);
+        let obs = sim.world.spawn();
+        sim.world
+            .insert(obs, Transform::from_translation(Vec3::new(-1.4, 0.5, 0.0)));
+        sim.world.insert(obs, NavObstacle::cylinder(0.45, 1.0));
+
+        let mut prev_v = Vec3::new(2.0, 0.0, 0.0);
+        let mut max_abs_z = 0.0_f32;
+        let mut settled = false;
+        for tick in 1..=200 {
+            sim.step().unwrap();
+            let pos = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation;
+            let cur = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            let dv_rate = (cur.velocity - prev_v).length() * 30.0;
+            assert!(
+                dv_rate <= 0.5 + 1e-3,
+                "tick {tick}: obstacle braking exceeded max_accel=0.5 (dv_rate={dv_rate})"
+            );
+            assert!(
+                cur.velocity.length() <= prev_v.length() + 1e-6,
+                "tick {tick}: speed must decrease monotonically while Stopping"
+            );
+            max_abs_z = scrim_math::dmath::max(max_abs_z, pos.z.abs());
+            prev_v = cur.velocity;
+            if cur.status == NavAgentStatus::Idle {
+                assert_eq!(cur.velocity, Vec3::ZERO);
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "obstacle-deflecting Stopping agent must settle to Idle"
+        );
+        assert!(
+            max_abs_z > 0.05,
+            "Stopping agent heading straight into obstacle inside stopping distance must deflect laterally, got max_abs_z={max_abs_z}"
+        );
+        let tel = sim.world.try_resource::<NavTelemetry>().unwrap().clone();
+        assert!(
+            tel.peak_agent_overlap <= 1e-5,
+            "Stopping agent must not overlap obstacle beyond 1-ULP rim rounding, got {}",
+            tel.peak_agent_overlap
+        );
+        assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+        assert_nav_pass(&app, "nav::on_navmesh", &sim, json!({ "max_dist": 0.05 }));
+
+        // 3b. Distant obstacle past stopping distance: zero spurious sideways swerve.
+        let (_app, mut sim, e) = make_repro_sim();
+        let x0 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        let obs = sim.world.spawn();
+        // Stopping distance is 0.28 m; obstacle edge is at x0 + 0.90 m (well beyond 0.28 + 0.34 + 0.12).
+        sim.world.insert(
+            obs,
+            Transform::from_translation(Vec3::new(x0 + 1.40, 0.5, 0.0)),
+        );
+        sim.world.insert(obs, NavObstacle::cylinder(0.5, 1.0));
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(20).unwrap();
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        let ag = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag.status, NavAgentStatus::Idle);
+        assert_eq!(
+            pos.z, 0.0,
+            "distant obstacle beyond stopping distance must not cause sideways swerve"
+        );
+        assert!(
+            ((pos.x - x0) - 0.28).abs() < 1e-4,
+            "expected exact 0.28 m unobstructed stop with distant obstacle"
+        );
+
+        // 3c. Wall-pinned agent with behind-shoulder obstacle inside `radius + 0.08` cushion:
+        //     must strictly decrease speed every tick and terminate cleanly in Idle (never loop).
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(4.85, 0.0, 0.0)));
+        let mut ag = NavAgent::new(0.4, 2.0);
+        ag.max_accel = 2.4;
+        ag.velocity = Vec3::new(1.2, 0.0, 0.0);
+        ag.request_stop();
+        sim.world.insert(e, ag);
+        // Obstacle sits directly behind and slightly offset (`dist = 0.84 < 0.4 + 0.4 + 0.08`),
+        // generating a strong forward+sideways push toward the +X navmesh boundary wall.
+        let obs = sim.world.spawn();
+        sim.world.insert(
+            obs,
+            Transform::from_translation(Vec3::new(4.02, 0.5, -0.10)),
+        );
+        sim.world.insert(obs, NavObstacle::cylinder(0.4, 1.0));
+
+        let mut prev_v = Vec3::new(1.2, 0.0, 0.0);
+        let mut settled_at: Option<usize> = None;
+        for tick in 1..=30 {
+            sim.step().unwrap();
+            let cur = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            let dv_rate = (cur.velocity - prev_v).length() * 30.0;
+            assert!(
+                dv_rate <= 2.4 + 1e-3,
+                "tick {tick}: wall-pinned Stopping exceeded max_accel=2.4 (dv_rate={dv_rate})"
+            );
+            if prev_v != Vec3::ZERO {
+                assert!(
+                    cur.velocity.length() < prev_v.length(),
+                    "tick {tick}: speed must strictly decrease even when wall-pinned near obstacle, prev={prev_v:?} cur={:?}",
+                    cur.velocity
+                );
+            }
+            prev_v = cur.velocity;
+            if cur.status == NavAgentStatus::Idle {
+                assert_eq!(cur.velocity, Vec3::ZERO);
+                settled_at = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            settled_at.is_some_and(|t| t <= 23),
+            "wall-pinned Stopping agent must settle within <= 23 ticks (got {settled_at:?})"
+        );
+        assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+        assert_nav_pass(&app, "nav::on_navmesh", &sim, json!({ "max_dist": 0.05 }));
+
+        // 3d. Exact Pass 1 P1 #2 counterexample: 45-degree Stopping agent with giant `r = 1000`
+        //     behind-agent obstacle + small lateral obstacle must NOT leak forward velocity from
+        //     f32 Gram-Schmidt cancellation; speed must drop by >= (sqrt(2)/2) * max_accel * dt
+        //     on every non-terminal tick and settle strictly to Idle.
+        let app = nav_app(100);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        // Keep agent inside the giant obstacle every tick so Step 4 sees `~197_268 * vel_dir`
+        // plus lateral deflection on every single braking tick.
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .integrate_transforms = false;
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+        let mut ag = NavAgent::new(0.4, 0.06);
+        ag.max_accel = 0.1;
+        ag.avoidance_weight = 5.0;
+        ag.velocity = Vec3::new(0.022, 0.0, 0.022);
+        ag.request_stop();
+        sim.world.insert(e, ag);
+        let obs_behind = sim.world.spawn();
+        sim.world.insert(
+            obs_behind,
+            Transform::from_translation(Vec3::new(-10.0, 0.0, -10.0)),
+        );
+        sim.world
+            .insert(obs_behind, NavObstacle::cylinder(1000.0, 10.0));
+        let obs_side = sim.world.spawn();
+        sim.world.insert(
+            obs_side,
+            Transform::from_translation(Vec3::new(-0.4, 0.0, 0.4)),
+        );
+        sim.world.insert(obs_side, NavObstacle::cylinder(0.5, 1.0));
+
+        let min_drop = std::f32::consts::FRAC_1_SQRT_2 * (0.1 * 0.01) - 1e-6;
+        let mut prev_v = Vec3::new(0.022, 0.0, 0.022);
+        let mut settled_at: Option<usize> = None;
+        for tick in 1..=50 {
+            sim.step().unwrap();
+            let cur = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            let dv_rate = (cur.velocity - prev_v).length() * 100.0;
+            assert!(
+                dv_rate <= 0.1 + 1e-4,
+                "tick {tick}: giant-obstacle Stopping exceeded max_accel=0.1 (dv_rate={dv_rate})"
+            );
+            let prev_speed = prev_v.length();
+            let cur_speed = cur.velocity.length();
+            if cur_speed > 0.0 {
+                let drop = prev_speed - cur_speed;
+                assert!(
+                    drop >= min_drop,
+                    "tick {tick}: speed drop {drop:.7} fell below (sqrt(2)/2)*max_accel*dt ({min_drop:.7}), prev={prev_v:?} cur={:?}",
+                    cur.velocity
+                );
+            }
+            prev_v = cur.velocity;
+            if cur.status == NavAgentStatus::Idle {
+                assert_eq!(cur.velocity, Vec3::ZERO);
+                settled_at = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            settled_at.is_some_and(|t| t <= 45),
+            "giant-obstacle Stopping agent must settle within <= 45 ticks (got {settled_at:?})"
+        );
+    }
+
+    // 4. Peer safety during Stopping: head-on Moving peer, distant Idle peer, Stopping vs Stopping
+    //    (colliding & well-separated), and avoidance_weight = 0.0 Stopping peer.
+    {
+        // 4a. Head-on Moving peer vs Stopping agent: reciprocal evasion, zero overlap, Moving arrives.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-1.5, 0.0, 0.0)));
+        let mut ag_a = NavAgent::new(0.4, 2.0);
+        ag_a.max_accel = 1.2;
+        ag_a.velocity = Vec3::new(2.0, 0.0, 0.0);
+        ag_a.request_stop();
+        sim.world.insert(a, ag_a);
+
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+        let mut ag_b = NavAgent::new(0.4, 2.0).with_target(Vec3::new(-3.5, 0.0, 0.0));
+        ag_b.max_accel = 6.0;
+        sim.world.insert(b, ag_b);
+
+        let mut prev_va = Vec3::new(2.0, 0.0, 0.0);
+        let mut max_abs_za = 0.0_f32;
+        let mut max_abs_zb = 0.0_f32;
+        for tick in 1..=200 {
+            sim.step().unwrap();
+            let pos_a = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .translation;
+            let pos_b = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .translation;
+            max_abs_za = scrim_math::dmath::max(max_abs_za, pos_a.z.abs());
+            max_abs_zb = scrim_math::dmath::max(max_abs_zb, pos_b.z.abs());
+            let cur_a = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .clone();
+            let dv_rate = (cur_a.velocity - prev_va).length() * 30.0;
+            assert!(
+                dv_rate <= 1.2 + 1e-3,
+                "tick {tick}: peer-evading Stopping agent exceeded max_accel=1.2 (dv_rate={dv_rate})"
+            );
+            prev_va = cur_a.velocity;
+        }
+        let end_a = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(a)
+            .unwrap()
+            .clone();
+        let end_b = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .clone();
+        assert_eq!(end_a.status, NavAgentStatus::Idle);
+        assert_eq!(end_a.velocity, Vec3::ZERO);
+        assert_eq!(end_b.status, NavAgentStatus::Arrived);
+        assert!(
+            max_abs_za > 0.05 && max_abs_zb > 0.05,
+            "head-on Stopping vs Moving must reciprocally deflect laterally (za={max_abs_za}, zb={max_abs_zb})"
+        );
+        let tel = sim.world.try_resource::<NavTelemetry>().unwrap().clone();
+        assert!(
+            tel.peak_agent_overlap <= 1e-5,
+            "expected near-zero overlap in head-on evasion, got {}",
+            tel.peak_agent_overlap
+        );
+        assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+        assert_nav_pass(&app, "nav::all_arrived", &sim, json!({}));
+
+        // 4b. Distant stationary Idle peer beyond stopping distance: zero spurious sideways swerve.
+        let (_app, mut sim, e) = make_repro_sim();
+        let x0 = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation
+            .x;
+        let idle_peer = sim.world.spawn();
+        // Idle peer sits 1.8 m ahead (within neighbor_dist=4.0 and 1.2*1.5=1.8, far past 0.28 m stop).
+        sim.world.insert(
+            idle_peer,
+            Transform::from_translation(Vec3::new(x0 + 1.8, 0.0, 0.0)),
+        );
+        sim.world.insert(idle_peer, NavAgent::new(0.34, 1.2));
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(20).unwrap();
+        let pos = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            pos.z, 0.0,
+            "distant Idle peer beyond stopping distance must not cause sideways swerve"
+        );
+        assert!(((pos.x - x0) - 0.28).abs() < 1e-4);
+
+        // 4c. Head-on Stopping vs Stopping within collision range: symmetric right-hand evasion,
+        //     zero overlap, max_accel respected, both settle cleanly to Idle.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-1.0, 0.0, 0.0)));
+        let mut ag_a = NavAgent::new(0.4, 2.0);
+        ag_a.max_accel = 1.5;
+        ag_a.velocity = Vec3::new(2.0, 0.0, 0.0);
+        ag_a.request_stop();
+        sim.world.insert(a, ag_a);
+
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        let mut ag_b = NavAgent::new(0.4, 2.0);
+        ag_b.max_accel = 1.5;
+        ag_b.velocity = Vec3::new(-2.0, 0.0, 0.0);
+        ag_b.request_stop();
+        sim.world.insert(b, ag_b);
+
+        let mut prev_va = Vec3::new(2.0, 0.0, 0.0);
+        let mut prev_vb = Vec3::new(-2.0, 0.0, 0.0);
+        for tick in 1..=90 {
+            sim.step().unwrap();
+            let cur_a = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .clone();
+            let cur_b = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .clone();
+            assert!(
+                (cur_a.velocity - prev_va).length() * 30.0 <= 1.5 + 1e-3,
+                "tick {tick}"
+            );
+            assert!(
+                (cur_b.velocity - prev_vb).length() * 30.0 <= 1.5 + 1e-3,
+                "tick {tick}"
+            );
+            prev_va = cur_a.velocity;
+            prev_vb = cur_b.velocity;
+        }
+        let pa = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(a)
+            .unwrap()
+            .translation;
+        let pb = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+        // Right-hand tie-breaking deflects +X agent toward +Z and -X agent toward -Z symmetrically.
+        assert!(
+            pa.z > 0.05 && pb.z < -0.05 && (pa.z + pb.z).abs() < 1e-4,
+            "expected symmetric right-hand Stopping-vs-Stopping evasion, got pa={pa:?} pb={pb:?}"
+        );
+        assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+
+        // 4d. Two Stopping agents 2.0 m apart at 1.0 m/s with max_accel = 10.0 (combined stop
+        //     travel ~0.067 m << 1.05 m clearance): zero spurious sideways swerve on either agent.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let a = sim.world.spawn();
+        sim.world
+            .insert(a, Transform::from_translation(Vec3::new(-1.0, 0.0, 0.0)));
+        let mut ag_a = NavAgent::new(0.4, 2.0);
+        ag_a.max_accel = 10.0;
+        ag_a.velocity = Vec3::new(1.0, 0.0, 0.0);
+        ag_a.request_stop();
+        sim.world.insert(a, ag_a);
+        let b = sim.world.spawn();
+        sim.world
+            .insert(b, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        let mut ag_b = NavAgent::new(0.4, 2.0);
+        ag_b.max_accel = 10.0;
+        ag_b.velocity = Vec3::new(-1.0, 0.0, 0.0);
+        ag_b.request_stop();
+        sim.world.insert(b, ag_b);
+        sim.steps(10).unwrap();
+        let pa = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(a)
+            .unwrap()
+            .translation;
+        let pb = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            pa.z, 0.0,
+            "well-separated Stopping peers must not swerve (pa={pa:?})"
+        );
+        assert_eq!(
+            pb.z, 0.0,
+            "well-separated Stopping peers must not swerve (pb={pb:?})"
+        );
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(a)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+
+        // 4e. Stopping peer with avoidance_weight = 0.0 seen by head-on Moving peer (`share = 1.0`):
+        //     Stopping emits zero lateral velocity on every tick while Moving takes full evasion
+        //     (strictly stronger tick-1 evasion than when Stopping shares avoidance at `share = 0.65`).
+        let run_4e = |a_weight: f32, avoid_iters: u32| {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            sim.world
+                .try_resource_mut::<NavConfig>()
+                .unwrap()
+                .avoidance_iterations = avoid_iters;
+            let a = sim.world.spawn();
+            sim.world
+                .insert(a, Transform::from_translation(Vec3::new(-1.0, 0.0, 0.0)));
+            let mut ag_a = NavAgent::new(0.4, 2.0);
+            ag_a.max_accel = 2.0;
+            ag_a.avoidance_weight = a_weight;
+            ag_a.velocity = Vec3::new(1.5, 0.0, 0.0);
+            ag_a.request_stop();
+            sim.world.insert(a, ag_a);
+            let b = sim.world.spawn();
+            sim.world
+                .insert(b, Transform::from_translation(Vec3::new(1.5, 0.0, 0.0)));
+            let mut ag_b = NavAgent::new(0.4, 2.0).with_target(Vec3::new(-3.5, 0.0, 0.0));
+            ag_b.max_accel = 20.0;
+            ag_b.velocity = Vec3::new(-2.0, 0.0, 0.0);
+            sim.world.insert(b, ag_b);
+            sim.step().unwrap();
+            let vb1_z = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .velocity
+                .z
+                .abs();
+            if a_weight == 0.0 {
+                assert_eq!(
+                    sim.world
+                        .try_column::<NavAgent>()
+                        .unwrap()
+                        .get(a)
+                        .unwrap()
+                        .velocity
+                        .z,
+                    0.0,
+                    "avoidance_weight=0 Stopping agent must emit zero lateral velocity on tick 1"
+                );
+            }
+            let mut max_abs_zb = 0.0_f32;
+            for _ in 1..180 {
+                sim.step().unwrap();
+                if a_weight == 0.0 {
+                    assert_eq!(
+                        sim.world
+                            .try_column::<NavAgent>()
+                            .unwrap()
+                            .get(a)
+                            .unwrap()
+                            .velocity
+                            .z,
+                        0.0,
+                        "avoidance_weight=0 Stopping agent must emit zero lateral velocity"
+                    );
+                }
+                let pb = sim
+                    .world
+                    .try_column::<Transform>()
+                    .unwrap()
+                    .get(b)
+                    .unwrap()
+                    .translation;
+                max_abs_zb = scrim_math::dmath::max(max_abs_zb, pb.z.abs());
+            }
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(a)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(b)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Arrived
+            );
+            assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+            assert_nav_pass(&app, "nav::all_arrived", &sim, json!({}));
+            (vb1_z, max_abs_zb)
+        };
+        let (vb1_z_unshared, _) = run_4e(0.0, 1);
+        let (vb1_z_shared, _) = run_4e(1.0, 1);
+        assert!(
+            vb1_z_unshared > vb1_z_shared + 1e-4,
+            "Moving peer must take stronger Pass-0 unshared evasion (`share = 1.0`) against avoidance_weight=0 Stopping peer (unshared={vb1_z_unshared}, shared={vb1_z_shared})"
+        );
+        let (_, max_zb_default) = run_4e(0.0, 2);
+        assert!(
+            max_zb_default > 0.3,
+            "default 2-pass Moving peer must steer cleanly around avoidance_weight=0 Stopping peer (max_zb={max_zb_default})"
+        );
+
+        // 4f. Same-direction overtaking two-Stopping (`cur_v · peer_v > 0.0`, `factor = 1.0`):
+        //     trailing slower-braking agent catching a fast-braking leader evades cleanly at close
+        //     range, while well-separated same-direction Stopping agents stop with zero sideways swerve.
+        {
+            // Collision-range overtaking: trailing at x=-2.2 (v=2.0, a=2.0 -> stop travel 1.0 m)
+            // behind leader at x=-0.6 (v=1.0, a=10.0 -> stop travel 0.05 m; gap 1.6 m -> 0.65 m < 0.8 m).
+            // On tick 1, `braking_step_vel` gives `cur_v = 1.9333 m/s`, `peer_v = 0.6667 m/s`,
+            // `rel_v = 1.2667 m/s`. With `factor = 0.5` (`tau = 0.5 s`), `fut_d = 1.6 - 0.6333 = 0.9667 > safe_sep = 0.95`
+            // (misses!); `factor = 1.0` (`tau = 1.0 s`) gives `fut_d = 0.3333 < 0.95` (immediate tick-1 evasion!).
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            let trail = sim.world.spawn();
+            sim.world.insert(
+                trail,
+                Transform::from_translation(Vec3::new(-2.2, 0.0, 0.0)),
+            );
+            let mut ag_t = NavAgent::new(0.4, 2.0);
+            ag_t.max_accel = 2.0;
+            ag_t.velocity = Vec3::new(2.0, 0.0, 0.0);
+            ag_t.request_stop();
+            sim.world.insert(trail, ag_t);
+
+            let lead = sim.world.spawn();
+            sim.world
+                .insert(lead, Transform::from_translation(Vec3::new(-0.6, 0.0, 0.0)));
+            let mut ag_l = NavAgent::new(0.4, 2.0);
+            ag_l.max_accel = 10.0;
+            ag_l.velocity = Vec3::new(1.0, 0.0, 0.0);
+            ag_l.request_stop();
+            sim.world.insert(lead, ag_l);
+
+            sim.step().unwrap();
+            let vt1 = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(trail)
+                .unwrap()
+                .velocity;
+            assert!(
+                vt1.z.abs() > 1e-4,
+                "overtaking Stopping agent must trigger immediate tick-1 evasion via factor=1.0, got vt1={vt1:?}"
+            );
+            sim.steps(60).unwrap();
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(trail)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(lead)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+
+            // Well-separated same-direction Stopping agents (3.0 m gap, stop travels 1.0 m vs 0.05 m):
+            // zero spurious sideways swerve on either agent.
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            let trail = sim.world.spawn();
+            sim.world.insert(
+                trail,
+                Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0)),
+            );
+            let mut ag_t = NavAgent::new(0.4, 2.0);
+            ag_t.max_accel = 2.0;
+            ag_t.velocity = Vec3::new(2.0, 0.0, 0.0);
+            ag_t.request_stop();
+            sim.world.insert(trail, ag_t);
+
+            let lead = sim.world.spawn();
+            sim.world
+                .insert(lead, Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+            let mut ag_l = NavAgent::new(0.4, 2.0);
+            ag_l.max_accel = 10.0;
+            ag_l.velocity = Vec3::new(1.0, 0.0, 0.0);
+            ag_l.request_stop();
+            sim.world.insert(lead, ag_l);
+            sim.steps(40).unwrap();
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(trail)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(lead)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_eq!(
+                sim.world
+                    .try_column::<Transform>()
+                    .unwrap()
+                    .get(trail)
+                    .unwrap()
+                    .translation
+                    .z,
+                0.0
+            );
+            assert_eq!(
+                sim.world
+                    .try_column::<Transform>()
+                    .unwrap()
+                    .get(lead)
+                    .unwrap()
+                    .translation
+                    .z,
+                0.0
+            );
+        }
+
+        // 4g. Moving peer observing an overspeed Stopping peer (`cur_speed = 10.0 > max_speed = 1.0`):
+        //     `braking_step_vel` predicts clamped `1.0 m/s` (not raw `10.0 m/s`), avoiding false
+        //     swerve at clear range while evading cleanly at close range for both `weight > 0` and `0`.
+        {
+            // Far clear range: Moving at x=+3.5 heading -X at 0.5 m/s, overspeed Stopping at x=0.0
+            // with raw velocity (+10, 0, 0) but max_speed=1.0. Raw 10 m/s would predict collision in
+            // ~0.33 s (< horizon 1.5 s), while clamped 1.0 m/s gives rel_v=1.5 -> fut_d=1.25 (clear!).
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            sim.world
+                .try_resource_mut::<NavConfig>()
+                .unwrap()
+                .avoidance_iterations = 1;
+            let stop_e = sim.world.spawn();
+            sim.world.insert(
+                stop_e,
+                Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            );
+            let mut ag_s = NavAgent::new(0.4, 1.0);
+            ag_s.max_accel = 3.0;
+            ag_s.velocity = Vec3::new(10.0, 0.0, 0.0);
+            ag_s.request_stop();
+            sim.world.insert(stop_e, ag_s);
+
+            let mov_e = sim.world.spawn();
+            sim.world
+                .insert(mov_e, Transform::from_translation(Vec3::new(3.5, 0.0, 0.0)));
+            let mut ag_m = NavAgent::new(0.4, 0.5).with_target(Vec3::new(2.8, 0.0, 0.0));
+            ag_m.max_accel = 10.0;
+            sim.world.insert(mov_e, ag_m);
+            sim.step().unwrap();
+            let vm1 = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(mov_e)
+                .unwrap()
+                .velocity;
+            assert_eq!(
+                vm1.z, 0.0,
+                "Moving peer must predict clamped max_speed=1.0 (not raw 10.0 m/s), got vm1={vm1:?}"
+            );
+
+            // Close range with both avoidance_weight = 1.0 and 0.0: Moving peer evades cleanly and
+            // takes stronger Pass-0 evasion (`share = 1.0`) when overspeed Stopping has weight = 0.0.
+            let run_overspeed = |s_weight: f32| {
+                let app = nav_app(30);
+                let mut sim = default_sim(&app);
+                sim.world
+                    .try_opaque_mut::<NavMesh>()
+                    .unwrap()
+                    .replace(flat_10x10());
+                sim.world
+                    .try_resource_mut::<NavConfig>()
+                    .unwrap()
+                    .avoidance_iterations = 1;
+                let stop_e = sim.world.spawn();
+                sim.world.insert(
+                    stop_e,
+                    Transform::from_translation(Vec3::new(-0.8, 0.0, 0.0)),
+                );
+                let mut ag_s = NavAgent::new(0.4, 1.0);
+                ag_s.max_accel = 3.0;
+                ag_s.avoidance_weight = s_weight;
+                ag_s.velocity = Vec3::new(10.0, 0.0, 0.0);
+                ag_s.request_stop();
+                sim.world.insert(stop_e, ag_s);
+
+                let mov_e = sim.world.spawn();
+                sim.world
+                    .insert(mov_e, Transform::from_translation(Vec3::new(1.2, 0.0, 0.0)));
+                let mut ag_m = NavAgent::new(0.4, 1.5).with_target(Vec3::new(-3.5, 0.0, 0.0));
+                ag_m.max_accel = 20.0;
+                ag_m.velocity = Vec3::new(-1.5, 0.0, 0.0);
+                sim.world.insert(mov_e, ag_m);
+                sim.step().unwrap();
+                let vm1_z = sim
+                    .world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(mov_e)
+                    .unwrap()
+                    .velocity
+                    .z
+                    .abs();
+                sim.steps(180).unwrap();
+                assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+                assert_nav_pass(&app, "nav::all_arrived", &sim, json!({}));
+                vm1_z
+            };
+            let vm1_w0 = run_overspeed(0.0);
+            let vm1_w1 = run_overspeed(1.0);
+            assert!(
+                vm1_w0 > vm1_w1 + 1e-4,
+                "Moving peer must take stronger unshared evasion against overspeed weight=0 Stopping peer (w0={vm1_w0}, w1={vm1_w1})"
+            );
+        }
+
+        // 4h. Two-Stopping asymmetric `share = 1.0` & final-tick `braking_step_vel == ZERO` parity:
+        //     active Stopping agent takes strictly stronger Pass-0 evasion against both
+        //     `avoidance_weight = 0.0` and `cap == 0.0` (final-tick) Stopping peers than against
+        //     a sharing (`share = 0.65`) Stopping peer, AND never swerves spuriously against a
+        //     non-axis-aligned final-tick `Stopping` peer past its stopping distance.
+        {
+            let run_4h = |b_weight: f32, b_speed: f32, b_accel: f32| {
+                let app = nav_app(30);
+                let mut sim = default_sim(&app);
+                sim.world
+                    .try_opaque_mut::<NavMesh>()
+                    .unwrap()
+                    .replace(flat_10x10());
+                sim.world
+                    .try_resource_mut::<NavConfig>()
+                    .unwrap()
+                    .avoidance_iterations = 1;
+                let a = sim.world.spawn();
+                sim.world
+                    .insert(a, Transform::from_translation(Vec3::new(-0.7, 0.0, 0.0)));
+                let mut ag_a = NavAgent::new(0.4, 2.0);
+                ag_a.max_accel = 2.0;
+                ag_a.velocity = Vec3::new(2.0, 0.0, 0.0);
+                ag_a.request_stop();
+                sim.world.insert(a, ag_a);
+
+                let b = sim.world.spawn();
+                sim.world
+                    .insert(b, Transform::from_translation(Vec3::new(0.7, 0.0, 0.0)));
+                let mut ag_b = NavAgent::new(0.4, 2.0);
+                ag_b.max_accel = b_accel;
+                ag_b.avoidance_weight = b_weight;
+                ag_b.velocity = Vec3::new(-b_speed, 0.0, 0.0);
+                ag_b.request_stop();
+                sim.world.insert(b, ag_b);
+
+                sim.step().unwrap();
+                let va1_z = sim
+                    .world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(a)
+                    .unwrap()
+                    .velocity
+                    .z
+                    .abs();
+                sim.steps(60).unwrap();
+                assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+                va1_z
+            };
+            // `b_weight = 0.0` vs `1.0` with identical kinematics: `share = 1.0` produces larger steer.
+            let va_unshared_w0 = run_4h(0.0, 0.6, 2.0);
+            let va_shared_w1 = run_4h(1.0, 0.6, 2.0);
+            assert!(
+                va_unshared_w0 > va_shared_w1 + 1e-4,
+                "Stopping agent must take stronger Pass-0 evasion (`share=1.0`) against weight=0 Stopping peer (w0={va_unshared_w0}, w1={va_shared_w1})"
+            );
+            // `b` on final braking tick (`cap == 0.0`: `b_speed = 0.05 <= b_accel * dt = 0.08`)
+            // vs `b` still actively braking (`cap > 0.0`: `b_speed = 0.05, b_accel = 0.5 -> cap > 0, share = 0.65`):
+            // `a` must take strictly stronger `share = 1.0` lateral evasion against the `cap == 0.0` peer.
+            let va_cap0 = run_4h(1.0, 0.05, 2.4);
+            let va_cap_pos_shared = run_4h(1.0, 0.05, 0.5);
+            assert!(
+                va_cap0 > va_cap_pos_shared + 1e-4,
+                "Stopping agent must take stronger `share=1.0` evasion against final-tick cap==0 peer than sharing peer (cap0={va_cap0}, shared={va_cap_pos_shared})"
+            );
+
+            // Exact Pass 3 P1-1 regression: non-axis-aligned final-tick `Stopping` peer `aj` at
+            // `(0, 0, 0)` where `(vx^2+vz^2).sqrt() <= max_dv` (`cap == 0.0`) yet unguarded
+            // `clamp_xz_length` would leave a strictly positive `+X` residual (`vx + clamped.x > 0`),
+            // flipping `cur_v · peer_v > 0` and doubling `factor` from `0.5` to `1.0`. Because
+            // `braking_step_vel` shares Step 5's direct zeroing, `ai` at `(-1.7, 0, 0)` (`v = +2.0`,
+            // `a = 2.5`, `r = 0.34`, discrete 30 Hz stop at `x ≈ -0.933 m`, gap `0.933 > safe_sep = 0.83`)
+            // stays strictly on `z = 0`.
+            let dt = 1.0_f32 / 30.0_f32;
+            let b_accel = 2.4_f32;
+            let max_dv = b_accel * dt;
+            let mut boundary_v: Option<Vec3> = None;
+            'find_peer: for i in 1..=200_u32 {
+                let dx = (i as f32) * 1.13 + 0.37;
+                let dz = (i as f32) * 2.71 + 0.19;
+                let norm = (dx * dx + dz * dz).sqrt();
+                let base_vx = max_dv * (dx / norm);
+                let base_vz = max_dv * (dz / norm);
+                for dvx in -4_i32..=4 {
+                    for dvz in -4_i32..=4 {
+                        let vx = f32::from_bits(base_vx.to_bits().wrapping_add(dvx as u32));
+                        let vz = f32::from_bits(base_vz.to_bits().wrapping_add(dvz as u32));
+                        if vx > 0.0 && vz != 0.0 && (vx * vx + vz * vz).sqrt() <= max_dv {
+                            let clamped =
+                                scrim_nav::query::clamp_xz_length(Vec3::new(-vx, 0.0, -vz), max_dv);
+                            if vx + clamped.x > 0.0 {
+                                boundary_v = Some(Vec3::new(vx, 0.0, vz));
+                                break 'find_peer;
+                            }
+                        }
+                    }
+                }
+            }
+            let b_vel = boundary_v.expect("expected non-axis-aligned 1-ULP boundary witness");
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            let ai = sim.world.spawn();
+            sim.world
+                .insert(ai, Transform::from_translation(Vec3::new(-1.7, 0.0, 0.0)));
+            let mut ag_i = NavAgent::new(0.34, 2.0);
+            ag_i.max_accel = 2.5;
+            ag_i.velocity = Vec3::new(2.0, 0.0, 0.0);
+            ag_i.request_stop();
+            sim.world.insert(ai, ag_i);
+
+            let aj = sim.world.spawn();
+            sim.world
+                .insert(aj, Transform::from_translation(Vec3::ZERO));
+            let mut ag_j = NavAgent::new(0.34, 2.0);
+            ag_j.max_accel = b_accel;
+            ag_j.velocity = b_vel;
+            ag_j.request_stop();
+            sim.world.insert(aj, ag_j);
+
+            for tick in 1..=35 {
+                sim.step().unwrap();
+                let pi = sim
+                    .world
+                    .try_column::<Transform>()
+                    .unwrap()
+                    .get(ai)
+                    .unwrap()
+                    .translation;
+                assert_eq!(
+                    pi.z, 0.0,
+                    "tick {tick}: ai must not swerve against final-tick non-axis-aligned peer aj (pi={pi:?})"
+                );
+                if tick == 1 {
+                    let agj1 = sim
+                        .world
+                        .try_column::<NavAgent>()
+                        .unwrap()
+                        .get(aj)
+                        .unwrap()
+                        .clone();
+                    assert_eq!(agj1.status, NavAgentStatus::Idle);
+                    assert_eq!(agj1.velocity, Vec3::ZERO);
+                }
+            }
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(ai)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Idle
+            );
+            assert_nav_pass(&app, "nav::no_overlap", &sim, json!({ "max": 0.001 }));
+        }
+    }
+
+    // 5. Edge cases: stationary/-0.0/vertical/NaN/Inf/OOR request_stop, manual Stopping with stale
+    //    path/target, max_speed cap & tick-1 avoidance, integrate_transforms/snap_to_surface modes,
+    //    pause preservation, snapshot/restore parity, lifecycle origins, extreme params & subnormals.
+    {
+        // 5a. Stationary, -0.0, vertical-only, and invalid NaN/Inf/OOR velocities on request_stop().
+        let mut ag_zero = NavAgent::new(0.4, 2.0).with_target(Vec3::X);
+        ag_zero.request_stop();
+        assert_eq!(ag_zero.status, NavAgentStatus::Idle);
+        assert_eq!(ag_zero.velocity, Vec3::ZERO);
+
+        let mut ag_neg0 = NavAgent::new(0.4, 2.0).with_target(Vec3::X);
+        ag_neg0.velocity = Vec3::new(-0.0, -0.0, -0.0);
+        ag_neg0.request_stop();
+        assert_eq!(ag_neg0.status, NavAgentStatus::Idle);
+        assert_eq!(ag_neg0.velocity.x.to_bits(), 0);
+        assert_eq!(ag_neg0.velocity.y.to_bits(), 0);
+        assert_eq!(ag_neg0.velocity.z.to_bits(), 0);
+
+        let mut ag_vert = NavAgent::new(0.4, 2.0).with_target(Vec3::X);
+        ag_vert.velocity = Vec3::new(0.0, 3.5, 0.0);
+        ag_vert.request_stop();
+        assert_eq!(ag_vert.status, NavAgentStatus::Idle);
+        assert_eq!(ag_vert.velocity, Vec3::ZERO);
+
+        for bad_vel in [
+            Vec3::new(0.0, f32::NAN, 0.0),
+            Vec3::new(0.0, 500.0, 0.0),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+            Vec3::new(250.0, 0.0, 0.0),
+        ] {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+            let mut ag = NavAgent::new(0.4, 2.0);
+            ag.velocity = bad_vel;
+            ag.request_stop();
+            assert_eq!(ag.status, NavAgentStatus::Stopping);
+            sim.world.insert(e, ag);
+            let err = sim
+                .step()
+                .expect_err("invalid velocity after request_stop must fail loudly with E-NAV");
+            assert_eq!(err.code, "E-NAV");
+        }
+
+        // 5b. Direct manual `status = Stopping`: zero-XZ velocity, stale path with target=None,
+        //     and stale path/cached_target with target=Some(_).
+        {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(flat_10x10());
+            let e1 = sim.world.spawn();
+            sim.world
+                .insert(e1, Transform::from_translation(Vec3::new(-3.0, 0.0, -3.0)));
+            let mut ag1_in = NavAgent::new(0.4, 2.0);
+            ag1_in.status = NavAgentStatus::Stopping;
+            ag1_in.velocity = Vec3::new(0.0, 2.0, 0.0);
+            sim.world.insert(e1, ag1_in);
+
+            let e2 = sim.world.spawn();
+            sim.world
+                .insert(e2, Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0)));
+            let mut ag2_in = NavAgent::new(0.4, 2.0);
+            ag2_in.max_accel = 2.4;
+            ag2_in.status = NavAgentStatus::Stopping;
+            ag2_in.velocity = Vec3::new(1.2, 0.0, 0.0);
+            ag2_in.cached_target = Some(Vec3::new(4.0, 0.0, 0.0));
+            ag2_in.path = vec![Vec3::new(-3.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)];
+            ag2_in.waypoint_index = 1;
+            ag2_in.repath_timer = 0.4;
+            sim.world.insert(e2, ag2_in);
+
+            let e3 = sim.world.spawn();
+            sim.world
+                .insert(e3, Transform::from_translation(Vec3::new(-3.0, 0.0, 3.0)));
+            let mut ag3_in = NavAgent::new(0.4, 2.0).with_target(Vec3::new(3.0, 0.0, 3.0));
+            ag3_in.status = NavAgentStatus::Stopping;
+            ag3_in.velocity = Vec3::new(0.5, 0.0, 0.0);
+            ag3_in.cached_target = Some(Vec3::new(3.0, 0.0, 3.0));
+            ag3_in.path = vec![Vec3::new(-3.0, 0.0, 3.0), Vec3::new(-1.0, 0.0, 3.0)];
+            sim.world.insert(e3, ag3_in);
+
+            sim.step().unwrap();
+            let r1 = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e1)
+                .unwrap()
+                .clone();
+            assert_eq!(r1.status, NavAgentStatus::Idle);
+            assert_eq!(r1.velocity, Vec3::ZERO);
+
+            let r2 = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e2)
+                .unwrap()
+                .clone();
+            assert_eq!(r2.status, NavAgentStatus::Stopping);
+            assert!(r2.cached_target.is_none() && r2.path.is_empty() && r2.waypoint_index == 0);
+            assert_eq!(r2.repath_timer, 0.0);
+            assert!((r2.velocity.x - 1.12).abs() < 1e-4);
+
+            let r3 = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e3)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                r3.status,
+                NavAgentStatus::Moving,
+                "manual Stopping with target==Some(_) must trigger priority replan even when cached_target == target"
+            );
+            assert_eq!(r3.path.last().copied(), Some(Vec3::new(3.0, 0.0, 3.0)));
+        }
+
+        // 5c. Lowering max_speed = 0.0 mid-Stopping hard-caps to Idle immediately;
+        //     velocity > max_speed with max_speed <= max_accel * dt still runs tick-1 avoidance
+        //     while capping speed to max_speed, then settles to Idle on tick 2.
+        let (_app, mut sim, e) = make_repro_sim();
+        {
+            let mut col = sim.world.try_column_mut::<NavAgent>().unwrap();
+            let mut ag = col.get_mut(e).unwrap();
+            ag.request_stop();
+            ag.max_speed = 0.0;
+        }
+        sim.step().unwrap();
+        let ag_cap0 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag_cap0.status, NavAgentStatus::Idle);
+        assert_eq!(ag_cap0.velocity, Vec3::ZERO);
+
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(flat_10x10());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(Vec3::new(-4.0, 0.0, 0.0)));
+        let mut ag = NavAgent::new(0.4, 1.0);
+        ag.max_accel = 30.0; // max_dv = 1.0 == max_speed, while cur_speed = 10.0 > max_speed
+        ag.velocity = Vec3::new(10.0, 0.0, 0.0);
+        ag.request_stop();
+        sim.world.insert(e, ag);
+        // Place a lateral obstacle inside `radius + 0.08` cushion on the -Z side to verify tick-1 avoidance runs.
+        let obs = sim.world.spawn();
+        sim.world.insert(
+            obs,
+            Transform::from_translation(Vec3::new(-4.0, 0.5, -0.84)),
+        );
+        sim.world.insert(obs, NavObstacle::cylinder(0.4, 1.0));
+        sim.step().unwrap();
+        let ag1 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag1.status, NavAgentStatus::Stopping);
+        assert!(
+            (ag1.velocity.length() - 1.0).abs() < 1e-4 && ag1.velocity.z > 0.0,
+            "tick 1 must cap speed to max_speed=1.0 AND steer laterally away from -Z obstacle, got {:?}",
+            ag1.velocity
+        );
+        sim.step().unwrap();
+        let ag2 = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        assert_eq!(ag2.status, NavAgentStatus::Idle);
+        assert_eq!(ag2.velocity, Vec3::ZERO);
+
+        // 5d. integrate_transforms = false & avoidance_iterations = 0: velocity brakes cleanly, Transform untouched.
+        let (_app, mut sim, e) = make_repro_sim();
+        {
+            let mut cfg = sim.world.try_resource_mut::<NavConfig>().unwrap();
+            cfg.integrate_transforms = false;
+            cfg.avoidance_iterations = 0;
+        }
+        let pos_before = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(14).unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Stopping
+        );
+        sim.step().unwrap();
+        let ag_done = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let pos_after = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        assert_eq!(ag_done.status, NavAgentStatus::Idle);
+        assert_eq!(ag_done.velocity, Vec3::ZERO);
+        assert_eq!(pos_after, pos_before);
+
+        // 5e. Pause preservation (`Time.paused = true` -> `dt == 0.0`) mid-Stopping.
+        let (_app, mut sim, e) = make_repro_sim();
+        sim.world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim.steps(5).unwrap();
+        let ag_pause = sim
+            .world
+            .try_column::<NavAgent>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .clone();
+        let pos_pause = sim
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(e)
+            .unwrap()
+            .translation;
+        assert_eq!(ag_pause.status, NavAgentStatus::Stopping);
+        sim.world.try_resource_mut::<Time>().unwrap().paused = true;
+        sim.steps(5).unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone(),
+            ag_pause
+        );
+        assert_eq!(
+            sim.world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation,
+            pos_pause
+        );
+        sim.world.try_resource_mut::<Time>().unwrap().paused = false;
+        sim.steps(10).unwrap();
+        assert_eq!(
+            sim.world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+
+        // 5f. Mid-Stopping Sim::snapshot() / restore() bit-identical parity + reflected schema check.
+        let (app, mut sim_a, e) = make_repro_sim();
+        sim_a
+            .world
+            .try_column_mut::<NavAgent>()
+            .unwrap()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        sim_a.steps(7).unwrap();
+        assert_eq!(
+            sim_a
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Stopping
+        );
+        let desc = sim_a.world.describe().to_string();
+        assert!(
+            desc.contains("Stopping"),
+            "NavAgentStatus::Stopping must appear in reflected world schema"
+        );
+        let snap = sim_a.snapshot();
+        sim_a.steps(17).unwrap();
+
+        let mut sim_b = default_sim(&app);
+        sim_b.restore(&snap).unwrap();
+        assert_eq!(
+            sim_b
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Stopping
+        );
+        sim_b.steps(17).unwrap();
+        assert_eq!(sim_a.hash().unwrap(), sim_b.hash().unwrap());
+        assert_eq!(
+            sim_b
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status,
+            NavAgentStatus::Idle
+        );
+        assert_eq!(
+            sim_a
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation,
+            sim_b
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation
+        );
+
+        // 5g. Lifecycle origins: request_stop() from Blocked (moving), Unreachable, Arrived, Idle,
+        //     repeated request_stop() mid-Stopping, and clear_target() mid-Stopping.
+        {
+            let (_app, mut sim, e) = make_repro_sim();
+            {
+                let mut col = sim.world.try_column_mut::<NavAgent>().unwrap();
+                let mut ag = col.get_mut(e).unwrap();
+                ag.status = NavAgentStatus::Blocked;
+                ag.request_stop();
+                assert_eq!(ag.status, NavAgentStatus::Stopping);
+                assert!(ag.velocity.x > 0.0);
+                // Repeated request_stop() while already Stopping is idempotent and preserves velocity.
+                let v_mid = ag.velocity;
+                ag.request_stop();
+                assert_eq!(ag.status, NavAgentStatus::Stopping);
+                assert_eq!(ag.velocity, v_mid);
+            }
+            sim.steps(4).unwrap();
+            assert_eq!(
+                sim.world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(e)
+                    .unwrap()
+                    .status,
+                NavAgentStatus::Stopping
+            );
+            // clear_target() mid-Stopping hard-cancels immediately to Idle with zero velocity.
+            sim.world
+                .try_column_mut::<NavAgent>()
+                .unwrap()
+                .get_mut(e)
+                .unwrap()
+                .clear_target();
+            let ag_cl = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            assert_eq!(ag_cl.status, NavAgentStatus::Idle);
+            assert_eq!(ag_cl.velocity, Vec3::ZERO);
+
+            // From Unreachable, Arrived, and Idle (all stationary) -> immediate Idle.
+            for st in [
+                NavAgentStatus::Unreachable,
+                NavAgentStatus::Arrived,
+                NavAgentStatus::Idle,
+            ] {
+                let mut ag = NavAgent::new(0.4, 2.0).with_target(Vec3::X);
+                ag.status = st;
+                ag.request_stop();
+                assert_eq!(ag.status, NavAgentStatus::Idle);
+                assert!(ag.target.is_none());
+                assert_eq!(ag.velocity, Vec3::ZERO);
+            }
+        }
+
+        // 5h. integrate_transforms = true with snap_to_surface = false; high-speed low-accel
+        //     at 1000 Hz (`max_speed = 100.0`, `max_accel = 0.1`, axis + diagonal); non-axis-aligned
+        //     `cap == 0.0` boundary 1-tick settle; sub-1e-12 & subnormal velocity canonicalization.
+        {
+            // snap_to_surface = false integrates unconstrained XZ braking cleanly.
+            let (_app, mut sim, e) = make_repro_sim();
+            sim.world
+                .try_resource_mut::<NavConfig>()
+                .unwrap()
+                .snap_to_surface = false;
+            let x0 = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation
+                .x;
+            sim.world
+                .try_column_mut::<NavAgent>()
+                .unwrap()
+                .get_mut(e)
+                .unwrap()
+                .request_stop();
+            sim.steps(16).unwrap();
+            let ag = sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .clone();
+            let pos = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation;
+            assert_eq!(ag.status, NavAgentStatus::Idle);
+            assert_eq!(ag.velocity, Vec3::ZERO);
+            assert!(((pos.x - x0) - 0.28).abs() < 1e-4);
+
+            // Extreme 1000 Hz (`max_speed = 100.0`, `max_accel = 0.1`, `max_dv = 1e-4 >> ULP(100)`):
+            // verify strict monotonic speed reduction for both axis-aligned and non-axis-aligned
+            // velocities with a lateral obstacle active.
+            for (v0, obs_pos) in [
+                (Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 0.5, -0.82)),
+                (Vec3::new(60.0, 0.0, 80.0), Vec3::new(0.66, 0.5, -0.49)),
+            ] {
+                let app = nav_app(1000);
+                let mut sim = default_sim(&app);
+                sim.world
+                    .try_opaque_mut::<NavMesh>()
+                    .unwrap()
+                    .replace(flat_10x10());
+                sim.world
+                    .try_resource_mut::<NavConfig>()
+                    .unwrap()
+                    .integrate_transforms = false;
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+                let mut ag = NavAgent::new(0.4, 100.0);
+                ag.max_accel = 0.1;
+                ag.velocity = v0;
+                ag.request_stop();
+                sim.world.insert(e, ag);
+                let obs = sim.world.spawn();
+                sim.world.insert(obs, Transform::from_translation(obs_pos));
+                sim.world.insert(obs, NavObstacle::cylinder(0.4, 1.0));
+                let mut prev_s = v0.length();
+                for tick in 1..=20 {
+                    sim.step().unwrap();
+                    let cur_s = sim
+                        .world
+                        .try_column::<NavAgent>()
+                        .unwrap()
+                        .get(e)
+                        .unwrap()
+                        .velocity
+                        .length();
+                    assert!(
+                        cur_s < prev_s,
+                        "1000 Hz extreme speed (v0={v0:?}) must strictly decrease on tick {tick}: prev={prev_s} cur={cur_s}"
+                    );
+                    prev_s = cur_s;
+                }
+            }
+
+            // Non-axis-aligned `cur_speed <= max_accel * dt` (`cap == 0.0`) boundary where
+            // scaled `clamp_xz_length` would leave a 1-ULP residual: settles in exactly 1 tick to
+            // `Idle` with canonical `+0.0` bits (no 1-ULP extra-tick defer).
+            {
+                let max_accel = 2.4_f32;
+                let max_dv = max_accel * (1.0_f32 / 30.0_f32);
+                let mut witnesses = Vec::new();
+                for i in 1..=200_u32 {
+                    let dx = (i as f32) * 1.13 + 0.37;
+                    let dz = (i as f32) * 2.71 + 0.19;
+                    let norm = (dx * dx + dz * dz).sqrt();
+                    let base_vx = max_dv * (dx / norm);
+                    let base_vz = max_dv * (dz / norm);
+                    'inner: for dvx in -4_i32..=4 {
+                        for dvz in -4_i32..=4 {
+                            let vx = f32::from_bits(base_vx.to_bits().wrapping_add(dvx as u32));
+                            let vz = f32::from_bits(base_vz.to_bits().wrapping_add(dvz as u32));
+                            if vx != 0.0 && vz != 0.0 && (vx * vx + vz * vz).sqrt() <= max_dv {
+                                let neg_v = Vec3::new(-vx, 0.0, -vz);
+                                if scrim_nav::query::clamp_xz_length(neg_v, max_dv) != neg_v {
+                                    witnesses.push((vx, vz));
+                                    break 'inner;
+                                }
+                            }
+                        }
+                    }
+                    if witnesses.len() >= 3 {
+                        break;
+                    }
+                }
+                assert!(
+                    witnesses.len() >= 3,
+                    "expected >= 3 genuine non-axis-aligned 1-ULP clamp_xz_length mismatch witnesses, found {}",
+                    witnesses.len()
+                );
+                for (vx, vz) in witnesses {
+                    let app = nav_app(30);
+                    let mut sim = default_sim(&app);
+                    sim.world
+                        .try_opaque_mut::<NavMesh>()
+                        .unwrap()
+                        .replace(flat_10x10());
+                    let e = sim.world.spawn();
+                    sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+                    let mut ag = NavAgent::new(0.4, 2.0);
+                    ag.max_accel = max_accel;
+                    ag.velocity = Vec3::new(vx, 0.0, vz);
+                    ag.request_stop();
+                    sim.world.insert(e, ag);
+                    sim.step().unwrap();
+                    let ag1 = sim
+                        .world
+                        .try_column::<NavAgent>()
+                        .unwrap()
+                        .get(e)
+                        .unwrap()
+                        .clone();
+                    assert_eq!(
+                        ag1.status,
+                        NavAgentStatus::Idle,
+                        "non-axis-aligned cap==0 boundary ({vx:?}, {vz:?}) must settle in 1 tick"
+                    );
+                    assert_eq!(ag1.velocity.x.to_bits(), 0);
+                    assert_eq!(ag1.velocity.y.to_bits(), 0);
+                    assert_eq!(ag1.velocity.z.to_bits(), 0);
+                }
+            }
+
+            // Sub-1e-12 and subnormal horizontal velocities settle to canonical Idle in 1 tick.
+            for tiny in [1e-13_f32, f32::MIN_POSITIVE * 0.5] {
+                let app = nav_app(30);
+                let mut sim = default_sim(&app);
+                sim.world
+                    .try_opaque_mut::<NavMesh>()
+                    .unwrap()
+                    .replace(flat_10x10());
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(Vec3::ZERO));
+                let mut ag = NavAgent::new(0.4, 2.0);
+                ag.velocity = Vec3::new(tiny, 0.0, 0.0);
+                ag.request_stop();
+                assert_eq!(ag.status, NavAgentStatus::Stopping);
+                sim.world.insert(e, ag);
+                sim.step().unwrap();
+                let ag1 = sim
+                    .world
+                    .try_column::<NavAgent>()
+                    .unwrap()
+                    .get(e)
+                    .unwrap()
+                    .clone();
+                assert_eq!(ag1.status, NavAgentStatus::Idle);
+                assert_eq!(ag1.velocity, Vec3::ZERO);
+                assert_eq!(ag1.velocity.x.to_bits(), 0);
+                assert_eq!(ag1.velocity.y.to_bits(), 0);
+                assert_eq!(ag1.velocity.z.to_bits(), 0);
+            }
+        }
+    }
+}

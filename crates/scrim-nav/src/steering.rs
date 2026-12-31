@@ -52,6 +52,199 @@ fn clamp_nav_pos(p: Vec3) -> Vec3 {
     )
 }
 
+/// Returns `(start_speed, brake_speed_cap)` for a [`NavAgentStatus::Stopping`] agent on a tick
+/// of length `dt`: `start_speed = min(||steered_vel.xz||, max_speed)` (used for kinematic
+/// braking lookahead) and `brake_speed_cap = min(max(0.0, cur_speed - max_accel * dt), max_speed)`
+/// (matching Step 5's tick-1 speed ceiling even when `cur_speed > max_speed`).
+#[inline]
+fn stopping_brake_cap(aw: &AgentWork, dt: f32) -> (f32, f32) {
+    let cur_speed =
+        (aw.steered_vel.x * aw.steered_vel.x + aw.steered_vel.z * aw.steered_vel.z).sqrt();
+    let start_speed = dmath::min(cur_speed, aw.agent.max_speed);
+    let cap = dmath::min(
+        dmath::max(0.0, cur_speed - aw.agent.max_accel * dt),
+        aw.agent.max_speed,
+    );
+    (start_speed, cap)
+}
+
+/// Projects `steer` onto the rear half-disk `{ w : w · u <= 0, ||w|| <= brake_speed_cap }`
+/// relative to `u = normalize_xz(steered_vel)` in `f64`, eliminating single-precision
+/// Gram–Schmidt forward leaks under large obstacle push-out vectors, treating subnormal
+/// (`< f32::MIN_POSITIVE`) magnitudes as zero, canonicalizing `-0.0` to `+0.0`, and enforcing
+/// `(out as f64) · u <= 0.0` and `||out||_f64 <= brake_speed_cap` even after casting back to `f32`.
+#[inline]
+fn project_stopping_steer(steered_vel: Vec3, steer: Vec3, brake_speed_cap: f32) -> Vec3 {
+    let min_normal = f32::MIN_POSITIVE as f64;
+    let cap = brake_speed_cap as f64;
+    let safe_cap = cap * (1.0 - f32::EPSILON as f64);
+    if !cap.is_finite() || safe_cap < min_normal {
+        return Vec3::ZERO;
+    }
+    let vx = steered_vel.x as f64;
+    let vz = steered_vel.z as f64;
+    let vm = if vx.abs() > vz.abs() {
+        vx.abs()
+    } else {
+        vz.abs()
+    };
+    if !vm.is_finite() || vm <= 1e-12 {
+        return Vec3::ZERO;
+    }
+    let svx = vx / vm;
+    let svz = vz / vm;
+    let vlen = (svx * svx + svz * svz).sqrt();
+    if !vlen.is_finite() || vlen <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let ux = svx / vlen;
+    let uz = svz / vlen;
+
+    let sx = steer.x as f64;
+    let sz = steer.z as f64;
+    if !sx.is_finite() || !sz.is_finite() || (sx == 0.0 && sz == 0.0) {
+        return Vec3::ZERO;
+    }
+    let sm = if sx.abs() > sz.abs() {
+        sx.abs()
+    } else {
+        sz.abs()
+    };
+
+    let fwd = sx * ux + sz * uz;
+    let (mut wx, mut wz) = if fwd > 0.0 {
+        // Project directly onto `u_perp = (-uz, ux)` to avoid subtracting two large parallel
+        // terms (`steer - (steer · u) * u`), then bias backward by `2 * f32::EPSILON * |lat|`
+        // along `-u` so the final `f32` cast satisfies `w_f32 · u <= 0.0` for every angle.
+        // Gate `|lat|` against `max(f32::MIN_POSITIVE, sm * 1e-14)` so exact collinear
+        // `steer = k * vel` on non-axis-aligned velocities cannot leak `~1e-10` f64 rounding noise.
+        let lat = -sx * uz + sz * ux;
+        let lat_eps = if min_normal > sm * 1e-14 {
+            min_normal
+        } else {
+            sm * 1e-14
+        };
+        if lat.abs() < lat_eps {
+            return Vec3::ZERO;
+        }
+        let lat_clamped = if lat > cap {
+            cap
+        } else if lat < -cap {
+            -cap
+        } else {
+            lat
+        };
+        let back_eps = lat_clamped.abs() * (2.0 * f32::EPSILON as f64);
+        (
+            -lat_clamped * uz - ux * back_eps,
+            lat_clamped * ux - uz * back_eps,
+        )
+    } else {
+        let slen = if sm > 0.0 {
+            sm * ((sx / sm) * (sx / sm) + (sz / sm) * (sz / sm)).sqrt()
+        } else {
+            0.0
+        };
+        let (cx, cz, c_len) = if slen > cap {
+            let scale = cap / slen;
+            (sx * scale, sz * scale, cap)
+        } else {
+            (sx, sz, slen)
+        };
+        if c_len < min_normal {
+            return Vec3::ZERO;
+        }
+        let c_fwd = cx * ux + cz * uz;
+        let min_back = c_len * (2.0 * f32::EPSILON as f64);
+        if c_fwd > -min_back {
+            let nudge = c_fwd + min_back;
+            (cx - ux * nudge, cz - uz * nudge)
+        } else {
+            (cx, cz)
+        }
+    };
+
+    let wm = if wx.abs() > wz.abs() {
+        wx.abs()
+    } else {
+        wz.abs()
+    };
+    if wm > 0.0 {
+        let wlen = wm * ((wx / wm) * (wx / wm) + (wz / wm) * (wz / wm)).sqrt();
+        if wlen > safe_cap {
+            let scale = safe_cap / wlen;
+            wx *= scale;
+            wz *= scale;
+        }
+    }
+    let out_x = wx as f32;
+    let out_z = wz as f32;
+    let out = Vec3::new(
+        if out_x == 0.0 { 0.0 } else { out_x },
+        0.0,
+        if out_z == 0.0 { 0.0 } else { out_z },
+    );
+    if !out.is_finite() {
+        return Vec3::ZERO;
+    }
+    let ox = out.x as f64;
+    let oz = out.z as f64;
+    if ox * ux + oz * uz > 0.0 {
+        return Vec3::ZERO;
+    }
+    let om = if ox.abs() > oz.abs() {
+        ox.abs()
+    } else {
+        oz.abs()
+    };
+    if om > 0.0 {
+        let olen = om * ((ox / om) * (ox / om) + (oz / om) * (oz / om)).sqrt();
+        if !olen.is_finite() || olen < min_normal || olen > cap {
+            return Vec3::ZERO;
+        }
+    }
+    out
+}
+
+/// Computes `(next_v, dv_unclamped)` for Step 5 acceleration- and `max_speed`-clamped velocity
+/// integration toward `target_v`. Shared with [`braking_step_vel`] so Step 4's peer/self
+/// velocity prediction and Step 5's final integration agree bit-for-bit, including direct
+/// canonical zeroing whenever a [`NavAgentStatus::Stopping`] agent reaches `stopping_brake_cap == 0.0`.
+#[inline]
+fn step_velocity(aw: &AgentWork, target_v: Vec3, dt: f32) -> (Vec3, bool) {
+    if aw.agent.status == NavAgentStatus::Stopping
+        && target_v == Vec3::ZERO
+        && stopping_brake_cap(aw, dt).1 <= 0.0
+    {
+        return (Vec3::ZERO, false);
+    }
+    let delta_v = Vec3::new(
+        target_v.x - aw.steered_vel.x,
+        0.0,
+        target_v.z - aw.steered_vel.z,
+    );
+    let clamped_dv = clamp_xz_length(delta_v, aw.agent.max_accel * dt);
+    let next_v = clamp_xz_length(
+        Vec3::new(
+            aw.steered_vel.x + clamped_dv.x,
+            0.0,
+            aw.steered_vel.z + clamped_dv.z,
+        ),
+        aw.agent.max_speed,
+    );
+    (next_v, clamped_dv == delta_v)
+}
+
+/// Computes the exact acceleration- and `max_speed`-clamped velocity that Step 5 produces for
+/// `aw` when steering toward `target_v`. Used in Step 4 so [`NavAgentStatus::Stopping`] agents
+/// and their peers predict motion from the agent's true braking velocity (including exact
+/// `Vec3::ZERO` on final-tick `cap == 0.0` settles) rather than assuming `Vec3::ZERO` or
+/// diverging by 1 ULP from Step 5.
+#[inline]
+fn braking_step_vel(aw: &AgentWork, target_v: Vec3, dt: f32) -> Vec3 {
+    step_velocity(aw, target_v, dt).0
+}
+
 /// Resolves residual dynamic-obstacle penetration in up to 3 passes strictly along the
 /// connected navmesh surface (via [`move_along_surface`]) when surface snapping is active,
 /// preventing obstacle push-out from teleporting agents across chasms, off bridges, or
@@ -253,11 +446,13 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             aw.agent.cached_target = None;
             aw.agent.path.clear();
             aw.agent.waypoint_index = 0;
-            aw.agent.velocity = Vec3::ZERO;
             aw.agent.repath_timer = 0.0;
-            aw.agent.status = NavAgentStatus::Idle;
             aw.pref_vel = Vec3::ZERO;
-            aw.steered_vel = Vec3::ZERO;
+            if aw.agent.status != NavAgentStatus::Stopping {
+                aw.agent.velocity = Vec3::ZERO;
+                aw.agent.status = NavAgentStatus::Idle;
+                aw.steered_vel = Vec3::ZERO;
+            }
             continue;
         };
 
@@ -317,7 +512,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             || obs_changed
             || matches!(
                 aw.agent.status,
-                NavAgentStatus::Idle | NavAgentStatus::Arrived
+                NavAgentStatus::Idle | NavAgentStatus::Arrived | NavAgentStatus::Stopping
             )
             || (aw.agent.path.is_empty() && aw.agent.status == NavAgentStatus::Moving);
         let periodic = aw.agent.repath_interval > 0.0
@@ -651,9 +846,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         for _ in 0..avoidance_passes {
             for i in 0..n_agents {
                 let ai = &agents[i];
+                let is_stopping = ai.agent.status == NavAgentStatus::Stopping;
                 if !matches!(
                     ai.agent.status,
-                    NavAgentStatus::Moving | NavAgentStatus::Blocked
+                    NavAgentStatus::Moving | NavAgentStatus::Blocked | NavAgentStatus::Stopping
                 ) || (ai.agent.status == NavAgentStatus::Blocked && ai.pref_vel == Vec3::ZERO)
                     || ai.agent.max_speed <= 0.0
                     || ai.agent.avoidance_weight <= 0.0
@@ -662,8 +858,25 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     continue;
                 }
 
+                let (start_speed, brake_speed_cap) = if is_stopping {
+                    let (start_speed, cap) = stopping_brake_cap(ai, dt);
+                    if cap <= 0.0
+                        || dmath::max(ai.steered_vel.x.abs(), ai.steered_vel.z.abs()) <= 1e-12
+                    {
+                        next_vel[i] = Vec3::ZERO;
+                        continue;
+                    }
+                    (start_speed, cap)
+                } else {
+                    (0.0, ai.agent.max_speed)
+                };
+
                 let mut steer = Vec3::ZERO;
-                let cur_v = vel_work[i];
+                let cur_v = if is_stopping {
+                    braking_step_vel(ai, vel_work[i], dt)
+                } else {
+                    vel_work[i]
+                };
                 let horizon = ai.agent.avoidance_horizon;
                 let weight = ai.agent.avoidance_weight;
 
@@ -698,12 +911,46 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     }
 
                     // Predictive time-to-closest-approach avoidance.
-                    let rel_v = Vec3::new(cur_v.x - vel_work[j].x, 0.0, cur_v.z - vel_work[j].z);
+                    let peer_v = if aj.agent.status == NavAgentStatus::Stopping {
+                        braking_step_vel(aj, vel_work[j], dt)
+                    } else {
+                        vel_work[j]
+                    };
+                    let rel_v = Vec3::new(cur_v.x - peer_v.x, 0.0, cur_v.z - peer_v.z);
                     let rv2 = rel_v.x * rel_v.x + rel_v.z * rel_v.z;
                     if rv2 > 1e-6 {
                         let closing = rel_p.x * rel_v.x + rel_p.z * rel_v.z;
                         if closing > 0.0 {
-                            let tau = dmath::clamp(closing / rv2, 0.0, horizon);
+                            // Against stationary or simultaneously-braking peers, cap a braking
+                            // agent's horizon to its kinematic stopping window (`0.5` for
+                            // stationary or head-on/crossing braking peers so extrapolated travel
+                            // matches `v^2 / (2a)`; `1.0` when overtaking a faster-braking peer
+                            // moving in the same direction) so distant peers past stopping
+                            // distance cause zero spurious sideways swerve.
+                            let peer_horizon = if is_stopping {
+                                if peer_v == Vec3::ZERO {
+                                    dmath::min(horizon, 0.5 * start_speed / ai.agent.max_accel)
+                                } else if aj.agent.status == NavAgentStatus::Stopping {
+                                    let peer_start = stopping_brake_cap(aj, dt).0;
+                                    let factor = if cur_v.x * peer_v.x + cur_v.z * peer_v.z <= 0.0 {
+                                        0.5
+                                    } else {
+                                        1.0
+                                    };
+                                    dmath::min(
+                                        horizon,
+                                        dmath::max(
+                                            factor * start_speed / ai.agent.max_accel,
+                                            factor * peer_start / aj.agent.max_accel,
+                                        ),
+                                    )
+                                } else {
+                                    horizon
+                                }
+                            } else {
+                                horizon
+                            };
+                            let tau = dmath::clamp(closing / rv2, 0.0, peer_horizon);
                             let fut =
                                 Vec3::new(rel_p.x - rel_v.x * tau, 0.0, rel_p.z - rel_v.z * tau);
                             let fut_d = (fut.x * fut.x + fut.z * fut.z).sqrt();
@@ -724,7 +971,14 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                 let share = if matches!(
                                     aj.agent.status,
                                     NavAgentStatus::Moving | NavAgentStatus::Blocked
-                                ) {
+                                ) || (aj.agent.status == NavAgentStatus::Stopping
+                                    && aj.agent.max_speed > 0.0
+                                    && aj.agent.avoidance_weight > 0.0
+                                    && peer_v != Vec3::ZERO
+                                    && stopping_brake_cap(aj, dt).1 > 0.0
+                                    && dmath::max(aj.steered_vel.x.abs(), aj.steered_vel.z.abs())
+                                        > 1e-12)
+                                {
                                     0.65
                                 } else {
                                     1.0
@@ -737,7 +991,17 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
 
                 // 4b. Dynamic obstacle avoidance (direct clearance + lookahead deflection).
                 let lookahead = dmath::min(horizon * 0.4, 0.6);
-                let pred_pos = ai.pos + cur_v * lookahead;
+                let (obs_lookahead, pred_pos) = if is_stopping {
+                    let t_obs = dmath::min(lookahead, start_speed / ai.agent.max_accel);
+                    let dist_obs = dmath::max(
+                        0.0,
+                        start_speed * t_obs - 0.5 * ai.agent.max_accel * t_obs * t_obs,
+                    );
+                    let dir = try_normalize_xz(cur_v).unwrap_or(Vec3::ZERO);
+                    (t_obs, ai.pos + dir * dist_obs)
+                } else {
+                    (lookahead, ai.pos + cur_v * lookahead)
+                };
                 candidates.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
                     let broad_r = obs.bound_radius_xz + ai.agent.radius + 1.5;
                     if dist_sq_xz(ai.pos, obs.center) > broad_r * broad_r
@@ -749,20 +1013,31 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         steer += n * (pen / dmath::max(dt, 0.05) * weight * 2.0);
                     } else if let Some((n, pen)) = obs.push_out_xz(pred_pos, ai.agent.radius + 0.12)
                     {
-                        // Tangential deflection around obstacle in the direction of preferred motion.
+                        // Tangential deflection around obstacle in the direction of preferred
+                        // (or current braking) motion.
+                        let dir_ref = if is_stopping { cur_v } else { ai.pref_vel };
                         let t1 = Vec3::new(-n.z, 0.0, n.x);
-                        let t_dir = if t1.x * ai.pref_vel.x + t1.z * ai.pref_vel.z >= 0.0 {
+                        let t_dir = if t1.x * dir_ref.x + t1.z * dir_ref.z >= 0.0 {
                             t1
                         } else {
                             -t1
                         };
                         let deflect = try_normalize_xz(n + t_dir * 0.85).unwrap_or(n);
-                        steer += deflect * ((pen / dmath::max(lookahead, 0.1)) * weight * 1.5);
+                        steer += deflect * ((pen / dmath::max(obs_lookahead, 0.1)) * weight * 1.5);
                     }
                     Ok(None)
                 })?;
 
-                next_vel[i] = clamp_xz_length(ai.pref_vel + steer, ai.agent.max_speed);
+                if is_stopping {
+                    // Project braking avoidance onto the rear half-disk in `f64` (`w · u <= 0`,
+                    // `||w|| <= brake_speed_cap`) so Step 5 preserves `||Δv.xz|| <= max_accel * dt`
+                    // (when `||v.xz|| <= max_speed`) and strictly decreases speed by at least
+                    // `(sqrt(2)/2) * max_accel * dt` per tick, guaranteeing finite monotonic
+                    // termination to `Idle` even under huge obstacle pushes or wall pinning.
+                    next_vel[i] = project_stopping_steer(ai.steered_vel, steer, brake_speed_cap);
+                } else {
+                    next_vel[i] = clamp_xz_length(ai.pref_vel + steer, ai.agent.max_speed);
+                }
             }
             vel_work.copy_from_slice(&next_vel);
         }
@@ -772,32 +1047,18 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     for (i, aw) in agents.iter_mut().enumerate() {
         let target_v = if matches!(
             aw.agent.status,
-            NavAgentStatus::Moving | NavAgentStatus::Blocked
+            NavAgentStatus::Moving | NavAgentStatus::Blocked | NavAgentStatus::Stopping
         ) {
             vel_work[i]
         } else {
             Vec3::ZERO
         };
 
-        let delta_v = Vec3::new(
-            target_v.x - aw.steered_vel.x,
-            0.0,
-            target_v.z - aw.steered_vel.z,
-        );
-        let max_dv = aw.agent.max_accel * dt;
-        let clamped_dv = clamp_xz_length(delta_v, max_dv);
-        let mut next_v = clamp_xz_length(
-            Vec3::new(
-                aw.steered_vel.x + clamped_dv.x,
-                0.0,
-                aw.steered_vel.z + clamped_dv.z,
-            ),
-            aw.agent.max_speed,
-        );
+        let (mut next_v, dv_unclamped) = step_velocity(aw, target_v, dt);
         let clamped_pref_v = clamp_xz_length(aw.pref_vel, aw.agent.max_speed);
         aw.unperturbed_vel = aw.pref_vel != Vec3::ZERO
             && (target_v == aw.pref_vel || target_v == clamped_pref_v)
-            && clamped_dv == delta_v;
+            && dv_unclamped;
         // On a `<= 200 µm` (`dist_last <= 2e-4 m`) reachable final micro-step with unperturbed
         // velocity, compute `next_v` directly from `clamped_pref_v` so `steered_vel + (pref_vel - steered_vel)`
         // cancellation cannot zero out or shrink `next_v` below `move_along_surface`'s `1e-5 m`
@@ -1062,12 +1323,15 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     aw.agent.velocity = Vec3::ZERO;
                 }
             }
+        } else if aw.agent.status == NavAgentStatus::Stopping && aw.agent.velocity == Vec3::ZERO {
+            aw.agent.velocity = Vec3::ZERO;
+            aw.agent.status = NavAgentStatus::Idle;
         }
         match aw.agent.status {
             NavAgentStatus::Moving => moving_count += 1,
             NavAgentStatus::Arrived => arrived_count += 1,
             NavAgentStatus::Unreachable => unreachable_count += 1,
-            NavAgentStatus::Idle | NavAgentStatus::Blocked => {}
+            NavAgentStatus::Idle | NavAgentStatus::Blocked | NavAgentStatus::Stopping => {}
         }
     }
 
@@ -1179,4 +1443,260 @@ fn hash_blocking_obstacles(obstacles: &[(Entity, ObstacleFootprint)]) -> u64 {
     }
     h.write_u64(count);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AgentWork, braking_step_vel, project_stopping_steer, step_velocity, stopping_brake_cap,
+    };
+    use crate::query::clamp_xz_length;
+    use crate::types::{NavAgent, NavAgentStatus};
+    use scrim_core::Entity;
+    use scrim_math::dmath;
+    use scrim_math::glam::Vec3;
+
+    fn assert_rear_half_disk(vel: Vec3, steer: Vec3, cap: f32, label: &str) -> Vec3 {
+        let out = project_stopping_steer(vel, steer, cap);
+        assert!(out.is_finite(), "{label}: non-finite output {out:?}");
+        assert_eq!(out.y, 0.0, "{label}: expected zero y");
+        assert!(
+            out.x != 0.0 || out.x.to_bits() == 0,
+            "{label}: negative zero x in {out:?}"
+        );
+        assert!(
+            out.z != 0.0 || out.z.to_bits() == 0,
+            "{label}: negative zero z in {out:?}"
+        );
+        let vx = vel.x as f64;
+        let vz = vel.z as f64;
+        let vlen = (vx * vx + vz * vz).sqrt();
+        if vlen > 0.0 {
+            let ux = vx / vlen;
+            let uz = vz / vlen;
+            let dot = (out.x as f64) * ux + (out.z as f64) * uz;
+            assert!(
+                dot <= 0.0,
+                "{label}: out={out:?} violated rear half-disk (out·u={dot:.3e} > 0)"
+            );
+        }
+        let olen = ((out.x as f64) * (out.x as f64) + (out.z as f64) * (out.z as f64)).sqrt();
+        assert!(
+            out == Vec3::ZERO || olen >= f32::MIN_POSITIVE as f64,
+            "{label}: leaked subnormal output magnitude ||out||={olen:.3e} < f32::MIN_POSITIVE"
+        );
+        assert!(
+            olen <= cap as f64,
+            "{label}: ||out||={olen:.3e} exceeded cap={cap:.3e}"
+        );
+        out
+    }
+
+    #[test]
+    fn project_stopping_steer_subnormal_extreme_and_rear_half_disk_invariants() {
+        let u = f32::from_bits(1);
+
+        // (a) Subnormal steer with normal cap (exact Pass 2 P1 #1 counterexample #1).
+        let out_a = project_stopping_steer(
+            Vec3::new(3.0, 0.0, 4.0),
+            Vec3::new(-2.0 * u, 0.0, 2.0 * u),
+            1.0,
+        );
+        assert_eq!(out_a, Vec3::ZERO);
+        assert_rear_half_disk(
+            Vec3::new(3.0, 0.0, 4.0),
+            Vec3::new(-2.0 * u, 0.0, 2.0 * u),
+            1.0,
+            "subnormal_steer_fwd_pos",
+        );
+        assert_rear_half_disk(
+            Vec3::new(3.0, 0.0, 4.0),
+            Vec3::new(-2.0 * u, 0.0, 1.0 * u),
+            1.0,
+            "subnormal_steer_fwd_neg",
+        );
+
+        // (b) Subnormal cap & `f32::MIN_POSITIVE` cap (whose `safe_cap < f32::MIN_POSITIVE`):
+        //     must return exact zero so no subnormal output magnitude ever leaks.
+        for tiny_cap in [u, f32::MIN_POSITIVE, f32::MIN_POSITIVE.next_up()] {
+            let out_b = project_stopping_steer(
+                Vec3::new(3.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                tiny_cap,
+            );
+            assert_eq!(out_b, Vec3::ZERO);
+            assert_rear_half_disk(
+                Vec3::new(3.0, 0.0, 4.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                tiny_cap,
+                "tiny_cap",
+            );
+        }
+
+        // (c) Minimum normal-safe cap (`2 * f32::MIN_POSITIVE`) and normal caps across cardinal,
+        //     diagonal, and step-7 angles, including non-vacuity checks.
+        let mut angles: Vec<i32> = (0..360).step_by(7).collect();
+        angles.extend_from_slice(&[45, 90, 135, 180, 225, 270, 315]);
+        for deg in angles {
+            let rad = (deg as f32) * (std::f32::consts::PI / 180.0);
+            let vel = Vec3::new(dmath::cos(rad) * 3.7, 0.0, dmath::sin(rad) * 3.7);
+            for cap in [f32::MIN_POSITIVE * 2.0, 1e-6, 0.0301, 1.0, 100.0] {
+                for steer in [
+                    Vec3::new(f32::MAX, 0.0, f32::MAX),
+                    Vec3::new(f32::MAX, 0.0, -f32::MAX),
+                    Vec3::new(-f32::MAX, 0.0, 0.0),
+                    Vec3::new(vel.x * 1e6, 0.0, vel.z * 1e6),
+                ] {
+                    assert_rear_half_disk(vel, steer, cap, "angle_sweep_extreme");
+                }
+                // Saturated pure-lateral steer (fwd == 0 or tiny) must remain non-zero and fill >90% of cap.
+                let lat_steer = Vec3::new(-vel.z * 1e4, 0.0, vel.x * 1e4);
+                let out_lat = assert_rear_half_disk(vel, lat_steer, cap, "angle_sweep_lat");
+                let out_lat_len = ((out_lat.x as f64) * (out_lat.x as f64)
+                    + (out_lat.z as f64) * (out_lat.z as f64))
+                    .sqrt();
+                assert!(
+                    out_lat != Vec3::ZERO && out_lat_len > 0.9 * (cap as f64),
+                    "deg={deg} cap={cap:.3e}: lateral steer must saturate cap non-vacuously, got {out_lat:?}"
+                );
+                // Forward+lateral steer (`fwd > 0`) must also project onto the lateral rear-half-disk boundary.
+                let fwd_lat_steer =
+                    Vec3::new(vel.x * 1e3 - vel.z * 1e4, 0.0, vel.z * 1e3 + vel.x * 1e4);
+                let out_fwd_lat =
+                    assert_rear_half_disk(vel, fwd_lat_steer, cap, "angle_sweep_fwd_lat");
+                let out_fwd_lat_len = ((out_fwd_lat.x as f64) * (out_fwd_lat.x as f64)
+                    + (out_fwd_lat.z as f64) * (out_fwd_lat.z as f64))
+                    .sqrt();
+                assert!(
+                    out_fwd_lat != Vec3::ZERO && out_fwd_lat_len > 0.9 * (cap as f64),
+                    "deg={deg} cap={cap:.3e}: fwd+lat steer must saturate cap non-vacuously, got {out_fwd_lat:?}"
+                );
+                // Backward steer (`fwd < 0`) must remain non-zero.
+                let back_steer = Vec3::new(-vel.x * 0.5, 0.0, -vel.z * 0.5);
+                let out_back = assert_rear_half_disk(vel, back_steer, cap, "angle_sweep_back");
+                assert_ne!(
+                    out_back,
+                    Vec3::ZERO,
+                    "deg={deg} cap={cap:.3e}: backward steer must remain non-zero"
+                );
+            }
+        }
+
+        // Exact `f32::MIN_POSITIVE` boundary for `lat` (`fwd > 0`) and `c_len` (`fwd <= 0`).
+        let out_min_lat = assert_rear_half_disk(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(f32::MIN_POSITIVE, 0.0, f32::MIN_POSITIVE),
+            1.0,
+            "min_positive_lat",
+        );
+        assert_ne!(out_min_lat, Vec3::ZERO);
+        let out_min_clen = assert_rear_half_disk(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, f32::MIN_POSITIVE),
+            1.0,
+            "min_positive_clen",
+        );
+        assert_ne!(out_min_clen, Vec3::ZERO);
+
+        // Exact collinear `steer = k * vel` on non-axis-aligned velocity must return exact zero
+        // (no `~1e-10` f64 normalization rounding leak), while genuine small-angle lateral steers
+        // above `sm * 1e-14` (`lat / sm = 1e-10`) remain non-zero.
+        assert_eq!(
+            project_stopping_steer(Vec3::new(3.0, 0.0, 4.0), Vec3::new(3e5, 0.0, 4e5), 1.0),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            project_stopping_steer(Vec3::new(5.0, 0.0, 11.0), Vec3::new(5e6, 0.0, 11e6), 1.0),
+            Vec3::ZERO
+        );
+        let out_small_angle = assert_rear_half_disk(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1e10, 0.0, 1.0),
+            1.0,
+            "small_angle_non_vacuous",
+        );
+        assert_ne!(out_small_angle, Vec3::ZERO);
+
+        // (d) NaN / Inf steer and genuine `-0.0` canonicalization hit (`out_z == -0.0 -> +0.0`).
+        for bad in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                project_stopping_steer(Vec3::new(1.0, 0.0, 0.0), bad, 1.0),
+                Vec3::ZERO
+            );
+        }
+        let out_neg0 = assert_rear_half_disk(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, -0.0),
+            1.0,
+            "neg_zero_z",
+        );
+        assert!(out_neg0.x < 0.0);
+        assert_eq!(out_neg0.z.to_bits(), 0);
+        let out_neg0_x = assert_rear_half_disk(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-0.0, 0.0, -1.0),
+            1.0,
+            "neg_zero_x",
+        );
+        assert_eq!(out_neg0_x.x.to_bits(), 0);
+        assert!(out_neg0_x.z < 0.0);
+    }
+
+    #[test]
+    fn braking_step_vel_zeroes_non_axis_aligned_final_tick_boundary() {
+        let dt = 1.0_f32 / 30.0_f32;
+        let max_accel = 2.4_f32;
+        let max_dv = max_accel * dt;
+        // Find a genuine non-axis-aligned witness where `stopping_brake_cap == 0.0`
+        // (`(vx^2 + vz^2).sqrt() <= max_dv`) yet scaled `clamp_xz_length(-v, max_dv) != -v`.
+        let mut witness: Option<Vec3> = None;
+        'search: for i in 1..=200_u32 {
+            let dx = (i as f32) * 1.13 + 0.37;
+            let dz = (i as f32) * 2.71 + 0.19;
+            let norm = (dx * dx + dz * dz).sqrt();
+            let base_vx = max_dv * (dx / norm);
+            let base_vz = max_dv * (dz / norm);
+            for dvx in -4_i32..=4 {
+                for dvz in -4_i32..=4 {
+                    let vx = f32::from_bits(base_vx.to_bits().wrapping_add(dvx as u32));
+                    let vz = f32::from_bits(base_vz.to_bits().wrapping_add(dvz as u32));
+                    if (vx * vx + vz * vz).sqrt() <= max_dv {
+                        let v = Vec3::new(vx, 0.0, vz);
+                        let neg_v = Vec3::new(-vx, 0.0, -vz);
+                        if clamp_xz_length(neg_v, max_dv) != neg_v {
+                            witness = Some(v);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let v = witness.expect("expected a non-axis-aligned 1-ULP boundary witness");
+        let mut ag = NavAgent::new(0.4, 2.0);
+        ag.max_accel = max_accel;
+        ag.velocity = v;
+        ag.request_stop();
+        assert_eq!(ag.status, NavAgentStatus::Stopping);
+        let aw = AgentWork {
+            entity: Entity {
+                index: 0,
+                generation: 0,
+            },
+            old_pos: Vec3::ZERO,
+            pos: Vec3::ZERO,
+            old_agent: ag.clone(),
+            agent: ag,
+            pref_vel: Vec3::ZERO,
+            steered_vel: v,
+            unperturbed_vel: false,
+            nav_point: None,
+        };
+        assert_eq!(stopping_brake_cap(&aw, dt).1, 0.0);
+        assert_eq!(braking_step_vel(&aw, Vec3::ZERO, dt), Vec3::ZERO);
+        assert_eq!(step_velocity(&aw, Vec3::ZERO, dt).0, Vec3::ZERO);
+    }
 }
