@@ -339,16 +339,23 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
 fn surface_shader_sanitizes_nan_inf_and_respects_cutout_translucent_and_opaque_alpha() {
     let mut renderer = headless_renderer(128, 128);
 
-    // 1. NaN / Inf / out-of-range outputs + exact zero-length normal fallback must stay lit & opaque.
+    // 1. +qNaN/+Inf and -qNaN/-Inf + out-of-range outputs + exact zero-length normal fallback
+    //    must match an exact finite fallback control across every sanitized channel.
+    let mut base_mat = Material::matte(0.6, 0.4, 0.2, 0.5);
+    base_mat.metallic = 0.35;
+    base_mat.emissive = [0.25, 0.1, 0.05];
+
     let mut poison = flat_scene_frame();
     poison.surface_shaders.insert(
         30,
         SurfaceShaderData::new(
             r#"
 fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
-    let zero = in.params[0].x;
-    let nan_v = zero / zero;
-    let inf_v = 1.0 / zero;
+    let sel = in.params[0].x;
+    // Construct runtime quiet NaN / ±Inf via bitcast<f32> instead of `zero / zero` / `1.0 / zero`
+    // so Metal fast-math cannot fold `zero / zero` to `1.0` (#303) and Naga cannot const-eval it.
+    let nan_v = bitcast<f32>(select(0x7fc00000u, 0xffc00001u, sel < 0.0));
+    let inf_v = bitcast<f32>(select(0x7f800000u, 0xff800000u, sel < 0.0));
     return SurfaceOutput(
         vec3<f32>(nan_v, inf_v, -5.0),
         nan_v,
@@ -367,14 +374,62 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         "cube",
         Primitive::cube(0.8, 0.8, 0.8),
         Vec3::ZERO,
-        Material::matte(0.6, 0.4, 0.2, 0.5).with_surface_shader(30, [[0.0; 4]; 4]),
+        base_mat.with_surface_shader(30, [[0.0; 4]; 4]),
     ));
-    let poison_img = renderer.render(&poison).unwrap();
-    let center = px_rgba(&poison_img, 64, 64);
-    assert!(
-        center[0] > 40 && center[1] < 220 && center[3] == 255,
-        "sanitized fallback should remain lit & opaque without Inf emissive blowup, got {center:?}"
+
+    let mut control = flat_scene_frame();
+    control.surface_shaders.insert(
+        39,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    return SurfaceOutput(
+        vec3<f32>(0.6, 0.4, 0.0),
+        0.5,
+        0.35,
+        vec3<f32>(0.25, 0.1, 0.0),
+        vec3<f32>(0.0, 0.0, 0.0),
+        1.0,
     );
+}
+"#,
+        )
+        .unwrap(),
+    );
+    control.instances.push(Instance::new(
+        1,
+        "cube",
+        Primitive::cube(0.8, 0.8, 0.8),
+        Vec3::ZERO,
+        base_mat.with_surface_shader(39, [[0.0; 4]; 4]),
+    ));
+    let control_img = renderer.render(&control).unwrap();
+    let control_center = px_rgba(&control_img, 64, 64);
+    assert!(
+        control_center[0] > 40
+            && control_center[1] > 40
+            && control_center[2] < 80
+            && control_center[3] == 255,
+        "finite control center should be lit warm opaque with clamped blue channel, got {control_center:?}"
+    );
+
+    for (label, sel) in [("+qNaN/+Inf", 0.0_f32), ("-qNaN/-Inf", -1.0_f32)] {
+        poison.instances[0].material.surface_params[0][0] = sel;
+        let poison_img = renderer.render(&poison).unwrap();
+        for y in 56..72 {
+            for x in 56..72 {
+                let p = px_rgba(&poison_img, x, y);
+                let c = px_rgba(&control_img, x, y);
+                assert_eq!(p[3], 255, "{label}: expected opaque pixel at ({x},{y})");
+                for ch in 0..3 {
+                    assert!(
+                        p[ch].abs_diff(c[ch]) <= 1,
+                        "{label}: sanitized pixel mismatch at ({x},{y}) ch {ch}: got {p:?}, control {c:?}"
+                    );
+                }
+            }
+        }
+    }
 
     // 2. Alpha-cutout dissolve driven by eval_surface: left half discarded, right half solid.
     let mut cutout = flat_scene_frame();
