@@ -3034,3 +3034,583 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         }
     }
 }
+
+#[test]
+fn issue_310_translucent_sort_depth_uses_bounds_center_and_view_plane() {
+    let eye = Vec3::new(0.0, 0.0, 4.0);
+    let fwd = Vec3::NEG_Z;
+    let world_bounds = crate::mesh::Aabb {
+        min: Vec3::new(-0.5, -0.5, 1.0),
+        max: Vec3::new(0.5, 0.5, 1.0),
+    };
+
+    // Shifting only the instance pivot must leave the view-plane depth bit-for-bit identical.
+    let d0 = passes::translucent_sort_depth(Some(world_bounds), Vec3::new(0.0, 0.0, 1.0), eye, fwd);
+    assert_eq!(d0, 3.0);
+    for pivot in [
+        Vec3::new(2.5, 0.0, 1.0),
+        Vec3::new(2.75, 0.0, 1.0),
+        Vec3::new(4.0, 0.0, 1.0),
+        Vec3::new(100.0, -50.0, 1.0),
+    ] {
+        assert_eq!(
+            passes::translucent_sort_depth(Some(world_bounds), pivot, eye, fwd),
+            d0,
+            "pivot {pivot:?} changed translucent sort depth"
+        );
+    }
+
+    // Parallel planes: a laterally offset front patch (Euclidean d^2 = 2.8^2 + 3^2 = 16.84 > 16)
+    // still sorts strictly in front of the z = 0 pane (depth 3.0 < 4.0).
+    let off_axis_front = crate::mesh::Aabb {
+        min: Vec3::new(2.3, -0.5, 1.0),
+        max: Vec3::new(3.3, 0.5, 1.0),
+    };
+    let pane_bounds = crate::mesh::Aabb {
+        min: Vec3::new(-3.0, -3.0, 0.0),
+        max: Vec3::new(3.0, 3.0, 0.0),
+    };
+    let d_front =
+        passes::translucent_sort_depth(Some(off_axis_front), Vec3::new(2.8, 0.0, 1.0), eye, fwd);
+    let d_pane =
+        passes::translucent_sort_depth(Some(pane_bounds), Vec3::new(0.0, 0.0, 0.0), eye, fwd);
+    assert_eq!(d_front, 3.0);
+    assert_eq!(d_pane, 4.0);
+    assert!(d_front < d_pane);
+
+    // Opposite view direction reverses depth ordering cleanly.
+    let rev_eye = Vec3::new(0.0, 0.0, -4.0);
+    let rev_fwd = Vec3::Z;
+    let d_front_rev = passes::translucent_sort_depth(
+        Some(world_bounds),
+        Vec3::new(4.0, 0.0, 1.0),
+        rev_eye,
+        rev_fwd,
+    );
+    let d_pane_rev =
+        passes::translucent_sort_depth(Some(pane_bounds), Vec3::ZERO, rev_eye, rev_fwd);
+    assert!(d_front_rev > d_pane_rev);
+
+    // Fallback when bounds are absent or non-finite (Inf or NaN) uses instance_pos safely.
+    assert_eq!(
+        passes::translucent_sort_depth(None, Vec3::new(0.0, 0.0, 1.0), eye, fwd),
+        3.0
+    );
+    for non_finite in [
+        crate::mesh::Aabb {
+            min: Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
+            max: Vec3::new(f32::INFINITY, 0.0, 0.0),
+        },
+        crate::mesh::Aabb {
+            min: Vec3::new(f32::NAN, 0.0, 0.0),
+            max: Vec3::new(1.0, 0.0, 0.0),
+        },
+    ] {
+        assert_eq!(
+            passes::translucent_sort_depth(Some(non_finite), Vec3::new(0.0, 0.0, 1.0), eye, fwd),
+            3.0
+        );
+    }
+
+    // Negative zero canonicalizes to +0.0: (-1)*0 + (-1)*0 + 0*(-1) == -0.0 before canonicalization.
+    let neg_zero_depth = passes::translucent_sort_depth(None, Vec3::new(-1.0, -1.0, 4.0), eye, fwd);
+    assert_eq!(neg_zero_depth, 0.0);
+    assert!(neg_zero_depth.is_sign_positive());
+
+    // Oblique view direction remains pivot-invariant on transformed world bounds.
+    let oblique_eye = Vec3::new(4.0, 2.0, 4.0);
+    let oblique_fwd = (Vec3::ZERO - oblique_eye).normalize();
+    let d_oblique_0 = passes::translucent_sort_depth(
+        Some(world_bounds),
+        Vec3::new(0.0, 0.0, 1.0),
+        oblique_eye,
+        oblique_fwd,
+    );
+    let d_oblique_shift = passes::translucent_sort_depth(
+        Some(world_bounds),
+        Vec3::new(12.0, -8.0, 1.0),
+        oblique_eye,
+        oblique_fwd,
+    );
+    let d_oblique_pane =
+        passes::translucent_sort_depth(Some(pane_bounds), Vec3::ZERO, oblique_eye, oblique_fwd);
+    assert_eq!(d_oblique_0, d_oblique_shift);
+    assert!(d_oblique_0 < d_oblique_pane);
+
+    // Large finite f32 bounds do not overflow the midpoint calculation in f64.
+    let huge = crate::mesh::Aabb {
+        min: Vec3::new(0.0, 0.0, 1.0e38),
+        max: Vec3::new(0.0, 0.0, 2.0e38),
+    };
+    let d_huge = passes::translucent_sort_depth(Some(huge), Vec3::ZERO, Vec3::ZERO, Vec3::Z);
+    assert!(d_huge.is_finite() && d_huge > 1.0e38);
+}
+
+#[test]
+fn issue_310_pivot_invariant_translucent_order_across_refraction_alpha_multiview_and_planar() {
+    use crate::mesh::{MeshData, Vertex};
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_quad(
+        frame: &mut Frame,
+        id: u64,
+        label: &str,
+        world_center: Vec3,
+        pivot_x_offset: f32,
+        half_extent: f32,
+        double_sided: bool,
+        mat: Material,
+    ) {
+        let r = half_extent;
+        let vertices = [[-r, -r], [r, -r], [r, r], [-r, r]]
+            .into_iter()
+            .map(|[a, b]| Vertex::new([a - pivot_x_offset, b, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]))
+            .collect();
+        let indices = if double_sided {
+            vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]
+        } else {
+            vec![0, 1, 2, 0, 2, 3]
+        };
+        frame
+            .custom_meshes
+            .insert(label.into(), MeshData { vertices, indices });
+        frame.instances.push(
+            Instance::new(
+                id,
+                label,
+                Primitive::Custom(label.into()),
+                Vec3::new(
+                    world_center.x + pivot_x_offset,
+                    world_center.y,
+                    world_center.z,
+                ),
+                mat,
+            )
+            .with_cast_shadow(false),
+        );
+    }
+
+    fn base_frame(hdr: bool, fov_y_deg: f32) -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: 4.0 * Vec3::Z,
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg,
+                near: 0.1,
+                far: 50.0,
+            },
+            ..Default::default()
+        };
+        f.post_fx.hdr_pipeline = hdr;
+        f.sun.intensity = 0.0;
+        f.sun.casts_shadow = false;
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f
+    }
+
+    let mut renderer = new_test_renderer(160, 160);
+
+    // 1. Exact Issue #310 repro across transmissive (Pass 1a/1b) and alpha-blended (HDR & SDR)
+    //    sheets plus opaque control across all 5 local origins, and swapped-depth positive control.
+    let build_repro = |hdr: bool, factor: f32, alpha: f32, front_z: f32, pivot_x: f32| {
+        let mut f = base_frame(hdr, 56.0);
+        push_quad(
+            &mut f,
+            1,
+            "back",
+            Vec3::new(0.0, 0.0, -1.0),
+            0.0,
+            4.0,
+            false,
+            Material::emissive(0.0, 0.0, 0.25, 1.0),
+        );
+        let mut pane_mat = Material::matte(0.0, 0.0, 0.0, 0.3);
+        if factor > 0.0 {
+            pane_mat = pane_mat.with_transmission(TransmissionConfig::new(factor, 1.333, 0.05));
+        } else {
+            pane_mat.albedo[3] = 0.75;
+        }
+        push_quad(&mut f, 2, "pane", Vec3::ZERO, 0.0, 3.0, false, pane_mat);
+        let mut front_mat = Material::emissive(1.0, 0.0, 0.0, 1.0);
+        front_mat.albedo[3] = alpha;
+        push_quad(
+            &mut f,
+            3,
+            "front",
+            Vec3::new(0.0, 0.0, front_z),
+            pivot_x,
+            0.5,
+            false,
+            front_mat,
+        );
+        f
+    };
+
+    for (hdr, factor, alpha) in [
+        (true, 1.0_f32, 0.75_f32),
+        (true, 0.0, 0.75),
+        (false, 0.0, 0.75),
+        (true, 1.0, 1.0),
+        (true, 0.0, 1.0),
+    ] {
+        let mut baseline = None::<[u8; 4]>;
+        for pivot_x in [0.0_f32, 2.5, 2.75, 4.0, 0.0] {
+            let f = build_repro(hdr, factor, alpha, 1.0, pivot_x);
+            let img = renderer.render(&f).expect("render #310 repro");
+            if hdr && factor > 0.0 {
+                assert_eq!(renderer.last_render_stats().unwrap().refraction_passes, 1);
+            }
+            let px = img.pixel(80, 80).unwrap();
+            if let Some(base) = baseline {
+                assert_eq!(
+                    px, base,
+                    "pivot_x={pivot_x} changed center pixel (hdr={hdr}, factor={factor}, alpha={alpha}): got {px:?}, baseline {base:?}"
+                );
+            } else {
+                baseline = Some(px);
+            }
+        }
+        let front_px = baseline.unwrap();
+        let min_red = if hdr { 180 } else { 150 };
+        assert!(
+            front_px[0] >= min_red && front_px[0] > front_px[2] + 80,
+            "front red patch must remain visible in front of pane (hdr={hdr}, factor={factor}, alpha={alpha}): {front_px:?}"
+        );
+
+        // Positive control: physically moving the patch behind the pane reverses draw order
+        // identically for both pivot_x = 0.0 and pivot_x = 4.0.
+        if alpha < 1.0 {
+            let back_p0 = renderer
+                .render(&build_repro(hdr, factor, alpha, -0.5, 0.0))
+                .expect("render swapped depth pivot 0")
+                .pixel(80, 80)
+                .unwrap();
+            let back_p4 = renderer
+                .render(&build_repro(hdr, factor, alpha, -0.5, 4.0))
+                .expect("render swapped depth pivot 4")
+                .pixel(80, 80)
+                .unwrap();
+            assert_eq!(
+                back_p0, back_p4,
+                "swapped-depth center pixel must also be pivot-invariant"
+            );
+            if factor > 0.0 {
+                assert!(
+                    back_p0[0] <= 10 && back_p0[2] >= 100,
+                    "transmissive pane must cover red patch when patch is physically behind it: {back_p0:?}"
+                );
+            } else {
+                assert!(
+                    front_px[0] > back_p0[0].saturating_add(40),
+                    "ordinary alpha pane must attenuate red patch when placed in front of it: front={front_px:?}, behind={back_p0:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Off-axis parallel-plane check: red patch physically at (2.8, 0, 1.0) in front of z = 0
+    //    transmissive pane (Euclidean d^2 = 16.84 > 16.0, view-plane depth 3.0 < 4.0).
+    let mut off_axis = base_frame(true, 100.0);
+    push_quad(
+        &mut off_axis,
+        1,
+        "back",
+        Vec3::new(0.0, 0.0, -1.0),
+        0.0,
+        8.0,
+        false,
+        Material::emissive(0.0, 0.0, 0.25, 1.0),
+    );
+    push_quad(
+        &mut off_axis,
+        2,
+        "pane",
+        Vec3::ZERO,
+        0.0,
+        6.0,
+        false,
+        Material::matte(0.0, 0.0, 0.0, 0.3)
+            .with_transmission(TransmissionConfig::new(1.0, 1.333, 0.05)),
+    );
+    let mut front_alpha = Material::emissive(1.0, 0.0, 0.0, 1.0);
+    front_alpha.albedo[3] = 0.75;
+    push_quad(
+        &mut off_axis,
+        3,
+        "front_off_axis",
+        Vec3::new(2.8, 0.0, 1.0),
+        0.0,
+        0.4,
+        false,
+        front_alpha,
+    );
+    let off_axis_img = renderer.render(&off_axis).expect("render off-axis check");
+    // At fov_y = 100 deg, depth = 3.0: half-width = 3 * tan(50 deg) ≈ 3.575, so x = 2.8 maps to px ≈ 142.
+    let off_px = off_axis_img.pixel(142, 80).unwrap();
+    assert!(
+        off_px[0] >= 180 && off_px[0] > off_px[2] + 80,
+        "view-plane depth sort must keep off-axis parallel front patch in front of pane, got {off_px:?}"
+    );
+
+    // 3. Per-view MultiviewCapture reversal with asymmetric offset pivots so the pre-fix
+    //    Euclidean distance sort would invert `from_plus_z` under `(5.0, 0.0)` and invert
+    //    `from_minus_z` under `(0.0, 5.0)`.
+    let build_mv_frame = |red_pivot_x: f32, green_pivot_x: f32| {
+        let mut f = base_frame(true, 56.0);
+        let mut red_m = Material::emissive(1.0, 0.0, 0.0, 1.0);
+        red_m.albedo[3] = 0.75;
+        let mut green_m = Material::emissive(0.0, 1.0, 0.0, 1.0);
+        green_m.albedo[3] = 0.75;
+        push_quad(
+            &mut f,
+            1,
+            "red_plus_z",
+            Vec3::new(0.0, 0.0, 1.0),
+            red_pivot_x,
+            1.5,
+            true,
+            red_m,
+        );
+        push_quad(
+            &mut f,
+            2,
+            "green_minus_z",
+            Vec3::new(0.0, 0.0, -1.0),
+            green_pivot_x,
+            1.5,
+            true,
+            green_m,
+        );
+        f
+    };
+    let mv_cfg = MultiviewConfig {
+        selection: InstanceSelection::IdRange(1..=2),
+        isolate: false,
+        width: 160,
+        height: 160,
+        cols: 2,
+        pad: 0,
+        max_ticks: 2,
+        views: vec![
+            ViewSpec {
+                name: "from_plus_z".into(),
+                camera: ViewCamera::Absolute(Camera {
+                    eye: Vec3::new(0.0, 0.0, 4.0),
+                    target: Vec3::ZERO,
+                    up: Vec3::Y,
+                    fov_y_deg: 56.0,
+                    near: 0.1,
+                    far: 20.0,
+                }),
+            },
+            ViewSpec {
+                name: "from_minus_z".into(),
+                camera: ViewCamera::Absolute(Camera {
+                    eye: Vec3::new(0.0, 0.0, -4.0),
+                    target: Vec3::ZERO,
+                    up: Vec3::Y,
+                    fov_y_deg: 56.0,
+                    near: 0.1,
+                    far: 20.0,
+                }),
+            },
+        ],
+    };
+    let mut mv_zero = MultiviewCapture::new(mv_cfg.clone()).expect("mv zero");
+    mv_zero
+        .capture_frame(&mut renderer, &build_mv_frame(0.0, 0.0))
+        .expect("capture mv zero");
+    let out_zero = mv_zero.finish().expect("finish mv zero");
+    let view_a_zero = out_zero.sheet.pixel(80, 80).unwrap();
+    let view_b_zero = out_zero.sheet.pixel(240, 80).unwrap();
+
+    for (red_px, green_px) in [(5.0_f32, 0.0_f32), (0.0, 5.0)] {
+        let mut mv_shift = MultiviewCapture::new(mv_cfg.clone()).expect("mv shift");
+        mv_shift
+            .capture_frame(&mut renderer, &build_mv_frame(red_px, green_px))
+            .expect("capture mv shift");
+        let out_shift = mv_shift.finish().expect("finish mv shift");
+
+        let view_a_shift = out_shift.sheet.pixel(80, 80).unwrap();
+        let view_b_shift = out_shift.sheet.pixel(240, 80).unwrap();
+        assert_eq!(
+            view_a_zero, view_a_shift,
+            "+Z multiview diverged for pivots ({red_px}, {green_px})"
+        );
+        assert_eq!(
+            view_b_zero, view_b_shift,
+            "-Z multiview diverged for pivots ({red_px}, {green_px})"
+        );
+        assert!(
+            view_a_shift[0] > view_a_shift[1].saturating_add(40),
+            "+Z view must draw red in front of green for ({red_px}, {green_px}): {view_a_shift:?}"
+        );
+        assert!(
+            view_b_shift[1] > view_b_shift[0].saturating_add(40),
+            "-Z view must draw green in front of red for ({red_px}, {green_px}): {view_b_shift:?}"
+        );
+    }
+
+    // 4. Pass 0r planar reflection: pivot-invariant order along the mirrored view direction
+    //    for both floor (`eye.y > plane_y`) and ceiling (`eye.y < plane_y`) mirrors, plus
+    //    swapped-depth positive controls.
+    let build_planar = |side_sign: f32, red_first: bool, pivot_x: f32| {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 2.0 * side_sign, 4.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 50.0,
+                near: 0.1,
+                far: 40.0,
+            },
+            ..Default::default()
+        };
+        f.post_fx.hdr_pipeline = true;
+        f.sun.intensity = 0.0;
+        f.sun.casts_shadow = false;
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+        let mut mirror = Material::matte(1.0, 1.0, 1.0, 0.04);
+        mirror.metallic = 1.0;
+        mirror.reflection_strength = 1.0;
+        f.instances.push(
+            Instance::new(
+                1,
+                "mirror",
+                Primitive::Cube {
+                    half_extents: Vec3::new(8.0, 0.05, 8.0),
+                },
+                Vec3::new(0.0, -0.05 * side_sign, 0.0),
+                mirror,
+            )
+            .with_cast_shadow(false),
+        );
+        let mut red_m = Material::emissive(1.0, 0.0, 0.0, 1.0);
+        red_m.albedo[3] = 0.75;
+        let mut green_m = Material::emissive(0.0, 1.0, 0.0, 1.0);
+        green_m.albedo[3] = 0.75;
+        let (near_pos, far_pos) = (
+            Vec3::new(0.0, 1.0 * side_sign, -2.0),
+            Vec3::new(0.0, 2.0 * side_sign, -4.0),
+        );
+        let (red_pos, green_pos) = if red_first {
+            (near_pos, far_pos)
+        } else {
+            (far_pos, near_pos)
+        };
+        push_quad(&mut f, 2, "red_refl", red_pos, pivot_x, 1.6, true, red_m);
+        push_quad(&mut f, 3, "green_refl", green_pos, 0.0, 2.4, true, green_m);
+        f
+    };
+    for side_sign in [1.0_f32, -1.0_f32] {
+        let refl_p0 = renderer
+            .render(&build_planar(side_sign, true, 0.0))
+            .expect("render planar pivot 0")
+            .pixel(80, 80)
+            .unwrap();
+        assert_eq!(renderer.last_render_stats().unwrap().reflection_passes, 1);
+        let refl_p6 = renderer
+            .render(&build_planar(side_sign, true, 6.0))
+            .expect("render planar pivot 6")
+            .pixel(80, 80)
+            .unwrap();
+        let refl_swapped = renderer
+            .render(&build_planar(side_sign, false, 6.0))
+            .expect("render planar swapped")
+            .pixel(80, 80)
+            .unwrap();
+        assert_eq!(
+            refl_p0, refl_p6,
+            "planar reflection Pass 0r order must be pivot-invariant (side_sign={side_sign})"
+        );
+        assert!(
+            refl_p6[0] > refl_p6[1].saturating_add(40),
+            "nearer reflected red sheet must dominate in mirror (side_sign={side_sign}): {refl_p6:?}"
+        );
+        assert!(
+            refl_swapped[1] > refl_swapped[0].saturating_add(40),
+            "swapped reflected green sheet must dominate in mirror (side_sign={side_sign}): {refl_swapped:?}"
+        );
+    }
+
+    // 5. Reflection probe cubemap bake: pivot-invariant order along the cubemap face forward axis,
+    //    with an earlier excluded instance locking `world_aabbs`/`draw_items` alignment plus a
+    //    swapped-depth positive control.
+    let build_probe_scene = |red_first: bool, pivot_x: f32| {
+        let mut f = base_frame(true, 90.0);
+        // Earlier instance excluded by `with_exclude_ids([99])` so post-retain indices shift.
+        f.instances.push(
+            Instance::new(
+                99,
+                "excluded_blocker",
+                Primitive::Cube {
+                    half_extents: Vec3::splat(0.5),
+                },
+                Vec3::new(0.0, 0.0, 0.5),
+                Material::emissive(0.0, 0.0, 1.0, 1.0),
+            )
+            .with_cast_shadow(false),
+        );
+        let mut red_m = Material::emissive(1.0, 0.0, 0.0, 1.0);
+        red_m.albedo[3] = 0.75;
+        let mut green_m = Material::emissive(0.0, 1.0, 0.0, 1.0);
+        green_m.albedo[3] = 0.75;
+        let (red_z, green_z) = if red_first { (1.0, 2.0) } else { (2.0, 1.0) };
+        push_quad(
+            &mut f,
+            1,
+            "probe_red",
+            Vec3::new(0.0, 0.0, red_z),
+            pivot_x,
+            2.5,
+            true,
+            red_m,
+        );
+        push_quad(
+            &mut f,
+            2,
+            "probe_green",
+            Vec3::new(0.0, 0.0, green_z),
+            0.0,
+            2.5,
+            true,
+            green_m,
+        );
+        f
+    };
+    let spec = ReflectionProbeBakeSpec::new(Vec3::ZERO)
+        .with_face_size(32)
+        .with_probe_size(16)
+        .with_mip_levels(2)
+        .with_exclude_ids([99]);
+    let probe_p0 = renderer
+        .bake_reflection_probe(&build_probe_scene(true, 0.0), &spec)
+        .expect("bake probe pivot 0");
+    let probe_p5 = renderer
+        .bake_reflection_probe(&build_probe_scene(true, 5.0), &spec)
+        .expect("bake probe pivot 5");
+    let probe_swapped = renderer
+        .bake_reflection_probe(&build_probe_scene(false, 5.0), &spec)
+        .expect("bake probe swapped");
+    let sample_p0 = probe_p0.sample_linear(Vec3::Z, 0.0);
+    let sample_p5 = probe_p5.sample_linear(Vec3::Z, 0.0);
+    let sample_swapped = probe_swapped.sample_linear(Vec3::Z, 0.0);
+    for ch in 0..3 {
+        assert!(
+            (sample_p0[ch] - sample_p5[ch]).abs() <= 1e-3,
+            "probe bake +Z face ch {ch} diverged across pivots: p0={sample_p0:?}, p5={sample_p5:?}"
+        );
+    }
+    assert!(
+        sample_p5[0] > sample_p5[1] + 0.3 && sample_p5[2] < 0.05,
+        "probe bake +Z face must exclude id=99 and sort closer red sheet in front of green: {sample_p5:?}"
+    );
+    assert!(
+        sample_swapped[1] > sample_swapped[0] + 0.3 && sample_swapped[2] < 0.05,
+        "probe bake +Z face swapped control must sort closer green sheet in front of red: {sample_swapped:?}"
+    );
+}

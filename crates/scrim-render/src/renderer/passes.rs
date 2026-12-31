@@ -810,6 +810,11 @@ impl Renderer {
 
             // Pass 1: Sky backdrop -> Opaque PBR -> Back-to-front Translucent PBR
             // (split into Pass 1a opaque -> color+depth snapshot -> Pass 1b refraction when active).
+            let camera_fwd = Vec3::new(
+                uniforms.cam_fwd[0],
+                uniforms.cam_fwd[1],
+                uniforms.cam_fwd[2],
+            );
             let (
                 color_draws,
                 view_translucent_draws,
@@ -835,6 +840,7 @@ impl Renderer {
                 skin_upload.as_ref(),
                 instances,
                 camera.eye,
+                camera_fwd,
                 &visible_mask,
                 &world_aabbs,
             );
@@ -1394,6 +1400,11 @@ impl Renderer {
             } else {
                 0
             };
+            let refl_fwd = Vec3::new(
+                plan.uniforms.cam_fwd[0],
+                plan.uniforms.cam_fwd[1],
+                plan.uniforms.cam_fwd[2],
+            );
             let (ro, rt) = self.encode_scene_draws(
                 &mut pass,
                 &refl.opaque_pipeline,
@@ -1410,7 +1421,9 @@ impl Renderer {
                 pending,
                 skin_upload,
                 instances,
+                world_aabbs,
                 plan.eye,
+                refl_fwd,
                 refl_visible_mask,
             );
             ro + rt
@@ -1448,6 +1461,7 @@ impl Renderer {
         skin_upload: Option<&skin::SkinFrameUpload>,
         instances: &[Instance],
         camera_eye: Vec3,
+        camera_fwd: Vec3,
         visible_mask: &[bool],
         world_aabbs: &[Option<Aabb>],
     ) -> (usize, usize, usize, usize, usize) {
@@ -1680,7 +1694,9 @@ impl Renderer {
                     pending,
                     skin_upload,
                     instances,
+                    world_aabbs,
                     camera_eye,
+                    camera_fwd,
                     visible_mask,
                 )
             };
@@ -1867,7 +1883,9 @@ impl Renderer {
                 pending,
                 skin_upload,
                 instances,
+                world_aabbs,
                 camera_eye,
+                camera_fwd,
                 visible_mask,
             )
         };
@@ -2352,12 +2370,15 @@ impl Renderer {
         pending: &'a BTreeMap<String, GpuMesh>,
         skin_upload: Option<&'a skin::SkinFrameUpload>,
         instances: &[Instance],
+        world_aabbs: &[Option<Aabb>],
         sort_eye: Vec3,
+        sort_fwd: Vec3,
         visible_mask: &[bool],
-    ) -> (usize, Vec<(f32, usize)>)
+    ) -> (usize, Vec<(f64, usize)>)
     where
         Self: 'a,
     {
+        debug_assert_eq!(world_aabbs.len(), instances.len());
         let mut opaque = RunEmitter::new(
             opaque_pipe,
             skin_opaque_pipe,
@@ -2386,8 +2407,14 @@ impl Renderer {
                 continue;
             }
             if item.translucent {
-                let d2 = (instances[item.idx as usize].position - sort_eye).length_squared();
-                translucent_order.push((d2, i));
+                let idx = item.idx as usize;
+                let depth = translucent_sort_depth(
+                    world_aabbs[idx],
+                    instances[idx].position,
+                    sort_eye,
+                    sort_fwd,
+                );
+                translucent_order.push((depth, i));
                 i += 1;
                 continue;
             }
@@ -2423,7 +2450,7 @@ impl Renderer {
         sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
         draw_items: &'a [DrawItem],
-        translucent_order: &mut [(f32, usize)],
+        translucent_order: &mut [(f64, usize)],
         pending: &'a BTreeMap<String, GpuMesh>,
         skin_upload: Option<&'a skin::SkinFrameUpload>,
     ) -> usize
@@ -2510,7 +2537,9 @@ impl Renderer {
         pending: &'a BTreeMap<String, GpuMesh>,
         skin_upload: Option<&'a skin::SkinFrameUpload>,
         instances: &[Instance],
+        world_aabbs: &[Option<Aabb>],
         sort_eye: Vec3,
+        sort_fwd: Vec3,
         visible_mask: &[bool],
     ) -> (usize, usize)
     where
@@ -2529,7 +2558,9 @@ impl Renderer {
             pending,
             skin_upload,
             instances,
+            world_aabbs,
             sort_eye,
+            sort_fwd,
             visible_mask,
         );
         let translucent_draws = self.encode_translucent_draws(
@@ -2549,4 +2580,32 @@ impl Renderer {
         );
         (opaque_draws, translucent_draws)
     }
+}
+
+/// Computes a deterministic back-to-front view-plane depth key (`f64`) for a translucent
+/// draw item from its transformed world-space AABB center (falling back to `instance_pos`
+/// when world bounds are unavailable) projected along the active view's unit forward axis.
+#[inline]
+pub(super) fn translucent_sort_depth(
+    world_aabb: Option<Aabb>,
+    instance_pos: Vec3,
+    sort_eye: Vec3,
+    sort_fwd: Vec3,
+) -> f64 {
+    let (cx, cy, cz) = match world_aabb {
+        Some(b) if b.min.is_finite() && b.max.is_finite() => (
+            (f64::from(b.min.x) + f64::from(b.max.x)) * 0.5,
+            (f64::from(b.min.y) + f64::from(b.max.y)) * 0.5,
+            (f64::from(b.min.z) + f64::from(b.max.z)) * 0.5,
+        ),
+        _ => (
+            f64::from(instance_pos.x),
+            f64::from(instance_pos.y),
+            f64::from(instance_pos.z),
+        ),
+    };
+    let depth = (cx - f64::from(sort_eye.x)) * f64::from(sort_fwd.x)
+        + (cy - f64::from(sort_eye.y)) * f64::from(sort_fwd.y)
+        + (cz - f64::from(sort_eye.z)) * f64::from(sort_fwd.z);
+    if depth == 0.0 { 0.0 } else { depth }
 }
