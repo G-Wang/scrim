@@ -571,6 +571,23 @@ impl Frame {
             }
         }
 
+        // Gated Issue #298 Beer-Lambert transmission attenuation_distance block (preserves all 57 prior golden digests when None).
+        if instances
+            .iter()
+            .any(|i| i.material.transmission.attenuation_distance.is_some())
+        {
+            h.write_str("scrim-render-ir-transmission-attenuation-distance-v1");
+            for inst in instances {
+                match inst.material.transmission.attenuation_distance {
+                    Some(dist) => {
+                        h.write_u8(1);
+                        h.write_f32(dist);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+        }
+
         // Gated Issue #222 directional light filter (cookie/gobo) block (preserves all 43 prior golden digests when None).
         if let Some(filter) = self.sun.light_filter {
             h.write_str("scrim-render-ir-sun-light-filter-v1");

@@ -2,9 +2,10 @@ use super::*;
 use crate::SkinInfluence;
 use crate::image::RenderedImage;
 use crate::ir::{
-    Camera, DirectionalLight, Environment, Frame, Instance, Material, PlanarReflectionConfig,
-    PostFxConfig, Primitive, ReflectionProbeBakeSpec, ReflectionProbeConfig, SkinInfluenceData,
-    SkinPaletteData, TonemapMode, TransmissionConfig,
+    Camera, DirectionalLight, Environment, Frame, Instance, MAX_TRANSMISSION_ATTENUATION_DISTANCE,
+    MIN_TRANSMISSION_ATTENUATION_DISTANCE, Material, PlanarReflectionConfig, PostFxConfig,
+    Primitive, ReflectionProbeBakeSpec, ReflectionProbeConfig, SkinInfluenceData, SkinPaletteData,
+    TonemapMode, TransmissionConfig,
 };
 use crate::multiview::{
     InstanceSelection, MultiviewCapture, MultiviewConfig, ViewCamera, ViewSpec,
@@ -1816,4 +1817,1220 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         black_fog_px[2] > 60,
         "absorbing tinted glass at 10m in dense inline fog must fade into fog, got {black_fog_px:?}"
     );
+}
+
+#[test]
+fn issue_298_repro_monotonic_depth_absorption_swap_symmetry_and_default_parity() {
+    let mut renderer = new_test_renderer(512, 256);
+
+    let make_repro = |near_gap: f32, far_gap: f32, trans: Option<TransmissionConfig>| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::Z,
+                target: Vec3::ZERO,
+                fov_y_deg: 60.0,
+                ..Camera::default()
+            },
+            ..Frame::default()
+        };
+        f.sun.intensity = 0.0;
+        f.sun.casts_shadow = false;
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f.post_fx.hdr_pipeline = true;
+        f.custom_meshes.insert(
+            "sheet".into(),
+            MeshData {
+                vertices: [
+                    [-1.5, -1.0, 0.0],
+                    [1.5, -1.0, 0.0],
+                    [1.5, 1.0, 0.0],
+                    [-1.5, 1.0, 0.0],
+                ]
+                .into_iter()
+                .map(|p| Vertex::new(p, [0.0, 0.0, 1.0], [0.0, 0.0]))
+                .collect(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+            },
+        );
+        for (id, x, gap) in [(1, -6.0, near_gap), (2, 6.0, far_gap)] {
+            f.instances.push(Instance::new(
+                id,
+                "card",
+                Primitive::cube(6.0, 6.0, 0.01),
+                Vec3::new(x, 0.0, -gap - 0.01),
+                Material::emissive(1.0, 1.0, 1.0, 1.0),
+            ));
+        }
+        if let Some(t) = trans {
+            let mat = Material::matte(0.0, 0.0, 0.0, 0.09).with_transmission(t);
+            f.instances.push(
+                Instance::new(
+                    3,
+                    "water",
+                    Primitive::Custom("sheet".into()),
+                    Vec3::ZERO,
+                    mat,
+                )
+                .with_cast_shadow(false),
+            );
+        }
+        f
+    };
+
+    // 1. Default constant-tint path (`attenuation_distance = None`) remains identical on both
+    //    sides before and after swapping `(0.05, 6.0)` <-> `(6.0, 0.05)`.
+    let img_bare = renderer
+        .render(&make_repro(0.05, 6.0, None))
+        .expect("render bare #298 cards");
+    assert_eq!(renderer.last_render_stats().unwrap().refraction_passes, 0);
+    let bare_l = img_bare.pixel(128, 128).unwrap();
+    let bare_r = img_bare.pixel(383, 128).unwrap();
+    assert!(
+        bare_l[0] > 200 && bare_l == bare_r,
+        "bare cards must match symmetrically: L={bare_l:?} R={bare_r:?}"
+    );
+
+    // Inactive (`factor = 0.0`) with `attenuation_distance = Some(2.0)` still allocates zero
+    // refraction targets and stays bit-identical to DEFAULT (`factor = 0.0, distance = None`).
+    let inactive_default = renderer
+        .render(&make_repro(0.05, 6.0, Some(TransmissionConfig::DEFAULT)))
+        .expect("render inactive default");
+    let inactive_dist = renderer
+        .render(&make_repro(
+            0.05,
+            6.0,
+            Some(
+                TransmissionConfig::new(0.0, 1.333, 0.04)
+                    .with_attenuation_color([0.19, 0.54, 0.87])
+                    .with_attenuation_distance(2.0),
+            ),
+        ))
+        .expect("render inactive with attenuation_distance");
+    assert_eq!(renderer.last_render_stats().unwrap().refraction_passes, 0);
+    assert!(
+        !renderer.hdr.as_ref().unwrap().has_refraction_targets(),
+        "factor == 0.0 with attenuation_distance must not allocate refraction snapshot targets"
+    );
+    assert_eq!(inactive_default.rgba(), inactive_dist.rgba());
+
+    let const_tint =
+        TransmissionConfig::new(0.86, 1.333, 0.04).with_attenuation_color([0.19, 0.54, 0.87]);
+    let img_const_a = renderer
+        .render(&make_repro(0.05, 6.0, Some(const_tint)))
+        .expect("render #298 constant tint (0.05, 6.0)");
+    let img_const_b = renderer
+        .render(&make_repro(6.0, 0.05, Some(const_tint)))
+        .expect("render #298 constant tint (6.0, 0.05)");
+    let ca_l = img_const_a.pixel(128, 128).unwrap();
+    let ca_r = img_const_a.pixel(383, 128).unwrap();
+    let cb_l = img_const_b.pixel(128, 128).unwrap();
+    let cb_r = img_const_b.pixel(383, 128).unwrap();
+    for ch in 0..3 {
+        assert!(
+            ca_l[ch].abs_diff(ca_r[ch]) <= 1
+                && ca_l[ch].abs_diff(cb_l[ch]) <= 1
+                && ca_r[ch].abs_diff(cb_r[ch]) <= 1,
+            "default attenuation_distance=None must keep constant tint across swap: a=({ca_l:?},{ca_r:?}) b=({cb_l:?},{cb_r:?})"
+        );
+    }
+
+    // 2. Opt-in Beer-Lambert (`attenuation_distance = Some(2.0)`): shallow stays bright, deep
+    //    absorbs strongly (R fastest, G middle, B slowest), and swapping cards swaps the output.
+    let beer = const_tint.with_attenuation_distance(2.0);
+    let img_beer_a = renderer
+        .render(&make_repro(0.05, 6.0, Some(beer)))
+        .expect("render #298 Beer-Lambert (0.05, 6.0)");
+    let img_beer_b = renderer
+        .render(&make_repro(6.0, 0.05, Some(beer)))
+        .expect("render #298 Beer-Lambert (6.0, 0.05)");
+    let ba_l = img_beer_a.pixel(128, 128).unwrap();
+    let ba_r = img_beer_a.pixel(383, 128).unwrap();
+    let bb_l = img_beer_b.pixel(128, 128).unwrap();
+    let bb_r = img_beer_b.pixel(383, 128).unwrap();
+    assert!(
+        ba_l[0] > 180 && ba_l[1] > 195 && ba_l[2] > 205,
+        "shallow 0.05m card must stay bright near interface: {ba_l:?}"
+    );
+    assert!(
+        ba_r[0] < 45 && ba_r[0] < ba_r[1] && ba_r[1] < ba_r[2],
+        "deep 6.0m card must attenuate R > G > B: {ba_r:?}"
+    );
+    assert!(
+        ba_l[0] > ba_r[0] + 180 && ba_l[1] > ba_r[1] + 100 && ba_l[2] > ba_r[2] + 12,
+        "0.05m -> 6.0m must attenuate R strongly, G moderately, B clearly: near={ba_l:?} far={ba_r:?}"
+    );
+    for ch in 0..3 {
+        assert!(
+            ba_l[ch].abs_diff(bb_r[ch]) <= 1 && ba_r[ch].abs_diff(bb_l[ch]) <= 1,
+            "swapping card distances must swap left/right pixels symmetrically on ch {ch}: a=({ba_l:?},{ba_r:?}) b=({bb_l:?},{bb_r:?})"
+        );
+    }
+
+    // 3. Strict monotonic channel decay across increasing gaps [0.05, 0.75, 2.0, 4.0, 6.0].
+    let gaps = [0.05_f32, 0.75, 2.0, 4.0, 6.0];
+    let mut prev: Option<[u8; 4]> = None;
+    for gap in gaps {
+        let px = renderer
+            .render(&make_repro(gap, 6.0, Some(beer)))
+            .expect("render monotonic gap")
+            .pixel(128, 128)
+            .unwrap();
+        if let Some(p) = prev {
+            for ch in 0..3 {
+                assert!(
+                    px[ch] < p[ch],
+                    "gap {gap}m must strictly reduce ch {ch}: prev={p:?}, cur={px:?}"
+                );
+            }
+        }
+        prev = Some(px);
+    }
+
+    // 4. Exact calibration at center pixel `(256, 128)` (`cos_view = 1.0`): at `gap == distance`,
+    //    `T(d) = c^(d / d) = c` must match constant tint (`attenuation_distance = None`) within ±2 sRGB,
+    //    for standard refraction AND both zero-displacement paths (`thickness = 0.0`, `ior = 1.0`).
+    let make_center_card = |gap: f32, trans: TransmissionConfig| -> Frame {
+        let mut f = make_repro(gap, gap, Some(trans));
+        f.instances[0].position = Vec3::new(0.0, 0.0, -gap - 0.01);
+        f.instances.remove(1);
+        f
+    };
+    for (ior, thickness) in [(1.333_f32, 0.04_f32), (1.333, 0.0), (1.0, 0.04)] {
+        let base_t = TransmissionConfig::new(0.86, ior, thickness)
+            .with_attenuation_color([0.19, 0.54, 0.87]);
+        let px_const = renderer
+            .render(&make_center_card(2.0, base_t))
+            .expect("render center constant tint")
+            .pixel(256, 128)
+            .unwrap();
+        let px_at_dist = renderer
+            .render(&make_center_card(
+                2.0,
+                base_t.with_attenuation_distance(2.0),
+            ))
+            .expect("render center at attenuation_distance")
+            .pixel(256, 128)
+            .unwrap();
+        let px_near = renderer
+            .render(&make_center_card(
+                0.05,
+                base_t.with_attenuation_distance(2.0),
+            ))
+            .expect("render center near")
+            .pixel(256, 128)
+            .unwrap();
+        let px_far = renderer
+            .render(&make_center_card(
+                6.0,
+                base_t.with_attenuation_distance(2.0),
+            ))
+            .expect("render center far")
+            .pixel(256, 128)
+            .unwrap();
+        for ch in 0..3 {
+            assert!(
+                px_at_dist[ch].abs_diff(px_const[ch]) <= 2,
+                "ior={ior} thickness={thickness} at d=distance must match constant tint on ch {ch}: at_dist={px_at_dist:?} const={px_const:?}"
+            );
+            assert!(
+                px_near[ch] > px_at_dist[ch] && px_at_dist[ch] > px_far[ch],
+                "ior={ior} thickness={thickness} must be strictly monotonic on ch {ch}: near={px_near:?} mid={px_at_dist:?} far={px_far:?}"
+            );
+        }
+        assert!(
+            px_near[0] > px_at_dist[0] + 60 && px_at_dist[0] > px_far[0] + 80,
+            "ior={ior} thickness={thickness} must show strong red absorption: near={px_near:?} mid={px_at_dist:?} far={px_far:?}"
+        );
+    }
+
+    // 4b. Quantitative off-axis `inv_cos_view` calibration at pixel `(128, 128)` (`fov_y = 60°`,
+    //     `aspect = 2.0`, `cos_view ≈ 0.866869`, `inv_cos_view ≈ 1.15358`): using `ior = 1.0,
+    //     thickness = 0.0` (straight view ray), placing the card at `gap = distance * cos_view`
+    //     yields `path == distance` matching constant tint (`None`) within ±2 sRGB, whereas
+    //     placing it at `gap = distance` yields `path ≈ 1.154 * distance` (strictly darker on R;
+    //     hardcoding `inv_cos_view = 1.0` shifts R by ~+16 sRGB at `gap = distance * cos_view`).
+    let cos_view_128 = 0.866_869_f32;
+    let off_axis_const_cfg =
+        TransmissionConfig::new(0.86, 1.0, 0.0).with_attenuation_color([0.19, 0.54, 0.87]);
+    let off_axis_beer_cfg = off_axis_const_cfg.with_attenuation_distance(2.0);
+    let px_off_const = renderer
+        .render(&make_repro(
+            2.0 * cos_view_128,
+            6.0,
+            Some(off_axis_const_cfg),
+        ))
+        .expect("render off-axis constant tint")
+        .pixel(128, 128)
+        .unwrap();
+    let px_off_slant_match = renderer
+        .render(&make_repro(
+            2.0 * cos_view_128,
+            6.0,
+            Some(off_axis_beer_cfg),
+        ))
+        .expect("render off-axis slant match")
+        .pixel(128, 128)
+        .unwrap();
+    let px_off_at_z_dist = renderer
+        .render(&make_repro(2.0, 6.0, Some(off_axis_beer_cfg)))
+        .expect("render off-axis gap=distance")
+        .pixel(128, 128)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            px_off_slant_match[ch].abs_diff(px_off_const[ch]) <= 2,
+            "off-axis inv_cos_view calibration failed on ch {ch}: slant_match={px_off_slant_match:?} const={px_off_const:?}"
+        );
+    }
+    assert!(
+        px_off_at_z_dist[0] + 6 < px_off_const[0],
+        "off-axis gap=distance must absorb strictly deeper than constant tint due to 1/cos_view: at_z_dist={px_off_at_z_dist:?} const={px_off_const:?}"
+    );
+
+    // 5. White tint (`[1, 1, 1]`): depth-independent clear transmission matching `None`.
+    let white_none = TransmissionConfig::new(0.86, 1.333, 0.04);
+    let white_dist = white_none.with_attenuation_distance(0.5);
+    let img_wn = renderer
+        .render(&make_repro(0.05, 6.0, Some(white_none)))
+        .expect("render white none");
+    let img_wd = renderer
+        .render(&make_repro(0.05, 6.0, Some(white_dist)))
+        .expect("render white dist");
+    let wn_l = img_wn.pixel(128, 128).unwrap();
+    let wd_l = img_wd.pixel(128, 128).unwrap();
+    let wd_r = img_wd.pixel(383, 128).unwrap();
+    for ch in 0..3 {
+        assert!(
+            wd_l[ch].abs_diff(wd_r[ch]) <= 1 && wd_l[ch].abs_diff(wn_l[ch]) <= 1,
+            "white tint [1,1,1] with attenuation_distance must stay unattenuated: none={wn_l:?} near={wd_l:?} far={wd_r:?}"
+        );
+    }
+
+    // 6. Near-zero path length (`gap = 0.001` m) converges to clear unattenuated transmission,
+    //    zero-channel / black tint absorbs cleanly to 0 without NaN/Inf, and MIN/MAX valid
+    //    `attenuation_distance` bounds render cleanly on GPU (`inv_dist = 1e4` & `1e-4`).
+    let clear_zero = renderer
+        .render(&make_center_card(0.001, white_none))
+        .expect("render clear 1mm")
+        .pixel(256, 128)
+        .unwrap();
+    let tinted_zero = renderer
+        .render(&make_center_card(0.001, beer))
+        .expect("render tinted 1mm")
+        .pixel(256, 128)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            tinted_zero[ch].abs_diff(clear_zero[ch]) <= 3,
+            "near-zero path length must converge to clear transmission on ch {ch}: tinted={tinted_zero:?} clear={clear_zero:?}"
+        );
+    }
+    let black_deep = renderer
+        .render(&make_center_card(
+            1.0,
+            TransmissionConfig::new(0.86, 1.333, 0.04)
+                .with_attenuation_color([0.0, 0.0, 0.0])
+                .with_attenuation_distance(2.0),
+        ))
+        .expect("render black Beer-Lambert")
+        .pixel(256, 128)
+        .unwrap();
+    assert!(
+        black_deep[0] <= 4 && black_deep[1] <= 4 && black_deep[2] <= 4 && black_deep[3] == 255,
+        "attenuation_color=[0,0,0] at 1m must absorb cleanly to black: {black_deep:?}"
+    );
+    let mixed_ch = renderer
+        .render(&make_center_card(
+            2.0,
+            TransmissionConfig::new(0.86, 1.333, 0.04)
+                .with_attenuation_color([0.0, 1.0, 0.5])
+                .with_attenuation_distance(2.0),
+        ))
+        .expect("render mixed-channel [0, 1, 0.5]")
+        .pixel(256, 128)
+        .unwrap();
+    assert!(
+        mixed_ch[0] <= 4
+            && mixed_ch[1] > 200
+            && mixed_ch[2] > 100
+            && mixed_ch[2] < mixed_ch[1] - 20,
+        "mixed [0, 1, 0.5] at d=distance must zero R, preserve G, partially absorb B: {mixed_ch:?}"
+    );
+    let min_dist_px = renderer
+        .render(&make_center_card(
+            0.05,
+            const_tint.with_attenuation_distance(MIN_TRANSMISSION_ATTENUATION_DISTANCE),
+        ))
+        .expect("render MIN_TRANSMISSION_ATTENUATION_DISTANCE")
+        .pixel(256, 128)
+        .unwrap();
+    assert!(
+        min_dist_px[0] <= 4 && min_dist_px[1] <= 4 && min_dist_px[2] <= 4 && min_dist_px[3] == 255,
+        "MIN attenuation_distance=1e-4 at 5cm (exponent=500) must clamp log cleanly to black: {min_dist_px:?}"
+    );
+    let max_dist_px = renderer
+        .render(&make_center_card(
+            1.0,
+            const_tint.with_attenuation_distance(MAX_TRANSMISSION_ATTENUATION_DISTANCE),
+        ))
+        .expect("render MAX_TRANSMISSION_ATTENUATION_DISTANCE")
+        .pixel(256, 128)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            max_dist_px[ch].abs_diff(clear_zero[ch]) <= 2,
+            "MAX attenuation_distance=10_000 at 1m must stay clear on ch {ch}: max_dist={max_dist_px:?} clear={clear_zero:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_298_foreground_occluder_sky_no_hit_and_grazing_view_depth_absorption() {
+    let mut renderer = new_test_renderer(240, 135);
+
+    // 1. Moving foreground occluder in front of deep absorbed water: foreground rejection mask
+    //    prevents BOTH bright green color bleed AND shallow-depth halo bleed (including full
+    //    4-tap rejection falling back to `base_coord` behind the water).
+    let make_fg_scene = |pillar_x: Option<f32>| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, 2.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 40.0,
+            },
+            environment: Environment {
+                sky_top: [0.0; 3],
+                sky_horizon: [0.0; 3],
+                ground_color: [0.0; 3],
+                ambient_intensity: 0.0,
+                fog_density: 0.0,
+                ..Environment::default()
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                casts_shadow: false,
+                ..DirectionalLight::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::AgX,
+                ..PostFxConfig::default()
+            },
+            ..Frame::default()
+        };
+        // Deep white backdrop 5.0 m behind the water sheet (z = -5.0).
+        f.instances.push(Instance::new(
+            1,
+            "deep_white_bg",
+            Primitive::cube(12.0, 12.0, 0.05),
+            Vec3::new(0.0, 0.0, -5.05),
+            Material::emissive(1.0, 1.0, 1.0, 1.0),
+        ));
+        f.surface_shaders.insert(
+            1,
+            SurfaceShaderData::new(
+                r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var o = surface_output_from_input(in);
+    o.normal_offset = vec3f(-1.2, 0.0, 0.0);
+    return o;
+}
+"#,
+            )
+            .expect("valid lateral slope shader"),
+        );
+        let mut water = Material::matte(0.0, 0.0, 0.0, 0.08);
+        water.albedo[3] = 0.34;
+        water.surface_shader = Some(1);
+        water.transmission = TransmissionConfig::new(1.0, 1.5, 0.35)
+            .with_attenuation_color([0.15, 0.45, 0.85])
+            .with_attenuation_distance(1.5);
+        f.instances.push(
+            Instance::new(
+                2,
+                "water_sheet",
+                Primitive::cube(2.5, 1.5, 0.01),
+                Vec3::new(0.0, 0.0, 0.0),
+                water,
+            )
+            .with_cast_shadow(false),
+        );
+        if let Some(px) = pillar_x {
+            // Bright green foreground pillar strictly IN FRONT of the water sheet (z = +0.55).
+            f.instances.push(Instance::new(
+                3,
+                "fg_green_pillar",
+                Primitive::cube(0.22, 1.5, 0.02),
+                Vec3::new(px, 0.0, 0.55),
+                Material::emissive(0.0, 1.0, 0.0, 8.0),
+            ));
+        }
+        f
+    };
+
+    let row = 67u32;
+    let img_no_fg = renderer
+        .render(&make_fg_scene(None))
+        .expect("render deep water without foreground");
+    let deep_ref = img_no_fg.pixel(100, row).unwrap();
+    assert!(
+        deep_ref[0] < 70 && deep_ref[0] + 30 < deep_ref[1] && deep_ref[1] + 60 < deep_ref[2],
+        "unoccluded 5m deep water must be heavily red-absorbed blue under AgX: {deep_ref:?}"
+    );
+
+    // Non-vacuous control: placing the green pillar BEHIND the water (`z = -0.30`) shifts its
+    // refracted left boundary strictly LEFT by >= 5 px relative to `thickness = 0.0`, proving
+    // `normal_offset = (-1.2, 0, 0)` bends refracted taps strictly RIGHT into the pillar column
+    // (so moving that pillar in front exercises both partial 1-3 tap rejection AND full 4-tap
+    // `w_sum <= 1e-4` `t_base` fallback at `left_edge - 1`).
+    let mut bg_ctrl = make_fg_scene(Some(0.55));
+    bg_ctrl.instances[2].position.z = -0.30;
+    let mut bg_ctrl_unrefr = bg_ctrl.clone();
+    bg_ctrl_unrefr.instances[1].material.transmission.thickness = 0.0;
+    let img_bg_unrefr = renderer
+        .render(&bg_ctrl_unrefr)
+        .expect("render unrefracted behind-water green pillar control");
+    let img_bg_refr = renderer
+        .render(&bg_ctrl)
+        .expect("render refracted behind-water green pillar control");
+    let bg_unrefr_left = (0..240)
+        .find(|&x| img_bg_unrefr.pixel(x, row).unwrap()[1] > 180)
+        .expect("behind-water green pillar visible without thickness");
+    let bg_refr_left = (0..240)
+        .find(|&x| img_bg_refr.pixel(x, row).unwrap()[1] > 180)
+        .expect("behind-water green pillar visible with refraction");
+    assert!(
+        bg_refr_left + 5 <= bg_unrefr_left,
+        "negative normal_offset must shift refracted taps >= 5 px right into pillar: unrefr_left={bg_unrefr_left}, refr_left={bg_refr_left}"
+    );
+
+    for pillar_x in [0.20_f32, 0.38, 0.55] {
+        let img_fg = renderer
+            .render(&make_fg_scene(Some(pillar_x)))
+            .expect("render deep water with moving foreground pillar");
+        let pillar_cols: Vec<u32> = (0..240)
+            .filter(|&x| img_fg.pixel(x, row).unwrap()[1] > 180)
+            .collect();
+        assert!(
+            pillar_cols.len() >= 12,
+            "foreground pillar at x={pillar_x} must be visible, got {} cols",
+            pillar_cols.len()
+        );
+        let left_edge = pillar_cols[0];
+        let start = left_edge.saturating_sub(24);
+        assert!(left_edge > start + 2);
+        // Check all the way through `left_edge - 1` so both partial rejection and full 4-tap
+        // `w_sum <= 1e-4` `t_base` fallback are verified against `deep_ref`.
+        for x in start..left_edge {
+            let p = img_fg.pixel(x, row).unwrap();
+            assert!(
+                p[0] <= deep_ref[0].saturating_add(6)
+                    && p[1] <= deep_ref[1].saturating_add(8)
+                    && p[2].abs_diff(deep_ref[2]) <= 12,
+                "moving foreground pillar at x={pillar_x} bled color or shallow depth at px=({x},{row}): p={p:?}, deep_ref={deep_ref:?}, left_edge={left_edge}"
+            );
+        }
+    }
+
+    // 2. No opaque hit behind water (sky depth = 1.0 -> camera.far): finite bounded absorption,
+    //    no NaN/Inf, white tint passes sky unattenuated.
+    let make_sky_water = |trans: Option<TransmissionConfig>| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, 2.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 30.0,
+            },
+            environment: Environment {
+                sky_top: [1.0, 1.0, 1.0],
+                sky_horizon: [1.0, 1.0, 1.0],
+                ground_color: [1.0, 1.0, 1.0],
+                ambient_intensity: 0.0,
+                fog_density: 0.0,
+                ..Environment::default()
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                casts_shadow: false,
+                ..DirectionalLight::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::Reinhard,
+                ..PostFxConfig::default()
+            },
+            ..Frame::default()
+        };
+        if let Some(t) = trans {
+            let mat = Material::matte(0.0, 0.0, 0.0, 0.08).with_transmission(t);
+            f.instances.push(
+                Instance::new(
+                    1,
+                    "sky_water",
+                    Primitive::cube(2.0, 1.5, 0.01),
+                    Vec3::ZERO,
+                    mat,
+                )
+                .with_cast_shadow(false),
+            );
+        }
+        f
+    };
+    let sky_bare = renderer
+        .render(&make_sky_water(None))
+        .expect("render bare white sky")
+        .pixel(120, 67)
+        .unwrap();
+    let sky_white_abs = renderer
+        .render(&make_sky_water(Some(
+            TransmissionConfig::new(1.0, 1.0, 0.0)
+                .with_attenuation_color([1.0, 1.0, 1.0])
+                .with_attenuation_distance(0.5),
+        )))
+        .expect("render sky through white-tinted Beer-Lambert water")
+        .pixel(120, 67)
+        .unwrap();
+    let sky_tinted_abs = renderer
+        .render(&make_sky_water(Some(
+            TransmissionConfig::new(1.0, 1.0, 0.0)
+                .with_attenuation_color([0.2, 0.5, 0.92])
+                .with_attenuation_distance(2.0),
+        )))
+        .expect("render sky through tinted Beer-Lambert water")
+        .pixel(120, 67)
+        .unwrap();
+    assert!(sky_bare[0] > 180 && sky_tinted_abs[3] == 255);
+    for ch in 0..3 {
+        assert!(
+            sky_white_abs[ch].abs_diff(sky_bare[ch]) <= 2,
+            "white tint over sky must pass sky unattenuated: bare={sky_bare:?}, white={sky_white_abs:?}"
+        );
+    }
+    assert!(
+        sky_tinted_abs[0] < 6
+            && sky_tinted_abs[1] < 12
+            && sky_tinted_abs[2] > 60
+            && sky_tinted_abs[2] < sky_bare[2] - 30,
+        "sky fallback over far=30m must strongly absorb R/G and partially absorb B: {sky_tinted_abs:?} vs bare={sky_bare:?}"
+    );
+    // Extreme valid `camera.far = 1e38` (with off-center pixel `inv_cos_view > 1.0`) must clamp
+    // `dz` before multiplying so tinted sky absorbs cleanly to finite black and white stays clear.
+    let mut sky_huge_tinted = make_sky_water(Some(
+        TransmissionConfig::new(1.0, 1.0, 0.0)
+            .with_attenuation_color([0.2, 0.5, 0.92])
+            .with_attenuation_distance(MIN_TRANSMISSION_ATTENUATION_DISTANCE),
+    ));
+    sky_huge_tinted.camera.far = 1e38;
+    let sky_huge_tinted_px = renderer
+        .render(&sky_huge_tinted)
+        .expect("render far=1e38 tinted sky")
+        .pixel(40, 20)
+        .unwrap();
+    assert!(
+        sky_huge_tinted_px[0] <= 2
+            && sky_huge_tinted_px[1] <= 2
+            && sky_huge_tinted_px[2] <= 2
+            && sky_huge_tinted_px[3] == 255,
+        "far=1e38 tinted sky must clamp cleanly to finite black: {sky_huge_tinted_px:?}"
+    );
+    let mut sky_huge_white = sky_huge_tinted;
+    sky_huge_white.instances[0]
+        .material
+        .transmission
+        .attenuation_color = [1.0, 1.0, 1.0];
+    let sky_huge_white_px = renderer
+        .render(&sky_huge_white)
+        .expect("render far=1e38 white sky")
+        .pixel(40, 20)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            sky_huge_white_px[ch].abs_diff(sky_bare[ch]) <= 2,
+            "far=1e38 white sky must stay unattenuated: white={sky_huge_white_px:?} bare={sky_bare:?}"
+        );
+    }
+
+    // 3. Grazing view vs. steep downward view over a horizontal submerged floor at fixed vertical
+    //    depth (`y = -1.2` m): grazing ray path is longer so Beer-Lambert absorbs strictly more
+    //    than steep view, whereas `attenuation_distance = None` produces identical brightness.
+    let make_bed_view = |eye: Vec3, dist: Option<f32>| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye,
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.05,
+                far: 50.0,
+            },
+            environment: Environment {
+                sky_top: [0.0; 3],
+                sky_horizon: [0.0; 3],
+                ground_color: [0.0; 3],
+                ambient_intensity: 0.0,
+                fog_density: 0.0,
+                ..Environment::default()
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                casts_shadow: false,
+                ..DirectionalLight::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::AgX,
+                ..PostFxConfig::default()
+            },
+            ..Frame::default()
+        };
+        f.instances.push(Instance::new(
+            1,
+            "white_seabed",
+            Primitive::cube(30.0, 0.05, 30.0),
+            Vec3::new(0.0, -1.25, 0.0),
+            Material::emissive(1.0, 1.0, 1.0, 1.0),
+        ));
+        // ior = 1.0 isolates pure Beer-Lambert ray-path attenuation from Fresnel reflection.
+        let mut t =
+            TransmissionConfig::new(1.0, 1.0, 0.0).with_attenuation_color([0.2, 0.55, 0.85]);
+        if let Some(d) = dist {
+            t = t.with_attenuation_distance(d);
+        }
+        let water = Material::matte(0.0, 0.0, 0.0, 0.08).with_transmission(t);
+        f.instances.push(
+            Instance::new(
+                2,
+                "water_plane",
+                Primitive::cube(20.0, 0.005, 20.0),
+                Vec3::new(0.0, -0.005, 0.0),
+                water,
+            )
+            .with_cast_shadow(false),
+        );
+        f
+    };
+    let steep_eye = Vec3::new(0.0, 4.0, 0.5);
+    let grazing_eye = Vec3::new(0.0, 0.9, 3.6);
+    let steep_none = renderer
+        .render(&make_bed_view(steep_eye, None))
+        .expect("render steep none")
+        .pixel(120, 67)
+        .unwrap();
+    let grazing_none = renderer
+        .render(&make_bed_view(grazing_eye, None))
+        .expect("render grazing none")
+        .pixel(120, 67)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            steep_none[ch].abs_diff(grazing_none[ch]) <= 2,
+            "without attenuation_distance, steep and grazing ior=1 views must match: steep={steep_none:?} grazing={grazing_none:?}"
+        );
+    }
+    let steep_beer = renderer
+        .render(&make_bed_view(steep_eye, Some(2.0)))
+        .expect("render steep Beer-Lambert")
+        .pixel(120, 67)
+        .unwrap();
+    let grazing_beer = renderer
+        .render(&make_bed_view(grazing_eye, Some(2.0)))
+        .expect("render grazing Beer-Lambert")
+        .pixel(120, 67)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            steep_beer[ch] > grazing_beer[ch] + 4,
+            "grazing view over fixed-depth seabed must absorb strictly more than steep view on ch {ch}: steep={steep_beer:?} grazing={grazing_beer:?}"
+        );
+    }
+    assert!(
+        steep_beer[0] > grazing_beer[0] + 60 && steep_beer[1] > grazing_beer[1] + 30,
+        "grazing view must strongly attenuate R/G vs steep view: steep={steep_beer:?} grazing={grazing_beer:?}"
+    );
+}
+
+#[test]
+fn issue_298_depth_absorption_with_fog_planar_reflections_sdr_and_invalid_distance_rejection() {
+    let mut renderer = new_test_renderer(160, 90);
+
+    // 1. Inline fog (`fog_density = 0.35`, `depth_fog = false`) + deep absorbed water:
+    //    deep absorbed water receives foreground air inscatter instead of turning pitch-black,
+    //    while shallow water keeps single-attenuation fog parity.
+    let make_fog_water = |bed_gap: f32, depth_fog: bool| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, 10.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 100.0,
+            },
+            environment: Environment {
+                sky_top: [0.0; 3],
+                sky_horizon: [0.0; 3],
+                ground_color: [0.0; 3],
+                ambient_intensity: 0.0,
+                fog_density: 0.35,
+                fog_color: [0.2, 0.3, 0.4],
+                ..Environment::default()
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                casts_shadow: false,
+                ..DirectionalLight::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::AgX,
+                depth_fog,
+                ..PostFxConfig::default()
+            },
+            ..Frame::default()
+        };
+        f.instances.push(Instance::new(
+            1,
+            "riverbed",
+            Primitive::cube(30.0, 30.0, 0.05),
+            Vec3::new(0.0, 0.0, -bed_gap - 0.05),
+            Material::emissive(1.0, 0.0, 0.0, 2.0),
+        ));
+        let mut water = Material::matte(0.0, 0.0, 0.0, 0.08);
+        water.albedo[3] = 0.5;
+        // High blue transmittance (`0.85`) ensures `inst.transmission_tint.xyz` would cut blue
+        // fog inscatter to `0.15` (failing opaque-black fog parity), whereas `refr.tint` decays
+        // to `0.85^30 ≈ 0.0076` at 15m so `fog_inscatter_w ≈ [1, 1, 0.992]`.
+        water.transmission = TransmissionConfig::new(1.0, 1.0, 0.0)
+            .with_attenuation_color([0.15, 0.5, 0.85])
+            .with_attenuation_distance(0.5);
+        f.instances.push(
+            Instance::new(
+                2,
+                "water_surface",
+                Primitive::cube(4.0, 4.0, 0.01),
+                Vec3::ZERO,
+                water,
+            )
+            .with_cast_shadow(false),
+        );
+        f
+    };
+
+    let inline_deep_frame = make_fog_water(15.0, false);
+    let inline_deep = renderer
+        .render(&inline_deep_frame)
+        .expect("render deep absorbed water in inline fog")
+        .pixel(80, 45)
+        .unwrap();
+    let mut opaque_black_fog_frame = inline_deep_frame.clone();
+    opaque_black_fog_frame.instances[1].material = Material::matte(0.0, 0.0, 0.0, 1.0);
+    let opaque_black_fog = renderer
+        .render(&opaque_black_fog_frame)
+        .expect("render opaque black card in dense inline fog")
+        .pixel(80, 45)
+        .unwrap();
+    assert!(
+        opaque_black_fog[2] > 120 && inline_deep[3] == 255,
+        "opaque black fog control must be strongly blue-fogged: {opaque_black_fog:?}"
+    );
+    for ch in 0..3 {
+        assert!(
+            inline_deep[ch].abs_diff(opaque_black_fog[ch]) <= 4,
+            "deep absorbed water in dense inline fog must match opaque-black foreground fog inscatter on ch {ch} (using refr.tint, not constant tint): water={inline_deep:?} opaque_black={opaque_black_fog:?}"
+        );
+    }
+    // 1b. 4-tap Snell-refracted `tint_eff` inline-fog coverage (`ior = 1.333, thickness = 0.04`):
+    //     deep refracting water must ALSO match opaque-black foreground fog inscatter across all
+    //     3 channels (catching `tint_eff = 1` or constant tint in the 4-tap branch).
+    let mut inline_deep_4tap_frame = inline_deep_frame.clone();
+    inline_deep_4tap_frame.instances[1].material.transmission =
+        TransmissionConfig::new(1.0, 1.333, 0.04)
+            .with_attenuation_color([0.15, 0.5, 0.85])
+            .with_attenuation_distance(0.5);
+    let inline_deep_4tap = renderer
+        .render(&inline_deep_4tap_frame)
+        .expect("render 4-tap deep absorbed water in inline fog")
+        .pixel(80, 45)
+        .unwrap();
+    for ch in 0..3 {
+        assert!(
+            inline_deep_4tap[ch].abs_diff(opaque_black_fog[ch]) <= 4,
+            "4-tap deep absorbed water in dense inline fog must match opaque-black fog on ch {ch}: water_4tap={inline_deep_4tap:?} opaque_black={opaque_black_fog:?}"
+        );
+    }
+    // 1c. 4-tap partial foreground-rejection (`0 < w_sum < 1.0`) shallow inline-fog check:
+    //     omitting `/ w_sum` in `tint_eff` injects a spurious ~+70 sRGB blue fog halo along the
+    //     foreground pillar's left edge; normalizing by `w_sum` keeps every edge pixel aligned
+    //     with unoccluded shallow refracting water.
+    let mut partial_fog_base = make_fog_water(0.02, false);
+    partial_fog_base.camera.eye = Vec3::new(0.0, 0.0, 6.0);
+    partial_fog_base.environment.fog_density = 0.35;
+    partial_fog_base.surface_shaders.insert(
+        1,
+        SurfaceShaderData::new(
+            r#"
+fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
+    var o = surface_output_from_input(in);
+    o.normal_offset = vec3f(-1.2, 0.0, 0.0);
+    return o;
+}
+"#,
+        )
+        .expect("valid partial-fog slope shader"),
+    );
+    partial_fog_base.instances[1].material.surface_shader = Some(1);
+    partial_fog_base.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.5, 0.35)
+        .with_attenuation_color([0.15, 0.5, 0.85])
+        .with_attenuation_distance(2.0);
+    let partial_fog_ref = renderer
+        .render(&partial_fog_base)
+        .expect("render unoccluded 4-tap shallow inline fog")
+        .pixel(70, 45)
+        .unwrap();
+    let mut partial_fog_fg = partial_fog_base;
+    partial_fog_fg.instances.push(Instance::new(
+        3,
+        "fog_fg_pillar",
+        Primitive::cube(0.45, 3.0, 0.05),
+        Vec3::new(0.85, 0.0, 1.2),
+        Material::emissive(0.0, 1.0, 0.0, 8.0),
+    ));
+    let img_partial_fog_fg = renderer
+        .render(&partial_fog_fg)
+        .expect("render 4-tap shallow inline fog with foreground pillar");
+    let fg_row = 45u32;
+    let fg_left = (0..160)
+        .find(|&x| img_partial_fog_fg.pixel(x, fg_row).unwrap()[1] > 180)
+        .expect("fog foreground pillar must be visible");
+    let fg_start = fg_left.saturating_sub(14);
+    assert!(fg_left > fg_start + 2);
+    for x in fg_start..fg_left {
+        let p = img_partial_fog_fg.pixel(x, fg_row).unwrap();
+        assert!(
+            p[2] <= partial_fog_ref[2].saturating_add(10) && p[0] + 10 >= partial_fog_ref[0],
+            "4-tap partial-rejection edge leaked spurious fog halo or lost red at px=({x},{fg_row}): p={p:?} ref={partial_fog_ref:?} fg_left={fg_left}"
+        );
+    }
+
+    let mut shallow_bare = make_fog_water(0.02, false);
+    shallow_bare.environment.fog_density = 0.05;
+    let shallow_water_f = shallow_bare.clone();
+    shallow_bare.instances.pop();
+    let bare_shallow_px = renderer
+        .render(&shallow_bare)
+        .expect("render bare moderate fog bed")
+        .pixel(80, 45)
+        .unwrap();
+    let water_shallow_px = renderer
+        .render(&shallow_water_f)
+        .expect("render shallow absorbed water in moderate fog")
+        .pixel(80, 45)
+        .unwrap();
+    assert!(water_shallow_px[0] > 100);
+    for ch in 0..3 {
+        assert!(
+            water_shallow_px[ch].abs_diff(bare_shallow_px[ch]) <= 16,
+            "shallow absorbed water in moderate inline fog must preserve single-attenuation fog on ch {ch}: water={water_shallow_px:?} bare={bare_shallow_px:?}"
+        );
+    }
+
+    // HDR post-pass `depth_fog = true`: shallow stays strictly brighter than deep on red.
+    let mut df_shallow = make_fog_water(0.05, true);
+    df_shallow.environment.fog_density = 0.05;
+    let mut df_deep = make_fog_water(6.0, true);
+    df_deep.environment.fog_density = 0.05;
+    let px_df_shallow = renderer
+        .render(&df_shallow)
+        .expect("render shallow depth_fog")
+        .pixel(80, 45)
+        .unwrap();
+    let px_df_deep = renderer
+        .render(&df_deep)
+        .expect("render deep depth_fog")
+        .pixel(80, 45)
+        .unwrap();
+    assert!(
+        px_df_shallow[0] > px_df_deep[0] + 40 && px_df_deep[2] > 20,
+        "HDR depth_fog must keep depth-absorption monotonic while fogging cleanly: shallow={px_df_shallow:?} deep={px_df_deep:?}"
+    );
+
+    // 2. Planar reflection + depth absorption: planar-reflected blue sky/ceiling remains
+    //    unabsorbed while transmitted underwater red floor drops steeply with depth.
+    let make_planar_water = |floor_y: f32| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 1.4, 3.0),
+                target: Vec3::ZERO,
+                up: Vec3::Y,
+                fov_y_deg: 45.0,
+                near: 0.05,
+                far: 40.0,
+            },
+            environment: Environment {
+                sky_top: [0.0; 3],
+                sky_horizon: [0.0; 3],
+                ground_color: [0.0; 3],
+                ambient_intensity: 0.0,
+                fog_density: 0.0,
+                ..Environment::default()
+            },
+            sun: DirectionalLight {
+                intensity: 0.0,
+                casts_shadow: false,
+                ..DirectionalLight::default()
+            },
+            post_fx: PostFxConfig {
+                hdr_pipeline: true,
+                tonemap: TonemapMode::AgX,
+                ..PostFxConfig::default()
+            },
+            planar_reflection: Some(PlanarReflectionConfig::new(0.0)),
+            ..Frame::default()
+        };
+        f.instances.push(Instance::new(
+            1,
+            "blue_ceiling_panel",
+            Primitive::cube(6.0, 3.0, 0.1),
+            Vec3::new(0.0, 1.8, -3.0),
+            Material::emissive(0.0, 0.0, 1.0, 4.0),
+        ));
+        f.instances.push(Instance::new(
+            2,
+            "red_pool_floor",
+            Primitive::cube(12.0, 0.05, 12.0),
+            Vec3::new(0.0, floor_y - 0.05, 0.0),
+            Material::emissive(1.0, 0.0, 0.0, 2.0),
+        ));
+        let mut water = Material::matte(0.0, 0.0, 0.0, 0.04);
+        water.albedo[3] = 0.34;
+        water.reflection_strength = 0.75;
+        water.transmission = TransmissionConfig::new(1.0, 1.333, 0.08)
+            .with_attenuation_color([0.12, 0.9, 1.0])
+            .with_attenuation_distance(1.2);
+        f.instances.push(
+            Instance::new(
+                3,
+                "water_plane",
+                Primitive::cube(4.0, 0.005, 4.0),
+                Vec3::new(0.0, -0.005, 0.0),
+                water,
+            )
+            .with_cast_shadow(false),
+        );
+        f
+    };
+    let planar_shallow = renderer
+        .render(&make_planar_water(-0.12))
+        .expect("render planar shallow water")
+        .pixel(80, 45)
+        .unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().reflection_passes, 1);
+    assert_eq!(renderer.last_render_stats().unwrap().refraction_passes, 1);
+    let planar_deep = renderer
+        .render(&make_planar_water(-5.5))
+        .expect("render planar deep water")
+        .pixel(80, 45)
+        .unwrap();
+    assert!(
+        planar_shallow[0] > planar_deep[0] + 60,
+        "underwater red floor must absorb with depth under planar reflection: shallow={planar_shallow:?} deep={planar_deep:?}"
+    );
+    assert!(
+        planar_shallow[2] > 120
+            && planar_deep[2] > 120
+            && planar_shallow[2].abs_diff(planar_deep[2]) <= 6,
+        "planar reflection blue radiance must stay unabsorbed across floor depths: shallow={planar_shallow:?} deep={planar_deep:?}"
+    );
+
+    // 2b. 4x hardware MSAA coexistence (`min(d0..d3)` depth resolve + Beer-Lambert):
+    //     verify 4x MSAA is genuinely active (`msaa_samples == 4`, `msaa_depth_resolves == 1`),
+    //     shallow vs deep absorption stays monotonic with unabsorbed blue planar reflection, and
+    //     partial-coverage rotated foreground-strut edge pixels (where `min(d0..d3) < frag_z` so
+    //     `max(z_base - frag_z, 0) == 0.0`) non-vacuously exercise `0^0 == 1.0` (`msaa_black_fg`
+    //     matches `msaa_white_fg` on every partial-coverage edge pixel while absorbing interior
+    //     water pixels to black).
+    let mut msaa_shallow = make_planar_water(-0.12);
+    msaa_shallow.post_fx.msaa_samples = 4;
+    let mut msaa_deep = make_planar_water(-5.5);
+    msaa_deep.post_fx.msaa_samples = 4;
+    assert_eq!(
+        renderer
+            .frame_rendering_telemetry(&msaa_shallow)
+            .msaa_samples,
+        4
+    );
+    assert_eq!(
+        renderer.frame_rendering_telemetry(&msaa_deep).msaa_samples,
+        4
+    );
+    let px_msaa_shallow = renderer
+        .render(&msaa_shallow)
+        .expect("render 4x MSAA shallow Beer-Lambert")
+        .pixel(80, 45)
+        .unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().msaa_depth_resolves, 1);
+    let px_msaa_deep = renderer
+        .render(&msaa_deep)
+        .expect("render 4x MSAA deep Beer-Lambert")
+        .pixel(80, 45)
+        .unwrap();
+    assert_eq!(renderer.last_render_stats().unwrap().msaa_depth_resolves, 1);
+    assert!(
+        px_msaa_shallow[0] > px_msaa_deep[0] + 60 && px_msaa_deep[3] == 255,
+        "4x MSAA Beer-Lambert must preserve monotonic depth absorption: shallow={px_msaa_shallow:?} deep={px_msaa_deep:?}"
+    );
+    assert!(
+        px_msaa_shallow[2] > 120
+            && px_msaa_deep[2] > 120
+            && px_msaa_shallow[2].abs_diff(px_msaa_deep[2]) <= 6,
+        "4x MSAA planar reflection blue must stay unabsorbed across floor depths: shallow={px_msaa_shallow:?} deep={px_msaa_deep:?}"
+    );
+
+    let mut msaa_zero_base = make_planar_water(-0.12);
+    msaa_zero_base.post_fx.msaa_samples = 4;
+    msaa_zero_base.post_fx.tonemap = TonemapMode::Reinhard;
+    msaa_zero_base.planar_reflection = None;
+    msaa_zero_base.instances[2].material.reflection_strength = 0.0;
+    msaa_zero_base.instances.push(
+        Instance::new(
+            4,
+            "msaa_fg_strut",
+            Primitive::cube(0.08, 0.35, 0.04),
+            Vec3::new(0.0, 0.7, 1.5),
+            Material::emissive(0.0, 1.0, 0.0, 2.0),
+        )
+        .with_rotation(scrim_math::spatial::quat_from_rotation_z(0.55)),
+    );
+    let mut msaa_white_fg = msaa_zero_base.clone();
+    msaa_white_fg.instances[2].material.transmission = TransmissionConfig::new(1.0, 1.0, 0.0)
+        .with_attenuation_color([1.0, 1.0, 1.0])
+        .with_attenuation_distance(1.0);
+    let mut msaa_black_fg = msaa_zero_base;
+    msaa_black_fg.instances[2].material.transmission = TransmissionConfig::new(1.0, 1.0, 0.0)
+        .with_attenuation_color([0.0, 0.0, 0.0])
+        .with_attenuation_distance(1.0);
+    assert_eq!(
+        renderer
+            .frame_rendering_telemetry(&msaa_black_fg)
+            .msaa_samples,
+        4
+    );
+    let img_msaa_white = renderer
+        .render(&msaa_white_fg)
+        .expect("render 4x MSAA white-tint foreground edge");
+    assert_eq!(renderer.last_render_stats().unwrap().msaa_depth_resolves, 1);
+    let img_msaa_black = renderer
+        .render(&msaa_black_fg)
+        .expect("render 4x MSAA black-tint foreground edge");
+    assert_eq!(renderer.last_render_stats().unwrap().msaa_depth_resolves, 1);
+    assert!(
+        img_msaa_black
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 255),
+        "4x MSAA black-tint foreground edge must produce clean opaque output"
+    );
+    // Fully uncovered water interior pixel (`z_base > frag_z`): white shows bright red floor,
+    // black absorbs completely to `[0, 0, 0]`.
+    let interior_w = img_msaa_white.pixel(20, 60).unwrap();
+    let interior_b = img_msaa_black.pixel(20, 60).unwrap();
+    assert!(
+        interior_w[0] > 160 && interior_w[1] <= 4 && interior_b[0] <= 4 && interior_b[1] <= 4,
+        "4x MSAA interior water must absorb [0,0,0] to black while white passes red: white={interior_w:?} black={interior_b:?}"
+    );
+    // Partial-coverage rotated-strut edge pixels over water (`min(d0..d3) == z_strut < frag_z`):
+    // `max(z_base - frag_z, 0.0) == 0.0` triggers `0^0 == 1.0`, preserving red identically to white.
+    let mut edge_pixels = 0usize;
+    for y in 20..75 {
+        for x in 35..125 {
+            let pw = img_msaa_white.pixel(x, y).unwrap();
+            if pw[1] > 40 && pw[1] < 210 && pw[0] > 80 {
+                let pb = img_msaa_black.pixel(x, y).unwrap();
+                for ch in 0..3 {
+                    assert!(
+                        pb[ch].abs_diff(pw[ch]) <= 2,
+                        "4x MSAA 0^0==1.0 edge check failed at ({x},{y}) ch {ch}: black={pb:?} white={pw:?}"
+                    );
+                }
+                edge_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        edge_pixels >= 4,
+        "expected >= 4 partial-coverage 4x MSAA strut-over-water edge pixels, found {edge_pixels}"
+    );
+
+    // 3. SDR fallback stays graceful (exact pixel parity with `attenuation_distance = None`,
+    //    `refraction_passes == 0`, `alpha == 255`, and explicit telemetry fallback reason).
+    let mut sdr_water = make_planar_water(-1.0);
+    sdr_water.post_fx.hdr_pipeline = false;
+    let mut sdr_water_none = sdr_water.clone();
+    sdr_water_none.instances[2]
+        .material
+        .transmission
+        .attenuation_distance = None;
+    let sdr_tele = renderer.frame_rendering_telemetry(&sdr_water);
+    assert!(!sdr_tele.refraction_active);
+    assert!(
+        sdr_tele
+            .refraction_fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("hdr_pipeline")),
+        "expected SDR hdr_pipeline fallback reason, got {:?}",
+        sdr_tele.refraction_fallback_reason
+    );
+    let img_sdr_none = renderer
+        .render(&sdr_water_none)
+        .expect("SDR fallback without attenuation_distance must succeed");
+    let img_sdr_dist = renderer
+        .render(&sdr_water)
+        .expect("SDR fallback with attenuation_distance must succeed");
+    assert_eq!(img_sdr_dist.rgba(), img_sdr_none.rgba());
+    assert_eq!(img_sdr_dist.pixel(80, 45).unwrap()[3], 255);
+    let stats_before_err = renderer
+        .last_render_stats()
+        .cloned()
+        .expect("stats present");
+    assert_eq!(stats_before_err.refraction_passes, 0);
+
+    // 4. Invalid / non-finite `attenuation_distance` fails with `E-RENDER` BEFORE rendering
+    //    (even when `factor == 0.0`), leaving prior renderer stats untouched.
+    for factor in [0.8_f32, 0.0] {
+        for bad_dist in [
+            0.0_f32,
+            -0.0,
+            -2.0,
+            MIN_TRANSMISSION_ATTENUATION_DISTANCE * 0.5,
+            MAX_TRANSMISSION_ATTENUATION_DISTANCE + 1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut bad_frame = make_planar_water(-1.0);
+            bad_frame.instances[2].material.transmission =
+                TransmissionConfig::new(factor, 1.333, 0.04)
+                    .with_attenuation_color([0.2, 0.5, 0.9])
+                    .with_attenuation_distance(bad_dist);
+            let err = renderer
+                .render(&bad_frame)
+                .expect_err("invalid attenuation_distance must fail before rendering");
+            assert_eq!(err.code, "E-RENDER");
+            assert!(
+                err.message.contains("attenuation_distance"),
+                "unexpected error for factor={factor} bad_dist={bad_dist}: {}",
+                err.message
+            );
+            assert_eq!(renderer.last_render_stats(), Some(&stats_before_err));
+        }
+    }
 }

@@ -388,6 +388,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
         ior: 1.5,
         thickness: 0.1,
         attenuation_color: [1.0, 1.0, 1.0],
+        attenuation_distance: None,
     };
     trans_frame.instances.push(Instance {
         id: 31,

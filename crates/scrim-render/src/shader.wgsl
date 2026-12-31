@@ -59,7 +59,7 @@ struct InstanceGpu {
     diffuse_irradiance_g: vec4<f32>,  // linear L1 [nx, ny, nz, c] green irradiance
     diffuse_irradiance_b: vec4<f32>,  // linear L1 [nx, ny, nz, c] blue irradiance
     transmission_params: vec4<f32>,   // x = factor (0..=1), y = ior (1..=3), z = thickness (0..=16), w = 0
-    transmission_tint: vec4<f32>,     // xyz = linear attenuation_color, w = 0
+    transmission_tint: vec4<f32>,     // xyz = linear attenuation_color, w = inv_attenuation_distance (0 = constant tint)
 }
 
 @group(0) @binding(0)
@@ -1320,9 +1320,37 @@ fn eval_dielectric_fresnel(cos_theta: f32, ior: f32) -> f32 {
     return clamp(0.5 * a * a * (1.0 + b * b), 0.0, 1.0);
 }
 
+struct RefractionSample {
+    rgb: vec3<f32>,
+    tint: vec3<f32>,
+}
+
+fn eval_beer_lambert_channel(c: f32, exponent: f32) -> f32 {
+    if exponent <= 0.0 || c >= 1.0 {
+        return 1.0;
+    }
+    if c <= 0.0 {
+        return 0.0;
+    }
+    return clamp(exp(max(log(c) * exponent, -80.0)), 0.0, 1.0);
+}
+
+fn eval_beer_lambert(color: vec3<f32>, dz: f32, inv_cos_view: f32, inv_dist: f32) -> vec3<f32> {
+    let path_m = min(max(dz, 0.0), 1e15) * inv_cos_view;
+    let exponent = path_m * inv_dist;
+    if exponent <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    return vec3<f32>(
+        eval_beer_lambert_channel(color.r, exponent),
+        eval_beer_lambert_channel(color.g, exponent),
+        eval_beer_lambert_channel(color.b, exponent),
+    );
+}
+
 // World-space Snell refraction into the Pass 1a linear HDR opaque color snapshot with
-// 4-tap non-filterable textureLoad bilinear filtering and per-tap opaque depth foreground
-// rejection (zero extra samplers, zero foreground bleed, valid in non-uniform control flow).
+// 4-tap non-filterable textureLoad bilinear filtering, per-tap opaque depth foreground
+// rejection, and optional Beer-Lambert depth-based absorption (`inv_att_dist > 0.0`).
 fn sample_refraction(
     world_pos: vec3<f32>,
     clip_pos: vec4<f32>,
@@ -1330,14 +1358,38 @@ fn sample_refraction(
     v: vec3<f32>,
     ior: f32,
     thickness: f32,
-) -> vec3<f32> {
+    tint_color: vec3<f32>,
+    inv_att_dist: f32,
+) -> RefractionSample {
     let dims_u = textureDimensions(opaque_color_tex, 0);
     let dims = vec2<f32>(f32(max(dims_u.x, 1u)), f32(max(dims_u.y, 1u)));
     let max_coord = vec2<i32>(max(i32(dims_u.x) - 1, 0), max(i32(dims_u.y) - 1, 0));
     let base_coord = clamp(vec2<i32>(floor(clip_pos.xy)), vec2<i32>(0), max_coord);
 
+    var inv_cos_view = 1.0;
+    if inv_att_dist > 0.0 {
+        let cam_fwd_len = length(frame.cam_fwd.xyz);
+        let cam_fwd = select(
+            vec3<f32>(0.0, 0.0, -1.0),
+            frame.cam_fwd.xyz / max(cam_fwd_len, 1e-6),
+            cam_fwd_len > 1e-6,
+        );
+        inv_cos_view = 1.0 / max(dot(-v, cam_fwd), 0.05);
+    }
+
     if thickness <= 1e-6 || ior <= 1.0001 {
-        return sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+        let base_rgb = sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+        if inv_att_dist > 0.0 {
+            let near = max(frame.refraction_params.y, 1e-6);
+            let far = max(frame.refraction_params.z, near * 1.001);
+            let ratio = near / far;
+            let frag_z = clamp(near / max((1.0 - clip_pos.z) + clip_pos.z * ratio, 1e-30), near, far);
+            let d_base = textureLoad(opaque_depth_tex, base_coord, 0);
+            let z_base = clamp(near / max((1.0 - d_base) + d_base * ratio, 1e-30), near, far);
+            let t_base = eval_beer_lambert(tint_color, z_base - frag_z, inv_cos_view, inv_att_dist);
+            return RefractionSample(base_rgb * t_base, t_base);
+        }
+        return RefractionSample(base_rgb * tint_color, tint_color);
     }
 
     let half_tex = vec2<f32>(0.5) / dims;
@@ -1398,13 +1450,36 @@ fn sample_refraction(
     let w11 = select(0.0, frac.x * frac.y, z11 >= z_thresh);
     let w_sum = w00 + w10 + w01 + w11;
     if w_sum <= 1e-4 {
-        return sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+        let base_rgb = sanitize_hdr(textureLoad(opaque_color_tex, base_coord, 0).rgb);
+        if inv_att_dist > 0.0 {
+            let d_base = textureLoad(opaque_depth_tex, base_coord, 0);
+            let z_base = clamp(near / max((1.0 - d_base) + d_base * ratio, 1e-30), near, far);
+            let t_base = eval_beer_lambert(tint_color, z_base - frag_z, inv_cos_view, inv_att_dist);
+            return RefractionSample(base_rgb * t_base, t_base);
+        }
+        return RefractionSample(base_rgb * tint_color, tint_color);
+    }
+    if inv_att_dist > 0.0 {
+        let t00 = eval_beer_lambert(tint_color, z00 - frag_z, inv_cos_view, inv_att_dist);
+        let t10 = eval_beer_lambert(tint_color, z10 - frag_z, inv_cos_view, inv_att_dist);
+        let t01 = eval_beer_lambert(tint_color, z01 - frag_z, inv_cos_view, inv_att_dist);
+        let t11 = eval_beer_lambert(tint_color, z11 - frag_z, inv_cos_view, inv_att_dist);
+        let rgb = sanitize_hdr(textureLoad(opaque_color_tex, p00, 0).rgb) * (t00 * w00)
+            + sanitize_hdr(textureLoad(opaque_color_tex, p10, 0).rgb) * (t10 * w10)
+            + sanitize_hdr(textureLoad(opaque_color_tex, p01, 0).rgb) * (t01 * w01)
+            + sanitize_hdr(textureLoad(opaque_color_tex, p11, 0).rgb) * (t11 * w11);
+        let tint_eff = clamp(
+            (t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11) / w_sum,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        return RefractionSample(sanitize_hdr(rgb / w_sum), tint_eff);
     }
     let rgb = textureLoad(opaque_color_tex, p00, 0).rgb * w00
         + textureLoad(opaque_color_tex, p10, 0).rgb * w10
         + textureLoad(opaque_color_tex, p01, 0).rgb * w01
         + textureLoad(opaque_color_tex, p11, 0).rgb * w11;
-    return sanitize_hdr(rgb / w_sum);
+    return RefractionSample(sanitize_hdr(rgb / w_sum) * tint_color, tint_color);
 }
 
 struct MainSurfaceIn {
@@ -1951,15 +2026,17 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     if refr_active && out_alpha > 1e-4 {
         let t_ior = max(inst.transmission_params.y, 1.0);
         let t_thickness = max(inst.transmission_params.z, 0.0);
-        let refr_rgb = sample_refraction(
+        let refr = sample_refraction(
             in.world_pos,
             in.clip_pos,
             n,
             v,
             t_ior,
             t_thickness,
+            inst.transmission_tint.xyz,
+            inst.transmission_tint.w,
         );
-        let refr_tinted = refr_rgb * inst.transmission_tint.xyz;
+        let refr_tinted = refr.rgb;
         let fresnel_d = eval_dielectric_fresnel(n_dot_v, t_ior);
         let spec_occ = max(spec_env_fresnel.r, max(spec_env_fresnel.g, spec_env_fresnel.b));
         let comb_refl_occ = spec_occ * (1.0 - planar_refl_occ) + planar_refl_occ;
@@ -1968,11 +2045,11 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let refr_gain = refr_w / max(eff_alpha_trans, 1e-4);
         let refr_share = clamp(trans_atten * refr_gain, 0.0, 1.0);
         if inline_fog_on {
-            // `refr_rgb` already carries Pass 1a inline fog from camera to background; only fog
+            // `refr_tinted` already carries Pass 1a inline fog from camera to background; only fog
             // `hdr` (surface reflection/diffuse/emissive) and add foreground air inscatter for
-            // the non-transmitted or tint-absorbed share `(1 - tint * refr_share)`.
+            // the non-transmitted or tint-absorbed share `(1 - effective_tint * refr_share)`.
             let fog_inscatter_w = clamp(
-                vec3<f32>(1.0) - inst.transmission_tint.xyz * refr_share,
+                vec3<f32>(1.0) - refr.tint * refr_share,
                 vec3<f32>(0.0),
                 vec3<f32>(1.0),
             );

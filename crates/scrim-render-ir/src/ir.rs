@@ -95,7 +95,8 @@ pub use self::lights::{
     MIN_LIGHT_FILTER_COS, PointLight,
 };
 pub use self::material::{
-    ContactShadingConfig, MAX_TRANSMISSION_IOR, MAX_TRANSMISSION_THICKNESS, Material,
+    ContactShadingConfig, MAX_TRANSMISSION_ATTENUATION_DISTANCE, MAX_TRANSMISSION_IOR,
+    MAX_TRANSMISSION_THICKNESS, MIN_TRANSMISSION_ATTENUATION_DISTANCE, Material,
     TransmissionConfig, srgb_to_linear_channel,
 };
 pub use self::post_fx::{
