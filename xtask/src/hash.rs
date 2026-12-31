@@ -649,6 +649,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_texture_mips_hash".to_string(),
         case_m8_render_ir_texture_mips_hash(),
     );
+    cases.insert(
+        "m8::anim_angular_motion_hash".to_string(),
+        case_m8_anim_angular_motion_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -10765,6 +10769,146 @@ fn case_m8_render_ir_texture_mips_hash() -> u64 {
     h.finish()
 }
 
+fn case_m8_anim_angular_motion_hash() -> u64 {
+    use scrim_anim::{MotionAnalyzer, MotionFrame, Trs};
+    use scrim_math::glam::{Quat, Vec3};
+    use scrim_math::spatial as sp;
+
+    let frame = |dt: f32, body_rot: Quat, b0: Quat, b1: Quat| MotionFrame {
+        dt,
+        body_pos: Vec3::ZERO,
+        body_rot,
+        model_bones: vec![
+            Trs::from_tr(Vec3::Y * 1.5, b0),
+            Trs::from_tr(Vec3::X * 0.2, b1),
+        ],
+        local_bones: None,
+    };
+
+    let q_tiny = Quat::from_xyzw(0.0, 5e-9, 0.0, 1.0);
+    let q_30 = sp::quat_from_rotation_y(30.0_f32.to_radians());
+    let q_60 = sp::quat_from_rotation_y(60.0_f32.to_radians());
+    let q_90 = Quat::from_xyzw(
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+    );
+    let q_135 = sp::quat_from_rotation_x(135.0_f32.to_radians());
+    let q_170 = sp::quat_from_rotation_y(170.0_f32.to_radians());
+    let q_neg170 = sp::quat_from_rotation_y((-170.0_f32).to_radians());
+    let q_neg150 = sp::quat_from_rotation_y((-150.0_f32).to_radians());
+    let q_neg179 = sp::quat_from_rotation_y((-179.0_f32).to_radians());
+    let half_y = Quat::from_xyzw(0.0, 1.0, 0.0, 0.0);
+    let q_neg179_half = sp::quat_mul(half_y, q_neg179);
+    let q_basis = sp::normalize4(sp::quat_mul(
+        sp::quat_from_rotation_z(0.55),
+        sp::quat_from_rotation_y(-0.37),
+    ));
+
+    // Six focused traces so every branch (`prev == curr` sign-flip, `SMALL_SIN_RATIO`,
+    // `y < x`, `r = 1.0` boundary of `y <= x`, `y > x`, exact `x == 0` half-turn,
+    // `w < 0.0` shortest-arc seam crossing, `norm_plus < norm_minus` half-turn pairing,
+    // unequal `dt`, and `body * model` composition) directly contributes to the digest:
+    let traces: [Vec<MotionFrame>; 6] = [
+        // 1. `prev == curr` double-cover sign flip + `SMALL_SIN_RATIO` (`v_len = 5e-9`).
+        vec![
+            frame(0.0, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY),
+            frame(0.02, -Quat::IDENTITY, q_tiny, -Quat::IDENTITY),
+            frame(0.03, Quat::IDENTITY, -Quat::IDENTITY, Quat::IDENTITY),
+        ],
+        // 2. `y < x` (`30 deg` unequal `dt`) with alternating quaternion signs + counter-rotation.
+        vec![
+            frame(0.0, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY),
+            frame(0.05, -q_30, q_30.conjugate(), q_30),
+            frame(0.02, q_60, -q_60.conjugate(), Quat::IDENTITY),
+        ],
+        // 3. `r = 1.0` boundary (`90 deg` body & model) composing to exact `x == 0` (`180 deg` world half-turn).
+        vec![
+            frame(0.0, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY),
+            frame(0.1, q_90, q_90, -q_90),
+            frame(0.1, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY),
+        ],
+        // 4. `y > x` (`135 deg`) + non-commuting `body * model` reversal (`world_b1` peak).
+        vec![
+            frame(0.0, q_basis, Quat::IDENTITY, q_30),
+            frame(
+                0.04,
+                sp::normalize4(sp::quat_mul(q_135, q_basis)),
+                q_135,
+                -q_60,
+            ),
+            frame(0.03, -q_basis, -Quat::IDENTITY, q_30),
+        ],
+        // 5. `w < 0.0` shortest-arc seam crossing (`+170 -> -170 -> -150 deg`, `dot ≈ -0.985` on step 1).
+        vec![
+            frame(0.0, q_170, q_170, Quat::IDENTITY),
+            frame(0.05, q_neg170, q_neg170, q_30),
+            frame(0.05, q_neg150, q_neg150, q_60),
+        ],
+        // 6. `-179 deg` then exact un-renormalized `180 deg` half-turn (`norm_plus < norm_minus` pairing).
+        vec![
+            frame(0.0, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY),
+            frame(0.08, q_neg179, q_neg179, Quat::IDENTITY),
+            frame(0.12, q_neg179_half, q_neg179_half, Quat::IDENTITY),
+        ],
+    ];
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::anim_angular_motion_hash");
+
+    let hash_body_ev = |h: &mut Fnv1a64, ev: Option<scrim_anim::AngularPeakEvent>| {
+        if let Some(e) = ev {
+            h.write_u8(1);
+            h.write_u64(e.frame_index as u64);
+            h.write_f32(e.value);
+        } else {
+            h.write_u8(0);
+        }
+    };
+    let hash_bone_ev = |h: &mut Fnv1a64, ev: Option<scrim_anim::BoneAngularPeakEvent>| {
+        if let Some(e) = ev {
+            h.write_u8(1);
+            h.write_u64(e.frame_index as u64);
+            h.write_u64(e.bone_index as u64);
+            h.write_f32(e.value);
+        } else {
+            h.write_u8(0);
+        }
+    };
+
+    for trace in &traces {
+        let rep = MotionAnalyzer::analyze_angular_motion(trace, &[1, 0, 1])
+            .expect("angular motion golden stream is valid");
+        h.write_u64(rep.total_frames as u64);
+        h.write_u64(rep.speed_steps as u64);
+        h.write_u64(rep.accel_steps as u64);
+        for peak in [
+            rep.body.peak_speed_rad_s,
+            rep.body.peak_vel_change_rad_s,
+            rep.body.peak_accel_rad_s2,
+            rep.model_bones.peak_speed_rad_s,
+            rep.model_bones.peak_vel_change_rad_s,
+            rep.model_bones.peak_accel_rad_s2,
+            rep.world_bones.peak_speed_rad_s,
+            rep.world_bones.peak_vel_change_rad_s,
+            rep.world_bones.peak_accel_rad_s2,
+        ] {
+            h.write_f32(peak.expect("angular golden trace has >= 3 frames and bones"));
+        }
+        hash_body_ev(&mut h, rep.body.worst_speed);
+        hash_body_ev(&mut h, rep.body.worst_vel_change);
+        hash_body_ev(&mut h, rep.body.worst_accel);
+        hash_bone_ev(&mut h, rep.model_bones.worst_speed);
+        hash_bone_ev(&mut h, rep.model_bones.worst_vel_change);
+        hash_bone_ev(&mut h, rep.model_bones.worst_accel);
+        hash_bone_ev(&mut h, rep.world_bones.worst_speed);
+        hash_bone_ev(&mut h, rep.world_bones.worst_vel_change);
+        hash_bone_ev(&mut h, rep.world_bones.worst_accel);
+    }
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -11170,7 +11314,11 @@ mod tests {
             report.cases.get("m8::render_ir_texture_mips_hash"),
             Some(&0xa625_34a7_5b16_b525)
         );
-        assert_eq!(report.aggregate_hash, 0x606a_f47f_52a0_738e);
+        assert_eq!(
+            report.cases.get("m8::anim_angular_motion_hash"),
+            Some(&0x34af_9bb8_187c_4b6d)
+        );
+        assert_eq!(report.aggregate_hash, 0x569d_ebe4_5728_abea);
     }
 
     #[test]

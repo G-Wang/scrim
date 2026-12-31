@@ -1,7 +1,12 @@
 //! Snapshot-persisted opaque [`AnimPoseStore`] and deterministic agent-first
 //! [`MotionAnalyzer`] for foot slide, swing, lift, cadence, bone jerk, bind-pose
-//! flashes, and zig-zag jitter detection.
+//! flashes, zig-zag jitter, and offline angular-motion telemetry.
 
+mod angular;
+pub use angular::{
+    AngularMotionReport, AngularPeakEvent, BodyAngularSummary, BoneAngularPeakEvent,
+    BoneAngularSummary,
+};
 mod contact;
 pub use contact::{
     AnnotatedMotionSummary, AttachmentClearanceReport, AttachmentSamplePoint,

@@ -21,8 +21,11 @@
 //!   [`solve_two_bone_socket_pivot_ik`]),
 //!   yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
-//! - **Offline joint limits ([`angle_qa`]):** [`MotionAnalyzer::analyze_joint_angles`]
-//!   checks signed twist and swing on pose samples or final attachment rotations.
+//! - **Offline angular QA ([`angle_qa`], [`metrics`]):** [`MotionAnalyzer::analyze_joint_angles`]
+//!   checks signed twist and swing on pose samples or final attachment rotations, and
+//!   [`MotionAnalyzer::analyze_angular_motion`] reports peak angular speed (`rad/s`), vector
+//!   velocity change (`rad/s`), and midpoint-spaced acceleration (`rad/s²`) for body,
+//!   body-relative model bones, and world bones.
 //! - **Deterministic retargeting, joint constraints & contact fitting ([`retarget`]):**
 //!   Canonical basis-aligned skeleton/clip retargeting ([`retarget::adapter`]),
 //!   anatomical/mechanical joint limits & unilateral linear couplings ([`retarget::constraints`]),
@@ -67,8 +70,9 @@ pub use ik::{
     solve_two_bone_socket_pivot_ik, step_spring_bone,
 };
 pub use metrics::{
-    AnimPoseStore, AnnotatedMotionSummary, AttachmentClearanceReport, AttachmentSamplePoint,
-    AttachmentSampleSphere, ContactPhase, ContactSlipReport, EntityPoseState,
+    AngularMotionReport, AngularPeakEvent, AnimPoseStore, AnnotatedMotionSummary,
+    AttachmentClearanceReport, AttachmentSamplePoint, AttachmentSampleSphere, BodyAngularSummary,
+    BoneAngularPeakEvent, BoneAngularSummary, ContactPhase, ContactSlipReport, EntityPoseState,
     FootContactAnnotation, FootSide, FrameFootContacts, MAX_POSE_COORD, MAX_POSE_ENTITIES,
     MAX_POSE_SCALE, MIN_POSE_SCALE, MotionAnalyzer, MotionFrame, MotionSummary, SdfClearanceReport,
     SlipSource, SupportKind, SupportPlane, WorstClearanceEvent, WorstContactEvent,
