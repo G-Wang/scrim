@@ -203,6 +203,7 @@ Scrim is developed incrementally in clean, verified pull requests:
 - [Mesh cache keys](docs/MESH_KEYS.md) — Measure CPU work for changing geometry and check the byte order used by the cache.
 - [`skills/scrim/SKILL.md`](skills/scrim/SKILL.md) — Self-contained coding-agent skill and API quick reference.
 - [`skills/scrim-lean-perf/SKILL.md`](skills/scrim-lean-perf/SKILL.md) — From a slow game to a Lean proof, a tested implementation and an end-to-end comparison.
+- [`skills/scrim-photoskin/SKILL.md`](skills/scrim-photoskin/SKILL.md) — Optional model-agnostic image-guided surface authoring, PBR baking / `SurfaceFieldConfig` multi-state look-dev, and blind visual judging workflow.
 - [`skills/scrim-steward/SKILL.md`](skills/scrim-steward/SKILL.md) — Engine stewardship mantra, triage rubric, and adversarial PR review playbook for engine maintainers.
 - [`AGENTS.md`](AGENTS.md) — Repository engineering contract, stewardship mantra, and verification workflow.
 - [Angular contact solver](docs/CONTACT_PLAN.md) — Which quantities can be reused across sweeps, with a proof and a stack convergence experiment.
