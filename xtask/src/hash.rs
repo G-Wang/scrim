@@ -673,6 +673,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::render_ir_transmission_absorption_hash".to_string(),
         case_m8_render_ir_transmission_absorption_hash(),
     );
+    cases.insert(
+        "m8::anim_joint_angle_measurements_hash".to_string(),
+        case_m8_anim_joint_angle_measurements_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -12007,6 +12011,259 @@ fn case_m8_render_ir_transmission_absorption_hash() -> u64 {
     h.finish()
 }
 
+/// Cross-architecture determinism golden for read-only `MotionAnalyzer::measure_joint_angles`
+/// (#295): covers `BoneParent` & `FlexionPlane` (`flip_normal` false/true), `neutral_offset`,
+/// `EffectorOverride`, bit-exact parity with `analyze_joint_angles`, in-range pose-conditioned
+/// coupled bounds, all 3 `AmbiguousReason` variants, quaternion double-cover invariance,
+/// exact `+180°` / near-half-turn seams, empty inputs, and `E-ANIM` validation parity.
+fn case_m8_anim_joint_angle_measurements_hash() -> u64 {
+    use scrim_anim::{
+        AmbiguousReason, EffectorOverride, JointAngleLimit, JointAngleMeasurementReport,
+        JointFrame, JointReference, MotionAnalyzer, MotionFrame, Trs,
+    };
+    use scrim_math::glam::Quat;
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8-anim-joint-angle-measurements-v1");
+
+    let base_frame = || {
+        let mut model_bones = vec![Trs::IDENTITY; 3];
+        model_bones[0].translation = Vec3::Y * 0.3;
+        model_bones[2].translation = Vec3::Z * 0.26;
+        MotionFrame {
+            dt: 1.0 / 60.0,
+            body_pos: Vec3::ZERO,
+            body_rot: Quat::IDENTITY,
+            model_bones,
+            local_bones: None,
+        }
+    };
+    let l_parent = JointAngleLimit {
+        reference: JointReference::BoneParent {
+            parent: 1,
+            child: 2,
+        },
+        frame: JointFrame {
+            long_axis: Vec3::Z,
+            flex_axis: Vec3::X,
+            lateral_axis: Vec3::Y,
+        },
+        neutral_offset: Quat::IDENTITY,
+        twist_deg: [-45.0, 45.0],
+        flex_deg: [-18.0, 32.0],
+        lateral_deg: [-20.0, 20.0],
+        twist_singularity_eps: 1e-5,
+    };
+    let l_offset = JointAngleLimit {
+        neutral_offset: quat_from_rotation_y(0.47),
+        ..l_parent
+    };
+    let l_plane = JointAngleLimit {
+        reference: JointReference::FlexionPlane {
+            proximal: 0,
+            mid: 1,
+            distal: 2,
+            child: 2,
+            min_bend_deg: 5.0,
+            flip_normal: false,
+        },
+        frame: JointFrame {
+            long_axis: Vec3::Z,
+            flex_axis: Vec3::Y,
+            lateral_axis: Vec3::NEG_X,
+        },
+        ..l_parent
+    };
+    let l_plane_flip = JointAngleLimit {
+        reference: JointReference::FlexionPlane {
+            proximal: 0,
+            mid: 1,
+            distal: 2,
+            child: 2,
+            min_bend_deg: 5.0,
+            flip_normal: true,
+        },
+        ..l_plane
+    };
+    let limits = [l_parent, l_offset, l_plane, l_plane_flip];
+
+    // 1. Multi-frame recording covering in-range, violating, collinear, degenerate, half-turn,
+    //    near-half-turn, and override samples.
+    let mut f0 = base_frame();
+    f0.model_bones[2].rotation = quat_mul(
+        quat_from_rotation_z(28.0_f32.to_radians()),
+        quat_from_rotation_x(90.0_f32.to_radians()),
+    );
+    let mut f1 = base_frame();
+    f1.model_bones[1].rotation = quat_from_rotation_x(0.29);
+    f1.model_bones[2].rotation = quat_mul(
+        quat_mul(f1.model_bones[1].rotation, l_offset.neutral_offset),
+        quat_mul(
+            quat_from_rotation_z(90.0_f32.to_radians()),
+            quat_from_rotation_x(40.0_f32.to_radians()),
+        ),
+    );
+    let mut f2 = base_frame();
+    f2.model_bones[0].translation = Vec3::NEG_Z; // CollinearFlexionPlane
+    f2.model_bones[2].rotation = Quat::from_xyzw(0.0, 0.0, -1.0, 1e-8); // near -180°
+    let mut f3 = base_frame();
+    f3.model_bones[1].translation = f3.model_bones[2].translation; // DegenerateLink
+    f3.model_bones[2].rotation = Quat::from_xyzw(1.0, 0.0, 0.0, 0.0); // TwistSingularity on l_parent
+    let mut f4 = base_frame();
+    f4.model_bones[2].rotation = Quat::from_xyzw(0.0, 0.0, -1.0, -0.0); // exact +180° half turn
+
+    let frames = [f0, f1, f2, f3, f4];
+    let ov = EffectorOverride {
+        limit_index: 0,
+        rotation_model: quat_mul(
+            quat_from_rotation_z(-22.0_f32.to_radians()),
+            quat_from_rotation_y(14.0_f32.to_radians()),
+        ),
+    };
+    let overrides: [&[EffectorOverride]; 5] = [&[ov], &[], &[], &[], &[]];
+
+    let analyzed = MotionAnalyzer::analyze_joint_angles(&frames, &limits, &overrides).unwrap();
+    let measured = MotionAnalyzer::measure_joint_angles(&frames, &limits, &overrides).unwrap();
+    assert_eq!(measured.total_frames, analyzed.total_frames);
+    assert_eq!(measured.skipped_frames, analyzed.skipped_frames);
+    assert_eq!(measured.valid_samples, analyzed.valid_samples);
+    assert_eq!(measured.ambiguous_samples, analyzed.ambiguous_samples);
+    assert_eq!(measured.ambiguous, analyzed.ambiguous);
+    assert_eq!(measured.samples.len(), measured.valid_samples);
+    assert_eq!(
+        measured.valid_samples + measured.ambiguous_samples,
+        frames.len() * limits.len()
+    );
+    for v in &analyzed.violations {
+        let s = measured
+            .samples
+            .iter()
+            .find(|s| s.frame_index == v.frame_index && s.limit_index == v.limit_index)
+            .unwrap();
+        assert_eq!(s.axis_deg(v.axis).to_bits(), v.measured_deg.to_bits());
+    }
+
+    // Double-cover `-q` invariance on poses & overrides.
+    let mut frames_neg = frames.clone();
+    frames_neg[1].model_bones[1].rotation = -frames_neg[1].model_bones[1].rotation;
+    frames_neg[1].model_bones[2].rotation = -frames_neg[1].model_bones[2].rotation;
+    let ov_neg = EffectorOverride {
+        rotation_model: -ov.rotation_model,
+        ..ov
+    };
+    let measured_neg = MotionAnalyzer::measure_joint_angles(
+        &frames_neg,
+        &limits,
+        &[&[ov_neg], &[], &[], &[], &[]],
+    )
+    .unwrap();
+    assert_eq!(measured, measured_neg);
+    for (a, b) in measured.samples.iter().zip(&measured_neg.samples) {
+        assert_eq!(a.twist_deg.to_bits(), b.twist_deg.to_bits());
+        assert_eq!(a.flex_deg.to_bits(), b.flex_deg.to_bits());
+        assert_eq!(a.lateral_deg.to_bits(), b.lateral_deg.to_bits());
+    }
+
+    h.write_u64(measured.total_frames as u64);
+    h.write_u64(measured.skipped_frames as u64);
+    h.write_u64(measured.valid_samples as u64);
+    h.write_u64(measured.ambiguous_samples as u64);
+    for s in &measured.samples {
+        h.write_u64(s.frame_index as u64);
+        h.write_u64(s.limit_index as u64);
+        h.write_u64(s.joint as u64);
+        h.write_u32(s.twist_deg.to_bits());
+        h.write_u32(s.flex_deg.to_bits());
+        h.write_u32(s.lateral_deg.to_bits());
+    }
+    for a in &measured.ambiguous {
+        h.write_u64(a.frame_index as u64);
+        h.write_u64(a.limit_index as u64);
+        h.write_u64(a.joint as u64);
+        h.write_u8(match a.reason {
+            AmbiguousReason::DegenerateLink => 1,
+            AmbiguousReason::CollinearFlexionPlane => 2,
+            AmbiguousReason::TwistSingularity => 3,
+        });
+    }
+
+    // 2. Pose-conditioned coupled-bound observability on in-range box poses + mixed measurable /
+    //    skipped frames (`0 < skipped_frames < total_frames`) + empty inputs + validation parity.
+    let knee_box = JointAngleLimit {
+        twist_deg: [-35.0, 35.0],
+        flex_deg: [0.0, 135.0],
+        lateral_deg: [-10.0, 10.0],
+        ..l_parent
+    };
+    let mut f_locked_knee = base_frame();
+    f_locked_knee.model_bones[2].rotation = quat_mul(
+        quat_from_rotation_z(28.0_f32.to_radians()),
+        quat_from_rotation_x(5.0_f32.to_radians()),
+    );
+    assert!(
+        MotionAnalyzer::analyze_joint_angles(&frames[..1], &[knee_box], &[])
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    assert!(
+        MotionAnalyzer::analyze_joint_angles(
+            std::slice::from_ref(&f_locked_knee),
+            &[knee_box],
+            &[]
+        )
+        .unwrap()
+        .violations
+        .is_empty()
+    );
+    let max_tibial_twist =
+        |flex_deg: f32| 5.0 + 30.0 * scrim_math::dmath::clamp(flex_deg / 90.0, 0.0, 1.0);
+    let s_flexed = MotionAnalyzer::measure_joint_angles(&frames[..1], &[knee_box], &[])
+        .unwrap()
+        .samples[0];
+    let s_locked = MotionAnalyzer::measure_joint_angles(
+        std::slice::from_ref(&f_locked_knee),
+        &[knee_box],
+        &[],
+    )
+    .unwrap()
+    .samples[0];
+    assert!(s_flexed.twist_deg.abs() <= max_tibial_twist(s_flexed.flex_deg));
+    assert!(s_locked.twist_deg.abs() > max_tibial_twist(s_locked.flex_deg));
+
+    let mixed_frames = [base_frame(), frames[3].clone(), base_frame()];
+    let mixed_a = MotionAnalyzer::analyze_joint_angles(&mixed_frames, &[l_parent], &[]).unwrap();
+    let mixed_m = MotionAnalyzer::measure_joint_angles(&mixed_frames, &[l_parent], &[]).unwrap();
+    assert_eq!(
+        (
+            mixed_m.total_frames,
+            mixed_m.skipped_frames,
+            mixed_m.valid_samples,
+            mixed_m.ambiguous_samples,
+        ),
+        (3, 1, 2, 1)
+    );
+    assert_eq!(mixed_m.skipped_frames, mixed_a.skipped_frames);
+    assert_eq!(mixed_m.ambiguous, mixed_a.ambiguous);
+
+    assert_eq!(
+        MotionAnalyzer::measure_joint_angles(&[], &limits, &[]).unwrap(),
+        JointAngleMeasurementReport::default()
+    );
+    let empty_limits = MotionAnalyzer::measure_joint_angles(&frames[..2], &[], &[]).unwrap();
+    assert_eq!(empty_limits.skipped_frames, 2);
+    let mut bad_l = l_parent;
+    bad_l.twist_deg = [10.0, -10.0];
+    let err_a = MotionAnalyzer::analyze_joint_angles(&frames[..1], &[bad_l], &[]).unwrap_err();
+    let err = MotionAnalyzer::measure_joint_angles(&frames[..1], &[bad_l], &[]).unwrap_err();
+    assert_eq!(err.code, "E-ANIM");
+    assert_eq!(err.code, err_a.code);
+    assert_eq!(err.message, err_a.message);
+    h.write_str(err.code);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -12438,7 +12695,11 @@ mod tests {
                 .get("m8::render_ir_transmission_absorption_hash"),
             Some(&0x98a3_5225_7bc8_ef18)
         );
-        assert_eq!(report.aggregate_hash, 0x64a0_d4a1_3e1c_c812);
+        assert_eq!(
+            report.cases.get("m8::anim_joint_angle_measurements_hash"),
+            Some(&0xee53_7240_1aa2_2a69)
+        );
+        assert_eq!(report.aggregate_hash, 0x693d_8d05_b21c_48e3);
     }
 
     #[test]

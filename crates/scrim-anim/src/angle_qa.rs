@@ -118,6 +118,53 @@ pub struct JointAngleReport {
     pub ambiguous: Vec<AmbiguousAngle>,
 }
 
+/// One unclamped signed twist/swing measurement for a measurable `(frame, limit)` pair,
+/// expressed in degrees using the exact twist-then-swing decomposition of
+/// [`MotionAnalyzer::analyze_joint_angles`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointAngleSample {
+    pub frame_index: usize,
+    pub limit_index: usize,
+    pub joint: usize,
+    /// Signed twist about `frame.long_axis` in `(-180.0, 180.0]` degrees (canonical `+0.0`).
+    pub twist_deg: f32,
+    /// Signed exponential-map swing about `frame.flex_axis` in `[-180.0, 180.0]` degrees (canonical `+0.0`).
+    pub flex_deg: f32,
+    /// Signed exponential-map swing about `frame.lateral_axis` in `[-180.0, 180.0]` degrees (canonical `+0.0`).
+    pub lateral_deg: f32,
+}
+
+impl JointAngleSample {
+    /// Returns the measured angle in degrees for the requested [`AngleAxis`].
+    #[must_use]
+    pub const fn axis_deg(&self, axis: AngleAxis) -> f32 {
+        match axis {
+            AngleAxis::Twist => self.twist_deg,
+            AngleAxis::Flex => self.flex_deg,
+            AngleAxis::Lateral => self.lateral_deg,
+        }
+    }
+}
+
+/// Read-only unclamped joint-angle measurements across `(frame, limit)` pairs.
+///
+/// Unlike [`JointAngleReport`], every measurable `(frame, limit)` sample is retained
+/// whether or not it exceeds the authored bounds on [`JointAngleLimit`], letting callers
+/// evaluate pose-conditioned coupled bounds on top of `scrim-anim` without duplicating
+/// twist/swing decomposition.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JointAngleMeasurementReport {
+    pub total_frames: usize,
+    /// Frames without a single measurable limit, including empty limit lists.
+    pub skipped_frames: usize,
+    pub valid_samples: usize,
+    pub ambiguous_samples: usize,
+    /// Ordered by frame index, then limit input order.
+    pub samples: Vec<JointAngleSample>,
+    /// Ordered by frame index, then limit input order.
+    pub ambiguous: Vec<AmbiguousAngle>,
+}
+
 fn unit(q: Quat) -> Quat {
     // Pick the same representative even for an exact half turn.
     let q = normalize4(q);
@@ -327,6 +374,103 @@ fn validate_frame(frame: &MotionFrame, count: usize) -> Result<(), Error> {
     Ok(())
 }
 
+struct JointAnglePassSummary {
+    total_frames: usize,
+    skipped_frames: usize,
+    valid_samples: usize,
+    ambiguous: Vec<AmbiguousAngle>,
+}
+
+fn run_joint_angle_pass(
+    frames: &[MotionFrame],
+    limits: &[JointAngleLimit],
+    overrides: &[&[EffectorOverride]],
+    mut on_sample: impl FnMut(&JointAngleLimit, JointAngleSample),
+) -> Result<JointAnglePassSummary, Error> {
+    if !overrides.is_empty() && overrides.len() != frames.len() {
+        return Err(anim_err(
+            "expected one override slice per frame or an empty list",
+        ));
+    }
+    let count = frames
+        .first()
+        .map_or(MAX_SKELETON_BONES, |f| f.model_bones.len());
+    if count == 0 || count > MAX_SKELETON_BONES {
+        return Err(anim_err(format!(
+            "frame 0: model_bones length {count} must be in 1..={MAX_SKELETON_BONES}"
+        )));
+    }
+    for (i, limit) in limits.iter().enumerate() {
+        limit
+            .validate(count)
+            .map_err(|e| anim_err(format!("joint limit {i}: {}", e.message)))?;
+    }
+    let mut slots = vec![None; limits.len()];
+    for (i, f) in frames.iter().enumerate() {
+        validate_frame(f, count).map_err(|e| anim_err(format!("frame {i}: {}", e.message)))?;
+        for o in overrides.get(i).copied().unwrap_or_default() {
+            let label = || format!("frame {i} override for limit {}", o.limit_index);
+            let slot = slots
+                .get_mut(o.limit_index)
+                .ok_or_else(|| anim_err(format!("{} out of range", label())))?;
+            if slot.replace(i) == Some(i) {
+                return Err(anim_err(format!("duplicate {}", label())));
+            }
+            if !is_normalized4(o.rotation_model) {
+                return Err(anim_err(format!("{} needs a unit quaternion", label())));
+            }
+        }
+    }
+    let mut skipped_frames = 0usize;
+    let mut valid_samples = 0usize;
+    let mut ambiguous = Vec::new();
+    let mut rotations = vec![None; limits.len()];
+    for (frame_index, f) in frames.iter().enumerate() {
+        rotations.fill(None);
+        for o in overrides.get(frame_index).copied().unwrap_or_default() {
+            rotations[o.limit_index] = Some(o.rotation_model);
+        }
+        let old = valid_samples;
+        for (limit_index, limit) in limits.iter().enumerate() {
+            let joint = limit.reference.child();
+            let child = rotations[limit_index].unwrap_or(f.model_bones[joint].rotation);
+            let [twist_deg, flex_deg, lateral_deg] = match limit.measure(&f.model_bones, child) {
+                Ok(a) => a,
+                Err(reason) => {
+                    ambiguous.push(AmbiguousAngle {
+                        frame_index,
+                        limit_index,
+                        joint,
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            valid_samples += 1;
+            on_sample(
+                limit,
+                JointAngleSample {
+                    frame_index,
+                    limit_index,
+                    joint,
+                    twist_deg,
+                    flex_deg,
+                    lateral_deg,
+                },
+            );
+        }
+        if valid_samples == old {
+            skipped_frames += 1;
+        }
+    }
+    Ok(JointAnglePassSummary {
+        total_frames: frames.len(),
+        skipped_frames,
+        valid_samples,
+        ambiguous,
+    })
+}
+
 impl MotionAnalyzer {
     /// Report joint angles outside authored budgets, without mutating a pose.
     ///
@@ -340,93 +484,65 @@ impl MotionAnalyzer {
         limits: &[JointAngleLimit],
         overrides: &[&[EffectorOverride]],
     ) -> Result<JointAngleReport, Error> {
-        if !overrides.is_empty() && overrides.len() != frames.len() {
-            return Err(anim_err(
-                "expected one override slice per frame or an empty list",
-            ));
-        }
-        let count = frames
-            .first()
-            .map_or(MAX_SKELETON_BONES, |f| f.model_bones.len());
-        if count == 0 || count > MAX_SKELETON_BONES {
-            return Err(anim_err(format!(
-                "frame 0: model_bones length {count} must be in 1..={MAX_SKELETON_BONES}"
-            )));
-        }
-        for (i, limit) in limits.iter().enumerate() {
-            limit
-                .validate(count)
-                .map_err(|e| anim_err(format!("joint limit {i}: {}", e.message)))?;
-        }
-        let mut slots = vec![None; limits.len()];
-        for (i, f) in frames.iter().enumerate() {
-            validate_frame(f, count).map_err(|e| anim_err(format!("frame {i}: {}", e.message)))?;
-            for o in overrides.get(i).copied().unwrap_or_default() {
-                let label = || format!("frame {i} override for limit {}", o.limit_index);
-                let slot = slots
-                    .get_mut(o.limit_index)
-                    .ok_or_else(|| anim_err(format!("{} out of range", label())))?;
-                if slot.replace(i) == Some(i) {
-                    return Err(anim_err(format!("duplicate {}", label())));
-                }
-                if !is_normalized4(o.rotation_model) {
-                    return Err(anim_err(format!("{} needs a unit quaternion", label())));
+        let mut violations = Vec::new();
+        let summary = run_joint_angle_pass(frames, limits, overrides, |limit, sample| {
+            let axes = [
+                (AngleAxis::Twist, limit.twist_deg, sample.twist_deg),
+                (AngleAxis::Flex, limit.flex_deg, sample.flex_deg),
+                (AngleAxis::Lateral, limit.lateral_deg, sample.lateral_deg),
+            ];
+            for (axis, [lo, hi], measured_deg) in axes {
+                let excess = (measured_deg - dmath::clamp(measured_deg, lo, hi)).abs();
+                if excess > 0.0001 {
+                    violations.push(AngleViolation {
+                        frame_index: sample.frame_index,
+                        limit_index: sample.limit_index,
+                        joint: sample.joint,
+                        axis,
+                        measured_deg,
+                        min_deg: canon_f32(lo),
+                        max_deg: canon_f32(hi),
+                        overshoot_deg: excess,
+                    });
                 }
             }
-        }
-        let mut report = JointAngleReport {
-            total_frames: frames.len(),
-            ..Default::default()
-        };
-        let mut rotations = vec![None; limits.len()];
-        for (frame_index, f) in frames.iter().enumerate() {
-            rotations.fill(None);
-            for o in overrides.get(frame_index).copied().unwrap_or_default() {
-                rotations[o.limit_index] = Some(o.rotation_model);
-            }
-            let old = report.valid_samples;
-            for (limit_index, limit) in limits.iter().enumerate() {
-                let joint = limit.reference.child();
-                let child = rotations[limit_index].unwrap_or(f.model_bones[joint].rotation);
-                let angles = match limit.measure(&f.model_bones, child) {
-                    Ok(a) => a,
-                    Err(reason) => {
-                        report.ambiguous.push(AmbiguousAngle {
-                            frame_index,
-                            limit_index,
-                            joint,
-                            reason,
-                        });
-                        continue;
-                    }
-                };
-                report.valid_samples += 1;
-                let axes = [
-                    (AngleAxis::Twist, limit.twist_deg),
-                    (AngleAxis::Flex, limit.flex_deg),
-                    (AngleAxis::Lateral, limit.lateral_deg),
-                ];
-                for ((axis, [lo, hi]), measured_deg) in axes.into_iter().zip(angles) {
-                    let excess = (measured_deg - dmath::clamp(measured_deg, lo, hi)).abs();
-                    if excess > 0.0001 {
-                        report.violations.push(AngleViolation {
-                            frame_index,
-                            limit_index,
-                            joint,
-                            axis,
-                            measured_deg,
-                            min_deg: canon_f32(lo),
-                            max_deg: canon_f32(hi),
-                            overshoot_deg: excess,
-                        });
-                    }
-                }
-            }
-            if report.valid_samples == old {
-                report.skipped_frames += 1;
-            }
-        }
-        report.ambiguous_samples = report.ambiguous.len();
-        Ok(report)
+        })?;
+        let ambiguous_samples = summary.ambiguous.len();
+        Ok(JointAngleReport {
+            total_frames: summary.total_frames,
+            skipped_frames: summary.skipped_frames,
+            valid_samples: summary.valid_samples,
+            ambiguous_samples,
+            violations,
+            ambiguous: summary.ambiguous,
+        })
+    }
+
+    /// Measure unclamped signed twist and swing angles for every measurable `(frame, limit)` pair,
+    /// without mutating a pose.
+    ///
+    /// Shares identical upfront `E-ANIM` validation, `EffectorOverride` semantics, twist-then-swing
+    /// decomposition, and ambiguity classification with [`Self::analyze_joint_angles`]. Authored
+    /// `[min, max]` ranges on each [`JointAngleLimit`] are still validated to lie in
+    /// `-180 <= min <= max <= 180` (pass `[-180.0, 180.0]` when using a limit solely as a
+    /// measurement frame), but do not filter or clamp the emitted [`JointAngleSample`]s.
+    pub fn measure_joint_angles(
+        frames: &[MotionFrame],
+        limits: &[JointAngleLimit],
+        overrides: &[&[EffectorOverride]],
+    ) -> Result<JointAngleMeasurementReport, Error> {
+        let mut samples = Vec::new();
+        let summary = run_joint_angle_pass(frames, limits, overrides, |_limit, sample| {
+            samples.push(sample);
+        })?;
+        let ambiguous_samples = summary.ambiguous.len();
+        Ok(JointAngleMeasurementReport {
+            total_frames: summary.total_frames,
+            skipped_frames: summary.skipped_frames,
+            valid_samples: summary.valid_samples,
+            ambiguous_samples,
+            samples,
+            ambiguous: summary.ambiguous,
+        })
     }
 }

@@ -22,7 +22,9 @@
 //!   yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
 //! - **Offline angular QA ([`angle_qa`], [`metrics`]):** [`MotionAnalyzer::analyze_joint_angles`]
-//!   checks signed twist and swing on pose samples or final attachment rotations, and
+//!   checks signed twist and swing against static bounds, [`MotionAnalyzer::measure_joint_angles`]
+//!   exposes every measurable unclamped `(twist_deg, flex_deg, lateral_deg)` sample for
+//!   pose-conditioned coupled bounds without mutating poses, and
 //!   [`MotionAnalyzer::analyze_angular_motion`] reports peak angular speed (`rad/s`), vector
 //!   velocity change (`rad/s`), and midpoint-spaced acceleration (`rad/s²`) for body,
 //!   body-relative model bones, and world bones.
@@ -56,7 +58,7 @@ pub mod types;
 
 pub use angle_qa::{
     AmbiguousAngle, AmbiguousReason, AngleAxis, AngleViolation, EffectorOverride, JointAngleLimit,
-    JointAngleReport, JointFrame, JointReference,
+    JointAngleMeasurementReport, JointAngleReport, JointAngleSample, JointFrame, JointReference,
 };
 pub use clip::{
     AnimClip, AnimLibrary, AnimMarker, BoneTrack, CursorStep, Keyframe, MAX_ANIM_MARKERS_PER_STEP,
