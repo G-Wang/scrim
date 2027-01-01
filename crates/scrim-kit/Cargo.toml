@@ -1,6 +1,6 @@
 [package]
 name = "scrim-kit"
-description = "Opt-in Tier-3 companion toolkit for Scrim: deformed-vertex SDF QA, pose-to-physics handoff, rig landmark checks, and validated WGSL SurfaceShader presets"
+description = "Opt-in Tier-3 companion toolkit for Scrim: deformed-vertex SDF QA, pose-to-physics handoff, rig landmark checks, validated WGSL SurfaceShader presets, and offline WGSL SurfaceShader authoring/compaction"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,8 @@ qa = ["dep:scrim-render-ir"]
 physics-handoff = ["dep:scrim-anim", "dep:scrim-physics"]
 rig-helpers = ["dep:scrim-anim"]
 surface-presets = ["dep:scrim-render-ir"]
-full = ["qa", "physics-handoff", "rig-helpers", "surface-presets"]
+surface-authoring = ["dep:scrim-render-ir"]
+full = ["qa", "physics-handoff", "rig-helpers", "surface-presets", "surface-authoring"]
 
 # Pure CPU-only companion crate: zero GPU, windowing, or audio-device runtime deps; wasm32-clean.
 [dependencies]
@@ -38,3 +39,7 @@ required-features = ["qa", "physics-handoff", "rig-helpers"]
 [[test]]
 name = "surface_presets_gpu"
 required-features = ["surface-presets"]
+
+[[test]]
+name = "surface_authoring_gpu"
+required-features = ["surface-authoring"]

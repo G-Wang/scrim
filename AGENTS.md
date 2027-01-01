@@ -35,7 +35,7 @@ This runs, in order:
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 4. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`
 5. `cargo test --workspace --locked`
-6. Isolated feature-subset checks (`scrim-gltf` `--no-default-features --features render` clippy/test without `anim` or `jpeg`; `scrim-kit` `--no-default-features` clippy & `-D warnings` doc, `--no-default-features --features <feat>` clippy for each of `qa`/`physics-handoff`/`rig-helpers`/`surface-presets`, and `--no-default-features --features surface-presets` test)
+6. Isolated feature-subset checks (`scrim-gltf` `--no-default-features --features render` clippy/test without `anim` or `jpeg`; `scrim-kit` `--no-default-features` clippy & `-D warnings` doc, `--no-default-features --features <feat>` clippy for each of `qa`/`physics-handoff`/`rig-helpers`/`surface-presets`/`surface-authoring`, and `--no-default-features --features surface-presets` & `--features surface-authoring` tests)
 7. Determinism hash double-run self-consistency check (`hash::run_suite` × 2)
 
 ## Engine Stewardship Mantra (Triage & Scope Discipline)

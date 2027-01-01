@@ -20,7 +20,11 @@
 //!   pre-validated pure-WGSL `SurfaceShaderData` presets (`wet_stone`,
 //!   `turbulent_water`, `brushed_metal`, `forge_glow`) with explicit typed
 //!   parameter structs, physical units, and machine-readable slot layouts.
-//! - `full`: enables all four companion modules together.
+//! - `surface-authoring` (depends on `scrim-render-ir`): `surface_authoring` —
+//!   offline token-aware WGSL compactor, per-fragment single-hook byte-budget
+//!   reporter, and exact `(line, col)` `SurfaceSourceMap` feeding the unmodified
+//!   `SurfaceShaderData::new` 16 KiB validation path (`#312`).
+//! - `full`: enables all five companion modules together.
 
 #![forbid(unsafe_code)]
 
@@ -30,5 +34,7 @@ pub mod handoff;
 pub mod rig;
 #[cfg(feature = "qa")]
 pub mod sdf_qa;
+#[cfg(feature = "surface-authoring")]
+pub mod surface_authoring;
 #[cfg(feature = "surface-presets")]
 pub mod surface_presets;
