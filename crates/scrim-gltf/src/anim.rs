@@ -13,12 +13,19 @@ use scrim_math::bits::canonical_f32;
 use scrim_math::dmath::{max_f64, min_f64};
 use scrim_math::glam::{Quat, Vec3};
 
-use crate::accessor::{read_scalars_f32, read_vec3_f32, read_vec4_f32};
+use crate::accessor::{
+    read_scalars_f32, read_vec3_f32, read_vec4_f32, validate_scalar_f32_layout,
+    validate_vec3_f32_layout, validate_vec4_f32_layout,
+};
 use crate::node_dag::disambiguate_name;
 use crate::schema::GltfRoot;
-use crate::{GltfImportConfig, GltfNodeInfo, MAX_KEYFRAMES, asset_err};
+use crate::{
+    GltfImportConfig, GltfNodeInfo, MAX_KEYFRAMES, MAX_TOTAL_ANIM_KEYFRAMES, asset_err,
+    push_warning,
+};
 
 const MAX_CLIP_DURATION: f32 = 10_000.0;
+const _: () = assert!(MAX_KEYFRAMES <= MAX_TRACK_KEYS);
 
 #[inline]
 fn c0(x: f32) -> f32 {
@@ -95,10 +102,11 @@ fn validate_times(times: &[f32], anim_idx: usize, ch_idx: usize) -> Result<(), E
     Ok(())
 }
 
-/// Converts a `LINEAR` or `STEP` `Vec3` channel into `scrim-anim` keyframes.
+/// Converts a `LINEAR`, `STEP`, or `CUBICSPLINE` `Vec3` channel into `scrim-anim` keyframes.
 ///
 /// For `STEP`, emits exact hold pairs `(t_i, v_i)` and `(t_{i+1} - step_eps, v_i)`
 /// so `AnimClip`'s linear sampler (`dt <= 1e-7 => k1.value`) preserves exact step holds.
+#[allow(clippy::too_many_arguments)]
 fn convert_vec3_channel(
     times: &[f32],
     raw: &[[f32; 3]],
@@ -106,8 +114,14 @@ fn convert_vec3_channel(
     resample_hz: f32,
     lo: f32,
     hi: f32,
+    remaining_total_keys: usize,
     label: &str,
 ) -> Result<Vec<Keyframe<Vec3>>, Error> {
+    let total_err = || {
+        asset_err(format!(
+            "{label}: total animation keyframe count exceeds MAX_TOTAL_ANIM_KEYFRAMES={MAX_TOTAL_ANIM_KEYFRAMES}"
+        ))
+    };
     match interp {
         "LINEAR" => {
             if raw.len() != times.len() {
@@ -116,6 +130,9 @@ fn convert_vec3_channel(
                     raw.len(),
                     times.len()
                 )));
+            }
+            if times.len() > remaining_total_keys {
+                return Err(total_err());
             }
             let mut keys = Vec::with_capacity(times.len());
             for (&t, &v) in times.iter().zip(raw.iter()) {
@@ -131,8 +148,23 @@ fn convert_vec3_channel(
                     times.len()
                 )));
             }
-            let mut keys = Vec::with_capacity(times.len() * 2);
+            let mut keys = Vec::with_capacity(
+                times
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_sub(1)
+                    .min(MAX_TRACK_KEYS)
+                    .min(remaining_total_keys),
+            );
             for i in 0..times.len() {
+                if keys.len() >= MAX_TRACK_KEYS {
+                    return Err(asset_err(format!(
+                        "{label}: expanded STEP keyframe count exceeds MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
+                    )));
+                }
+                if keys.len() >= remaining_total_keys {
+                    return Err(total_err());
+                }
                 let t0 = c0(times[i]);
                 let v0 = canon_vec3_checked(raw[i], label, lo, hi)?;
                 keys.push(Keyframe::new(t0, v0));
@@ -145,16 +177,18 @@ fn convert_vec3_channel(
                             t_hold = c0(times[i + 1].next_down());
                         }
                         if t_hold > t0 && t_hold < times[i + 1] {
+                            if keys.len() >= MAX_TRACK_KEYS {
+                                return Err(asset_err(format!(
+                                    "{label}: expanded STEP keyframe count exceeds MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
+                                )));
+                            }
+                            if keys.len() >= remaining_total_keys {
+                                return Err(total_err());
+                            }
                             keys.push(Keyframe::new(t_hold, v0));
                         }
                     }
                 }
-            }
-            if keys.len() > MAX_TRACK_KEYS {
-                return Err(asset_err(format!(
-                    "{label}: expanded STEP keyframe count {} exceeds MAX_TRACK_KEYS={MAX_TRACK_KEYS}",
-                    keys.len()
-                )));
             }
             Ok(keys)
         }
@@ -169,6 +203,9 @@ fn convert_vec3_channel(
             let mut keys = Vec::new();
             let hz = resample_hz as f64;
             if times.len() == 1 {
+                if remaining_total_keys == 0 {
+                    return Err(total_err());
+                }
                 let v = canon_vec3_checked(raw[1], label, lo, hi)?;
                 keys.push(Keyframe::new(c0(times[0]), v));
                 return Ok(keys);
@@ -183,6 +220,9 @@ fn convert_vec3_channel(
                 let vk1 = raw[(i + 1) * 3 + 1];
 
                 if i == 0 {
+                    if remaining_total_keys == 0 {
+                        return Err(total_err());
+                    }
                     keys.push(Keyframe::new(
                         c0(times[0]),
                         canon_vec3_checked(vk, label, lo, hi)?,
@@ -194,6 +234,9 @@ fn convert_vec3_channel(
                         return Err(asset_err(format!(
                             "{label}: resampled CUBICSPLINE keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
                         )));
+                    }
+                    if keys.len().saturating_add(steps) > remaining_total_keys {
+                        return Err(total_err());
                     }
                     for st in 1..=steps {
                         let s = (st as f64) / (steps as f64);
@@ -235,6 +278,9 @@ fn convert_vec3_channel(
                             "{label}: resampled CUBICSPLINE keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
                         )));
                     }
+                    if keys.len() + 1 > remaining_total_keys {
+                        return Err(total_err());
+                    }
                     keys.push(Keyframe::new(
                         c0(times[i + 1]),
                         canon_vec3_checked(vk1, label, lo, hi)?,
@@ -254,8 +300,14 @@ fn convert_quat_channel(
     raw: &[[f32; 4]],
     interp: &str,
     resample_hz: f32,
+    remaining_total_keys: usize,
     label: &str,
 ) -> Result<Vec<Keyframe<Quat>>, Error> {
+    let total_err = || {
+        asset_err(format!(
+            "{label}: total animation keyframe count exceeds MAX_TOTAL_ANIM_KEYFRAMES={MAX_TOTAL_ANIM_KEYFRAMES}"
+        ))
+    };
     let mut keys = match interp {
         "LINEAR" => {
             if raw.len() != times.len() {
@@ -264,6 +316,9 @@ fn convert_quat_channel(
                     raw.len(),
                     times.len()
                 )));
+            }
+            if times.len() > remaining_total_keys {
+                return Err(total_err());
             }
             let mut out = Vec::with_capacity(times.len());
             for (&t, &q) in times.iter().zip(raw.iter()) {
@@ -283,8 +338,23 @@ fn convert_quat_channel(
                     times.len()
                 )));
             }
-            let mut out = Vec::with_capacity(times.len() * 2);
+            let mut out = Vec::with_capacity(
+                times
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_sub(1)
+                    .min(MAX_TRACK_KEYS)
+                    .min(remaining_total_keys),
+            );
             for i in 0..times.len() {
+                if out.len() >= MAX_TRACK_KEYS {
+                    return Err(asset_err(format!(
+                        "{label}: expanded STEP rotation keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
+                    )));
+                }
+                if out.len() >= remaining_total_keys {
+                    return Err(total_err());
+                }
                 let t0 = c0(times[i]);
                 let q0 = normalize_quat_f64_checked(
                     [
@@ -305,16 +375,18 @@ fn convert_quat_channel(
                             t_hold = c0(times[i + 1].next_down());
                         }
                         if t_hold > t0 && t_hold < times[i + 1] {
+                            if out.len() >= MAX_TRACK_KEYS {
+                                return Err(asset_err(format!(
+                                    "{label}: expanded STEP rotation keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
+                                )));
+                            }
+                            if out.len() >= remaining_total_keys {
+                                return Err(total_err());
+                            }
                             out.push(Keyframe::new(t_hold, q0));
                         }
                     }
                 }
-            }
-            if out.len() > MAX_TRACK_KEYS {
-                return Err(asset_err(format!(
-                    "{label}: expanded STEP rotation keyframes {} exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}",
-                    out.len()
-                )));
             }
             out
         }
@@ -332,6 +404,9 @@ fn convert_quat_channel(
             let mut out = Vec::new();
             let hz = resample_hz as f64;
             if times.len() == 1 {
+                if remaining_total_keys == 0 {
+                    return Err(total_err());
+                }
                 let q = raw[1];
                 let qn = normalize_quat_f64_checked(
                     [q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64],
@@ -350,6 +425,9 @@ fn convert_quat_channel(
                 let vk1 = raw[(i + 1) * 3 + 1];
 
                 if i == 0 {
+                    if remaining_total_keys == 0 {
+                        return Err(total_err());
+                    }
                     let q0 = normalize_quat_f64_checked(
                         [vk[0] as f64, vk[1] as f64, vk[2] as f64, vk[3] as f64],
                         label,
@@ -362,6 +440,9 @@ fn convert_quat_channel(
                         return Err(asset_err(format!(
                             "{label}: resampled CUBICSPLINE rotation keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
                         )));
+                    }
+                    if out.len().saturating_add(steps) > remaining_total_keys {
+                        return Err(total_err());
                     }
                     for st in 1..=steps {
                         let s = (st as f64) / (steps as f64);
@@ -409,6 +490,9 @@ fn convert_quat_channel(
                             "{label}: resampled CUBICSPLINE rotation keyframes exceed MAX_TRACK_KEYS={MAX_TRACK_KEYS}"
                         )));
                     }
+                    if out.len() + 1 > remaining_total_keys {
+                        return Err(total_err());
+                    }
                     let q1 = normalize_quat_f64_checked(
                         [vk1[0] as f64, vk1[1] as f64, vk1[2] as f64, vk1[3] as f64],
                         label,
@@ -434,8 +518,6 @@ fn convert_quat_channel(
     Ok(keys)
 }
 
-use crate::push_warning;
-
 /// Converts all glTF `animations[]` entries into validated `scrim_anim::AnimClip`s.
 pub(crate) fn build_animations(
     doc: &GltfRoot,
@@ -444,8 +526,112 @@ pub(crate) fn build_animations(
     config: &GltfImportConfig,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<AnimClip>, Error> {
+    const PATH_TRANSLATION: u8 = 1 << 0;
+    const PATH_ROTATION: u8 = 1 << 1;
+    const PATH_SCALE: u8 = 1 << 2;
+
+    // Pass 1 (O(total_channels), zero buffer reads): validate every animation's channel bounds,
+    // supported paths/interpolations, duplicate `(node, path)` targets, `MAX_CLIP_TRACKS`,
+    // `O(1)` sampler input/output accessor layouts & count ratios, and cumulative
+    // `MAX_TOTAL_ANIM_KEYFRAMES` across ALL animations BEFORE decoding any keyframe buffer.
+    let mut predecode_total_keyframes = 0usize;
+    for (ai, anim) in doc.animations.iter().enumerate() {
+        let mut seen_channels: BTreeMap<usize, u8> = BTreeMap::new();
+        for (ci, ch) in anim.channels.iter().enumerate() {
+            let Some(node_idx) = ch.target.node else {
+                continue;
+            };
+            if node_idx >= nodes.len() {
+                return Err(asset_err(format!(
+                    "glTF animation[{ai}] channel[{ci}] target.node {node_idx} out of bounds for {} nodes",
+                    nodes.len()
+                )));
+            }
+            let sampler = anim.samplers.get(ch.sampler).ok_or_else(|| {
+                asset_err(format!(
+                    "glTF animation[{ai}] channel[{ci}] sampler {} out of bounds for {} samplers",
+                    ch.sampler,
+                    anim.samplers.len()
+                ))
+            })?;
+            if ch.target.path == "weights" {
+                continue;
+            }
+            let path_bit: u8 = match ch.target.path.as_str() {
+                "translation" => PATH_TRANSLATION,
+                "rotation" => PATH_ROTATION,
+                "scale" => PATH_SCALE,
+                other => {
+                    return Err(asset_err(format!(
+                        "glTF animation[{ai}] channel[{ci}] unsupported target.path `{other}`"
+                    )));
+                }
+            };
+            let interp = sampler.interpolation.as_deref().unwrap_or("LINEAR");
+            if !matches!(interp, "LINEAR" | "STEP" | "CUBICSPLINE") {
+                return Err(asset_err(format!(
+                    "glTF animation[{ai}] channel[{ci}] ({}): unsupported glTF interpolation `{interp}`",
+                    ch.target.path
+                )));
+            }
+            if let Some(mask) = seen_channels.get_mut(&node_idx) {
+                if (*mask & path_bit) != 0 {
+                    return Err(asset_err(format!(
+                        "glTF animation[{ai}] has duplicate {} channel for node[{node_idx}]",
+                        ch.target.path
+                    )));
+                }
+                *mask |= path_bit;
+            } else {
+                if seen_channels.len() >= MAX_CLIP_TRACKS {
+                    return Err(asset_err(format!(
+                        "glTF animation[{ai}] track count exceeds MAX_CLIP_TRACKS={MAX_CLIP_TRACKS} at channel[{ci}] (node[{node_idx}])"
+                    )));
+                }
+                seen_channels.insert(node_idx, path_bit);
+            }
+
+            let in_count = validate_scalar_f32_layout(doc, buffers, sampler.input, MAX_KEYFRAMES)?;
+            let max_output = if interp == "CUBICSPLINE" {
+                MAX_KEYFRAMES * 3
+            } else {
+                MAX_KEYFRAMES
+            };
+            let out_count = match path_bit {
+                PATH_ROTATION => {
+                    validate_vec4_f32_layout(doc, buffers, sampler.output, max_output, false)?
+                }
+                _ => validate_vec3_f32_layout(doc, buffers, sampler.output, max_output, false)?,
+            };
+            let expected_out = if interp == "CUBICSPLINE" {
+                in_count.saturating_mul(3)
+            } else {
+                in_count
+            };
+            if out_count != expected_out {
+                let label = format!("glTF animation[{ai}] channel[{ci}] ({})", ch.target.path);
+                return Err(asset_err(if interp == "CUBICSPLINE" {
+                    format!(
+                        "{label}: CUBICSPLINE output count {out_count} != 3 * input count {in_count}"
+                    )
+                } else {
+                    format!("{label}: {interp} output count {out_count} != input count {in_count}")
+                }));
+            }
+            predecode_total_keyframes = predecode_total_keyframes.saturating_add(in_count);
+            if predecode_total_keyframes > MAX_TOTAL_ANIM_KEYFRAMES {
+                return Err(asset_err(format!(
+                    "glTF animation[{ai}] channel[{ci}] total animation keyframe count exceeds MAX_TOTAL_ANIM_KEYFRAMES={MAX_TOTAL_ANIM_KEYFRAMES}"
+                )));
+            }
+        }
+    }
+
+    // Pass 2: decode and convert validated channels while enforcing `MAX_TOTAL_ANIM_KEYFRAMES`
+    // across `STEP` hold-key expansion and `CUBICSPLINE` resampling.
     let mut used_clip_names = BTreeSet::new();
     let mut clips_out = Vec::with_capacity(doc.animations.len());
+    let mut total_decoded_keyframes = 0usize;
 
     for (ai, anim) in doc.animations.iter().enumerate() {
         let clip_name = disambiguate_name(anim.name.as_deref(), "clip", ai, &mut used_clip_names);
@@ -460,25 +646,24 @@ pub(crate) fn build_animations(
                 );
                 continue;
             };
-            let node = nodes.get(node_idx).ok_or_else(|| {
-                asset_err(format!(
-                    "glTF animation[{ai}] channel[{ci}] target.node {node_idx} out of bounds for {} nodes",
-                    nodes.len()
-                ))
-            })?;
-            let sampler = anim.samplers.get(ch.sampler).ok_or_else(|| {
-                asset_err(format!(
-                    "glTF animation[{ai}] channel[{ci}] sampler {} out of bounds for {} samplers",
-                    ch.sampler,
-                    anim.samplers.len()
-                ))
-            })?;
             if ch.target.path == "weights" {
                 push_warning(
                     warnings,
                     format!("animation[{ai}] channel[{ci}] targets morph `weights` (ignored)"),
                 );
                 continue;
+            }
+            let node = &nodes[node_idx];
+            let sampler = &anim.samplers[ch.sampler];
+            let remaining_total_keys =
+                MAX_TOTAL_ANIM_KEYFRAMES.saturating_sub(total_decoded_keyframes);
+            // `input.count` is a strict lower bound on emitted keyframes across LINEAR/STEP/CUBICSPLINE,
+            // so reject before reading channel buffers whenever remaining budget cannot fit it.
+            if doc.accessors[sampler.input].count > remaining_total_keys {
+                return Err(asset_err(format!(
+                    "glTF animation[{ai}] channel[{ci}] ({}): total animation keyframe count exceeds MAX_TOTAL_ANIM_KEYFRAMES={MAX_TOTAL_ANIM_KEYFRAMES}",
+                    ch.target.path
+                )));
             }
             let interp = sampler.interpolation.as_deref().unwrap_or("LINEAR");
             let times = read_scalars_f32(doc, buffers, sampler.input, MAX_KEYFRAMES)?;
@@ -506,16 +691,13 @@ pub(crate) fn build_animations(
                         config.cubic_resample_hz,
                         -MAX_ANIM_COORD,
                         MAX_ANIM_COORD,
+                        remaining_total_keys,
                         &label,
                     )?;
+                    total_decoded_keyframes = total_decoded_keyframes.saturating_add(keys.len());
                     let track = tracks_by_node
                         .entry(node_idx)
                         .or_insert_with(|| BoneTrack::new(node.name.clone()));
-                    if !track.translations.is_empty() {
-                        return Err(asset_err(format!(
-                            "glTF animation[{ai}] has duplicate translation channel for node[{node_idx}]"
-                        )));
-                    }
                     track.translations = keys;
                 }
                 "rotation" => {
@@ -525,16 +707,13 @@ pub(crate) fn build_animations(
                         &raw,
                         interp,
                         config.cubic_resample_hz,
+                        remaining_total_keys,
                         &label,
                     )?;
+                    total_decoded_keyframes = total_decoded_keyframes.saturating_add(keys.len());
                     let track = tracks_by_node
                         .entry(node_idx)
                         .or_insert_with(|| BoneTrack::new(node.name.clone()));
-                    if !track.rotations.is_empty() {
-                        return Err(asset_err(format!(
-                            "glTF animation[{ai}] has duplicate rotation channel for node[{node_idx}]"
-                        )));
-                    }
                     track.rotations = keys;
                 }
                 "scale" => {
@@ -546,16 +725,13 @@ pub(crate) fn build_animations(
                         config.cubic_resample_hz,
                         MIN_BONE_SCALE,
                         MAX_BONE_SCALE,
+                        remaining_total_keys,
                         &label,
                     )?;
+                    total_decoded_keyframes = total_decoded_keyframes.saturating_add(keys.len());
                     let track = tracks_by_node
                         .entry(node_idx)
                         .or_insert_with(|| BoneTrack::new(node.name.clone()));
-                    if !track.scales.is_empty() {
-                        return Err(asset_err(format!(
-                            "glTF animation[{ai}] has duplicate scale channel for node[{node_idx}]"
-                        )));
-                    }
                     track.scales = keys;
                 }
                 other => {
@@ -564,13 +740,6 @@ pub(crate) fn build_animations(
                     )));
                 }
             }
-        }
-
-        if tracks_by_node.len() > MAX_CLIP_TRACKS {
-            return Err(asset_err(format!(
-                "glTF animation[{ai}] track count {} exceeds MAX_CLIP_TRACKS={MAX_CLIP_TRACKS}",
-                tracks_by_node.len()
-            )));
         }
 
         let duration = if max_time < MIN_CLIP_DURATION {

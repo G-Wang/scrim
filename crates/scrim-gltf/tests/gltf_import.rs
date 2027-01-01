@@ -2500,3 +2500,804 @@ fn khr_mesh_quantization_rejects_unsupported_attributes_and_malformed_tangents()
         );
     }
 }
+
+#[test]
+fn animation_predecode_caps_and_extra_joint_sets_reject_loudly() {
+    let cfg = GltfImportConfig::default();
+    let assert_err_contains =
+        |res: Result<scrim_gltf::GltfAsset, scrim_core::Error>, needle: &str, label: &str| {
+            let err = res.expect_err(&format!("{label}: expected E-ASSET error"));
+            assert_eq!(err.code, "E-ASSET", "{label}: wrong error code: {err:?}");
+            assert!(
+                err.message.contains(needle),
+                "{label}: expected `{needle}` in `{}`",
+                err.message
+            );
+        };
+
+    // 1. Aliased-sampler DoS guards: 4,096 channels targeting 4,096 nodes all aliasing one
+    //    8,192-keyframe times accessor and one 8,192-keyframe VEC3 accessor (~131 KiB bin,
+    //    which previously retained ~512 MiB / ~1 GiB transient). Must fail fast in Pass 1
+    //    pre-scan (`MAX_TOTAL_ANIM_KEYFRAMES` at 8,192 keys; `MAX_CLIP_TRACKS` at 16 keys).
+    {
+        let n_keys = 8_192usize;
+        let mut bin = Vec::with_capacity(n_keys * 16);
+        for k in 0..n_keys {
+            let t = (k as f32) * 0.001;
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        let val_off = bin.len();
+        for _ in 0..n_keys {
+            for c in [0.0_f32, 0.0, 0.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let nodes: Vec<serde_json::Value> = (0..4_096)
+            .map(|i| json!({ "name": format!("n_{i}") }))
+            .collect();
+        let channels: Vec<serde_json::Value> = (0..4_096)
+            .map(|i| {
+                json!({
+                    "sampler": 0,
+                    "target": { "node": i, "path": "translation" }
+                })
+            })
+            .collect();
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": n_keys * 4 },
+                { "buffer": 0, "byteOffset": val_off, "byteLength": n_keys * 12 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": n_keys, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": n_keys, "type": "VEC3" }
+            ],
+            "nodes": nodes,
+            "animations": [{
+                "name": "dos_4096_tracks",
+                "samplers": [{ "input": 0, "output": 1, "interpolation": "LINEAR" }],
+                "channels": channels
+            }]
+        });
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&doc, &bin), &cfg),
+            "MAX_TOTAL_ANIM_KEYFRAMES",
+            "4096x8192 aliased animation rejected pre-decode by global keyframe budget",
+        );
+
+        // 1a-tracks: 4,096 tracks with small keyframe count (16 keys each) hits MAX_CLIP_TRACKS.
+        let mut doc_small_keys = doc.clone();
+        doc_small_keys["accessors"][0]["count"] = json!(16);
+        doc_small_keys["accessors"][1]["count"] = json!(16);
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&doc_small_keys, &bin), &cfg),
+            "MAX_CLIP_TRACKS",
+            "4096x16 aliased animation rejected pre-decode by MAX_CLIP_TRACKS",
+        );
+
+        // 1b. Cross-clip valid-structure aliased-sampler bomb (`MAX_TOTAL_ANIM_KEYFRAMES`):
+        //     3 animations x 64 valid tracks x 8,192 keyframes = 1,572,864 > 1,048,576.
+        //     Putting NaN at keyframe[0] proves Pass 1 rejects animation[2] channel[0] BEFORE
+        //     decoding animation[0].
+        let mut nan_bin = bin.clone();
+        nan_bin[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let clip_64: Vec<serde_json::Value> = (0..64)
+            .map(|i| json!({ "sampler": 0, "target": { "node": i, "path": "translation" } }))
+            .collect();
+        let anim_template = json!({
+            "samplers": [{ "input": 0, "output": 1, "interpolation": "LINEAR" }],
+            "channels": clip_64
+        });
+        let doc_total = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": nan_bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": n_keys * 4 },
+                { "buffer": 0, "byteOffset": val_off, "byteLength": n_keys * 12 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": n_keys, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": n_keys, "type": "VEC3" }
+            ],
+            "nodes": (0..64).map(|i| json!({ "name": format!("m_{i}") })).collect::<Vec<_>>(),
+            "animations": [anim_template.clone(), anim_template.clone(), anim_template]
+        });
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&doc_total, &nan_bin), &cfg),
+            "animation[2] channel[0] total animation keyframe count exceeds MAX_TOTAL_ANIM_KEYFRAMES",
+            "multi-clip aliased LINEAR bomb rejected in Pass 1 before animation[0] NaN decode",
+        );
+    }
+
+    // 1c. Dynamic `CUBICSPLINE` resampling across TWO animations on `rotation` (`VEC4`):
+    //     only 2 input keyframes per channel (400 input keys total passes Pass 1), each clip
+    //     individually fits (`100 x 6,001 = 600,100 <= 1,048,576`), yet across both animations
+    //     `total_decoded_keyframes` carries over (`1,200,200 > 1,048,576`) and fails cleanly
+    //     in `animation[1]` with `MAX_TOTAL_ANIM_KEYFRAMES`.
+    {
+        let mut bin = Vec::new();
+        let (t_off, t_len) = append_aligned(&mut bin, &f32s_to_bytes(&[0.0, 100.0]));
+        // 6 VEC4s (in-tangent, value, out-tangent for 2 keyframes; identity quats for values).
+        let q_cubic: [f32; 24] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let (q_off, q_len) = append_aligned(&mut bin, &f32s_to_bytes(&q_cubic));
+        let ch_100: Vec<serde_json::Value> = (0..100)
+            .map(|i| json!({ "sampler": 0, "target": { "node": i, "path": "rotation" } }))
+            .collect();
+        let anim_cubic = json!({
+            "samplers": [{ "input": 0, "output": 1, "interpolation": "CUBICSPLINE" }],
+            "channels": ch_100
+        });
+        let doc_cubic = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": q_off, "byteLength": q_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC4" }
+            ],
+            "nodes": (0..100).map(|i| json!({ "name": format!("c_{i}") })).collect::<Vec<_>>(),
+            "animations": [anim_cubic.clone(), anim_cubic]
+        });
+        let err = load_glb_bytes(&build_glb(&doc_cubic, &bin), &cfg)
+            .expect_err("cross-clip CUBICSPLINE rotation resampling must exceed global cap");
+        assert_eq!(err.code, "E-ASSET");
+        assert!(
+            err.message.contains("animation[1]")
+                && err.message.contains("MAX_TOTAL_ANIM_KEYFRAMES"),
+            "unexpected cross-clip CUBICSPLINE error: {}",
+            err.message
+        );
+    }
+
+    // 1d. `STEP` per-track (`MAX_TRACK_KEYS`) & cross-channel (`MAX_TOTAL_ANIM_KEYFRAMES`) caps
+    //     on BOTH `translation` (`VEC3`) and `rotation` (`VEC4`), plus exact `1,048,576` boundary
+    //     and `remaining_total_keys == 0` / `CUBICSPLINE dt == 0.0` dynamic budget rejection.
+    {
+        let n = 8_192usize;
+        let mut bin_spaced = Vec::with_capacity(n * 32);
+        let mut bin_equal = Vec::with_capacity(n * 32);
+        for k in 0..n {
+            bin_spaced.extend_from_slice(&((k as f32) * 0.01).to_le_bytes());
+            bin_equal.extend_from_slice(&0.0_f32.to_le_bytes());
+        }
+        let vec3_off = bin_spaced.len();
+        for _ in 0..n {
+            for c in [0.0_f32, 0.0, 0.0] {
+                bin_spaced.extend_from_slice(&c.to_le_bytes());
+                bin_equal.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let vec4_off = bin_spaced.len();
+        for _ in 0..n {
+            for c in [0.0_f32, 0.0, 0.0, 1.0] {
+                bin_spaced.extend_from_slice(&c.to_le_bytes());
+                bin_equal.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for (path, out_acc, label) in [
+            ("translation", 1, "8192 spaced STEP translation"),
+            ("rotation", 2, "8192 spaced STEP rotation"),
+        ] {
+            let step_doc = json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin_spaced.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": n * 4 },
+                    { "buffer": 0, "byteOffset": vec3_off, "byteLength": n * 12 },
+                    { "buffer": 0, "byteOffset": vec4_off, "byteLength": n * 16 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": n, "type": "SCALAR" },
+                    { "bufferView": 1, "componentType": 5126, "count": n, "type": "VEC3" },
+                    { "bufferView": 2, "componentType": 5126, "count": n, "type": "VEC4" }
+                ],
+                "nodes": [{ "name": "s0" }],
+                "animations": [{
+                    "samplers": [{ "input": 0, "output": out_acc, "interpolation": "STEP" }],
+                    "channels": [{ "sampler": 0, "target": { "node": 0, "path": path } }]
+                }]
+            });
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&step_doc, &bin_spaced), &cfg),
+                "MAX_TRACK_KEYS",
+                label,
+            );
+            let eq_asset = load_glb_bytes(&build_glb(&step_doc, &bin_equal), &cfg)
+                .expect("8192 equal-timestamp STEP keys fit within MAX_TRACK_KEYS");
+            if path == "translation" {
+                assert_eq!(eq_asset.clips[0].tracks()[0].translations.len(), n);
+            } else {
+                assert_eq!(eq_asset.clips[0].tracks()[0].rotations.len(), n);
+            }
+        }
+
+        // Dynamic STEP hold-key expansion hitting MAX_TOTAL_ANIM_KEYFRAMES on both VEC3 and VEC4:
+        // 160 channels x 4,096 spaced keys = 655,360 input (passes Pass 1) -> 1,310,560 expanded.
+        for (path, out_acc, label) in [
+            ("translation", 1, "160x4096 STEP translation global budget"),
+            ("rotation", 2, "160x4096 STEP rotation global budget"),
+        ] {
+            let ch_160: Vec<serde_json::Value> = (0..160)
+                .map(|i| json!({ "sampler": 0, "target": { "node": i, "path": path } }))
+                .collect();
+            let doc_step_global = json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin_spaced.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 4_096 * 4 },
+                    { "buffer": 0, "byteOffset": vec3_off, "byteLength": 4_096 * 12 },
+                    { "buffer": 0, "byteOffset": vec4_off, "byteLength": 4_096 * 16 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 4_096, "type": "SCALAR" },
+                    { "bufferView": 1, "componentType": 5126, "count": 4_096, "type": "VEC3" },
+                    { "bufferView": 2, "componentType": 5126, "count": 4_096, "type": "VEC4" }
+                ],
+                "nodes": (0..160).map(|i| json!({ "name": format!("st_{i}") })).collect::<Vec<_>>(),
+                "animations": [{
+                    "samplers": [{ "input": 0, "output": out_acc, "interpolation": "STEP" }],
+                    "channels": ch_160
+                }]
+            });
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&doc_step_global, &bin_spaced), &cfg),
+                "MAX_TOTAL_ANIM_KEYFRAMES",
+                label,
+            );
+        }
+
+        // Exact `MAX_TOTAL_ANIM_KEYFRAMES` (`1,048,576`) boundary & dynamic tail guards:
+        // - 128 spaced STEP channels (4,096 -> 8,191 keys each = 1,048,448) + 1 LINEAR channel
+        //   of 128 keys = exactly 1,048,576 succeeds.
+        // - Appending a tail channel with `NaN` in its buffer when `in_count > remaining_total_keys`
+        //   (both `remaining == 0` with 1-key CUBICSPLINE and `remaining == 1` with 2-key LINEAR)
+        //   fails with `MAX_TOTAL_ANIM_KEYFRAMES`, non-vacuously proving Pass 2 rejected BEFORE
+        //   decoding that tail channel's buffer.
+        // - With `linear_keys = 125` (`remaining_total_keys = 3`), a 3-key spaced STEP tail
+        //   (`in_count = 3 <= 3`) hits the `t_hold` dynamic guard on both `translation` and
+        //   `rotation`, and a 3-key CUBICSPLINE `[0.0, 0.03, 0.03]` tail (`in_count = 3 <= 3`,
+        //   2 resampled steps on `[0.0, 0.03]` reaching `len == 3`, then `dt == 0.0`) hits the
+        //   `dt == 0.0` dynamic budget guard on both `translation` and `rotation`.
+        let (t_nan_off, t_nan_len) =
+            append_aligned(&mut bin_spaced, &f32s_to_bytes(&[f32::NAN, f32::NAN]));
+        let (v_nan_off, v_nan_len) =
+            append_aligned(&mut bin_spaced, &f32s_to_bytes(&[f32::NAN; 9]));
+        let (t_cubic3_off, t_cubic3_len) =
+            append_aligned(&mut bin_spaced, &f32s_to_bytes(&[0.0, 0.03, 0.03]));
+        let (v_cubic9_off, v_cubic9_len) =
+            append_aligned(&mut bin_spaced, &f32s_to_bytes(&[0.0; 27]));
+        let q_cubic9: [f32; 36] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0,
+        ];
+        let (q_cubic9_off, q_cubic9_len) =
+            append_aligned(&mut bin_spaced, &f32s_to_bytes(&q_cubic9));
+        let build_exact_boundary = |linear_keys: usize, tail_channel: Option<serde_json::Value>| {
+            let mut chs: Vec<serde_json::Value> = (0..128)
+                .map(|i| json!({ "sampler": 0, "target": { "node": i, "path": "translation" } }))
+                .collect();
+            chs.push(json!({ "sampler": 1, "target": { "node": 128, "path": "translation" } }));
+            if let Some(tail) = tail_channel {
+                chs.push(tail);
+            }
+            json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin_spaced.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 4_096 * 4 },
+                    { "buffer": 0, "byteOffset": vec3_off, "byteLength": 4_096 * 12 },
+                    { "buffer": 0, "byteOffset": vec4_off, "byteLength": 4_096 * 16 },
+                    { "buffer": 0, "byteOffset": t_nan_off, "byteLength": t_nan_len },
+                    { "buffer": 0, "byteOffset": v_nan_off, "byteLength": v_nan_len },
+                    { "buffer": 0, "byteOffset": t_cubic3_off, "byteLength": t_cubic3_len },
+                    { "buffer": 0, "byteOffset": v_cubic9_off, "byteLength": v_cubic9_len },
+                    { "buffer": 0, "byteOffset": q_cubic9_off, "byteLength": q_cubic9_len }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 4_096, "type": "SCALAR" },
+                    { "bufferView": 1, "componentType": 5126, "count": 4_096, "type": "VEC3" },
+                    { "bufferView": 0, "componentType": 5126, "count": linear_keys, "type": "SCALAR" },
+                    { "bufferView": 1, "componentType": 5126, "count": linear_keys, "type": "VEC3" },
+                    // 4,5: 1-key NaN CUBICSPLINE (tests remaining == 0 pre-read guard)
+                    { "bufferView": 3, "componentType": 5126, "count": 1, "type": "SCALAR" },
+                    { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    // 6,7: 2-key NaN LINEAR (tests 0 < remaining < in_count pre-read guard)
+                    { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                    { "bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3" },
+                    // 8,9,10: 3-key spaced STEP (tests t_hold guard when remaining == 3)
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "SCALAR" },
+                    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+                    // 11,12,13: 3-key CUBICSPLINE [0.0, 0.03, 0.03] (tests dt == 0.0 guard when remaining == 3)
+                    { "bufferView": 5, "componentType": 5126, "count": 3, "type": "SCALAR" },
+                    { "bufferView": 6, "componentType": 5126, "count": 9, "type": "VEC3" },
+                    { "bufferView": 7, "componentType": 5126, "count": 9, "type": "VEC4" }
+                ],
+                "nodes": (0..130).map(|i| json!({ "name": format!("ex_{i}") })).collect::<Vec<_>>(),
+                "animations": [{
+                    "samplers": [
+                        { "input": 0, "output": 1, "interpolation": "STEP" },
+                        { "input": 2, "output": 3, "interpolation": "LINEAR" },
+                        { "input": 4, "output": 5, "interpolation": "CUBICSPLINE" },
+                        { "input": 6, "output": 7, "interpolation": "LINEAR" },
+                        { "input": 8, "output": 9, "interpolation": "STEP" },
+                        { "input": 8, "output": 10, "interpolation": "STEP" },
+                        { "input": 11, "output": 12, "interpolation": "CUBICSPLINE" },
+                        { "input": 11, "output": 13, "interpolation": "CUBICSPLINE" }
+                    ],
+                    "channels": chs
+                }]
+            })
+        };
+
+        let exact_ok = load_glb_bytes(
+            &build_glb(&build_exact_boundary(128, None), &bin_spaced),
+            &cfg,
+        )
+        .expect("exact MAX_TOTAL_ANIM_KEYFRAMES (1,048,576) decoded keyframes must succeed");
+        let exact_total: usize = exact_ok.clips[0]
+            .tracks()
+            .iter()
+            .map(|t| t.translations.len())
+            .sum();
+        assert_eq!(exact_total, scrim_gltf::MAX_TOTAL_ANIM_KEYFRAMES);
+
+        for (linear_keys, sampler_idx, path, label) in [
+            (
+                128,
+                2,
+                "translation",
+                "remaining == 0 rejects NaN CUBICSPLINE tail before buffer read",
+            ),
+            (
+                127,
+                3,
+                "translation",
+                "0 < remaining < in_count rejects NaN LINEAR tail before buffer read",
+            ),
+            (
+                125,
+                4,
+                "translation",
+                "STEP Vec3 t_hold dynamic guard when remaining == 3",
+            ),
+            (
+                125,
+                5,
+                "rotation",
+                "STEP Quat t_hold dynamic guard when remaining == 3",
+            ),
+            (
+                125,
+                6,
+                "translation",
+                "CUBICSPLINE Vec3 dt == 0.0 dynamic guard when remaining == 3",
+            ),
+            (
+                125,
+                7,
+                "rotation",
+                "CUBICSPLINE Quat dt == 0.0 dynamic guard when remaining == 3",
+            ),
+        ] {
+            assert_err_contains(
+                load_glb_bytes(
+                    &build_glb(
+                        &build_exact_boundary(
+                            linear_keys,
+                            Some(
+                                json!({ "sampler": sampler_idx, "target": { "node": 129, "path": path } }),
+                            ),
+                        ),
+                        &bin_spaced,
+                    ),
+                    &cfg,
+                ),
+                "MAX_TOTAL_ANIM_KEYFRAMES",
+                label,
+            );
+        }
+    }
+
+    // 2. Non-vacuous proof that hoisted cross-animation pre-scan runs BEFORE animation[0]
+    //    channel 0 accessor decode: animation[0] ch 0 points at an invalid NaN buffer (which
+    //    would error during decode), yet single-clip and multi-clip structural errors plus O(1)
+    //    sampler accessor layout/count mismatches all fail first.
+    {
+        let mut bad_bin = Vec::new();
+        bad_bin.extend_from_slice(&f32::NAN.to_le_bytes()); // scalar time[0] = NaN
+        bad_bin.extend_from_slice(&0.0_f32.to_le_bytes()); // scalar time[1]
+        let bad_vec_off = bad_bin.len();
+        for _ in 0..8 {
+            bad_bin.extend_from_slice(&f32::NAN.to_le_bytes());
+        }
+        let make_predecode_doc = |node_count: usize,
+                                  extra_accessors: Vec<serde_json::Value>,
+                                  animations: serde_json::Value| {
+            let nodes: Vec<serde_json::Value> = (0..node_count)
+                .map(|i| json!({ "name": format!("b_{i}") }))
+                .collect();
+            let mut accessors = vec![
+                json!({ "bufferView": 0, "componentType": 5126, "count": 1, "type": "SCALAR" }),
+                json!({ "bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC3" }),
+                json!({ "bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC4" }),
+            ];
+            accessors.extend(extra_accessors);
+            json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bad_bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 8 },
+                    { "buffer": 0, "byteOffset": bad_vec_off, "byteLength": 32 }
+                ],
+                "accessors": accessors,
+                "nodes": nodes,
+                "animations": animations
+            })
+        };
+
+        // 2a. Multi-animation hoisted pre-scan: animation[0] has NaN on channel 0 while
+        //     animation[1] exceeds MAX_CLIP_TRACKS -> animation[1]'s structural error fires first.
+        let ch_257: Vec<serde_json::Value> = (0..257)
+            .map(|i| json!({ "sampler": 0, "target": { "node": i, "path": "translation" } }))
+            .collect();
+        let doc_multi_257 = make_predecode_doc(
+            257,
+            vec![],
+            json!([
+                {
+                    "samplers": [{ "input": 0, "output": 1 }],
+                    "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
+                },
+                {
+                    "samplers": [{ "input": 0, "output": 1 }],
+                    "channels": ch_257
+                }
+            ]),
+        );
+        assert_err_contains(
+            load_glb_bytes(&build_glb(&doc_multi_257, &bad_bin), &cfg),
+            "animation[1] track count exceeds MAX_CLIP_TRACKS",
+            "hoisted pre-scan catches animation[1] MAX_CLIP_TRACKS before animation[0] NaN decode",
+        );
+
+        // 2b. Duplicate translation, rotation, and scale channels with NaN on channel 0.
+        for (path, out_acc) in [("translation", 1), ("rotation", 2), ("scale", 1)] {
+            let doc_dup = make_predecode_doc(
+                2,
+                vec![],
+                json!([{
+                    "samplers": [{ "input": 0, "output": out_acc }],
+                    "channels": [
+                        { "sampler": 0, "target": { "node": 0, "path": path } },
+                        { "sampler": 0, "target": { "node": 0, "path": path } }
+                    ]
+                }]),
+            );
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&doc_dup, &bad_bin), &cfg),
+                &format!("duplicate {path} channel"),
+                &format!("duplicate {path} pre-decode check precedes NaN decode"),
+            );
+        }
+
+        // 2c. OOB target.node, OOB sampler, OOB weights node/sampler, unsupported target.path,
+        //     and unsupported interpolation on ch 1 with NaN on ch 0.
+        for (samplers, ch1, needle, label) in [
+            (
+                json!([{ "input": 0, "output": 1 }]),
+                json!({ "sampler": 0, "target": { "node": 99, "path": "translation" } }),
+                "target.node 99 out of bounds",
+                "OOB target.node pre-decode",
+            ),
+            (
+                json!([{ "input": 0, "output": 1 }]),
+                json!({ "sampler": 9, "target": { "node": 1, "path": "translation" } }),
+                "sampler 9 out of bounds",
+                "OOB sampler pre-decode",
+            ),
+            (
+                json!([{ "input": 0, "output": 1 }]),
+                json!({ "sampler": 0, "target": { "node": 99, "path": "weights" } }),
+                "target.node 99 out of bounds",
+                "OOB weights target.node pre-decode",
+            ),
+            (
+                json!([{ "input": 0, "output": 1 }]),
+                json!({ "sampler": 9, "target": { "node": 1, "path": "weights" } }),
+                "sampler 9 out of bounds",
+                "OOB weights sampler pre-decode",
+            ),
+            (
+                json!([{ "input": 0, "output": 1 }]),
+                json!({ "sampler": 0, "target": { "node": 1, "path": "skew" } }),
+                "unsupported target.path `skew`",
+                "unsupported target.path pre-decode",
+            ),
+            (
+                json!([
+                    { "input": 0, "output": 1, "interpolation": "LINEAR" },
+                    { "input": 0, "output": 1, "interpolation": "CATMULLROM" }
+                ]),
+                json!({ "sampler": 1, "target": { "node": 1, "path": "translation" } }),
+                "unsupported glTF interpolation `CATMULLROM`",
+                "unsupported interpolation pre-decode",
+            ),
+        ] {
+            let doc = make_predecode_doc(
+                2,
+                vec![],
+                json!([{
+                    "samplers": samplers,
+                    "channels": [
+                        { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                        ch1
+                    ]
+                }]),
+            );
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&doc, &bad_bin), &cfg),
+                needle,
+                label,
+            );
+        }
+
+        // 2d. O(1) sampler.input / sampler.output accessor metadata & count-ratio validation
+        //     in Pass 1 pre-scan for BOTH `translation` (`VEC3`) and `rotation` (`VEC4`)
+        //     (all verified with NaN on channel 0!).
+        let extra_accs = vec![
+            // 3: SCALAR count 2 (mismatch vs output count 1)
+            json!({ "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" }),
+            // 4: normalized FLOAT SCALAR (invalid per glTF 2.0 §3.6.2.2)
+            json!({ "bufferView": 0, "componentType": 5126, "normalized": true, "count": 1, "type": "SCALAR" }),
+            // 5: VEC2 wrong type for translation output
+            json!({ "bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC2" }),
+            // 6: missing bufferView
+            json!({ "componentType": 5126, "count": 1, "type": "VEC3" }),
+            // 7: normalized FLOAT VEC4 (invalid for rotation output)
+            json!({ "bufferView": 1, "componentType": 5126, "normalized": true, "count": 1, "type": "VEC4" }),
+        ];
+        for (path1, sampler1, needle, label) in [
+            (
+                "translation",
+                json!({ "input": 99, "output": 1 }),
+                "accessor index 99 out of bounds",
+                "OOB sampler.input pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 0, "output": 99 }),
+                "accessor index 99 out of bounds",
+                "OOB sampler.output pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 4, "output": 1 }),
+                "non-normalized componentType FLOAT",
+                "normalized FLOAT SCALAR input pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 0, "output": 5 }),
+                "expected `VEC3`",
+                "wrong sampler.output type pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 0, "output": 6 }),
+                "missing required bufferView",
+                "missing bufferView output pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 3, "output": 1, "interpolation": "LINEAR" }),
+                "LINEAR output count 1 != input count 2",
+                "LINEAR count mismatch pre-decode",
+            ),
+            (
+                "translation",
+                json!({ "input": 0, "output": 1, "interpolation": "CUBICSPLINE" }),
+                "CUBICSPLINE output count 1 != 3 * input count 1",
+                "CUBICSPLINE count mismatch pre-decode",
+            ),
+            (
+                "rotation",
+                json!({ "input": 0, "output": 7 }),
+                "VEC4 accessor[7] unsupported",
+                "normalized FLOAT VEC4 rotation output pre-decode",
+            ),
+            (
+                "rotation",
+                json!({ "input": 0, "output": 1 }),
+                "expected `VEC4`",
+                "wrong VEC3 type for rotation output pre-decode",
+            ),
+            (
+                "rotation",
+                json!({ "input": 0, "output": 2, "interpolation": "CUBICSPLINE" }),
+                "CUBICSPLINE output count 1 != 3 * input count 1",
+                "CUBICSPLINE VEC4 rotation count mismatch pre-decode",
+            ),
+        ] {
+            let doc = make_predecode_doc(
+                2,
+                extra_accs.clone(),
+                json!([{
+                    "samplers": [
+                        { "input": 0, "output": 1 },
+                        sampler1
+                    ],
+                    "channels": [
+                        { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                        { "sampler": 1, "target": { "node": 1, "path": path1 } }
+                    ]
+                }]),
+            );
+            assert_err_contains(
+                load_glb_bytes(&build_glb(&doc, &bad_bin), &cfg),
+                needle,
+                label,
+            );
+        }
+    }
+
+    // 3. Exact boundary: 256 valid animated nodes x all 3 paths (768 channels: T+R+S) +
+    //    extra ignored `weights` channel on node 256 + omitted-target.node channel (even with
+    //    OOB sampler & invalid path per glTF 2.0 §3.7.4.1) succeeds cleanly with 256 tracks
+    //    and 2 expected warnings.
+    {
+        let mut bin = Vec::new();
+        let (t_off, t_len) = append_aligned(&mut bin, &f32s_to_bytes(&[0.0, 0.5]));
+        let (v_off, v_len) =
+            append_aligned(&mut bin, &f32s_to_bytes(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]));
+        let (q_off, q_len) = append_aligned(
+            &mut bin,
+            &f32s_to_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        );
+        let nodes: Vec<serde_json::Value> = (0..257)
+            .map(|i| json!({ "name": format!("ok_{i}") }))
+            .collect();
+        let mut channels = Vec::with_capacity(256 * 3 + 2);
+        for i in 0..256 {
+            channels.push(json!({ "sampler": 0, "target": { "node": i, "path": "translation" } }));
+            channels.push(json!({ "sampler": 1, "target": { "node": i, "path": "rotation" } }));
+            channels.push(json!({ "sampler": 0, "target": { "node": i, "path": "scale" } }));
+        }
+        channels.push(json!({ "sampler": 0, "target": { "node": 256, "path": "weights" } }));
+        channels.push(json!({ "sampler": 999, "target": { "path": "skew" } }));
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": v_off, "byteLength": v_len },
+                { "buffer": 0, "byteOffset": q_off, "byteLength": q_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "nodes": nodes,
+            "animations": [{
+                "name": "exact_256_trs_plus_ignored",
+                "samplers": [
+                    { "input": 0, "output": 1, "interpolation": "LINEAR" },
+                    { "input": 0, "output": 2, "interpolation": "LINEAR" }
+                ],
+                "channels": channels
+            }]
+        });
+        let asset = load_glb_bytes(&build_glb(&doc, &bin), &cfg)
+            .expect("256 T+R+S tracks + weights + omitted target.node must succeed");
+        assert_eq!(asset.clips.len(), 1);
+        assert_eq!(asset.clips[0].tracks().len(), 256);
+        assert!(
+            asset.clips[0]
+                .tracks()
+                .iter()
+                .all(|t| t.translations.len() == 2
+                    && t.rotations.len() == 2
+                    && t.scales.len() == 2)
+        );
+        assert_eq!(asset.warnings.len(), 2);
+        assert!(asset.warnings[0].contains("targets morph `weights`"));
+        assert!(asset.warnings[1].contains("omitted target.node"));
+    }
+
+    // 4. Extra skinning influence sets (`JOINTS_2`, `WEIGHTS_2`, `JOINTS_3`, `WEIGHTS_10`) on a
+    //    skinned mesh alongside valid `JOINTS_0`/`WEIGHTS_0` + `JOINTS_1`/`WEIGHTS_1` must fail
+    //    loudly with `E-ASSET` rather than silently dropping influences 9+.
+    {
+        let mut bin = Vec::new();
+        let (pos_off, pos_len) = append_aligned(
+            &mut bin,
+            &f32s_to_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+        let (j_off, j_len) = append_aligned(&mut bin, &[0u8; 12]);
+        let (w_off, w_len) = append_aligned(
+            &mut bin,
+            &f32s_to_bytes(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        );
+        let (w_zero_off, w_zero_len) = append_aligned(&mut bin, &[0u8; 48]);
+        let ibm_bytes = f32s_to_bytes(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        let (ibm_off, ibm_len) = append_aligned(&mut bin, &ibm_bytes);
+
+        let build_skinned_doc = |extra_attrs: &[(&str, usize)]| {
+            let mut attrs = serde_json::Map::new();
+            attrs.insert("POSITION".into(), json!(0));
+            attrs.insert("JOINTS_0".into(), json!(1));
+            attrs.insert("WEIGHTS_0".into(), json!(2));
+            attrs.insert("JOINTS_1".into(), json!(1));
+            attrs.insert("WEIGHTS_1".into(), json!(3));
+            for &(k, v) in extra_attrs {
+                attrs.insert(k.into(), json!(v));
+            }
+            json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                    { "buffer": 0, "byteOffset": j_off, "byteLength": j_len },
+                    { "buffer": 0, "byteOffset": w_off, "byteLength": w_len },
+                    { "buffer": 0, "byteOffset": w_zero_off, "byteLength": w_zero_len },
+                    { "buffer": 0, "byteOffset": ibm_off, "byteLength": ibm_len }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                    { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+                    { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
+                    { "bufferView": 4, "componentType": 5126, "count": 1, "type": "MAT4" }
+                ],
+                "nodes": [
+                    { "name": "joint0" },
+                    { "name": "mesh_node", "mesh": 0, "skin": 0 }
+                ],
+                "skins": [{ "joints": [0], "inverseBindMatrices": 4 }],
+                "meshes": [{ "primitives": [{ "attributes": attrs }] }]
+            })
+        };
+
+        // Control: 2 influence sets (0 and 1) succeed cleanly with populated skin_influences.
+        let control_doc = build_skinned_doc(&[]);
+        let control = load_glb_bytes(&build_glb(&control_doc, &bin), &cfg)
+            .expect("JOINTS_0/WEIGHTS_0 + JOINTS_1/WEIGHTS_1 control must succeed");
+        assert_eq!(control.primitives.len(), 1);
+        assert!(control.primitives[0].skin_influences.is_some());
+
+        // Extra sets 2+ must fail loudly with E-ASSET and actionable 8-influence hint.
+        for (extra, needle) in [
+            (
+                &[("JOINTS_2", 1usize), ("WEIGHTS_2", 3usize)][..],
+                "JOINTS_2",
+            ),
+            (&[("WEIGHTS_2", 3usize)][..], "WEIGHTS_2"),
+            (&[("JOINTS_3", 1usize)][..], "JOINTS_3"),
+            (&[("WEIGHTS_10", 3usize)][..], "WEIGHTS_10"),
+        ] {
+            let doc = build_skinned_doc(extra);
+            let err = load_glb_bytes(&build_glb(&doc, &bin), &cfg)
+                .expect_err("extra skinning influence sets must fail loudly");
+            assert_eq!(err.code, "E-ASSET");
+            assert!(
+                err.message.contains(needle)
+                    && err.message.contains("JOINTS_0")
+                    && err.message.contains("8 influences"),
+                "unexpected error for {needle}: {}",
+                err.message
+            );
+        }
+    }
+}

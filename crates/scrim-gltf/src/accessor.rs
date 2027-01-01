@@ -220,18 +220,39 @@ fn read_component_f32(
 }
 
 #[allow(dead_code)]
+fn resolve_scalar_f32<'a>(
+    doc: &GltfRoot,
+    buffers: &'a [Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+) -> Result<AccessorLayout<'a>, Error> {
+    let layout = resolve_accessor(doc, buffers, accessor_idx, "SCALAR", max_count, false)?;
+    if layout.component_type != COMP_F32 || layout.normalized {
+        return Err(asset_err(format!(
+            "SCALAR float accessor[{accessor_idx}] must have non-normalized componentType FLOAT (5126)"
+        )));
+    }
+    Ok(layout)
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_scalar_f32_layout(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+) -> Result<usize, Error> {
+    resolve_scalar_f32(doc, buffers, accessor_idx, max_count).map(|l| l.count)
+}
+
+#[allow(dead_code)]
 pub(crate) fn read_scalars_f32(
     doc: &GltfRoot,
     buffers: &[Vec<u8>],
     accessor_idx: usize,
     max_count: usize,
 ) -> Result<Vec<f32>, Error> {
-    let layout = resolve_accessor(doc, buffers, accessor_idx, "SCALAR", max_count, false)?;
-    if layout.component_type != COMP_F32 {
-        return Err(asset_err(format!(
-            "SCALAR float accessor[{accessor_idx}] must have componentType FLOAT (5126)"
-        )));
-    }
+    let layout = resolve_scalar_f32(doc, buffers, accessor_idx, max_count)?;
     let mut out = Vec::with_capacity(layout.count);
     for i in 0..layout.count {
         out.push(read_component_f32(layout, i * layout.stride, 0)?);
@@ -268,6 +289,34 @@ pub(crate) fn read_vec2_f32(
 }
 
 #[allow(dead_code)]
+fn resolve_vec3_f32<'a>(
+    doc: &GltfRoot,
+    buffers: &'a [Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+    vertex_attr: bool,
+) -> Result<AccessorLayout<'a>, Error> {
+    let layout = resolve_accessor(doc, buffers, accessor_idx, "VEC3", max_count, vertex_attr)?;
+    if layout.component_type != COMP_F32 || layout.normalized {
+        return Err(asset_err(format!(
+            "VEC3 accessor[{accessor_idx}] must have non-normalized componentType FLOAT (5126)"
+        )));
+    }
+    Ok(layout)
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_vec3_f32_layout(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+    vertex_attr: bool,
+) -> Result<usize, Error> {
+    resolve_vec3_f32(doc, buffers, accessor_idx, max_count, vertex_attr).map(|l| l.count)
+}
+
+#[allow(dead_code)]
 pub(crate) fn read_vec3_f32(
     doc: &GltfRoot,
     buffers: &[Vec<u8>],
@@ -275,12 +324,7 @@ pub(crate) fn read_vec3_f32(
     max_count: usize,
     vertex_attr: bool,
 ) -> Result<Vec<[f32; 3]>, Error> {
-    let layout = resolve_accessor(doc, buffers, accessor_idx, "VEC3", max_count, vertex_attr)?;
-    if layout.component_type != COMP_F32 || layout.normalized {
-        return Err(asset_err(format!(
-            "VEC3 accessor[{accessor_idx}] must have non-normalized componentType FLOAT (5126)"
-        )));
-    }
+    let layout = resolve_vec3_f32(doc, buffers, accessor_idx, max_count, vertex_attr)?;
     let mut out = Vec::with_capacity(layout.count);
     for i in 0..layout.count {
         let base = i * layout.stride;
@@ -294,13 +338,13 @@ pub(crate) fn read_vec3_f32(
 }
 
 #[allow(dead_code)]
-pub(crate) fn read_vec4_f32(
+fn resolve_vec4_f32<'a>(
     doc: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &'a [Vec<u8>],
     accessor_idx: usize,
     max_count: usize,
     vertex_attr: bool,
-) -> Result<Vec<[f32; 4]>, Error> {
+) -> Result<AccessorLayout<'a>, Error> {
     let layout = resolve_accessor(doc, buffers, accessor_idx, "VEC4", max_count, vertex_attr)?;
     match (layout.component_type, layout.normalized) {
         (COMP_F32, false)
@@ -314,6 +358,29 @@ pub(crate) fn read_vec4_f32(
             )));
         }
     }
+    Ok(layout)
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_vec4_f32_layout(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+    vertex_attr: bool,
+) -> Result<usize, Error> {
+    resolve_vec4_f32(doc, buffers, accessor_idx, max_count, vertex_attr).map(|l| l.count)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_vec4_f32(
+    doc: &GltfRoot,
+    buffers: &[Vec<u8>],
+    accessor_idx: usize,
+    max_count: usize,
+    vertex_attr: bool,
+) -> Result<Vec<[f32; 4]>, Error> {
+    let layout = resolve_vec4_f32(doc, buffers, accessor_idx, max_count, vertex_attr)?;
     let mut out = Vec::with_capacity(layout.count);
     for i in 0..layout.count {
         let base = i * layout.stride;

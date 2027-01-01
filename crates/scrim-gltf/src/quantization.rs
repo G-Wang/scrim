@@ -9,8 +9,9 @@
 //! strictly validated, and a bounded warning is recorded in [`crate::GltfAsset::warnings`].
 //!
 //! Any quantized or non-core non-`TANGENT` attribute (`POSITION`, `NORMAL`, `TEXCOORD_*`,
-//! `COLOR_*`, `JOINTS_*`, `WEIGHTS_*`, unknown non-`_` semantics, or morph target deltas)
-//! fails loudly with an actionable `E-ASSET` diagnostic across all Cargo feature
+//! `COLOR_*`, `JOINTS_0`/`JOINTS_1`, `WEIGHTS_0`/`WEIGHTS_1`, unknown non-`_` semantics, or
+//! morph target deltas) as well as unsupported extra skinning influence sets (`JOINTS_2+`,
+//! `WEIGHTS_2+`) fails loudly with an actionable `E-ASSET` diagnostic across all Cargo feature
 //! combinations (whether or not `render` is enabled).
 
 use scrim_core::Error;
@@ -48,6 +49,7 @@ fn is_indexed_semantic(attr: &str, prefix: &str) -> bool {
 enum AttrLayoutKind {
     Core,
     QuantizedTangent,
+    UnsupportedSkinSet,
     Unsupported,
 }
 
@@ -101,7 +103,7 @@ fn classify_primitive_attribute(attr: &str, acc: &AccessorDoc) -> AttrLayoutKind
                 AttrLayoutKind::Unsupported
             }
         }
-        _ if is_indexed_semantic(attr, "JOINTS_") => {
+        "JOINTS_0" | "JOINTS_1" => {
             if acc.accessor_type == "VEC4"
                 && !acc.normalized
                 && matches!(acc.component_type, COMP_U8 | COMP_U16)
@@ -111,7 +113,7 @@ fn classify_primitive_attribute(attr: &str, acc: &AccessorDoc) -> AttrLayoutKind
                 AttrLayoutKind::Unsupported
             }
         }
-        _ if is_indexed_semantic(attr, "WEIGHTS_") => {
+        "WEIGHTS_0" | "WEIGHTS_1" => {
             if acc.accessor_type == "VEC4"
                 && matches!(
                     (acc.component_type, acc.normalized),
@@ -122,6 +124,9 @@ fn classify_primitive_attribute(attr: &str, acc: &AccessorDoc) -> AttrLayoutKind
             } else {
                 AttrLayoutKind::Unsupported
             }
+        }
+        _ if is_indexed_semantic(attr, "JOINTS_") || is_indexed_semantic(attr, "WEIGHTS_") => {
+            AttrLayoutKind::UnsupportedSkinSet
         }
         _ => AttrLayoutKind::Unsupported,
     }
@@ -142,11 +147,14 @@ fn recook_hint_for_attribute(attr: &str) -> &'static str {
         _ if is_indexed_semantic(attr, "COLOR_") => {
             "recook `COLOR_*` to `VEC3`/`VEC4` `FLOAT (5126)` or normalized `UNSIGNED_BYTE (5121)` / `UNSIGNED_SHORT (5123)`"
         }
-        _ if is_indexed_semantic(attr, "JOINTS_") => {
-            "recook `JOINTS_*` to unnormalized `VEC4` `UNSIGNED_BYTE (5121)` / `UNSIGNED_SHORT (5123)`"
+        "JOINTS_0" | "JOINTS_1" => {
+            "recook `JOINTS_0`/`JOINTS_1` to unnormalized `VEC4` `UNSIGNED_BYTE (5121)` / `UNSIGNED_SHORT (5123)`"
         }
-        _ if is_indexed_semantic(attr, "WEIGHTS_") => {
-            "recook `WEIGHTS_*` to `VEC4` `FLOAT (5126)` or normalized `UNSIGNED_BYTE (5121)` / `UNSIGNED_SHORT (5123)`"
+        "WEIGHTS_0" | "WEIGHTS_1" => {
+            "recook `WEIGHTS_0`/`WEIGHTS_1` to `VEC4` `FLOAT (5126)` or normalized `UNSIGNED_BYTE (5121)` / `UNSIGNED_SHORT (5123)`"
+        }
+        _ if is_indexed_semantic(attr, "JOINTS_") || is_indexed_semantic(attr, "WEIGHTS_") => {
+            "recook/limit skinning weights to at most 8 influences per vertex (`JOINTS_0`/`WEIGHTS_0` and `JOINTS_1`/`WEIGHTS_1`)"
         }
         _ => "recook the asset to core glTF 2.0 unquantized vertex attributes",
     }
@@ -169,7 +177,8 @@ fn lookup_accessor<'a>(
 /// quantized `TANGENT` streams across all meshes.
 ///
 /// Runs unconditionally (regardless of `render`/`anim` feature flags) so quantized or
-/// non-core attributes are always diagnosed consistently and never silently bypassed.
+/// non-core attributes and unsupported `JOINTS_2+`/`WEIGHTS_2+` influence sets are always
+/// diagnosed consistently and never silently bypassed.
 pub(crate) fn validate_mesh_quantization(
     doc: &GltfRoot,
     buffers: &[Vec<u8>],
@@ -193,29 +202,43 @@ pub(crate) fn validate_mesh_quantization(
             let prim_label = format!("glTF mesh[{mi}].primitives[{pi}]");
 
             // Pass 1: unconditionally classify all non-TANGENT attributes in deterministic
-            // `BTreeMap` key order, rejecting any quantized/non-core layout before tangent decoding.
+            // `BTreeMap` key order, rejecting any quantized/non-core layout or unsupported
+            // `JOINTS_2+`/`WEIGHTS_2+` skinning set before tangent decoding.
             for (attr_name, &acc_idx) in &prim.attributes {
                 if attr_name == "TANGENT" {
                     continue;
                 }
                 let ctx = format!("{prim_label} attribute `{attr_name}`");
                 let acc = lookup_accessor(doc, acc_idx, &ctx)?;
-                if classify_primitive_attribute(attr_name, acc) != AttrLayoutKind::Core {
-                    let ext_clause = if declares_quantization {
-                        format!(
-                            "under `{KHR_MESH_QUANTIZATION}`; only quantized `TANGENT` on unquantized geometry is supported"
-                        )
-                    } else {
-                        format!("without declaring `{KHR_MESH_QUANTIZATION}`")
-                    };
-                    return Err(asset_err(format!(
-                        "{prim_label} uses unsupported quantized/non-core attribute `{attr_name}` (type=`{}`, componentType={} ({}), normalized={}) {ext_clause} — {}",
-                        acc.accessor_type,
-                        component_type_name(acc.component_type),
-                        acc.component_type,
-                        acc.normalized,
-                        recook_hint_for_attribute(attr_name),
-                    )));
+                match classify_primitive_attribute(attr_name, acc) {
+                    AttrLayoutKind::Core => {}
+                    AttrLayoutKind::UnsupportedSkinSet => {
+                        return Err(asset_err(format!(
+                            "{prim_label} uses unsupported skinning influence set `{attr_name}` (type=`{}`, componentType={} ({}), normalized={}) — Scrim supports at most 2 influence sets (`JOINTS_0`/`WEIGHTS_0` and `JOINTS_1`/`WEIGHTS_1`, up to 8 influences compressed to best 4); {}",
+                            acc.accessor_type,
+                            component_type_name(acc.component_type),
+                            acc.component_type,
+                            acc.normalized,
+                            recook_hint_for_attribute(attr_name),
+                        )));
+                    }
+                    AttrLayoutKind::Unsupported | AttrLayoutKind::QuantizedTangent => {
+                        let ext_clause = if declares_quantization {
+                            format!(
+                                "under `{KHR_MESH_QUANTIZATION}`; only quantized `TANGENT` on unquantized geometry is supported"
+                            )
+                        } else {
+                            format!("without declaring `{KHR_MESH_QUANTIZATION}`")
+                        };
+                        return Err(asset_err(format!(
+                            "{prim_label} uses unsupported quantized/non-core attribute `{attr_name}` (type=`{}`, componentType={} ({}), normalized={}) {ext_clause} — {}",
+                            acc.accessor_type,
+                            component_type_name(acc.component_type),
+                            acc.component_type,
+                            acc.normalized,
+                            recook_hint_for_attribute(attr_name),
+                        )));
+                    }
                 }
             }
 
@@ -263,7 +286,7 @@ pub(crate) fn validate_mesh_quantization(
                 AttrLayoutKind::Core => {
                     // Core unnormalized `VEC4` `FLOAT (5126)` tangent; no quantization used.
                 }
-                AttrLayoutKind::Unsupported => {
+                AttrLayoutKind::Unsupported | AttrLayoutKind::UnsupportedSkinSet => {
                     let ext_clause = if declares_quantization {
                         format!("under `{KHR_MESH_QUANTIZATION}`")
                     } else {
@@ -592,5 +615,220 @@ mod tests {
         super::validate_mesh_quantization(&parsed, &buffers, &mut warnings)
             .expect("staggered overlapping valid quantized TANGENT accessors must succeed");
         assert_eq!(warnings.len(), 257);
+    }
+
+    #[test]
+    fn extra_skin_influence_sets_reject_under_all_feature_sets() {
+        let cfg = GltfImportConfig::default();
+        let mut bin = Vec::new();
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let joints_off = bin.len();
+        bin.extend_from_slice(&[0u8; 12]);
+        let weights_off = bin.len();
+        for f in [
+            1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut ext = BTreeMap::new();
+        ext.insert("data.bin".to_string(), bin.clone());
+
+        // Unsupported skinning influence sets (`JOINTS_2+`, `WEIGHTS_2+`) fail loudly with
+        // actionable 8-influence diagnostics both with and without `KHR_mesh_quantization`,
+        // regardless of whether `render`/`anim` features are enabled.
+        for (attr, acc_idx) in [
+            ("JOINTS_2", 1usize),
+            ("WEIGHTS_2", 2usize),
+            ("JOINTS_10", 1usize),
+            ("WEIGHTS_3", 2usize),
+        ] {
+            for (ext_used, ext_req) in [
+                (vec![], vec![]),
+                (vec!["KHR_mesh_quantization"], vec!["KHR_mesh_quantization"]),
+            ] {
+                let doc = serde_json::to_vec(&json!({
+                    "asset": { "version": "2.0" },
+                    "extensionsUsed": ext_used,
+                    "extensionsRequired": ext_req,
+                    "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+                    "bufferViews": [
+                        { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                        { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 },
+                        { "buffer": 0, "byteOffset": weights_off, "byteLength": 48 }
+                    ],
+                    "accessors": [
+                        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                        { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                        { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" }
+                    ],
+                    "meshes": [{
+                        "primitives": [{
+                            "attributes": { "POSITION": 0, attr: acc_idx }
+                        }]
+                    }]
+                }))
+                .unwrap();
+                let err = load_gltf_bytes(&doc, &ext, &cfg)
+                    .expect_err("JOINTS_2+/WEIGHTS_2+ must fail under all feature sets");
+                assert_eq!(err.code, "E-ASSET");
+                assert!(
+                    err.message.contains(attr)
+                        && err.message.contains("unsupported skinning influence set")
+                        && err.message.contains("JOINTS_0")
+                        && err.message.contains("8 influences"),
+                    "unexpected error for {attr}: {}",
+                    err.message
+                );
+            }
+        }
+
+        // Malformed leading-zero / empty-suffix semantics (`JOINTS_00`, `JOINTS_02`, `WEIGHTS_02`,
+        // `JOINTS_`, `WEIGHTS_`) hit the non-core attribute error, not `UnsupportedSkinSet`.
+        for bad_attr in [
+            "JOINTS_00",
+            "JOINTS_02",
+            "WEIGHTS_02",
+            "JOINTS_",
+            "WEIGHTS_",
+        ] {
+            let doc_bad = serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" }
+                ],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, bad_attr: 1 } }] }]
+            }))
+            .unwrap();
+            let err = load_gltf_bytes(&doc_bad, &ext, &cfg)
+                .expect_err("malformed JOINTS/WEIGHTS semantic must fail loudly");
+            assert_eq!(err.code, "E-ASSET");
+            assert!(
+                err.message.contains(bad_attr) && err.message.contains("quantized/non-core"),
+                "unexpected error for {bad_attr}: {}",
+                err.message
+            );
+        }
+
+        // Quantized/non-core layouts on `JOINTS_2`/`WEIGHTS_2` still report `UnsupportedSkinSet`.
+        for (attr, comp, norm) in [("JOINTS_2", 5121u32, true), ("WEIGHTS_2", 5120u32, true)] {
+            let doc_q2 = serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": comp, "normalized": norm, "count": 3, "type": "VEC4" }
+                ],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, attr: 1 } }] }]
+            }))
+            .unwrap();
+            let err = load_gltf_bytes(&doc_q2, &ext, &cfg)
+                .expect_err("quantized JOINTS_2/WEIGHTS_2 must fail as UnsupportedSkinSet");
+            assert_eq!(err.code, "E-ASSET");
+            assert!(
+                err.message.contains(attr)
+                    && err.message.contains("unsupported skinning influence set"),
+                "unexpected error for quantized {attr}: {}",
+                err.message
+            );
+        }
+
+        // Application-specific `_JOINTS_2` / `_WEIGHTS_2` custom attributes (glTF 2.0 §3.7.2.1) stay accepted.
+        for custom_attr in ["_JOINTS_2", "_WEIGHTS_2"] {
+            let doc_custom = serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" }
+                ],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, custom_attr: 1 } }] }]
+            }))
+            .unwrap();
+            load_gltf_bytes(&doc_custom, &ext, &cfg)
+                .expect("application-specific custom attribute must remain allowed");
+        }
+
+        // Invalid `JOINTS_0`/`JOINTS_1`/`WEIGHTS_0`/`WEIGHTS_1` layouts fail with narrowed recook
+        // hints under all feature sets.
+        for (attr, comp, norm, hint_needle) in [
+            ("JOINTS_0", 5121u32, true, "JOINTS_0`/`JOINTS_1"),
+            ("JOINTS_1", 5121u32, true, "JOINTS_0`/`JOINTS_1"),
+            ("WEIGHTS_0", 5120u32, true, "WEIGHTS_0`/`WEIGHTS_1"),
+            ("WEIGHTS_1", 5120u32, true, "WEIGHTS_0`/`WEIGHTS_1"),
+        ] {
+            let doc_bad1 = serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": comp, "normalized": norm, "count": 3, "type": "VEC4" }
+                ],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, attr: 1 } }] }]
+            }))
+            .unwrap();
+            let err = load_gltf_bytes(&doc_bad1, &ext, &cfg)
+                .expect_err("invalid JOINTS_1/WEIGHTS_1 layout must fail loudly");
+            assert_eq!(err.code, "E-ASSET");
+            assert!(
+                err.message.contains(attr) && err.message.contains(hint_needle),
+                "unexpected error for invalid {attr}: {}",
+                err.message
+            );
+        }
+
+        // Valid `JOINTS_0`/`WEIGHTS_0` + `JOINTS_1`/`WEIGHTS_1` pass `validate_mesh_quantization`
+        // cleanly under all feature sets (tested directly so `--features render` doesn't require skin binding).
+        let doc_ok_sets = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": "data.bin", "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": joints_off, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": weights_off, "byteLength": 48 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": 0,
+                        "JOINTS_0": 1,
+                        "WEIGHTS_0": 2,
+                        "JOINTS_1": 1,
+                        "WEIGHTS_1": 2
+                    }
+                }]
+            }]
+        });
+        let parsed: crate::schema::GltfRoot = serde_json::from_value(doc_ok_sets).unwrap();
+        parsed.validate_header_and_limits().unwrap();
+        let mut warnings = Vec::new();
+        super::validate_mesh_quantization(&parsed, &[bin], &mut warnings).expect(
+            "valid JOINTS_0/WEIGHTS_0 + JOINTS_1/WEIGHTS_1 must pass quantization validation",
+        );
+        assert!(warnings.is_empty());
     }
 }
