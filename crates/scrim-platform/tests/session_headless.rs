@@ -314,6 +314,474 @@ fn focus_loss_releases_all_held_inputs_and_ignores_unfocused_events() {
 }
 
 #[test]
+fn issue_340_host_staged_pending_input_cancels_on_focus_loss_and_replays_bit_exact() {
+    reflect! {
+        struct PendingSeen {
+            held: f32,
+            presses: u32,
+            releases: u32,
+            extra_presses: u32,
+            dx: f32,
+        }
+    }
+
+    fn sample_pending(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        let value = PendingSeen {
+            held: ctx.action("use_item"),
+            presses: ctx.pressed("use_item"),
+            releases: ctx.released("use_item"),
+            extra_presses: ctx.pressed("extra"),
+            dx: ctx.action("look"),
+        };
+        *ctx.res_mut::<PendingSeen>()? = value;
+        Ok(())
+    }
+
+    let mut app = App::new();
+    app.tick_hz = 30;
+    app.resource(PendingSeen::default())
+        .action("use_item", "Use")
+        .action("extra", "Extra")
+        .action_delta("look", "Look");
+    app.system("case::sample_pending", sample_pending)
+        .writes::<PendingSeen>();
+    app.schedule("[[tick]]\nname = \"case::sample_pending\"")
+        .unwrap();
+
+    let parse_bindings = || {
+        Bindings::parse(
+            "[action.use_item]\nkeys=[\"Mouse0\"]\n[action.extra]\nkeys=[\"KeyW\"]\n[action.look]\nmouse=\"dx\"",
+        )
+        .unwrap()
+    };
+    let make_session = || {
+        LiveSession::new(
+            app.build(&Config::default()).unwrap(),
+            parse_bindings(),
+            &PlatformConfig::default(),
+        )
+        .unwrap()
+    };
+    let seen = |sim: &Sim| sim.world.resource::<PendingSeen>().clone();
+
+    // Helper implementing the documented 3-step host staging pattern:
+    // - Lifecycle events route immediately; Focused(false) also drops uncommitted gameplay events.
+    // - Gameplay input events only stage while session.focused() is true, stamped at the upcoming
+    //   tick's exact fixed-time start `sim.tick() * fixed_dt_s`.
+    let route_staged = |session: &mut LiveSession,
+                        pending: &mut Vec<(f64, PlatformEvent)>,
+                        event: PlatformEvent| {
+        match event {
+            PlatformEvent::Focused(false) => {
+                pending.clear();
+                session.handle_event(PlatformEvent::Focused(false)).unwrap();
+            }
+            PlatformEvent::Focused(true)
+            | PlatformEvent::Resized { .. }
+            | PlatformEvent::Occluded(_)
+            | PlatformEvent::CloseRequested => {
+                session.handle_event(event).unwrap();
+            }
+            PlatformEvent::Key { .. }
+            | PlatformEvent::MouseButton { .. }
+            | PlatformEvent::MouseMove { .. }
+            | PlatformEvent::Wheel { .. } => {
+                if session.focused() {
+                    let t = session.sim().tick() as f64 * session.clock().fixed_dt_s();
+                    pending.push((t, event));
+                }
+            }
+        }
+    };
+
+    // 1. Default immediate API control: Focused(false) releases held levels without retracting
+    //    already-written rising edges or mouse deltas from an earlier handle_event before the tick.
+    {
+        let mut live = make_session();
+        live.handle_event(PlatformEvent::MouseButton {
+            button: PlatformMouseButton::Left,
+            down: true,
+        })
+        .unwrap();
+        live.handle_event(PlatformEvent::MouseMove {
+            pos: (80.0, 40.0),
+            delta: (7.0, 0.0),
+        })
+        .unwrap();
+        assert_eq!(live.step_frame(1.0 / 120.0).unwrap(), 0);
+        live.handle_event(PlatformEvent::Focused(false)).unwrap();
+        live.handle_event(PlatformEvent::Focused(true)).unwrap();
+        assert_eq!(live.step_frame(1.0 / 30.0).unwrap(), 1);
+        let p = seen(live.sim());
+        assert_eq!(
+            (p.held, p.presses, p.releases, p.extra_presses, p.dx),
+            (0.0, 1, 1, 0, 7.0),
+            "immediate handle_event preserves already-written edge + delta across focus loss"
+        );
+        let replayed = Sim::replay(&app, &live.record(), Vec::new(), 1).unwrap();
+        assert_eq!(replayed.hash().unwrap(), live.sim().hash().unwrap());
+        assert_eq!(seen(&replayed), p);
+    }
+
+    // 2. Host-staged uninterrupted complete tap + look delta across a zero-step redraw:
+    //    keeps pending intact on 0-tick redraws, delivers (0, 1, 1, 7) on tick 0, and replays exact.
+    {
+        let mut live = make_session();
+        let mut pending = Vec::new();
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: true,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: false,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseMove {
+                pos: (80.0, 40.0),
+                delta: (7.0, 0.0),
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 120.0, &mut pending)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            pending.len(),
+            3,
+            "zero-step redraw must keep staged gameplay events intact"
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 30.0, &mut pending)
+                .unwrap(),
+            1
+        );
+        assert!(pending.is_empty());
+        let p = seen(live.sim());
+        assert_eq!(
+            (p.held, p.presses, p.releases, p.extra_presses, p.dx),
+            (0.0, 1, 1, 0, 7.0)
+        );
+        let replayed = Sim::replay(&app, &live.record(), Vec::new(), 1).unwrap();
+        assert_eq!(replayed.hash().unwrap(), live.sim().hash().unwrap());
+        assert_eq!(seen(&replayed), p);
+    }
+
+    // 3. Host-staged complete tap + look delta cancelled on focus loss before the first tick,
+    //    plus stray events arriving while unfocused must not leak when focus returns before tick 0.
+    {
+        let mut live = make_session();
+        let mut pending = Vec::new();
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: true,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: false,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseMove {
+                pos: (80.0, 40.0),
+                delta: (7.0, 0.0),
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 120.0, &mut pending)
+                .unwrap(),
+            0
+        );
+        assert_eq!(pending.len(), 3);
+
+        // Interruption: clear uncommitted gameplay events and release focus immediately.
+        route_staged(&mut live, &mut pending, PlatformEvent::Focused(false));
+        assert!(pending.is_empty());
+        assert!(!live.focused());
+
+        // Stray inputs while unfocused are dropped at staging time so they cannot leak on refocus.
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseMove {
+                pos: (90.0, 40.0),
+                delta: (11.0, 0.0),
+            },
+        );
+        assert!(pending.is_empty());
+
+        route_staged(&mut live, &mut pending, PlatformEvent::Focused(true));
+        assert!(live.focused());
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 30.0, &mut pending)
+                .unwrap(),
+            1
+        );
+        let p = seen(live.sim());
+        assert_eq!(
+            (p.held, p.presses, p.releases, p.extra_presses, p.dx),
+            (0.0, 0, 0, 0, 0.0),
+            "cancelled pre-tick tap and look delta must produce zero edges and zero delta"
+        );
+        let record = live.record();
+        assert!(
+            record.entries.is_empty(),
+            "cancelled pre-tick input must leave InputRecord completely empty"
+        );
+        let replayed = Sim::replay(&app, &record, Vec::new(), 1).unwrap();
+        assert_eq!(replayed.hash().unwrap(), live.sim().hash().unwrap());
+        assert_eq!(seen(&replayed), p);
+    }
+
+    // 4. Previously held control from committed tick 0 still releases cleanly on focus loss,
+    //    while uncommitted tick-1 press/delta are cancelled and committed tick-0 history is kept;
+    //    also exercises `step_with_timed_events_until`.
+    {
+        let mut live = make_session();
+        let mut pending = Vec::new();
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: true,
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events_until(1.0 / 30.0, &mut pending, |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap(),
+            1
+        );
+        let tick0 = seen(live.sim());
+        assert_eq!(
+            (
+                tick0.held,
+                tick0.presses,
+                tick0.releases,
+                tick0.extra_presses,
+                tick0.dx
+            ),
+            (1.0, 1, 0, 0, 0.0)
+        );
+        let tick0_hash = live.sim().hash().unwrap();
+
+        // Zero-step frame before tick 1: stage extra press + look delta, then lose focus.
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseMove {
+                pos: (80.0, 40.0),
+                delta: (7.0, 0.0),
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events_until(1.0 / 120.0, &mut pending, |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(pending.len(), 2);
+
+        route_staged(&mut live, &mut pending, PlatformEvent::Focused(false));
+        assert!(pending.is_empty());
+        route_staged(&mut live, &mut pending, PlatformEvent::Focused(true));
+
+        // Step tick 1 with an early-stop break after tick 1; committed tick 0 must stay intact,
+        // previously held Mouse0 must release (0/0/1), and cancelled KeyW/delta must be 0.
+        assert_eq!(
+            live.step_with_timed_events_until(2.0 / 30.0, &mut pending, |sim| {
+                if sim.tick() >= 2 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(live.sim().tick(), 2);
+        let tick1 = seen(live.sim());
+        assert_eq!(
+            (
+                tick1.held,
+                tick1.presses,
+                tick1.releases,
+                tick1.extra_presses,
+                tick1.dx
+            ),
+            (0.0, 0, 1, 0, 0.0),
+            "previously held button must release while uncommitted press/delta vanish"
+        );
+        let record = live.record();
+        let replayed_t1 = Sim::replay(&app, &record, Vec::new(), 1).unwrap();
+        assert_eq!(replayed_t1.hash().unwrap(), tick0_hash);
+        assert_eq!(seen(&replayed_t1), tick0);
+        let replayed_t2 = Sim::replay(&app, &record, Vec::new(), 2).unwrap();
+        assert_eq!(replayed_t2.hash().unwrap(), live.sim().hash().unwrap());
+        assert_eq!(seen(&replayed_t2), tick1);
+    }
+
+    // 5. In-game modal open while the OS window stays focused: clear uncommitted gameplay input,
+    //    release previously held controls via Focused(false)+Focused(true) while focused() stays
+    //    true, suppress gameplay staging while the modal owns input, then accept post-modal input.
+    {
+        let mut live = make_session();
+        let mut pending = Vec::new();
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                down: true,
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 30.0, &mut pending)
+                .unwrap(),
+            1
+        );
+        let tick0 = seen(live.sim());
+        assert_eq!(
+            (
+                tick0.held,
+                tick0.presses,
+                tick0.releases,
+                tick0.extra_presses,
+                tick0.dx
+            ),
+            (1.0, 1, 0, 0, 0.0)
+        );
+        let tick0_hash = live.sim().hash().unwrap();
+
+        // Sub-tick press + look delta right before the modal opens on a zero-step frame.
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        );
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::MouseMove {
+                pos: (80.0, 40.0),
+                delta: (7.0, 0.0),
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 120.0, &mut pending)
+                .unwrap(),
+            0
+        );
+        assert_eq!(pending.len(), 2);
+
+        // Modal opens without OS focus loss: drop uncommitted gameplay input and release held
+        // controls without leaving `live.focused()` wedged `false`.
+        pending.clear();
+        if live.focused() {
+            live.handle_event(PlatformEvent::Focused(false)).unwrap();
+            live.handle_event(PlatformEvent::Focused(true)).unwrap();
+        }
+        assert!(
+            live.focused(),
+            "in-game modal release must preserve focused()"
+        );
+
+        // Tick 1 executes while modal is open: held Mouse0 releases, cancelled KeyW/delta vanish.
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 30.0, &mut pending)
+                .unwrap(),
+            1
+        );
+        let tick1 = seen(live.sim());
+        assert_eq!(
+            (
+                tick1.held,
+                tick1.presses,
+                tick1.releases,
+                tick1.extra_presses,
+                tick1.dx
+            ),
+            (0.0, 0, 1, 0, 0.0)
+        );
+
+        // Modal closes (no OS Focused(true) ever arrives): gameplay input must still stage and run.
+        route_staged(
+            &mut live,
+            &mut pending,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        );
+        assert_eq!(
+            live.step_with_timed_events(1.0 / 30.0, &mut pending)
+                .unwrap(),
+            1
+        );
+        let tick2 = seen(live.sim());
+        assert_eq!(
+            (
+                tick2.held,
+                tick2.presses,
+                tick2.releases,
+                tick2.extra_presses,
+                tick2.dx
+            ),
+            (0.0, 0, 0, 1, 0.0)
+        );
+
+        let record = live.record();
+        let replayed_t1 = Sim::replay(&app, &record, Vec::new(), 1).unwrap();
+        assert_eq!(replayed_t1.hash().unwrap(), tick0_hash);
+        let replayed_t3 = Sim::replay(&app, &record, Vec::new(), 3).unwrap();
+        assert_eq!(replayed_t3.hash().unwrap(), live.sim().hash().unwrap());
+        assert_eq!(seen(&replayed_t3), tick2);
+    }
+}
+
+#[test]
 fn canonical_key_and_mouse_names_are_unique_and_duplicate_press_fires_command_once() {
     let key_names: BTreeSet<&str> = ALL_PLATFORM_KEYS
         .into_iter()

@@ -249,10 +249,53 @@ A drawn menu alone does not decide who gets input.
   doubled scale, the last item in a long list and focus loss while a key is held.
   Check `ui::readable` (which already checks `ui::no_unreachable_focus`). Also assert the gameplay
   consequence, such as an unchanged ammunition count.
+- **Cancel uncommitted presses and mouse deltas on focus loss between ticks:**
+  `LiveSession::handle_event` writes rising edges, mouse deltas, and bound commands
+  straight into `Sim` so short taps work normally, and `PlatformEvent::Focused(false)`
+  calls `Bindings::release_all` to release held levels without retracting edges,
+  deltas, or bound commands already written before the next fixed tick.
+  (`DesktopRunner` and `OverlappedDesktopRunner` route events immediately through
+  `handle_event` and step via `step_frame_observing`.) In a custom host loop driving
+  [`LiveSession`](../crates/scrim-platform/src/session.rs) directly, cancel uncommitted
+  sub-tick gameplay input on focus loss or a modal open without advancing simulation
+  time or breaking replay:
+
+  1. Route window lifecycle events (`Focused`, `Resized`, `Occluded`, `CloseRequested`)
+     immediately to `LiveSession::handle_event`, and route menu input directly to your
+     host UI consumer instead of `LiveSession`. While `session.focused()` is `true` and
+     no modal or menu owns input, stage live gameplay events (`Key`, `MouseButton`,
+     `MouseMove`, `Wheel`) in a dedicated host-owned `Vec<(f64, PlatformEvent)>`
+     stamped with `session.sim().tick() as f64 * session.clock().fixed_dt_s()`.
+     (Guarding staging on `session.focused()` prevents stray events while unfocused
+     from leaking if focus returns before the next fixed tick; keeping live input in
+     its own vector avoids wiping future scripted events on `clear()`. Note that an
+     immediate `Resized` updates `surface_size` before dispatch, so staged
+     `MouseMove::pos` normalizes against dispatch-time size while `delta` is
+     unaffected.)
+  2. On an interruption before the next fixed tick, clear the uncommitted vector
+     (`pending.clear()`) so uncommitted presses, deltas, and bound commands vanish and
+     committed `InputRecord` history stays intact, then release previously held
+     controls from committed ticks:
+     - **OS focus loss:** call `session.handle_event(PlatformEvent::Focused(false))?`
+       (leaving `session.focused() == false` until the OS sends `Focused(true)`).
+     - **In-game modal/menu open while the window stays focused:** because
+       `LiveSession` does not expose a standalone `release_all` helper (calling
+       `bindings_mut` and `sim_mut` together borrows `&mut session` twice), release
+       held controls without leaving `focused()` wedged `false` via:
+       ```rust
+       if session.focused() {
+           session.handle_event(PlatformEvent::Focused(false))?;
+           session.handle_event(PlatformEvent::Focused(true))?;
+       }
+       ```
+  3. Advance with `LiveSession::step_with_timed_events` or
+     `LiveSession::step_with_timed_events_until`, keeping `pending` intact across
+     redraws that run zero fixed ticks.
 
 ```sh
 cargo run --locked -p scrim-core --example paused_equipment
 cargo test --locked -p scrim-core --test paused_equipment
+cargo test --locked --manifest-path crates/scrim-platform/Cargo.toml --test session_headless issue_340_
 ```
 
 ## Inspect a frame
