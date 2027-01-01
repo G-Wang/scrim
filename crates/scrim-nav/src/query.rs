@@ -2995,15 +2995,19 @@ struct PinchSeg {
 }
 
 /// Exact closed XZ segment-segment intersection via `orient2d_sign` (adaptive `f64` + Shewchuk
-/// expansion fallback), used to reject Dijkstra detour edges that thread a `< 1e-3 m` pinched
-/// two-cylinder center-to-center segment `[c_a, c_b]`.
+/// expansion fallback), shared by Dijkstra `< 1e-3 m` pinched two-cylinder rejection and
+/// `steering::try_connected_surface_point`'s passable portal-edge crossing checks.
 ///
-/// Closed-endpoint touches (`o1 == 0` / `o2 == 0` inside `[a, b]`) are intentionally sealed so
-/// a two-hop detour `side_a -> vertex_on_pinch -> side_b` cannot step across `[c_a, c_b]` (whereas
-/// unobstructed direct straight chords—including post-A* funnel pulling, portal refinement, and
-/// shortcutting—bypass Dijkstra detours).
+/// Closed-endpoint touches (`o1 == 0` / `o2 == 0` inside `[a, b]`) return `true` so two-hop
+/// detours cannot step across a pinched segment `[c_a, c_b]` and portal-edge traversal cleanly
+/// handles straight micro-steps touching a shared polygon vertex.
 #[inline]
-fn segments_intersect_xz_exact(p: [f64; 2], q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+pub(crate) fn segments_intersect_xz_exact(
+    p: [f64; 2],
+    q: [f64; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+) -> bool {
     if dmath::max_f64(p[0], q[0]) < dmath::min_f64(a[0], b[0])
         || dmath::max_f64(a[0], b[0]) < dmath::min_f64(p[0], q[0])
         || dmath::max_f64(p[1], q[1]) < dmath::min_f64(a[1], b[1])

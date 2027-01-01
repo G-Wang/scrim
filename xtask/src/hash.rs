@@ -12835,8 +12835,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            // Updated for #311 walkable-LOS corner guard & corridor-side clearance steering in Part 3 crowd sim (dev == release bit-identical).
-            Some(&0x7adc_7dd5_1ec7_ab1b)
+            // Updated for #320 representable surface-confined obstacle push-out around Part 3 rotated cuboid (dev == release bit-identical).
+            Some(&0x8ebc_f1a6_47b0_c1c4)
         );
         assert_eq!(
             report
@@ -13042,7 +13042,7 @@ mod tests {
             report.cases.get("m8::kit_surface_authoring_hash"),
             Some(&0x2b44_dfd3_0ac5_6e17)
         );
-        assert_eq!(report.aggregate_hash, 0xb376_f20a_10ca_bdb6);
+        assert_eq!(report.aggregate_hash, 0x951f_bd26_699c_dfb8);
     }
 
     #[test]

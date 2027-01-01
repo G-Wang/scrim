@@ -5,6 +5,8 @@
 mod lanes;
 use lanes::Obstacles;
 
+use std::collections::BTreeSet;
+
 use scrim_core::{Ctx, Entity, Error, Transform};
 use scrim_math::dmath;
 use scrim_math::glam::Vec3;
@@ -15,10 +17,11 @@ use crate::nav_err;
 use crate::query::{
     ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz, find_path,
     move_along_surface, nearest_point, raycast_nav, raycast_nav_checked,
+    segments_intersect_xz_exact,
 };
 use crate::types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,
-    NavObstacle, NavTelemetry, validate_nav_transform, vec3_in_range,
+    NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform, vec3_in_range,
 };
 
 struct AgentWork {
@@ -245,10 +248,820 @@ fn braking_step_vel(aw: &AgentWork, target_v: Vec3, dt: f32) -> Vec3 {
     step_velocity(aw, target_v, dt).0
 }
 
+#[inline]
+fn step_f32_toward(v: f32, dir: f32) -> f32 {
+    let out = if dir > 0.0 {
+        dmath::min(v.next_up(), MAX_NAV_COORD)
+    } else if dir < 0.0 {
+        dmath::max(v.next_down(), -MAX_NAV_COORD)
+    } else {
+        v
+    };
+    if out == 0.0 { 0.0 } else { out }
+}
+
+/// Computes a representable `f32` XZ target clear of `obs.push_out_xz(_, radius)` starting from
+/// `cur_pos` given initial penetration `(n, pen)`.
+///
+/// Returns `clamp_nav_pos(cur_pos + n * pen)` unchanged whenever that point already satisfies
+/// `obs.push_out_xz(_, radius).is_none()` (preserving bit-exact parity on already-clear steps).
+/// Only when `f32` rounding leaves the point strictly inside `obs`'s open interior does this
+/// advance outward by minimal representable `f32` steps (exact residual first, then smaller
+/// single-axis step, larger single-axis step, then diagonal step) so coordinates of any
+/// magnitude up to `MAX_NAV_COORD` — including mixed-magnitude `(1.0, 99_990.0)` — clear the
+/// exact boundary predicate accepted by `find_path`.
+fn push_out_target_clear(
+    obs: &ObstacleFootprint,
+    cur_pos: Vec3,
+    radius: f32,
+    n: Vec3,
+    pen: f32,
+) -> Vec3 {
+    let mut desired = clamp_nav_pos(Vec3::new(
+        cur_pos.x + n.x * pen,
+        cur_pos.y,
+        cur_pos.z + n.z * pen,
+    ));
+    let Some(mut cur_push) = obs.push_out_xz(desired, radius) else {
+        return desired;
+    };
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+    for iter in 0..8 {
+        let (rn, rpen) = cur_push;
+        let direct = clamp_nav_pos(Vec3::new(
+            canon(desired.x + rn.x * rpen),
+            desired.y,
+            canon(desired.z + rn.z * rpen),
+        ));
+        if direct != desired && obs.push_out_xz(direct, radius).is_none() {
+            return direct;
+        }
+        let base = if direct != desired { direct } else { desired };
+        let ux = step_f32_toward(base.x, rn.x);
+        let uz = step_f32_toward(base.z, rn.z);
+        let dx_abs = (ux - base.x).abs();
+        let dz_abs = (uz - base.z).abs();
+        let cand_x = Vec3::new(ux, base.y, canon(base.z));
+        let cand_z = Vec3::new(canon(base.x), base.y, uz);
+        let both = Vec3::new(ux, base.y, uz);
+        // Try the smaller non-zero single-axis step first to avoid jumping a large-coordinate
+        // axis when a small-coordinate axis already clears, then the other axis, then diagonal.
+        let (first_axis, second_axis) = if dx_abs > 0.0 && (dz_abs == 0.0 || dx_abs <= dz_abs) {
+            (cand_x, cand_z)
+        } else {
+            (cand_z, cand_x)
+        };
+        for cand in [first_axis, second_axis, both] {
+            if cand != desired && obs.push_out_xz(cand, radius).is_none() {
+                return cand;
+            }
+        }
+        let next = if both != desired {
+            both
+        } else if second_axis != desired {
+            second_axis
+        } else if first_axis != desired {
+            first_axis
+        } else {
+            break;
+        };
+        desired = next;
+        if iter + 1 < 8 {
+            cur_push = match obs.push_out_xz(desired, radius) {
+                None => return desired,
+                Some(p) => p,
+            };
+        }
+    }
+    desired
+}
+
+/// Evaluates `cand` strictly on the connected walkable navmesh surface reachable from `start`
+/// along straight XZ segment `[start.pos, cand]` without invoking `move_along_surface`'s
+/// `1e-5 m` minimum-step cutoff.
+///
+/// Succeeds iff `start.poly` is walkable and either `cand` lies inside `start.poly` under exact
+/// `is_in_poly_xz_exact`, or a portal traversal crosses only passable shared portal edges
+/// intersecting `[start.pos, cand]` into a walkable polygon containing `cand` (using a
+/// zero-allocation 16-poly stack fast path and falling back to an `O(K log K)` `BTreeSet`
+/// visited set only on `> 16`-poly high-valence vertex fans; closed-endpoint intersection permits
+/// straight micro-steps through a connected shared vertex). Never crosses walls, chasms, masked
+/// polygons, or disconnected floors/decks.
+fn try_connected_surface_point(
+    mesh: &NavMesh,
+    start: NavPoint,
+    cand: Vec3,
+    area_mask: u32,
+) -> Option<NavPoint> {
+    if !cand.is_finite() {
+        return None;
+    }
+    let polys = mesh.polys();
+    let start_poly = polys.get(start.poly as usize)?;
+    if (start_poly.area_mask & area_mask) == 0 {
+        return None;
+    }
+    let cx = cand.x as f64;
+    let cz = cand.z as f64;
+    let finish = |poly_idx: u32| -> NavPoint {
+        let surf_y = mesh.poly_surface_y(poly_idx, cand.x, cand.z);
+        let (clamped, _) = mesh.closest_point_on_poly(poly_idx, Vec3::new(cand.x, surf_y, cand.z));
+        NavPoint {
+            pos: clamped,
+            poly: poly_idx,
+            dist_sq: 0.0,
+        }
+    };
+    if mesh.is_in_poly_xz_exact(start.poly, cx, cz) {
+        return Some(finish(start.poly));
+    }
+
+    let verts = mesh.vertices();
+    let p0 = [start.pos.x as f64, start.pos.z as f64];
+    let p1 = [cx, cz];
+    let mut visited_stack = [u32::MAX; 16];
+    let mut queue_stack = [0u32; 16];
+    visited_stack[0] = start.poly;
+    queue_stack[0] = start.poly;
+    let mut stack_len = 1usize;
+    let mut head = 0usize;
+    let mut overflow_visited: Option<BTreeSet<u32>> = None;
+    let mut overflow_queue: Option<Vec<u32>> = None;
+
+    loop {
+        let cur_idx = if let Some(ref q) = overflow_queue {
+            if head >= q.len() {
+                break;
+            }
+            q[head]
+        } else {
+            if head >= stack_len {
+                break;
+            }
+            queue_stack[head]
+        };
+        head += 1;
+        let poly = &polys[cur_idx as usize];
+        let n = poly.verts.len();
+        for ei in 0..n {
+            let Some(nb) = poly.neighbors[ei] else {
+                continue;
+            };
+            if (polys[nb as usize].area_mask & area_mask) == 0 {
+                continue;
+            }
+            let already_seen = if let Some(ref v) = overflow_visited {
+                v.contains(&nb)
+            } else {
+                visited_stack[..stack_len].contains(&nb)
+            };
+            if already_seen {
+                continue;
+            }
+            let va = verts[poly.verts[ei] as usize];
+            let vb = verts[poly.verts[(ei + 1) % n] as usize];
+            if !segments_intersect_xz_exact(
+                p0,
+                p1,
+                [va.x as f64, va.z as f64],
+                [vb.x as f64, vb.z as f64],
+            ) {
+                continue;
+            }
+            if mesh.is_in_poly_xz_exact(nb, cx, cz) {
+                return Some(finish(nb));
+            }
+            if let (Some(v), Some(q)) = (&mut overflow_visited, &mut overflow_queue) {
+                v.insert(nb);
+                q.push(nb);
+            } else if stack_len < visited_stack.len() {
+                visited_stack[stack_len] = nb;
+                queue_stack[stack_len] = nb;
+                stack_len += 1;
+            } else {
+                let mut v = BTreeSet::new();
+                v.extend(visited_stack[..stack_len].iter().copied());
+                v.insert(nb);
+                let mut q = Vec::with_capacity(stack_len * 2);
+                q.extend_from_slice(&queue_stack[..stack_len]);
+                q.push(nb);
+                overflow_visited = Some(v);
+                overflow_queue = Some(q);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates `cand` on the connected surface near a blocking wall edge whose outward normal is
+/// `out_n`, falling back to a 1-ULP inward step along `-out_n` so `0.5 ULP` rounding along
+/// oblique/diagonal wall edges never rejects a valid on-edge escape point.
+#[inline]
+fn try_wall_edge_surface_point(
+    mesh: &NavMesh,
+    anchor: NavPoint,
+    cand: Vec3,
+    out_n: Vec3,
+    area_mask: u32,
+) -> Option<NavPoint> {
+    if let Some(np) = try_connected_surface_point(mesh, anchor, cand, area_mask) {
+        return Some(np);
+    }
+    let nudged = Vec3::new(
+        step_f32_toward(cand.x, -out_n.x),
+        cand.y,
+        step_f32_toward(cand.z, -out_n.z),
+    );
+    if nudged != cand {
+        return try_connected_surface_point(mesh, anchor, nudged, area_mask);
+    }
+    None
+}
+
+/// Returns the distance along a sloped edge (`dir_y = dy / ds`) to reach the minimal
+/// representable `f32` strictly outside an obstacle's closed vertical band
+/// `[y_lo_band, y_hi_band]`, or `None` if already outside, moving away, or if clearing vertically
+/// would exceed `±MAX_NAV_COORD`.
+#[inline]
+fn vertical_band_exit_s(y_cur: f64, y_lo_band: f64, y_hi_band: f64, dir_y: f64) -> Option<f64> {
+    if dir_y > 0.0 && y_cur <= y_hi_band {
+        let mut y_target = y_hi_band as f32;
+        if (y_target as f64) <= y_hi_band {
+            y_target = y_target.next_up();
+        }
+        if y_target.is_finite() && y_target <= MAX_NAV_COORD {
+            return Some(((y_target as f64) - y_cur) / dir_y);
+        }
+    } else if dir_y < 0.0 && y_cur >= y_lo_band {
+        let mut y_target = y_lo_band as f32;
+        if (y_target as f64) >= y_lo_band {
+            y_target = y_target.next_down();
+        }
+        if y_target.is_finite() && y_target >= -MAX_NAV_COORD {
+            return Some((y_cur - (y_target as f64)) / (-dir_y));
+        }
+    }
+    None
+}
+
+/// Attempts a bounded single-step tangent escape along any blocking boundary edge of
+/// `base_np.poly` that `obs`'s outward normal pushes into obliquely.
+///
+/// Parameterizes the blocking wall edge `[va, vb]` in `f64` (eliminating stacked `f32` drift off
+/// shallow non-45° diagonal walls and large-coordinate `slide_end` collapse), uses
+/// `obs.blocked_interval_on_segment` to jump straight to the exact obstacle exit along the
+/// outward-aligned tangent direction `sign(rn · t)` (intentionally avoiding reversing toward the
+/// obstacle center around a tight corner, and avoiding `move_along_surface`'s `1e-4 m` inward
+/// wall pullback or `1e-5 m` early-out), and verifies the landed point via
+/// `try_wall_edge_surface_point` + `obs.push_out_xz`. Returns `Some(clear_np)` only when a
+/// strictly clear connected-surface point is reached, so head-on pins and genuinely sealed pockets
+/// return `None` with zero drift.
+fn try_wall_tangent_escape(
+    mesh: &NavMesh,
+    base_np: NavPoint,
+    area_mask: u32,
+    obs: &ObstacleFootprint,
+    radius: f32,
+) -> Option<NavPoint> {
+    let (rn, rpen) = obs.push_out_xz(base_np.pos, radius)?;
+    let polys = mesh.polys();
+    let poly = polys.get(base_np.poly as usize)?;
+    if (poly.area_mask & area_mask) == 0 {
+        return None;
+    }
+    let verts = mesh.vertices();
+    let n = poly.verts.len();
+    let mut best_clear: Option<(f32, NavPoint)> = None;
+
+    // Derive bounding radius directly from `half_extents` rather than trusting cached fields.
+    let obs_bound_r = match obs.kind {
+        ObstacleShape::Cylinder => dmath::max_f64(obs.half_extents.x as f64, 0.0),
+        ObstacleShape::Box => {
+            let hx = dmath::max_f64(obs.half_extents.x as f64, 0.0);
+            let hz = dmath::max_f64(obs.half_extents.z as f64, 0.0);
+            (hx * hx + hz * hz).sqrt()
+        }
+    };
+    let bx = base_np.pos.x as f64;
+    let bz = base_np.pos.z as f64;
+    let base_ulp = dmath::max_f64(
+        (base_np.pos.x.next_up() - base_np.pos.x).abs() as f64,
+        (base_np.pos.z.next_up() - base_np.pos.z).abs() as f64,
+    );
+    let near_wall_tol = dmath::max_f64(dmath::max_f64((rpen as f64) * 1.5, 2e-4), base_ulp * 2.0);
+    let max_coord_f64 = MAX_NAV_COORD as f64;
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+
+    for ei in 0..n {
+        let is_blocking = match poly.neighbors[ei] {
+            None => true,
+            Some(nb) => (polys[nb as usize].area_mask & area_mask) == 0,
+        };
+        if !is_blocking {
+            continue;
+        }
+        let va = verts[poly.verts[ei] as usize];
+        let vb = verts[poly.verts[(ei + 1) % n] as usize];
+        let va_x = va.x as f64;
+        let va_z = va.z as f64;
+        let ex = vb.x as f64 - va_x;
+        let ez = vb.z as f64 - va_z;
+        let e_len_sq = ex * ex + ez * ez;
+        let e_len = e_len_sq.sqrt();
+        if e_len <= 1e-9 {
+            continue;
+        }
+        let tx = ex / e_len;
+        let tz = ez / e_len;
+        let out_nx = -tz;
+        let out_nz = tx;
+        let out_n = Vec3::new(out_nx as f32, 0.0, out_nz as f32);
+        let push_into_wall = out_nx * (rn.x as f64) + out_nz * (rn.z as f64);
+        if push_into_wall <= 1e-6 {
+            continue;
+        }
+        // Only engage wall-tangent escape for walls actually near `base_np.pos` along the push ray.
+        let inward_dist = (va_x - bx) * out_nx + (va_z - bz) * out_nz;
+        let wall_inward_tol = dmath::min_f64(
+            near_wall_tol,
+            (rpen as f64) * push_into_wall + dmath::max_f64(2e-4, base_ulp * 2.0),
+        );
+        if inward_dist > wall_inward_tol {
+            continue;
+        }
+        let dot_t = (rn.x as f64) * tx + (rn.z as f64) * tz;
+        if dot_t.abs() <= 1e-6 {
+            // Strictly perpendicular wall pin: no oblique escape direction.
+            continue;
+        }
+        let (dir_x, dir_z) = if dot_t > 0.0 { (tx, tz) } else { (-tx, -tz) };
+
+        // Project `base_np.pos` outward onto the blocking wall edge `[va, vb]` in `f64` when
+        // strictly closer to the edge, locking the slide line onto `va -> vb` whenever anchored
+        // on the wall so single-cast `f32` probes stay within <= 0.5 ULP of arbitrary slopes.
+        let u_raw = ((bx - va_x) * ex + (bz - va_z) * ez) / e_len_sq;
+        let u_clamped = dmath::clamp_f64(u_raw, 0.0, 1.0);
+        let proj_x64 = va_x + ex * u_clamped;
+        let proj_z64 = va_z + ez * u_clamped;
+        // Require the *finite* blocking edge `[va, vb]` (not merely its infinite line) to lie
+        // within `near_wall_tol` of `base_np.pos` so collinear passable portals never hijack a
+        // distant blocking edge or teleport onto its far endpoint.
+        let seg_dx = bx - proj_x64;
+        let seg_dz = bz - proj_z64;
+        if seg_dx * seg_dx + seg_dz * seg_dz > near_wall_tol * near_wall_tol {
+            continue;
+        }
+        let span_tol = dmath::max_f64(1e-6, base_ulp) / e_len;
+        let on_edge_span = u_raw >= -span_tol && u_raw <= 1.0 + span_tol;
+        let mut anchor_np = base_np;
+        let mut anchor_pen = rpen;
+        let mut line_x0 = bx;
+        let mut line_z0 = bz;
+        let mut on_wall_line = false;
+        if inward_dist > 0.0 && on_edge_span {
+            let proj = Vec3::new(
+                canon(proj_x64 as f32),
+                base_np.pos.y,
+                canon(proj_z64 as f32),
+            );
+            if let Some(proj_np) =
+                try_wall_edge_surface_point(mesh, base_np, proj, out_n, area_mask)
+            {
+                match obs.push_out_xz(proj_np.pos, radius) {
+                    None => {
+                        let d2 = dist_sq_xz(base_np.pos, proj_np.pos);
+                        if best_clear.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                            best_clear = Some((d2, proj_np));
+                        }
+                        continue;
+                    }
+                    Some((_, p)) if p <= rpen => {
+                        anchor_np = proj_np;
+                        anchor_pen = p;
+                        line_x0 = proj_x64;
+                        line_z0 = proj_z64;
+                        on_wall_line = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        } else if inward_dist.abs() <= dmath::max_f64(1e-6, base_ulp) && on_edge_span {
+            line_x0 = va_x + ex * u_clamped;
+            line_z0 = va_z + ez * u_clamped;
+            on_wall_line = true;
+        }
+
+        let ax_ulp =
+            (step_f32_toward(anchor_np.pos.x, dir_x as f32) - anchor_np.pos.x).abs() as f64;
+        let az_ulp =
+            (step_f32_toward(anchor_np.pos.z, dir_z as f32) - anchor_np.pos.z).abs() as f64;
+        let anchor_ulp = dmath::max_f64(ax_ulp, az_ulp);
+
+        let r_eff = obs_bound_r + dmath::max_f64(radius as f64, 0.0);
+        let p_eff = dmath::max_f64(anchor_pen as f64, 0.0);
+        let sin_t = dot_t.abs();
+        let chord_cap = (2.0 * r_eff * p_eff).sqrt();
+        let face_cap = p_eff / sin_t;
+        let raw_cap = dmath::min_f64(
+            dmath::max_f64(chord_cap, face_cap) * 1.25 + 1e-4,
+            dmath::max_f64(p_eff * 8.0, 2.0 * r_eff) + 1.0,
+        );
+        // Floor `slide_cap` to at least `4 * anchor_ulp` so large-coordinate diagonal walls
+        // (e.g. `99_990.0` where `ULP = 7.8e-3 m`) never collapse `slide_end == anchor_np.pos`.
+        let slide_cap = dmath::max_f64(raw_cap, anchor_ulp * 4.0);
+
+        let v_end = if dot_t > 0.0 { vb } else { va };
+        let end_ulp = dmath::max_f64(
+            anchor_ulp,
+            dmath::max_f64(
+                (v_end.x.next_up() - v_end.x).abs() as f64,
+                (v_end.z.next_up() - v_end.z).abs() as f64,
+            ),
+        );
+        let edge_rem = dmath::max_f64(
+            ((v_end.x as f64) - line_x0) * dir_x + ((v_end.z as f64) - line_z0) * dir_z,
+            0.0,
+        );
+        let ey = (vb.y as f64) - (va.y as f64);
+        let dir_y = if dot_t > 0.0 { ey / e_len } else { -ey / e_len };
+
+        let end_x64 = dmath::clamp_f64(line_x0 + dir_x * slide_cap, -max_coord_f64, max_coord_f64);
+        let end_z64 = dmath::clamp_f64(line_z0 + dir_z * slide_cap, -max_coord_f64, max_coord_f64);
+        let slide_end = Vec3::new(
+            canon(end_x64 as f32),
+            anchor_np.pos.y,
+            canon(end_z64 as f32),
+        );
+
+        // On sloped blocking edges (`dir_y != 0.0`) when anchored on the edge span `[va, vb]`,
+        // first test the finite edge segment up to `min(slide_cap, edge_rem)` with its true linear
+        // elevation so vertical-band exits (`y > obs.max_y + 0.5` or `y < obs.min_y - 0.5`) stop
+        // right at the vertical clearance point instead of overshooting to the horizontal XZ rim
+        // (or past a tight corner). If the obstacle still covers the entire finite edge, fall back
+        // to the flat XZ segment so portal-split walls continuing onto flat neighbors still clear
+        // horizontally.
+        let s_exit_edge = if dir_y != 0.0 && edge_rem > 0.0 && on_edge_span {
+            let s_edge = dmath::min_f64(slide_cap, edge_rem);
+            let edge_end = if s_edge == edge_rem && on_wall_line {
+                Vec3::new(canon(v_end.x), v_end.y, canon(v_end.z))
+            } else {
+                let ex_e =
+                    dmath::clamp_f64(line_x0 + dir_x * s_edge, -max_coord_f64, max_coord_f64);
+                let ez_e =
+                    dmath::clamp_f64(line_z0 + dir_z * s_edge, -max_coord_f64, max_coord_f64);
+                let ey_e = dmath::clamp_f64(
+                    (anchor_np.pos.y as f64) + dir_y * s_edge,
+                    -max_coord_f64,
+                    max_coord_f64,
+                );
+                Vec3::new(canon(ex_e as f32), ey_e as f32, canon(ez_e as f32))
+            };
+            let seg_edge_s =
+                (edge_end.x as f64 - line_x0) * dir_x + (edge_end.z as f64 - line_z0) * dir_z;
+            match obs.blocked_interval_on_segment(anchor_np.pos, edge_end, radius) {
+                Some((_, t1_y)) if t1_y < 1.0 => {
+                    Some(dmath::max_f64(seg_edge_s * (t1_y as f64), 0.0))
+                }
+                None => Some(0.0),
+                Some(_) => {
+                    // `round_interval_outward_f32` can widen `t1_f64 < 1.0` up to `1.0_f32` even
+                    // when `edge_end` itself is already clear of `obs`'s vertical band.
+                    if obs.push_out_xz(edge_end, radius).is_none() {
+                        Some(dmath::max_f64(seg_edge_s, 0.0))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let seg_s = (slide_end.x as f64 - line_x0) * dir_x + (slide_end.z as f64 - line_z0) * dir_z;
+        let s_exit = if let Some(s_e) = s_exit_edge {
+            s_e
+        } else {
+            match obs.blocked_interval_on_segment(anchor_np.pos, slide_end, radius) {
+                Some((_, t1)) if t1 < 1.0 => dmath::max_f64(seg_s * (t1 as f64), 0.0),
+                None => 0.0,
+                Some(_) => continue,
+            }
+        };
+
+        let dom_dir = dmath::max_f64(dir_x.abs(), dir_z.abs());
+        let s_max = slide_cap * 2.0 + anchor_ulp * 16.0;
+        let y_lo_band = (obs.min_y as f64) - 0.5;
+        let y_hi_band = (obs.max_y as f64) + 0.5;
+        let mut s_cand = s_exit;
+        let mut step_scale = 1.0_f64;
+        let mut last_surface = anchor_np;
+        for _ in 0..12 {
+            let cx =
+                dmath::clamp_f64(line_x0 + dir_x * s_cand, -max_coord_f64, max_coord_f64) as f32;
+            let cz =
+                dmath::clamp_f64(line_z0 + dir_z * s_cand, -max_coord_f64, max_coord_f64) as f32;
+            let cand = Vec3::new(canon(cx), anchor_np.pos.y, canon(cz));
+            let (cur_n, cur_pen, stuck_on_surface) = if let Some(stepped) =
+                try_wall_edge_surface_point(mesh, anchor_np, cand, out_n, area_mask)
+            {
+                match obs.push_out_xz(stepped.pos, radius) {
+                    None => {
+                        let d2 = dist_sq_xz(base_np.pos, stepped.pos);
+                        if best_clear.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                            best_clear = Some((d2, stepped));
+                        }
+                        break;
+                    }
+                    Some((n_i, p_i)) => {
+                        let progressed = ((stepped.pos.x as f64) - (last_surface.pos.x as f64))
+                            * dir_x
+                            + ((stepped.pos.z as f64) - (last_surface.pos.z as f64)) * dir_z
+                            > 0.0;
+                        if !progressed {
+                            step_scale = dmath::min_f64(step_scale * 2.0, 512.0);
+                            (n_i, p_i, true)
+                        } else {
+                            last_surface = stepped;
+                            step_scale = 1.0;
+                            (n_i, p_i, false)
+                        }
+                    }
+                }
+            } else {
+                // If `s_exit` or a quantized step overshot the finite blocking edge `[va, vb]`
+                // past `v_end`, probe `v_end` once before abandoning this edge so clear corner
+                // vertices are not missed.
+                if edge_rem > 0.0 && s_cand + end_ulp >= edge_rem {
+                    let v_end_cand = Vec3::new(canon(v_end.x), v_end.y, canon(v_end.z));
+                    if let Some(stepped) =
+                        try_wall_edge_surface_point(mesh, anchor_np, v_end_cand, out_n, area_mask)
+                        && obs.push_out_xz(stepped.pos, radius).is_none()
+                    {
+                        let d2 = dist_sq_xz(base_np.pos, stepped.pos);
+                        if best_clear.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                            best_clear = Some((d2, stepped));
+                        }
+                    }
+                }
+                break;
+            };
+
+            let x_ulp = (step_f32_toward(cand.x, dir_x as f32) - cand.x).abs() as f64;
+            let z_ulp = (step_f32_toward(cand.z, dir_z as f32) - cand.z).abs() as f64;
+            let xz_step = dmath::max_f64(x_ulp, z_ulp) / dom_dir;
+            // Incorporate remaining tangent exit distance so origin-crossing `cand ≈ 0.0` (where
+            // `x_ulp` is `1.4e-45`) clears residual overlap directly instead of stalling.
+            let cur_dot_t = ((cur_n.x as f64) * dir_x + (cur_n.z as f64) * dir_z).abs();
+            let mut pen_step = if cur_pen > 0.0 {
+                let cp = cur_pen as f64;
+                let flat = cp / dmath::max_f64(cur_dot_t, 1e-3);
+                let est = match obs.kind {
+                    ObstacleShape::Cylinder => dmath::min_f64(flat, (2.0 * r_eff * cp).sqrt()),
+                    ObstacleShape::Box => flat,
+                };
+                dmath::min_f64(est, slide_cap)
+            } else {
+                0.0
+            };
+            // On a sloped edge span approaching `obs`'s closed vertical exit band `[y_lo_band,
+            // y_hi_band]`, cap `pen_step` to the distance needed to reach the minimal representable
+            // `f32` strictly outside the band (unless that target exceeds `±MAX_NAV_COORD`, where
+            // only horizontal escape is possible).
+            let last_u = (((last_surface.pos.x as f64) - va_x) * ex
+                + ((last_surface.pos.z as f64) - va_z) * ez)
+                / e_len_sq;
+            let last_on_edge_span = last_surface.poly == base_np.poly
+                && last_u >= -span_tol
+                && last_u <= 1.0 + span_tol;
+            if last_on_edge_span
+                && let Some(y_exit_s) =
+                    vertical_band_exit_s(last_surface.pos.y as f64, y_lo_band, y_hi_band, dir_y)
+            {
+                pen_step = dmath::min_f64(pen_step, y_exit_s);
+            }
+            // Escalate to `y_ulp * 0.5` on sloped polygons only after `closest_point_on_poly`
+            // quantized a probe back onto or behind `last_surface.pos`, avoiding jumps past tight
+            // corners on nearly-flat high-elevation quads.
+            let slope_y_step = if stuck_on_surface
+                && polys
+                    .get(last_surface.poly as usize)
+                    .is_some_and(|p| p.aabb_min.y != p.aabb_max.y)
+            {
+                let y_ulp = if dir_y < 0.0 {
+                    (last_surface.pos.y - last_surface.pos.y.next_down()).abs()
+                } else {
+                    (last_surface.pos.y.next_up() - last_surface.pos.y).abs()
+                };
+                (y_ulp as f64) * 0.5
+            } else {
+                0.0
+            };
+            let base_step = dmath::max_f64(dmath::max_f64(xz_step, pen_step), slope_y_step);
+            let s_next = s_cand + base_step * step_scale;
+            let s_next = if s_next == s_cand {
+                s_cand.next_up()
+            } else {
+                s_next
+            };
+            if !s_next.is_finite() || s_next > s_max {
+                break;
+            }
+            s_cand = s_next;
+        }
+    }
+
+    best_clear.map(|(_, np)| np)
+}
+
+/// Moves `np` toward `desired` strictly along the connected walkable surface while ensuring
+/// sub-`1e-5 m` micro-steps, oblique boundary-wall grazing, and sloped-polygon barycentric
+/// rounding cannot trap the landed position inside `obs` when adjacent connected surface
+/// clearance exists along the push normal or blocking wall tangent.
+fn move_along_surface_for_push_out(
+    mesh: &NavMesh,
+    np: NavPoint,
+    desired: Vec3,
+    area_mask: u32,
+    obs: &ObstacleFootprint,
+    radius: f32,
+    start_pen: f32,
+) -> Result<NavPoint, Error> {
+    let landed = move_along_surface(mesh, np, desired, area_mask)?;
+    let Some((_, landed_pen)) = obs.push_out_xz(landed.pos, radius) else {
+        return Ok(landed);
+    };
+
+    // Never commit a fallback move that deepens overlap relative to `np`.
+    // When `move_along_surface`'s `1e-4 m` wall pullback or sloped-polygon clamping pushed deeper
+    // into `obs` than `np` itself, keep `np` as both the non-regressing fallback and the recovery
+    // seed so flush-wall oblique pushes escape cleanly on tick 1 and pinned pockets never deepen.
+    let (mut best_return, mut best_pen) = if landed_pen >= start_pen {
+        (np, start_pen)
+    } else {
+        (landed, landed_pen)
+    };
+    let mut seed_np = best_return;
+
+    // 1) Bypass `move_along_surface`'s `rem_sq <= 1e-10` early-out for sub-10 µm pushes that lie
+    //    strictly on `np.poly` or directly across passable portal edges.
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let desired_canon = Vec3::new(canon(desired.x), desired.y, canon(desired.z));
+    if dist_sq_xz(np.pos, desired_canon) <= 1e-10
+        && let Some(stepped) = try_connected_surface_point(mesh, np, desired_canon, area_mask)
+    {
+        match obs.push_out_xz(stepped.pos, radius) {
+            None => return Ok(stepped),
+            Some((_, p)) => {
+                if p < best_pen {
+                    best_return = stepped;
+                    best_pen = p;
+                    seed_np = stepped;
+                }
+            }
+        }
+    }
+
+    // 2) If pushing along `obs`'s outward normal hits a blocking boundary wall obliquely, slide
+    //    directly along the wall tangent to the exact obstacle exit without inward pullback.
+    if let Some(escaped) = try_wall_tangent_escape(mesh, seed_np, area_mask, obs, radius) {
+        return Ok(escaped);
+    }
+
+    // 3) Clear residual overlap (e.g. from sloped-polygon 3D triangle reconstruction, including
+    //    elevated ramps where `ULP(y) >> ULP(x)`, or sub-ULP rounding at `seed_np`) strictly on
+    //    the connected surface. Only probes that strictly reduce penetration (`p < best_pen`)
+    //    update `best_return`, so pinned agents never deepen overlap or drift away from walls.
+    let mut trial = seed_np;
+    let mut probe = seed_np.pos;
+    let mut stuck_scale = 1.0_f32;
+    for _ in 0..10 {
+        let Some((rn, rpen)) = obs.push_out_xz(trial.pos, radius) else {
+            return Ok(trial);
+        };
+        let is_sloped = mesh
+            .polys()
+            .get(trial.poly as usize)
+            .is_some_and(|p| p.aabb_min.y != p.aabb_max.y);
+        let direct = clamp_nav_pos(Vec3::new(
+            canon(probe.x + rn.x * rpen),
+            probe.y,
+            canon(probe.z + rn.z * rpen),
+        ));
+        if direct != probe
+            && let Some(stepped) = try_connected_surface_point(mesh, trial, direct, area_mask)
+        {
+            match obs.push_out_xz(stepped.pos, radius) {
+                None => return Ok(stepped),
+                Some((_, p)) => {
+                    if p < best_pen {
+                        best_return = stepped;
+                        best_pen = p;
+                    }
+                }
+            }
+            let progressed = ((stepped.pos.x as f64) - (trial.pos.x as f64)) * (rn.x as f64)
+                + ((stepped.pos.z as f64) - (trial.pos.z as f64)) * (rn.z as f64)
+                > 0.0;
+            if progressed {
+                let stepped_ahead = ((stepped.pos.x as f64) - (direct.x as f64)) * (rn.x as f64)
+                    + ((stepped.pos.z as f64) - (direct.z as f64)) * (rn.z as f64)
+                    > 0.0;
+                trial = stepped;
+                probe = if stepped_ahead { stepped.pos } else { direct };
+                stuck_scale = 1.0;
+                continue;
+            }
+            // `closest_point_on_poly` on a sloped triangle quantized `direct` back onto or
+            // behind `trial.pos`; fall through to escalated outward ULP stepping below.
+            probe = direct;
+            if is_sloped {
+                stuck_scale = dmath::min(stuck_scale * 2.0, 512.0);
+            }
+        }
+
+        let ux = step_f32_toward(probe.x, rn.x);
+        let uz = step_f32_toward(probe.z, rn.z);
+        let dx_abs = (ux - probe.x).abs();
+        let dz_abs = (uz - probe.z).abs();
+        let cand_x = Vec3::new(ux, probe.y, canon(probe.z));
+        let cand_z = Vec3::new(canon(probe.x), probe.y, uz);
+        let both = Vec3::new(ux, probe.y, uz);
+        let (first_axis, second_axis) = if dx_abs > 0.0 && (dz_abs == 0.0 || dx_abs <= dz_abs) {
+            (cand_x, cand_z)
+        } else {
+            (cand_z, cand_x)
+        };
+        // On elevated sloped polygons (`ULP(y) >> ULP(x)`), include a Y-ULP-scaled probe along
+        // `rn` so 3D triangle reconstruction quantization is cleared within a few iterations.
+        let sloped_step = if is_sloped {
+            let y_ulp = dmath::min(
+                (trial.pos.y - trial.pos.y.next_down()).abs(),
+                (trial.pos.y.next_up() - trial.pos.y).abs(),
+            );
+            let base = dmath::max(dmath::max(dx_abs, dz_abs), y_ulp * 0.5);
+            let delta = base * stuck_scale;
+            clamp_nav_pos(Vec3::new(
+                canon(probe.x + rn.x * delta),
+                probe.y,
+                canon(probe.z + rn.z * delta),
+            ))
+        } else {
+            probe
+        };
+
+        let mut next_trial = trial;
+        let mut next_probe = probe;
+        let mut advanced = false;
+        let mut moved_surface = false;
+        for cand in [first_axis, second_axis, both, sloped_step] {
+            if cand == probe {
+                continue;
+            }
+            if let Some(stepped) = try_connected_surface_point(mesh, trial, cand, area_mask) {
+                match obs.push_out_xz(stepped.pos, radius) {
+                    None => return Ok(stepped),
+                    Some((_, p)) => {
+                        if p < best_pen {
+                            best_return = stepped;
+                            best_pen = p;
+                        }
+                    }
+                }
+                let progressed = ((stepped.pos.x as f64) - (trial.pos.x as f64)) * (rn.x as f64)
+                    + ((stepped.pos.z as f64) - (trial.pos.z as f64)) * (rn.z as f64)
+                    > 0.0;
+                if !advanced
+                    || (!moved_surface && (progressed || (is_sloped && cand == sloped_step)))
+                {
+                    advanced = true;
+                    next_probe = cand;
+                    if progressed {
+                        next_trial = stepped;
+                        moved_surface = true;
+                    }
+                }
+            }
+        }
+        if !advanced || next_probe == probe {
+            break;
+        }
+        if is_sloped && !moved_surface {
+            stuck_scale = dmath::min(stuck_scale * 2.0, 512.0);
+        } else {
+            stuck_scale = 1.0;
+        }
+        trial = next_trial;
+        probe = next_probe;
+    }
+
+    Ok(best_return)
+}
+
 /// Resolves residual dynamic-obstacle penetration in up to 3 passes strictly along the
-/// connected navmesh surface (via [`move_along_surface`]) when surface snapping is active,
-/// preventing obstacle push-out from teleporting agents across chasms, off bridges, or
-/// through static navmesh walls.
+/// connected navmesh surface (via [`push_out_target_clear`] and
+/// [`move_along_surface_for_push_out`]) when surface snapping is active, preventing obstacle
+/// push-out from leaving agents sub-ULP inside obstacles or teleporting across chasms, off
+/// bridges, or through static navmesh walls.
 fn push_out_obstacles_on_surface(
     mesh: &NavMesh,
     start_np: Option<NavPoint>,
@@ -266,14 +1079,21 @@ fn push_out_obstacles_on_surface(
         candidates.visit(cur_pos, None, radius, |obs| {
             if let Some((n, pen)) = obs.push_out_xz(cur_pos, radius) {
                 any_push = true;
-                let desired = clamp_nav_pos(Vec3::new(
-                    cur_pos.x + n.x * pen,
-                    cur_pos.y,
-                    cur_pos.z + n.z * pen,
-                ));
+                let desired = push_out_target_clear(obs, cur_pos, radius, n, pen);
                 if snap_to_surface && !mesh.is_empty() {
                     if let Some(np) = cur_np {
-                        let moved_np = move_along_surface(mesh, np, desired, area_mask)?;
+                        let start_pen = if cur_pos == np.pos {
+                            Some(pen)
+                        } else {
+                            obs.push_out_xz(np.pos, radius).map(|(_, p)| p)
+                        };
+                        let moved_np = if let Some(sp) = start_pen {
+                            move_along_surface_for_push_out(
+                                mesh, np, desired, area_mask, obs, radius, sp,
+                            )?
+                        } else {
+                            np
+                        };
                         cur_pos = moved_np.pos;
                         cur_np = Some(moved_np);
                     } else {
@@ -2993,6 +3813,724 @@ mod tests {
                 next_x > pos_far.x,
                 "accel={accel}: large-coord braking stalled bit-identically at {pos_far:?}"
             );
+        }
+    }
+
+    #[test]
+    fn issue_320_push_out_unit_invariants() {
+        use super::{
+            MAX_NAV_COORD, NavMesh, NavPoint, ObstacleFootprint, push_out_target_clear,
+            step_f32_toward, try_connected_surface_point,
+        };
+        use crate::mesh::PolyInput;
+        use crate::types::ObstacleShape;
+        use scrim_math::glam::Quat;
+
+        // 1. `step_f32_toward` canonicalizes `-0.0` to `+0.0`, handles subnormal crossings, and
+        //    clamps to `±MAX_NAV_COORD`.
+        let pos_sub = f32::from_bits(1);
+        let neg_sub = -pos_sub;
+        assert_eq!(step_f32_toward(neg_sub, 1.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(step_f32_toward(pos_sub, -1.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(step_f32_toward(-0.0_f32, 0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(step_f32_toward(-0.0_f32, 1.0).to_bits(), pos_sub.to_bits());
+        assert_eq!(step_f32_toward(0.0_f32, -1.0).to_bits(), neg_sub.to_bits());
+        assert_eq!(step_f32_toward(MAX_NAV_COORD, 1.0), MAX_NAV_COORD);
+        assert_eq!(step_f32_toward(-MAX_NAV_COORD, -1.0), -MAX_NAV_COORD);
+
+        // 2. `push_out_target_clear` handles origin crossing (`agent` at `0.0`, `obs` at `-2.3`),
+        //    mixed-magnitude coordinates `(1.0, 99_990.0)`, and `MAX_NAV_COORD` clamping.
+        let orig_obs = ObstacleFootprint::from_pose(
+            Vec3::new(-2.3_f32, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.0, 2.0),
+            true,
+        );
+        let (n0, p0) = orig_obs
+            .push_out_xz(Vec3::ZERO, 0.30)
+            .expect("sub-ULP inside");
+        let cleared0 = push_out_target_clear(&orig_obs, Vec3::ZERO, 0.30, n0, p0);
+        assert!(orig_obs.push_out_xz(cleared0, 0.30).is_none());
+        assert!(cleared0.x > 0.0 && cleared0.x < 1e-6);
+
+        let mixed_center = Vec3::new(1.0, 0.0, 99_990.0);
+        let mixed_obs = ObstacleFootprint::from_pose(
+            mixed_center,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.0, 2.0),
+            true,
+        );
+        let mixed_start = Vec3::new(1.0 + 1.5, 0.0, 99_990.0 + 1.5);
+        let (nm, pm) = mixed_obs
+            .push_out_xz(mixed_start, 0.30)
+            .expect("inside mixed-magnitude cylinder");
+        let cleared_m = push_out_target_clear(&mixed_obs, mixed_start, 0.30, nm, pm);
+        assert!(mixed_obs.push_out_xz(cleared_m, 0.30).is_none());
+        assert!(
+            (cleared_m - (mixed_start + nm * pm)).length() <= 0.02,
+            "mixed-magnitude clear overshot unexpectedly: {cleared_m:?}"
+        );
+
+        // Shallow sub-ULP mixed-magnitude push (`dx_abs << dz_abs`): `x ≈ 3.29999` (`ULP = 2.38e-7`)
+        // vs `z = 99_990.008` (`ULP = 7.8125e-3`); stepping the smaller-ULP X axis first must clear
+        // without jumping `z` by a coarse `7.8e-3 m` ULP.
+        let shallow_z = 99_990.0_f32.next_up();
+        let shallow_dz = (shallow_z as f64) - 99_990.0_f64;
+        let shallow_x_rim =
+            (1.0_f64 + (2.30_f64 * 2.30_f64 - shallow_dz * shallow_dz).sqrt()) as f32;
+        let shallow_start = Vec3::new(shallow_x_rim.next_down(), 0.0, shallow_z);
+        let (ns, ps) = mixed_obs
+            .push_out_xz(shallow_start, 0.30)
+            .expect("sub-ULP inside mixed-magnitude cylinder rim");
+        let cleared_s = push_out_target_clear(&mixed_obs, shallow_start, 0.30, ns, ps);
+        assert!(mixed_obs.push_out_xz(cleared_s, 0.30).is_none());
+        assert_eq!(
+            cleared_s.z, shallow_z,
+            "shallow mixed-magnitude push should clear via fine X ULP without jumping coarse Z"
+        );
+
+        let edge_obs = ObstacleFootprint::from_pose(
+            Vec3::new(MAX_NAV_COORD, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.0, 2.0),
+            true,
+        );
+        let pinned = push_out_target_clear(
+            &edge_obs,
+            Vec3::new(MAX_NAV_COORD, 0.0, 0.0),
+            0.30,
+            Vec3::X,
+            2.3,
+        );
+        assert_eq!(pinned.x, MAX_NAV_COORD);
+
+        // 3. `try_connected_surface_point` traverses a 256-wedge high-valence vertex fan
+        //    (exceeding the 16-poly stack fast path via `O(K log K)` `BTreeSet` overflow) when
+        //    connected around a slit wall, rejects points in the unmeshed gap, and stops cleanly
+        //    when a masked middle wedge severs the chain.
+        let wedges = 257usize; // 256 triangles (0..255)
+        let mut verts = Vec::with_capacity(wedges + 2);
+        verts.push(Vec3::ZERO); // vertex 0: shared center
+        for i in 0..wedges {
+            let ang = (i as f32) * (core::f32::consts::TAU * 0.95 / ((wedges - 1) as f32));
+            let (s, c) = dmath::sin_cos(ang);
+            // CCW viewed from +Y: `(cos, 0, -sin)` sweeps counter-clockwise in XZ.
+            verts.push(Vec3::new(c * 4.0, 0.0, -s * 4.0));
+        }
+        let mut poly_inputs = Vec::with_capacity(wedges - 1);
+        for i in 0..(wedges - 1) {
+            poly_inputs.push(PolyInput::new(vec![0, (i + 1) as u32, (i + 2) as u32]));
+        }
+        let fan_mesh = NavMesh::from_polys(verts.clone(), &poly_inputs).unwrap();
+        let start_np = NavPoint {
+            pos: Vec3::ZERO,
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        let mid_last = (verts[wedges - 1] + verts[wedges]) * 0.25;
+        let reached = try_connected_surface_point(&fan_mesh, start_np, mid_last, 1)
+            .expect("255-hop high-valence fan must succeed via BTreeSet overflow");
+        assert_eq!(reached.poly, (wedges - 2) as u32);
+        let gap_ang = core::f32::consts::TAU * 0.975;
+        let (gs, gc) = dmath::sin_cos(gap_ang);
+        let in_gap = Vec3::new(gc * 1.0, 0.0, -gs * 1.0);
+        assert!(
+            try_connected_surface_point(&fan_mesh, start_np, in_gap, 1).is_none(),
+            "point in unmeshed fan gap must be rejected"
+        );
+
+        // Masking out middle wedge 128 must sever the single-sided fan and reject `mid_last`.
+        let mut masked_inputs = poly_inputs;
+        masked_inputs[128] = masked_inputs[128].clone().with_area(0x2, 1.0);
+        let masked_fan = NavMesh::from_polys(verts, &masked_inputs).unwrap();
+        assert!(
+            try_connected_surface_point(&masked_fan, start_np, mid_last, 0x1).is_none(),
+            "masked middle wedge must sever high-valence fan traversal"
+        );
+
+        // 4. `try_wall_tangent_escape` derives obstacle radius from `half_extents` rather than
+        //    trusting a stale `bound_radius_xz = 0.0`. With `r = 50.0` at `(0, 0, 49.5)` and
+        //    `radius = 0.0`, exit distance from `x = 0.1` is `sqrt(50² - 49.5²) - 0.1 ≈ 6.953 m`
+        //    while `p_eff ≈ 0.4999 m`; trusting `bound_radius_xz = 0.0` would cap `raw_cap` at
+        //    `p_eff * 8.0 + 1.0 ≈ 4.999 m < 6.953 m` and fail with `None`.
+        let wide_wall = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, 0.0),
+                Vec3::new(-10.0, 0.0, 60.0),
+                Vec3::new(20.0, 0.0, 60.0),
+                Vec3::new(20.0, 0.0, 0.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut stale_obs = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, 49.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(50.0, 1.0, 50.0),
+            true,
+        );
+        stale_obs.bound_radius_xz = 0.0;
+        let stale_start = Vec3::new(0.1, 0.0, 0.0);
+        let (_, stale_pen) = stale_obs.push_out_xz(stale_start, 0.0).unwrap();
+        assert!(
+            (stale_pen as f64) * 8.0 + 1.0 < (50.0_f64 * 50.0 - 49.5 * 49.5).sqrt() - 0.1,
+            "precondition: stale bound_radius_xz = 0.0 cap must fall short of true exit"
+        );
+        let escaped = super::try_wall_tangent_escape(
+            &wide_wall,
+            NavPoint {
+                pos: stale_start,
+                poly: 0,
+                dist_sq: 0.0,
+            },
+            1,
+            &stale_obs,
+            0.0,
+        )
+        .expect("wall-tangent escape must derive radius from half_extents, ignoring stale bound_radius_xz");
+        assert!(stale_obs.push_out_xz(escaped.pos, 0.0).is_none());
+        assert!(escaped.pos.x >= 7.05 && escaped.pos.x <= 7.10);
+
+        // Non-vacuous deferred `slope_y_step` check (`stuck_on_surface == false`):
+        // At `y_hi = 60_000.0` (strictly inside `[32_768, 65_536)` where `ULP = 1/256 =
+        // 0.00390625` on both sides and `0.5 * ULP = 0.001953125`), exact exit along `z = 0.0`
+        // is `x_exit ≈ 0.21424339`. With `x_1 = 0.2160` (`0.001757 m < 0.5 * ULP` past `x_exit`),
+        // `y_corner = y_hi + 1/256` exact, and `dy/dx = 1.2`, `y_true(x_exit)` rounds down so
+        // 3D triangle projection shifts iteration 0 backward inside `hi_obs` while still making
+        // forward progress relative to `hi_start` (`stuck_on_surface == false`), letting
+        // `pen_step` (with `slope_y_step == 0.0`) clear strictly before corner `x_1 = 0.2160`
+        // (whereas unconditional `0.5 * ULP` would jump past `0.2160`).
+        let y_hi = 60_000.0_f32;
+        let y_corner = y_hi + 1.0 / 256.0;
+        assert_ne!(y_corner, y_hi);
+        let y_left = y_corner - 1.2 * (0.2160 - (-2.0));
+        let high_quad = NavMesh::from_polys(
+            vec![
+                Vec3::new(-2.0, y_left, 0.0),
+                Vec3::new(-2.0, y_left, 4.0),
+                Vec3::new(0.2160, y_corner, 4.0),
+                Vec3::new(0.2160, y_corner, 0.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let hi_obs = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, y_hi, 2.29),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 16.0, 2.0),
+            true,
+        );
+        let x_exit_est = 0.214_243_4_f32;
+        let iter0_y = high_quad.poly_surface_y(0, x_exit_est, 0.0);
+        let (iter0_proj, _) =
+            high_quad.closest_point_on_poly(0, Vec3::new(x_exit_est, iter0_y, 0.0));
+        let (hi_start_pos, _) = high_quad.closest_point_on_poly(
+            0,
+            Vec3::new(0.210, high_quad.poly_surface_y(0, 0.210, 0.0), 0.0),
+        );
+        let hi_start = NavPoint {
+            pos: hi_start_pos,
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        assert!(hi_obs.push_out_xz(hi_start.pos, 0.30).is_some());
+        assert!(
+            hi_obs.push_out_xz(iter0_proj, 0.30).is_some() && iter0_proj.x > hi_start.pos.x,
+            "precondition: iter 0 projection {iter0_proj:?} must advance past hi_start while rounding back inside hi_obs"
+        );
+        let hi_escaped = super::try_wall_tangent_escape(&high_quad, hi_start, 1, &hi_obs, 0.30)
+            .expect("deferred slope_y_step must clear before tight corner at x=0.2160");
+        assert!(hi_obs.push_out_xz(hi_escaped.pos, 0.30).is_none());
+        assert!(
+            hi_escaped.pos.x < 0.2158,
+            "deferred slope_y_step must land strictly before corner v_end=0.2160, got {:?}",
+            hi_escaped.pos
+        );
+
+        // Companion `stuck_on_surface == true` escalation check on an elevated 45° ramp
+        // (`y = 1000.0 + x`): `closest_point_on_poly` fails to advance forward on a 1-ULP step,
+        // forcing `stuck_on_surface == true` slope escalation to clear.
+        let y_r = 1000.0_f32;
+        let ramp_wall = NavMesh::from_polys(
+            vec![
+                Vec3::new(-4.0, y_r - 4.0, 0.0),
+                Vec3::new(-4.0, y_r - 4.0, 4.0),
+                Vec3::new(0.2160, y_r + 0.2160, 4.0),
+                Vec3::new(0.2160, y_r + 0.2160, 0.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let ramp_obs = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, y_r, 2.29),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 16.0, 2.0),
+            true,
+        );
+        let (r_start_pos, _) = ramp_wall.closest_point_on_poly(
+            0,
+            Vec3::new(
+                x_exit_est,
+                ramp_wall.poly_surface_y(0, x_exit_est, 0.0),
+                0.0,
+            ),
+        );
+        let (r_1ulp_proj, _) = ramp_wall.closest_point_on_poly(
+            0,
+            Vec3::new(
+                r_start_pos.x.next_up(),
+                ramp_wall.poly_surface_y(0, r_start_pos.x.next_up(), 0.0),
+                0.0,
+            ),
+        );
+        assert!(
+            ramp_obs.push_out_xz(r_start_pos, 0.30).is_some(),
+            "precondition: r_start_pos must initially overlap ramp_obs"
+        );
+        assert!(
+            r_1ulp_proj.x <= r_start_pos.x,
+            "precondition: 1-ULP step on elevated 45° ramp must fail to advance forward ({r_1ulp_proj:?} vs {r_start_pos:?})"
+        );
+        let r_escaped = super::try_wall_tangent_escape(
+            &ramp_wall,
+            NavPoint {
+                pos: r_start_pos,
+                poly: 0,
+                dist_sq: 0.0,
+            },
+            1,
+            &ramp_obs,
+            0.30,
+        )
+        .expect("stuck_on_surface escalation must clear elevated 45° ramp wall");
+        assert!(ramp_obs.push_out_xz(r_escaped.pos, 0.30).is_none());
+        assert!(r_escaped.pos.x <= 0.2160);
+
+        // 5. Non-vacuous finite blocking-edge vertex probe (`v_end`):
+        //    Cylinder `r = 2.0` at `(-2.0, 0.0, 1.0)` with `radius = 0.30` and `corner_start` at
+        //    `(-1.9, 0.0, 0.0)` exits `z = 0.0` at `exact_corner_x ≈ +0.0712315` (`ULP = 7.45e-9`),
+        //    while `seg_s ≈ 11.36 m` makes `round_interval_outward_f32`'s 1-ULP widening of `t1`
+        //    (`~1.7e-7 m`, ~22 ULPs of `0.0712`) overshoot `exact_corner_x`, proving iteration 0
+        //    misses `try_wall_edge_surface_point` and the `v_end` fallback recovers `exact_corner_x`.
+        let corner_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(-2.0, 0.0, 1.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.0, 2.0),
+            true,
+        );
+        let mut exact_corner_x = 0.071_23_f32;
+        while corner_cyl
+            .push_out_xz(Vec3::new(exact_corner_x, 0.0, 0.0), 0.30)
+            .is_some()
+        {
+            exact_corner_x = exact_corner_x.next_up();
+        }
+        assert!(
+            corner_cyl
+                .push_out_xz(Vec3::new(exact_corner_x.next_down(), 0.0, 0.0), 0.30)
+                .is_some()
+        );
+        let corner_quad = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::new(-5.0, 0.0, 4.0),
+                Vec3::new(exact_corner_x, 0.0, 4.0),
+                Vec3::new(exact_corner_x, 0.0, 0.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let corner_start = NavPoint {
+            pos: Vec3::new(-1.9, 0.0, 0.0),
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        let (cn, cpen) = corner_cyl.push_out_xz(corner_start.pos, 0.30).unwrap();
+        let r_eff_c = 2.0_f64 + (0.30_f32 as f64);
+        let p_eff_c = cpen as f64;
+        let slide_cap_c = dmath::min_f64(
+            dmath::max_f64(
+                (2.0 * r_eff_c * p_eff_c).sqrt(),
+                p_eff_c / (cn.x.abs() as f64),
+            ) * 1.25
+                + 1e-4,
+            dmath::max_f64(p_eff_c * 8.0, 2.0 * r_eff_c) + 1.0,
+        );
+        let slide_end_c = Vec3::new((-1.9_f32 as f64 + slide_cap_c) as f32, 0.0, 0.0);
+        let (_, t1_c) = corner_cyl
+            .blocked_interval_on_segment(corner_start.pos, slide_end_c, 0.30)
+            .unwrap();
+        let iter0_x = ((-1.9_f32 as f64)
+            + ((slide_end_c.x as f64) - (-1.9_f32 as f64)) * (t1_c as f64))
+            as f32;
+        assert!(
+            iter0_x > exact_corner_x,
+            "precondition: iter0_x ({iter0_x}) must overshoot exact_corner_x ({exact_corner_x}) so v_end probe executes"
+        );
+        let corner_escaped =
+            super::try_wall_tangent_escape(&corner_quad, corner_start, 1, &corner_cyl, 0.30)
+                .expect("probing finite edge endpoint v_end must recover clear corner");
+        assert!(corner_cyl.push_out_xz(corner_escaped.pos, 0.30).is_none());
+        assert_eq!(corner_escaped.pos.x, exact_corner_x);
+
+        // 6. Two-quad sloped ramp (`x ∈ [0, 1], y = x`) joined to a flat landing (`x ∈ [1, 8],
+        //    y = 1.0`) where `obs.max_y = 0.5_f32.next_down()` causes `t1_y` to round outward to
+        //    `1.0_f32` even though `v_end = (1.0, 1.0, 0.0)` is strictly above `y_hi_band`.
+        //    `s_exit_edge` must recognize `edge_end` is clear and land at `(1.0, 1.0, 0.0)` rather
+        //    than falling back to flat XZ `slide_end` and overshooting to `x ≈ 1.1845` on Poly 1.
+        let ramp_to_flat = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(1.0, 1.0, 4.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(8.0, 1.0, 4.0),
+                Vec3::new(8.0, 1.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // Poly 0: 45° ramp
+                PolyInput::new(vec![3, 2, 4, 5]), // Poly 1: flat landing y=1.0
+            ],
+        )
+        .unwrap();
+        let top_band_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(-0.1, 0.0, 8.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(8.0, 0.5_f32.next_down(), 8.0),
+            true,
+        );
+        let ramp_start = NavPoint {
+            pos: Vec3::ZERO,
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        let v_top = Vec3::new(1.0, 1.0, 0.0);
+        assert!(top_band_cyl.push_out_xz(ramp_start.pos, 0.30).is_some());
+        assert!(top_band_cyl.push_out_xz(v_top, 0.30).is_none());
+        assert_eq!(
+            top_band_cyl.blocked_interval_on_segment(ramp_start.pos, v_top, 0.30),
+            Some((0.0, 1.0)),
+            "precondition: outward-rounded t1_y must equal 1.0_f32 even though v_top is clear"
+        );
+        let top_escaped =
+            super::try_wall_tangent_escape(&ramp_to_flat, ramp_start, 1, &top_band_cyl, 0.30)
+                .expect("vertical-band exit at v_end must succeed without overshooting");
+        assert!(top_band_cyl.push_out_xz(top_escaped.pos, 0.30).is_none());
+        assert_eq!(
+            top_escaped.pos, v_top,
+            "must land right at vertical exit (1.0, 1.0, 0.0) instead of overshooting onto flat Poly 1"
+        );
+
+        // 6b. Symmetric downhill mirror: 2m ramp `x ∈ [0, 2], y = 2.0 - x` joined to flat landing
+        //     `x ∈ [2, 8], y = 0.0` with `y_lo_band = 2^-24` so `t1_f64 = 1 - 2^-25` rounds outward
+        //     to `1.0_f32` even though `v_bot = (2.0, 0.0, 0.0)` is strictly below `y_lo_band`.
+        let down_ramp_to_flat = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::new(0.0, 2.0, 4.0),
+                Vec3::new(2.0, 0.0, 4.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(8.0, 0.0, 4.0),
+                Vec3::new(8.0, 0.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // Poly 0: 45° downhill ramp
+                PolyInput::new(vec![3, 2, 4, 5]), // Poly 1: flat landing y=0.0
+            ],
+        )
+        .unwrap();
+        let bot_band_cyl = ObstacleFootprint::from_pose(
+            Vec3::new(-0.1, 1.5, 7.9),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(8.0, 1.0_f32.next_down(), 8.0),
+            true,
+        );
+        let down_start = NavPoint {
+            pos: Vec3::new(0.0, 2.0, 0.0),
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        let v_bot = Vec3::new(2.0, 0.0, 0.0);
+        assert!(bot_band_cyl.push_out_xz(down_start.pos, 0.30).is_some());
+        assert!(bot_band_cyl.push_out_xz(v_bot, 0.30).is_none());
+        assert_eq!(
+            bot_band_cyl.blocked_interval_on_segment(down_start.pos, v_bot, 0.30),
+            Some((0.0, 1.0)),
+            "precondition: downhill outward-rounded t1_y must equal 1.0_f32 even though v_bot is clear"
+        );
+        let bot_escaped =
+            super::try_wall_tangent_escape(&down_ramp_to_flat, down_start, 1, &bot_band_cyl, 0.30)
+                .expect("downhill vertical-band exit at v_end must succeed without overshooting");
+        assert!(bot_band_cyl.push_out_xz(bot_escaped.pos, 0.30).is_none());
+        assert_eq!(
+            bot_escaped.pos, v_bot,
+            "must land right at downhill vertical exit (2.0, 0.0, 0.0) instead of overshooting onto flat Poly 1"
+        );
+
+        // 7. Direct unit tests for `vertical_band_exit_s`: strict `next_up`/`next_down` targeting
+        //    on closed vertical-band boundaries `[y_lo_band, y_hi_band]`, non-representable band
+        //    edges, and `±MAX_NAV_COORD` guards returning `None` when vertical clearance is
+        //    unreachable — plus end-to-end ceiling/floor ramp horizontal escapes and `wall_inward_tol`
+        //    rejection of a distant near-parallel wall.
+        let max_y_f64 = MAX_NAV_COORD as f64;
+        assert_eq!(
+            super::vertical_band_exit_s(max_y_f64, 0.0, max_y_f64, 1.0 / 128.0),
+            None,
+            "y_hi_band == MAX_NAV_COORD requires y_target > MAX_NAV_COORD -> None"
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(max_y_f64 - 0.03125, 0.0, max_y_f64, 1.0 / 128.0),
+            None
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(-max_y_f64, -max_y_f64, 0.0, -1.0 / 128.0),
+            None,
+            "y_lo_band == -MAX_NAV_COORD requires y_target < -MAX_NAV_COORD -> None"
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(-max_y_f64 + 0.03125, -max_y_f64, 0.0, -1.0 / 128.0),
+            None
+        );
+        let dir_sh = 1.0_f64 / 128.0;
+        let expected_up = ((100.0_f32.next_up() as f64) - 100.0) / dir_sh;
+        assert_eq!(
+            super::vertical_band_exit_s(100.0, 98.0, 100.0, dir_sh),
+            Some(expected_up),
+            "closed upper boundary must step strictly to 100.0_f32.next_up()"
+        );
+        let expected_dn = (100.0 - (100.0_f32.next_down() as f64)) / dir_sh;
+        assert_eq!(
+            super::vertical_band_exit_s(100.0, 100.0, 102.0, -dir_sh),
+            Some(expected_dn),
+            "closed lower boundary must step strictly to 100.0_f32.next_down()"
+        );
+        // Non-representable `y_hi_band` between `100.0_f32` and `100.0_f32.next_up()` must still
+        // target `100.0_f32.next_up()` strictly above the band (both at +0.25 ULP and +0.75 ULP).
+        let ulp_100 = (100.0_f32.next_up() - 100.0_f32) as f64;
+        assert_eq!(
+            super::vertical_band_exit_s(100.0, 98.0, 100.0 + 0.25 * ulp_100, dir_sh),
+            Some(expected_up)
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(100.0, 98.0, 100.0 + 0.75 * ulp_100, dir_sh),
+            Some(expected_up)
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(100.0, 98.0, 100.0, 0.0),
+            None,
+            "flat edge must return None"
+        );
+        assert_eq!(
+            super::vertical_band_exit_s(100.0_f32.next_up() as f64, 98.0, 100.0, dir_sh),
+            None,
+            "already strictly above y_hi_band must return None"
+        );
+
+        // End-to-end ceiling (`+MAX_NAV_COORD`) and floor (`-MAX_NAV_COORD`) ramp escapes.
+        for (sign, label) in [(1.0_f32, "ceil"), (-1.0_f32, "floor")] {
+            let ext_y = sign * MAX_NAV_COORD;
+            let far_y = ext_y - sign * 0.0625;
+            let ext_ramp = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-4.0, far_y, 0.0),
+                    Vec3::new(-4.0, far_y, 4.0),
+                    Vec3::new(4.0, ext_y, 4.0),
+                    Vec3::new(4.0, ext_y, 0.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let ext_obs = ObstacleFootprint::from_pose(
+                Vec3::new(-0.05, ext_y - sign * 1.0, 2.2),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.0, 0.5, 2.0),
+                true,
+            );
+            let ext_start = NavPoint {
+                pos: Vec3::new(0.0, ext_ramp.poly_surface_y(0, 0.0, 0.0), 0.0),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            assert!(ext_obs.push_out_xz(ext_start.pos, 0.30).is_some());
+            let ext_escaped =
+                super::try_wall_tangent_escape(&ext_ramp, ext_start, 1, &ext_obs, 0.30)
+                    .unwrap_or_else(|| panic!("{label} ramp horizontal escape must succeed"));
+            assert!(ext_obs.push_out_xz(ext_escaped.pos, 0.30).is_none());
+            assert!(
+                ext_escaped.pos.x > 0.60 && ext_escaped.pos.x < 0.70,
+                "{label} ramp expected horizontal escape near x ≈ 0.621, got {:?}",
+                ext_escaped.pos
+            );
+        }
+
+        // `wall_inward_tol` defense-in-depth: a large obstacle (`rpen = 40.0`) pushing nearly
+        // parallel to a distant wall (`inward_dist = 51.0 <= near_wall_tol = 60.0`, while
+        // `rpen * push_into_wall ≈ 0.70 << 51.0`) must not engage that distant wall.
+        let big_room = NavMesh::from_polys(
+            vec![
+                Vec3::new(-200.0, 0.0, 0.0),
+                Vec3::new(-200.0, 0.0, 200.0),
+                Vec3::new(200.0, 0.0, 200.0),
+                Vec3::new(200.0, 0.0, 0.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let huge_obs = ObstacleFootprint::from_pose(
+            Vec3::new(-10.0, 0.0, 51.175),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(50.0, 1.0, 50.0),
+            true,
+        );
+        let mid_room = NavPoint {
+            pos: Vec3::new(0.0, 0.0, 51.0),
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        let (hn, hpen) = huge_obs.push_out_xz(mid_room.pos, 0.0).unwrap();
+        assert!(51.0 <= (hpen as f64) * 1.5);
+        assert!(51.0 > (hpen as f64) * ((-hn.z) as f64) + 2e-4);
+        assert!(
+            super::try_wall_tangent_escape(&big_room, mid_room, 1, &huge_obs, 0.0).is_none(),
+            "distant near-parallel wall beyond rpen * push_into_wall must not be engaged"
+        );
+
+        // 8. Non-planar pentagon with collinear flat portal `v4=(10,1,0) -> v0=(5,1,0)` and steep
+        //    blocking edge `v0=(5,1,0) -> v1=(0,100,0)` (`dir_y = +19.8`).
+        //    - 8a (near endpoint `v0`, within `near_wall_tol` while off-span `u_raw = -0.01`):
+        //      both `inward_dist == 0.0` (`z = 0.0`) and `inward_dist > 0.0` (`z = 0.0001`) must
+        //      escape cleanly without extrapolating `dir_y = +19.8` over the flat portal or
+        //      snapping onto `v0` when `v0` is still blocked.
+        //    - 8b (distant off-span `x = 7.5`, `seg_dist = 2.5 m >> near_wall_tol`):
+        //      both `z = 0.0` and `z = 0.0001` must reject the distant blocking edge `v0 -> v1`
+        //      and return `None` (never teleporting `2.5 m` onto `v0 = (5.0, 1.0, 0.0)`).
+        let pent_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(5.0, 1.0, 0.0),   // 0: v0
+                Vec3::new(0.0, 100.0, 0.0), // 1: v1
+                Vec3::new(0.0, 100.0, 4.0), // 2: v2
+                Vec3::new(10.0, 1.0, 4.0),  // 3: v3
+                Vec3::new(10.0, 1.0, 0.0),  // 4: v4
+                Vec3::new(5.0, 1.0, -4.0),  // 5: flat quad corner
+                Vec3::new(10.0, 1.0, -4.0), // 6: flat quad corner
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3, 4]), // Poly 0: non-planar pentagon
+                PolyInput::new(vec![5, 0, 4, 6]),    // Poly 1: stitched flat quad along v4->v0
+            ],
+        )
+        .unwrap();
+        // 8a: near endpoint `v0`, off-span (`u_raw = -0.01 < -span_tol`).
+        let near_pent_obs = ObstacleFootprint::from_pose(
+            Vec3::new(5.06, 1.0, 2.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 0.05, 2.0),
+            true,
+        );
+        for z_off in [0.0_f32, 0.0001_f32] {
+            let near_start = NavPoint {
+                pos: Vec3::new(5.05, 1.0, z_off),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            let (_, np_pen) = near_pent_obs.push_out_xz(near_start.pos, 0.30).unwrap();
+            assert!(
+                0.05 < (np_pen as f64) * 1.5,
+                "precondition: seg_dist=0.05 must fall inside near_wall_tol"
+            );
+            let near_escaped =
+                super::try_wall_tangent_escape(&pent_mesh, near_start, 1, &near_pent_obs, 0.30)
+                    .expect("near-endpoint off-span escape must succeed without false dir_y clamp");
+            assert!(near_pent_obs.push_out_xz(near_escaped.pos, 0.30).is_none());
+            assert!(
+                near_escaped.pos.x < 4.5,
+                "expected horizontal escape near x ≈ 4.389 (z_off={z_off}), got {:?}",
+                near_escaped.pos
+            );
+        }
+        // 8b: distant collinear off-span (`x = 7.5`, `2.5 m` from `v0`): must return `None` and
+        // never jump to clear endpoint `v0 = (5.0, 1.0, 0.0)`.
+        let far_pent_obs = ObstacleFootprint::from_pose(
+            Vec3::new(7.55, 1.0, 2.2),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 0.05, 2.0),
+            true,
+        );
+        assert!(
+            far_pent_obs
+                .push_out_xz(Vec3::new(5.0, 1.0, 0.0), 0.30)
+                .is_none()
+        );
+        for z_off in [0.0_f32, 0.0001_f32] {
+            let far_start = NavPoint {
+                pos: Vec3::new(7.5, 1.0, z_off),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            assert!(far_pent_obs.push_out_xz(far_start.pos, 0.30).is_some());
+            assert!(
+                super::try_wall_tangent_escape(&pent_mesh, far_start, 1, &far_pent_obs, 0.30)
+                    .is_none(),
+                "distant off-span collinear blocking edge (z_off={z_off}) must be rejected, never jumping to v0"
+            );
+        }
+
+        // 9. Defense-in-depth invariants: `try_connected_surface_point` rejects `NaN` candidates,
+        //    and `push_out_obstacles_on_surface` short-circuits directly to `np` when `cur_pos !=
+        //    np.pos` and `np.pos` is already clear of `obs`.
+        assert!(try_connected_surface_point(&wide_wall, stale_start_np(), Vec3::NAN, 1).is_none());
+        let short_obs = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.0, 1.0, 2.0),
+            true,
+        );
+        let clear_np = NavPoint {
+            pos: Vec3::new(3.0, 0.0, 1.0),
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        assert!(short_obs.push_out_xz(clear_np.pos, 0.30).is_none());
+        assert!(
+            short_obs
+                .push_out_xz(Vec3::new(1.0, 0.0, 1.0), 0.30)
+                .is_some()
+        );
+        let obs_slice = [short_obs];
+        let cands = super::Obstacles::new(&obs_slice, [0.30]);
+        let (out_pos, out_np) = super::push_out_obstacles_on_surface(
+            &wide_wall,
+            Some(clear_np),
+            Vec3::new(1.0, 0.0, 1.0),
+            0.30,
+            1,
+            &cands,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out_pos, clear_np.pos);
+        assert_eq!(out_np.map(|p| p.pos), Some(clear_np.pos));
+
+        fn stale_start_np() -> NavPoint {
+            NavPoint {
+                pos: Vec3::new(0.1, 0.0, 0.0),
+                poly: 0,
+                dist_sq: 0.0,
+            }
         }
     }
 }
