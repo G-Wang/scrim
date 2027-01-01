@@ -309,7 +309,7 @@ Pair a visual check with a gameplay assertion and review the sequence.
 | Light a room with fixed geometry | [Baked lightmaps](../crates/scrim-render/src/renderer/lightmap_tests.rs) and [diffuse irradiance](../crates/scrim-render/src/renderer/diffuse_irradiance_tests.rs) | Move a dynamic object across a lighting boundary. Check seams and double lighting. |
 | Reflect the scene on a floor | [Planar reflection](../crates/scrim-render/src/renderer/planar_reflection_tests.rs) for one plane or a [baked probe](../crates/scrim-render/src/renderer/reflection_probe_tests.rs) for local surroundings | Move the camera, then move the reflected object. A baked probe captures a fixed environment. |
 | Tint glass or water by depth | [`TransmissionConfig`](../crates/scrim-render-ir/src/ir/material.rs) with `with_attenuation_color` and `with_attenuation_distance` | Put identical opaque cards behind one sheet at two depths, then exchange them. The tint should follow depth. |
-| Paint a footprint across mesh seams | [`SurfaceFieldConfig`](../crates/scrim-render/src/renderer/surface_field_tests.rs) sampled by a `SurfaceShader` | Move the camera with the field fixed. If you shift the origin, remap the texels to keep the mark fixed in world space. |
+| Paint a footprint across mesh seams | [`SurfaceFieldConfig`](../crates/scrim-render-ir/src/ir/surface_field.rs) ([tests](../crates/scrim-render/src/renderer/surface_field_tests.rs)) sampled by a `SurfaceShader` | Move the camera with the field fixed. If you shift the origin, remap the texels to keep the mark fixed in world space. |
 
 Start with a [`scrim-kit` surface preset](../crates/scrim-kit/src/surface_presets.rs)
 (feature `surface-presets`) before writing custom WGSL.
@@ -332,6 +332,83 @@ elsewhere. On Linux, use a compatible software Vulkan driver such as Lavapipe.
 Confirm one test ran. An initialization failure means the depth check never ran.
 See [Linux GPU test troubleshooting](../CONTRIBUTING.md#troubleshooting-linux-lavapipe-gpu-tests)
 for validation-layer and test concurrency issues.
+
+### SurfaceShader budgets & best practices
+
+`SurfaceShader` is intentionally scoped as a small, pure `eval_surface(in: SurfaceInput) -> SurfaceOutput`
+material hook rather than a custom render pipeline or uber-shader. Its runtime
+Render IR limits—[`MAX_SURFACE_SHADER_BYTES`](../crates/scrim-render-ir/src/surface_shader.rs)
+(`16 KiB` per snippet), `MAX_FRAME_SURFACE_SHADERS` (`16` distinct active hooks
+per frame), `MAX_SURFACE_SHADERS` (`64` registered catalog entries), and
+`MAX_REGISTERED_SURFACE_SHADER_BYTES` (`512 KiB` aggregate)—exist for three
+deliberate reasons:
+
+1. **Bounded untrusted IR validation:** `Frame` is a serializable, content-hashed
+   Render IR. Enforcing `16 KiB` directly inside the `serde` visitor bounds
+   retained IR allocation, CPU WGSL preflight scanning, and hashing on untrusted
+   input.
+2. **Predictable compile latency & cache footprint:** Each active snippet is
+   spliced into Scrim's `shader.wgsl` template (compiling one `wgpu::ShaderModule`
+   per unique snippet hash and separate `RenderPipeline` variants per
+   `(target, blend, skinned, reflection_cw, sample_count)` inside `scrim-render`'s
+   `32`-module / `64`-pipeline LRU cache). Small hooks avoid driver compile
+   hitches, high fragment register pressure, and slow software-Lavapipe tests.
+3. **Clean material decomposition:** Keeping each hook compact pushes complex
+   looks toward reusable parameterized hooks and baked textures instead of
+   monolithic procedural branches.
+
+Follow this order when authoring custom materials:
+
+- **Reuse a preset first:** Check [`scrim-kit` `surface-presets`](../crates/scrim-kit/src/surface_presets.rs)
+  before writing custom WGSL.
+- **Parameterize and split cleanly:** Share one hook across related finishes via
+  `Material::surface_params` (`[[f32; 4]; 4]`) so instances contiguous in
+  `frame.instances` (all visible with the same opacity class; for translucents,
+  still adjacent with ascending index after back-to-front depth sort) sharing
+  `(is_custom, mesh, skin_palette, surface_shader, mat_key)` (keyed by shader
+  content hash) still coalesce into one instanced draw, and put genuinely
+  unrelated materials under separate shader keys (up to `16` active per frame /
+  `64` registered).
+- **Bake static detail into textures:** Put static multi-layer albedo, roughness,
+  normal, or micro-surface detail into PBR textures—enabling
+  `TextureData::with_mips(true)` on implicit-derivative material maps
+  (`base_color`, `normal`, `metallic_roughness`, `emissive`) while keeping
+  `micro_detail_texture`, `lightmap_texture`, `sun.light_filter`, and
+  `surface_field` at `with_mips(false)` since they sample explicit LOD `0.0`.
+  See [`skills/scrim-photoskin/SKILL.md`](../skills/scrim-photoskin/SKILL.md)
+  for image-guided PBR baking. For dynamic world-space wetness, scorch, snow, or
+  flow fields, drive
+  [`SurfaceFieldConfig`](../crates/scrim-render-ir/src/ir/surface_field.rs)
+  ([tests](../crates/scrim-render/src/renderer/surface_field_tests.rs)) instead
+  of encoding giant procedural branches in WGSL.
+- **Keep source readable with offline compaction:** When comments, formatting,
+  or modular helper files push an annotated hook past `16 KiB`, enable
+  `scrim-kit`'s `surface-authoring` Cargo feature
+  ([`surface_authoring.rs`](../crates/scrim-kit/src/surface_authoring.rs)).
+  It accepts up to `256 KiB` across `64` named fragments: `build_surface_shader*`
+  compacts comments and whitespace to fit `<= 16 KiB` without relaxing Render IR
+  bounds, enriches line-level CPU preflight errors with `[origin frag:line]`,
+  and returns a `SurfaceSourceMap` (`remap_error_message`) mapping
+  `scrim-render` Naga compile diagnostics back to exact `(fragment, line, col)`
+  locations, while `compact_surface_fragments` reports per-fragment byte budgets
+  even when oversized.
+- **Pre-warm and inspect headroom:** Call `renderer.warm_passes(&frame)?` and
+  `renderer.warm_surface_shaders(&frame)?` on a representative `Frame` before
+  frame 0 (inside `with_renderer_init` on desktop; `warm_surface_shaders`
+  supports up to `16` distinct active hooks per call and warms main-pass
+  variants for `(hdr_pipeline, transparent_background, msaa_samples)` plus `Hdr`
+  planar-reflection variants alongside `warm_passes`' active built-in passes,
+  separate from lazy `pick_visible_instance*` or different-format / `1×` /
+  opaque-bg probe bakes), and check `Frame::surface_shader_budget()`,
+  `Frame::texture_budget()`, and `Frame::custom_mesh_budget()` before hitting
+  validation caps.
+- **Respect pass scope:** `eval_surface` runs in the main color pass,
+  planar-reflection pass, `Renderer::bake_reflection_probe`, and
+  `Renderer::pick_visible_instance*` (`fs_pick`, opaque/alpha-cutout only).
+  Directional/point shadow maps and occluded-highlight depth silhouettes do not
+  run `eval_surface` and instead follow base `albedo[3] * base_color_texture.a`
+  (set `cast_shadow = false` for procedural dissolves or author shadow cutouts
+  in `base_color_texture`).
 
 ## Choose a host
 

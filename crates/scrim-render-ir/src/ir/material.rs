@@ -89,9 +89,11 @@ pub struct Material {
     /// surviving fragments render opaque (overriding alpha blending).
     ///
     /// Note: when combined with [`Material::surface_shader`], `eval_surface`'s returned `alpha`
-    /// controls discards in the main and planar-reflection color passes, whereas shadow maps and
-    /// occluded-highlight silhouettes evaluate cutout against base `albedo[3] * base_color_texture.a`
-    /// (set `cast_shadow = false` for procedural dissolve effects or author shadow holes in
+    /// controls discards in the main color pass, planar-reflection pass,
+    /// `Renderer::bake_reflection_probe`, and `Renderer::pick_visible_instance*` (`fs_pick`,
+    /// opaque/alpha-cutout only), whereas directional/point shadow maps and occluded-highlight
+    /// silhouettes evaluate cutout against base `albedo[3] * base_color_texture.a` (set
+    /// `cast_shadow = false` for procedural dissolve effects or author shadow holes in
     /// `base_color_texture`).
     #[serde(default)]
     pub alpha_cutoff: Option<f32>,
@@ -135,8 +137,10 @@ pub struct Material {
     /// Optional numeric key into [`Frame::surface_shaders`](super::Frame::surface_shaders) selecting a bounded WGSL
     /// `eval_surface(in: SurfaceInput) -> SurfaceOutput` material hook.
     ///
-    /// Runs in main and planar-reflection color passes; shadow-map and occluded-highlight
-    /// depth cutouts follow base `albedo[3] * base_color_texture.a`.
+    /// Runs in the main color pass, planar-reflection pass, `Renderer::bake_reflection_probe`,
+    /// and `Renderer::pick_visible_instance*` (`fs_pick`, opaque/alpha-cutout only);
+    /// directional/point shadow maps and occluded-highlight depth cutouts follow base
+    /// `albedo[3] * base_color_texture.a`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_shader: Option<u64>,
     /// Sixteen bounded per-material scalar parameters (`array<vec4<f32>, 4>`) forwarded
@@ -648,9 +652,10 @@ impl Material {
     /// Binds an opt-in [`Frame::surface_shaders`](super::Frame::surface_shaders) numeric key (`eval_surface` WGSL hook)
     /// and sets its 4×`vec4<f32>` `surface_params`.
     ///
-    /// `eval_surface` executes in main and planar-reflection color passes; directional/point
-    /// shadow maps and occluded-highlight silhouettes evaluate `alpha_cutoff` from base
-    /// `albedo[3] * base_color_texture.a`.
+    /// `eval_surface` executes in the main color pass, planar-reflection pass,
+    /// `Renderer::bake_reflection_probe`, and `Renderer::pick_visible_instance*` (`fs_pick`,
+    /// opaque/alpha-cutout only); directional/point shadow maps and occluded-highlight silhouettes
+    /// evaluate `alpha_cutoff` from base `albedo[3] * base_color_texture.a`.
     #[must_use]
     pub const fn with_surface_shader(mut self, key: u64, params: [[f32; 4]; 4]) -> Self {
         self.surface_shader = Some(key);
