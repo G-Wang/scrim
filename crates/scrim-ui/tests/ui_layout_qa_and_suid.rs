@@ -1264,3 +1264,346 @@ fn adversarial_p0_and_p1_regressions() {
         assert_eq!(ns_qa.out_of_bounds_count, 0, "{:?}", ns_qa.warnings);
     }
 }
+
+#[test]
+fn wrap_cache_arena_overflow_preserves_all_spans_and_snapshot_determinism() {
+    use scrim_ui::{DIRTY_ALL, MAX_TEXT_BYTES, MAX_WRAP_SPANS, TextWrapCache};
+
+    // Helper: resets `cache` and populates exactly `target_spans` spans (< MAX_WRAP_SPANS).
+    let fill_exact = |cache: &mut TextWrapCache, target_spans: usize| {
+        assert!(target_spans > 0 && target_spans < MAX_WRAP_SPANS);
+        cache.clear();
+        let filler = "\n".repeat(target_spans - 1);
+        let (s, len, _) = cache.wrap_lines(&filler, f32::INFINITY, 1, 1.0, false);
+        assert_eq!((s, len), (0, target_spans));
+    };
+
+    // 1. Direct TextWrapCache boundary checks (all forced-overflow checks assert `start == 0`
+    //    and `misses == before + 1` so a test that silently fits cannot pass vacuously).
+    let mut fresh = TextWrapCache::with_capacity();
+    let max_nl = "\n".repeat(MAX_TEXT_BYTES);
+    let (s_fresh, len_fresh, w_fresh) = fresh.wrap_lines(&max_nl, f32::INFINITY, 1, 1.0, false);
+    assert_eq!((s_fresh, len_fresh), (0, MAX_TEXT_BYTES + 1));
+    assert_eq!(fresh.spans(s_fresh, len_fresh).len(), MAX_TEXT_BYTES + 1);
+    assert_eq!(w_fresh, 0.0);
+
+    let mut warm = TextWrapCache::with_capacity();
+
+    // 1a. Non-empty `!max_width.is_finite()` overflow: exactly 64 free slots (`32_704` used),
+    //     wrapping a 65-line label crosses `MAX_WRAP_SPANS` on its 65th span and resets to 0.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let lines_65 = "x\n".repeat(64) + "x";
+    let (s_65, len_65, w_65) = warm.wrap_lines(&lines_65, f32::INFINITY, 1, 1.0, false);
+    let (fs_65, flen_65, fw_65) = fresh.wrap_lines(&lines_65, f32::INFINITY, 1, 1.0, false);
+    assert_eq!(
+        s_65, 0,
+        "65-line wrap with 64 free slots must trigger arena reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_65, 65);
+    assert_eq!(len_65, flen_65);
+    assert_eq!(w_65.to_bits(), fw_65.to_bits());
+    assert_eq!(warm.spans(s_65, len_65), fresh.spans(fs_65, flen_65));
+
+    // 1b. Word-boundary flush (`line_chars > 0 && cand_w > max_width`) crossing `MAX_WRAP_SPANS`:
+    //     1 free slot left; `"aa bb cc"` at max_width = 14.0 flushes `"aa"` into slot 32_767 and
+    //     overflows when flushing `"bb"`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 1);
+    let misses_before = warm.misses;
+    let (s_wb, len_wb, w_wb) = warm.wrap_lines("aa bb cc", 14.0, 1, 1.0, true);
+    let (fs_wb, flen_wb, fw_wb) = fresh.wrap_lines("aa bb cc", 14.0, 1, 1.0, true);
+    assert_eq!(
+        s_wb, 0,
+        "word-boundary flush overflow must trigger arena reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_wb, 3);
+    assert_eq!(len_wb, flen_wb);
+    assert_eq!(w_wb.to_bits(), fw_wb.to_bits());
+    assert_eq!(warm.spans(s_wb, len_wb), fresh.spans(fs_wb, flen_wb));
+
+    // 1c. Final paragraph flush (`line_chars > 0`) crossing `MAX_WRAP_SPANS`:
+    //     1 free slot left; `"hello\nworld"` wraps into 2 spans, overflowing on `"world"`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 1);
+    let misses_before = warm.misses;
+    let (s_fin, len_fin, w_fin) = warm.wrap_lines("hello\nworld", 200.0, 1, 1.0, true);
+    let (fs_fin, flen_fin, fw_fin) = fresh.wrap_lines("hello\nworld", 200.0, 1, 1.0, true);
+    assert_eq!(
+        s_fin, 0,
+        "final-line flush overflow must trigger arena reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_fin, 2);
+    assert_eq!(w_fin.to_bits(), fw_fin.to_bits());
+    assert_eq!(warm.spans(s_fin, len_fin), fresh.spans(fs_fin, flen_fin));
+
+    // 1d. Character-split long word crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let long_word = "W".repeat(120);
+    let (s_w, len_w, w_w) = warm.wrap_lines(&long_word, 6.0, 1, 1.0, true);
+    let (fs_w, flen_w, fw_w) = fresh.wrap_lines(&long_word, 6.0, 1, 1.0, true);
+    assert_eq!(s_w, 0, "char-split word overflow must trigger arena reset");
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_w, 120);
+    assert_eq!(len_w, flen_w);
+    assert_eq!(w_w.to_bits(), fw_w.to_bits());
+    assert_eq!(warm.spans(s_w, len_w), fresh.spans(fs_w, flen_w));
+
+    // 1e. Whitespace-only paragraphs crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let ws_lines = "   \n".repeat(90);
+    let (s_ws, len_ws, w_ws) = warm.wrap_lines(&ws_lines, 20.0, 1, 1.0, true);
+    let (fs_ws, flen_ws, fw_ws) = fresh.wrap_lines(&ws_lines, 20.0, 1, 1.0, true);
+    assert_eq!(s_ws, 0, "whitespace-only overflow must trigger arena reset");
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_ws, 91);
+    assert_eq!(w_ws.to_bits(), fw_ws.to_bits());
+    assert_eq!(warm.spans(s_ws, len_ws), fresh.spans(fs_ws, flen_ws));
+
+    // 1f. Exact `MAX_WRAP_SPANS` (`32_768`) boundary: fits untruncated and IS cached (both from
+    //     empty `start_idx == 0` and via retry from `start_idx == 1`), whereas `32_769` spans
+    //     returns `(0, MAX_WRAP_SPANS, full_max_w)` identically across occupancies and is NOT cached.
+    let exact_cap = "\n".repeat(MAX_WRAP_SPANS - 1);
+    warm.clear();
+    let (es0, elen0, _) = warm.wrap_lines(&exact_cap, f32::INFINITY, 1, 1.0, false);
+    assert_eq!((es0, elen0), (0, MAX_WRAP_SPANS));
+    let hits_before = warm.hits;
+    let (es_hit, elen_hit, _) = warm.wrap_lines(&exact_cap, f32::INFINITY, 1, 1.0, false);
+    assert_eq!((es_hit, elen_hit), (0, MAX_WRAP_SPANS));
+    assert_eq!(
+        warm.hits,
+        hits_before + 1,
+        "exact MAX_WRAP_SPANS entry must be cached"
+    );
+
+    fill_exact(&mut warm, 1);
+    let (es_retry, elen_retry, _) = warm.wrap_lines(&exact_cap, f32::INFINITY, 1, 1.0, false);
+    assert_eq!((es_retry, elen_retry), (0, MAX_WRAP_SPANS));
+    let hits_before = warm.hits;
+    let _ = warm.wrap_lines(&exact_cap, f32::INFINITY, 1, 1.0, false);
+    assert_eq!(
+        warm.hits,
+        hits_before + 1,
+        "exact MAX_WRAP_SPANS entry obtained via retry must be cached"
+    );
+
+    // Oversized direct calls (`> MAX_WRAP_SPANS` spans) must still continue measuring full
+    // `max_line_w` after the arena fills (`stop_on_truncate == false`) across every flush site,
+    // return identical prefix spans regardless of prior occupancy, and never cache truncated data.
+    let mut empty_for_huge = TextWrapCache::with_capacity();
+    let expected_wide_w = empty_for_huge
+        .wrap_lines("WIDE_TAIL", f32::INFINITY, 1, 1.0, false)
+        .2;
+    assert_eq!(expected_wide_w, 53.0);
+
+    // Non-finite: span 32_768 fails at `para.is_empty()`, span 32_769 ("a") fails at
+    // `!max_width.is_finite()`, and span 32_770 ("WIDE_TAIL") must still update `max_line_w`.
+    let over_nonfinite = format!("{}\na\nWIDE_TAIL", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 5);
+    empty_for_huge.clear();
+    let (hs_a, hlen_a, hw_a) = warm.wrap_lines(&over_nonfinite, f32::INFINITY, 1, 1.0, false);
+    let (hs_b, hlen_b, hw_b) =
+        empty_for_huge.wrap_lines(&over_nonfinite, f32::INFINITY, 1, 1.0, false);
+    assert_eq!((hs_a, hlen_a), (0, MAX_WRAP_SPANS));
+    assert_eq!((hs_b, hlen_b), (0, MAX_WRAP_SPANS));
+    assert_eq!(hw_a, expected_wide_w);
+    assert_eq!(hw_a.to_bits(), hw_b.to_bits());
+    assert_eq!(
+        warm.spans(hs_a, hlen_a),
+        empty_for_huge.spans(hs_b, hlen_b),
+        "oversized span prefix must be identical regardless of prior occupancy"
+    );
+    let hits_before = warm.hits;
+    let (_, hlen_again, hw_again) = warm.wrap_lines(&over_nonfinite, f32::INFINITY, 1, 1.0, false);
+    assert_eq!(hlen_again, MAX_WRAP_SPANS);
+    assert_eq!(hw_again, expected_wide_w);
+    assert_eq!(
+        warm.hits, hits_before,
+        "truncated oversized wrap must never be cached"
+    );
+
+    // Finite wrap=true: whitespace-only flush ("   ") and final-line flush ("a") both fail after
+    // arena saturation, yet "WIDE_TAIL" must still establish exact `max_line_w = 53.0`.
+    let over_ws_final = format!("{}   \na\nWIDE_TAIL", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 7);
+    empty_for_huge.clear();
+    let (hs_a, hlen_a, hw_a) = warm.wrap_lines(&over_ws_final, 200.0, 1, 1.0, true);
+    let (hs_b, hlen_b, hw_b) = empty_for_huge.wrap_lines(&over_ws_final, 200.0, 1, 1.0, true);
+    assert_eq!((hs_a, hlen_a), (0, MAX_WRAP_SPANS));
+    assert_eq!((hs_b, hlen_b), (0, MAX_WRAP_SPANS));
+    assert_eq!(hw_a, expected_wide_w);
+    assert_eq!(hw_a.to_bits(), hw_b.to_bits());
+    assert_eq!(warm.spans(hs_a, hlen_a), empty_for_huge.spans(hs_b, hlen_b));
+    let hits_before = warm.hits;
+    let _ = warm.wrap_lines(&over_ws_final, 200.0, 1, 1.0, true);
+    assert_eq!(warm.hits, hits_before);
+
+    // Finite wrap=true word-boundary flush ("a b" at max_width=14.0 flushes "a"=5.0 at word
+    // boundary, then "b"=5.0, then "bb"=11.0 must still update `max_line_w = 11.0`).
+    let over_word_wrap = format!("{}a b\nbb", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 9);
+    empty_for_huge.clear();
+    let (hs_a, hlen_a, hw_a) = warm.wrap_lines(&over_word_wrap, 14.0, 1, 1.0, true);
+    let (hs_b, hlen_b, hw_b) = empty_for_huge.wrap_lines(&over_word_wrap, 14.0, 1, 1.0, true);
+    assert_eq!((hs_a, hlen_a), (0, MAX_WRAP_SPANS));
+    assert_eq!((hs_b, hlen_b), (0, MAX_WRAP_SPANS));
+    assert_eq!(hw_a, 11.0);
+    assert_eq!(hw_a.to_bits(), hw_b.to_bits());
+    assert_eq!(warm.spans(hs_a, hlen_a), empty_for_huge.spans(hs_b, hlen_b));
+    let hits_before = warm.hits;
+    let _ = warm.wrap_lines(&over_word_wrap, 14.0, 1, 1.0, true);
+    assert_eq!(warm.hits, hits_before);
+
+    // Finite wrap=true char-split flush on saturated arena ("aaa" at max_width=14.0 -> "aa"+"a").
+    let over_char_split = format!("{}aaa", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 11);
+    empty_for_huge.clear();
+    let (hs_a, hlen_a, hw_a) = warm.wrap_lines(&over_char_split, 14.0, 1, 1.0, true);
+    let (hs_b, hlen_b, hw_b) = empty_for_huge.wrap_lines(&over_char_split, 14.0, 1, 1.0, true);
+    assert_eq!((hs_a, hlen_a), (0, MAX_WRAP_SPANS));
+    assert_eq!((hs_b, hlen_b), (0, MAX_WRAP_SPANS));
+    assert_eq!(hw_a, 11.0);
+    assert_eq!(hw_a.to_bits(), hw_b.to_bits());
+    assert_eq!(warm.spans(hs_a, hlen_a), empty_for_huge.spans(hs_b, hlen_b));
+    let hits_before = warm.hits;
+    let _ = warm.wrap_lines(&over_char_split, 14.0, 1, 1.0, true);
+    assert_eq!(warm.hits, hits_before);
+
+    let (ns, nlen, _) = warm.wrap_lines("hello\nworld", f32::INFINITY, 1, 1.0, false);
+    assert_eq!((ns, nlen), (0, 2));
+
+    // 2. Full Sim::snapshot() / Sim::restore() determinism repro where combined active label
+    //    spans (16,385 + 8,193 + 8,193 + 120 wrapped = 32,891) strictly exceed MAX_WRAP_SPANS
+    //    (32,768) and measurement order differs between live visibility toggle vs. SUID restore.
+    let mut app = App::new();
+    app.plugin(&PLUGIN);
+    let mut sim = app.build(&Config::default()).unwrap();
+    let (n0, n1, n2, n3) = {
+        let mut store = sim.world.try_opaque_mut::<UiStore>().unwrap();
+        let eng = store.engine_mut();
+        let mut l0 = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Label {
+                text: "\n".repeat(MAX_TEXT_BYTES),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        // Non-zero width ensures `paint_node` also visits `n0` and exercises arena overflow
+        // inside the paint pass (not only `measure_leaf`).
+        l0.width = SizeSpec::Fixed(8.0);
+        l0.visible = false;
+        let n0 = eng.add_node(None, l0).unwrap();
+
+        let l1 = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Label {
+                text: "b\n".repeat(MAX_TEXT_BYTES / 2),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        let n1 = eng.add_node(None, l1).unwrap();
+
+        let l2 = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Label {
+                text: "c\n".repeat(MAX_TEXT_BYTES / 2),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        let n2 = eng.add_node(None, l2).unwrap();
+
+        // Narrow `wrap: true` label producing 120 wrapped lines.
+        let mut l3 = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Label {
+                text: "Z".repeat(120),
+                scale: 1,
+                wrap: true,
+            },
+        );
+        l3.width = SizeSpec::Fixed(6.0);
+        let n3 = eng.add_node(None, l3).unwrap();
+        (n0, n1, n2, n3)
+    };
+
+    // Tick 1: measure n1, n2, n3 first while n0 is hidden.
+    sim.step().unwrap();
+    // Tick 2: make n0 visible so n0 is measured after n1/n2/n3 into a populated wrap_cache.
+    {
+        let mut store = sim.world.try_opaque_mut::<UiStore>().unwrap();
+        let eng = store.engine_mut();
+        eng.tree.get_mut(n0).unwrap().visible = true;
+        eng.mark_dirty(DIRTY_ALL);
+    }
+    sim.step().unwrap();
+
+    let snap = sim.try_snapshot().unwrap();
+    let hash_live = sim.hash().unwrap();
+    let tel_live = sim.world.try_resource::<UiTelemetry>().unwrap().clone();
+    let (rects_live, quads_live, expected_n0_h) = {
+        let store = sim.world.try_opaque::<UiStore>().unwrap();
+        let eng = store.engine();
+        let exp_h = (MAX_TEXT_BYTES as f32 + 1.0) * 7.0
+            + (MAX_TEXT_BYTES as f32) * eng.theme.typography.line_gap_px;
+        (
+            [
+                eng.rect_of(n0).unwrap(),
+                eng.rect_of(n1).unwrap(),
+                eng.rect_of(n2).unwrap(),
+                eng.rect_of(n3).unwrap(),
+            ],
+            eng.display_list().quads.clone(),
+            exp_h,
+        )
+    };
+    assert_eq!(
+        rects_live[0].h, expected_n0_h,
+        "n0 height must reflect all MAX_TEXT_BYTES + 1 lines without truncation"
+    );
+    assert_eq!(
+        tel_live.quad_count,
+        (MAX_TEXT_BYTES + 120) as u32,
+        "all 8,192 'b' + 8,192 'c' + 120 wrapped 'Z' glyph quads must be emitted without truncation"
+    );
+
+    // Restore into a fresh Sim (empty wrap_cache measures n0, n1, n2, n3 in root order).
+    let mut restored = app.build(&Config::default()).unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.hash().unwrap(), hash_live);
+    let tel_restored = restored
+        .world
+        .try_resource::<UiTelemetry>()
+        .unwrap()
+        .clone();
+    assert_eq!(tel_restored.quad_count, tel_live.quad_count);
+    let (rects_restored, quads_restored) = {
+        let store = restored.world.try_opaque::<UiStore>().unwrap();
+        let eng = store.engine();
+        (
+            [
+                eng.rect_of(n0).unwrap(),
+                eng.rect_of(n1).unwrap(),
+                eng.rect_of(n2).unwrap(),
+                eng.rect_of(n3).unwrap(),
+            ],
+            eng.display_list().quads.clone(),
+        )
+    };
+    assert_eq!(rects_restored, rects_live);
+    assert_eq!(quads_restored, quads_live);
+
+    // Step one more tick on both to confirm continued parity after restore.
+    sim.step().unwrap();
+    restored.step().unwrap();
+    assert_eq!(restored.hash().unwrap(), sim.hash().unwrap());
+}
