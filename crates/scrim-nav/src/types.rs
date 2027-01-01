@@ -350,7 +350,9 @@ reflect! {
     pub struct NavConfig {
         /// When `true`, `nav::step` integrates `NavAgent::velocity` into `Transform::translation`.
         pub integrate_transforms: bool = true,
-        /// When `true` and `integrate_transforms == true`, constrains movement strictly to the navmesh surface.
+        /// When `true` and a non-empty `NavMesh` is present, activates Step 3c's walkable-LOS
+        /// intermediate corner guard (even when `integrate_transforms == false`) and, when
+        /// `integrate_transforms == true`, constrains movement strictly to the navmesh surface.
         pub snap_to_surface: bool = true,
         /// Maximum agent paths recomputed per tick (priority-first round-robin via `NavTelemetry::repath_cursor`; events emitted in canonical `Entity` order).
         pub max_repaths_per_tick: u32 [1..=4096] = 64,

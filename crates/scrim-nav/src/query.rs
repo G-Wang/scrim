@@ -1799,31 +1799,37 @@ impl ActiveObstacle {
     }
 }
 
-/// Collects valid path-blocking obstacles whose conservative inflated bounds overlap the mesh AABB.
-fn build_active_obstacles(
-    obstacles: &[ObstacleFootprint],
-    agent_radius: f32,
-    mesh_min: Vec3,
-    mesh_max: Vec3,
-) -> Vec<ActiveObstacle> {
-    let r = dmath::max_f64(agent_radius as f64, 0.0);
-    let mut out = Vec::new();
-    for (idx, obs) in obstacles.iter().enumerate() {
-        if !obs.blocks_path || !obs.is_finite_footprint() {
-            continue;
+impl ObstacleFootprint {
+    /// Conservative sound vertical band `(y_lo, y_hi)` and inflated XZ AABB
+    /// `[min_x, max_x, min_z, max_z]` for this obstacle inflated by `radius >= 0`, matching
+    /// [`ObstacleFootprint::blocked_interval_on_segment`].
+    ///
+    /// Returns:
+    /// - `None` if the obstacle has invalid/non-finite fields, inverted `min_y > max_y`,
+    ///   negative half-extents, non-finite `radius`, or an empty interior (`r == 0` with zero
+    ///   extent) — i.e., it can never block any segment.
+    /// - `Some((y_lo, y_hi, None))` if the obstacle is valid but its XZ extent cannot be soundly
+    ///   bounded (e.g., singular/near-singular box basis or floating-point overflow), so callers
+    ///   MUST retain it without XZ culling.
+    /// - `Some((y_lo, y_hi, Some([min_x, max_x, min_z, max_z])))` for a guaranteed conservative
+    ///   superset of all XZ points that can penetrate the inflated obstacle.
+    pub(crate) fn conservative_bounds_f64(
+        &self,
+        radius: f32,
+    ) -> Option<(f64, f64, Option<[f64; 4]>)> {
+        if !self.is_finite_footprint() || !radius.is_finite() {
+            return None;
         }
-        let Some((y_lo_raw, y_hi_raw)) = obs.vertical_band_f64(0.5) else {
-            continue;
-        };
-        let cx = obs.center.x as f64;
-        let cz = obs.center.z as f64;
+        let (y_lo, y_hi) = self.vertical_band_f64(0.5)?;
+        let r = dmath::max_f64(radius as f64, 0.0);
+        let cx = self.center.x as f64;
+        let cz = self.center.z as f64;
         let xz_pad = dmath::max_f64(1e-3, dmath::max_f64(cx.abs(), cz.abs()) * 1e-6);
-        let y_pad = dmath::max_f64(1e-3, dmath::max_f64(y_lo_raw.abs(), y_hi_raw.abs()) * 1e-6);
-        let xz_bounds = match obs.kind {
+        let bounds = match self.kind {
             ObstacleShape::Cylinder => {
-                let hr = obs.half_extents.x as f64;
+                let hr = self.half_extents.x as f64;
                 if hr < 0.0 || (hr == 0.0 && r == 0.0) {
-                    continue;
+                    return None;
                 }
                 let ext = (hr + r) * (1.0 + 1e-6) + xz_pad;
                 if ext.is_finite() {
@@ -1845,17 +1851,17 @@ fn build_active_obstacles(
                 }
             }
             ObstacleShape::Box => {
-                let hx = obs.half_extents.x as f64;
-                let hz = obs.half_extents.z as f64;
+                let hx = self.half_extents.x as f64;
+                let hz = self.half_extents.z as f64;
                 if hx < 0.0 || hz < 0.0 || (r == 0.0 && (hx == 0.0 || hz == 0.0)) {
-                    continue;
+                    return None;
                 }
                 let hx_r = hx + r;
                 let hz_r = hz + r;
-                let ux = obs.axis_x.x as f64;
-                let uz = obs.axis_x.z as f64;
-                let wx = obs.axis_z.x as f64;
-                let wz = obs.axis_z.z as f64;
+                let ux = self.axis_x.x as f64;
+                let uz = self.axis_x.z as f64;
+                let wx = self.axis_z.x as f64;
+                let wz = self.axis_z.z as f64;
                 // Invert `M = [[ux, uz], [wx, wz]]`: `|lx| <= hx + r, |lz| <= hz + r` implies
                 // `|dx| <= (|wz|*hx_r + |uz|*hz_r) / |det|`, `|dz| <= (|wx|*hx_r + |ux|*hz_r) / |det|`.
                 // When `M` is singular/near-singular or suffers catastrophic cancellation, fall back
@@ -1887,6 +1893,27 @@ fn build_active_obstacles(
                 }
             }
         };
+        Some((y_lo, y_hi, bounds))
+    }
+}
+
+/// Collects valid path-blocking obstacles whose conservative inflated bounds overlap the mesh AABB.
+fn build_active_obstacles(
+    obstacles: &[ObstacleFootprint],
+    agent_radius: f32,
+    mesh_min: Vec3,
+    mesh_max: Vec3,
+) -> Vec<ActiveObstacle> {
+    let mut out = Vec::new();
+    for (idx, obs) in obstacles.iter().enumerate() {
+        if !obs.blocks_path {
+            continue;
+        }
+        let Some((y_lo_raw, y_hi_raw, xz_bounds)) = obs.conservative_bounds_f64(agent_radius)
+        else {
+            continue;
+        };
+        let y_pad = dmath::max_f64(1e-3, dmath::max_f64(y_lo_raw.abs(), y_hi_raw.abs()) * 1e-6);
         let entry = ActiveObstacle {
             idx,
             y_lo: y_lo_raw - y_pad,
@@ -2365,6 +2392,37 @@ pub fn raycast_nav(
     end: Vec3,
     area_mask: u32,
 ) -> Result<NavRaycastHit, Error> {
+    let (hit, _) = raycast_nav_walk::<false, _>(mesh, start, end, area_mask, |_, _| false)?;
+    Ok(hit)
+}
+
+/// Same polygon-to-polygon XZ walk as [`raycast_nav`], additionally testing each polygon surface
+/// leg `(cur_p -> exit_cur)` and each stepped-portal vertical riser `(exit_cur -> enter_nb)` with
+/// `segment_blocked`. Returns `(hit, blocked_by_segment)`.
+pub(crate) fn raycast_nav_checked<F>(
+    mesh: &NavMesh,
+    start: NavPoint,
+    end: Vec3,
+    area_mask: u32,
+    segment_blocked: F,
+) -> Result<(NavRaycastHit, bool), Error>
+where
+    F: FnMut(Vec3, Vec3) -> bool,
+{
+    raycast_nav_walk::<true, F>(mesh, start, end, area_mask, segment_blocked)
+}
+
+#[inline(always)]
+fn raycast_nav_walk<const CHECK_SEGMENTS: bool, F>(
+    mesh: &NavMesh,
+    start: NavPoint,
+    end: Vec3,
+    area_mask: u32,
+    mut segment_blocked: F,
+) -> Result<(NavRaycastHit, bool), Error>
+where
+    F: FnMut(Vec3, Vec3) -> bool,
+{
     let polys = mesh.polys();
     if (start.poly as usize) >= polys.len() {
         return Err(nav_err(format!(
@@ -2384,13 +2442,16 @@ pub fn raycast_nav(
 
     if (polys[start.poly as usize].area_mask & area_mask) == 0 {
         let (clamped, _) = mesh.closest_point_on_poly(start.poly, start.pos);
-        return Ok(NavRaycastHit {
-            hit_wall: true,
-            toi: 0.0,
-            point: clamped,
-            normal: Vec3::ZERO,
-            poly: start.poly,
-        });
+        return Ok((
+            NavRaycastHit {
+                hit_wall: true,
+                toi: 0.0,
+                point: clamped,
+                normal: Vec3::ZERO,
+                poly: start.poly,
+            },
+            false,
+        ));
     }
 
     let dx = end.x - start.pos.x;
@@ -2398,19 +2459,25 @@ pub fn raycast_nav(
     let disp_len = (dx * dx + dz * dz).sqrt();
     if disp_len <= 1e-6 {
         let y = mesh.poly_surface_y(start.poly, start.pos.x, start.pos.z);
-        return Ok(NavRaycastHit {
-            hit_wall: false,
-            toi: 1.0,
-            point: Vec3::new(start.pos.x, y, start.pos.z),
-            normal: Vec3::ZERO,
-            poly: start.poly,
-        });
+        let point = Vec3::new(start.pos.x, y, start.pos.z);
+        let blocked = CHECK_SEGMENTS && segment_blocked(start.pos, point);
+        return Ok((
+            NavRaycastHit {
+                hit_wall: false,
+                toi: 1.0,
+                point,
+                normal: Vec3::ZERO,
+                poly: start.poly,
+            },
+            blocked,
+        ));
     }
 
     let verts = mesh.vertices();
     let mut cur_poly = start.poly;
     let mut prev_poly: Option<u32> = None;
     let mut t_cur = 0.0_f32;
+    let mut cur_p = start.pos;
     let max_steps = polys.len() + 2;
 
     for _ in 0..max_steps {
@@ -2481,33 +2548,78 @@ pub fn raycast_nav(
         let Some((t_exit, _, _, exit_edge, wall_n)) = best_exit else {
             // Segment remains inside `cur_poly` all the way to `end`.
             let y = mesh.poly_surface_y(cur_poly, end.x, end.z);
-            return Ok(NavRaycastHit {
-                hit_wall: false,
-                toi: 1.0,
-                point: Vec3::new(end.x, y, end.z),
-                normal: Vec3::ZERO,
-                poly: cur_poly,
-            });
+            let point = Vec3::new(end.x, y, end.z);
+            let blocked = CHECK_SEGMENTS && segment_blocked(cur_p, point);
+            return Ok((
+                NavRaycastHit {
+                    hit_wall: false,
+                    toi: 1.0,
+                    point,
+                    normal: Vec3::ZERO,
+                    poly: cur_poly,
+                },
+                blocked,
+            ));
         };
 
         if t_exit >= 1.0 - 1e-6 {
             let y = mesh.poly_surface_y(cur_poly, end.x, end.z);
-            return Ok(NavRaycastHit {
-                hit_wall: false,
-                toi: 1.0,
-                point: Vec3::new(end.x, y, end.z),
-                normal: Vec3::ZERO,
-                poly: cur_poly,
-            });
+            let point = Vec3::new(end.x, y, end.z);
+            let blocked = CHECK_SEGMENTS && segment_blocked(cur_p, point);
+            return Ok((
+                NavRaycastHit {
+                    hit_wall: false,
+                    toi: 1.0,
+                    point,
+                    normal: Vec3::ZERO,
+                    poly: cur_poly,
+                },
+                blocked,
+            ));
         }
 
         if let Some(nb) = poly.neighbors[exit_edge]
             && (polys[nb as usize].area_mask & area_mask) != 0
             && Some(nb) != prev_poly
         {
+            let next_t = dmath::max(t_cur, t_exit);
+            if CHECK_SEGMENTS {
+                let t_step = dmath::clamp(next_t, 0.0, 1.0);
+                let ex = start.pos.x + dx * t_step;
+                let ez = start.pos.z + dz * t_step;
+                let ey_cur = mesh.poly_surface_y(cur_poly, ex, ez);
+                let exit_cur = Vec3::new(ex, ey_cur, ez);
+                if segment_blocked(cur_p, exit_cur) {
+                    return Ok((
+                        NavRaycastHit {
+                            hit_wall: false,
+                            toi: t_step,
+                            point: exit_cur,
+                            normal: Vec3::ZERO,
+                            poly: cur_poly,
+                        },
+                        true,
+                    ));
+                }
+                let ey_nb = mesh.poly_surface_y(nb, ex, ez);
+                let enter_nb = Vec3::new(ex, ey_nb, ez);
+                if ey_nb != ey_cur && segment_blocked(exit_cur, enter_nb) {
+                    return Ok((
+                        NavRaycastHit {
+                            hit_wall: false,
+                            toi: t_step,
+                            point: enter_nb,
+                            normal: Vec3::ZERO,
+                            poly: nb,
+                        },
+                        true,
+                    ));
+                }
+                cur_p = enter_nb;
+            }
             prev_poly = Some(cur_poly);
             cur_poly = nb;
-            t_cur = dmath::max(t_cur, t_exit);
+            t_cur = next_t;
             continue;
         }
 
@@ -2515,26 +2627,32 @@ pub fn raycast_nav(
         let hx = start.pos.x + dx * toi;
         let hz = start.pos.z + dz * toi;
         let hy = mesh.poly_surface_y(cur_poly, hx, hz);
-        return Ok(NavRaycastHit {
-            hit_wall: true,
-            toi,
-            point: Vec3::new(hx, hy, hz),
-            normal: wall_n,
-            poly: cur_poly,
-        });
+        return Ok((
+            NavRaycastHit {
+                hit_wall: true,
+                toi,
+                point: Vec3::new(hx, hy, hz),
+                normal: wall_n,
+                poly: cur_poly,
+            },
+            false,
+        ));
     }
 
     let toi = dmath::clamp(t_cur, 0.0, 1.0);
     let hx = start.pos.x + dx * toi;
     let hz = start.pos.z + dz * toi;
     let hy = mesh.poly_surface_y(cur_poly, hx, hz);
-    Ok(NavRaycastHit {
-        hit_wall: true,
-        toi,
-        point: Vec3::new(hx, hy, hz),
-        normal: Vec3::ZERO,
-        poly: cur_poly,
-    })
+    Ok((
+        NavRaycastHit {
+            hit_wall: true,
+            toi,
+            point: Vec3::new(hx, hy, hz),
+            normal: Vec3::ZERO,
+            poly: cur_poly,
+        },
+        false,
+    ))
 }
 
 /// Moves `start` along the walkable navmesh surface toward `target`, sliding cleanly

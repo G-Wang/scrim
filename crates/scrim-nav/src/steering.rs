@@ -14,7 +14,7 @@ use crate::mesh::{NavMesh, NavPoint, try_normalize_xz, vec3_len_sq};
 use crate::nav_err;
 use crate::query::{
     ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz, find_path,
-    move_along_surface, nearest_point,
+    move_along_surface, nearest_point, raycast_nav, raycast_nav_checked,
 };
 use crate::types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,
@@ -337,6 +337,300 @@ fn frontier_tols(last_wp: Vec3, target: Vec3, arrival_tol: f32, vert_tol: f32) -
     } else {
         (false, arrival_tol, STEER_EPS)
     }
+}
+
+/// Smooth kinematic braking on waypoint approach without stalling asymptotically at large
+/// coordinates, keeping target displacement in `[1, 2) ULP` of `coord_scale` whenever
+/// `max_speed` exceeds the directional `> 0.5 / max(|dir.x|, |dir.z|) ULP/tick` rounding
+/// threshold.
+#[inline]
+fn braking_approach_speed(
+    pos: Vec3,
+    target: Vec3,
+    dist_wp: f32,
+    max_speed: f32,
+    max_accel: f32,
+    dt: f32,
+) -> f32 {
+    let brake = (2.0 * max_accel * dist_wp).sqrt();
+    let one_tick = dist_wp / dt;
+    let coord_scale = dmath::max(
+        dmath::max(pos.x.abs(), pos.z.abs()),
+        dmath::max(target.x.abs(), target.z.abs()),
+    );
+    let ulp_step = coord_scale * f32::EPSILON;
+    let min_progress_speed = if ulp_step > 0.0 {
+        dmath::min(one_tick, ulp_step / dt)
+    } else {
+        0.0
+    };
+    dmath::min(
+        max_speed,
+        dmath::min(dmath::max(brake, min_progress_speed), one_tick),
+    )
+}
+
+/// Squared XZ distance in `f64` from point `p` to finite segment `[a, b]`.
+#[inline]
+fn dist_sq_point_segment_xz(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ax = a.x as f64;
+    let az = a.z as f64;
+    let ex = b.x as f64 - ax;
+    let ez = b.z as f64 - az;
+    let len_sq = ex * ex + ez * ez;
+    let px = p.x as f64 - ax;
+    let pz = p.z as f64 - az;
+    let t = if len_sq > 0.0 {
+        dmath::clamp_f64((px * ex + pz * ez) / len_sq, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - ex * t;
+    let dz = pz - ez * t;
+    dx * dx + dz * dz
+}
+
+/// Returns `Ok(Some(end_np))` iff the XZ segment from `start_np` to `end` remains entirely on
+/// walkable polygons matching `agent.mask`, finishes within `cfg.max_vertical_snap` of `end.y`
+/// (and when `check_end_deck` is `true`, within [`arrival_vert_tol`] of `end.y` on `hit.poly`
+/// or a direct walkable neighbor anchored to the shared stepped portal edge, preventing
+/// multi-deck underpass/overpass false shortcuts), and does not penetrate any active
+/// path-blocking dynamic obstacle along any crossed polygon surface leg, mid-segment stepped
+/// portal riser, or endpoint vertical riser `(hit.point, end)`.
+fn segment_is_walkable_and_clear(
+    mesh: &NavMesh,
+    obs_footprints: &[ObstacleFootprint],
+    start_np: NavPoint,
+    end: Vec3,
+    check_end_deck: bool,
+    agent: &NavAgent,
+    cfg: &NavConfig,
+) -> Result<Option<NavPoint>, Error> {
+    let has_blocking_obs = obs_footprints.iter().any(|obs| obs.blocks_path);
+    let (hit, obs_blocked) = if !has_blocking_obs {
+        (raycast_nav(mesh, start_np, end, agent.mask)?, false)
+    } else {
+        raycast_nav_checked(mesh, start_np, end, agent.mask, |a, b| {
+            obs_footprints.iter().any(|obs| {
+                obs.blocks_path
+                    && obs
+                        .blocked_interval_on_segment(a, b, agent.radius)
+                        .is_some()
+            })
+        })?
+    };
+    if obs_blocked || hit.hit_wall || (hit.point.y - end.y).abs() > cfg.max_vertical_snap {
+        return Ok(None);
+    }
+    if check_end_deck {
+        let vert_tol = arrival_vert_tol(cfg, agent);
+        if (hit.point.y - end.y).abs() > vert_tol {
+            let polys = mesh.polys();
+            let verts = mesh.vertices();
+            let poly = &polys[hit.poly as usize];
+            let n = poly.verts.len();
+            let on_neighbor_step = poly.neighbors.iter().enumerate().any(|(ei, nb_opt)| {
+                nb_opt.is_some_and(|nb| {
+                    if (polys[nb as usize].area_mask & agent.mask) == 0 {
+                        return false;
+                    }
+                    let va = verts[poly.verts[ei] as usize];
+                    let vb = verts[poly.verts[(ei + 1) % n] as usize];
+                    if dist_sq_point_segment_xz(end, va, vb) > 1e-4 {
+                        return false;
+                    }
+                    let (clamped, _) = mesh.closest_point_on_poly(nb, end);
+                    dist_sq_xz(clamped, end) <= 1e-4 && (clamped.y - end.y).abs() <= vert_tol
+                })
+            });
+            if !on_neighbor_step {
+                return Ok(None);
+            }
+        }
+    }
+    if check_end_deck
+        && has_blocking_obs
+        && hit.point != end
+        && obs_footprints.iter().any(|obs| {
+            obs.blocks_path
+                && obs
+                    .blocked_interval_on_segment(hit.point, end, agent.radius)
+                    .is_some()
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(NavPoint {
+        pos: hit.point,
+        poly: hit.poly,
+        dist_sq: 0.0,
+    }))
+}
+
+/// Filters `obs_footprints` in one `O(M)` pass into `local_obs` for all candidate queries in
+/// [`find_corner_clearance_target`].
+///
+/// Returns `false` immediately when any active path-blocking obstacle strictly contains
+/// `next_wp` (both vertically inside `(min_y - 0.5, max_y + 0.5)` and horizontally inside its
+/// inflated open footprint), proving upfront that no corner candidate can reach `next_wp`.
+/// Otherwise retains every valid `blocks_path` obstacle whose sound inflated XZ AABB
+/// (from [`ObstacleFootprint::conservative_bounds_f64`], retaining unconditionally when the
+/// basis is singular/near-singular) overlaps the bounding box of `{start_pos, wp ± pad, next_wp}`.
+fn collect_local_blocking_obstacles(
+    obs_footprints: &[ObstacleFootprint],
+    start_pos: Vec3,
+    wp: Vec3,
+    next_wp: Vec3,
+    max_off: f32,
+    agent_radius: f32,
+    local_obs: &mut Vec<ObstacleFootprint>,
+) -> bool {
+    local_obs.clear();
+    let wp_scale = dmath::max_f64(wp.x.abs() as f64, wp.z.abs() as f64);
+    let pad = max_off as f64 + dmath::max_f64(1e-2, wp_scale * 4.0 * f32::EPSILON as f64);
+    let min_x = dmath::min_f64(
+        dmath::min_f64(start_pos.x as f64, next_wp.x as f64),
+        wp.x as f64 - pad,
+    );
+    let max_x = dmath::max_f64(
+        dmath::max_f64(start_pos.x as f64, next_wp.x as f64),
+        wp.x as f64 + pad,
+    );
+    let min_z = dmath::min_f64(
+        dmath::min_f64(start_pos.z as f64, next_wp.z as f64),
+        wp.z as f64 - pad,
+    );
+    let max_z = dmath::max_f64(
+        dmath::max_f64(start_pos.z as f64, next_wp.z as f64),
+        wp.z as f64 + pad,
+    );
+    let ny = next_wp.y as f64;
+
+    for obs in obs_footprints {
+        if !obs.blocks_path {
+            continue;
+        }
+        let Some((y_lo, y_hi, xz_bounds)) = obs.conservative_bounds_f64(agent_radius) else {
+            continue;
+        };
+        if ny > y_lo && ny < y_hi && obs.push_out_xz(next_wp, agent_radius).is_some() {
+            local_obs.clear();
+            return false;
+        }
+        if let Some([obs_min_x, obs_max_x, obs_min_z, obs_max_z]) = xz_bounds
+            && (obs_max_x < min_x || obs_min_x > max_x || obs_max_z < min_z || obs_min_z > max_z)
+        {
+            continue;
+        }
+        local_obs.push(*obs);
+    }
+    true
+}
+
+/// Searches the open corridor side of an intermediate reflex corner `leg = [prev_wp, wp, next_wp]`
+/// for a point within `pass_dist` of `wp` that has unobstructed walkable line-of-sight
+/// both from `start_np` and to `next_wp`, preventing pinched shared-vertex corners from leaking
+/// agents into adjacent off-route polygons regardless of polygon winding order.
+#[allow(clippy::too_many_arguments)]
+fn find_corner_clearance_target(
+    mesh: &NavMesh,
+    obs_footprints: &[ObstacleFootprint],
+    local_obs: &mut Vec<ObstacleFootprint>,
+    start_np: NavPoint,
+    leg: [Vec3; 3],
+    pass_dist: f32,
+    agent: &NavAgent,
+    cfg: &NavConfig,
+) -> Result<Option<Vec3>, Error> {
+    let [prev_wp, wp, next_wp] = leg;
+    let out_vec = Vec3::new(next_wp.x - wp.x, 0.0, next_wp.z - wp.z);
+    let out_len = (out_vec.x * out_vec.x + out_vec.z * out_vec.z).sqrt();
+    let Some(u_out) = try_normalize_xz(out_vec) else {
+        return Ok(None);
+    };
+    let u_in_prev = try_normalize_xz(Vec3::new(wp.x - prev_wp.x, 0.0, wp.z - prev_wp.z));
+    let u_in_cur = try_normalize_xz(Vec3::new(wp.x - start_np.pos.x, 0.0, wp.z - start_np.pos.z));
+
+    let bisector_prev = u_in_prev.and_then(|u_in| try_normalize_xz(u_in - u_out));
+    let bisector_cur = u_in_cur.and_then(|u_in| try_normalize_xz(u_in - u_out));
+    // Prefer open-corridor bisectors and lateral perpendiculars before collinear `-u_out` so
+    // vertex spawns step squarely into the corridor interior rather than grazing a shared seam.
+    let dirs = [
+        bisector_prev,
+        bisector_cur,
+        u_in_prev,
+        Some(Vec3::new(-u_out.z, 0.0, u_out.x)),
+        Some(Vec3::new(u_out.z, 0.0, -u_out.x)),
+        Some(-u_out),
+    ];
+
+    let max_off = dmath::min(
+        dmath::min(pass_dist * 0.65, 0.25),
+        dmath::max(out_len * 0.45, 0.002),
+    );
+    if !collect_local_blocking_obstacles(
+        obs_footprints,
+        start_np.pos,
+        wp,
+        next_wp,
+        max_off,
+        agent.radius,
+        local_obs,
+    ) {
+        return Ok(None);
+    }
+
+    let pass_dist_sq = pass_dist * pass_dist;
+    let min_move_sq = (STEER_EPS * 2.0) * (STEER_EPS * 2.0);
+    let vert_tol = arrival_vert_tol(cfg, agent);
+    let offsets = [
+        max_off,
+        max_off * 0.5,
+        max_off * 0.25,
+        max_off * 0.125,
+        0.008,
+        0.002,
+        0.0004,
+    ];
+
+    for dir in dirs.into_iter().flatten() {
+        let mut prev_off = f32::INFINITY;
+        for raw_off in offsets {
+            let off = dmath::min(raw_off, max_off);
+            if off < 3e-4 || off >= prev_off - 1e-5 {
+                continue;
+            }
+            prev_off = off;
+            let cand = clamp_nav_pos(Vec3::new(wp.x + dir.x * off, wp.y, wp.z + dir.z * off));
+            if let Some(cand_np) =
+                segment_is_walkable_and_clear(mesh, local_obs, start_np, cand, false, agent, cfg)?
+                && dist_sq_xz(start_np.pos, cand_np.pos) > min_move_sq
+                && dist_sq_xz(cand_np.pos, wp) <= pass_dist_sq
+                && segment_is_walkable_and_clear(
+                    mesh, local_obs, cand_np, next_wp, true, agent, cfg,
+                )?
+                .is_some()
+            {
+                // Also verify from the canonical `nearest_point` polygon that next tick's
+                // Step 3c will resolve at `cand_np.pos` so shared edges cannot flip LOS.
+                let Some(snap_np) =
+                    nearest_point(mesh, cand_np.pos, cfg.max_vertical_snap, agent.mask)?
+                else {
+                    continue;
+                };
+                if (snap_np.pos.y - cand_np.pos.y).abs() <= vert_tol
+                    && (snap_np.poly == cand_np.poly
+                        || segment_is_walkable_and_clear(
+                            mesh, local_obs, snap_np, next_wp, true, agent, cfg,
+                        )?
+                        .is_some())
+                {
+                    return Ok(Some(cand_np.pos));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Deterministic fixed-timestep navigation system scheduled as `nav::step`.
@@ -759,44 +1053,288 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     }
 
     // 3c. Advance intermediate waypoints cleanly and compute desired velocity `pref_vel`.
+    let mut local_obs: Vec<ObstacleFootprint> = Vec::new();
     for aw in &mut agents {
         if matches!(
             aw.agent.status,
             NavAgentStatus::Moving | NavAgentStatus::Blocked
         ) && !aw.agent.path.is_empty()
         {
+            let use_surface_corner_guard = cfg.snap_to_surface && !mesh.is_empty();
             let pass_dist = dmath::max(aw.agent.radius * 0.65, 0.15);
-            let pass_dist_sq = pass_dist * pass_dist;
+            let step_len = dmath::min(
+                dmath::max(0.0, aw.agent.max_speed) * dt,
+                MAX_NAV_COORD * 2.0,
+            );
+            let advance_dist = if use_surface_corner_guard {
+                dmath::max(pass_dist, step_len)
+            } else {
+                pass_dist
+            };
+            let advance_dist_sq = advance_dist * advance_dist;
+            let cur_speed = dmath::min(
+                (aw.steered_vel.x * aw.steered_vel.x + aw.steered_vel.z * aw.steered_vel.z).sqrt(),
+                1e4,
+            );
+            let turn_dist = if aw.agent.max_accel > 0.0 {
+                (cur_speed * cur_speed) / (2.0 * aw.agent.max_accel)
+            } else {
+                0.0
+            };
+            let approach_dist = dmath::min(
+                dmath::max(
+                    advance_dist,
+                    dmath::max(step_len * 2.0, dmath::min(pass_dist + turn_dist, 4.0)),
+                ),
+                MAX_NAV_COORD * 2.0,
+            );
+            let approach_dist_sq = approach_dist * approach_dist;
+            let mut cur_np_cache: Option<Option<NavPoint>> = None;
+            let mut next_shortcut_clear: Option<bool> = None;
+            let mut cached_corner_target: Option<Option<Vec3>> = None;
+            let mut cached_prev_corner_target: Option<Vec3> = None;
+            let mut wp_known_clear = false;
+
             while (aw.agent.waypoint_index as usize) + 1 < aw.agent.path.len() {
-                let wp = aw.agent.path[aw.agent.waypoint_index as usize];
-                if dist_sq_xz(aw.pos, wp) <= pass_dist_sq
-                    && (aw.pos.y - wp.y).abs() <= cfg.max_vertical_snap
-                {
-                    aw.agent.waypoint_index += 1;
-                } else {
+                let idx = aw.agent.waypoint_index as usize;
+                let wp = aw.agent.path[idx];
+                let d2_wp = dist_sq_xz(aw.pos, wp);
+                if d2_wp > advance_dist_sq || (aw.pos.y - wp.y).abs() > cfg.max_vertical_snap {
                     break;
                 }
+                if !use_surface_corner_guard {
+                    aw.agent.waypoint_index += 1;
+                    wp_known_clear = false;
+                    continue;
+                }
+                let cur_np = match cur_np_cache {
+                    Some(cached) => cached,
+                    None => {
+                        let resolved =
+                            nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?;
+                        cur_np_cache = Some(resolved);
+                        resolved
+                    }
+                };
+                let Some(np) = cur_np else {
+                    aw.agent.waypoint_index += 1;
+                    wp_known_clear = false;
+                    continue;
+                };
+                let next_wp = aw.agent.path[idx + 1];
+                let clear = segment_is_walkable_and_clear(
+                    &mesh,
+                    &obs_footprints,
+                    np,
+                    next_wp,
+                    true,
+                    &aw.agent,
+                    &cfg,
+                )?
+                .is_some();
+                if clear {
+                    aw.agent.waypoint_index += 1;
+                    wp_known_clear = true;
+                    next_shortcut_clear = None;
+                    cached_corner_target = None;
+                    cached_prev_corner_target = None;
+                    continue;
+                }
+                // Direct shortcut to `next_wp` hits a static boundary wall, dead-end crease, or
+                // dynamic obstacle. Hold onto `wp` unless the agent has already reached within
+                // `fallback_r` of `wp`, no corridor-side clearance target around `wp` exists, AND
+                // no pinched-vertex departure around `prev_wp` is still needed.
+                let prev_wp = if idx > 0 {
+                    aw.agent.path[idx - 1]
+                } else {
+                    aw.pos
+                };
+                let wp_scale = dmath::max(
+                    dmath::max(aw.pos.x.abs(), aw.pos.z.abs()),
+                    dmath::max(wp.x.abs(), wp.z.abs()),
+                );
+                let fallback_r = dmath::max(2.0 * STEER_EPS, wp_scale * 2.0 * f32::EPSILON);
+                if d2_wp <= fallback_r * fallback_r {
+                    let corner = find_corner_clearance_target(
+                        &mesh,
+                        &obs_footprints,
+                        &mut local_obs,
+                        np,
+                        [prev_wp, wp, next_wp],
+                        pass_dist,
+                        &aw.agent,
+                        &cfg,
+                    )?;
+                    if corner.is_none() {
+                        let prev_dep = if idx > 0
+                            && dist_sq_xz(aw.pos, prev_wp) <= pass_dist * pass_dist
+                            && dist_sq_xz(aw.pos, wp) > STEER_EPS * STEER_EPS
+                            && (aw.pos.y - prev_wp.y).abs() <= cfg.max_vertical_snap
+                            && segment_is_walkable_and_clear(
+                                &mesh,
+                                &obs_footprints,
+                                np,
+                                wp,
+                                true,
+                                &aw.agent,
+                                &cfg,
+                            )?
+                            .is_none()
+                        {
+                            find_corner_clearance_target(
+                                &mesh,
+                                &obs_footprints,
+                                &mut local_obs,
+                                np,
+                                [aw.pos, prev_wp, wp],
+                                pass_dist,
+                                &aw.agent,
+                                &cfg,
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(dep_pt) = prev_dep {
+                            cached_prev_corner_target = Some(dep_pt);
+                        } else {
+                            aw.agent.waypoint_index += 1;
+                            wp_known_clear = false;
+                            next_shortcut_clear = None;
+                            cached_corner_target = None;
+                            cached_prev_corner_target = None;
+                            continue;
+                        }
+                    }
+                    cached_corner_target = Some(corner);
+                }
+                next_shortcut_clear = Some(false);
+                break;
             }
 
             let active_idx = (aw.agent.waypoint_index as usize).min(aw.agent.path.len() - 1);
             let wp = aw.agent.path[active_idx];
-            let to_wp = Vec3::new(wp.x - aw.pos.x, 0.0, wp.z - aw.pos.z);
-            let dist_wp = (to_wp.x * to_wp.x + to_wp.z * to_wp.z).sqrt();
             let is_last = active_idx + 1 >= aw.agent.path.len();
+            let mut steer_wp = wp;
+            let mut blocked_corner = false;
+            if !is_last && use_surface_corner_guard {
+                let d2_wp = dist_sq_xz(aw.pos, wp);
+                if d2_wp <= approach_dist_sq && (aw.pos.y - wp.y).abs() <= cfg.max_vertical_snap {
+                    let cur_np = match cur_np_cache {
+                        Some(cached) => cached,
+                        None => {
+                            let resolved =
+                                nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?;
+                            cur_np_cache = Some(resolved);
+                            resolved
+                        }
+                    };
+                    if let Some(np) = cur_np {
+                        let next_wp = aw.agent.path[active_idx + 1];
+                        let blocked = match next_shortcut_clear {
+                            Some(clear) => !clear,
+                            None => segment_is_walkable_and_clear(
+                                &mesh,
+                                &obs_footprints,
+                                np,
+                                next_wp,
+                                true,
+                                &aw.agent,
+                                &cfg,
+                            )?
+                            .is_none(),
+                        };
+                        if blocked {
+                            blocked_corner = true;
+                            let corner = match cached_corner_target {
+                                Some(cached) => cached,
+                                None => {
+                                    let prev_wp = if active_idx > 0 {
+                                        aw.agent.path[active_idx - 1]
+                                    } else {
+                                        aw.pos
+                                    };
+                                    find_corner_clearance_target(
+                                        &mesh,
+                                        &obs_footprints,
+                                        &mut local_obs,
+                                        np,
+                                        [prev_wp, wp, next_wp],
+                                        pass_dist,
+                                        &aw.agent,
+                                        &cfg,
+                                    )?
+                                }
+                            };
+                            if let Some(corner_pt) = corner {
+                                steer_wp = corner_pt;
+                            }
+                        }
+                    }
+                }
+            }
+            if steer_wp == wp && active_idx > 0 && use_surface_corner_guard {
+                if let Some(corner_pt) = cached_prev_corner_target {
+                    steer_wp = corner_pt;
+                    blocked_corner = true;
+                } else if !wp_known_clear {
+                    let prev_wp = aw.agent.path[active_idx - 1];
+                    let pass_dist_sq = pass_dist * pass_dist;
+                    if dist_sq_xz(aw.pos, prev_wp) <= pass_dist_sq
+                        && dist_sq_xz(aw.pos, wp) > STEER_EPS * STEER_EPS
+                        && (aw.pos.y - prev_wp.y).abs() <= cfg.max_vertical_snap
+                    {
+                        let cur_np = match cur_np_cache {
+                            Some(cached) => cached,
+                            None => {
+                                nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?
+                            }
+                        };
+                        if let Some(np) = cur_np
+                            && segment_is_walkable_and_clear(
+                                &mesh,
+                                &obs_footprints,
+                                np,
+                                wp,
+                                true,
+                                &aw.agent,
+                                &cfg,
+                            )?
+                            .is_none()
+                            && let Some(corner_pt) = find_corner_clearance_target(
+                                &mesh,
+                                &obs_footprints,
+                                &mut local_obs,
+                                np,
+                                [aw.pos, prev_wp, wp],
+                                pass_dist,
+                                &aw.agent,
+                                &cfg,
+                            )?
+                        {
+                            steer_wp = corner_pt;
+                            blocked_corner = true;
+                        }
+                    }
+                }
+            }
+            let steering_to_final = is_last && steer_wp == wp;
+            let to_wp = Vec3::new(steer_wp.x - aw.pos.x, 0.0, steer_wp.z - aw.pos.z);
+            let dist_wp = (to_wp.x * to_wp.x + to_wp.z * to_wp.z).sqrt();
 
             // If a `Blocked` agent is already resting at its snapped frontier endpoint OR
             // pinned at an obstacle rim occluding its final waypoint, hold still cleanly.
             let vert_tol = arrival_vert_tol(&cfg, &aw.agent);
-            let (_, hold_tol, steer_eps) = if is_last && let Some(target) = aw.agent.target {
-                frontier_tols(wp, target, aw.agent.arrival_tolerance, vert_tol)
-            } else {
-                (false, aw.agent.arrival_tolerance, STEER_EPS)
-            };
+            let (_, hold_tol, steer_eps) =
+                if steering_to_final && let Some(target) = aw.agent.target {
+                    frontier_tols(wp, target, aw.agent.arrival_tolerance, vert_tol)
+                } else {
+                    (false, aw.agent.arrival_tolerance, STEER_EPS)
+                };
             let at_occluded_rim = aw.agent.status == NavAgentStatus::Blocked
                 && is_last
                 && occluded_by_same_obstacle(&obs_footprints, wp, aw.pos, aw.agent.radius);
             if (aw.agent.status == NavAgentStatus::Blocked
-                && is_last
+                && steering_to_final
                 && dist_wp <= hold_tol
                 && (aw.pos.y - wp.y).abs() <= vert_tol)
                 || at_occluded_rim
@@ -805,27 +1343,28 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             } else if dist_wp > steer_eps && aw.agent.max_speed > 0.0 {
                 let dir = Vec3::new(to_wp.x / dist_wp, 0.0, to_wp.z / dist_wp);
                 let mut desired_speed = aw.agent.max_speed;
-                if is_last {
-                    // Smooth kinematic braking on final approach without stalling asymptotically,
-                    // keeping target displacement in `[1, 2) ULP` of `coord_scale` at large
-                    // coordinates whenever `max_speed` exceeds the directional
-                    // `> 0.5 / max(|dir.x|, |dir.z|) ULP/tick` rounding threshold.
-                    let brake = (2.0 * aw.agent.max_accel * dist_wp).sqrt();
-                    let one_tick = dist_wp / dt;
-                    let coord_scale = dmath::max(
-                        dmath::max(aw.pos.x.abs(), aw.pos.z.abs()),
-                        dmath::max(wp.x.abs(), wp.z.abs()),
-                    );
-                    let ulp_step = coord_scale * f32::EPSILON;
-                    let min_progress_speed = if ulp_step > 0.0 {
-                        dmath::min(one_tick, ulp_step / dt)
-                    } else {
-                        0.0
-                    };
-                    desired_speed = dmath::min(
+                if steering_to_final {
+                    desired_speed = braking_approach_speed(
+                        aw.pos,
+                        wp,
+                        dist_wp,
                         desired_speed,
-                        dmath::min(dmath::max(brake, min_progress_speed), one_tick),
+                        aw.agent.max_accel,
+                        dt,
                     );
+                } else if blocked_corner {
+                    if steer_wp != wp {
+                        desired_speed = dmath::min(desired_speed, dist_wp / dt);
+                    } else {
+                        desired_speed = braking_approach_speed(
+                            aw.pos,
+                            wp,
+                            dist_wp,
+                            desired_speed,
+                            aw.agent.max_accel,
+                            dt,
+                        );
+                    }
                 }
                 aw.pref_vel = Vec3::new(dir.x * desired_speed, 0.0, dir.z * desired_speed);
             } else {
@@ -1698,5 +2237,762 @@ mod tests {
         assert_eq!(stopping_brake_cap(&aw, dt).1, 0.0);
         assert_eq!(braking_step_vel(&aw, Vec3::ZERO, dt), Vec3::ZERO);
         assert_eq!(step_velocity(&aw, Vec3::ZERO, dt).0, Vec3::ZERO);
+    }
+
+    #[test]
+    fn segment_walkable_deck_riser_and_corner_filter_unit_invariants() {
+        use super::{
+            NavConfig, NavMesh, ObstacleFootprint, arrival_vert_tol, braking_approach_speed,
+            dist_sq_xz, find_corner_clearance_target, nearest_point, raycast_nav,
+            segment_is_walkable_and_clear,
+        };
+        use crate::builder::{NavBuildConfig, NavMeshBuilder};
+        use crate::mesh::{PolyInput, RawPolySpec};
+        use crate::types::ObstacleShape;
+        use scrim_math::glam::Quat;
+
+        // 1. Unconnected multi-deck overpass (`y = 0` directly below `y = 2`) with large
+        //    `max_vertical_snap = 3.0`: `raycast_nav` succeeds horizontally on `y = 0` with
+        //    `!hit_wall`, yet `check_end_deck = true` MUST reject `end.y = 2.0` (`2.0 > vert_tol`),
+        //    while `check_end_deck = false` accepts the same horizontal probe.
+        let deck_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(4.0, 0.0, 4.0),
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::new(0.0, 2.0, 4.0),
+                Vec3::new(4.0, 2.0, 4.0),
+                Vec3::new(4.0, 2.0, 0.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // lower deck y = 0
+                PolyInput::new(vec![4, 5, 6, 7]), // disconnected upper deck y = 2
+            ],
+        )
+        .unwrap();
+        let cfg = NavConfig {
+            max_vertical_snap: 3.0,
+            ..Default::default()
+        };
+        let ag = NavAgent::new(0.32, 2.0);
+        let start_low = nearest_point(&deck_mesh, Vec3::new(1.0, 0.0, 2.0), 3.0, ag.mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(start_low.poly, 0);
+        let upper_end = Vec3::new(3.0, 2.0, 2.0);
+        let raw_hit = raycast_nav(&deck_mesh, start_low, upper_end, ag.mask).unwrap();
+        assert!(!raw_hit.hit_wall);
+        assert!((raw_hit.point.y - 0.0).abs() < 1e-4);
+        assert!(
+            segment_is_walkable_and_clear(&deck_mesh, &[], start_low, upper_end, true, &ag, &cfg)
+                .unwrap()
+                .is_none(),
+            "check_end_deck=true must reject unconnected upper deck within max_vertical_snap"
+        );
+        assert!(
+            segment_is_walkable_and_clear(&deck_mesh, &[], start_low, upper_end, false, &ag, &cfg)
+                .unwrap()
+                .is_some(),
+            "check_end_deck=false must accept horizontal surface probe"
+        );
+
+        // 2. Connected stepped portal riser (`0.0 -> 1.9 m`, `max_climb = 2.0`,
+        //    `max_vertical_snap = 2.0`) AND overlapping connected overhang deck:
+        //    - Clear stepped portal edge is accepted via `on_neighbor_step`;
+        //    - Endpoint riser blocker rejects (`raw_step_hit` clears it -> proves riser check fired);
+        //    - Mid-segment stepped portal (1 cm past stepped edge, where `hit.point == end` and
+        //      the 3D chord `(start -> end)` passes completely above the obstacle!) is rejected by
+        //      `raycast_nav_checked`'s stepped portal riser walk;
+        //    - Connected overhanging upper deck directly above `start` (away from the shared portal
+        //      edge) is REJECTED because `on_neighbor_step` anchors to the shared portal edge.
+        let mut builder = NavMeshBuilder::new(NavBuildConfig {
+            cell_size: 1.0,
+            cell_height: 0.1,
+            agent_radius: 0.2,
+            agent_height: 1.8,
+            max_climb: 2.0,
+            max_slope_deg: 45.0,
+            max_cells: 4096,
+        });
+        builder.add_ground_plane(0.0, 6.0, 0.0, 4.0, 0.0).unwrap();
+        builder
+            .add_box(
+                Vec3::new(4.5, 0.95, 2.0),
+                Vec3::new(1.5, 0.95, 2.0),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+        let step_mesh = builder.build().unwrap();
+        let cfg_step = NavConfig {
+            max_vertical_snap: 2.0,
+            ..Default::default()
+        };
+        let step_start = nearest_point(&step_mesh, Vec3::new(1.0, 0.0, 2.0), 2.0, ag.mask)
+            .unwrap()
+            .unwrap();
+        // Find a point on the stepped portal edge between `step_start.poly` (y ≈ 0) and a direct
+        // walkable neighbor `step_nb` at `y > 1.0` (`|y - 0| > vert_tol = 0.35`).
+        let mut stepped_info: Option<(Vec3, Vec3)> = None;
+        let step_polys = step_mesh.polys();
+        for &nb_opt in &step_polys[step_start.poly as usize].neighbors {
+            if let Some(nb) = nb_opt {
+                let nb_verts = &step_polys[nb as usize].verts;
+                let cx: f32 = nb_verts
+                    .iter()
+                    .map(|&vi| step_mesh.vertices()[vi as usize].x)
+                    .sum::<f32>()
+                    / nb_verts.len() as f32;
+                let cz: f32 = nb_verts
+                    .iter()
+                    .map(|&vi| step_mesh.vertices()[vi as usize].z)
+                    .sum::<f32>()
+                    / nb_verts.len() as f32;
+                let nb_y = step_mesh.poly_surface_y(nb, cx, cz);
+                if (nb_y - step_start.pos.y).abs() > 1.0 {
+                    let (p_on_start, _) = step_mesh.closest_point_on_poly(
+                        step_start.poly,
+                        Vec3::new(cx, step_start.pos.y, cz),
+                    );
+                    let (p_on_nb, _) = step_mesh.closest_point_on_poly(nb, p_on_start);
+                    if dist_sq_xz(p_on_start, p_on_nb) <= 1e-4
+                        && (p_on_nb.y - p_on_start.y).abs() > 1.0
+                    {
+                        stepped_info = Some((p_on_nb, Vec3::new(cx, nb_y, cz)));
+                        break;
+                    }
+                }
+            }
+        }
+        let (stepped_end, nb_center) = stepped_info.expect("expected a >1.0 m stepped portal edge");
+        assert!(
+            segment_is_walkable_and_clear(
+                &step_mesh,
+                &[],
+                step_start,
+                stepped_end,
+                true,
+                &ag,
+                &cfg_step,
+            )
+            .unwrap()
+            .is_some(),
+            "clear stepped portal riser must be accepted via on_neighbor_step"
+        );
+        let riser_blocker = ObstacleFootprint::from_pose(
+            Vec3::new(stepped_end.x, stepped_end.y - 0.5, stepped_end.z),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 0.5, 0.5),
+            true,
+        );
+        let raw_step_hit = raycast_nav(&step_mesh, step_start, stepped_end, ag.mask).unwrap();
+        assert!(
+            riser_blocker
+                .blocked_interval_on_segment(step_start.pos, raw_step_hit.point, ag.radius)
+                .is_none(),
+            "riser_blocker must not intersect the horizontal base segment (non-vacuity proof)"
+        );
+        assert!(
+            segment_is_walkable_and_clear(
+                &step_mesh,
+                &[riser_blocker],
+                step_start,
+                stepped_end,
+                true,
+                &ag,
+                &cfg_step,
+            )
+            .unwrap()
+            .is_none(),
+            "blocking obstacle covering stepped riser must reject shortcut"
+        );
+        let mut riser_non_blocking = riser_blocker;
+        riser_non_blocking.blocks_path = false;
+        assert!(
+            segment_is_walkable_and_clear(
+                &step_mesh,
+                &[riser_non_blocking],
+                step_start,
+                stepped_end,
+                true,
+                &ag,
+                &cfg_step,
+            )
+            .unwrap()
+            .is_some(),
+            "non-blocking riser obstacle control must still pass"
+        );
+
+        // 2b. Mid-segment stepped portal (1 cm past the stepped edge onto the upper polygon):
+        //     `hit.point == end` (endpoint riser check alone would NOT fire) and the diagonal
+        //     3D chord `(step_start -> upper_step_end)` passes completely ABOVE `mid_riser_obs`,
+        //     yet the vertical stepped riser at the portal edge passes straight through it.
+        let into_nb = Vec3::new(
+            nb_center.x - stepped_end.x,
+            0.0,
+            nb_center.z - stepped_end.z,
+        );
+        let into_len = (into_nb.x * into_nb.x + into_nb.z * into_nb.z).sqrt();
+        let upper_step_end = Vec3::new(
+            stepped_end.x + (into_nb.x / into_len) * 0.01,
+            stepped_end.y,
+            stepped_end.z + (into_nb.z / into_len) * 0.01,
+        );
+        let raw_upper_hit = raycast_nav(&step_mesh, step_start, upper_step_end, ag.mask).unwrap();
+        assert!(!raw_upper_hit.hit_wall);
+        assert_ne!(raw_upper_hit.poly, step_start.poly);
+        assert!(
+            (raw_upper_hit.point.y - upper_step_end.y).abs() < 1e-4,
+            "1 cm past stepped edge must already sit on upper deck"
+        );
+        let mid_riser_obs = ObstacleFootprint::from_pose(
+            Vec3::new(stepped_end.x, 0.65, stepped_end.z),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.2, 0.05, 0.2),
+            true,
+        );
+        assert!(
+            mid_riser_obs
+                .blocked_interval_on_segment(step_start.pos, raw_upper_hit.point, ag.radius)
+                .is_none(),
+            "3D chord must pass clear of mid_riser_obs so test proves portal-riser walk caught it"
+        );
+        assert!(
+            segment_is_walkable_and_clear(
+                &step_mesh,
+                &[mid_riser_obs],
+                step_start,
+                upper_step_end,
+                true,
+                &ag,
+                &cfg_step,
+            )
+            .unwrap()
+            .is_none(),
+            "blocking obstacle on mid-segment stepped portal riser must reject shortcut"
+        );
+        let mut mid_riser_non_blocking = mid_riser_obs;
+        mid_riser_non_blocking.blocks_path = false;
+        assert!(
+            segment_is_walkable_and_clear(
+                &step_mesh,
+                &[mid_riser_non_blocking],
+                step_start,
+                upper_step_end,
+                true,
+                &ag,
+                &cfg_step,
+            )
+            .unwrap()
+            .is_some(),
+            "non-blocking mid-segment riser control must pass"
+        );
+
+        // 2c. Partial stepped-portal anchor (doorway next to solid wall between direct walkable
+        //     neighbors): `poly 0` (`y = 0`) and `poly 1` (`y = 2.0`) share a reciprocal stepped
+        //     portal ONLY on sub-edge `x = 4, z in [0, 2]`, while `x = 4, z in [2, 4]` is a solid
+        //     wall (`neighbors = None`). Targeting `wall_end = (4.0, 2.0, 3.0)` sits on `poly 1`
+        //     (`closest_point_on_poly(1, wall_end) == wall_end`), yet 1.0 m away from the shared
+        //     portal edge `[0, 2]`: `on_neighbor_step` MUST reject jumping through the solid wall
+        //     while accepting stepping up at the doorway `door_end = (4.0, 2.0, 1.0)`.
+        let partial_portal_mesh = NavMesh::from_raw_parts(
+            vec![
+                // Lower poly 0 (`y = 0`): CCW with collinear split at `(4, 0, 2)`.
+                Vec3::new(0.0, 0.0, 0.0), // 0
+                Vec3::new(0.0, 0.0, 4.0), // 1
+                Vec3::new(4.0, 0.0, 4.0), // 2
+                Vec3::new(4.0, 0.0, 2.0), // 3
+                Vec3::new(4.0, 0.0, 0.0), // 4
+                // Upper poly 1 (`y = 2`): CCW with collinear split at `(4, 2, 2)`.
+                Vec3::new(4.0, 2.0, 0.0), // 5
+                Vec3::new(4.0, 2.0, 2.0), // 6
+                Vec3::new(4.0, 2.0, 4.0), // 7
+                Vec3::new(8.0, 2.0, 4.0), // 8
+                Vec3::new(8.0, 2.0, 0.0), // 9
+            ],
+            vec![
+                RawPolySpec {
+                    verts: vec![0, 1, 2, 3, 4],
+                    // Edge 2 `(4,4)->(4,2)` is a wall (`None`); edge 3 `(4,2)->(4,0)` is the portal.
+                    neighbors: vec![None, None, None, Some(1), None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+                RawPolySpec {
+                    verts: vec![5, 6, 7, 8, 9],
+                    // Edge 0 `(4,0)->(4,2)` is the reciprocal portal; edge 1 `(4,2)->(4,4)` is a wall.
+                    neighbors: vec![Some(0), None, None, None, None],
+                    area_mask: 1,
+                    cost_mul: 1.0,
+                },
+            ],
+            1,
+        )
+        .unwrap();
+        let cfg_oh = NavConfig {
+            max_vertical_snap: 2.5,
+            ..Default::default()
+        };
+        let wall_start =
+            nearest_point(&partial_portal_mesh, Vec3::new(1.0, 0.0, 3.0), 0.5, ag.mask)
+                .unwrap()
+                .unwrap();
+        let wall_end = Vec3::new(4.0, 2.0, 3.0);
+        let raw_wall = raycast_nav(&partial_portal_mesh, wall_start, wall_end, ag.mask).unwrap();
+        assert!(!raw_wall.hit_wall);
+        assert_eq!(raw_wall.poly, 0);
+        assert!(
+            (raw_wall.point.y - wall_end.y).abs() > arrival_vert_tol(&cfg_oh, &ag),
+            "wall_end must exceed arrival_vert_tol so on_neighbor_step runs"
+        );
+        assert!(
+            partial_portal_mesh.polys()[raw_wall.poly as usize]
+                .neighbors
+                .contains(&Some(1)),
+            "poly 1 must be a direct walkable neighbor of poly 0 (non-vacuity proof)"
+        );
+        let (clamped_wall_nb, _) = partial_portal_mesh.closest_point_on_poly(1, wall_end);
+        assert!(
+            dist_sq_xz(clamped_wall_nb, wall_end) <= 1e-4
+                && (clamped_wall_nb.y - wall_end.y).abs() <= arrival_vert_tol(&cfg_oh, &ag),
+            "wall_end must lie on neighbor poly 1 so only the portal-edge anchor can reject it"
+        );
+        assert!(
+            segment_is_walkable_and_clear(
+                &partial_portal_mesh,
+                &[],
+                wall_start,
+                wall_end,
+                true,
+                &ag,
+                &cfg_oh,
+            )
+            .unwrap()
+            .is_none(),
+            "solid-wall sub-edge away from shared stepped portal must NOT allow vertical jump"
+        );
+        let door_start =
+            nearest_point(&partial_portal_mesh, Vec3::new(1.0, 0.0, 1.0), 0.5, ag.mask)
+                .unwrap()
+                .unwrap();
+        let door_end = Vec3::new(4.0, 2.0, 1.0);
+        assert!(
+            segment_is_walkable_and_clear(
+                &partial_portal_mesh,
+                &[],
+                door_start,
+                door_end,
+                true,
+                &ag,
+                &cfg_oh,
+            )
+            .unwrap()
+            .is_some(),
+            "positive control: stepped portal doorway sub-edge must be accepted"
+        );
+
+        // 3. `find_corner_clearance_target` & `collect_local_blocking_obstacles`:
+        //    - strict-interior `next_wp` early-out (clears `local_obs`) vs `blocks_path = false`;
+        //    - `local_obs` parity with 128 distant rotated clutter obstacles;
+        //    - sound `M^-1` box AABB retention for large rotated grazing boxes (`1000 m`),
+        //      scaled-axis boxes (`axis_x = 0.2`), and near-singular basis boxes;
+        //    - exact `hit.point != end` riser parity on sub-`1e-4` vertical bands (bottom & top).
+        let spur_verts: Vec<Vec3> = [
+            (0.0, 0.0),
+            (0.0, 6.0),
+            (6.0, 6.0),
+            (6.0, 0.0),
+            (12.0, 6.0),
+            (12.0, 0.0),
+            (6.0, -6.0),
+            (12.0, -6.0),
+            (1.0, -5.0),
+            (5.0, -5.0),
+        ]
+        .into_iter()
+        .map(|(x, z)| Vec3::new(x, 0.0, z))
+        .collect();
+        let spur_mesh = NavMesh::from_polys(
+            spur_verts,
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![5, 3, 2, 4]),
+                PolyInput::new(vec![8, 0, 3, 9]),
+                PolyInput::new(vec![6, 3, 5, 7]),
+            ],
+        )
+        .unwrap();
+        let corner_start = nearest_point(&spur_mesh, Vec3::new(6.2, 0.0, 0.02), 2.0, ag.mask)
+            .unwrap()
+            .unwrap();
+        let leg = [
+            Vec3::new(9.0, 0.0, 0.04),
+            Vec3::new(6.0, 0.0, 0.0),
+            Vec3::new(4.5, 0.0, -4.0),
+        ];
+        let mut scratch = Vec::new();
+        let goal_blocker = ObstacleFootprint::from_pose(
+            leg[2],
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.4, 1.0, 0.4),
+            true,
+        );
+        let mut goal_non_blocking = goal_blocker;
+        goal_non_blocking.blocks_path = false;
+        scratch.push(goal_non_blocking);
+        assert!(
+            find_corner_clearance_target(
+                &spur_mesh,
+                &[goal_blocker],
+                &mut scratch,
+                corner_start,
+                leg,
+                0.208,
+                &ag,
+                &NavConfig::default(),
+            )
+            .unwrap()
+            .is_none(),
+            "blocking obstacle covering next_wp must fail fast with Ok(None)"
+        );
+        assert!(
+            scratch.is_empty(),
+            "next_wp strict-interior early-out must clear local_obs scratch"
+        );
+        let baseline = find_corner_clearance_target(
+            &spur_mesh,
+            &[goal_non_blocking],
+            &mut scratch,
+            corner_start,
+            leg,
+            0.208,
+            &ag,
+            &NavConfig::default(),
+        )
+        .unwrap();
+        let baseline_pt = baseline.expect("non-blocking control must find clearance");
+        let baseline_np = nearest_point(&spur_mesh, baseline_pt, 2.0, ag.mask)
+            .unwrap()
+            .unwrap();
+        let mut clutter = vec![goal_non_blocking];
+        for i in 0..128_u32 {
+            let x = 30.0 + (i % 16) as f32 * 4.0;
+            let z = 30.0 + (i / 16) as f32 * 4.0;
+            let kind = if i % 2 == 0 {
+                ObstacleShape::Cylinder
+            } else {
+                ObstacleShape::Box
+            };
+            clutter.push(ObstacleFootprint::from_pose(
+                Vec3::new(x, 0.0, z),
+                scrim_math::spatial::quat_from_rotation_y(0.7),
+                kind,
+                Vec3::new(0.5, 1.0, 0.8),
+                true,
+            ));
+        }
+        let filtered = find_corner_clearance_target(
+            &spur_mesh,
+            &clutter,
+            &mut scratch,
+            corner_start,
+            leg,
+            0.208,
+            &ag,
+            &NavConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(filtered, baseline);
+        assert!(
+            scratch.is_empty(),
+            "distant clutter must be filtered out of local_obs"
+        );
+
+        // 3b. Valid rotated `half_extents = (1000, 1, 1000)` box grazing `~100 µm` across
+        //     `(baseline_pt, next_wp)` — verifies `conservative_bounds_f64` retains extreme
+        //     large-extent rotated boxes without false culling (Test 3c proves `M^-1` beats naive
+        //     bounds beyond `xz_pad`).
+        let rot_big = scrim_math::spatial::quat_from_rotation_y(0.7);
+        let probe_big = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            rot_big,
+            ObstacleShape::Box,
+            Vec3::new(1000.0, 1.0, 1000.0),
+            true,
+        );
+        let mid_seg = Vec3::new(
+            0.5 * (baseline_pt.x + leg[2].x),
+            0.0,
+            0.5 * (baseline_pt.z + leg[2].z),
+        );
+        let ux = probe_big.axis_x.x as f64;
+        let uz = probe_big.axis_x.z as f64;
+        let wx = probe_big.axis_z.x as f64;
+        let wz = probe_big.axis_z.z as f64;
+        let det = ux * wz - uz * wx;
+        let sx = if wz / det >= 0.0 { 1.0_f64 } else { -1.0_f64 };
+        let sz = if -uz / det >= 0.0 { 1.0_f64 } else { -1.0_f64 };
+        let hx = 1000.0_f64;
+        let hz = 1000.0_f64;
+        // World offset from center to the box core's extreme +X corner `(sx*hx, sz*hz)`,
+        // then offset by `r - 1e-4` along +X so `mid_seg` sits ~100 µm inside the rounded corner.
+        let corner_dx = (wz * (sx * hx) - uz * (sz * hz)) / det + (ag.radius as f64 - 1e-4);
+        let corner_dz = (-wx * (sx * hx) + ux * (sz * hz)) / det;
+        let big_grazing = ObstacleFootprint::from_pose(
+            Vec3::new(
+                (mid_seg.x as f64 - corner_dx) as f32,
+                0.0,
+                (mid_seg.z as f64 - corner_dz) as f32,
+            ),
+            rot_big,
+            ObstacleShape::Box,
+            Vec3::new(1000.0, 1.0, 1000.0),
+            true,
+        );
+        assert!(
+            big_grazing
+                .blocked_interval_on_segment(baseline_pt, leg[2], ag.radius)
+                .is_some(),
+            "large rotated box must actually graze (baseline_pt, next_wp)"
+        );
+        assert!(super::collect_local_blocking_obstacles(
+            &[big_grazing],
+            corner_start.pos,
+            leg[1],
+            leg[2],
+            0.208,
+            ag.radius,
+            &mut scratch,
+        ));
+        assert_eq!(
+            scratch.len(),
+            1,
+            "large rotated grazing box must be retained by sound M^-1 AABB filter"
+        );
+
+        // 3c. Scaled-axis (`axis_x = 0.2`, `axis_z = 1.0`) and near-singular boxes (`pub` fields):
+        //     `center.x ≈ 1.92` puts naive `hypot(1, 1) + r + xz_pad ≈ 1.74` at `max_x ≈ 3.66 < 4.5`
+        //     (so any naive bound drops it), while true `M^-1` x-extent `5*(1+r) = 6.6 m` reaches
+        //     `baseline_pt` without covering `leg[2]` (`|dz| > 4.0 > 1.32`).
+        let scaled_box = ObstacleFootprint {
+            center: Vec3::new(baseline_pt.x - 4.0, 0.0, baseline_pt.z),
+            half_extents: Vec3::new(1.0, 1.0, 1.0),
+            axis_x: Vec3::new(0.2, 0.0, 0.0),
+            axis_z: Vec3::new(0.0, 0.0, 1.0),
+            min_y: -1.0,
+            max_y: 1.0,
+            bound_radius_xz: 0.0,
+            kind: ObstacleShape::Box,
+            blocks_path: true,
+        };
+        assert!(
+            scaled_box
+                .blocked_interval_on_segment(corner_start.pos, baseline_pt, ag.radius)
+                .is_some(),
+            "scaled-axis box must block baseline_pt (world x half-extent = 5*(1+r) = 6.6 m)"
+        );
+        assert!(super::collect_local_blocking_obstacles(
+            &[scaled_box],
+            corner_start.pos,
+            leg[1],
+            leg[2],
+            0.208,
+            ag.radius,
+            &mut scratch,
+        ));
+        assert_eq!(
+            scratch.len(),
+            1,
+            "scaled-axis box must be retained by M^-1 AABB bound"
+        );
+        let scaled_res = find_corner_clearance_target(
+            &spur_mesh,
+            &[scaled_box],
+            &mut scratch,
+            corner_start,
+            leg,
+            0.208,
+            &ag,
+            &NavConfig::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            scaled_res,
+            Some(baseline_pt),
+            "find_corner_clearance_target must not pick baseline_pt blocked by scaled_box"
+        );
+        let near_singular_box = ObstacleFootprint {
+            center: Vec3::new(500.0, 0.0, 500.0),
+            half_extents: Vec3::new(1.0, 1.0, 1.0),
+            axis_x: Vec3::new(1.0, 0.0, 0.0),
+            axis_z: Vec3::new(1.0, 0.0, 1e-8),
+            min_y: -1.0,
+            max_y: 1.0,
+            bound_radius_xz: 0.0,
+            kind: ObstacleShape::Box,
+            blocks_path: true,
+        };
+        assert!(super::collect_local_blocking_obstacles(
+            &[near_singular_box],
+            corner_start.pos,
+            leg[1],
+            leg[2],
+            0.208,
+            ag.radius,
+            &mut scratch,
+        ));
+        assert_eq!(
+            scratch.len(),
+            1,
+            "near-singular box basis must be unconditionally retained"
+        );
+
+        // 3d. Exact `hit.point != end` riser parity for sub-`1e-4` vertical bands (bottom & top):
+        //     `mesh` sits at `y = 0.0`, while `next_wp.y = ±1e-5` lies strictly inside the
+        //     obstacle's vertical band `(min_y - 0.5, max_y + 0.5)`. Both
+        //     `segment_is_walkable_and_clear` and `find_corner_clearance_target` MUST reject.
+        for (label, wp_y, min_y, max_y) in [
+            ("bottom_sub_1e4", 1e-5_f32, 0.500_005_f32, 1.5_f32),
+            ("top_sub_1e4", -1e-5_f32, -1.5_f32, -0.500_005_f32),
+        ] {
+            let next_wp_sub = Vec3::new(leg[2].x, wp_y, leg[2].z);
+            let sub_obs = ObstacleFootprint {
+                center: Vec3::new(leg[2].x, 0.5 * (min_y + max_y), leg[2].z),
+                half_extents: Vec3::new(0.4, 0.5 * (max_y - min_y), 0.4),
+                axis_x: Vec3::X,
+                axis_z: Vec3::Z,
+                min_y,
+                max_y,
+                bound_radius_xz: 0.0,
+                kind: ObstacleShape::Cylinder,
+                blocks_path: true,
+            };
+            assert!(
+                segment_is_walkable_and_clear(
+                    &spur_mesh,
+                    &[sub_obs],
+                    baseline_np,
+                    next_wp_sub,
+                    false,
+                    &ag,
+                    &NavConfig::default(),
+                )
+                .unwrap()
+                .is_some(),
+                "{label}: surface-only check_end_deck=false must clear sub_obs (proves only endpoint riser caught it)"
+            );
+            assert!(
+                segment_is_walkable_and_clear(
+                    &spur_mesh,
+                    &[sub_obs],
+                    baseline_np,
+                    next_wp_sub,
+                    true,
+                    &ag,
+                    &NavConfig::default(),
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: segment_is_walkable_and_clear must reject sub-1e-4 endpoint band"
+            );
+            assert!(
+                find_corner_clearance_target(
+                    &spur_mesh,
+                    &[sub_obs],
+                    &mut scratch,
+                    corner_start,
+                    [leg[0], leg[1], next_wp_sub],
+                    0.208,
+                    &ag,
+                    &NavConfig::default(),
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: find_corner_clearance_target must match segment_is_walkable_and_clear"
+            );
+            let mut sub_non_blocking = sub_obs;
+            sub_non_blocking.blocks_path = false;
+            assert!(
+                segment_is_walkable_and_clear(
+                    &spur_mesh,
+                    &[sub_non_blocking],
+                    baseline_np,
+                    next_wp_sub,
+                    true,
+                    &ag,
+                    &NavConfig::default(),
+                )
+                .unwrap()
+                .is_some(),
+                "{label}: non-blocking control must pass"
+            );
+        }
+
+        // 3e. Sub-millimeter `0.5 mm` L-bend junction (`out_len = 0.05 m`, so `max_off * 0.125 =
+        //     2.81 mm` and EVERY rung >= `0.002 m` misses the `0.5 mm × 0.5 mm` junction square
+        //     `[-0.0005, 0] × [0, 0.0005]`): proves the `0.0004 m` rung is uniquely required.
+        let sub_mm_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-0.0005, 0.0, 0.0),    // 0: junction SW
+                Vec3::new(-0.0005, 0.0, 0.0005), // 1: junction NW
+                Vec3::new(0.2, 0.0, 0.0005),     // 2: east arm NE
+                Vec3::new(0.2, 0.0, 0.0),        // 3: east arm SE
+                Vec3::new(0.0, 0.0, 0.0),        // 4: inner reflex corner wp
+                Vec3::new(-0.0005, 0.0, -0.2),   // 5: south arm SW
+                Vec3::new(0.0, 0.0, -0.2),       // 6: south arm SE
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3, 4]), // 0: east arm + 0.5 mm junction
+                PolyInput::new(vec![5, 0, 4, 6]),    // 1: south arm sharing 0.5 mm portal `0-4`
+            ],
+        )
+        .unwrap();
+        let sub_mm_start = nearest_point(&sub_mm_mesh, Vec3::new(0.05, 0.0, 0.00025), 0.5, ag.mask)
+            .unwrap()
+            .unwrap();
+        let sub_mm_leg = [
+            Vec3::new(0.15, 0.0, 0.00025),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(-0.00025, 0.0, -0.05),
+        ];
+        let sub_mm_pt = find_corner_clearance_target(
+            &sub_mm_mesh,
+            &[],
+            &mut scratch,
+            sub_mm_start,
+            sub_mm_leg,
+            0.208,
+            &ag,
+            &NavConfig::default(),
+        )
+        .unwrap()
+        .expect("0.0004 m sub-mm rung must find clearance inside 0.5 mm L-bend junction");
+        assert!(
+            sub_mm_pt.x >= -0.0005 - 1e-6
+                && sub_mm_pt.x <= 1e-6
+                && sub_mm_pt.z >= -1e-6
+                && sub_mm_pt.z <= 0.0005 + 1e-6
+                && (sub_mm_pt.x * sub_mm_pt.x + sub_mm_pt.z * sub_mm_pt.z).sqrt() <= 0.0005,
+            "sub-mm clearance must lie inside 0.5 mm junction at offset <= 0.5 mm, got {sub_mm_pt:?}"
+        );
+
+        // 4. `braking_approach_speed` guarantees >= 1 ULP/tick progress near MAX_NAV_COORD
+        //    so blocked corners with no clearance target never freeze at large coordinates.
+        let dt_60 = 1.0_f32 / 60.0_f32;
+        let wp_far = Vec3::new(100_000.0, 0.0, 100_000.0);
+        let two_ulps = 2.0 * (wp_far.x - wp_far.x.next_down());
+        let pos_far = Vec3::new(wp_far.x - two_ulps, 0.0, wp_far.z);
+        for accel in [0.1_f32, 1.0_f32] {
+            let spd = braking_approach_speed(pos_far, wp_far, two_ulps, 5.0, accel, dt_60);
+            let next_x = pos_far.x + spd * dt_60;
+            assert!(
+                next_x > pos_far.x,
+                "accel={accel}: large-coord braking stalled bit-identically at {pos_far:?}"
+            );
+        }
     }
 }
