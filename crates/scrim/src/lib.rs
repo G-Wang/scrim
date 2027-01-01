@@ -48,9 +48,9 @@ pub use plot::{
     render_plot_png, run_plot, select_fields,
 };
 pub use scenario::{
-    AssertSpec, DeterminismSpec, LoadedScenario, MAX_COLLECTED_EVENTS, MAX_TRACE_BYTES, RunOpts,
-    ScenarioFile, ScenarioReport, SimSpec, build_app_and_config, execute_scenario, load_scenario,
-    print_paths, scenario_sim,
+    AssertSpec, DeterminismSpec, EXACT_F32_INT_LIMIT, FuzzDomain, FuzzSpec, LoadedScenario,
+    MAX_COLLECTED_EVENTS, MAX_TRACE_BYTES, RunOpts, ScenarioFile, ScenarioReport, SimSpec,
+    build_app_and_config, execute_scenario, load_scenario, print_paths, scenario_sim,
 };
 pub use scrim_core;
 pub use scrim_math;

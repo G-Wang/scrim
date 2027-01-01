@@ -28,6 +28,12 @@ pub struct CmdField {
     pub variants: Vec<String>,
 }
 
+/// Largest integer magnitude (`2^24 = 16_777_216`) representable losslessly in `f32`.
+///
+/// [`Target::DeltaInt`] falls back to `[-1, 1]` outside `[-EXACT_F32_INT_LIMIT, EXACT_F32_INT_LIMIT]`
+/// so every sampled integer action value survives `f32` transport without rounding.
+pub const EXACT_F32_INT_LIMIT: i32 = 1 << 24;
+
 /// One fuzzable input target declared by a game or its `describe()` schema.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -37,8 +43,19 @@ pub enum Target {
     Axis { action: String, lo: f32, hi: f32 },
     /// Normalized cursor coordinate in `[0.0, 1.0]` (persistent level).
     Cursor(String),
-    /// Per-tick delta impulse in `[lo, hi]`.
+    /// Per-tick delta impulse in `[lo, hi]` (rounded to 3 decimal places for compact defaults).
     Delta { action: String, lo: f32, hi: f32 },
+    /// Per-tick discrete integer delta impulse sampled uniformly over inclusive `[lo, hi]`.
+    ///
+    /// Bounds must satisfy `-EXACT_F32_INT_LIMIT <= lo <= hi <= EXACT_F32_INT_LIMIT`; invalid
+    /// bounds fall back to `[-1, 1]`. When `lo == hi`, emits `lo as f32` without advancing RNG.
+    DeltaInt { action: String, lo: i32, hi: i32 },
+    /// Per-tick continuous `f32` delta impulse in `[lo, hi]` preserving full `f32` precision
+    /// (without `round3` quantization).
+    ///
+    /// Bounds must be finite with `lo <= hi`; invalid bounds fall back to `[-1.0, 1.0]`.
+    /// When `lo == hi`, emits `lo` without advancing RNG.
+    DeltaExact { action: String, lo: f32, hi: f32 },
     /// Command bound with a fixed JSON payload.
     Command { name: String, data: Value },
     /// Reflected command whose payload fields are sampled deterministically within declared bounds.
@@ -626,6 +643,61 @@ pub fn generate(targets: &[Target], seed: u64, p: &Params) -> Vec<Event> {
                         (-1.0, 1.0)
                     };
                     let val = clamp(round3(rng.range(a, b)), a, b);
+                    Act::Set {
+                        action: action.clone(),
+                        value: if val == 0.0 { 0.0 } else { val },
+                        hold: None,
+                    }
+                }
+                Target::DeltaInt { action, lo, hi } => {
+                    let (a, b) = if *lo <= *hi
+                        && *lo >= -EXACT_F32_INT_LIMIT
+                        && *hi <= EXACT_F32_INT_LIMIT
+                    {
+                        (*lo, *hi)
+                    } else {
+                        (-1, 1)
+                    };
+                    let v = if a == b {
+                        a
+                    } else {
+                        // Span is at most `2 * 2^24 = 2^25 < u32::MAX`, so `span + 1` cannot overflow.
+                        let span = (i64::from(b) - i64::from(a)) as u32;
+                        (i64::from(a) + i64::from(rng.below(span + 1))) as i32
+                    };
+                    let vf = v as f32;
+                    Act::Set {
+                        action: action.clone(),
+                        value: if vf == 0.0 { 0.0 } else { vf },
+                        hold: None,
+                    }
+                }
+                Target::DeltaExact { action, lo, hi } => {
+                    let (a, b) = if lo.is_finite() && hi.is_finite() && lo <= hi {
+                        (*lo, *hi)
+                    } else {
+                        (-1.0, 1.0)
+                    };
+                    let val = if a == b {
+                        a
+                    } else {
+                        // Uniform 24-bit closed grid `k / (2^24 - 1)` in `[0.0, 1.0]`:
+                        // `k == 0` yields exact `a`, `k == 0x00FF_FFFF` yields exact `b`, and
+                        // because `2^24 - 1` is odd, any 1-ULP adjacent `f32` pair splits 50/50
+                        // with zero tie-collapse while keeping `f64` differences overflow-free
+                        // across `[-f32::MAX, f32::MAX]`.
+                        const MAX_U24: u32 = (1u32 << 24) - 1;
+                        let k = (rng.next_u64() >> 40) as u32;
+                        if k == 0 {
+                            a
+                        } else if k == MAX_U24 {
+                            b
+                        } else {
+                            let u = f64::from(k) / f64::from(MAX_U24);
+                            let v = (f64::from(a) + (f64::from(b) - f64::from(a)) * u) as f32;
+                            clamp(v, a, b)
+                        }
+                    };
                     Act::Set {
                         action: action.clone(),
                         value: if val == 0.0 { 0.0 } else { val },

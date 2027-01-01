@@ -83,6 +83,131 @@ pub struct SimSpec {
     /// Plugin-contributed assertions (`[[sim.assert]]`).
     #[serde(default)]
     pub assert: Vec<AssertSpec>,
+    /// Optional monkey-fuzzer per-action sampling domains (`[sim.fuzz]`).
+    #[serde(default)]
+    pub fuzz: Option<FuzzSpec>,
+}
+
+/// Largest integer magnitude (`2^24`) representable losslessly in `f32` actions.
+pub use scrim_core::monkey::EXACT_F32_INT_LIMIT;
+
+/// `[sim.fuzz]` scenario configuration for `scrim fuzz`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuzzSpec {
+    /// Per-action sampling domains (`[sim.fuzz.domain]`) overriding default delta bounds.
+    #[serde(default)]
+    pub domain: BTreeMap<String, FuzzDomain>,
+}
+
+/// Sampling domain for a registered `delta` action during `scrim fuzz`.
+///
+/// Both `Int` and `Float` domains are closed inclusive `[min, max]`. Validated `Float` bounds are
+/// narrowed to finite `f32` and canonicalized (`-0.0 -> 0.0`) so reported JSON bounds match the
+/// exact `f32` interval sampled by the fuzzer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FuzzDomain {
+    /// Uniform discrete integer impulses over inclusive `[min, max]` within `[-2^24, 2^24]`.
+    Int { min: i64, max: i64 },
+    /// Continuous `f32` impulses over inclusive `[min, max]` preserving full `f32` precision.
+    Float {
+        #[serde(deserialize_with = "de_f64_number")]
+        min: f64,
+        #[serde(deserialize_with = "de_f64_number")]
+        max: f64,
+    },
+}
+
+fn de_f64_number<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct NumVisitor;
+    impl serde::de::Visitor<'_> for NumVisitor {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a finite float or lossless f64 integer")
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            let abs = v.unsigned_abs();
+            let exact = abs == 0 || (64 - abs.leading_zeros() - abs.trailing_zeros()) <= 53;
+            if !exact {
+                return Err(E::custom(format!(
+                    "integer bound {v} cannot be represented losslessly as f64; use a float literal or an exact dyadic integer representable in f64 (e.g. within [-2^53, 2^53])"
+                )));
+            }
+            Ok(v as f64)
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            let exact = v == 0 || (64 - v.leading_zeros() - v.trailing_zeros()) <= 53;
+            if !exact {
+                return Err(E::custom(format!(
+                    "integer bound {v} cannot be represented losslessly as f64; use a float literal or an exact dyadic integer representable in f64 (e.g. <= 2^53)"
+                )));
+            }
+            Ok(v as f64)
+        }
+    }
+    deserializer.deserialize_any(NumVisitor)
+}
+
+impl FuzzDomain {
+    /// Validates bounds and returns a canonicalized domain (`-0.0 -> 0.0`, exact `f32` float bounds).
+    pub fn validated(&self) -> Result<Self, String> {
+        match *self {
+            Self::Int { min, max } => {
+                let lim = i64::from(EXACT_F32_INT_LIMIT);
+                if min > max {
+                    return Err(format!("int domain min ({min}) must be <= max ({max})"));
+                }
+                if min < -lim || max > lim {
+                    return Err(format!(
+                        "int domain [{min}, {max}] must stay within [-{lim}, {lim}] for exact f32 action representation"
+                    ));
+                }
+                Ok(Self::Int { min, max })
+            }
+            Self::Float { min, max } => {
+                if !min.is_finite() || !max.is_finite() {
+                    return Err(format!("float domain [{min}, {max}] bounds must be finite"));
+                }
+                if min > max {
+                    return Err(format!("float domain min ({min}) must be <= max ({max})"));
+                }
+                let lo = min as f32;
+                let hi = max as f32;
+                if !lo.is_finite() || !hi.is_finite() {
+                    return Err(format!(
+                        "float domain [{min}, {max}] overflows finite f32 range"
+                    ));
+                }
+                if min < max && lo == hi {
+                    let disp = if lo == 0.0 { 0.0 } else { lo };
+                    return Err(format!(
+                        "distinct float domain bounds [{min}, {max}] collapse to identical f32 value {disp}"
+                    ));
+                }
+                let c_min = if lo == 0.0 { 0.0 } else { f64::from(lo) };
+                let c_max = if hi == 0.0 { 0.0 } else { f64::from(hi) };
+                Ok(Self::Float {
+                    min: c_min,
+                    max: c_max,
+                })
+            }
+        }
+    }
+
+    /// Serializes this validated domain into the JSON shape emitted in `fuzz` reports.
+    pub fn to_json(&self) -> Value {
+        match *self {
+            Self::Int { min, max } => json!({ "kind": "int", "min": min, "max": max }),
+            Self::Float { min, max } => json!({ "kind": "float", "min": min, "max": max }),
+        }
+    }
 }
 
 fn default_ticks() -> u64 {
@@ -157,6 +282,7 @@ pub struct LoadedScenario {
     pub expects: Vec<Expect>,
     pub invariants: Vec<Invariant>,
     pub asserts: Vec<(String, Value)>,
+    pub fuzz: Option<FuzzSpec>,
 }
 
 /// CLI/runtime overrides applied on top of a [`LoadedScenario`].
@@ -333,6 +459,8 @@ pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
         validate_determinism_spec(det, path)?;
     }
 
+    let fuzz = spec.fuzz.map(|f| validate_fuzz_spec(f, path)).transpose()?;
+
     let name = parsed.name.unwrap_or_else(|| {
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -362,7 +490,28 @@ pub fn load_scenario(path: &Path) -> Result<LoadedScenario, Error> {
         expects: spec.expect,
         invariants: spec.invariant,
         asserts,
+        fuzz,
     })
+}
+
+fn validate_fuzz_spec(f: FuzzSpec, path: &Path) -> Result<FuzzSpec, Error> {
+    let mut validated = BTreeMap::new();
+    for (action, domain) in f.domain {
+        if action.trim().is_empty() || action != action.trim() {
+            return Err(scenario_err(format!(
+                "{}: [sim.fuzz.domain] action name `{action}` must be non-empty without surrounding whitespace",
+                path.display()
+            )));
+        }
+        let canon = domain.validated().map_err(|msg| {
+            scenario_err(format!(
+                "{}: [sim.fuzz.domain.{action}]: {msg}",
+                path.display()
+            ))
+        })?;
+        validated.insert(action, canon);
+    }
+    Ok(FuzzSpec { domain: validated })
 }
 
 fn validate_determinism_spec(d: &DeterminismSpec, path: &Path) -> Result<(), Error> {
