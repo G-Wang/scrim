@@ -15056,3 +15056,967 @@ fn issue_320_moving_obstacle_pushout_lands_clear_and_preserves_safety() {
         );
     }
 }
+
+#[test]
+fn issue_329_simultaneous_multi_obstacle_escape_and_trapped_safety() {
+    let mut app = App::new();
+    app.tick_hz = 30;
+    app.plugin(&scrim_nav::PLUGIN);
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+
+    // 1. Exact Issue #329 repro across (x=0, n=1), (x=0, n=2), (x=16, n=2), second cylinder
+    //    `blocks_path = false`, reversed spawn order, and both 1-step & 60-step settling.
+    for (label, x, count, second_blocks_path, reverse_order, settle_steps) in [
+        ("x0_n1", 0.0_f32, 1usize, true, false, 60u32),
+        ("x0_n2_60", 0.0, 2, true, false, 60),
+        ("x0_n2_1", 0.0, 2, true, false, 1),
+        ("x16_n2", 16.0, 2, true, false, 60),
+        ("x0_n2_nonblocking_second", 0.0, 2, false, false, 60),
+        ("x0_n2_reversed_order", 0.0, 2, true, true, 60),
+    ] {
+        let mut sim = default_sim(&app);
+        let mesh = NavMesh::from_polys(
+            vec![
+                p(x - 9.0, -7.0),
+                p(x - 9.0, 7.0),
+                p(x + 9.0, 7.0),
+                p(x + 9.0, -7.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(p(x, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+
+        let mut bodies = vec![
+            (p(x + 1.0, 2.6), 2.5_f32, true),
+            (p(x, -0.5), 0.2_f32, second_blocks_path),
+        ];
+        bodies.truncate(count);
+        if reverse_order {
+            bodies.reverse();
+        }
+        let mut moved = Vec::new();
+        let mut obs = Vec::new();
+        for &(pos, r, blocks) in &bodies {
+            let e = sim.world.spawn();
+            let mut cyl = NavObstacle::cylinder(r, 1.0);
+            cyl.blocks_path = blocks;
+            sim.world
+                .insert(e, Transform::from_translation(pos + Vec3::X * 4.0));
+            obs.push(ObstacleFootprint::from_pose(
+                pos,
+                Quat::IDENTITY,
+                cyl.kind,
+                cyl.half_extents,
+                blocks,
+            ));
+            sim.world.insert(e, cyl);
+            moved.push((e, pos));
+        }
+        sim.step().unwrap();
+        for (e, pos) in moved {
+            sim.world
+                .column_mut::<Transform>()
+                .get_mut(e)
+                .unwrap()
+                .translation = pos;
+        }
+        sim.steps(u64::from(settle_steps)).unwrap();
+
+        let start = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        for (oi, o) in obs.iter().enumerate() {
+            assert!(
+                o.push_out_xz(start, 0.3).is_none(),
+                "{label}: settled start {start:?} still overlaps obs[{oi}]"
+            );
+        }
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "{label}: nonzero residual overlap after settling"
+        );
+        // Settled agent must remain stationary across extra idle ticks (zero drift).
+        let pos_before_idle = start;
+        sim.steps(10).unwrap();
+        let pos_after_idle = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        assert_eq!(pos_after_idle, pos_before_idle, "{label}: settled drift");
+
+        let goal = p(x - 5.0, 0.0);
+        let mesh_ref = sim.world.try_opaque::<NavMesh>().unwrap();
+        let query = PathQuery {
+            agent_radius: 0.3,
+            obstacles: &obs,
+            ..Default::default()
+        };
+        let path = find_path(&mesh_ref, start, goal, &query).unwrap();
+        assert_eq!(path.status, PathStatus::Complete, "{label}: {path:?}");
+        // Direct overlapping start queries must STILL be strictly rejected as Unreachable.
+        if x == 0.0 && count == 2 && second_blocks_path && !reverse_order {
+            let stuck_start = Vec3::new(-0.035_981_603, 0.0, -0.001_296_341_3);
+            assert!(obs[0].push_out_xz(stuck_start, 0.3).is_some());
+            let bad = find_path(&mesh_ref, stuck_start, goal, &query).unwrap();
+            assert_eq!(bad.status, PathStatus::Unreachable);
+        }
+        drop(mesh_ref);
+
+        sim.world
+            .column_mut::<NavAgent>()
+            .get_mut(agent)
+            .unwrap()
+            .set_target(goal);
+        sim.steps(600).unwrap();
+        let agents_col = sim.world.column::<NavAgent>();
+        let ag = agents_col.get(agent).unwrap();
+        assert_eq!(ag.status, NavAgentStatus::Arrived, "{label}: {ag:?}");
+    }
+
+    // 2. Simultaneous rotated Box–Cylinder and Box–Box wedges settle clear in 1 tick and walk away.
+    for (label, shape_a, rot_a, pos_a, shape_b, rot_b, pos_b) in [
+        (
+            "box_cylinder_wedge",
+            NavObstacle::cuboid(1.5, 1.0, 0.6),
+            scrim_math::spatial::quat_from_rotation_y(-0.35),
+            p(0.6, 1.0),
+            NavObstacle::cylinder(0.4, 1.0),
+            Quat::IDENTITY,
+            p(0.0, -0.65),
+        ),
+        (
+            "box_box_wedge",
+            NavObstacle::cuboid(1.5, 1.0, 0.5),
+            scrim_math::spatial::quat_from_rotation_y(-0.28),
+            p(0.5, 0.9),
+            NavObstacle::cuboid(1.5, 1.0, 0.5),
+            scrim_math::spatial::quat_from_rotation_y(0.28),
+            p(0.5, -0.9),
+        ),
+    ] {
+        let fp_a =
+            ObstacleFootprint::from_pose(pos_a, rot_a, shape_a.kind, shape_a.half_extents, true);
+        let fp_b =
+            ObstacleFootprint::from_pose(pos_b, rot_b, shape_b.kind, shape_b.half_extents, true);
+        assert!(
+            fp_a.push_out_xz(p(0.0, 0.0), 0.3).is_some(),
+            "{label}: precondition failed — shape_a must genuinely overlap (0, 0)"
+        );
+        assert!(
+            fp_b.push_out_xz(p(0.0, 0.0), 0.3).is_some(),
+            "{label}: precondition failed — shape_b must genuinely overlap (0, 0)"
+        );
+
+        let mut sim = default_sim(&app);
+        let mesh = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 7.0), p(9.0, 7.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(p(0.0, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+        let ea = sim.world.spawn();
+        sim.world.insert(
+            ea,
+            Transform {
+                translation: pos_a + Vec3::X * 5.0,
+                rotation: rot_a,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(ea, shape_a.clone());
+        let eb = sim.world.spawn();
+        sim.world.insert(
+            eb,
+            Transform {
+                translation: pos_b + Vec3::X * 5.0,
+                rotation: rot_b,
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(eb, shape_b.clone());
+        sim.step().unwrap();
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(ea)
+            .unwrap()
+            .translation = pos_a;
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(eb)
+            .unwrap()
+            .translation = pos_b;
+        // Must resolve both overlapping obstacles in 1 tick.
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "{label}: residual overlap after 1 settle tick"
+        );
+        sim.world
+            .column_mut::<NavAgent>()
+            .get_mut(agent)
+            .unwrap()
+            .set_target(p(-5.0, 0.0));
+        sim.steps(300).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(agent).unwrap().status,
+            NavAgentStatus::Arrived,
+            "{label}"
+        );
+    }
+
+    // 3. Wall-assisted multi-obstacle escape: wall at `z = 0.0` (`z <= 0.0` walkable) with two
+    //    rotated boxes (`wb0` pushing `-Z`, exiting `z = 0.0` at `x = -1.00`; `wb1` pushing `+Z`
+    //    into the wall, exiting `z = 0.0` at `x = -0.691`). Pass 0's single-obstacle wall slide on
+    //    `wb1` stops at `(-0.691, 0.0)` strictly inside `wb0`, so Passes 0..2 stall overlapping
+    //    `wb0` with `wb1` 1-ULP grazing near `(-0.794, -0.008)`. Section 1a's bisector points off
+    //    the wall (`+Z`), Section 1b has no clear blockers, and Section 2 has zero circle-circle
+    //    corners, so ONLY Section 3's wall-tangent escape along `z = 0.0` clears both in 1 tick
+    //    at `x <= -1.00`.
+    {
+        let mut sim = default_sim(&app);
+        let mesh = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 0.0), p(9.0, 0.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(p(0.0, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+        let e0 = sim.world.spawn();
+        sim.world.insert(
+            e0,
+            Transform {
+                translation: p(5.0, 0.7332121),
+                rotation: scrim_math::spatial::quat_from_rotation_y(0.41151684),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e0, NavObstacle::cuboid(2.0, 1.0, 0.5));
+        let e1 = sim.world.spawn();
+        sim.world.insert(
+            e1,
+            Transform {
+                translation: p(5.0, -0.75),
+                rotation: scrim_math::spatial::quat_from_rotation_y(-0.0800856),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(e1, NavObstacle::cuboid(2.0, 1.0, 0.5));
+        sim.step().unwrap();
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e0)
+            .unwrap()
+            .translation = p(-0.68, 0.7332121);
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e1)
+            .unwrap()
+            .translation = p(-0.036, -0.75);
+        // Precondition (Pass 5 P1 #2): verify `wb1`'s own Pass-0 wall exit (`x ≈ -0.691, z = 0`)
+        // lies strictly inside `wb0` (so sequential passes genuinely stall before Section 3).
+        let wb0_fp = ObstacleFootprint::from_pose(
+            p(-0.68, 0.7332121),
+            scrim_math::spatial::quat_from_rotation_y(0.41151684),
+            ObstacleShape::Box,
+            Vec3::new(2.0, 1.0, 0.5),
+            true,
+        );
+        assert!(
+            wb0_fp.push_out_xz(p(-0.692, 0.0), 0.3).is_some(),
+            "wb1's single-obstacle wall exit must stay strictly inside wb0"
+        );
+        // Must escape strictly along the wall in 1 tick via Section 3 wall-tangent slide.
+        sim.step().unwrap();
+        let settled = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        assert!(
+            settled.z <= 0.0 && settled.z >= -1e-4,
+            "expected wall-tangent landing on z=0.0, got {settled:?}"
+        );
+        assert!(
+            settled.x <= -0.999 && settled.x >= -1.05,
+            "expected Section 3 wall-tangent exit past wb0 on z=0.0 (x ≈ -1.00), got {settled:?}"
+        );
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "wall-assisted multi-obstacle escape must clear in 1 tick"
+        );
+        sim.world
+            .column_mut::<NavAgent>()
+            .get_mut(agent)
+            .unwrap()
+            .set_target(p(-5.0, -1.0));
+        sim.steps(300).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(agent).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+    }
+
+    // 4. Sloped ramps: (4a) elevated sloped ramp (`y = 5000 + 0.1 * x`, `ULP(y) >> ULP(x)`)
+    //    clears both cylinders including `closest_point_on_poly` re-projection in 1 settle tick
+    //    and immediately reaches the target; (4b) origin-level sloped ramp (`y = 0.15 * x`)
+    //    stays clear across 10 settle ticks and reaches the target.
+    for (label, y0, slope, settle_ticks) in [
+        ("elevated_ramp_y5000", 5000.0_f32, 0.1_f32, 1_u64),
+        ("origin_ramp_15pct", 0.0_f32, 0.15_f32, 10_u64),
+    ] {
+        let mut sim = default_sim(&app);
+        let y_at = |x: f32| y0 + slope * x;
+        let mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-9.0, y_at(-9.0), -7.0),
+                Vec3::new(-9.0, y_at(-9.0), 7.0),
+                Vec3::new(9.0, y_at(9.0), 7.0),
+                Vec3::new(9.0, y_at(9.0), -7.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(Vec3::new(0.0, y0, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+        let e0 = sim.world.spawn();
+        sim.world
+            .insert(e0, Transform::from_translation(Vec3::new(5.0, y0, 2.6)));
+        sim.world.insert(e0, NavObstacle::cylinder(2.5, 4.0));
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(Vec3::new(5.0, y0, -0.5)));
+        sim.world.insert(e1, NavObstacle::cylinder(0.2, 4.0));
+        sim.step().unwrap();
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e0)
+            .unwrap()
+            .translation = Vec3::new(1.0, y0, 2.6);
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e1)
+            .unwrap()
+            .translation = Vec3::new(0.0, y0, -0.5);
+        sim.steps(settle_ticks).unwrap();
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "{label}: expected zero overlap after settle"
+        );
+        let ramp_start = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        let goal = Vec3::new(-5.0, y_at(-5.0), 0.0);
+        let ramp_obs = [
+            ObstacleFootprint::from_pose(
+                Vec3::new(1.0, y0, 2.6),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.5, 4.0, 2.5),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, y0, -0.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 4.0, 0.2),
+                true,
+            ),
+        ];
+        let ramp_path = {
+            let mesh_ref = sim.world.try_opaque::<NavMesh>().unwrap();
+            find_path(
+                &mesh_ref,
+                ramp_start,
+                goal,
+                &PathQuery {
+                    agent_radius: 0.3,
+                    obstacles: &ramp_obs,
+                    ..PathQuery::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            ramp_path.status,
+            PathStatus::Complete,
+            "{label}: direct find_path from settled ramp_start={ramp_start:?} must be Complete"
+        );
+        sim.world
+            .column_mut::<NavAgent>()
+            .get_mut(agent)
+            .unwrap()
+            .set_target(goal);
+        sim.steps(300).unwrap();
+        let ramp_end = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        let ramp_agents = sim.world.column::<NavAgent>();
+        let ramp_ag = ramp_agents.get(agent).unwrap();
+        assert_eq!(
+            ramp_ag.status,
+            NavAgentStatus::Arrived,
+            "{label}: ramp_start={ramp_start:?} ramp_end={ramp_end:?} agent={ramp_ag:?}"
+        );
+    }
+
+    // 5. Three-obstacle arcs (open escape via Round-2 clear-blocker tangent discovery and P1 #2
+    //    cylinder triple) vs closed 3-cylinder trapped pocket (zero drift over 60 ticks, remains
+    //    `Unreachable`).
+    {
+        // 5a-1: Two rotated boxes (`ba0`, `ba1`) form an acute `-X` wedge whose 3 sequential passes
+        //       leave the agent overlapping `ba0` near `(-0.658, +0.040)` while clear cylinder
+        //       `C2(-0.95, +0.42, r=0.15)` is untouched (`dist = 0.479 > 0.45`) yet blocks the
+        //       straight Round-1 bisector exit (`dist = 0.395 < 0.45`). Round 2 must discover `C2`
+        //       as a clear blocker and escape downward-left via its supporting tangent in 1 tick.
+        let mut sim = default_sim(&app);
+        let mesh = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 7.0), p(9.0, 7.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(p(0.0, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+        let ba0 = sim.world.spawn();
+        sim.world.insert(
+            ba0,
+            Transform {
+                translation: p(5.0, 0.7332121),
+                rotation: scrim_math::spatial::quat_from_rotation_y(0.41151684),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(ba0, NavObstacle::cuboid(2.0, 1.0, 0.5));
+        let ba1 = sim.world.spawn();
+        sim.world.insert(
+            ba1,
+            Transform {
+                translation: p(5.0, -0.7332121),
+                rotation: scrim_math::spatial::quat_from_rotation_y(-0.41151684),
+                scale: Vec3::ONE,
+            },
+        );
+        sim.world.insert(ba1, NavObstacle::cuboid(2.0, 1.0, 0.5));
+        let c2 = sim.world.spawn();
+        sim.world
+            .insert(c2, Transform::from_translation(p(5.0, 0.42)));
+        sim.world.insert(c2, NavObstacle::cylinder(0.15, 1.0));
+        sim.step().unwrap();
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(ba0)
+            .unwrap()
+            .translation = p(-0.43, 0.7332121);
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(ba1)
+            .unwrap()
+            .translation = p(-0.43, -0.7332121);
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(c2)
+            .unwrap()
+            .translation = p(-0.95, 0.42);
+        sim.step().unwrap();
+        let settled_5a = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "Round-2 clear-blocker tangent escape must settle clear in 1 tick (pos={settled_5a:?})"
+        );
+        assert!(
+            settled_5a.x < -0.75 && settled_5a.z < 0.03,
+            "expected downward-left tangent exit past wedge around C2, got {settled_5a:?}"
+        );
+        sim.world
+            .column_mut::<NavAgent>()
+            .get_mut(agent)
+            .unwrap()
+            .set_target(p(-5.0, -2.0));
+        sim.steps(300).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(agent).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+
+        // 5a-2: Pass 2 P1 #2 cylinder triple (`C0(0.6, 0.05, r=0.5)`, `C1(0.6, -0.05, r=0.5)`,
+        //       `C2(-0.45, 0.0, r=0.1)`): clear blocker `C2` must not falsely close the open cone.
+        let mut sim_p2 = default_sim(&app);
+        let mesh_p2 = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 7.0), p(9.0, 7.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim_p2
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh_p2);
+        let ap2 = sim_p2.world.spawn();
+        sim_p2
+            .world
+            .insert(ap2, Transform::from_translation(p(0.0, 0.0)));
+        sim_p2.world.insert(ap2, NavAgent::new(0.3, 2.0));
+        let mut p2_ents = Vec::new();
+        for &(pos, r) in &[
+            (p(0.6, 0.05), 0.5_f32),
+            (p(0.6, -0.05), 0.5),
+            (p(-0.45, 0.0), 0.1),
+        ] {
+            let e = sim_p2.world.spawn();
+            sim_p2
+                .world
+                .insert(e, Transform::from_translation(pos + Vec3::X * 5.0));
+            sim_p2.world.insert(e, NavObstacle::cylinder(r, 1.0));
+            p2_ents.push((e, pos));
+        }
+        sim_p2.step().unwrap();
+        for (e, pos) in p2_ents {
+            sim_p2
+                .world
+                .column_mut::<Transform>()
+                .get_mut(e)
+                .unwrap()
+                .translation = pos;
+        }
+        sim_p2.step().unwrap();
+        assert_eq!(
+            sim_p2
+                .world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap,
+            0.0,
+            "P1 #2 triple must escape cleanly in 1 tick without closing the open cone"
+        );
+        sim_p2
+            .world
+            .column_mut::<NavAgent>()
+            .get_mut(ap2)
+            .unwrap()
+            .set_target(p(-5.0, -2.0));
+        sim_p2.steps(300).unwrap();
+        assert_eq!(
+            sim_p2.world.column::<NavAgent>().get(ap2).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+
+        // 5b: Genuinely trapped 3-cylinder triangle pocket: must not drift or teleport out.
+        let mut sim_t = default_sim(&app);
+        let mesh_t = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 7.0), p(9.0, 7.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim_t
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh_t);
+        let at = sim_t.world.spawn();
+        sim_t
+            .world
+            .insert(at, Transform::from_translation(p(0.0, 0.0)));
+        sim_t.world.insert(at, NavAgent::new(0.3, 2.0));
+        let trap = [p(0.6, 0.9), p(0.6, -0.9), p(-0.95, 0.0)];
+        let mut trap_ents = Vec::new();
+        for &pos in &trap {
+            let e = sim_t.world.spawn();
+            sim_t
+                .world
+                .insert(e, Transform::from_translation(pos + Vec3::X * 5.0));
+            sim_t.world.insert(e, NavObstacle::cylinder(0.85, 1.0));
+            trap_ents.push((e, pos));
+        }
+        sim_t.step().unwrap();
+        for (e, pos) in trap_ents {
+            sim_t
+                .world
+                .column_mut::<Transform>()
+                .get_mut(e)
+                .unwrap()
+                .translation = pos;
+        }
+        sim_t.steps(10).unwrap();
+        let trapped_pos = sim_t
+            .world
+            .column::<Transform>()
+            .get(at)
+            .unwrap()
+            .translation;
+        assert!(
+            sim_t
+                .world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .max_agent_overlap
+                > 0.0
+        );
+        sim_t
+            .world
+            .column_mut::<NavAgent>()
+            .get_mut(at)
+            .unwrap()
+            .set_target(p(-5.0, 0.0));
+        sim_t.steps(60).unwrap();
+        let trapped_after = sim_t
+            .world
+            .column::<Transform>()
+            .get(at)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            trapped_after, trapped_pos,
+            "genuinely trapped agent must not drift"
+        );
+        assert_eq!(
+            sim_t.world.column::<NavAgent>().get(at).unwrap().status,
+            NavAgentStatus::Unreachable
+        );
+    }
+
+    // 6. Chasm isolation: two-cylinder wedge pointing directly off a cliff edge (`x >= 0.0`
+    //    walkable, `x <= -0.02` disconnected island across chasm) must NEVER jump the chasm.
+    {
+        let mut sim = default_sim(&app);
+        let mesh = NavMesh::from_polys(
+            vec![
+                p(0.0, -7.0),
+                p(0.0, 7.0),
+                p(9.0, 7.0),
+                p(9.0, -7.0),
+                p(-9.0, -7.0),
+                p(-9.0, 7.0),
+                p(-0.02, 7.0),
+                p(-0.02, -7.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![4, 5, 6, 7]),
+            ],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let agent = sim.world.spawn();
+        sim.world
+            .insert(agent, Transform::from_translation(p(0.0, 0.0)));
+        sim.world.insert(agent, NavAgent::new(0.3, 2.0));
+        let e0 = sim.world.spawn();
+        sim.world
+            .insert(e0, Transform::from_translation(p(5.0, 2.6)));
+        sim.world.insert(e0, NavObstacle::cylinder(2.5, 1.0));
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(p(5.0, -0.5)));
+        sim.world.insert(e1, NavObstacle::cylinder(0.2, 1.0));
+        sim.step().unwrap();
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e0)
+            .unwrap()
+            .translation = p(1.0, 2.6);
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e1)
+            .unwrap()
+            .translation = p(0.0, -0.5);
+        sim.steps(20).unwrap();
+        let cliff_pos = sim
+            .world
+            .column::<Transform>()
+            .get(agent)
+            .unwrap()
+            .translation;
+        assert!(
+            cliff_pos.x >= 0.0,
+            "multi-obstacle escape must never cross a navmesh chasm: {cliff_pos:?}"
+        );
+    }
+
+    // 7. Indexed 64+ sparse cylinders vs direct path bit-exact parity on the exact #329 pair.
+    {
+        let run_329_sparse = |with_fillers: bool| -> Vec3 {
+            let mut s = default_sim(&app);
+            let mesh = NavMesh::from_polys(
+                vec![
+                    p(-120.0, -120.0),
+                    p(-120.0, 120.0),
+                    p(120.0, 120.0),
+                    p(120.0, -120.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            s.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+            let target_agent = s.world.spawn();
+            s.world
+                .insert(target_agent, Transform::from_translation(p(0.0, 0.0)));
+            s.world.insert(target_agent, NavAgent::new(0.3, 2.0));
+            if with_fillers {
+                for i in 0..3 {
+                    let extra = s.world.spawn();
+                    s.world.insert(
+                        extra,
+                        Transform::from_translation(p(-100.0 + (i as f32) * 10.0, -100.0)),
+                    );
+                    s.world.insert(extra, NavAgent::new(0.3, 2.0));
+                }
+                for i in 0..64 {
+                    let row = (i / 8) as f32;
+                    let col = (i % 8) as f32;
+                    let fe = s.world.spawn();
+                    s.world.insert(
+                        fe,
+                        Transform::from_translation(p(-96.0 + col * 24.0, 32.0 + row * 12.0)),
+                    );
+                    s.world.insert(fe, NavObstacle::cylinder(0.4, 1.0));
+                }
+            }
+            let e0 = s.world.spawn();
+            s.world.insert(e0, Transform::from_translation(p(5.0, 2.6)));
+            s.world.insert(e0, NavObstacle::cylinder(2.5, 1.0));
+            let e1 = s.world.spawn();
+            s.world
+                .insert(e1, Transform::from_translation(p(4.0, -0.5)));
+            s.world.insert(e1, NavObstacle::cylinder(0.2, 1.0));
+            s.step().unwrap();
+            s.world
+                .column_mut::<Transform>()
+                .get_mut(e0)
+                .unwrap()
+                .translation = p(1.0, 2.6);
+            s.world
+                .column_mut::<Transform>()
+                .get_mut(e1)
+                .unwrap()
+                .translation = p(0.0, -0.5);
+            s.steps(10).unwrap();
+            assert_eq!(
+                s.world
+                    .try_resource::<NavTelemetry>()
+                    .unwrap()
+                    .max_agent_overlap,
+                0.0
+            );
+            s.world
+                .column::<Transform>()
+                .get(target_agent)
+                .unwrap()
+                .translation
+        };
+        let direct = run_329_sparse(false);
+        let indexed = run_329_sparse(true);
+        assert_eq!(
+            indexed, direct,
+            "indexed 64+ sparse multi-cylinder escape must match direct bit-for-bit"
+        );
+    }
+
+    // 8. Genuinely trapped 2-cylinder antiparallel head-on pinch and sealed wall+box pocket:
+    //    must never drift, teleport, or deepen overlap over 60 ticks, and must stay `Unreachable`.
+    {
+        // 8a: Coaxial antiparallel 2-cylinder head-on pinch.
+        let mut sim_p = default_sim(&app);
+        let mesh_p = NavMesh::from_polys(
+            vec![p(-9.0, -7.0), p(-9.0, 7.0), p(9.0, 7.0), p(9.0, -7.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim_p
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh_p);
+        let ap = sim_p.world.spawn();
+        sim_p
+            .world
+            .insert(ap, Transform::from_translation(p(0.0, 0.0)));
+        sim_p.world.insert(ap, NavAgent::new(0.3, 2.0));
+        let pa = sim_p.world.spawn();
+        sim_p
+            .world
+            .insert(pa, Transform::from_translation(p(-0.5, 0.0)));
+        sim_p.world.insert(pa, NavObstacle::cylinder(0.5, 1.0));
+        let pb = sim_p.world.spawn();
+        sim_p
+            .world
+            .insert(pb, Transform::from_translation(p(0.5, 0.0)));
+        sim_p.world.insert(pb, NavObstacle::cylinder(0.5, 1.0));
+        sim_p.step().unwrap();
+        let pos_after_1 = sim_p
+            .world
+            .column::<Transform>()
+            .get(ap)
+            .unwrap()
+            .translation;
+        let overlap_after_1 = sim_p
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .max_agent_overlap;
+        assert!(
+            overlap_after_1 > 0.0,
+            "antiparallel pinch must remain overlapping"
+        );
+        sim_p.steps(60).unwrap();
+        let pos_after_61 = sim_p
+            .world
+            .column::<Transform>()
+            .get(ap)
+            .unwrap()
+            .translation;
+        let overlap_after_61 = sim_p
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .max_agent_overlap;
+        assert!(
+            (pos_after_61 - pos_after_1).length() < 1e-4,
+            "antiparallel pinch must not drift: {pos_after_1:?} -> {pos_after_61:?}"
+        );
+        assert!(
+            overlap_after_61 <= overlap_after_1 + 1e-4,
+            "antiparallel pinch must not deepen overlap ({overlap_after_61} > {overlap_after_1})"
+        );
+        sim_p
+            .world
+            .column_mut::<NavAgent>()
+            .get_mut(ap)
+            .unwrap()
+            .set_target(p(-5.0, 0.0));
+        sim_p.steps(30).unwrap();
+        assert_eq!(
+            sim_p.world.column::<NavAgent>().get(ap).unwrap().status,
+            NavAgentStatus::Unreachable
+        );
+
+        // 8b: Sealed wall+box corner pocket (`x in [0, 1], z in [0, 1]` with large boxes covering
+        //     `[0, 1] × [0, 1]` around the agent at `(0.5, 0.5)`).
+        let mut sim_wb = default_sim(&app);
+        let mesh_wb = NavMesh::from_polys(
+            vec![p(0.0, 0.0), p(0.0, 1.0), p(1.0, 1.0), p(1.0, 0.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim_wb
+            .world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh_wb);
+        let awb = sim_wb.world.spawn();
+        sim_wb
+            .world
+            .insert(awb, Transform::from_translation(p(0.5, 0.5)));
+        sim_wb.world.insert(awb, NavAgent::new(0.3, 2.0));
+        let wb0 = sim_wb.world.spawn();
+        sim_wb
+            .world
+            .insert(wb0, Transform::from_translation(p(0.5, 0.5)));
+        sim_wb.world.insert(wb0, NavObstacle::cuboid(2.0, 1.0, 2.0));
+        let wb1 = sim_wb.world.spawn();
+        sim_wb
+            .world
+            .insert(wb1, Transform::from_translation(p(0.2, 0.2)));
+        sim_wb.world.insert(wb1, NavObstacle::cuboid(2.0, 1.0, 2.0));
+        sim_wb.step().unwrap();
+        let wb_pos_1 = sim_wb
+            .world
+            .column::<Transform>()
+            .get(awb)
+            .unwrap()
+            .translation;
+        let wb_ov_1 = sim_wb
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .max_agent_overlap;
+        assert!(
+            wb_ov_1 > 0.0,
+            "sealed wall+box pocket must remain overlapping"
+        );
+        sim_wb.steps(60).unwrap();
+        let wb_pos_61 = sim_wb
+            .world
+            .column::<Transform>()
+            .get(awb)
+            .unwrap()
+            .translation;
+        let wb_ov_61 = sim_wb
+            .world
+            .try_resource::<NavTelemetry>()
+            .unwrap()
+            .max_agent_overlap;
+        assert!(
+            (wb_pos_61 - wb_pos_1).length() < 1e-4,
+            "sealed wall+box pocket must not drift: {wb_pos_1:?} -> {wb_pos_61:?}"
+        );
+        assert!(
+            wb_ov_61 <= wb_ov_1 + 1e-4,
+            "sealed wall+box pocket must not deepen overlap ({wb_ov_61} > {wb_ov_1})"
+        );
+        sim_wb
+            .world
+            .column_mut::<NavAgent>()
+            .get_mut(awb)
+            .unwrap()
+            .set_target(p(0.9, 0.9));
+        sim_wb.steps(30).unwrap();
+        assert_eq!(
+            sim_wb.world.column::<NavAgent>().get(awb).unwrap().status,
+            NavAgentStatus::Unreachable
+        );
+    }
+}
