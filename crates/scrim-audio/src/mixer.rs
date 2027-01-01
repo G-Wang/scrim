@@ -1194,6 +1194,11 @@ impl AudioState {
     /// distance cull, cooldown, per-block start budget, per-clip cap, bus/global cap,
     /// priority-ranked voice stealing with 5 ms declick tail).
     ///
+    /// Copies only [`ClipMeta`](crate::ClipMeta) and optional procedural
+    /// [`AdsrEnv`](crate::AdsrEnv) parameters from [`AudioBank`] without cloning
+    /// clip names or PCM sample buffers, so admission and culling cost are
+    /// independent of clip PCM length.
+    ///
     /// Returns `Ok(Some(VoiceHandle))` when played, or `Ok(None)` when governed/dropped
     /// (with the explicit reason counted in `stats.drops_by_reason` and emitted as an
     /// `AudioEventKind::Dropped` event). Returns `Err(E-AUDIO)` without mutating state if
@@ -1216,7 +1221,13 @@ impl AudioState {
             }
         };
 
-        let Some(clip) = self.bank.get(ClipId(cue.clip_id)).cloned() else {
+        let Some((clip_meta, proc_env)) = self.bank.get(ClipId(cue.clip_id)).map(|clip| {
+            let proc_env = match clip.source {
+                ClipSource::Procedural { env, .. } => Some(env),
+                ClipSource::Pcm { .. } => None,
+            };
+            (clip.meta, proc_env)
+        }) else {
             self.record_drop(
                 cue.clip_id,
                 cue.bus.unwrap_or(AudioBus::Sfx),
@@ -1226,15 +1237,15 @@ impl AudioState {
             return Ok(None);
         };
 
-        let bus = cue.bus.unwrap_or(clip.meta.bus);
+        let bus = cue.bus.unwrap_or(clip_meta.bus);
         let priority = cue.priority;
-        let looping = cue.looping.unwrap_or(clip.meta.looping);
+        let looping = cue.looping.unwrap_or(clip_meta.looping);
 
         // 1. Spatial range cull
-        if cue.spatial && clip.meta.cull_range_m > 0.0 {
+        if cue.spatial && clip_meta.cull_range_m > 0.0 {
             let delta = cue.position - self.listener.position;
             let dist_sq = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            let cull = dmath::min(clip.meta.cull_range_m, cue.max_dist_m);
+            let cull = dmath::min(clip_meta.cull_range_m, cue.max_dist_m);
             if dist_sq >= cull * cull {
                 self.record_drop(
                     cue.clip_id,
@@ -1247,7 +1258,7 @@ impl AudioState {
         }
 
         // 2. Per-clip cooldown
-        let cd_samples = clip.meta.cooldown_samples();
+        let cd_samples = clip_meta.cooldown_samples();
         if cd_samples > 0
             && let Some(&last_sample) = self.cooldowns.get(&cue.clip_id)
             && self.stats.sample_clock.saturating_sub(last_sample) < cd_samples
@@ -1298,7 +1309,7 @@ impl AudioState {
             );
             return Ok(None);
         }
-        if clip_active > clip.meta.max_instances {
+        if clip_active > clip_meta.max_instances {
             self.record_drop(
                 cue.clip_id,
                 bus,
@@ -1308,7 +1319,7 @@ impl AudioState {
             return Ok(None);
         }
 
-        let clip_full = clip_active == clip.meta.max_instances;
+        let clip_full = clip_active == clip_meta.max_instances;
         let bus_full = bus_active == bus_cap;
         let global_full = global_active == self.config.max_voices;
 
@@ -1351,9 +1362,9 @@ impl AudioState {
         let fade_in_total = (f64::from(cue.fade_in_s) * f64::from(SAMPLE_RATE_HZ)).round() as u32;
         let fade_out_total = (f64::from(cue.fade_out_s) * f64::from(SAMPLE_RATE_HZ)).round() as u32;
 
-        let combined_gain = canon_f32(dmath::clamp(cue.gain * clip.meta.default_gain, 0.0, 16.0));
-        let (env_stage, env_level) = match &clip.source {
-            ClipSource::Procedural { env, .. } => {
+        let combined_gain = canon_f32(dmath::clamp(cue.gain * clip_meta.default_gain, 0.0, 16.0));
+        let (env_stage, env_level) = match proc_env {
+            Some(env) => {
                 if env.attack_samples() == 0 {
                     if env.decay_samples() == 0 {
                         (EnvStage::Sustain, env.sustain)
@@ -1364,7 +1375,7 @@ impl AudioState {
                     (EnvStage::Attack, 0.0)
                 }
             }
-            ClipSource::Pcm { .. } => (EnvStage::Sustain, 1.0),
+            None => (EnvStage::Sustain, 1.0),
         };
 
         self.voices[slot] = VoiceSlot {
@@ -3661,5 +3672,103 @@ mod tests {
             AudioState::from_bytes(&forged.to_bytes()).unwrap_err().code,
             "E-SNAPSHOT"
         );
+    }
+
+    #[test]
+    fn play_initializes_adsr_stages_and_handles_lowered_clip_cap() {
+        let mut st = AudioState::new(19);
+        st.bank
+            .register_procedural(
+                ClipId(1),
+                "attack",
+                Waveform::Square,
+                20.0,
+                1.0,
+                AdsrEnv {
+                    attack_s: 0.01,
+                    decay_s: 0.01,
+                    sustain: 0.5,
+                    release_s: 0.01,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        st.bank
+            .register_procedural(
+                ClipId(2),
+                "decay",
+                Waveform::Square,
+                20.0,
+                1.0,
+                AdsrEnv {
+                    attack_s: 0.0,
+                    decay_s: 0.02,
+                    sustain: 0.4,
+                    release_s: 0.01,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        st.bank
+            .register_procedural(
+                ClipId(3),
+                "sustain",
+                Waveform::Square,
+                20.0,
+                1.0,
+                AdsrEnv {
+                    attack_s: 0.0,
+                    decay_s: 0.0,
+                    sustain: 0.75,
+                    release_s: 0.01,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        st.bank
+            .register_pcm(
+                ClipId(4),
+                "pcm",
+                SAMPLE_RATE_HZ,
+                vec![0.25; 512],
+                0,
+                512,
+                ClipMeta {
+                    max_instances: 1,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+
+        let h1 = st.play(&Cue::new(1)).unwrap().unwrap();
+        let h2 = st.play(&Cue::new(2)).unwrap().unwrap();
+        let h3 = st.play(&Cue::new(3)).unwrap().unwrap();
+        let h4 = st.play(&Cue::new(4)).unwrap().unwrap();
+
+        assert_eq!(st.voices[h1.slot as usize].env_stage, EnvStage::Attack);
+        assert_eq!(st.voices[h1.slot as usize].env_level, 0.0);
+        assert_eq!(st.voices[h2.slot as usize].env_stage, EnvStage::Decay);
+        assert_eq!(st.voices[h2.slot as usize].env_level, 1.0);
+        assert_eq!(st.voices[h3.slot as usize].env_stage, EnvStage::Sustain);
+        assert_eq!(st.voices[h3.slot as usize].env_level, 0.75);
+        assert_eq!(st.voices[h4.slot as usize].env_stage, EnvStage::Sustain);
+        assert_eq!(st.voices[h4.slot as usize].env_level, 1.0);
+
+        // Exercise lowered ClipCap (`clip_active > clip_meta.max_instances`) directly:
+        // duplicate an active voice slot for ClipId(4) so 2 > max_instances (1).
+        let free = st.voices.iter().position(|v| !v.active).unwrap();
+        st.voices[free] = st.voices[h4.slot as usize];
+        st.voices[free].generation = st.next_generation;
+        st.next_generation += 1;
+        let _ = st.drain_events();
+
+        let mut high = Cue::new(4);
+        high.priority = 255;
+        assert!(st.play(&high).unwrap().is_none());
+        let evs = st.drain_events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, AudioEventKind::Dropped);
+        assert_eq!(evs[0].drop_reason, DropReason::ClipCap);
+        assert!(evs[0].detail.contains("exceed max_instances"));
     }
 }
