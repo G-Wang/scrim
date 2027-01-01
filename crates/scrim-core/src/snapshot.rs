@@ -33,12 +33,14 @@
 //! partially overwrites a live simulation.
 
 use crate::Error;
+use crate::commands::Command;
 use crate::core_types::Time;
 use crate::reflect::{DecodeCtx, DecodeLimits, Field};
 use crate::sim::{InputEvent, Sim};
 use crate::world::Kind;
 use scrim_math::hash::Fnv1a64;
 use scrim_math::rng::Rng;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 /// Snapshot header for simulation state without an attached presentation event tail.
@@ -116,28 +118,331 @@ fn is_legacy_v1_header(bytes: &[u8]) -> bool {
         || bytes.starts_with(LEGACY_MAGIC_V1.as_slice())
 }
 
+pub(crate) const INPUT_DIGEST_CHECKPOINT_STRIDE: usize = 256;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryVisits {
+    pub(crate) prefix_inputs: usize,
+    pub(crate) prefix_cmds: usize,
+    pub(crate) current_inputs: usize,
+}
+
+#[inline]
+fn base_history_hasher(seed: u64, tick_hz: u32) -> Fnv1a64 {
+    let mut h = Fnv1a64::new();
+    h.write_u64(seed);
+    h.write_u32(tick_hz);
+    h
+}
+
+#[inline]
+fn hash_input_event(h: &mut Fnv1a64, e: &InputEvent) {
+    h.write_u8(1);
+    h.write_u64(e.tick);
+    h.write_str(&e.action);
+    h.write_f32(e.value);
+}
+
+#[inline]
+fn hash_command_event(h: &mut Fnv1a64, c: &Command) {
+    h.write_u8(2);
+    h.write_u64(c.tick);
+    h.write_u32(c.from);
+    h.write_str(&c.name);
+    hash_json_canonical(h, &c.data);
+}
+
+/// Incremental `< self.tick` history-digest state keeping `SCRSNAP2` bytes
+/// bit-identical while avoiding full input-log rescans on save and restore.
+///
+/// Complexity (preserving `SCRSNAP2`'s single FNV-1a stream `seed || tick_hz || inputs || cmds`):
+/// - Same-tick save / restore: `O(1)` digest lookup (`0` prefix inputs, `0` prefix commands)
+///   plus `O(|now_inputs|)` zero-alloc slice serialization.
+/// - Input-only advance + save/restore: `O(1)` digest (`0` old inputs); rewind visits
+///   `< INPUT_DIGEST_CHECKPOINT_STRIDE` (`<= 255`) prefix inputs after `O(log I)` search.
+/// - Command-only advance (no new inputs since the last cached digest): `O(|new_cmds|)`
+///   incremental fold onto `full_cache`.
+/// - Mixed advance/rewind/forward-seek where `inputs(< tick)` changes while `cmd_prefix > 0`:
+///   `0` old inputs rescanned (or `< 256` on rewind; a forward-seek crossing a stride boundary
+///   re-folds only the newly absorbed pending inputs `O(|new_inputs|)` to emit checkpoints),
+///   while `cmds.log[..cmd_prefix]` re-folds in `O(C)` once on that save/restore (subsequent
+///   same-tick saves/restores hit `full_cache` in `O(1)`).
+pub(crate) struct HistoryDigestState {
+    /// Count of entries in `Sim::log` with `e.tick < self.tick`.
+    input_prefix_len: usize,
+    /// Count of entries in `CommandState::log` with `c.tick < self.tick`.
+    cmd_prefix_len: usize,
+    /// Running FNV-1a state over `(seed, tick_hz, log[..input_prefix_len])`.
+    input_hasher: Fnv1a64,
+    /// Checkpoints `[k] = FNV-1a(seed, tick_hz, log[..k * INPUT_DIGEST_CHECKPOINT_STRIDE])`.
+    /// Always has `len() == input_prefix_len / INPUT_DIGEST_CHECKPOINT_STRIDE + 1`.
+    input_checkpoints: Vec<Fnv1a64>,
+    /// Memoized `(cached_cmd_len, FNV-1a after cmds[..cached_cmd_len])` built on top of
+    /// `input_hasher` (always `cached_cmd_len <= cmd_prefix_len` when `Some`).
+    full_cache: Cell<Option<(usize, Fnv1a64)>>,
+    #[cfg(test)]
+    last_visits: Cell<HistoryVisits>,
+}
+
+impl HistoryDigestState {
+    pub(crate) fn new(seed: u64, tick_hz: u32) -> Self {
+        let base = base_history_hasher(seed, tick_hz);
+        Self {
+            input_prefix_len: 0,
+            cmd_prefix_len: 0,
+            input_hasher: base,
+            input_checkpoints: vec![base],
+            full_cache: Cell::new(Some((0, base))),
+            #[cfg(test)]
+            last_visits: Cell::new(HistoryVisits::default()),
+        }
+    }
+
+    /// Resets cached history state for a fresh timeline (`!same_timeline` restore),
+    /// preserving `last_visits` from the triggering restore check for test inspection.
+    fn reset(&mut self, seed: u64, tick_hz: u32) {
+        let base = base_history_hasher(seed, tick_hz);
+        self.input_prefix_len = 0;
+        self.cmd_prefix_len = 0;
+        self.input_hasher = base;
+        self.input_checkpoints = vec![base];
+        self.full_cache.set(Some((0, base)));
+    }
+
+    /// Folds newly completed tick entries into `< self.tick` after `self.tick` strictly advances.
+    pub(crate) fn advance_tick(&mut self, log: &[InputEvent], cmd_prefix_len: usize) {
+        let new_input_len = log.len();
+        debug_assert!(
+            new_input_len >= self.input_prefix_len,
+            "Sim::log shrank past input_prefix_len without updating HistoryDigestState"
+        );
+        debug_assert!(
+            cmd_prefix_len >= self.cmd_prefix_len,
+            "CommandState::log shrank past cmd_prefix_len without updating HistoryDigestState"
+        );
+        if new_input_len > self.input_prefix_len {
+            for (i, e) in log[self.input_prefix_len..new_input_len].iter().enumerate() {
+                let global_idx = self.input_prefix_len + i;
+                hash_input_event(&mut self.input_hasher, e);
+                if (global_idx + 1).is_multiple_of(INPUT_DIGEST_CHECKPOINT_STRIDE) {
+                    self.input_checkpoints.push(self.input_hasher);
+                }
+            }
+            self.input_prefix_len = new_input_len;
+            self.cmd_prefix_len = cmd_prefix_len;
+            if cmd_prefix_len == 0 {
+                self.full_cache.set(Some((0, self.input_hasher)));
+            } else {
+                // Lazy invalidation avoids O(T * C) command re-hashing during stepping when
+                // no snapshot/restore occurs.
+                self.full_cache.set(None);
+            }
+        } else {
+            // No new inputs entered `< self.tick`; `full_cache` stays a valid prefix of
+            // `cmds.log[..cmd_prefix_len]` (`cached_cmd_len <= old_cmd_prefix_len <= cmd_prefix_len`).
+            self.cmd_prefix_len = cmd_prefix_len;
+        }
+    }
+
+    /// Folds `cmds[..cmd_prefix]` onto `self.input_hasher`, reusing `self.full_cache` whenever
+    /// it holds a valid prefix (`cached_cmds <= cmd_prefix`). Returns `(full_hasher, visited)`.
+    fn fold_cmds_from_cache(&self, cmds: &[Command], cmd_prefix: usize) -> (Fnv1a64, usize) {
+        match self.full_cache.get() {
+            Some((cached_cmds, mut h)) if cached_cmds <= cmd_prefix => {
+                let slice = &cmds[cached_cmds..cmd_prefix];
+                for c in slice {
+                    hash_command_event(&mut h, c);
+                }
+                (h, slice.len())
+            }
+            _ => {
+                let mut h = self.input_hasher;
+                let slice = &cmds[..cmd_prefix];
+                for c in slice {
+                    hash_command_event(&mut h, c);
+                }
+                (h, slice.len())
+            }
+        }
+    }
+
+    /// Commits a `same_timeline` restore (same-tick, rewind, or forward-seek) onto `self`.
+    fn commit_same_timeline(
+        &mut self,
+        log: &[InputEvent],
+        input_prefix: usize,
+        cmd_prefix: usize,
+        input_hasher: Fnv1a64,
+        full_hasher: Fnv1a64,
+    ) {
+        if input_prefix < self.input_prefix_len {
+            self.input_checkpoints
+                .truncate(input_prefix / INPUT_DIGEST_CHECKPOINT_STRIDE + 1);
+            self.input_hasher = input_hasher;
+            self.input_prefix_len = input_prefix;
+        } else if input_prefix > self.input_prefix_len {
+            let old_ckpt = self.input_prefix_len / INPUT_DIGEST_CHECKPOINT_STRIDE;
+            let new_ckpt = input_prefix / INPUT_DIGEST_CHECKPOINT_STRIDE;
+            if new_ckpt > old_ckpt {
+                // Stride boundary crossed during forward-seek: fold pending slice to record
+                // exact intermediate stride checkpoints.
+                for (i, e) in log[self.input_prefix_len..input_prefix].iter().enumerate() {
+                    let global_idx = self.input_prefix_len + i;
+                    hash_input_event(&mut self.input_hasher, e);
+                    if (global_idx + 1).is_multiple_of(INPUT_DIGEST_CHECKPOINT_STRIDE) {
+                        self.input_checkpoints.push(self.input_hasher);
+                    }
+                }
+            } else {
+                // No stride boundary crossed: reuse the already-folded `input_hasher` directly.
+                self.input_hasher = input_hasher;
+            }
+            self.input_prefix_len = input_prefix;
+        }
+        self.cmd_prefix_len = cmd_prefix;
+        self.full_cache.set(Some((cmd_prefix, full_hasher)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_visits(&self) -> HistoryVisits {
+        self.last_visits.get()
+    }
+}
+
+struct HistoryDigestQuery {
+    digest: u64,
+    input_prefix: usize,
+    cmd_prefix: usize,
+    input_hasher: Fnv1a64,
+    full_hasher: Fnv1a64,
+    #[cfg(test)]
+    prefix_inputs_visited: usize,
+    #[cfg(test)]
+    prefix_cmds_visited: usize,
+}
+
 impl Sim {
     /// Deterministic fingerprint of recorded input/command history strictly
     /// before `tick`, used during [`Self::restore`] to distinguish same-timeline
     /// rewinds from cross-timeline restores without global IDs.
-    fn history_digest_before(&self, tick: u64) -> u64 {
-        let mut h = Fnv1a64::new();
-        h.write_u64(self.seed);
-        h.write_u32(self.tick_hz);
-        for e in self.log.iter().filter(|e| e.tick < tick) {
-            h.write_u8(1);
-            h.write_u64(e.tick);
-            h.write_str(&e.action);
-            h.write_f32(e.value);
+    fn query_history_digest_before(&self, tick: u64) -> HistoryDigestQuery {
+        if tick == self.tick {
+            let input_prefix = self.history.input_prefix_len;
+            let cmd_prefix = self.history.cmd_prefix_len;
+            let input_hasher = self.history.input_hasher;
+            let (full_hasher, cmds_visited) = self
+                .history
+                .fold_cmds_from_cache(&self.cmds.log, cmd_prefix);
+            let _ = cmds_visited;
+            self.history.full_cache.set(Some((cmd_prefix, full_hasher)));
+            #[cfg(test)]
+            self.history.last_visits.set(HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: cmds_visited,
+                current_inputs: 0,
+            });
+            return HistoryDigestQuery {
+                digest: full_hasher.finish(),
+                input_prefix,
+                cmd_prefix,
+                input_hasher,
+                full_hasher,
+                #[cfg(test)]
+                prefix_inputs_visited: 0,
+                #[cfg(test)]
+                prefix_cmds_visited: cmds_visited,
+            };
         }
-        for c in self.cmds.log.iter().filter(|c| c.tick < tick) {
-            h.write_u8(2);
-            h.write_u64(c.tick);
-            h.write_u32(c.from);
-            h.write_str(&c.name);
-            hash_json_canonical(&mut h, &c.data);
+
+        if tick > self.tick {
+            let input_prefix = self.log.len();
+            let cmd_prefix = self.cmds.log.len();
+            let mut input_hasher = self.history.input_hasher;
+            let (full_hasher, inputs_visited, cmds_visited) =
+                if input_prefix == self.history.input_prefix_len {
+                    let (fh, cv) = self
+                        .history
+                        .fold_cmds_from_cache(&self.cmds.log, cmd_prefix);
+                    (fh, 0, cv)
+                } else {
+                    let in_slice = &self.log[self.history.input_prefix_len..input_prefix];
+                    for e in in_slice {
+                        hash_input_event(&mut input_hasher, e);
+                    }
+                    let mut fh = input_hasher;
+                    let cmd_slice = &self.cmds.log[..cmd_prefix];
+                    for c in cmd_slice {
+                        hash_command_event(&mut fh, c);
+                    }
+                    (fh, in_slice.len(), cmd_slice.len())
+                };
+            let _ = (inputs_visited, cmds_visited);
+            #[cfg(test)]
+            self.history.last_visits.set(HistoryVisits {
+                prefix_inputs: inputs_visited,
+                prefix_cmds: cmds_visited,
+                current_inputs: 0,
+            });
+            return HistoryDigestQuery {
+                digest: full_hasher.finish(),
+                input_prefix,
+                cmd_prefix,
+                input_hasher,
+                full_hasher,
+                #[cfg(test)]
+                prefix_inputs_visited: inputs_visited,
+                #[cfg(test)]
+                prefix_cmds_visited: cmds_visited,
+            };
         }
-        h.finish()
+
+        // Rewind (`tick < self.tick`): binary-search strictly inside the `< self.tick` prefixes
+        // and resume input hashing from the nearest stride checkpoint (`< STRIDE` inputs).
+        let input_prefix =
+            self.log[..self.history.input_prefix_len].partition_point(|e| e.tick < tick);
+        let cmd_prefix =
+            self.cmds.log[..self.history.cmd_prefix_len].partition_point(|c| c.tick < tick);
+
+        let (input_hasher, full_hasher, inputs_visited, cmds_visited) =
+            if input_prefix == self.history.input_prefix_len {
+                let (fh, cv) = self
+                    .history
+                    .fold_cmds_from_cache(&self.cmds.log, cmd_prefix);
+                (self.history.input_hasher, fh, 0, cv)
+            } else {
+                let ckpt = input_prefix / INPUT_DIGEST_CHECKPOINT_STRIDE;
+                let start = ckpt * INPUT_DIGEST_CHECKPOINT_STRIDE;
+                let mut ih = self.history.input_checkpoints[ckpt];
+                let in_slice = &self.log[start..input_prefix];
+                for e in in_slice {
+                    hash_input_event(&mut ih, e);
+                }
+                let mut fh = ih;
+                let cmd_slice = &self.cmds.log[..cmd_prefix];
+                for c in cmd_slice {
+                    hash_command_event(&mut fh, c);
+                }
+                (ih, fh, in_slice.len(), cmd_slice.len())
+            };
+        let _ = (inputs_visited, cmds_visited);
+        #[cfg(test)]
+        self.history.last_visits.set(HistoryVisits {
+            prefix_inputs: inputs_visited,
+            prefix_cmds: cmds_visited,
+            current_inputs: 0,
+        });
+        HistoryDigestQuery {
+            digest: full_hasher.finish(),
+            input_prefix,
+            cmd_prefix,
+            input_hasher,
+            full_hasher,
+            #[cfg(test)]
+            prefix_inputs_visited: inputs_visited,
+            #[cfg(test)]
+            prefix_cmds_visited: cmds_visited,
+        }
     }
 
     /// Canonical 64-bit FNV-1a snapshot layout fingerprint for this simulation.
@@ -233,7 +538,8 @@ impl Sim {
         self.seed.put(&mut out);
         self.run_counter.put(&mut out);
         self.tick_hz.put(&mut out);
-        self.history_digest_before(self.tick).put(&mut out);
+        let digest_query = self.query_history_digest_before(self.tick);
+        digest_query.digest.put(&mut out);
 
         let state_count =
             u32::try_from(self.states.len()).expect("E-SNAPSHOT: system count exceeds u32::MAX");
@@ -273,8 +579,13 @@ impl Sim {
             down.put(&mut out);
         }
 
-        let now_inputs: Vec<&InputEvent> =
-            self.log.iter().filter(|e| e.tick == self.tick).collect();
+        let now_inputs = &self.log[self.history.input_prefix_len..];
+        #[cfg(test)]
+        self.history.last_visits.set(HistoryVisits {
+            prefix_inputs: digest_query.prefix_inputs_visited,
+            prefix_cmds: digest_query.prefix_cmds_visited,
+            current_inputs: now_inputs.len(),
+        });
         let now_count = u32::try_from(now_inputs.len())
             .expect("E-SNAPSHOT: pending input log exceeds u32::MAX");
         now_count.put(&mut out);
@@ -589,8 +900,16 @@ impl Sim {
 
         // Determine whether `self` shares the exact pre-`tick` timeline of this snapshot
         // so cross-timeline restores never retain stale prior-timeline logs (P1-9).
-        let same_timeline =
-            self.seed == seed && self.history_digest_before(tick) == snap_history_digest;
+        let same_timeline_query = if self.seed == seed {
+            let q = self.query_history_digest_before(tick);
+            (q.digest == snap_history_digest).then_some(q)
+        } else {
+            #[cfg(test)]
+            self.history.last_visits.set(HistoryVisits::default());
+            None
+        };
+        let same_timeline = same_timeline_query.is_some();
+        let cmd_prefix = same_timeline_query.as_ref().map_or(0, |q| q.cmd_prefix);
 
         // All sections decoded and validated — commit atomically!
         self.world.commit_staged(staged_world, tail_orders);
@@ -609,19 +928,27 @@ impl Sim {
             st.cursors = cursors;
         }
         self.cmds
-            .commit_pending(pending_cmds, tick, same_timeline, limits);
+            .commit_pending(pending_cmds, tick, same_timeline, cmd_prefix, limits);
         self.world.set_now_all(self.run_counter.saturating_add(1));
         self.derived.clear();
         self.acc = 0.0;
         self.lead = 1;
         self.restores = self.restores.saturating_add(1);
-        if same_timeline {
-            self.log.retain(|e| e.tick < tick);
+        if let Some(q) = same_timeline_query {
+            self.log.truncate(q.input_prefix);
+            self.history.commit_same_timeline(
+                &self.log,
+                q.input_prefix,
+                q.cmd_prefix,
+                q.input_hasher,
+                q.full_hasher,
+            );
         } else {
             self.log.clear();
+            self.history.reset(seed, self.tick_hz);
         }
         self.log.extend(now_inputs);
-        self.applied = self.script.iter().take_while(|e| e.tick < tick).count();
+        self.applied = self.script.partition_point(|e| e.tick < tick);
         Ok(())
     }
 }
@@ -637,12 +964,153 @@ fn legacy_v1_error() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{App, Config};
     use serde_json::{Map, Value, json};
 
     fn json_digest(v: &Value) -> u64 {
         let mut h = Fnv1a64::new();
         hash_json_canonical(&mut h, v);
         h.finish()
+    }
+
+    fn brute_force_input_hasher(seed: u64, tick_hz: u32, inputs: &[InputEvent]) -> Fnv1a64 {
+        let mut h = base_history_hasher(seed, tick_hz);
+        for e in inputs {
+            hash_input_event(&mut h, e);
+        }
+        h
+    }
+
+    fn brute_force_history_digest_before(sim: &Sim, tick: u64) -> u64 {
+        let mut h = Fnv1a64::new();
+        h.write_u64(sim.seed);
+        h.write_u32(sim.tick_hz);
+        for e in sim.log.iter().filter(|e| e.tick < tick) {
+            h.write_u8(1);
+            h.write_u64(e.tick);
+            h.write_str(&e.action);
+            h.write_f32(e.value);
+        }
+        for c in sim.cmds.log.iter().filter(|c| c.tick < tick) {
+            h.write_u8(2);
+            h.write_u64(c.tick);
+            h.write_u32(c.from);
+            h.write_str(&c.name);
+            hash_json_canonical(&mut h, &c.data);
+        }
+        h.finish()
+    }
+
+    fn snap_history_digest(snap: &[u8]) -> u64 {
+        let state = if snap.starts_with(WITH_TAIL.as_slice()) {
+            let state_len = u64::from_le_bytes(snap[8..16].try_into().unwrap()) as usize;
+            &snap[16..16 + state_len]
+        } else {
+            snap
+        };
+        assert!(state.starts_with(MAGIC.as_slice()));
+        u64::from_le_bytes(state[36..44].try_into().unwrap())
+    }
+
+    fn assert_history_invariants(sim: &Sim) {
+        let exp_input_prefix = sim.log.iter().take_while(|e| e.tick < sim.tick).count();
+        assert_eq!(sim.history.input_prefix_len, exp_input_prefix);
+        assert!(
+            sim.log[..exp_input_prefix]
+                .iter()
+                .all(|e| e.tick < sim.tick)
+        );
+        assert!(
+            sim.log[exp_input_prefix..]
+                .iter()
+                .all(|e| e.tick == sim.tick)
+        );
+
+        let exp_cmd_prefix = sim
+            .cmds
+            .log
+            .iter()
+            .take_while(|c| c.tick < sim.tick)
+            .count();
+        assert_eq!(sim.history.cmd_prefix_len, exp_cmd_prefix);
+        assert!(
+            sim.cmds.log[..exp_cmd_prefix]
+                .iter()
+                .all(|c| c.tick < sim.tick)
+        );
+        assert!(
+            sim.cmds.log[exp_cmd_prefix..]
+                .iter()
+                .all(|c| c.tick == sim.tick)
+        );
+
+        // Verify `input_hasher` and EVERY stride checkpoint value against brute force.
+        assert_eq!(
+            sim.history.input_hasher,
+            brute_force_input_hasher(sim.seed, sim.tick_hz, &sim.log[..exp_input_prefix])
+        );
+        assert_eq!(
+            sim.history.input_checkpoints.len(),
+            sim.history.input_prefix_len / INPUT_DIGEST_CHECKPOINT_STRIDE + 1
+        );
+        for (k, &ckpt) in sim.history.input_checkpoints.iter().enumerate() {
+            let end = k * INPUT_DIGEST_CHECKPOINT_STRIDE;
+            assert_eq!(
+                ckpt,
+                brute_force_input_hasher(sim.seed, sim.tick_hz, &sim.log[..end]),
+                "checkpoint {k} (end={end}) drifted from brute force"
+            );
+        }
+
+        // Verify `full_cache` (when present) before snapshot mutates it.
+        if let Some((cached_cmds, cached_h)) = sim.history.full_cache.get() {
+            assert!(cached_cmds <= exp_cmd_prefix);
+            let mut exp_h = sim.history.input_hasher;
+            for c in &sim.cmds.log[..cached_cmds] {
+                hash_command_event(&mut exp_h, c);
+            }
+            assert_eq!(
+                cached_h, exp_h,
+                "full_cache drifted at cached_cmds={cached_cmds}"
+            );
+        }
+
+        let snap = sim.try_snapshot().unwrap();
+        assert_eq!(
+            snap_history_digest(&snap),
+            brute_force_history_digest_before(sim, sim.tick)
+        );
+    }
+
+    fn cfg_seed(seed: u64) -> Config {
+        Config {
+            seed,
+            ..Config::default()
+        }
+    }
+
+    fn cmd_name(label: &str) -> crate::core_types::Name {
+        crate::core_types::Name {
+            name: label.to_string(),
+        }
+    }
+
+    crate::reflect! {
+        pub struct TailPing {
+            pub seq: u32,
+        }
+    }
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        app.action_delta("look_x", "")
+            .action_delta("look_y", "")
+            .action("fire", "");
+        app.command::<crate::core_types::Name>("");
+        app.command::<crate::core_types::Transform>("");
+        app.event::<TailPing>();
+        app
     }
 
     #[test]
@@ -677,5 +1145,715 @@ mod tests {
         ];
         let unique: std::collections::BTreeSet<u64> = distinct.into_iter().collect();
         assert_eq!(unique.len(), 9);
+    }
+
+    #[test]
+    fn issue_350_incremental_history_digest_visit_bounds_and_lifecycle_oracle() {
+        let app = test_app();
+        let mut sim = app.build(&cfg_seed(7)).unwrap();
+
+        // 1. Tick 0 with pending inputs (including duplicates & -0.0) and pending commands.
+        sim.input_add("look_x", -0.0).unwrap();
+        sim.input_add("look_x", 0.25).unwrap();
+        sim.input("fire", 1.0).unwrap();
+        sim.command(cmd_name("alpha")).unwrap();
+        sim.command(cmd_name("beta")).unwrap();
+        let snap_t0 = sim.try_snapshot().unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 3,
+            }
+        );
+        assert_history_invariants(&sim);
+
+        // 2. Populate past many checkpoint strides (5,100 ticks x 2 inputs = 10,200 inputs).
+        let mut snap_mid = None;
+        let mut snap_mid_with_pending = None;
+        for step in 0..5_100u64 {
+            if step == 1 {
+                sim.input("fire", 0.0).unwrap();
+            }
+            sim.input_add("look_x", 0.1).unwrap();
+            sim.input_add("look_y", -0.1).unwrap();
+            sim.step().unwrap();
+            if step == 4_000 {
+                let s1 = sim.try_snapshot().unwrap();
+                sim.input("fire", 1.0).unwrap();
+                sim.input_add("look_x", 0.5).unwrap();
+                sim.command(cmd_name("gamma")).unwrap();
+                let s2 = sim.try_snapshot().unwrap();
+                assert_eq!(sim.history.last_visits().prefix_inputs, 0);
+                assert_eq!(sim.history.last_visits().prefix_cmds, 0);
+                assert_eq!(sim.history.last_visits().current_inputs, 2);
+                snap_mid = Some((sim.tick(), s1, sim.hash().unwrap()));
+                snap_mid_with_pending = Some((sim.tick(), s2, sim.hash().unwrap()));
+            }
+        }
+        assert!(sim.input_log().len() > 10_000);
+        assert_history_invariants(&sim);
+
+        // 3. Same-tick save & same-tick restore at >10k events must visit ZERO prefix entries!
+        let snap_top_1 = sim.try_snapshot().unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        let snap_top_2 = sim.try_snapshot().unwrap();
+        assert_eq!(snap_top_1, snap_top_2);
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        sim.restore(&snap_top_1).unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        assert_eq!(sim.input_log().len(), sim.history.input_prefix_len);
+        assert!(sim.input_log().len() > 10_000);
+
+        // 4. Advance by 1 tick with new inputs while 3 prior commands exist:
+        //    0 prefix inputs scanned; `SCRSNAP2` re-folds the 3 commands once (`O(C)`), then
+        //    repeat saves and same-tick restores hit `full_cache` in `O(1)` (`(0, 0, 0)`).
+        sim.input_add("look_x", 0.3).unwrap();
+        sim.input_add("look_y", -0.3).unwrap();
+        sim.step().unwrap();
+        let snap_after_step = sim.try_snapshot().unwrap();
+        assert_eq!(sim.history.last_visits().prefix_inputs, 0);
+        assert_eq!(sim.history.last_visits().prefix_cmds, 3);
+        let _ = sim.try_snapshot().unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        sim.restore(&snap_after_step).unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+
+        // 5. Pure input-only simulation (matching Issue #350's exact repro): advance + save visits
+        //    (0, 0, 0) even on the very first save after stepping!
+        let mut pure = app.build(&cfg_seed(9)).unwrap();
+        for _ in 0..3_000 {
+            pure.input_add("look_x", 0.1).unwrap();
+            pure.input_add("look_y", -0.1).unwrap();
+            pure.step().unwrap();
+        }
+        let pure_snap = pure.try_snapshot().unwrap();
+        assert_eq!(
+            pure.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        pure.restore(&pure_snap).unwrap();
+        assert_eq!(
+            pure.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        assert_eq!(pure.input_log().len(), 6_000);
+        assert_history_invariants(&pure);
+
+        // 6. Rewind across checkpoint stride boundaries: visited prefix inputs strictly < STRIDE,
+        //    exact two-snapshot same-tick restore, and diverging input after rewind!
+        let (mid_tick, mid_s1, _mid_h1) = snap_mid.unwrap();
+        let (mid_tick2, mid_s2, mid_h2) = snap_mid_with_pending.unwrap();
+        assert_eq!(mid_tick, mid_tick2);
+        sim.restore(&mid_s2).unwrap();
+        assert!(sim.history.last_visits().prefix_inputs < INPUT_DIGEST_CHECKPOINT_STRIDE);
+        assert_eq!(sim.tick(), mid_tick);
+        assert_eq!(sim.hash().unwrap(), mid_h2);
+        assert_eq!(sim.command_log().len(), 3);
+        assert_eq!(sim.command_log()[2].name, "name");
+        assert_eq!(sim.command_log()[2].data, json!({ "name": "gamma" }));
+        assert_eq!(sim.edges.get("fire"), Some(&(1, 0)));
+        assert_history_invariants(&sim);
+
+        // Restore the OTHER snapshot taken at the exact same tick (before pending input/edge/cmd).
+        sim.restore(&mid_s1).unwrap();
+        assert_eq!(
+            sim.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        assert!(sim.edges.is_empty());
+        assert_eq!(sim.command_log().len(), 2);
+        assert_history_invariants(&sim);
+
+        // Advance with a DIVERGING input at `mid_tick`, then attempt a same-seed diverging
+        // forward-seek to old post-mid snapshot `snap_top_1`: DIFFERENT pre-`tick` history -> MUST clear logs!
+        let saved_prefix_before_diverge = sim.input_log().len();
+        sim.input_add("look_x", 9.0).unwrap();
+        sim.step().unwrap();
+        assert_eq!(sim.input_log().len(), saved_prefix_before_diverge + 1);
+        sim.restore(&snap_top_1).unwrap();
+        assert!(
+            sim.input_log().is_empty(),
+            "same-seed diverging timeline restore must clear stale input log"
+        );
+        assert!(
+            sim.command_log().is_empty(),
+            "same-seed diverging timeline restore must clear stale command log"
+        );
+        assert_history_invariants(&sim);
+
+        // 7. Rewind to stride boundary snapshots (255/256/257/511/512/513) PLUS shrink-then-regrow
+        //    back past 512 and rewind again to 513.
+        let mut stride_sim = app.build(&cfg_seed(42)).unwrap();
+        let mut boundary_snaps = Vec::new();
+        for i in 0..600usize {
+            stride_sim.input_add("look_x", (i as f32) * 0.01).unwrap();
+            stride_sim.step().unwrap();
+            if matches!(
+                stride_sim.input_log().len(),
+                255 | 256 | 257 | 511 | 512 | 513
+            ) {
+                boundary_snaps.push((
+                    stride_sim.input_log().len(),
+                    stride_sim.try_snapshot().unwrap(),
+                ));
+            }
+        }
+        assert_eq!(boundary_snaps.len(), 6);
+        for (expected_len, snap) in boundary_snaps.iter().rev() {
+            stride_sim.restore(snap).unwrap();
+            assert_eq!(stride_sim.input_log().len(), *expected_len);
+            assert_eq!(
+                stride_sim.history.last_visits().prefix_inputs,
+                expected_len % INPUT_DIGEST_CHECKPOINT_STRIDE
+            );
+            assert_history_invariants(&stride_sim);
+        }
+        // Regrow from 255 past 512 using the same inputs, then rewind to 513 again.
+        assert_eq!(stride_sim.input_log().len(), 255);
+        for i in 255..600usize {
+            stride_sim.input_add("look_x", (i as f32) * 0.01).unwrap();
+            stride_sim.step().unwrap();
+        }
+        assert_eq!(stride_sim.history.input_checkpoints.len(), 3);
+        let (len_513, ref snap_513) = boundary_snaps[5];
+        assert_eq!(len_513, 513);
+        stride_sim.restore(snap_513).unwrap();
+        assert_eq!(stride_sim.input_log().len(), 513);
+        assert_eq!(stride_sim.history.last_visits().prefix_inputs, 1);
+        assert_history_invariants(&stride_sim);
+
+        // 8. Cross-seed restore short-circuits digest computation completely (0 visits) and clears logs.
+        //    Prime `other_seed` with a pending input + command + snapshot so `last_visits` is non-zero
+        //    and restoring `mid_s2` (`tick == 4001 > 600`, seed 7) would have visited pending entries
+        //    if the `self.seed == seed` guard were absent.
+        let mut other_seed = app.build(&cfg_seed(999)).unwrap();
+        for _ in 0..600 {
+            other_seed.input_add("look_x", 0.2).unwrap();
+            other_seed.step().unwrap();
+        }
+        other_seed.input_add("look_y", 0.4).unwrap();
+        other_seed.command(cmd_name("other_pending")).unwrap();
+        let _ = other_seed.try_snapshot().unwrap();
+        assert_eq!(other_seed.history.last_visits().current_inputs, 1);
+        other_seed.restore(&mid_s2).unwrap();
+        assert_eq!(
+            other_seed.history.last_visits(),
+            HistoryVisits {
+                prefix_inputs: 0,
+                prefix_cmds: 0,
+                current_inputs: 0,
+            }
+        );
+        assert_eq!(other_seed.seed(), 7);
+        assert_eq!(other_seed.tick(), mid_tick);
+        assert_eq!(other_seed.input_log().len(), 2);
+        assert_eq!(other_seed.command_log().len(), 1);
+        assert_history_invariants(&other_seed);
+        // Also verify cross-seed restore back to tick 0 (`snap_t0`).
+        let mut other_seed_t0 = app.build(&cfg_seed(999)).unwrap();
+        other_seed_t0.input_add("look_x", 0.2).unwrap();
+        let _ = other_seed_t0.try_snapshot().unwrap();
+        assert_eq!(other_seed_t0.history.last_visits().current_inputs, 1);
+        other_seed_t0.restore(&snap_t0).unwrap();
+        assert_eq!(
+            other_seed_t0.history.last_visits(),
+            HistoryVisits::default()
+        );
+        assert_eq!(other_seed_t0.seed(), 7);
+        assert_eq!(other_seed_t0.tick(), 0);
+        assert_eq!(other_seed_t0.input_log().len(), 3);
+        assert_eq!(other_seed_t0.command_log().len(), 2);
+        assert_history_invariants(&other_seed_t0);
+
+        // 9. Forward-seek (`tick > self.tick`) with pending inputs BOTH crossing a checkpoint stride
+        //    boundary (255 -> 257, then advancing & rewinding to consume `input_checkpoints[1]`) AND
+        //    not crossing a stride boundary (257 -> 259, reusing `q.input_hasher` directly), plus
+        //    command-only advance/rewind and diverging forward-seek.
+        let mut fwd = app.build(&cfg_seed(77)).unwrap();
+        for _ in 0..255 {
+            fwd.input_add("look_x", 0.125).unwrap();
+            fwd.step().unwrap();
+        }
+        assert_eq!(fwd.history.input_prefix_len, 255);
+        assert_eq!(fwd.history.input_checkpoints.len(), 1);
+        // Queue 2 pending inputs + 1 command at tick 255 so stepping crosses the 256 stride!
+        fwd.input_add("look_y", -0.5).unwrap();
+        fwd.input_add("look_x", 0.25).unwrap();
+        fwd.command(cmd_name("fwd_cmd")).unwrap();
+        let snap_255_pending = fwd.try_snapshot().unwrap();
+        fwd.step().unwrap();
+        let snap_256 = fwd.try_snapshot().unwrap();
+        // Now at tick 256: add a command-only tick (no new inputs) to test zero-input advance/rewind.
+        fwd.command(cmd_name("cmd_only")).unwrap();
+        fwd.step().unwrap();
+        let snap_257 = fwd.try_snapshot().unwrap();
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 0);
+        assert_history_invariants(&fwd);
+
+        // Rewind to tick 255 (with 2 pending inputs + 1 pending command), then forward-seek to snap_256!
+        fwd.restore(&snap_255_pending).unwrap();
+        assert_eq!(fwd.tick(), 255);
+        assert_eq!(fwd.history.input_prefix_len, 255);
+        assert_eq!(fwd.history.input_checkpoints.len(), 1);
+        assert_eq!(fwd.input_log().len(), 257);
+        assert_eq!(fwd.command_log().len(), 1);
+        // Matching same-timeline forward-seek absorbs pending entries AND pushes `input_checkpoints[1]`!
+        fwd.restore(&snap_256).unwrap();
+        assert_eq!(fwd.tick(), 256);
+        assert_eq!(fwd.history.input_prefix_len, 257);
+        assert_eq!(fwd.history.input_checkpoints.len(), 2);
+        assert_eq!(fwd.input_log().len(), 257);
+        assert_eq!(fwd.command_log().len(), 1);
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 2);
+        assert_history_invariants(&fwd);
+
+        // Non-stride-crossing forward-seek (`257 -> 259`, both `ckpt == 1`): exercises the
+        // `new_ckpt == old_ckpt` branch of `commit_same_timeline` (`self.input_hasher = input_hasher`)
+        // and verifies a follow-up same-tick restore still matches `same_timeline` with `(0, 0, 0)`.
+        fwd.input_add("look_x", 0.35).unwrap();
+        fwd.input_add("look_y", -0.15).unwrap();
+        fwd.command(cmd_name("nc_cmd")).unwrap();
+        let snap_256_nc_pend = fwd.try_snapshot().unwrap();
+        fwd.step().unwrap();
+        let snap_257_nc = fwd.try_snapshot().unwrap();
+        fwd.restore(&snap_256_nc_pend).unwrap();
+        assert_eq!(fwd.tick(), 256);
+        assert_eq!(fwd.history.input_prefix_len, 257);
+        assert_eq!(fwd.input_log().len(), 259);
+        fwd.restore(&snap_257_nc).unwrap();
+        assert_eq!(fwd.tick(), 257);
+        assert_eq!(fwd.history.input_prefix_len, 259);
+        assert_eq!(fwd.history.input_checkpoints.len(), 2);
+        assert_eq!(fwd.input_log().len(), 259);
+        assert_eq!(fwd.command_log().len(), 2);
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 2);
+        assert_history_invariants(&fwd);
+        // Prime `last_visits` non-zero, then same-tick restore `snap_257_nc`: proves `input_hasher`
+        // was updated (not stale) so `same_timeline` still succeeds and writes `(0, 0, 0)`.
+        fwd.history.last_visits.set(HistoryVisits {
+            prefix_inputs: 9,
+            prefix_cmds: 9,
+            current_inputs: 9,
+        });
+        fwd.restore(&snap_257_nc).unwrap();
+        assert_eq!(fwd.history.last_visits(), HistoryVisits::default());
+        assert_eq!(fwd.input_log().len(), 259);
+        assert_eq!(fwd.command_log().len(), 2);
+        assert_history_invariants(&fwd);
+
+        // Rewind from `259` back to `snap_256` (`257`): MUST consume `input_checkpoints[1]`
+        // (populated above by `commit_same_timeline`) with exact `prefix_inputs == 1`!
+        fwd.restore(&snap_256).unwrap();
+        assert_eq!(fwd.tick(), 256);
+        assert_eq!(fwd.input_log().len(), 257);
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 1);
+        assert_history_invariants(&fwd);
+
+        // Command-only advance (no new inputs) + rewind back to 256 keeps input visits at 0
+        // and exercises `cached_cmds (2) > cmd_prefix (1)` fallback (`prefix_cmds == 1`).
+        fwd.command(cmd_name("cmd_only")).unwrap();
+        fwd.step().unwrap();
+        let _ = fwd.try_snapshot().unwrap();
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 0);
+        assert_eq!(fwd.history.last_visits().prefix_cmds, 1);
+        fwd.restore(&snap_256).unwrap();
+        assert_eq!(fwd.history.last_visits().prefix_inputs, 0);
+        assert_eq!(fwd.history.last_visits().prefix_cmds, 1);
+        assert_eq!(fwd.command_log().len(), 1);
+        assert_history_invariants(&fwd);
+
+        // Diverging forward-seek from 256 -> 257 (missing `cmd_only` at tick 256) hits `full_cache`
+        // with zero visits and clears logs on mismatch (primed non-zero first to stay non-vacuous).
+        fwd.history.last_visits.set(HistoryVisits {
+            prefix_inputs: 9,
+            prefix_cmds: 9,
+            current_inputs: 9,
+        });
+        fwd.restore(&snap_257).unwrap();
+        assert_eq!(fwd.history.last_visits(), HistoryVisits::default());
+        assert!(fwd.input_log().is_empty());
+        assert!(fwd.command_log().is_empty());
+        assert_history_invariants(&fwd);
+    }
+
+    #[test]
+    fn issue_350_history_digest_edge_matrix() {
+        let app = test_app();
+
+        // 1. Same-seed diverging rewind (`tick < self.tick`) & same-seed same-tick diverging
+        //    restore (`tick == self.tick`) must both clear logs and reset checkpoints/cache.
+        let mut a = app.build(&cfg_seed(11)).unwrap();
+        let mut b = app.build(&cfg_seed(11)).unwrap();
+        for _ in 0..300 {
+            a.input_add("look_x", 0.1).unwrap();
+            a.step().unwrap();
+            b.input_add("look_x", 0.1).unwrap();
+            b.step().unwrap();
+        }
+        a.command(cmd_name("a_only")).unwrap();
+        a.step().unwrap();
+        let snap_a_301 = a.try_snapshot().unwrap();
+        // Advance `a` past 301 so `b` can snapshot at 301 with different history, then `a` rewinds to `b`'s 301.
+        a.input_add("look_x", 0.2).unwrap();
+        a.step().unwrap();
+        b.command(cmd_name("b_only")).unwrap();
+        b.step().unwrap();
+        let snap_b_301 = b.try_snapshot().unwrap();
+        // 1a. Same-seed diverging REWIND (`snap_b_301` tick 301 onto `a` at tick 302).
+        a.restore(&snap_b_301).unwrap();
+        assert_eq!(a.tick(), 301);
+        assert!(a.input_log().is_empty());
+        assert!(a.command_log().is_empty());
+        assert_eq!(a.history.input_checkpoints.len(), 1);
+        assert_eq!(a.history.cmd_prefix_len, 0);
+        assert_eq!(
+            a.history.full_cache.get(),
+            Some((0, base_history_hasher(11, 60)))
+        );
+        assert_history_invariants(&a);
+        // 1b. Same-seed SAME-TICK diverging restore (`snap_a_301` tick 301 onto `b` at tick 301).
+        b.restore(&snap_a_301).unwrap();
+        assert_eq!(b.tick(), 301);
+        assert!(b.input_log().is_empty());
+        assert!(b.command_log().is_empty());
+        assert_eq!(b.history.input_checkpoints.len(), 1);
+        assert_eq!(b.history.cmd_prefix_len, 0);
+        assert_eq!(
+            b.history.full_cache.get(),
+            Some((0, base_history_hasher(11, 60)))
+        );
+        assert_history_invariants(&b);
+
+        // 2. Scripted inputs & scripted commands across rewind, forward-seek, and `tick_once`
+        //    error rollback (exercising `partition_point` on `script` / `cmds.script` and
+        //    `input_mark`/`cmd_mark` rollback in `tick_once`).
+        let mut scripted_cfg = cfg_seed(22);
+        scripted_cfg.inputs = vec![
+            InputEvent {
+                tick: 5,
+                action: "look_x".into(),
+                value: 2.0,
+            },
+            InputEvent {
+                tick: 2,
+                action: "look_x".into(),
+                value: 1.0,
+            },
+            InputEvent {
+                tick: 5,
+                action: "look_y".into(),
+                value: -1.0,
+            },
+        ];
+        scripted_cfg.commands = vec![
+            Command {
+                tick: 5,
+                from: 0,
+                name: "name".into(),
+                data: json!({ "name": "s5" }),
+            },
+            Command {
+                tick: 2,
+                from: 0,
+                name: "name".into(),
+                data: json!({ "name": "s2" }),
+            },
+        ];
+        let mut sc = app.build(&scripted_cfg).unwrap();
+        let snap_sc_0 = sc.try_snapshot().unwrap();
+        sc.steps(3).unwrap(); // applies tick 2 scripted input & command
+        assert_eq!(sc.applied, 1);
+        assert_eq!(sc.cmds.mark().2, 1);
+        let snap_sc_3 = sc.try_snapshot().unwrap();
+        sc.steps(3).unwrap(); // tick 3..=5 -> applies tick 5 scripted inputs (2) & command (1)
+        assert_eq!(sc.tick(), 6);
+        assert_eq!(sc.applied, 3);
+        assert_eq!(sc.cmds.mark().2, 2);
+        let snap_sc_6 = sc.try_snapshot().unwrap();
+        // Rewind to tick 3 resets both script cursors via `partition_point` to 1.
+        sc.restore(&snap_sc_3).unwrap();
+        assert_eq!(sc.applied, 1);
+        assert_eq!(sc.cmds.mark().2, 1);
+        assert_history_invariants(&sc);
+        // Step to tick 5 (right before tick-5 scripted inputs/commands), trigger a `tick_once`
+        // failure so `input_mark` AND `cmd_mark` rollback both fire cleanly!
+        sc.steps(2).unwrap();
+        assert_eq!(sc.tick(), 5);
+        assert_eq!(sc.applied, 1);
+        assert_eq!(sc.cmds.mark().2, 1);
+        sc.world.resource_mut::<Time>().scale = -1.0;
+        assert!(sc.step().is_err());
+        assert_eq!(sc.tick(), 5);
+        assert_eq!(sc.applied, 1);
+        assert_eq!(sc.cmds.mark().2, 1);
+        assert_eq!(sc.input_log().len(), 1);
+        assert_eq!(sc.command_log().len(), 1);
+        assert_history_invariants(&sc);
+        // Recover time scale, finish tick 5 cleanly, and verify exact hash parity with `snap_sc_6`.
+        sc.world.resource_mut::<Time>().scale = 1.0;
+        sc.step().unwrap();
+        assert_eq!(sc.try_snapshot().unwrap(), snap_sc_6);
+        // Rewind to tick 0 (`partition_point` -> 0), then forward-seek back to tick 3 (`partition_point` -> 1).
+        sc.restore(&snap_sc_0).unwrap();
+        assert_eq!(sc.applied, 0);
+        assert_eq!(sc.cmds.mark().2, 0);
+        sc.restore(&snap_sc_3).unwrap();
+        assert_eq!(sc.applied, 1);
+        assert_eq!(sc.cmds.mark().2, 1);
+
+        // 3. `query_history_digest_before` subtle branches:
+        //    (a) `tick > self.tick` with `input_prefix == input_prefix_len` and pending command,
+        //        both with `full_cache == Some` and `full_cache == None`.
+        //    (b) `tick < self.tick` with `input_prefix == input_prefix_len` and `cached_cmds <= cmd_prefix`.
+        //    (c) Rewind to `tick == 0` when `input_prefix_len > 256 && cmd_prefix_len > 0`.
+        let mut br = app.build(&cfg_seed(33)).unwrap();
+        let snap_br_0 = br.try_snapshot().unwrap();
+        for _ in 0..260 {
+            br.input_add("look_x", 0.5).unwrap();
+            br.step().unwrap();
+        }
+        br.command(cmd_name("c0")).unwrap();
+        br.step().unwrap();
+        let _ = br.try_snapshot().unwrap(); // populates full_cache = Some((1, _))
+        // Queue pending command at 261 (no new inputs) -> snapshot -> step to 262.
+        br.command(cmd_name("c1")).unwrap();
+        let snap_br_261_pend = br.try_snapshot().unwrap();
+        br.step().unwrap();
+        let snap_br_262 = br.try_snapshot().unwrap();
+        // Rewind to 261 with pending c1; `full_cache == Some((1, _))`, `cmd_prefix == 2` on forward-seek to 262!
+        br.restore(&snap_br_261_pend).unwrap();
+        assert_eq!(br.history.full_cache.get().map(|(n, _)| n), Some(1));
+        br.restore(&snap_br_262).unwrap();
+        assert_eq!(br.history.last_visits().prefix_inputs, 0);
+        assert_eq!(br.history.last_visits().prefix_cmds, 1);
+        assert_history_invariants(&br);
+        // Same forward-seek (`input_prefix == input_prefix_len`) when `full_cache == None`:
+        br.restore(&snap_br_261_pend).unwrap();
+        br.history.full_cache.set(None);
+        br.restore(&snap_br_262).unwrap();
+        assert_eq!(br.history.last_visits().prefix_inputs, 0);
+        assert_eq!(br.history.last_visits().prefix_cmds, 2);
+        assert_history_invariants(&br);
+        // Now at tick 262 with `cmd_prefix_len == 2`; step a command-only tick (262 -> 263) without
+        // snapshotting so `full_cache` stays `Some((2, _))` while `cmd_prefix_len == 3`, then rewind
+        // to `snap_br_262` (`cmd_prefix == 2 == cached_cmds <= cmd_prefix`) -> ZERO visits!
+        br.command(cmd_name("c2")).unwrap();
+        br.step().unwrap();
+        assert_eq!(br.history.full_cache.get().map(|(n, _)| n), Some(2));
+        br.restore(&snap_br_262).unwrap();
+        assert_eq!(br.history.last_visits(), HistoryVisits::default());
+        assert_history_invariants(&br);
+        // Rewind all the way to tick 0 (`input_prefix_len > 256 && cmd_prefix_len > 0`), priming
+        // `last_visits` non-zero first so asserting `(0, 0, 0)` is non-vacuous.
+        br.history.last_visits.set(HistoryVisits {
+            prefix_inputs: 9,
+            prefix_cmds: 9,
+            current_inputs: 9,
+        });
+        br.restore(&snap_br_0).unwrap();
+        assert_eq!(br.history.last_visits(), HistoryVisits::default());
+        assert!(br.input_log().is_empty());
+        assert!(br.command_log().is_empty());
+        assert_history_invariants(&br);
+
+        // 4. `SCRSNPT2` (tailed snapshot with live `EventCursor`) save, rewind, forward-seek, and
+        //    same-seed corrupt-tail, truncated-`SCRSNAP2`-state, and schema-mismatch atomic failure isolation.
+        let mut tailed = app.build(&cfg_seed(44)).unwrap();
+        let _cursor = tailed
+            .world
+            .event_cursor::<TailPing>(crate::Tail::Seconds(5.0), 0, 0.0, 60, 0)
+            .unwrap();
+        for _ in 0..260 {
+            tailed.input_add("look_x", 0.25).unwrap();
+            tailed.step().unwrap();
+        }
+        tailed.command(cmd_name("tail_cmd")).unwrap();
+        let snap_tail_260 = tailed.try_snapshot().unwrap();
+        assert!(snap_tail_260.starts_with(WITH_TAIL.as_slice()));
+        assert_history_invariants(&tailed);
+        tailed.step().unwrap();
+        let snap_tail_261 = tailed.try_snapshot().unwrap();
+        assert!(snap_tail_261.starts_with(WITH_TAIL.as_slice()));
+        // Rewind + forward-seek on `SCRSNPT2`:
+        tailed.restore(&snap_tail_260).unwrap();
+        assert_eq!(tailed.tick(), 260);
+        assert_eq!(tailed.command_log().len(), 1);
+        assert_history_invariants(&tailed);
+        tailed.restore(&snap_tail_261).unwrap();
+        assert_eq!(tailed.tick(), 261);
+        assert_eq!(tailed.input_log().len(), 260);
+        assert_eq!(tailed.command_log().len(), 1);
+        assert_history_invariants(&tailed);
+        // Same-seed corrupt `SCRSNPT2` tail (trailing byte & truncated tail), truncated inner
+        // `SCRSNAP2` state, and flipped trailing schema hash must fail atomically leaving
+        // `history` (`input_prefix_len`, `cmd_prefix_len`, `input_checkpoints`, `full_cache`) & logs intact.
+        let before_state = (
+            tailed.input_log().len(),
+            tailed.command_log().len(),
+            tailed.history.input_prefix_len,
+            tailed.history.cmd_prefix_len,
+            tailed.history.input_checkpoints.len(),
+            tailed.history.full_cache.get(),
+        );
+        let mut bad_tail = snap_tail_261.clone();
+        bad_tail.push(0xFF);
+        assert!(tailed.restore(&bad_tail).is_err());
+        let bad_tail_trunc = &snap_tail_261[..snap_tail_261.len() - 4];
+        assert!(tailed.restore(bad_tail_trunc).is_err());
+        let plain_state = tailed.try_state_bytes().unwrap();
+        assert!(
+            tailed
+                .restore(&plain_state[..plain_state.len() - 4])
+                .is_err()
+        );
+        let mut bad_schema = plain_state;
+        let last = bad_schema.len() - 1;
+        bad_schema[last] ^= 0x01;
+        assert!(tailed.restore(&bad_schema).is_err());
+        assert_eq!(
+            (
+                tailed.input_log().len(),
+                tailed.command_log().len(),
+                tailed.history.input_prefix_len,
+                tailed.history.cmd_prefix_len,
+                tailed.history.input_checkpoints.len(),
+                tailed.history.full_cache.get(),
+            ),
+            before_state
+        );
+        assert_history_invariants(&tailed);
+
+        // 5. Canonical `-0.0` vs `+0.0` parity for BOTH raw `InputEvent` and float-bearing command.
+        let mut h_neg = base_history_hasher(1, 60);
+        let mut h_pos = base_history_hasher(1, 60);
+        hash_input_event(
+            &mut h_neg,
+            &InputEvent {
+                tick: 0,
+                action: "look_x".into(),
+                value: -0.0_f32,
+            },
+        );
+        hash_input_event(
+            &mut h_pos,
+            &InputEvent {
+                tick: 0,
+                action: "look_x".into(),
+                value: 0.0_f32,
+            },
+        );
+        assert_eq!(h_neg.finish(), h_pos.finish());
+
+        let mut nz_neg = app.build(&cfg_seed(55)).unwrap();
+        let mut nz_pos = app.build(&cfg_seed(55)).unwrap();
+        nz_neg
+            .command(crate::core_types::Transform::from_translation(
+                scrim_math::glam::Vec3::new(-0.0, 0.0, -0.0),
+            ))
+            .unwrap();
+        nz_pos
+            .command(crate::core_types::Transform::from_translation(
+                scrim_math::glam::Vec3::new(0.0, 0.0, 0.0),
+            ))
+            .unwrap();
+        nz_neg.step().unwrap();
+        nz_pos.step().unwrap();
+        assert_eq!(
+            snap_history_digest(&nz_neg.try_snapshot().unwrap()),
+            snap_history_digest(&nz_pos.try_snapshot().unwrap())
+        );
+
+        // 6. Full `u64::MAX` saturation lifecycle: input + command at `u64::MAX - 1`, step to
+        //    `u64::MAX`, input + command at `u64::MAX`, step (saturated), same-tick restore at
+        //    `u64::MAX`, and rewind back to `u64::MAX - 1`.
+        let mut sat = app.build(&cfg_seed(123)).unwrap();
+        sat.tick = u64::MAX - 1;
+        sat.input_add("look_x", 1.0).unwrap();
+        sat.command(cmd_name("at_max_minus_1")).unwrap();
+        let snap_max_m1 = sat.try_snapshot().unwrap();
+        sat.step().unwrap();
+        assert_eq!(sat.tick(), u64::MAX);
+        assert_eq!(sat.history.input_prefix_len, 1);
+        assert_eq!(sat.history.cmd_prefix_len, 1);
+        assert_history_invariants(&sat);
+
+        sat.input_add("look_x", 2.0).unwrap();
+        sat.command(cmd_name("at_max")).unwrap();
+        sat.step().unwrap();
+        assert_eq!(sat.tick(), u64::MAX);
+        assert_eq!(sat.history.input_prefix_len, 1);
+        assert_eq!(sat.history.cmd_prefix_len, 1);
+        assert_eq!(sat.input_log().len(), 2);
+        assert_eq!(sat.command_log().len(), 2);
+        let snap_max = sat.try_snapshot().unwrap();
+        assert_history_invariants(&sat);
+
+        // Same-tick restore at `u64::MAX` (preserves prefix len = 1 and restores current-tick entries).
+        sat.input_add("look_y", 3.0).unwrap();
+        sat.restore(&snap_max).unwrap();
+        assert_eq!(sat.tick(), u64::MAX);
+        assert_eq!(sat.history.input_prefix_len, 1);
+        assert_eq!(sat.history.cmd_prefix_len, 1);
+        assert_eq!(sat.input_log().len(), 2);
+        assert_eq!(sat.command_log().len(), 1); // `at_max` was consumed by `step()` queue clear before snap_max
+        assert_history_invariants(&sat);
+
+        // Rewind from `u64::MAX` back to `u64::MAX - 1`.
+        sat.restore(&snap_max_m1).unwrap();
+        assert_eq!(sat.tick(), u64::MAX - 1);
+        assert_eq!(sat.history.input_prefix_len, 0);
+        assert_eq!(sat.history.cmd_prefix_len, 0);
+        assert_eq!(sat.input_log().len(), 1);
+        assert_eq!(sat.command_log().len(), 1);
+        assert_history_invariants(&sat);
     }
 }

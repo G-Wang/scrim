@@ -545,6 +545,7 @@ impl CommandState {
         decoded: DecodedPendingCommands,
         tick: u64,
         same_timeline: bool,
+        cmd_prefix_len: usize,
         restored_limits: DecodeLimits,
     ) {
         self.queue = decoded.queue;
@@ -560,12 +561,12 @@ impl CommandState {
                 .max(restored_limits.max_zero_byte_items),
         };
         if same_timeline {
-            self.log.retain(|c| c.tick < tick);
+            self.log.truncate(cmd_prefix_len);
         } else {
             self.log.clear();
         }
         self.log.extend(decoded.log);
-        self.applied = self.script.iter().take_while(|c| c.tick < tick).count();
+        self.applied = self.script.partition_point(|c| c.tick < tick);
     }
 
     #[inline]
