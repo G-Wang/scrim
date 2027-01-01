@@ -1263,3 +1263,350 @@ fn pass1_p1_batch_texture_guard_and_p2_edge_cases() {
         }
     }
 }
+
+#[test]
+fn glyph_atlas_wrap_cache_overflow_preserves_spans_and_suid_v2_determinism() {
+    use scrim_ui::{DIRTY_ALL, MAX_TEXT_BYTES, MAX_WRAP_SPANS};
+
+    let atlas = build_proportional_atlas(7, 1.0);
+    let fill_exact = |cache: &mut TextWrapCache, target_spans: usize| {
+        assert!(target_spans > 0 && target_spans < MAX_WRAP_SPANS);
+        cache.clear();
+        let filler = "\n".repeat(target_spans - 1);
+        let (s, len, _) = cache
+            .wrap_lines_with_font(&filler, f32::INFINITY, 1.25, 1.0, false, &atlas)
+            .unwrap();
+        assert_eq!((s, len), (0, target_spans));
+    };
+
+    // 1. Direct wrap_lines_with_font arena-overflow parity (every forced overflow asserts `start == 0`
+    //    and `misses == before + 1`).
+    let mut fresh = TextWrapCache::with_capacity();
+    let mut warm = TextWrapCache::with_capacity();
+
+    // 1a. Non-empty `!max_width.is_finite()` overflow (64 free slots, 65 lines).
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let lines_65 = "W\n".repeat(64) + "W";
+    let (s_w, len_w, mw_w) = warm
+        .wrap_lines_with_font(&lines_65, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    let (s_f, len_f, mw_f) = fresh
+        .wrap_lines_with_font(&lines_65, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!(
+        s_w, 0,
+        "65-line GlyphAtlas wrap with 64 free slots must trigger reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(len_w, 65);
+    assert_eq!(len_w, len_f);
+    assert_eq!(mw_w.to_bits(), mw_f.to_bits());
+    assert_eq!(warm.spans(s_w, len_w), fresh.spans(s_f, len_f));
+
+    // 1b. Word-boundary flush (`line_chars > 0 && cand_ext > max_width`) crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 1);
+    let misses_before = warm.misses;
+    let (swb, lwb, mwb) = warm
+        .wrap_lines_with_font("WW WW WW", 34.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (fwb, flwb, fmwb) = fresh
+        .wrap_lines_with_font("WW WW WW", 34.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!(
+        swb, 0,
+        "GlyphAtlas word-boundary overflow must trigger reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(lwb, 3);
+    assert_eq!(lwb, flwb);
+    assert_eq!(mwb.to_bits(), fmwb.to_bits());
+    assert_eq!(warm.spans(swb, lwb), fresh.spans(fwb, flwb));
+
+    // 1c. Final paragraph flush (`line_chars > 0`) crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 1);
+    let misses_before = warm.misses;
+    let (sfin, lfin, mwfin) = warm
+        .wrap_lines_with_font("WW\nWW", 200.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (ffin, flfin, fmwfin) = fresh
+        .wrap_lines_with_font("WW\nWW", 200.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!(
+        sfin, 0,
+        "GlyphAtlas final-line flush overflow must trigger reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(lfin, 2);
+    assert_eq!(mwfin.to_bits(), fmwfin.to_bits());
+    assert_eq!(warm.spans(sfin, lfin), fresh.spans(ffin, flfin));
+
+    // 1d. Narrow character-split long word crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let long_word = "W".repeat(90);
+    let (sw, lw, mww) = warm
+        .wrap_lines_with_font(&long_word, 1.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (sf, lf, mwf) = fresh
+        .wrap_lines_with_font(&long_word, 1.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!(
+        sw, 0,
+        "GlyphAtlas char-split word overflow must trigger reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(lw, 90);
+    assert_eq!(lw, lf);
+    assert_eq!(mww.to_bits(), mwf.to_bits());
+    assert_eq!(warm.spans(sw, lw), fresh.spans(sf, lf));
+
+    // 1e. Whitespace-only paragraphs crossing `MAX_WRAP_SPANS`.
+    fill_exact(&mut warm, MAX_WRAP_SPANS - 64);
+    let misses_before = warm.misses;
+    let ws_lines = "   \n".repeat(90);
+    let (sws, lws, mws) = warm
+        .wrap_lines_with_font(&ws_lines, 20.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (fws, flws, fmws) = fresh
+        .wrap_lines_with_font(&ws_lines, 20.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!(
+        sws, 0,
+        "GlyphAtlas whitespace-only overflow must trigger reset"
+    );
+    assert_eq!(warm.misses, misses_before + 1);
+    assert_eq!(lws, 91);
+    assert_eq!(mws.to_bits(), fmws.to_bits());
+    assert_eq!(warm.spans(sws, lws), fresh.spans(fws, flws));
+
+    // 1f. Exact `MAX_WRAP_SPANS` (`32_768`) cached (both from empty and via retry) vs. oversized
+    //     direct calls (`> MAX_WRAP_SPANS` spans), which must continue measuring full `max_line_w`
+    //     (`stop_on_truncate == false`) across all 6 push sites and remain uncached.
+    let exact_cap = "\n".repeat(MAX_WRAP_SPANS - 1);
+    warm.clear();
+    let misses_before = warm.misses;
+    let (es0, elen0, _) = warm
+        .wrap_lines_with_font(&exact_cap, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((es0, elen0), (0, MAX_WRAP_SPANS));
+    assert_eq!(warm.misses, misses_before + 1);
+    let hits_before = warm.hits;
+    let (es_hit0, elen_hit0, _) = warm
+        .wrap_lines_with_font(&exact_cap, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((es_hit0, elen_hit0), (0, MAX_WRAP_SPANS));
+    assert_eq!(
+        warm.hits,
+        hits_before + 1,
+        "exact MAX_WRAP_SPANS GlyphAtlas entry from empty arena must be cached"
+    );
+
+    fill_exact(&mut warm, 1);
+    let misses_before = warm.misses;
+    let (es, elen, _) = warm
+        .wrap_lines_with_font(&exact_cap, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((es, elen), (0, MAX_WRAP_SPANS));
+    assert_eq!(warm.misses, misses_before + 1);
+    let hits_before = warm.hits;
+    let (es_hit, elen_hit, _) = warm
+        .wrap_lines_with_font(&exact_cap, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((es_hit, elen_hit), (0, MAX_WRAP_SPANS));
+    assert_eq!(
+        warm.hits,
+        hits_before + 1,
+        "exact MAX_WRAP_SPANS GlyphAtlas entry obtained via retry must be cached"
+    );
+
+    let mut empty = TextWrapCache::with_capacity();
+    let expected_wwww_w = empty
+        .wrap_lines_with_font("WWWW", f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap()
+        .2;
+    let expected_w_w = empty
+        .wrap_lines_with_font("W", f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap()
+        .2;
+    let expected_i_w = empty
+        .wrap_lines_with_font("i", f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap()
+        .2;
+    assert!(expected_wwww_w > expected_w_w && expected_w_w > expected_i_w);
+
+    // Non-finite: span 32_768 fails at `para.is_empty()`, span 32_769 ("i") fails at
+    // `!max_width.is_finite()`, and span 32_770 ("WWWW") must still establish `expected_wwww_w`.
+    let over_nonfinite = format!("{}\ni\nWWWW", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 5);
+    empty.clear();
+    let (ha, hla, hwa) = warm
+        .wrap_lines_with_font(&over_nonfinite, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    let (hb, hlb, hwb) = empty
+        .wrap_lines_with_font(&over_nonfinite, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((ha, hla), (0, MAX_WRAP_SPANS));
+    assert_eq!((hb, hlb), (0, MAX_WRAP_SPANS));
+    assert_eq!(hwa, expected_wwww_w);
+    assert_eq!(hwa.to_bits(), hwb.to_bits());
+    assert_eq!(warm.spans(ha, hla), empty.spans(hb, hlb));
+    let hits_before = warm.hits;
+    let (ha2, hla2, hwa2) = warm
+        .wrap_lines_with_font(&over_nonfinite, f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((ha2, hla2), (0, MAX_WRAP_SPANS));
+    assert_eq!(hwa2, expected_wwww_w);
+    assert_eq!(warm.hits, hits_before);
+
+    // Finite wrap=true: whitespace-only ("   ") and final-line ("i") flushes fail after arena
+    // saturation, yet "WWWW" must still establish `expected_wwww_w`.
+    let over_ws_final = format!("{}   \ni\nWWWW", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 7);
+    empty.clear();
+    let (ha, hla, hwa) = warm
+        .wrap_lines_with_font(&over_ws_final, 200.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (hb, hlb, hwb) = empty
+        .wrap_lines_with_font(&over_ws_final, 200.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha, hla), (0, MAX_WRAP_SPANS));
+    assert_eq!((hb, hlb), (0, MAX_WRAP_SPANS));
+    assert_eq!(hwa, expected_wwww_w);
+    assert_eq!(hwa.to_bits(), hwb.to_bits());
+    assert_eq!(warm.spans(ha, hla), empty.spans(hb, hlb));
+    let hits_before = warm.hits;
+    let (ha2, hla2, _) = warm
+        .wrap_lines_with_font(&over_ws_final, 200.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha2, hla2), (0, MAX_WRAP_SPANS));
+    assert_eq!(warm.hits, hits_before);
+
+    // Finite wrap=true word-boundary flush ("i i" at max_width=16.0 flushes "i" at word boundary,
+    // then "i", then "W" must still update `max_line_w == expected_w_w`).
+    let over_word_wrap = format!("{}i i\nW", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 9);
+    empty.clear();
+    let (ha, hla, hwa) = warm
+        .wrap_lines_with_font(&over_word_wrap, 16.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (hb, hlb, hwb) = empty
+        .wrap_lines_with_font(&over_word_wrap, 16.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha, hla), (0, MAX_WRAP_SPANS));
+    assert_eq!((hb, hlb), (0, MAX_WRAP_SPANS));
+    assert_eq!(hwa, expected_w_w);
+    assert_eq!(hwa.to_bits(), hwb.to_bits());
+    assert_eq!(warm.spans(ha, hla), empty.spans(hb, hlb));
+    let hits_before = warm.hits;
+    let (ha2, hla2, _) = warm
+        .wrap_lines_with_font(&over_word_wrap, 16.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha2, hla2), (0, MAX_WRAP_SPANS));
+    assert_eq!(warm.hits, hits_before);
+
+    // Finite wrap=true char-split flush ("iW" at max_width=8.0 splits narrow "i" before wide "W",
+    // so only `stop_on_truncate == false` continues past the char-split push to measure "W").
+    let over_char_split = format!("{}iW", "\n".repeat(MAX_WRAP_SPANS));
+    fill_exact(&mut warm, 11);
+    empty.clear();
+    let (ha, hla, hwa) = warm
+        .wrap_lines_with_font(&over_char_split, 8.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    let (hb, hlb, hwb) = empty
+        .wrap_lines_with_font(&over_char_split, 8.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha, hla), (0, MAX_WRAP_SPANS));
+    assert_eq!((hb, hlb), (0, MAX_WRAP_SPANS));
+    assert_eq!(hwa, expected_w_w);
+    assert_eq!(hwa.to_bits(), hwb.to_bits());
+    assert_eq!(warm.spans(ha, hla), empty.spans(hb, hlb));
+    let hits_before = warm.hits;
+    let (ha2, hla2, _) = warm
+        .wrap_lines_with_font(&over_char_split, 8.0, 1.25, 1.0, true, &atlas)
+        .unwrap();
+    assert_eq!((ha2, hla2), (0, MAX_WRAP_SPANS));
+    assert_eq!(warm.hits, hits_before);
+
+    let (ns, nlen, _) = warm
+        .wrap_lines_with_font("WW\nWW", f32::INFINITY, 1.25, 1.0, false, &atlas)
+        .unwrap();
+    assert_eq!((ns, nlen), (0, 2));
+
+    // 2. Full SUID v2 round-trip when total active label spans exceed MAX_WRAP_SPANS,
+    //    including a narrow `wrap: true` multi-byte UTF-8 (`É`) label.
+    let mut eng = UiEngine::new(320.0, 200.0, UiTheme::default()).unwrap();
+    eng.set_glyph_atlas(Some(atlas.clone()));
+    let mut l0 = UiNode::new(
+        NodeId(0),
+        None,
+        WidgetKind::Label {
+            text: "\n".repeat(MAX_TEXT_BYTES),
+            scale: 1,
+            wrap: false,
+        },
+    );
+    // Non-zero width ensures `paint_node` also visits `n0` and exercises arena overflow
+    // inside the paint pass (not only `measure_leaf`).
+    l0.width = SizeSpec::Fixed(8.0);
+    l0.visible = false;
+    let n0 = eng.add_node(None, l0).unwrap();
+    let n1 = eng
+        .add_node(
+            None,
+            UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Label {
+                    text: "i\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let n2 = eng
+        .add_node(
+            None,
+            UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Label {
+                    text: "W\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let mut l3 = UiNode::new(
+        NodeId(0),
+        None,
+        WidgetKind::Label {
+            text: "É".repeat(120),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    l3.width = SizeSpec::Fixed(8.0);
+    let n3 = eng.add_node(None, l3).unwrap();
+    eng.update().unwrap();
+    eng.tree.get_mut(n0).unwrap().visible = true;
+    eng.mark_dirty(DIRTY_ALL);
+    eng.update().unwrap();
+
+    // Verify exact non-truncated height of n0 (`MAX_TEXT_BYTES + 1` lines at `scale = 1`).
+    let expected_n0_h = (MAX_TEXT_BYTES as f32 + 1.0) * atlas.line_height_px()
+        + (MAX_TEXT_BYTES as f32) * eng.theme.typography.line_gap_px;
+    assert_eq!(eng.rect_of(n0).unwrap().h, expected_n0_h);
+
+    let encoded = encode_suid(&eng).unwrap();
+    let decoded = decode_suid_with_font(&encoded, Some(&atlas)).unwrap();
+    assert_eq!(decoded.display_list().batches, eng.display_list().batches);
+    assert_eq!(decoded.display_list().quads, eng.display_list().quads);
+    assert_eq!(decoded.display_list().quads.len(), MAX_TEXT_BYTES + 120);
+    assert_eq!(decoded.rect_of(n0), eng.rect_of(n0));
+    assert_eq!(decoded.rect_of(n1), eng.rect_of(n1));
+    assert_eq!(decoded.rect_of(n2), eng.rect_of(n2));
+    assert_eq!(decoded.rect_of(n3), eng.rect_of(n3));
+}

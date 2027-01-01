@@ -12,8 +12,8 @@ use crate::font5x7::{FontAtlas, GLYPH_H, GLYPH_W, bake_r8_atlas, glyph_index};
 use crate::raster::{UiImage, UiRasterStats, rasterize_rgba8_with_font};
 use crate::theme::UiTheme;
 use crate::tree::{
-    Align, Justify, Layout, MAX_UI_NODES, NodeId, SizeSpec, UiAssets, UiCanvasBuf, UiImageBuf,
-    UiNode, UiRect, UiTree, WidgetKind,
+    Align, Justify, Layout, MAX_TEXT_BYTES, MAX_UI_NODES, NodeId, SizeSpec, UiAssets, UiCanvasBuf,
+    UiImageBuf, UiNode, UiRect, UiTree, WidgetKind,
 };
 use crate::{canon_f32, ui_err};
 
@@ -29,7 +29,11 @@ pub const DIRTY_ALL: u8 = DIRTY_TREE | DIRTY_LAYOUT | DIRTY_PAINT;
 /// Maximum cached text-wrap entries in [`TextWrapCache`].
 pub const MAX_WRAP_CACHE_ENTRIES: usize = 1024;
 /// Maximum line spans `(byte_start, byte_end)` retained in [`TextWrapCache`].
-pub const MAX_WRAP_SPANS: usize = 16_384;
+///
+/// Sized strictly above `MAX_TEXT_BYTES + 1` (`16_385`) so any single valid `UiNode`
+/// text string fits untruncated inside a freshly reset span arena.
+pub const MAX_WRAP_SPANS: usize = 32_768;
+const _: () = assert!(MAX_WRAP_SPANS > MAX_TEXT_BYTES + 1);
 
 /// Cache key identifying a word-wrapped text measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,6 +88,15 @@ impl TextWrapCache {
     /// Computes or retrieves wrapped line byte spans `(start, end)` for `text` inside `max_width`
     /// using the built-in 5×7 monochrome ASCII face.
     /// Returns `(slice_start, slice_len, max_line_width_px)` with ZERO allocations on cache hit.
+    ///
+    /// Guarantees cache-occupancy independence (critical for `Sim::snapshot()` / `Sim::restore()`
+    /// determinism): if the remaining span arena cannot fit `text`, the arena resets and recomputes
+    /// from index `0`, and spans truncated even from an empty arena are never cached.
+    ///
+    /// Returned `(slice_start, slice_len)` indices into `self.spans()` remain valid only until a
+    /// subsequent `wrap_lines` / `wrap_lines_with_font` call (which may reset the shared arena).
+    /// Direct callers exceeding `MAX_WRAP_SPANS` lines receive `slice_len == MAX_WRAP_SPANS`
+    /// uncached while `max_line_width_px` still reflects the full text.
     pub fn wrap_lines(
         &mut self,
         text: &str,
@@ -122,28 +135,42 @@ impl TextWrapCache {
         }
 
         self.misses = self.misses.saturating_add(1);
-        if self.entries.len() >= MAX_WRAP_CACHE_ENTRIES
-            || self.line_spans.len() + 64 > MAX_WRAP_SPANS
-        {
+        if self.entries.len() >= MAX_WRAP_CACHE_ENTRIES || self.line_spans.len() >= MAX_WRAP_SPANS {
             // Deterministic full arena reset to guarantee bounded memory and compact spans.
             self.entries.clear();
             self.line_spans.clear();
         }
 
-        let start_idx = self.line_spans.len();
         let glyph_w = (GLYPH_W as f32) * (scale as f32);
         let adv = glyph_w + letter_gap_px;
-        let max_line_w =
-            compute_wrapped_spans(text, clamped_max, glyph_w, adv, &mut self.line_spans);
+        let mut start_idx = self.line_spans.len();
+        let (mut max_line_w, mut truncated) = compute_wrapped_spans(
+            text,
+            clamped_max,
+            glyph_w,
+            adv,
+            start_idx > 0,
+            &mut self.line_spans,
+        );
+        if truncated && start_idx > 0 {
+            self.entries.clear();
+            self.line_spans.clear();
+            start_idx = 0;
+            (max_line_w, truncated) =
+                compute_wrapped_spans(text, clamped_max, glyph_w, adv, false, &mut self.line_spans);
+        }
         let span_len = self.line_spans.len() - start_idx;
-        let entry = WrapEntry {
-            arena_start: start_idx as u32,
-            arena_len: span_len as u32,
-            max_line_w_bits: canon_f32(max_line_w).to_bits(),
-            last_use: self.clock,
-        };
-        self.entries.insert(key, entry);
-        (start_idx, span_len, canon_f32(max_line_w))
+        let max_line_w = canon_f32(max_line_w);
+        if !truncated {
+            let entry = WrapEntry {
+                arena_start: start_idx as u32,
+                arena_len: span_len as u32,
+                max_line_w_bits: max_line_w.to_bits(),
+                last_use: self.clock,
+            };
+            self.entries.insert(key, entry);
+        }
+        (start_idx, span_len, max_line_w)
     }
 
     /// Computes or retrieves wrapped line byte spans `(start, end)` for `text` inside `max_width`
@@ -155,6 +182,14 @@ impl TextWrapCache {
     /// newlines split lines. Cache keys include `(font.revision(), font.content_hash(), scale)`
     /// so swapping atlases on a warm cache immediately invalidates stale widths and line breaks.
     /// Returns `(slice_start, slice_len, max_line_width_px)` with ZERO allocations on cache hit.
+    ///
+    /// Guarantees cache-occupancy independence: if the remaining span arena cannot fit `text`, the
+    /// arena resets and recomputes from index `0`, and spans truncated even from an empty arena
+    /// are never cached. Returned `(slice_start, slice_len)` indices into `self.spans()` remain
+    /// valid only until a subsequent `wrap_lines` / `wrap_lines_with_font` call (which may reset
+    /// the shared arena). Direct callers exceeding `MAX_WRAP_SPANS` lines receive
+    /// `slice_len == MAX_WRAP_SPANS` uncached while `max_line_width_px` still reflects the full
+    /// text.
     pub fn wrap_lines_with_font(
         &mut self,
         text: &str,
@@ -207,36 +242,63 @@ impl TextWrapCache {
         }
 
         self.misses = self.misses.saturating_add(1);
-        if self.entries.len() >= MAX_WRAP_CACHE_ENTRIES
-            || self.line_spans.len() + 64 > MAX_WRAP_SPANS
-        {
+        if self.entries.len() >= MAX_WRAP_CACHE_ENTRIES || self.line_spans.len() >= MAX_WRAP_SPANS {
             self.entries.clear();
             self.line_spans.clear();
         }
 
-        let start_idx = self.line_spans.len();
-        let max_line_w = compute_wrapped_spans_with_font(
+        let mut start_idx = self.line_spans.len();
+        let (mut max_line_w, mut truncated) = compute_wrapped_spans_with_font(
             text,
             clamped_max,
             scale,
             letter_gap_px,
             font,
+            start_idx > 0,
             &mut self.line_spans,
         );
+        if truncated && start_idx > 0 {
+            self.entries.clear();
+            self.line_spans.clear();
+            start_idx = 0;
+            (max_line_w, truncated) = compute_wrapped_spans_with_font(
+                text,
+                clamped_max,
+                scale,
+                letter_gap_px,
+                font,
+                false,
+                &mut self.line_spans,
+            );
+        }
         let span_len = self.line_spans.len() - start_idx;
-        let entry = WrapEntry {
-            arena_start: start_idx as u32,
-            arena_len: span_len as u32,
-            max_line_w_bits: canon_f32(max_line_w).to_bits(),
-            last_use: self.clock,
-        };
-        self.entries.insert(key, entry);
-        Ok((start_idx, span_len, canon_f32(max_line_w)))
+        let max_line_w = canon_f32(max_line_w);
+        if !truncated {
+            let entry = WrapEntry {
+                arena_start: start_idx as u32,
+                arena_len: span_len as u32,
+                max_line_w_bits: max_line_w.to_bits(),
+                last_use: self.clock,
+            };
+            self.entries.insert(key, entry);
+        }
+        Ok((start_idx, span_len, max_line_w))
     }
 
     #[inline]
     pub fn spans(&self, start: usize, len: usize) -> &[(u32, u32)] {
         &self.line_spans[start..start + len]
+    }
+}
+
+#[inline]
+fn push_wrap_span(out: &mut Vec<(u32, u32)>, span: (u32, u32), truncated: &mut bool) -> bool {
+    if out.len() < MAX_WRAP_SPANS {
+        out.push(span);
+        true
+    } else {
+        *truncated = true;
+        false
     }
 }
 
@@ -254,9 +316,11 @@ fn compute_wrapped_spans(
     max_width: f32,
     glyph_w: f32,
     adv: f32,
+    stop_on_truncate: bool,
     out: &mut Vec<(u32, u32)>,
-) -> f32 {
+) -> (f32, bool) {
     let mut max_w = 0.0_f32;
+    let mut truncated = false;
     let bytes = text.as_bytes();
     let mut pos = 0usize;
 
@@ -271,14 +335,18 @@ fn compute_wrapped_spans(
         let para = &text[para_start..para_end];
 
         if para.is_empty() {
-            if out.len() < MAX_WRAP_SPANS {
-                out.push((para_start as u32, para_end as u32));
+            if !push_wrap_span(out, (para_start as u32, para_end as u32), &mut truncated)
+                && stop_on_truncate
+            {
+                return (max_w, true);
             }
         } else if !max_width.is_finite() {
             let w = measure_str_width(para, glyph_w, adv);
             max_w = dmath::max(max_w, w);
-            if out.len() < MAX_WRAP_SPANS {
-                out.push((para_start as u32, para_end as u32));
+            if !push_wrap_span(out, (para_start as u32, para_end as u32), &mut truncated)
+                && stop_on_truncate
+            {
+                return (max_w, true);
             }
         } else {
             let para_span_start = out.len();
@@ -326,8 +394,10 @@ fn compute_wrapped_spans(
                     // Flush current line and retry word on next line.
                     let lw = glyph_w + ((line_chars - 1) as f32) * adv;
                     max_w = dmath::max(max_w, lw);
-                    if out.len() < MAX_WRAP_SPANS {
-                        out.push((line_start as u32, line_end as u32));
+                    if !push_wrap_span(out, (line_start as u32, line_end as u32), &mut truncated)
+                        && stop_on_truncate
+                    {
+                        return (max_w, true);
                     }
                     line_chars = 0;
                     cur = word_start;
@@ -343,8 +413,13 @@ fn compute_wrapped_spans(
                         if seg_chars > 0 && next_w > max_width {
                             let lw = glyph_w + ((seg_chars - 1) as f32) * adv;
                             max_w = dmath::max(max_w, lw);
-                            if out.len() < MAX_WRAP_SPANS {
-                                out.push((seg_start as u32, (word_start + rel) as u32));
+                            if !push_wrap_span(
+                                out,
+                                (seg_start as u32, (word_start + rel) as u32),
+                                &mut truncated,
+                            ) && stop_on_truncate
+                            {
+                                return (max_w, true);
                             }
                             seg_start = word_start + rel;
                             seg_chars = 1;
@@ -366,13 +441,17 @@ fn compute_wrapped_spans(
             if line_chars > 0 {
                 let lw = glyph_w + ((line_chars - 1) as f32) * adv;
                 max_w = dmath::max(max_w, lw);
-                if out.len() < MAX_WRAP_SPANS {
-                    out.push((line_start as u32, line_end as u32));
+                if !push_wrap_span(out, (line_start as u32, line_end as u32), &mut truncated)
+                    && stop_on_truncate
+                {
+                    return (max_w, true);
                 }
             } else if out.len() == para_span_start {
                 // Whitespace-only non-empty line still occupies one line height.
-                if out.len() < MAX_WRAP_SPANS {
-                    out.push((para_start as u32, para_start as u32));
+                if !push_wrap_span(out, (para_start as u32, para_start as u32), &mut truncated)
+                    && stop_on_truncate
+                {
+                    return (max_w, true);
                 }
             }
         }
@@ -383,7 +462,7 @@ fn compute_wrapped_spans(
         pos = nl + 1;
     }
 
-    max_w
+    (max_w, truncated)
 }
 
 fn compute_wrapped_spans_with_font(
@@ -392,9 +471,11 @@ fn compute_wrapped_spans_with_font(
     scale: f32,
     letter_gap_px: f32,
     font: &GlyphAtlas,
+    stop_on_truncate: bool,
     out: &mut Vec<(u32, u32)>,
-) -> f32 {
+) -> (f32, bool) {
     let mut max_w = 0.0_f32;
+    let mut truncated = false;
     let bytes = text.as_bytes();
     let mut pos = 0usize;
 
@@ -408,14 +489,18 @@ fn compute_wrapped_spans_with_font(
         let para = &text[para_start..para_end];
 
         if para.is_empty() {
-            if out.len() < MAX_WRAP_SPANS {
-                out.push((para_start as u32, para_end as u32));
+            if !push_wrap_span(out, (para_start as u32, para_end as u32), &mut truncated)
+                && stop_on_truncate
+            {
+                return (max_w, true);
             }
         } else if !max_width.is_finite() {
             let w = font.measure_str_width(para, scale, letter_gap_px);
             max_w = dmath::max(max_w, w);
-            if out.len() < MAX_WRAP_SPANS {
-                out.push((para_start as u32, para_end as u32));
+            if !push_wrap_span(out, (para_start as u32, para_end as u32), &mut truncated)
+                && stop_on_truncate
+            {
+                return (max_w, true);
             }
         } else {
             let para_span_start = out.len();
@@ -468,8 +553,10 @@ fn compute_wrapped_spans_with_font(
 
                 if line_chars > 0 && cand_ext > max_width {
                     max_w = dmath::max(max_w, line_ext);
-                    if out.len() < MAX_WRAP_SPANS {
-                        out.push((line_start as u32, line_end as u32));
+                    if !push_wrap_span(out, (line_start as u32, line_end as u32), &mut truncated)
+                        && stop_on_truncate
+                    {
+                        return (max_w, true);
                     }
                     line_chars = 0;
                     line_pen = 0.0;
@@ -493,8 +580,13 @@ fn compute_wrapped_spans_with_font(
                         );
                         if seg_chars > 0 && next_ext > max_width {
                             max_w = dmath::max(max_w, seg_ext);
-                            if out.len() < MAX_WRAP_SPANS {
-                                out.push((seg_start as u32, (word_start + rel) as u32));
+                            if !push_wrap_span(
+                                out,
+                                (seg_start as u32, (word_start + rel) as u32),
+                                &mut truncated,
+                            ) && stop_on_truncate
+                            {
+                                return (max_w, true);
                             }
                             seg_start = word_start + rel;
                             seg_chars = 1;
@@ -523,11 +615,16 @@ fn compute_wrapped_spans_with_font(
 
             if line_chars > 0 {
                 max_w = dmath::max(max_w, line_ext);
-                if out.len() < MAX_WRAP_SPANS {
-                    out.push((line_start as u32, line_end as u32));
+                if !push_wrap_span(out, (line_start as u32, line_end as u32), &mut truncated)
+                    && stop_on_truncate
+                {
+                    return (max_w, true);
                 }
-            } else if out.len() == para_span_start && out.len() < MAX_WRAP_SPANS {
-                out.push((para_start as u32, para_start as u32));
+            } else if out.len() == para_span_start
+                && !push_wrap_span(out, (para_start as u32, para_start as u32), &mut truncated)
+                && stop_on_truncate
+            {
+                return (max_w, true);
             }
         }
 
@@ -537,7 +634,7 @@ fn compute_wrapped_spans_with_font(
         pos = nl + 1;
     }
 
-    max_w
+    (max_w, truncated)
 }
 
 /// Transient pipeline counters excluded from `SUID` snapshots and `Sim::hash()`.
