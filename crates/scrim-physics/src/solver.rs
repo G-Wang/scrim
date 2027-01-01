@@ -1312,6 +1312,21 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
 
         // 2e. Baumgarte positional depenetration, constraint projection, ground status, and contact recording.
         if prepared_constraints.is_empty() {
+            if let Some(dx) = solve_contact_pos_napgs_f64(
+                &contacts,
+                None,
+                &bodies,
+                cfg.baumgarte,
+                cfg.slop,
+                cfg.solver_iterations,
+            ) {
+                for (b, d) in bodies.iter_mut().zip(dx) {
+                    if b.kind == BodyKind::Dynamic && d != [0.0; 3] {
+                        b.pos = f64_to_v3(add3(v3_to_f64(b.pos), d));
+                    }
+                }
+            }
+
             for c in &contacts {
                 let ent_a = bodies[c.idx_a].entity;
                 let ent_b = c.idx_b.map(|ib| bodies[ib].entity);
@@ -1319,17 +1334,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                 if !c.sensor {
                     let inv_ma = bodies[c.idx_a].inv_mass;
                     let inv_mb = c.idx_b.map_or(0.0, |ib| bodies[ib].inv_mass);
-                    let inv_sum = inv_ma + inv_mb;
-                    if inv_sum > 0.0 {
-                        let corr_mag =
-                            dmath::max(c.depth - cfg.slop, 0.0) * cfg.baumgarte / inv_sum;
-                        if corr_mag > 0.0 {
-                            let corr = c.normal * corr_mag;
-                            bodies[c.idx_a].pos += corr * inv_ma;
-                            if let Some(ib) = c.idx_b {
-                                bodies[ib].pos -= corr * inv_mb;
-                            }
-                        }
+                    if inv_ma + inv_mb > 0.0 {
                         if inv_ma > 0.0 && c.normal.y >= cfg.min_ground_ny {
                             bodies[c.idx_a].grounded = true;
                         }
@@ -1358,6 +1363,53 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             // contact penetration accounts for both displacements.
             let pos_post_2a: Vec<[f64; 3]> = bodies.iter().map(|b| v3_to_f64(b.pos)).collect();
             let mut pos_f64 = pos_post_2a.clone();
+
+            // Partition contacts by dynamic island connectivity so dynamic islands coupled to
+            // any enabled `DistanceConstraint` keep the interleaved rigid+contact GS pass while
+            // unconstrained dynamic stacks/islands receive full NAPGS projection.
+            let mut uf_parent: Vec<usize> = (0..bodies.len()).collect();
+            let mut uf_rank = vec![0u8; bodies.len()];
+            for c in &contacts {
+                if c.sensor {
+                    continue;
+                }
+                if let Some(ib) = c.idx_b
+                    && bodies[c.idx_a].kind == BodyKind::Dynamic
+                    && bodies[ib].kind == BodyKind::Dynamic
+                {
+                    uf_union(&mut uf_parent, &mut uf_rank, c.idx_a, ib);
+                }
+            }
+            let mut constrained_root = vec![false; bodies.len()];
+            for c in &prepared_constraints {
+                if bodies[c.owner_idx].kind == BodyKind::Dynamic {
+                    let r = uf_find(&mut uf_parent, c.owner_idx);
+                    constrained_root[r] = true;
+                }
+                if let Some(ib) = c.target_idx
+                    && bodies[ib].kind == BodyKind::Dynamic
+                {
+                    let r = uf_find(&mut uf_parent, ib);
+                    constrained_root[r] = true;
+                }
+            }
+            let mut unconstrained_contact = vec![false; contacts.len()];
+            let mut any_unconstrained_contact = false;
+            for (ci, c) in contacts.iter().enumerate() {
+                if c.sensor {
+                    continue;
+                }
+                let a_constrained = bodies[c.idx_a].kind == BodyKind::Dynamic
+                    && constrained_root[uf_find(&mut uf_parent, c.idx_a)];
+                let b_constrained = c.idx_b.is_some_and(|ib| {
+                    bodies[ib].kind == BodyKind::Dynamic
+                        && constrained_root[uf_find(&mut uf_parent, ib)]
+                });
+                if !a_constrained && !b_constrained {
+                    unconstrained_contact[ci] = true;
+                    any_unconstrained_contact = true;
+                }
+            }
 
             // Step 1: Apply compliant (`compliance > 0.0`) post-2d implicit-Euler position +
             // rotation sync so `x_next = x_free + h * inv_m * J_compliant = x_k + h * v_next`.
@@ -1414,7 +1466,8 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                 }
             }
 
-            // Step 2: Live deterministic Gauss-Seidel rigid projection + contact depenetration.
+            // Step 2: Live deterministic Gauss-Seidel rigid projection + contact depenetration
+            // for constrained islands.
             const POS_GS_ITERS: usize = 4;
             let slop_f64 = f64::from(cfg.slop);
             let baumgarte_f64 = f64::from(cfg.baumgarte);
@@ -1459,8 +1512,8 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                         pos_f64[ib] = add3(pos_f64[ib], dp_b);
                     }
                 }
-                for c in &contacts {
-                    if c.sensor {
+                for (ci, c) in contacts.iter().enumerate() {
+                    if c.sensor || unconstrained_contact[ci] {
                         continue;
                     }
                     let inv_ma = f64::from(bodies[c.idx_a].inv_mass);
@@ -1494,8 +1547,26 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
                     }
                 }
             }
-            for (b, p) in bodies.iter_mut().zip(pos_f64) {
-                if b.kind == BodyKind::Dynamic {
+
+            if any_unconstrained_contact
+                && let Some(dx) = solve_contact_pos_napgs_f64(
+                    &contacts,
+                    Some(&unconstrained_contact),
+                    &bodies,
+                    cfg.baumgarte,
+                    cfg.slop,
+                    cfg.solver_iterations,
+                )
+            {
+                for (i, d) in dx.into_iter().enumerate() {
+                    if bodies[i].kind == BodyKind::Dynamic && d != [0.0; 3] {
+                        pos_f64[i] = add3(pos_f64[i], d);
+                    }
+                }
+            }
+
+            for ((b, p), orig) in bodies.iter_mut().zip(pos_f64).zip(pos_post_2a) {
+                if b.kind == BodyKind::Dynamic && p != orig {
                     b.pos = f64_to_v3(p);
                 }
             }
@@ -1906,6 +1977,378 @@ fn solve_contact_pgs_f64(
             }
         }
     }
+}
+
+#[inline]
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+#[inline]
+fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return;
+    }
+    if rank[ra] < rank[rb] {
+        parent[ra] = rb;
+    } else if rank[ra] > rank[rb] {
+        parent[rb] = ra;
+    } else {
+        parent[rb] = ra;
+        rank[ra] = rank[ra].saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PosRow {
+    idx_a: usize,
+    idx_b: Option<usize>,
+    inv_ma: f64,
+    inv_mb: f64,
+    n: [f64; 3],
+    rhs: f64,
+    diag: f64,
+    inv_diag: f64,
+}
+
+#[inline]
+fn sweep_pos_row(row: &PosRow, lam_c: &mut f64, dx: &mut [[f64; 3]]) -> f64 {
+    let dxa = dx[row.idx_a];
+    let dxb = row.idx_b.map_or([0.0; 3], |ib| dx[ib]);
+    let sep = dot3(sub3(dxa, dxb), row.n);
+    let old = *lam_c;
+    let cand = old + (row.rhs - sep) * row.inv_diag;
+    let new_lam = dmath::max_f64(cand, 0.0);
+    let dl = new_lam - old;
+    if dl != 0.0 {
+        *lam_c = new_lam;
+        let n = row.n;
+        if row.inv_ma > 0.0 {
+            let s = dl * row.inv_ma;
+            dx[row.idx_a][0] += s * n[0];
+            dx[row.idx_a][1] += s * n[1];
+            dx[row.idx_a][2] += s * n[2];
+        }
+        if let Some(ib) = row.idx_b
+            && row.inv_mb > 0.0
+        {
+            let s = dl * row.inv_mb;
+            dx[ib][0] -= s * n[0];
+            dx[ib][1] -= s * n[1];
+            dx[ib][2] -= s * n[2];
+        }
+        dl.abs() * row.diag
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn zero_island_dx(rows: &[PosRow], dx: &mut [[f64; 3]]) {
+    for row in rows {
+        if row.inv_ma > 0.0 {
+            dx[row.idx_a] = [0.0; 3];
+        }
+        if let Some(ib) = row.idx_b
+            && row.inv_mb > 0.0
+        {
+            dx[ib] = [0.0; 3];
+        }
+    }
+}
+
+#[inline]
+fn add_pos_dx(rows: &[PosRow], lam: &[f64], dx: &mut [[f64; 3]]) {
+    for (row, &lc) in rows.iter().zip(lam) {
+        if lc != 0.0 {
+            let n = row.n;
+            if row.inv_ma > 0.0 {
+                let s = lc * row.inv_ma;
+                dx[row.idx_a][0] += s * n[0];
+                dx[row.idx_a][1] += s * n[1];
+                dx[row.idx_a][2] += s * n[2];
+            }
+            if let Some(ib) = row.idx_b
+                && row.inv_mb > 0.0
+            {
+                let s = lc * row.inv_mb;
+                dx[ib][0] -= s * n[0];
+                dx[ib][1] -= s * n[1];
+                dx[ib][2] -= s * n[2];
+            }
+        }
+    }
+}
+
+/// Stateless `f64` per-island symmetric Nesterov-accelerated projected Gauss-Seidel
+/// (NAPGS) positional depenetration solver for linear contact LCPs:
+///
+/// Solves independently per dynamic contact island for `λ >= 0` satisfying
+/// `(J M⁻¹ Jᵀ λ)_c >= rhs_c` and complementarity `λ_c * ((J M⁻¹ Jᵀ λ)_c - rhs_c) = 0`,
+/// where `rhs_c = baumgarte * (depth_c - slop)` for `depth_c > slop` and
+/// `rhs_c = depth_c - slop <= 0` for `depth_c <= slop`. Sub-slop contacts stay inactive
+/// on their own while automatically engaging if coupled neighbors push into them.
+///
+/// Active rows are partitioned into dynamic-body connected components via `uf_find` so
+/// each island runs its own iteration budget, convergence check, O'Donoghue-Candès
+/// adaptive momentum restart (in diagonal-scaled displacement units `diag_c * λ_c`),
+/// and non-converged symmetric endpoint average `0.5 * (λ_fwd + λ_bwd)`:
+/// - Inactive islands (`rhs <= 0` for all rows) take zero iterations.
+/// - Single-contact islands solve directly in one exact step (`λ = rhs / diag`).
+/// - Unrelated islands (such as a distant infeasible static vise or heavy impact) never
+///   perturb another island's restart schedule, convergence, or final `Transform` bits.
+fn solve_contact_pos_napgs_f64(
+    contacts: &[SolverContact],
+    include_mask: Option<&[bool]>,
+    bodies: &[BodyState],
+    baumgarte: f32,
+    slop: f32,
+    solver_iterations: u32,
+) -> Option<Vec<[f64; 3]>> {
+    if baumgarte <= 0.0 || contacts.is_empty() {
+        return None;
+    }
+
+    let slop_f64 = f64::from(slop);
+    let baumgarte_f64 = f64::from(baumgarte);
+
+    let mut rows = Vec::with_capacity(contacts.len());
+    let mut any_positive_rhs = false;
+
+    for (ci, c) in contacts.iter().enumerate() {
+        if c.sensor {
+            continue;
+        }
+        if let Some(mask) = include_mask
+            && !mask[ci]
+        {
+            continue;
+        }
+        let inv_ma = if bodies[c.idx_a].kind == BodyKind::Dynamic {
+            f64::from(bodies[c.idx_a].inv_mass)
+        } else {
+            0.0
+        };
+        let inv_mb = c.idx_b.map_or(0.0, |ib| {
+            if bodies[ib].kind == BodyKind::Dynamic {
+                f64::from(bodies[ib].inv_mass)
+            } else {
+                0.0
+            }
+        });
+        let n = v3_to_f64(c.normal);
+        let n_sq = dot3(n, n);
+        if !n_sq.is_finite() || !(0.25..=4.0).contains(&n_sq) {
+            continue;
+        }
+        let diag = (inv_ma + inv_mb) * n_sq;
+        if diag <= 1.0e-18 || !diag.is_finite() {
+            continue;
+        }
+        let depth_minus_slop = f64::from(c.depth) - slop_f64;
+        if !depth_minus_slop.is_finite() {
+            continue;
+        }
+        let rhs = if depth_minus_slop > 0.0 {
+            depth_minus_slop * baumgarte_f64
+        } else {
+            depth_minus_slop
+        };
+        if !rhs.is_finite() {
+            continue;
+        }
+        if rhs > 0.0 {
+            any_positive_rhs = true;
+        }
+        rows.push(PosRow {
+            idx_a: c.idx_a,
+            idx_b: c.idx_b,
+            inv_ma,
+            inv_mb,
+            n,
+            rhs,
+            diag,
+            inv_diag: 1.0 / diag,
+        });
+    }
+
+    if !any_positive_rhs {
+        return None;
+    }
+
+    let n_bodies = bodies.len();
+
+    // Partition rows into dynamic-body connected components in canonical order.
+    let mut uf_parent: Vec<usize> = (0..n_bodies).collect();
+    let mut uf_rank = vec![0u8; n_bodies];
+    for row in &rows {
+        if let Some(ib) = row.idx_b
+            && row.inv_ma > 0.0
+            && row.inv_mb > 0.0
+        {
+            uf_union(&mut uf_parent, &mut uf_rank, row.idx_a, ib);
+        }
+    }
+    let mut root_to_island = vec![usize::MAX; n_bodies];
+    let mut islands: Vec<Vec<usize>> = Vec::new();
+    let mut island_has_pos: Vec<bool> = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        let dyn_idx = if row.inv_ma > 0.0 {
+            row.idx_a
+        } else {
+            row.idx_b.expect("row with diag > 0 has a dynamic body")
+        };
+        let root = uf_find(&mut uf_parent, dyn_idx);
+        let isl = if root_to_island[root] == usize::MAX {
+            let id = islands.len();
+            root_to_island[root] = id;
+            islands.push(Vec::new());
+            island_has_pos.push(false);
+            id
+        } else {
+            root_to_island[root]
+        };
+        islands[isl].push(ri);
+        if row.rhs > 0.0 {
+            island_has_pos[isl] = true;
+        }
+    }
+
+    const CONV_TOL: f64 = 1.0e-7;
+    let max_iters = (solver_iterations as usize).saturating_mul(4).clamp(1, 64);
+
+    // Dynamic bodies across distinct islands are disjoint, so one shared `dx` vector holds
+    // all islands' displacements while per-island zero/rebuild stays O(island_rows).
+    let mut dx = vec![[0.0_f64; 3]; n_bodies];
+    let mut island_rows: Vec<PosRow> = Vec::new();
+    let mut lam: Vec<f64> = Vec::new();
+    let mut y: Vec<f64> = Vec::new();
+    let mut y_start: Vec<f64> = Vec::new();
+    let mut lam_fwd_last: Vec<f64> = Vec::new();
+
+    for (isl_idx, row_indices) in islands.iter().enumerate() {
+        if !island_has_pos[isl_idx] {
+            continue;
+        }
+        let m = row_indices.len();
+        if m == 1 {
+            let row = rows[row_indices[0]];
+            let lc = dmath::max_f64(row.rhs * row.inv_diag, 0.0);
+            if lc != 0.0 {
+                let n = row.n;
+                if row.inv_ma > 0.0 {
+                    let s = lc * row.inv_ma;
+                    dx[row.idx_a][0] += s * n[0];
+                    dx[row.idx_a][1] += s * n[1];
+                    dx[row.idx_a][2] += s * n[2];
+                }
+                if let Some(ib) = row.idx_b
+                    && row.inv_mb > 0.0
+                {
+                    let s = lc * row.inv_mb;
+                    dx[ib][0] -= s * n[0];
+                    dx[ib][1] -= s * n[1];
+                    dx[ib][2] -= s * n[2];
+                }
+            }
+            continue;
+        }
+
+        island_rows.clear();
+        island_rows.reserve(m);
+        for &ri in row_indices {
+            island_rows.push(rows[ri]);
+        }
+
+        lam.clear();
+        lam.resize(m, 0.0);
+        y.clear();
+        y.resize(m, 0.0);
+        y_start.clear();
+        y_start.resize(m, 0.0);
+        lam_fwd_last.clear();
+
+        let mut t = 1.0_f64;
+        let mut converged = false;
+
+        for it in 0..max_iters {
+            y_start.copy_from_slice(&y);
+
+            for (c, row) in island_rows.iter().enumerate() {
+                sweep_pos_row(row, &mut y[c], &mut dx);
+            }
+            if it + 1 == max_iters {
+                lam_fwd_last.extend_from_slice(&y);
+            }
+
+            let mut max_back = 0.0_f64;
+            for (c, row) in island_rows.iter().enumerate().rev() {
+                let change = sweep_pos_row(row, &mut y[c], &mut dx);
+                max_back = dmath::max_f64(max_back, change);
+            }
+
+            let mut max_step = 0.0_f64;
+            let mut restart_dot = 0.0_f64;
+            for c in 0..m {
+                let diff = y[c] - lam[c];
+                let d = island_rows[c].diag;
+                let step_disp = diff.abs() * d;
+                max_step = dmath::max_f64(max_step, step_disp);
+                let grad_disp = (y_start[c] - y[c]) * d;
+                restart_dot += grad_disp * (diff * d);
+            }
+
+            if max_back <= CONV_TOL && (it == 0 || max_step <= CONV_TOL) {
+                lam.copy_from_slice(&y);
+                converged = true;
+                break;
+            }
+
+            if it + 1 == max_iters {
+                lam.copy_from_slice(&y);
+                break;
+            }
+
+            let (t_next, beta) = if restart_dot > 0.0 {
+                (1.0_f64, 0.0_f64)
+            } else {
+                let tn = 0.5 * (1.0 + (1.0 + 4.0 * t * t).sqrt());
+                (tn, (t - 1.0) / tn)
+            };
+
+            if beta > 0.0 {
+                for c in 0..m {
+                    let lam_new_c = y[c];
+                    let yc = lam_new_c + beta * (lam_new_c - lam[c]);
+                    lam[c] = lam_new_c;
+                    y[c] = dmath::max_f64(yc, 0.0);
+                }
+                zero_island_dx(&island_rows, &mut dx);
+                add_pos_dx(&island_rows, &y, &mut dx);
+            } else {
+                lam.copy_from_slice(&y);
+            }
+            t = t_next;
+        }
+
+        // Recompute exact canonical-order displacement for this island from final `lam`
+        // (averaging forward and backward endpoints when `max_iters` expired without converging).
+        if !converged && lam_fwd_last.len() == m {
+            for c in 0..m {
+                lam[c] = 0.5 * (lam_fwd_last[c] + lam[c]);
+            }
+        }
+        zero_island_dx(&island_rows, &mut dx);
+        add_pos_dx(&island_rows, &lam, &mut dx);
+    }
+
+    Some(dx)
 }
 
 /// Evaluates true post-step residual solid penetration on final rigid-body poses alongside
@@ -3339,5 +3782,218 @@ mod broadphase_tests {
             trace.last_tick_samples().copied().collect::<Vec<_>>(),
             vec![tick2_sample]
         );
+    }
+
+    #[test]
+    fn issue_338_pos_napgs_unit_invariants() {
+        let make_body = |id: u32, kind: BodyKind, inv_mass: f32| BodyState {
+            entity: Entity::new(id, 0),
+            has_rigid_body: true,
+            has_angular: false,
+            is_character_proxy: false,
+            kind,
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            rot_f64: [0.0, 0.0, 0.0, 1.0],
+            vel: Vec3::ZERO,
+            force: Vec3::ZERO,
+            impulse: Vec3::ZERO,
+            inv_mass,
+            restitution: 0.0,
+            friction: 0.5,
+            linear_damping: 0.05,
+            gravity_scale: 1.0,
+            grounded: false,
+            collider: None,
+            inertia_frame_f64: [0.0, 0.0, 0.0, 1.0],
+            inertia_principal: [1.0; 3],
+            inv_inertia_principal: [0.0; 3],
+            inv_inertia_world: ZERO_MAT3,
+            omega: [0.0; 3],
+            raw_angular_velocity: Vec3::ZERO,
+            torque: [0.0; 3],
+            raw_torque: Vec3::ZERO,
+            angular_impulse: [0.0; 3],
+            raw_angular_impulse: Vec3::ZERO,
+            angular_damping: 0.0,
+            max_angular_speed: 0.0,
+        };
+        let make_contact =
+            |idx_a: usize, idx_b: Option<usize>, normal: Vec3, depth: f32, sensor: bool| {
+                SolverContact {
+                    idx_a,
+                    idx_b,
+                    normal,
+                    point: Vec3::ZERO,
+                    depth,
+                    incoming_rel_vel: Vec3::ZERO,
+                    incoming_vn: 0.0,
+                    bounce_bias: 0.0,
+                    friction: 0.5,
+                    acc_normal_impulse: 0.0,
+                    acc_tangent_impulse: Vec3::ZERO,
+                    acc_normal_f64: 0.0,
+                    acc_tangent_f64: [0.0; 3],
+                    sensor,
+                }
+            };
+
+        // 1. Degenerate/non-unit/non-finite normals, non-finite depths, sensors, static/zero-inv_mass,
+        //    and all-false include_mask must be skipped cleanly and return None.
+        let bodies_guard = vec![
+            make_body(0, BodyKind::Dynamic, 1.0),
+            make_body(1, BodyKind::Static, 0.0),
+            make_body(2, BodyKind::Dynamic, 0.0),
+        ];
+        let bad_contacts = vec![
+            make_contact(0, None, Vec3::ZERO, 0.1, false),
+            make_contact(0, None, Vec3::new(1.0e-6, 0.0, 0.0), 0.1, false),
+            make_contact(0, None, Vec3::new(10.0, 0.0, 0.0), 0.1, false),
+            make_contact(0, None, Vec3::new(f32::NAN, 1.0, 0.0), 0.1, false),
+            make_contact(0, None, Vec3::Y, f32::INFINITY, false),
+            make_contact(0, None, Vec3::Y, f32::NAN, false),
+            make_contact(0, None, Vec3::Y, 0.1, true),
+            make_contact(1, None, Vec3::Y, 0.1, false),
+            make_contact(2, None, Vec3::Y, 0.1, false),
+        ];
+        assert!(
+            solve_contact_pos_napgs_f64(&bad_contacts, None, &bodies_guard, 0.25, 0.002, 6)
+                .is_none()
+        );
+        let one_valid = vec![make_contact(0, None, Vec3::Y, 0.1, false)];
+        assert!(
+            solve_contact_pos_napgs_f64(&one_valid, Some(&[false]), &bodies_guard, 0.25, 0.002, 6)
+                .is_none()
+        );
+        assert!(
+            solve_contact_pos_napgs_f64(&one_valid, None, &bodies_guard, 0.0, 0.002, 6).is_none()
+        );
+
+        // 2. Finite `f32::MAX` depth stays finite in f64 (no `inf - inf` NaN).
+        let huge = vec![make_contact(0, None, Vec3::Y, f32::MAX, false)];
+        let dx_huge = solve_contact_pos_napgs_f64(&huge, None, &bodies_guard, 0.25, 0.002, 6)
+            .expect("finite f32::MAX depth must solve cleanly");
+        assert!(dx_huge[0][1].is_finite() && dx_huge[0][1] > 0.0);
+
+        // 3. Mixed include_mask + inactive sub-slop island alongside active 1-row island.
+        let bodies_mixed = vec![
+            make_body(0, BodyKind::Dynamic, 1.0),
+            make_body(1, BodyKind::Dynamic, 1.0),
+            make_body(2, BodyKind::Dynamic, 1.0),
+        ];
+        let mixed_contacts = vec![
+            make_contact(0, None, Vec3::Y, 0.102, false), // active 1-row island -> +0.025
+            make_contact(1, None, Vec3::Y, 0.001, false), // sub-slop inactive island -> 0.0
+            make_contact(2, None, Vec3::Y, 0.500, false), // masked out -> 0.0
+        ];
+        let dx_mixed = solve_contact_pos_napgs_f64(
+            &mixed_contacts,
+            Some(&[true, true, false]),
+            &bodies_mixed,
+            0.25,
+            0.002,
+            6,
+        )
+        .expect("active island present");
+        let expected_mixed = (f64::from(0.102_f32) - f64::from(0.002_f32)) * 0.25;
+        assert!((dx_mixed[0][1] - expected_mixed).abs() < 1.0e-15);
+        assert_eq!(dx_mixed[1], [0.0; 3]);
+        assert_eq!(dx_mixed[2], [0.0; 3]);
+
+        // 4. Exact per-island bit-identity: a 6-body vertical stack yields bit-identical `f64`
+        //    displacements when solved alone vs. alongside a huge infeasible static vise.
+        let mut bodies_iso = Vec::new();
+        for i in 0..6u32 {
+            bodies_iso.push(make_body(i, BodyKind::Dynamic, 1.0));
+        }
+        let mut stack_contacts = vec![make_contact(0, None, Vec3::Y, 0.012, false)];
+        for i in 0..5 {
+            stack_contacts.push(make_contact(i, Some(i + 1), Vec3::NEG_Y, 0.022, false));
+        }
+        let dx_iso =
+            solve_contact_pos_napgs_f64(&stack_contacts, None, &bodies_iso, 0.25, 0.002, 6)
+                .expect("stack solves");
+
+        let mut bodies_with_vise = bodies_iso.clone();
+        bodies_with_vise.push(make_body(6, BodyKind::Dynamic, 1.0));
+        let mut combined_contacts = stack_contacts.clone();
+        combined_contacts.push(make_contact(6, None, Vec3::X, 50.0, false));
+        combined_contacts.push(make_contact(6, None, Vec3::NEG_X, 50.0, false));
+        let dx_comb = solve_contact_pos_napgs_f64(
+            &combined_contacts,
+            None,
+            &bodies_with_vise,
+            0.25,
+            0.002,
+            6,
+        )
+        .expect("combined solves");
+
+        for i in 0..6 {
+            for k in 0..3 {
+                assert_eq!(
+                    dx_comb[i][k].to_bits(),
+                    dx_iso[i][k].to_bits(),
+                    "infeasible vise perturbed stack body {i} axis {k}"
+                );
+            }
+        }
+        assert_eq!(dx_comb[6], [0.0; 3], "symmetric vise must stay centered");
+
+        // 5. Static A + Dynamic B (`inv_ma == 0.0, inv_mb > 0.0`) exercises the `dyn_idx = idx_b`
+        //    branch directly with exact negative normal direction (`-n`).
+        let static_a_bodies = vec![
+            make_body(0, BodyKind::Static, 0.0),
+            make_body(1, BodyKind::Dynamic, 0.5),
+        ];
+        let static_a_contacts = vec![make_contact(0, Some(1), Vec3::Y, 0.102, false)];
+        let dx_sa =
+            solve_contact_pos_napgs_f64(&static_a_contacts, None, &static_a_bodies, 0.25, 0.002, 6)
+                .expect("Static A + Dynamic B solves");
+        assert_eq!(dx_sa[0], [0.0; 3]);
+        assert!((dx_sa[1][1] + expected_mixed).abs() < 1.0e-15);
+
+        // 6. Multi-row (`m = 2`) `f32::MAX` depth island stays finite through the full NAPGS loop.
+        let huge_pair_bodies = vec![
+            make_body(0, BodyKind::Dynamic, 1.0),
+            make_body(1, BodyKind::Dynamic, 1.0),
+        ];
+        let huge_pair_contacts = vec![
+            make_contact(0, None, Vec3::Y, f32::MAX, false),
+            make_contact(0, Some(1), Vec3::NEG_Y, f32::MAX, false),
+        ];
+        let dx_huge_pair = solve_contact_pos_napgs_f64(
+            &huge_pair_contacts,
+            None,
+            &huge_pair_bodies,
+            0.25,
+            0.002,
+            6,
+        )
+        .expect("multi-row f32::MAX solves cleanly");
+        assert!(dx_huge_pair[0].iter().all(|v| v.is_finite()));
+        assert!(dx_huge_pair[1].iter().all(|v| v.is_finite()));
+        assert!(dx_huge_pair[1][1] > dx_huge_pair[0][1] && dx_huge_pair[0][1] > 0.0);
+
+        // 7. Direct unit check of asymmetric non-converged `0.5 * (lam_fwd_last + lam)` averaging
+        //    and defensive `solver_iterations = 0` / `1` iteration-cap clamps.
+        let vise_body = vec![make_body(0, BodyKind::Dynamic, 1.0)];
+        let asym_vise = vec![
+            make_contact(0, None, Vec3::X, 0.052, false), // rhs = 0.05 * 0.25 = 0.0125
+            make_contact(0, None, Vec3::NEG_X, 0.152, false), // rhs = 0.15 * 0.25 = 0.0375
+        ];
+        for &iters in &[0u32, 1u32, 6u32] {
+            let dx_av =
+                solve_contact_pos_napgs_f64(&asym_vise, None, &vise_body, 0.25, 0.002, iters)
+                    .expect("asymmetric vise solves");
+            let expected_dx = 0.5
+                * ((f64::from(0.052_f32) - f64::from(0.002_f32)) * 0.25
+                    - (f64::from(0.152_f32) - f64::from(0.002_f32)) * 0.25);
+            assert!(
+                (dx_av[0][0] - expected_dx).abs() < 1.0e-12,
+                "asymmetric vise at iters={iters}: got {}, expected {expected_dx}",
+                dx_av[0][0]
+            );
+        }
     }
 }
