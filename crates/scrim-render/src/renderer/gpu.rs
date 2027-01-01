@@ -97,8 +97,8 @@ pub(super) struct GpuMesh {
 pub(super) struct SurfacePipelineResolver<'a> {
     pub(super) cache: &'a surface_shader::SurfaceShaderCache,
     pub(super) ephemeral: &'a BTreeMap<surface_shader::SurfacePipelineKey, wgpu::RenderPipeline>,
-    pub(super) target: surface_shader::SurfaceTargetFormat,
-    pub(super) blend: surface_shader::SurfaceBlendMode,
+    pub(super) target: surface_shader::SurfaceShaderTarget,
+    pub(super) blend: surface_shader::SurfaceShaderBlend,
     pub(super) reflection_cw: bool,
     pub(super) sample_count: u32,
 }

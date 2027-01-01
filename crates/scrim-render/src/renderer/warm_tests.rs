@@ -164,6 +164,7 @@ fn issue_236_hdr_and_planar_lazy_vs_prewarmed_exact_counters_and_pixel_parity() 
     // Pre-warming must NOT submit a frame, advance frame_seq, or touch last-frame observers.
     assert!(r_warm.last_render_stats().is_none());
     assert!(r_warm.last_shadow_diagnostics().is_empty());
+    assert!(r_warm.last_surface_shader_misses().is_none());
     assert!(r_warm.last_frame_timing().is_none());
 
     // Second identical warm call is an exact no-op.
@@ -172,6 +173,7 @@ fn issue_236_hdr_and_planar_lazy_vs_prewarmed_exact_counters_and_pixel_parity() 
     assert_eq!(w2.counts, BuiltInPassSetupCounts::default());
     assert_eq!(w2.cpu_ms, BuiltInPassSetupTimings::default());
     assert!(r_warm.last_render_stats().is_none());
+    assert!(r_warm.last_surface_shader_misses().is_none());
     assert!(r_warm.last_frame_timing().is_none());
 
     // First live draw hits 0 built-in pass setup, 0 custom misses, frame_seq == 1, and bit-exact pixels!

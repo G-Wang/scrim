@@ -749,7 +749,7 @@ fn pick_validation_errors_and_recovery() {
 
 /// Hard Rule 3 observer isolation test: calling `pick_visible_instance*` with novel custom meshes,
 /// textures, skins, and `SurfaceShader`s must NOT mutate `Renderer::last_render_stats`,
-/// `last_shadow_diagnostics`, `last_frame_timing`, `surface_shader_cache_stats`,
+/// `last_shadow_diagnostics`, `last_surface_shader_misses`, `last_frame_timing`, `surface_shader_cache_stats`,
 /// `cached_texture_count/bytes`, `cached_custom_mesh_count/bytes`, `cached_primitive_count`,
 /// `passes` counters, or subsequent `render()` pixels (bit-for-bit).
 #[test]
@@ -784,6 +784,7 @@ fn pick_preserves_rule3_observer_isolation_bit_for_bit() {
     );
     let stats_before = renderer.last_render_stats().cloned();
     let shadow_diag_before = renderer.last_shadow_diagnostics().to_vec();
+    let ss_misses_before = renderer.last_surface_shader_misses().cloned();
     let timing_before = renderer.last_frame_timing().cloned();
     let ss_stats_before = renderer.surface_shader_cache_stats();
     let tex_count_before = renderer.cached_texture_count();
@@ -893,6 +894,10 @@ fn pick_preserves_rule3_observer_isolation_bit_for_bit() {
     assert_eq!(
         renderer.last_shadow_diagnostics(),
         shadow_diag_before.as_slice()
+    );
+    assert_eq!(
+        renderer.last_surface_shader_misses().cloned(),
+        ss_misses_before
     );
     assert_eq!(renderer.last_frame_timing().cloned(), timing_before);
     assert_eq!(renderer.surface_shader_cache_stats(), ss_stats_before);

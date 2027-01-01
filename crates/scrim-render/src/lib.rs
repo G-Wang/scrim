@@ -163,9 +163,11 @@
 //! with `Renderer::warm_surface_shaders` (or `warm_surface_shaders_prepared`) to
 //! pre-compile custom `SurfaceShader` variants. Inspect live per-frame setup and
 //! compile activity via `FrameRenderStats::{pass_setup, surface_shader_module_misses,
-//! surface_shader_pipeline_misses}` and `CpuTimingBreakdown::{pass_setup_ms,
-//! surface_shader_compile_ms, pass_setup_breakdown}`. Frames with empty
-//! `surface_shaders` preserve `Frame::ir_hash` bit-for-bit.
+//! surface_shader_pipeline_misses}`, `Renderer::last_surface_shader_misses()` (exact missed
+//! `(shader_key, shader_hash, target, blend, skinned, reflection_cw, sample_count,
+//! module_compiled)` variants bounded to `MAX_SURFACE_SHADER_MISS_DIAGNOSTICS`), and
+//! `CpuTimingBreakdown::{pass_setup_ms, surface_shader_compile_ms, pass_setup_breakdown}`.
+//! Frames with empty `surface_shaders` preserve `Frame::ir_hash` bit-for-bit.
 
 #![forbid(unsafe_code)]
 
@@ -252,8 +254,10 @@ pub use renderer::{
     GpuPassTiming, GpuTimingReport, GpuTimingStatus, MAX_CACHED_CUSTOM_MESHES,
     MAX_CACHED_PRIMITIVES, MAX_CACHED_TEXTURES, MAX_CUSTOM_MESH_CACHE_BYTES,
     MAX_CUSTOM_MESH_FRAME_BYTES, MAX_DIMENSION, MAX_IN_FLIGHT_FRAMES,
-    MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES, MAX_TEXTURE_CACHE_BYTES,
-    MIN_SHADOW_SIZE, PassWarmStats, PixelHit, RenderConfig, Renderer, SunShadowSplitDiagnostics,
+    MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES,
+    MAX_SURFACE_SHADER_MISS_DIAGNOSTICS, MAX_TEXTURE_CACHE_BYTES, MIN_SHADOW_SIZE, PassWarmStats,
+    PixelHit, RenderConfig, Renderer, SunShadowSplitDiagnostics, SurfaceShaderBlend,
+    SurfaceShaderMissReport, SurfaceShaderPipelineMiss, SurfaceShaderTarget,
     SurfaceShaderWarmStats, ViewRenderStats, ViewShadowDiagnostics,
 };
 pub use sss_lut::{

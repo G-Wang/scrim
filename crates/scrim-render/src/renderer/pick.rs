@@ -9,7 +9,7 @@
 //! first validated pick with opaque/cutout geometry (`Renderer::pick` starts `None`), zero
 //! normal-frame overhead, zero `Frame::ir_hash()` impact, and zero mutation of `Renderer`'s
 //! main render caches, uniform/instance buffers, bind groups, `last_render_stats`,
-//! `last_shadow_diagnostics`, or `last_frame_timing`.
+//! `last_shadow_diagnostics`, `last_surface_shader_misses`, or `last_frame_timing`.
 
 use super::pipelines::{create_frame_bind_group, create_shadow_bind_group};
 use super::{
@@ -817,8 +817,8 @@ impl Renderer {
     ///   staging; zero `PickState` allocation when unused or on
     ///   empty/all-translucent/rejected-argument frames) and is strictly read-only with respect
     ///   to simulation state, [`Frame::ir_hash`], and all main `Renderer` caches,
-    ///   [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`], and
-    ///   [`Self::last_frame_timing`].
+    ///   [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`],
+    ///   [`Self::last_surface_shader_misses`], and [`Self::last_frame_timing`].
     pub fn pick_visible_instance(
         &mut self,
         frame: &Frame,
