@@ -685,6 +685,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::kit_surface_authoring_hash".to_string(),
         case_m8_kit_surface_authoring_hash(),
     );
+    cases.insert(
+        "m8::anim_socket_swing_ik_hash".to_string(),
+        case_m8_anim_socket_swing_ik_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -12598,6 +12602,305 @@ fn case_m8_kit_surface_authoring_hash() -> u64 {
     h.finish()
 }
 
+/// 62nd cross-architecture determinism golden: exercises `solve_two_bone_socket_swing_ik` across
+/// the exact #322 repro (0.35 rad cone with/without ±0.05 rad twist and already-feasible 3.21 rad
+/// bit-exact parity), collinear & non-collinear simultaneous swing+twist bounds, outer-reach
+/// bisection, inner-reach bending, sideways-offset & wide-cone azimuth/interior scans, unreachable
+/// rigid vs. `max_stretch > 1.0`, cancelling-offset stretch, non-`-Y` `axis_local`, partial
+/// `pos_weight`, and non-uniform bone scale.
+fn case_m8_anim_socket_swing_ik_hash() -> u64 {
+    use core::f32::consts::FRAC_PI_2;
+    use scrim_anim::{
+        Bone, EndSwingLimit, LocalPose, ModelPose, Skeleton, SocketIkTarget, SocketSwingIkResult,
+        Trs, WristTwistLimit, solve_two_bone_socket_ik, solve_two_bone_socket_swing_ik,
+    };
+    use scrim_math::glam::Vec3;
+    use scrim_math::spatial::{
+        normalize4, quat_from_rotation_x as rx, quat_from_rotation_y as ry,
+        quat_from_rotation_z as rz, quat_mul,
+    };
+
+    let bits = |t: &Trs| {
+        let (p, q, s) = (
+            t.translation.to_array(),
+            t.rotation.to_array(),
+            t.scale.to_array(),
+        );
+        [p[0], p[1], p[2], q[0], q[1], q[2], q[3], s[0], s[1], s[2]].map(f32::to_bits)
+    };
+    let h_trs = |h: &mut Fnv1a64, t: &Trs| bits(t).into_iter().for_each(|b| h.write_u32(b));
+    let h_res = |h: &mut Fnv1a64, r: &SocketSwingIkResult, l: &LocalPose, m: &ModelPose| {
+        for v in [
+            r.socket.position_error,
+            r.socket.angle_error_rad,
+            r.socket.stretch_error,
+            r.swing_angle_rad,
+        ] {
+            assert!(v.is_finite() && v.to_bits() != (-0.0_f32).to_bits());
+            h.write_f32(v);
+        }
+        h_trs(h, &r.socket.reachable_socket);
+        h.write_u8(u8::from(r.socket.reach_limited));
+        h.write_u8(u8::from(r.socket.twist_limited));
+        h.write_u8(u8::from(r.swing_limited));
+        l.bones.iter().for_each(|b| h_trs(h, b));
+        m.bones.iter().for_each(|b| h_trs(h, b));
+    };
+
+    let arm = Skeleton::new(
+        "arm",
+        vec![
+            Bone::new("a", None, Trs::IDENTITY),
+            Bone::new("b", Some(0), Trs::from_translation(-Vec3::Y * 0.30)),
+            Bone::new("c", Some(1), Trs::from_translation(-Vec3::Y * 0.25)),
+        ],
+    )
+    .expect("arm");
+    let point = Vec3::new(0.0, 0.125, -0.175);
+    let pole = Vec3::new(0.0, -0.30, -0.20);
+    let twist = WristTwistLimit {
+        axis_local: -Vec3::Y,
+        max_angle_rad: 0.05,
+        preferred_angle_rad: 0.0,
+    };
+    let sw35 = EndSwingLimit {
+        axis_local: -Vec3::Y,
+        max_angle_rad: 0.35,
+    };
+    let mut h = Fnv1a64::new();
+
+    // 1. Exact #322 repro (with & without twist) + already-feasible 3.21 rad bit-exact parity.
+    for (angle, with_twist) in [(FRAC_PI_2, false), (FRAC_PI_2, true), (3.21_f32, true)] {
+        let mut l = arm.bind_local_pose();
+        let mut m = ModelPose::default();
+        arm.eval_model_pose(&l, &mut m);
+        let t = SocketIkTarget {
+            socket_local: Trs::from_translation(-Vec3::Y * 0.10),
+            target_model: Trs::from_tr(point, rx(angle)),
+            pole_model: pole,
+            pos_weight: 1.0,
+            rot_weight: 1.0,
+            max_stretch: 1.0,
+            twist_limit: with_twist.then_some(twist),
+        };
+        let r = solve_two_bone_socket_swing_ik(&arm, &mut l, &mut m, 2, &t, sw35).expect("repro");
+        assert!(r.socket.position_error < 1e-6);
+        assert!(r.swing_angle_rad <= 0.35);
+        if (angle - 3.21).abs() < 1e-3 {
+            assert!(!r.swing_limited);
+            let mut l_ref = arm.bind_local_pose();
+            let mut m_ref = ModelPose::default();
+            arm.eval_model_pose(&l_ref, &mut m_ref);
+            let r_ref = solve_two_bone_socket_ik(&arm, &mut l_ref, &mut m_ref, 2, &t).expect("ref");
+            assert_eq!(r.socket, r_ref);
+            for (x, y) in l.bones.iter().zip(&l_ref.bones) {
+                assert_eq!(bits(x), bits(y));
+            }
+            for (x, y) in m.bones.iter().zip(&m_ref.bones) {
+                assert_eq!(bits(x), bits(y));
+            }
+        } else {
+            assert!(r.swing_limited && !r.socket.reach_limited && !r.socket.twist_limited);
+        }
+        h_res(&mut h, &r, &l, &m);
+    }
+
+    // 2. Simultaneous swing + binding twist, outer bisection, inner reach, sideways azimuth,
+    //    unreachable rigid vs stretch, partial weight, non-uniform scale, wide cone,
+    //    cancelling-offset stretch, and non-`-Y` `axis_local`.
+    let cases = [
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(point, normalize4(quat_mul(rx(FRAC_PI_2), ry(1.4)))),
+            1.0_f32,
+            1.0_f32,
+            Some(WristTwistLimit {
+                axis_local: -Vec3::Y,
+                max_angle_rad: 0.20,
+                preferred_angle_rad: 0.05,
+            }),
+            sw35,
+            Vec3::ONE,
+            false,
+            true,
+        ),
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.648, 0.0), rx(FRAC_PI_2)),
+            1.0,
+            1.0,
+            None,
+            EndSwingLimit {
+                axis_local: -Vec3::Y,
+                max_angle_rad: 0.50,
+            },
+            Vec3::ONE,
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.045, 0.0), rx(FRAC_PI_2)),
+            1.0,
+            1.0,
+            None,
+            EndSwingLimit {
+                axis_local: -Vec3::Y,
+                max_angle_rad: 0.50,
+            },
+            Vec3::ONE,
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(Vec3::X * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.595, 0.0), rz(-FRAC_PI_2)),
+            1.0,
+            1.0,
+            Some(twist),
+            EndSwingLimit {
+                axis_local: -Vec3::Y,
+                max_angle_rad: 0.45,
+            },
+            Vec3::ONE,
+            false,
+            true,
+        ),
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.75, 0.0), rx(FRAC_PI_2)),
+            1.0,
+            1.0,
+            None,
+            sw35,
+            Vec3::ONE,
+            true,
+            false,
+        ),
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.75, 0.0), rx(FRAC_PI_2)),
+            1.0,
+            1.3,
+            None,
+            sw35,
+            Vec3::ONE,
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(-Vec3::Y * 0.10),
+            Trs::from_tr(point, rx(FRAC_PI_2)),
+            0.5,
+            1.0,
+            Some(twist),
+            sw35,
+            Vec3::new(1.0, 1.2, 0.8),
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(Vec3::X * 0.10),
+            Trs::from_tr(Vec3::new(0.0, -0.645, 0.0), rz(-3.0)),
+            1.0,
+            1.0,
+            None,
+            EndSwingLimit {
+                axis_local: -Vec3::Y,
+                max_angle_rad: 2.5,
+            },
+            Vec3::ONE,
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(Vec3::Y * 0.25),
+            Trs::from_tr(Vec3::new(0.0, -0.50, 0.0), rx(FRAC_PI_2)),
+            1.0,
+            1.5,
+            None,
+            sw35,
+            Vec3::ONE,
+            false,
+            false,
+        ),
+        (
+            Trs::from_translation(Vec3::X * 0.10),
+            Trs::from_tr(point, normalize4(quat_mul(rx(FRAC_PI_2), ry(0.9)))),
+            1.0,
+            1.0,
+            Some(WristTwistLimit {
+                axis_local: Vec3::X,
+                max_angle_rad: 0.20,
+                preferred_angle_rad: 0.0,
+            }),
+            EndSwingLimit {
+                axis_local: Vec3::X,
+                max_angle_rad: 0.35,
+            },
+            Vec3::ONE,
+            false,
+            true,
+        ),
+    ];
+    for (
+        idx,
+        (
+            socket_local,
+            target_model,
+            pos_weight,
+            max_stretch,
+            twist_limit,
+            sw,
+            scale_mid,
+            expect_reach_limited,
+            expect_twist_limited,
+        ),
+    ) in cases.into_iter().enumerate()
+    {
+        let mut l = arm.bind_local_pose();
+        l.bones[1].scale = scale_mid;
+        let mut m = ModelPose::default();
+        arm.eval_model_pose(&l, &mut m);
+        let init_a = m.bones[1].translation.distance(m.bones[0].translation);
+        let init_b = m.bones[2].translation.distance(m.bones[1].translation);
+        let t = SocketIkTarget {
+            socket_local,
+            target_model,
+            pole_model: pole,
+            pos_weight,
+            rot_weight: 1.0,
+            max_stretch,
+            twist_limit,
+        };
+        let r = solve_two_bone_socket_swing_ik(&arm, &mut l, &mut m, 2, &t, sw).expect("case");
+        assert!(
+            r.swing_limited && r.swing_angle_rad <= sw.max_angle_rad,
+            "case {idx}: {r:?}"
+        );
+        assert_eq!(
+            r.socket.reach_limited, expect_reach_limited,
+            "case {idx}: {r:?}"
+        );
+        assert_eq!(
+            r.socket.twist_limited, expect_twist_limited,
+            "case {idx}: {r:?}"
+        );
+        if pos_weight >= 1.0 && !expect_reach_limited {
+            assert!(r.socket.position_error < 1e-5, "case {idx}: {r:?}");
+        }
+        let upper_ratio = m.bones[1].translation.distance(m.bones[0].translation) / init_a;
+        let lower_ratio = m.bones[2].translation.distance(m.bones[1].translation) / init_b;
+        assert!(
+            upper_ratio <= max_stretch + 1e-5 && lower_ratio <= max_stretch + 1e-5,
+            "case {idx}: stretch cap exceeded upper={upper_ratio}, lower={lower_ratio}"
+        );
+        h_res(&mut h, &r, &l, &m);
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -13042,7 +13345,11 @@ mod tests {
             report.cases.get("m8::kit_surface_authoring_hash"),
             Some(&0x2b44_dfd3_0ac5_6e17)
         );
-        assert_eq!(report.aggregate_hash, 0x951f_bd26_699c_dfb8);
+        assert_eq!(
+            report.cases.get("m8::anim_socket_swing_ik_hash"),
+            Some(&0xe3a2_b474_6cc8_d075)
+        );
+        assert_eq!(report.aggregate_hash, 0x0b84_10d0_7da8_55db);
     }
 
     #[test]

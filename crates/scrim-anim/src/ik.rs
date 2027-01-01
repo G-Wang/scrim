@@ -19,8 +19,9 @@ use crate::types::{AnimSpringBone, MAX_ANIM_COORD, canon_vec3, vec3_in_range};
 
 mod socket;
 pub use socket::{
-    SocketIkResult, SocketIkTarget, TwoSocketIkResult, WristTwistLimit,
-    solve_two_bone_paired_socket_ik, solve_two_bone_socket_ik, solve_two_bone_socket_pivot_ik,
+    EndSwingLimit, SocketIkResult, SocketIkTarget, SocketSwingIkResult, TwoSocketIkResult,
+    WristTwistLimit, solve_two_bone_paired_socket_ik, solve_two_bone_socket_ik,
+    solve_two_bone_socket_pivot_ik, solve_two_bone_socket_swing_ik,
 };
 
 /// Exact post-solve metrics returned by [`solve_two_bone_ik`].

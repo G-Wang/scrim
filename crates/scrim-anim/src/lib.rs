@@ -16,9 +16,10 @@
 //!   exact loop-aware root-motion extraction, and timed event markers — all stored in Scrim's
 //!   snapshot-persisted opaque `"anim::library"` store ([`AnimLibrary`]).
 //! - **Clean-room procedural pose modifiers ([`ik`]):** Exact law-of-cosines 2-bone IK
-//!   ([`AnimTwoBoneIk`]), fixed-orientation, paired rigid-grip, and reach-pivoting socket fitting
-//!   ([`solve_two_bone_socket_ik`], [`solve_two_bone_paired_socket_ik`],
-//!   [`solve_two_bone_socket_pivot_ik`]),
+//!   ([`AnimTwoBoneIk`]), fixed-orientation, paired rigid-grip, reach-pivoting, and
+//!   end-swing-bounded socket fitting ([`solve_two_bone_socket_ik`],
+//!   [`solve_two_bone_paired_socket_ik`], [`solve_two_bone_socket_pivot_ik`],
+//!   [`solve_two_bone_socket_swing_ik`]),
 //!   yaw/pitch-clamped look-at ([`AnimLookAt`]), and fixed-substep
 //!   cone-clamped spring bones ([`AnimSpringBone`]).
 //! - **Offline angular QA ([`angle_qa`], [`metrics`]):** [`MotionAnalyzer::analyze_joint_angles`]
@@ -67,9 +68,10 @@ pub use clip::{
     fold_sample_time,
 };
 pub use ik::{
-    IkSolveResult, SocketIkResult, SocketIkTarget, TwoSocketIkResult, WristTwistLimit,
-    solve_look_at, solve_two_bone_ik, solve_two_bone_paired_socket_ik, solve_two_bone_socket_ik,
-    solve_two_bone_socket_pivot_ik, step_spring_bone,
+    EndSwingLimit, IkSolveResult, SocketIkResult, SocketIkTarget, SocketSwingIkResult,
+    TwoSocketIkResult, WristTwistLimit, solve_look_at, solve_two_bone_ik,
+    solve_two_bone_paired_socket_ik, solve_two_bone_socket_ik, solve_two_bone_socket_pivot_ik,
+    solve_two_bone_socket_swing_ik, step_spring_bone,
 };
 pub use metrics::{
     AngularMotionReport, AngularPeakEvent, AnimPoseStore, AnnotatedMotionSummary,
