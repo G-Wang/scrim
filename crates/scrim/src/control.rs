@@ -100,12 +100,12 @@ pub const CONTROL_METHODS: &[(&str, &str, &str)] = &[
     (
         "snapshot",
         "{ slot: \"...\" } | { path: \"...\" } | { hex: true }",
-        "Capture a canonical binary snapshot into a bounded memory slot, confined relative file path, or inline hex (<= 1 MiB)",
+        "Capture a canonical binary snapshot into a bounded memory slot, confined non-hidden relative file path (refusing to overwrite existing non-snapshot files), or inline hex (<= 1 MiB)",
     ),
     (
         "restore",
         "{ slot: \"...\" } | { path: \"...\" } | { hex: \"...\" }",
-        "Atomically restore the live Sim from a named slot, confined relative snapshot file, or inline hex payload",
+        "Atomically restore the live Sim from a named slot, confined non-hidden relative snapshot file, or inline hex payload",
     ),
     (
         "hash",
@@ -237,8 +237,10 @@ pub struct ControlMeta {
     pub parallel: bool,
     pub schema_json: Value,
     /// Optional base directory confining relative `snapshot.path` / `restore.path`
-    /// file operations (no absolute paths, no `..`, no symlinks). When `None`, file-path
-    /// snapshots/restores are disabled and clients must use `slot` or `hex`.
+    /// file operations (no absolute paths, no `..`, no backslashes, no symlinks, no
+    /// hidden/dotfile segments; `snapshot.path` also refuses to overwrite existing
+    /// non-snapshot files). When `None`, file-path snapshots/restores are disabled and
+    /// clients must use `slot` or `hex`.
     pub snapshot_root: Option<PathBuf>,
 }
 
@@ -642,7 +644,15 @@ impl ControlState {
                 resolve_confined_snapshot_path(self.meta.snapshot_root.as_deref(), raw, true)?;
             validate_output_file_arg(&resolved, "snapshot.path")
                 .map_err(|e| control_err(e.message))?;
+            verify_existing_snapshot_target(&resolved, raw)?;
             let bytes = self.sim.try_snapshot()?;
+            // Re-verify confined parent directories and leaf target immediately before atomic
+            // rename so neither a parent-dir symlink swap nor a leaf non-snapshot swap during
+            // `try_snapshot()` can escape `snapshot_root` or clobber a non-snapshot file.
+            // (Under zero-external-dep safe `std`, a residual kernel-level race remains between
+            // these checks and `rename` because directory-fd `renameat` is unavailable.)
+            verify_confined_parents(self.meta.snapshot_root.as_deref(), raw, &resolved)?;
+            verify_existing_snapshot_target(&resolved, raw)?;
             replace_file(&resolved, &bytes)?;
             return Ok(json!({
                 "path": raw,
@@ -813,30 +823,59 @@ fn hex_nibble(b: u8) -> Result<u8, Error> {
     }
 }
 
-/// Resolves a relative snapshot/restore path strictly inside `root`, rejecting absolute
-/// paths, `..` traversal, trailing directory slashes, and any symlink component (parent or leaf).
-fn resolve_confined_snapshot_path(
-    root: Option<&Path>,
-    raw: &str,
-    create_parents: bool,
-) -> Result<PathBuf, Error> {
-    let label = if create_parents {
-        "snapshot.path"
-    } else {
-        "restore.path"
-    };
-    let Some(root) = root else {
+fn is_windows_reserved_segment(seg: &str) -> bool {
+    // Windows `RtlIsDosDeviceName_U` strips trailing ASCII spaces before the first `.`
+    // (e.g. `CON .snap` and `NUL  .snap` still resolve to DOS devices).
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00b9}"
+            | "COM\u{00b2}"
+            | "COM\u{00b3}"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00b9}"
+            | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    )
+}
+
+fn validate_confined_path_components<'a>(
+    raw: &'a str,
+    label: &str,
+) -> Result<Vec<&'a std::ffi::OsStr>, Error> {
+    if raw.contains('\\') {
         return Err(control_err(format!(
-            "`{label}` is disabled in this control session (use `slot` or `hex`, or configure `ControlMeta::snapshot_root`)"
+            "`{label}` `{raw}` must use forward slashes `/` instead of backslashes `\\`"
         )));
-    };
+    }
     if raw.is_empty()
         || raw == "."
         || raw.contains('\0')
         || raw.ends_with('/')
-        || raw.ends_with('\\')
         || raw.ends_with("/.")
-        || raw.ends_with("\\.")
         || raw.trim() != raw
     {
         return Err(control_err(format!(
@@ -848,9 +887,25 @@ fn resolve_confined_snapshot_path(
         match comp {
             Component::CurDir => {}
             Component::Normal(seg) => {
-                if seg.to_str().is_none() {
+                let Some(seg_str) = seg.to_str() else {
                     return Err(control_err(format!(
                         "`{label}` `{raw}` contains invalid UTF-8 path segment"
+                    )));
+                };
+                if seg_str.starts_with('.') {
+                    return Err(control_err(format!(
+                        "`{label}` `{raw}` forbids hidden/dotfile path segment `{seg_str}`"
+                    )));
+                }
+                if seg_str.ends_with(' ')
+                    || seg_str.ends_with('.')
+                    || seg_str.chars().any(|c| {
+                        c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                    })
+                    || is_windows_reserved_segment(seg_str)
+                {
+                    return Err(control_err(format!(
+                        "`{label}` `{raw}` contains non-portable path segment `{seg_str}`"
                     )));
                 }
                 normals.push(seg);
@@ -867,6 +922,29 @@ fn resolve_confined_snapshot_path(
             "`{label}` `{raw}` must name a file under the session snapshot directory"
         )));
     }
+    Ok(normals)
+}
+
+/// Resolves a portable relative snapshot/restore path strictly inside `root`, rejecting
+/// absolute paths, `..` traversal, backslashes, hidden/dotfile segments (e.g. `.git`, `.env`),
+/// non-portable Windows characters (`: < > " | ? *`), trailing space/dot segments, Windows
+/// reserved device names, trailing directory slashes, and any symlink component (parent or leaf).
+fn resolve_confined_snapshot_path(
+    root: Option<&Path>,
+    raw: &str,
+    create_parents: bool,
+) -> Result<PathBuf, Error> {
+    let label = if create_parents {
+        "snapshot.path"
+    } else {
+        "restore.path"
+    };
+    let Some(root) = root else {
+        return Err(control_err(format!(
+            "`{label}` is disabled in this control session (use `slot` or `hex`, or configure `ControlMeta::snapshot_root`)"
+        )));
+    };
+    let normals = validate_confined_path_components(raw, label)?;
 
     let base = fs::canonicalize(root).map_err(|e| {
         io_err(format!(
@@ -971,6 +1049,177 @@ fn resolve_confined_snapshot_path(
     Ok(cur)
 }
 
+/// Non-creating pre-rename re-check verifying that `root` still canonicalizes to the
+/// same base and every parent directory segment of `raw` remains an existing non-symlink
+/// directory yielding `expected_resolved`. Prevents a parent directory swapped to a
+/// symlink or removed during `try_snapshot()` serialization from escaping `snapshot_root`.
+fn verify_confined_parents(
+    root: Option<&Path>,
+    raw: &str,
+    expected_resolved: &Path,
+) -> Result<(), Error> {
+    let Some(root) = root else {
+        return Err(control_err(
+            "`snapshot.path` is disabled in this control session",
+        ));
+    };
+    let normals = validate_confined_path_components(raw, "snapshot.path")?;
+    let base = fs::canonicalize(root).map_err(|e| {
+        io_err(format!(
+            "failed to resolve session snapshot root `{}`: {e}",
+            root.display()
+        ))
+    })?;
+    if !base.is_dir() {
+        return Err(control_err(format!(
+            "session snapshot root `{}` is not a directory",
+            base.display()
+        )));
+    }
+    let mut cur = base;
+    for seg in &normals[..normals.len() - 1] {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(control_err(format!(
+                    "`snapshot.path` `{raw}` parent `{}` vanished concurrently before write",
+                    cur.display()
+                )));
+            }
+            Err(e) => {
+                return Err(io_err(format!(
+                    "failed to stat snapshot parent `{}`: {e}",
+                    cur.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(control_err(format!(
+                "`snapshot.path` `{raw}` traverses symlinked directory `{}` (symlinks are forbidden)",
+                cur.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(control_err(format!(
+                "`snapshot.path` `{raw}` parent `{}` is not a directory",
+                cur.display()
+            )));
+        }
+    }
+    cur.push(normals[normals.len() - 1]);
+    if cur != expected_resolved {
+        return Err(control_err(format!(
+            "`snapshot.path` `{raw}` resolved root changed concurrently before write"
+        )));
+    }
+    Ok(())
+}
+
+/// Guards `snapshot.path` against clobbering arbitrary non-snapshot files (e.g.
+/// scenario TOML or source files) inside `snapshot_root`. Creating a new file
+/// or overwriting an existing Scrim binary snapshot (`SCRSNAP2` / `SCRSNPT2` /
+/// legacy `SCRSNAP1` / `SCRSNPT1`) is allowed; any other existing file is rejected.
+fn verify_existing_snapshot_target(path: &Path, raw: &str) -> Result<(), Error> {
+    let pre = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(io_err(format!(
+                "failed to stat snapshot target `{}`: {e}",
+                path.display()
+            )));
+        }
+    };
+    if pre.file_type().is_symlink() {
+        return Err(control_err(format!(
+            "`snapshot.path` `{raw}` targets a symlink (symlinks are forbidden)"
+        )));
+    }
+    if !pre.file_type().is_file() {
+        return Err(control_err(format!(
+            "`snapshot.path` `{raw}` is not a regular file"
+        )));
+    }
+    if pre.len() < 8 {
+        return Err(control_err(format!(
+            "refusing to overwrite existing non-snapshot file `snapshot.path` `{raw}` (only missing files or existing Scrim snapshots may be written)"
+        )));
+    }
+    // Note: without external `libc`/`rustix` crates, `std` does not expose portable OS/arch
+    // `O_NOFOLLOW`/`O_NONBLOCK` flag constants for `OpenOptionsExt::custom_flags` (leaving a
+    // residual concurrent FIFO-swap blocking window); we verify regular-file type & identity
+    // immediately on the open handle below (`(dev, ino)` on Unix, length on non-Unix).
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(control_err(format!(
+                "`snapshot.path` `{raw}` changed concurrently while validating"
+            )));
+        }
+        Err(e) => {
+            return Err(io_err(format!(
+                "failed to inspect existing snapshot target `{}`: {e}",
+                path.display()
+            )));
+        }
+    };
+    let open = file.metadata().map_err(|e| {
+        io_err(format!(
+            "failed to stat snapshot target `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if !open.file_type().is_file() {
+        return Err(control_err(format!(
+            "`snapshot.path` `{raw}` is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open.dev() != pre.dev() || open.ino() != pre.ino() {
+            return Err(control_err(format!(
+                "`snapshot.path` `{raw}` changed concurrently while validating"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if open.len() != pre.len() {
+            return Err(control_err(format!(
+                "`snapshot.path` `{raw}` changed concurrently while validating"
+            )));
+        }
+    }
+    let mut magic = [0u8; 8];
+    let mut read = 0usize;
+    while read < magic.len() {
+        match file.read(&mut magic[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(io_err(format!(
+                    "failed to read header of existing snapshot target `{}`: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let is_scrim_snapshot = read == 8
+        && matches!(
+            &magic,
+            b"SCRSNAP2" | b"SCRSNPT2" | b"SCRSNAP1" | b"SCRSNPT1"
+        );
+    if !is_scrim_snapshot {
+        return Err(control_err(format!(
+            "refusing to overwrite existing non-snapshot file `snapshot.path` `{raw}` (only missing files or existing Scrim snapshots may be written)"
+        )));
+    }
+    Ok(())
+}
+
 fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, Error> {
     let pre = fs::symlink_metadata(path)
         .map_err(|e| io_err(format!("failed to read snapshot `{}`: {e}", path.display())))?;
@@ -996,9 +1245,10 @@ fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, Error> {
             ),
         ));
     }
-    // Note: std::fs::File::open under `#![forbid(unsafe_code)]` cannot pass `O_NOFOLLOW`/
-    // `O_NONBLOCK` directly; we verify regular-file type & identity immediately on the open
-    // handle below (plus `(dev, ino)` on Unix, and length consistency on non-Unix).
+    // Note: without external `libc`/`rustix` crates, `std` does not expose portable OS/arch
+    // `O_NOFOLLOW`/`O_NONBLOCK` flag constants for `OpenOptionsExt::custom_flags` (leaving a
+    // residual concurrent FIFO-swap blocking window); we verify regular-file type & identity
+    // immediately on the open handle below (`(dev, ino)` on Unix, length on non-Unix).
     let file = fs::File::open(path)
         .map_err(|e| io_err(format!("failed to open snapshot `{}`: {e}", path.display())))?;
     let open = file
@@ -1082,13 +1332,29 @@ struct RpcEnvelope {
     params: Value,
 }
 
+enum EnvelopeError {
+    /// Non-JSON frame (`-32700`), such as HTTP/1.x request lines or corrupt NDJSON.
+    Parse(Value),
+    /// Syntactically valid JSON that violates the JSON-RPC 2.0 envelope.
+    Invalid(Option<Value>),
+}
+
+impl EnvelopeError {
+    fn into_response(self) -> Option<Value> {
+        match self {
+            Self::Parse(resp) => Some(resp),
+            Self::Invalid(resp) => resp,
+        }
+    }
+}
+
 /// Shared JSON-RPC 2.0 request/notification envelope parser used by both TCP control and MCP stdio.
 /// Batch arrays are intentionally rejected for bounded single-frame DoS safety.
-fn parse_jsonrpc_envelope(line: &str) -> Result<RpcEnvelope, Option<Value>> {
+fn parse_jsonrpc_envelope(line: &str) -> Result<RpcEnvelope, EnvelopeError> {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
-            return Err(Some(jsonrpc_err(
+            return Err(EnvelopeError::Parse(jsonrpc_err(
                 Value::Null,
                 -32700,
                 format!("JSON parse error: {e}"),
@@ -1097,53 +1363,53 @@ fn parse_jsonrpc_envelope(line: &str) -> Result<RpcEnvelope, Option<Value>> {
         }
     };
     let Some(obj) = parsed.as_object() else {
-        return Err(Some(jsonrpc_err(
+        return Err(EnvelopeError::Invalid(Some(jsonrpc_err(
             Value::Null,
             -32600,
             "invalid JSON-RPC request: expected JSON object (batch arrays are not supported)",
             "E-CONTROL",
-        )));
+        ))));
     };
     let id = match obj.get("id") {
         Some(v) if validate_rpc_id(v) => Some(v.clone()),
         Some(_) => {
-            return Err(Some(jsonrpc_err(
+            return Err(EnvelopeError::Invalid(Some(jsonrpc_err(
                 Value::Null,
                 -32600,
                 "invalid JSON-RPC `id` (must be string, integer, or null)",
                 "E-CONTROL",
-            )));
+            ))));
         }
         None => None,
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(Some(jsonrpc_err(
+        return Err(EnvelopeError::Invalid(Some(jsonrpc_err(
             id.unwrap_or(Value::Null),
             -32600,
             "invalid JSON-RPC request: expected `\"jsonrpc\": \"2.0\"`",
             "E-CONTROL",
-        )));
+        ))));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Err(Some(jsonrpc_err(
+        return Err(EnvelopeError::Invalid(Some(jsonrpc_err(
             id.unwrap_or(Value::Null),
             -32600,
             "invalid JSON-RPC request: missing string `method`",
             "E-CONTROL",
-        )));
+        ))));
     };
     let params = match obj.get("params") {
         None | Some(Value::Null) => json!({}),
         Some(v) if v.is_object() => v.clone(),
         Some(_) => {
-            return Err(id.map(|req_id| {
+            return Err(EnvelopeError::Invalid(id.map(|req_id| {
                 jsonrpc_err(
                     req_id,
                     -32602,
                     "invalid JSON-RPC `params`: expected JSON object",
                     "E-CONTROL",
                 )
-            }));
+            })));
         }
     };
     Ok(RpcEnvelope {
@@ -1153,14 +1419,7 @@ fn parse_jsonrpc_envelope(line: &str) -> Result<RpcEnvelope, Option<Value>> {
     })
 }
 
-/// Processes a single NDJSON JSON-RPC 2.0 request line against `state`.
-///
-/// Returns `None` for valid JSON-RPC notifications (no `"id"` key).
-pub fn handle_request(state: &mut ControlState, line: &str) -> Option<Value> {
-    let env = match parse_jsonrpc_envelope(line) {
-        Ok(env) => env,
-        Err(resp) => return resp,
-    };
+fn dispatch_envelope(state: &mut ControlState, env: RpcEnvelope) -> Option<Value> {
     let is_known = CONTROL_METHODS.iter().any(|(n, _, _)| *n == env.method);
     if !is_known {
         return env.id.map(|req_id| {
@@ -1188,6 +1447,16 @@ pub fn handle_request(state: &mut ControlState, line: &str) -> Option<Value> {
             env.id
                 .map(|req_id| jsonrpc_err(req_id, rpc_code, err.message, err.code))
         }
+    }
+}
+
+/// Processes a single NDJSON JSON-RPC 2.0 request line against `state`.
+///
+/// Returns `None` for valid JSON-RPC notifications (no `"id"` key).
+pub fn handle_request(state: &mut ControlState, line: &str) -> Option<Value> {
+    match parse_jsonrpc_envelope(line) {
+        Ok(env) => dispatch_envelope(state, env),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -1281,6 +1550,7 @@ fn serve_tcp_connection(
         .try_clone()
         .map_err(|e| io_err(format!("clone TCP stream: {e}")))?;
     let mut reader = BufReader::new(stream);
+    let mut seen_valid_frame = false;
     while !state.quit_requested() {
         match read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES) {
             Ok(LineRead::Eof) => break,
@@ -1292,19 +1562,46 @@ fn serve_tcp_connection(
                     "E-CONTROL",
                 );
                 let _ = write_ndjson_line(&mut writer, &err);
+                let _ = writer.shutdown(std::net::Shutdown::Write);
                 break;
             }
             Ok(LineRead::Line(line)) => {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(resp) = handle_request(state, &line) {
-                    write_ndjson_line(&mut writer, &resp)?;
+                match parse_jsonrpc_envelope(&line) {
+                    Ok(env) => {
+                        seen_valid_frame = true;
+                        if let Some(resp) = dispatch_envelope(state, env) {
+                            write_ndjson_line(&mut writer, &resp)?;
+                        }
+                    }
+                    Err(EnvelopeError::Parse(resp)) => {
+                        // Immediately close on any non-JSON frame (including cross-origin HTTP
+                        // POST/GET/OPTIONS request lines) so smuggled body lines are never read.
+                        let _ = write_ndjson_line(&mut writer, &resp);
+                        let _ = writer.shutdown(std::net::Shutdown::Write);
+                        break;
+                    }
+                    Err(EnvelopeError::Invalid(resp)) => {
+                        if let Some(resp) = resp {
+                            if !seen_valid_frame {
+                                let _ = write_ndjson_line(&mut writer, &resp);
+                            } else {
+                                write_ndjson_line(&mut writer, &resp)?;
+                            }
+                        }
+                        if !seen_valid_frame {
+                            let _ = writer.shutdown(std::net::Shutdown::Write);
+                            break;
+                        }
+                    }
                 }
             }
             Err(e) if e.code == "E-CONTROL" => {
                 let err = jsonrpc_err(Value::Null, -32700, e.message, e.code);
                 let _ = write_ndjson_line(&mut writer, &err);
+                let _ = writer.shutdown(std::net::Shutdown::Write);
                 break;
             }
             Err(e) => return Err(e),
@@ -1466,7 +1763,7 @@ fn mcp_tools_list(include_output_schema: bool) -> Value {
         }),
         json!({
             "name": "scrim_snapshot",
-            "description": "Capture a canonical snapshot into a named memory `slot`, confined relative file `path`, or inline `hex: true` (<= 1 MiB).",
+            "description": "Capture a canonical snapshot into a named memory `slot`, confined non-hidden relative file `path` (refuses to overwrite existing non-snapshot files), or inline `hex: true` (<= 1 MiB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1479,7 +1776,7 @@ fn mcp_tools_list(include_output_schema: bool) -> Value {
         }),
         json!({
             "name": "scrim_restore",
-            "description": "Restore the live simulation from a saved `slot`, confined relative file `path`, or inline `hex` payload.",
+            "description": "Restore the live simulation from a saved `slot`, confined non-hidden relative file `path`, or inline `hex` payload.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1520,7 +1817,7 @@ fn mcp_tools_list(include_output_schema: bool) -> Value {
 fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
     let env = match parse_jsonrpc_envelope(line) {
         Ok(env) => env,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     match (env.method.as_str(), env.id.as_ref()) {
@@ -1837,7 +2134,7 @@ pub fn attach_repl_io<R: BufRead, W: Write>(
             "ok": true,
             "event": "attached",
             "addr": addr.to_string(),
-            "hint": "Type commands (`status`, `step 10`, `get path`, `set path=val`, `input act 1`, `pause [host|sim]`, `resume`, `snapshot slot=s1`, `restore slot=s1`, `hash`, `quit`, `exit`) or raw JSON `{\"method\":\"...\"}`.",
+            "hint": "Type commands (`status`, `step 10`, `get path`, `set path=val` or `set path = val`, `input act 1`, `pause [host|sim]`, `resume`, `snapshot slot=s1`, `restore slot=s1`, `hash`, `quit`, `exit`) or raw JSON `{\"method\":\"...\"}`.",
         }),
     )?;
 
@@ -1981,6 +2278,7 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
             many => Ok(("get".into(), json!({ "paths": many }))),
         },
         "set" => {
+            const SET_USAGE: &str = "usage: `set <path> = <value>` (or `set <path>=<value>` / `set <path> <value>`; quote strings starting with `=`)";
             let tail = line.strip_prefix("set").map(str::trim).unwrap_or("");
             let eq_before_ws = match (tail.find('='), tail.find(char::is_whitespace)) {
                 (Some(eq), Some(ws)) => eq < ws,
@@ -1989,23 +2287,33 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
             };
             if eq_before_ws {
                 let Some((path, val_str)) = tail.split_once('=') else {
-                    return Err(usage("usage: `set <path>=<value>`"));
+                    return Err(usage(SET_USAGE));
                 };
                 let p = path.trim();
-                if p.is_empty() {
-                    return Err(usage("usage: `set <path>=<value>`"));
+                let v = val_str.trim();
+                if p.is_empty() || v.is_empty() || v.starts_with('=') {
+                    return Err(usage(SET_USAGE));
                 }
                 Ok((
                     "set".into(),
-                    json!({ "path": p, "value": parse_cli_value(val_str.trim())? }),
+                    json!({ "path": p, "value": parse_cli_value(v)? }),
                 ))
             } else {
                 let mut sp = tail.splitn(2, char::is_whitespace);
                 let Some(p) = sp.next().filter(|s| !s.is_empty()) else {
-                    return Err(usage("usage: `set <path>=<value>`"));
+                    return Err(usage(SET_USAGE));
                 };
                 let Some(v) = sp.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Err(usage("usage: `set <path>=<value>`"));
+                    return Err(usage(SET_USAGE));
+                };
+                let v = if let Some(after_eq) = v.strip_prefix('=') {
+                    let trimmed = after_eq.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('=') {
+                        return Err(usage(SET_USAGE));
+                    }
+                    trimmed
+                } else {
+                    v
                 };
                 Ok((
                     "set".into(),
@@ -2072,5 +2380,107 @@ fn parse_repl_command(line: &str) -> Result<(String, Value), Error> {
         other => Err(usage(format!(
             "unknown REPL command `{other}` (type `help` for available commands or send raw JSON `{{\"method\":...}}`)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "scrim_control_unit_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create unit temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn verify_confined_parents_detects_vanished_replaced_and_symlink_swapped_parent() {
+        let root = TestTempDir::new("confined_root");
+        let resolved = resolve_confined_snapshot_path(Some(root.path()), "sub/out.snap", true)
+            .expect("resolve sub/out.snap");
+        assert!(root.path().join("sub").is_dir());
+
+        // Positive case: real directory intact matches resolved path.
+        verify_confined_parents(Some(root.path()), "sub/out.snap", &resolved)
+            .expect("intact parent dir verifies");
+
+        // Mismatched expected resolved path is rejected (e.g. snapshot root swapped).
+        let wrong_expected = resolved.parent().expect("parent").join("other.snap");
+        let err = verify_confined_parents(Some(root.path()), "sub/out.snap", &wrong_expected)
+            .expect_err("mismatched resolved path must fail");
+        assert_eq!(err.code, "E-CONTROL");
+        assert!(
+            err.message.contains("resolved root changed concurrently"),
+            "unexpected error: {err:?}"
+        );
+
+        // Concurrent deletion of parent directory must fail without recreating it.
+        fs::remove_dir(root.path().join("sub")).expect("remove sub");
+        let err = verify_confined_parents(Some(root.path()), "sub/out.snap", &resolved)
+            .expect_err("vanished parent must fail");
+        assert_eq!(err.code, "E-CONTROL");
+        assert!(
+            err.message.contains("vanished concurrently"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !root.path().join("sub").exists(),
+            "verify_confined_parents must not recreate deleted parent"
+        );
+
+        // Parent replaced with a regular file must fail.
+        fs::write(root.path().join("sub"), b"not a dir").expect("write blocker file");
+        let err = verify_confined_parents(Some(root.path()), "sub/out.snap", &resolved)
+            .expect_err("file parent must fail");
+        assert_eq!(err.code, "E-CONTROL");
+        assert!(
+            err.message.contains("is not a directory"),
+            "unexpected error: {err:?}"
+        );
+        fs::remove_file(root.path().join("sub")).expect("remove blocker file");
+
+        // Unix symlink swap of parent directory to an external directory must fail and leave
+        // the external directory completely untouched.
+        #[cfg(unix)]
+        {
+            let outside = TestTempDir::new("confined_outside");
+            std::os::unix::fs::symlink(outside.path(), root.path().join("sub"))
+                .expect("symlink sub -> outside");
+            let err = verify_confined_parents(Some(root.path()), "sub/out.snap", &resolved)
+                .expect_err("symlinked parent must fail");
+            assert_eq!(err.code, "E-CONTROL");
+            assert!(
+                err.message.contains("symlinked directory"),
+                "unexpected error: {err:?}"
+            );
+            let outside_entries: Vec<_> = fs::read_dir(outside.path())
+                .expect("read outside dir")
+                .collect();
+            assert!(
+                outside_entries.is_empty(),
+                "external directory must remain untouched"
+            );
+        }
     }
 }

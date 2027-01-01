@@ -1602,3 +1602,469 @@ fn error_codes_match_skill_md_recovery_table() {
         );
     }
 }
+
+reflect! {
+    pub struct LabelRes {
+        pub label: String = String::new(),
+    }
+}
+
+fn make_control_state_with_label(seed: u64, snapshot_root: Option<PathBuf>) -> ControlState {
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.plugin(&BOT_PLUGIN);
+    app.resource(LabelRes::default());
+    let cfg = Config {
+        seed,
+        ..Config::default()
+    };
+    let schema_json = app.describe(&cfg.overrides).unwrap();
+    let sim = app.build(&cfg).unwrap();
+    ControlState::new(
+        sim,
+        ControlMeta {
+            scenario_path: "scenarios/ctrl.toml".into(),
+            scenario_name: "ctrl".into(),
+            tick_hz: 60,
+            parallel: false,
+            schema_json,
+            snapshot_root,
+        },
+    )
+}
+
+#[test]
+fn attach_repl_set_whitespace_around_equals_and_quoted_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut state = make_control_state_with_label(42, None);
+
+    let srv = thread::spawn(move || {
+        let mut ready = Vec::new();
+        serve_tcp_on_listener(&mut state, listener, &mut ready).unwrap();
+        state
+    });
+
+    let script = concat!(
+        "set sim_stats.bonus = 12.5\n",
+        "get sim_stats.bonus\n",
+        "set sim_stats.bonus =12.25\n",
+        "get sim_stats.bonus\n",
+        "set sim_stats.bonus= 9.5\n",
+        "get sim_stats.bonus\n",
+        "set sim_stats.armed = true\n",
+        "get sim_stats.armed\n",
+        "set label_res.label = alice\n",
+        "get label_res.label\n",
+        "set label_res.label =charlie\n",
+        "get label_res.label\n",
+        "set label_res.label = \"=alice\"\n",
+        "get label_res.label\n",
+        "set label_res.label \"=bob\"\n",
+        "get label_res.label\n",
+        "set label_res.label \"==bob\"\n",
+        "get label_res.label\n",
+        "set label_res.label \"a=b\"\n",
+        "get label_res.label\n",
+        "set label_res.label = \" \"\n",
+        "get label_res.label\n",
+        "set label_res.label \t= \"a=b\"\n",
+        "get label_res.label\n",
+        "set bot[0].pos \t= [3.0, 4.0]\n",
+        "get bot[0].pos\n",
+        "set label_res.label =\n",
+        "set label_res.label =   \n",
+        "set sim_stats.bonus =\n",
+        "set = value\n",
+        "set label_res.label ==val\n",
+        "set label_res.label==val\n",
+        "set label_res.label ==\n",
+        "set sim_stats.bonus == 12.5\n",
+        "set label_res.label = \"\"\n",
+        "get label_res.label\n",
+        "quit\n",
+    );
+    let mut input = Cursor::new(script.as_bytes());
+    let mut output = Vec::new();
+    attach_repl_io(&addr, 5_000, &mut input, &mut output).unwrap();
+    let final_state = srv.join().unwrap();
+    assert!(final_state.quit_requested());
+
+    let lines: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["event"], "attached");
+    // 1 attached + 26 set/get pairs (lines 1..=26) + 8 E-USAGE errors (lines 27..=34) + 2 set/get "" (35..=36) + 1 quit (37) = 38 lines
+    assert_eq!(lines.len(), 38, "unexpected REPL lines: {lines:#?}");
+    for idx in (1..=25).step_by(2).chain(std::iter::once(35)) {
+        assert_eq!(
+            lines[idx]["ok"], true,
+            "set line {idx} must succeed: {}",
+            lines[idx]
+        );
+        assert_eq!(lines[idx]["method"], "set");
+    }
+    assert_eq!(lines[2]["result"]["value"], 12.5);
+    assert_eq!(lines[4]["result"]["value"], 12.25);
+    assert_eq!(lines[6]["result"]["value"], 9.5);
+    assert_eq!(lines[8]["result"]["value"], true);
+    assert_eq!(lines[10]["result"]["value"], "alice");
+    assert_eq!(lines[12]["result"]["value"], "charlie");
+    assert_eq!(lines[14]["result"]["value"], "=alice");
+    assert_eq!(lines[16]["result"]["value"], "=bob");
+    assert_eq!(lines[18]["result"]["value"], "==bob");
+    assert_eq!(lines[20]["result"]["value"], "a=b");
+    assert_eq!(lines[22]["result"]["value"], " ");
+    assert_eq!(lines[24]["result"]["value"], "a=b");
+    assert_eq!(lines[26]["result"]["value"], json!([3.0, 4.0]));
+    for (idx, line) in lines.iter().enumerate().take(35).skip(27) {
+        assert_eq!(line["ok"], false, "line {idx} should fail: {line}");
+        assert_eq!(
+            line["code"], "E-USAGE",
+            "line {idx} should be E-USAGE: {line}"
+        );
+    }
+    assert_eq!(lines[36]["result"]["value"], "");
+    assert_eq!(lines[37]["method"], "quit");
+}
+
+fn assert_connection_closed(br: &mut BufReader<TcpStream>, context: &str) {
+    let mut line = String::new();
+    match br.read_line(&mut line) {
+        Ok(0) => {}
+        Ok(n) => panic!("{context}: expected closed connection, got {n} bytes: {line:?}"),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            ) => {}
+        Err(e) => panic!("{context}: unexpected read error: {e}"),
+    }
+}
+
+/// Verifies a multi-line hostile/smuggling connection receives `expected_code` and then closes
+/// immediately without processing subsequent lines. Note: when unread trailing body bytes remain
+/// in the server's kernel recv buffer on drop, RFC 1122 §4.2.2.13 / Windows `closesocket` may
+/// deliver TCP `RST` racing with the error line; the single-line test below separately asserts
+/// exact `-32700` delivery with zero unread bytes, and state-hash assertions verify zero execution.
+fn assert_error_then_closed(br: &mut BufReader<TcpStream>, expected_code: i64, context: &str) {
+    let mut first = String::new();
+    match br.read_line(&mut first) {
+        Ok(0) => panic!("{context}: expected {expected_code} error line before FIN"),
+        Ok(_) => {
+            let v: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(v["error"]["code"], expected_code, "{context}: {v}");
+            assert_connection_closed(br, context);
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(e) => panic!("{context}: unexpected read error: {e}"),
+    }
+}
+
+#[test]
+fn tcp_server_blocks_http_post_smuggling_and_protects_non_snapshot_files() {
+    // --- Part A: Cross-origin HTTP POST/GET/OPTIONS/HTTP2 smuggling & non-JSON-RPC initial frames ---
+    let tmp = TempDir::new("smuggle_and_overwrite");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut state = make_control_state_with_root(77, Some(tmp.0.clone()));
+    let baseline_hash = state.sim().hash().unwrap();
+
+    let srv = thread::spawn(move || {
+        let mut ready = Vec::new();
+        serve_tcp_on_listener(&mut state, listener, &mut ready).unwrap();
+        state
+    });
+
+    // 0. Deterministic single-line HTTP request (zero unread trailing bytes -> no kernel RST race):
+    //    MUST yield exact `-32700` JSON-RPC parse error followed by clean close.
+    {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(b"POST / HTTP/1.1\r\n").unwrap();
+        sock.flush().unwrap();
+
+        let mut br = BufReader::new(sock);
+        let mut first = String::new();
+        let n = br.read_line(&mut first).unwrap();
+        assert!(n > 0, "single-line HTTP POST must emit -32700 before FIN");
+        let v: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(v["error"]["code"], -32700);
+        assert_connection_closed(&mut br, "single-line HTTP POST");
+    }
+
+    // 1. Simulated browser `fetch(..., { method: "POST", mode: "no-cors" })` carrying a
+    //    smuggled JSON-RPC `set` payload in the HTTP request body.
+    {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let smuggled_body = r#"{"jsonrpc":"2.0","id":1,"method":"set","params":{"path":"sim_stats.bonus","value":99.0}}"#;
+        let http_post = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{smuggled_body}\n",
+            smuggled_body.len() + 1
+        );
+        sock.write_all(http_post.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut br = BufReader::new(sock);
+        assert_error_then_closed(&mut br, -32700, "HTTP POST");
+    }
+
+    // Verify simulation state is 100% untouched after HTTP POST attempt.
+    let status = ctl_call(&addr, "status", json!({}), 5_000).unwrap();
+    assert_eq!(status["result"]["hash"].as_str().unwrap(), baseline_hash);
+    let bonus = ctl_call(&addr, "get", json!({ "path": "sim_stats.bonus" }), 5_000).unwrap();
+    assert_eq!(bonus["result"]["value"], 0.0);
+
+    // 2. Leading blank lines + HTTP POST, HTTP GET, OPTIONS, and HTTP/2 preface with smuggled
+    //    `quit` / `set` lines must all close immediately and leave server alive and untouched.
+    let smuggle_payloads = [
+        (
+            "leading CRLF + HTTP POST",
+            format!(
+                "\r\n\r\nPOST / HTTP/1.1\r\nHost: {addr}\r\n\r\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"set\",\"params\":{{\"path\":\"sim_stats.bonus\",\"value\":77.0}}}}\n"
+            ),
+        ),
+        (
+            "HTTP GET",
+            format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"quit\"}}\n"
+            ),
+        ),
+        (
+            "HTTP OPTIONS",
+            format!(
+                "OPTIONS / HTTP/1.1\r\nHost: {addr}\r\n\r\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"quit\"}}\n"
+            ),
+        ),
+        (
+            "HTTP/2 preface",
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"quit\"}\n"
+                .to_owned(),
+        ),
+    ];
+    for (label, payload) in smuggle_payloads {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(payload.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut br = BufReader::new(sock);
+        assert_error_then_closed(&mut br, -32700, label);
+    }
+
+    // 3. Valid JSON that is NOT a JSON-RPC 2.0 envelope on line 1 closes immediately without
+    //    executing line 2.
+    {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let payload = concat!(
+            "{\"hello\":\"world\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"path\":\"sim_stats.bonus\",\"value\":88.0}}\n"
+        );
+        sock.write_all(payload.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut br = BufReader::new(sock);
+        assert_error_then_closed(&mut br, -32600, "non-JSON-RPC JSON line 1");
+    }
+
+    // 3b. Invalid JSON-RPC notification without `id` (non-object `params`) on frame 1 produces
+    //     silence (`None`), closes immediately, and never executes a smuggled frame 2.
+    {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let payload = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"status\",\"params\":[1]}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"set\",\"params\":{\"path\":\"sim_stats.bonus\",\"value\":66.0}}\n"
+        );
+        sock.write_all(payload.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut br = BufReader::new(sock);
+        assert_connection_closed(&mut br, "invalid frame-1 notification");
+    }
+
+    let bonus_after = ctl_call(&addr, "get", json!({ "path": "sim_stats.bonus" }), 5_000).unwrap();
+    assert_eq!(bonus_after["result"]["value"], 0.0);
+
+    // 4. An established JSON-RPC connection (after >=1 valid frame) stays open across a
+    //    JSON-RPC envelope error (`-32600`), then closes on a syntax parse error (`-32700`).
+    {
+        let sock = TcpStream::connect(&addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = sock.try_clone().unwrap();
+        let mut br = BufReader::new(sock);
+
+        writeln!(writer, r#"{{"jsonrpc":"2.0","id":10,"method":"status"}}"#).unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        assert!(br.read_line(&mut line).unwrap() > 0);
+        let r1: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r1["id"], 10);
+        assert!(r1["result"].is_object());
+
+        // Subsequent invalid envelope on established connection returns -32600 and stays open.
+        writeln!(writer, r#"{{"jsonrpc":"1.0","id":11,"method":"status"}}"#).unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        assert!(br.read_line(&mut line).unwrap() > 0);
+        let r2: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r2["error"]["code"], -32600);
+
+        // Next valid request on the SAME socket still works.
+        writeln!(writer, r#"{{"jsonrpc":"2.0","id":12,"method":"status"}}"#).unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        assert!(br.read_line(&mut line).unwrap() > 0);
+        let r3: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r3["id"], 12);
+        assert!(r3["result"].is_object());
+
+        // Corrupt JSON mid-stream returns -32700 and closes the connection.
+        writeln!(writer, "{{not_valid_json").unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        assert!(br.read_line(&mut line).unwrap() > 0);
+        let r4: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r4["error"]["code"], -32700);
+        assert_connection_closed(&mut br, "mid-stream corrupt JSON");
+    }
+
+    let _ = ctl_call(&addr, "quit", json!({}), 5_000).unwrap();
+    let final_state = srv.join().unwrap();
+    assert!(final_state.quit_requested());
+
+    // --- Part B: `snapshot.path` overwrite guard & portable path confinement ---
+    let snap_dir = TempDir::new("snap_overwrite_guard");
+    let mut st = make_control_state_with_root(99, Some(snap_dir.0.clone()));
+
+    let protected_files: &[(&str, &[u8])] = &[
+        ("demo.toml", b"name = \"precious\"\n[sim]\nticks = 10\n"),
+        ("empty.bin", b""),
+        ("short.bin", b"SCRS"),
+        ("seven_byte.snap", b"SCRSNAP"),
+        ("fake.snap", b"NOTSCRIM_payload_bytes"),
+    ];
+    for (rel, content) in protected_files {
+        fs::write(snap_dir.0.join(rel), content).unwrap();
+        let resp = rpc(&mut st, 100, "snapshot", json!({ "path": rel }));
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "snapshot must refuse overwriting non-snapshot `{rel}`: {resp}"
+        );
+        assert_eq!(resp["error"]["data"]["code"], "E-CONTROL");
+        assert_eq!(
+            fs::read(snap_dir.0.join(rel)).unwrap().as_slice(),
+            *content,
+            "protected file `{rel}` must remain byte-for-byte untouched"
+        );
+    }
+
+    // Creating a new snapshot under `./sub/state.snap` (CurDir prefix) works, and overwriting
+    // that existing SCRSNAP2 snapshot after stepping also works.
+    let s1 = rpc(
+        &mut st,
+        101,
+        "snapshot",
+        json!({ "path": "./sub/state.snap" }),
+    );
+    assert!(s1["result"]["bytes"].as_u64().unwrap() >= 8, "{s1}");
+    assert_eq!(
+        &fs::read(snap_dir.0.join("sub/state.snap")).unwrap()[..8],
+        b"SCRSNAP2"
+    );
+    let _ = rpc(&mut st, 102, "step", json!({ "ticks": 5 }));
+    let h5 = rpc(&mut st, 103, "status", json!({}))["result"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s2 = rpc(
+        &mut st,
+        104,
+        "snapshot",
+        json!({ "path": "./sub/state.snap" }),
+    );
+    assert_eq!(s2["result"]["tick"], 5);
+    let _ = rpc(&mut st, 105, "step", json!({ "ticks": 3 }));
+    let r2 = rpc(
+        &mut st,
+        106,
+        "restore",
+        json!({ "path": "./sub/state.snap" }),
+    );
+    assert_eq!(r2["result"]["tick"], 5);
+    assert_eq!(r2["result"]["hash"].as_str().unwrap(), h5);
+
+    // Overwriting existing exact 8-byte `SCRSNAP2` plus `SCRSNPT2`/`SCRSNAP1`/`SCRSNPT1` is allowed.
+    for (name, bytes) in [
+        ("exact_8_v2.snap", b"SCRSNAP2".as_slice()),
+        ("tail_v2.snap", b"SCRSNPT2__old_payload__".as_slice()),
+        ("legacy_v1.snap", b"SCRSNAP1__old_payload__".as_slice()),
+        ("legacy_tail_v1.snap", b"SCRSNPT1__old_payload__".as_slice()),
+    ] {
+        fs::write(snap_dir.0.join(name), bytes).unwrap();
+        let resp = rpc(&mut st, 110, "snapshot", json!({ "path": name }));
+        assert_eq!(
+            resp["result"]["tick"], 5,
+            "existing `{name}` snapshot should be overwritable: {resp}"
+        );
+        assert_eq!(&fs::read(snap_dir.0.join(name)).unwrap()[..8], b"SCRSNAP2");
+    }
+
+    // Hidden/dotfile, backslash, non-portable Windows chars, trailing space/dot, and Windows
+    // reserved device paths (including space-padded stems, CONIN$/CONOUT$, and superscripts)
+    // are forbidden on BOTH snapshot and restore on all platforms, and create zero directories.
+    for bad in [
+        ".git/hooks/pre-commit",
+        ".env",
+        "sub/.hidden.snap",
+        "./.hidden",
+        "newdir/.secret/snap",
+        r"sub\.hidden",
+        r"dir\.git\config",
+        r"a\..",
+        "state.snap:ads",
+        "snap<1>.bin",
+        "state*.snap",
+        "a|b.snap",
+        "q?.snap",
+        "foo\"bar.snap",
+        "sub./state.snap",
+        "sub /state.snap",
+        "state.snap.",
+        "CON.snap",
+        "CON .snap",
+        "NUL",
+        "sub/NUL  .snap",
+        "sub/com1.snap",
+        "com1 .snap",
+        "LPT9 .snap",
+        "CONIN$",
+        "conout$.snap",
+        "COM\u{00b9}.snap",
+    ] {
+        let r_snap = rpc(&mut st, 120, "snapshot", json!({ "path": bad }));
+        assert_eq!(
+            r_snap["error"]["code"], -32602,
+            "snapshot must reject unsafe path `{bad}`: {r_snap}"
+        );
+        assert_eq!(r_snap["error"]["data"]["code"], "E-CONTROL");
+        let r_rest = rpc(&mut st, 121, "restore", json!({ "path": bad }));
+        assert_eq!(
+            r_rest["error"]["code"], -32602,
+            "restore must reject unsafe path `{bad}`: {r_rest}"
+        );
+        assert_eq!(r_rest["error"]["data"]["code"], "E-CONTROL");
+    }
+    assert!(!snap_dir.0.join(".git").exists());
+    assert!(!snap_dir.0.join("newdir").exists());
+}
