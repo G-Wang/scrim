@@ -13132,7 +13132,8 @@ mod tests {
             report
                 .cases
                 .get("m5::physics_deterministic_world_and_snapshot"),
-            Some(&0x8d13_89c7_5fed_386f)
+            // Updated for #338 coupled stateless f64 SymNAPGS positional depenetration on multi-body stacks (dev == release bit-identical).
+            Some(&0xff84_f0a8_ca42_8ccc)
         );
         assert_eq!(
             report
@@ -13349,7 +13350,7 @@ mod tests {
             report.cases.get("m8::anim_socket_swing_ik_hash"),
             Some(&0xe3a2_b474_6cc8_d075)
         );
-        assert_eq!(report.aggregate_hash, 0x0b84_10d0_7da8_55db);
+        assert_eq!(report.aggregate_hash, 0x1871_a8f2_5206_ce8d);
     }
 
     #[test]

@@ -2923,19 +2923,33 @@ fn issue_339_adaptive_broadphase_axis_bounds_comparisons_and_matches_brute_force
             traced.world.try_resource_mut::<Time>().unwrap().paused = false;
 
             // Live mid-tick E-PHYSICS rollback AFTER `begin_staged` and `stage_sample` execute:
-            // finite `-f32::MAX` Y with `mass = 1_000_000.0` (`inv_mass = 1e-6`) passes step 1
-            // validation, runs substep broadphase staging, then overflows
-            // `corr_mag = f32::MAX * baumgarte / inv_mass = +inf` during Baumgarte so step 4
-            // fails with `produced non-finite physics state` before `commit_staged()`.
+            // placing a dynamic sphere and a 135-degree static box coincident at
+            // `(f32::MAX, -f32::MAX, 0.0)` passes step 1 validation and runs substep broadphase
+            // staging; step 2e resolves the analytic floor (`+Y`) against the tilted box normal
+            // (`+0.707, -0.707, 0`), pushing `pos.x` past `+f32::MAX` into `+inf` so step 4 fails
+            // with `produced non-finite physics state` before `commit_staged()`.
             let before_err_trace = broadphase_trace(&traced).unwrap().clone();
-            let overflow_body = traced.world.spawn();
+            let overflow_pos = Vec3::new(f32::MAX, -f32::MAX, 0.0);
+            let overflow_wedge = traced.world.spawn();
             traced.world.insert(
-                overflow_body,
-                Transform::from_translation(Vec3::new(0.0, -f32::MAX, 0.0)),
+                overflow_wedge,
+                Transform {
+                    translation: overflow_pos,
+                    rotation: scrim_math::spatial::quat_from_rotation_z(-2.356_194_5),
+                    scale: Vec3::ONE,
+                },
             );
             traced
                 .world
-                .insert(overflow_body, RigidBody::dynamic(1_000_000.0));
+                .insert(overflow_wedge, RigidBody::static_body());
+            traced
+                .world
+                .insert(overflow_wedge, Collider::cuboid(1.0, 0.2, 1.0));
+            let overflow_body = traced.world.spawn();
+            traced
+                .world
+                .insert(overflow_body, Transform::from_translation(overflow_pos));
+            traced.world.insert(overflow_body, RigidBody::dynamic(1.0));
             traced.world.insert(overflow_body, Collider::sphere(0.15));
             let mid_err = traced
                 .step()
@@ -3098,5 +3112,1097 @@ fn issue_339_adaptive_broadphase_axis_bounds_comparisons_and_matches_brute_force
         }
         assert_ne!(hash_of(variants[1]), hash_of(variants[2]));
         assert_ne!(hash_of(variants[3]), hash_of(variants[4]));
+    }
+}
+
+#[test]
+fn issue_338_level_stack_and_positional_projection_contracts() {
+    use scrim_core::{Entity, Sim};
+    use scrim_physics::{
+        ANGULAR_PLUGIN, AngularBody, CONSTRAINTS_PLUGIN, DistanceConstraint, PLUGIN,
+    };
+
+    let run_level_stack = |n: usize,
+                           substeps: u32,
+                           solver_iterations: u32,
+                           top_mass: f32,
+                           ticks: u64,
+                           use_angular: bool,
+                           add_unrelated_constraint: bool|
+     -> (Vec<Vec3>, f32, f32, f32, u32) {
+        let mut app = App::new();
+        app.tick_hz = 60;
+        if use_angular {
+            app.plugin(&ANGULAR_PLUGIN);
+        } else {
+            app.plugin(&PLUGIN);
+        }
+        if add_unrelated_constraint {
+            app.plugin(&CONSTRAINTS_PLUGIN);
+        }
+        let mut sim = app.build(&Config::default()).unwrap();
+        {
+            let mut cfg = sim.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = substeps;
+            cfg.solver_iterations = solver_iterations;
+        }
+        let mut ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let e = sim.world.spawn();
+            let p = Vec3::Y * (0.125 + 0.25 * (i as f32));
+            sim.world.insert(e, Transform::from_translation(p));
+            sim.world.insert(e, Collider::cuboid(0.25, 0.125, 0.25));
+            let mass = if i + 1 == n { top_mass } else { 1.0 };
+            sim.world.insert(e, RigidBody::dynamic(mass));
+            if use_angular {
+                sim.world.insert(
+                    e,
+                    AngularBody::solid_box(mass, Vec3::new(0.25, 0.125, 0.25)),
+                );
+            }
+            ids.push(e);
+        }
+        if add_unrelated_constraint {
+            let bob = sim.world.spawn();
+            sim.world
+                .insert(bob, Transform::from_translation(Vec3::new(10.0, 1.0, 0.0)));
+            sim.world.insert(bob, Collider::sphere(0.1));
+            sim.world.insert(bob, RigidBody::dynamic(1.0));
+            sim.world.insert(
+                bob,
+                DistanceConstraint::new_max_length(0.8)
+                    .with_target_point(Vec3::new(10.0, 2.0, 0.0)),
+            );
+        }
+
+        let mid = ticks / 2;
+        sim.steps(mid).unwrap();
+        let snap = sim.snapshot();
+        sim.steps(ticks - mid).unwrap();
+        let final_hash = sim.hash().unwrap();
+
+        let transforms: Vec<Vec3> = {
+            let col = sim.world.try_column::<Transform>().unwrap();
+            ids.iter()
+                .map(|&e| col.get(e).unwrap().translation)
+                .collect()
+        };
+        let top = transforms[n - 1].y + 0.125;
+        let base = transforms[0].y - 0.125;
+        let tel = sim
+            .world
+            .try_resource::<PhysicsTelemetry>()
+            .unwrap()
+            .clone();
+
+        // Every box in a vertical rest stack must stay grounded and strictly ordered.
+        {
+            let rbs = sim.world.try_column::<RigidBody>().unwrap();
+            for (i, &e) in ids.iter().enumerate() {
+                assert!(
+                    rbs.get(e).unwrap().grounded,
+                    "box {i}/{n} should be grounded after {ticks} ticks"
+                );
+                if i > 0 {
+                    let gap = transforms[i].y - transforms[i - 1].y;
+                    assert!(
+                        gap >= 0.23,
+                        "box {i}/{n} collapsed into box {}: dy={gap}",
+                        i - 1
+                    );
+                }
+            }
+        }
+
+        // Snapshot/restore mid-stack parity must be bit-exact.
+        sim.restore(&snap).unwrap();
+        sim.steps(ticks - mid).unwrap();
+        assert_eq!(
+            sim.hash().unwrap(),
+            final_hash,
+            "mid-stack snapshot/restore hash diverged"
+        );
+
+        (
+            transforms,
+            top,
+            base,
+            tel.max_penetration,
+            tel.contact_count,
+        )
+    };
+
+    // A. Exact Issue #338 reproducer: 12 x (0.50 x 0.25 x 0.50 m) cuboids at defaults for 600 ticks.
+    let (pos_12, top_12, base_12, max_pen_12, contacts_12) =
+        run_level_stack(12, 2, 6, 1.0, 600, false, false);
+    assert!(
+        (2.93..=3.01).contains(&top_12),
+        "12-box stack top out of expected range: {top_12}"
+    );
+    assert!(
+        (-0.012..=0.002).contains(&base_12),
+        "12-box stack base sunk too far: {base_12}"
+    );
+    assert!(
+        max_pen_12 <= 0.012,
+        "12-box stack residual penetration too large: {max_pen_12}"
+    );
+    assert_eq!(
+        contacts_12, 12,
+        "12-box stack must retain 12 distinct support contacts (no multi-box overlap)"
+    );
+
+    // B. Control table across heights (1, 4, 8, 16), max iterations (32), and heavy top (10:1).
+    for &(n, min_top, max_allowed_pen) in &[
+        (1usize, 0.244_f32, 0.006_f32),
+        (4, 0.980, 0.008),
+        (8, 1.960, 0.010),
+        (16, 3.880, 0.016),
+    ] {
+        let (_, top, _, mp, nc) = run_level_stack(n, 2, 6, 1.0, 600, false, false);
+        assert!(
+            top >= min_top,
+            "{n}-box stack sagged below {min_top}: top={top}"
+        );
+        assert!(
+            mp <= max_allowed_pen,
+            "{n}-box stack max_penetration={mp} exceeded {max_allowed_pen}"
+        );
+        assert_eq!(nc, n as u32, "{n}-box stack expected {n} distinct contacts");
+    }
+    let (_, top_32, _, mp_32, nc_32) = run_level_stack(12, 2, 32, 1.0, 600, false, false);
+    assert!(top_32 >= 2.96, "12-box iters=32 top={top_32}");
+    assert!(mp_32 <= 0.006, "12-box iters=32 max_pen={mp_32}");
+    assert_eq!(nc_32, 12);
+
+    let (_, top_heavy, _, mp_heavy, nc_heavy) = run_level_stack(12, 2, 6, 10.0, 600, false, false);
+    assert!(top_heavy >= 2.85, "12-box 10:1 heavy top={top_heavy}");
+    assert!(mp_heavy <= 0.020, "12-box 10:1 heavy max_pen={mp_heavy}");
+    assert_eq!(nc_heavy, 12);
+
+    // C. ANGULAR_PLUGIN 12-box stack + CONSTRAINTS_PLUGIN unconstrained-island parity.
+    let (pos_ang, top_ang, _, mp_ang, nc_ang) = run_level_stack(12, 2, 6, 1.0, 600, true, false);
+    assert!(top_ang >= 2.93, "angular 12-box stack top={top_ang}");
+    assert!(mp_ang <= 0.012, "angular 12-box stack max_pen={mp_ang}");
+    assert_eq!(nc_ang, 12);
+
+    // Under ANGULAR_PLUGIN both worlds use f64 velocity PGS, so an unrelated DistanceConstraint
+    // must keep the unconstrained 12-box stack bit-identical.
+    let (pos_ang_with_con, _, _, _, _) = run_level_stack(12, 2, 6, 1.0, 600, true, true);
+    for (i, (&a, &b)) in pos_ang_with_con.iter().zip(&pos_ang).enumerate() {
+        assert_eq!(
+            (a.x.to_bits(), a.y.to_bits(), a.z.to_bits()),
+            (b.x.to_bits(), b.y.to_bits(), b.z.to_bits()),
+            "unrelated DistanceConstraint altered unconstrained angular stack box {i}"
+        );
+    }
+
+    // Under linear PLUGIN, active constraints promote step 2d velocity PGS from f32 to f64,
+    // so stack transforms agree within 10 µm without stack degradation.
+    let (pos_12_with_con, top_con, _, mp_con, nc_con) =
+        run_level_stack(12, 2, 6, 1.0, 600, false, true);
+    assert!(
+        top_con >= 2.93,
+        "constrained-world linear stack top={top_con}"
+    );
+    assert!(
+        mp_con <= 0.012,
+        "constrained-world linear stack mp={mp_con}"
+    );
+    assert_eq!(nc_con, 12);
+    for (i, (&a, &b)) in pos_12_with_con.iter().zip(&pos_12).enumerate() {
+        assert!(
+            (a - b).length() < 1.0e-5,
+            "box {i} drifted with unrelated DistanceConstraint: {a:?} vs {b:?}"
+        );
+    }
+
+    // D. `baumgarte == 0.0` control and isolated single-contact exact `baumgarte = 0.25` parity.
+    let app = physics_app(60);
+    {
+        let mut s0 = default_sim(&app);
+        {
+            let mut cfg = s0.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 1;
+            cfg.baumgarte = 0.0;
+        }
+        let b = s0.world.spawn();
+        let init_pos = Vec3::new(0.0, 0.398, 0.0); // 0.102m overlap into floor_y=0
+        s0.world.insert(b, Transform::from_translation(init_pos));
+        s0.world.insert(b, Collider::cuboid(0.5, 0.5, 0.5));
+        s0.world.insert(b, RigidBody::dynamic(1.0));
+        s0.step().unwrap();
+        let after = s0
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .translation;
+        assert_eq!(
+            after, init_pos,
+            "baumgarte=0.0 must not move overlapping body"
+        );
+    }
+    {
+        let mut s1 = default_sim(&app);
+        {
+            let mut cfg = s1.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 1;
+            cfg.baumgarte = 0.25;
+            cfg.slop = 0.002;
+        }
+        let b = s1.world.spawn();
+        let init_y = 0.398_f32; // depth = 0.5 - 0.398 = 0.102 -> (depth - slop) * 0.25 = 0.025
+        s1.world
+            .insert(b, Transform::from_translation(Vec3::new(0.0, init_y, 0.0)));
+        s1.world.insert(b, Collider::cuboid(0.5, 0.5, 0.5));
+        s1.world.insert(b, RigidBody::dynamic(1.0));
+        s1.step().unwrap();
+        let after_y = s1
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(b)
+            .unwrap()
+            .translation
+            .y;
+        assert!(
+            (after_y - (init_y + 0.025)).abs() < 1e-6,
+            "isolated contact must honor exact baumgarte fraction: got {after_y}, expected {}",
+            init_y + 0.025
+        );
+    }
+
+    // E. Static vise stability (infeasible opposing contacts): symmetric stays centered,
+    //    asymmetric converges smoothly to center without unilateral wall ejection or NaN.
+    for &(label, start_x, max_final_abs_x) in &[
+        ("symmetric vise", 0.0_f32, 1.0e-6_f32),
+        ("asymmetric vise", 0.05_f32, 1.0e-3_f32),
+    ] {
+        let mut sv = default_sim(&app);
+        {
+            let mut cfg = sv.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = None;
+            cfg.substeps = 2;
+            cfg.solver_iterations = 6;
+        }
+        // Static left wall x in [-1.4, -0.4], static right wall x in [0.4, 1.4] -> gap = 0.8m.
+        let wl = sv.world.spawn();
+        sv.world
+            .insert(wl, Transform::from_translation(Vec3::new(-0.9, 0.0, 0.0)));
+        sv.world.insert(wl, Collider::cuboid(0.5, 2.0, 2.0));
+        sv.world.insert(wl, RigidBody::static_body());
+
+        let wr = sv.world.spawn();
+        sv.world
+            .insert(wr, Transform::from_translation(Vec3::new(0.9, 0.0, 0.0)));
+        sv.world.insert(wr, Collider::cuboid(0.5, 2.0, 2.0));
+        sv.world.insert(wr, RigidBody::static_body());
+
+        // Dynamic 1.0m-wide cuboid crushed inside the 0.8m gap (0.10m overlap per side at x=0).
+        let dyn_box = sv.world.spawn();
+        sv.world.insert(
+            dyn_box,
+            Transform::from_translation(Vec3::new(start_x, 0.0, 0.0)),
+        );
+        sv.world.insert(dyn_box, Collider::cuboid(0.5, 0.5, 0.5));
+        sv.world.insert(dyn_box, RigidBody::dynamic(1.0));
+
+        sv.steps(60).unwrap();
+        let pos = sv
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(dyn_box)
+            .unwrap()
+            .translation;
+        assert!(pos.is_finite(), "{label} produced non-finite pose: {pos:?}");
+        assert!(
+            pos.x.abs() <= max_final_abs_x,
+            "{label} drifted away from center: pos={pos:?} (limit={max_final_abs_x})"
+        );
+    }
+
+    // F. 60-degree static wedge exact vertical projection with zero lateral bias.
+    {
+        let mut sw = default_sim(&app);
+        {
+            let mut cfg = sw.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = None;
+            cfg.substeps = 1;
+            cfg.baumgarte = 1.0;
+            cfg.slop = 0.0;
+        }
+        // Two walls tilted +-30 deg from horizontal so inward normals are (+-0.5, sqrt(3)/2, 0).
+        let angle = std::f32::consts::FRAC_PI_6;
+        let depth = 0.05_f32;
+        let half_h = 0.5_f32;
+        let radius = 0.5_f32;
+        let dist_center = half_h + radius - depth;
+        for sign in [-1.0_f32, 1.0_f32] {
+            let nx = sign * 0.5_f32;
+            let ny = 0.5_f32 * 3.0_f32.sqrt();
+            let w = sw.world.spawn();
+            sw.world.insert(
+                w,
+                Transform {
+                    translation: Vec3::new(-nx * dist_center, -ny * dist_center, 0.0),
+                    rotation: scrim_math::spatial::quat_from_rotation_z(-sign * angle),
+                    scale: Vec3::ONE,
+                },
+            );
+            sw.world.insert(w, Collider::cuboid(4.0, half_h, 2.0));
+            sw.world.insert(w, RigidBody::static_body());
+        }
+        let sphere = sw.world.spawn();
+        sw.world.insert(sphere, Transform::default());
+        sw.world.insert(sphere, Collider::sphere(radius));
+        sw.world.insert(sphere, RigidBody::dynamic(1.0));
+
+        sw.step().unwrap();
+        let pos = sw
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(sphere)
+            .unwrap()
+            .translation;
+        let expected_y = depth / (0.5_f32 * 3.0_f32.sqrt());
+        assert!(
+            pos.x.abs() < 1e-5,
+            "60-deg wedge should stay centered in X: {pos:?}"
+        );
+        assert!(
+            (pos.y - expected_y).abs() < 1e-4,
+            "60-deg wedge lift mismatch: got {}, expected {expected_y}",
+            pos.y
+        );
+    }
+
+    // G. Elastic bounce restitution check (verifies step 2d velocity PGS is unaffected).
+    {
+        let mut sb = default_sim(&app);
+        {
+            let mut cfg = sb.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.floor_y = Some(0.0);
+        }
+        let ball = sb.world.spawn();
+        sb.world
+            .insert(ball, Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)));
+        sb.world.insert(ball, Collider::sphere(0.5));
+        sb.world.insert(
+            ball,
+            RigidBody::dynamic(1.0)
+                .with_restitution(0.8)
+                .with_damping(0.0),
+        );
+        let mut hit_bottom = false;
+        let mut rebound_peak = 0.0_f32;
+        for _ in 0..120 {
+            sb.step().unwrap();
+            let y = sb
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(ball)
+                .unwrap()
+                .translation
+                .y;
+            if y < 0.65 {
+                hit_bottom = true;
+            } else if hit_bottom && y > rebound_peak {
+                rebound_peak = y;
+            }
+        }
+        // Drop from center 2.0 (1.5m above floor) with e=0.8 -> expected rebound peak ~0.5 + 0.64*1.5 = 1.46m.
+        assert!(
+            hit_bottom && rebound_peak > 1.30 && rebound_peak < 1.60,
+            "elastic bounce peak out of range: hit_bottom={hit_bottom}, rebound_peak={rebound_peak}"
+        );
+    }
+
+    // H. Cross-island bit-identity: distant infeasible static vises (`depth = 0.1` and `5.0`)
+    //    and a distant high-depth falling body must not alter a 12-box stack by even 1 ULP
+    //    at either `solver_iterations = 6` or `solver_iterations = 32`.
+    for &iters in &[6u32, 32u32] {
+        let build_stack_sim = |extra_mode: u8| -> (Sim, Vec<Entity>) {
+            let mut a = App::new();
+            a.tick_hz = 60;
+            a.plugin(&PLUGIN);
+            let mut s = a.build(&Config::default()).unwrap();
+            {
+                let mut cfg = s.world.try_resource_mut::<PhysicsConfig>().unwrap();
+                cfg.floor_y = Some(0.0);
+                cfg.substeps = 2;
+                cfg.solver_iterations = iters;
+            }
+            let mut ids = Vec::with_capacity(12);
+            for i in 0..12 {
+                let e = s.world.spawn();
+                s.world.insert(
+                    e,
+                    Transform::from_translation(Vec3::Y * (0.125 + 0.25 * (i as f32))),
+                );
+                s.world.insert(e, Collider::cuboid(0.25, 0.125, 0.25));
+                s.world.insert(e, RigidBody::dynamic(1.0));
+                ids.push(e);
+            }
+            if extra_mode == 1 {
+                // Two distant infeasible static vises: depth = 0.1m at x=50 and depth = 5.0m at x=80.
+                for &(cx, half_w, gap_half) in &[(50.0_f32, 0.5_f32, 0.4_f32), (80.0, 6.0, 1.0)] {
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let w = s.world.spawn();
+                        s.world.insert(
+                            w,
+                            Transform::from_translation(Vec3::new(
+                                cx + sign * (gap_half + 0.5),
+                                10.0,
+                                0.0,
+                            )),
+                        );
+                        s.world.insert(w, Collider::cuboid(0.5, 8.0, 2.0));
+                        s.world.insert(w, RigidBody::static_body());
+                    }
+                    let d = s.world.spawn();
+                    s.world
+                        .insert(d, Transform::from_translation(Vec3::new(cx, 10.0, 0.0)));
+                    s.world.insert(d, Collider::cuboid(half_w, 0.5, 0.5));
+                    s.world.insert(d, RigidBody::dynamic(1.0));
+                }
+            } else if extra_mode == 2 {
+                // Distant deep-overlapping heavy body at x = 200m.
+                let b = s.world.spawn();
+                s.world
+                    .insert(b, Transform::from_translation(Vec3::new(200.0, -2.0, 0.0)));
+                s.world.insert(b, Collider::cuboid(1.0, 1.0, 1.0));
+                s.world.insert(b, RigidBody::dynamic(50.0));
+            }
+            s.steps(180).unwrap();
+            (s, ids)
+        };
+
+        let (s_iso, ids_iso) = build_stack_sim(0);
+        let (s_vise, ids_vise) = build_stack_sim(1);
+        let (s_far, ids_far) = build_stack_sim(2);
+        let col_iso = s_iso.world.try_column::<Transform>().unwrap();
+        let col_vise = s_vise.world.try_column::<Transform>().unwrap();
+        let col_far = s_far.world.try_column::<Transform>().unwrap();
+        for i in 0..12 {
+            let p0 = col_iso.get(ids_iso[i]).unwrap().translation;
+            let p1 = col_vise.get(ids_vise[i]).unwrap().translation;
+            let p2 = col_far.get(ids_far[i]).unwrap().translation;
+            assert_eq!(
+                (p1.x.to_bits(), p1.y.to_bits(), p1.z.to_bits()),
+                (p0.x.to_bits(), p0.y.to_bits(), p0.z.to_bits()),
+                "distant infeasible vise perturbed stack box {i} at iters={iters}: {p1:?} vs {p0:?}"
+            );
+            assert_eq!(
+                (p2.x.to_bits(), p2.y.to_bits(), p2.z.to_bits()),
+                (p0.x.to_bits(), p0.y.to_bits(), p0.z.to_bits()),
+                "distant heavy body perturbed stack box {i} at iters={iters}: {p2:?} vs {p0:?}"
+            );
+        }
+    }
+
+    // I. Non-trivial mixed CONSTRAINTS_PLUGIN partitioning: live contacting rigid tether,
+    //    2-body dynamic-dynamic rod with 2-hop stacked unconstrained riders, Static-owner ->
+    //    Dynamic-target constraint with an unconstrained rider, compliant spring constraint,
+    //    disabled DistanceConstraint (`enabled = false`) on a stack box, and untouched `-0.0`
+    //    dynamic body sharing a world with an unconstrained 12-box stack.
+    {
+        let build_mixed_con = |include_stack: bool,
+                               with_constraints: bool,
+                               disabled_con_on_stack: bool|
+         -> (Vec<Vec3>, Vec<Vec3>, Option<Vec3>) {
+            let mut a = App::new();
+            a.tick_hz = 60;
+            a.plugin(&ANGULAR_PLUGIN);
+            if with_constraints || disabled_con_on_stack {
+                a.plugin(&CONSTRAINTS_PLUGIN);
+            }
+            let mut s = a.build(&Config::default()).unwrap();
+            {
+                let mut cfg = s.world.try_resource_mut::<PhysicsConfig>().unwrap();
+                cfg.floor_y = Some(0.0);
+                cfg.substeps = 2;
+                cfg.solver_iterations = 6;
+            }
+            let mut stack_ids = Vec::new();
+            let mut neg_zero_body = None;
+            if include_stack {
+                for i in 0..12 {
+                    let e = s.world.spawn();
+                    s.world.insert(
+                        e,
+                        Transform::from_translation(Vec3::Y * (0.125 + 0.25 * (i as f32))),
+                    );
+                    s.world.insert(e, Collider::cuboid(0.25, 0.125, 0.25));
+                    s.world.insert(e, RigidBody::dynamic(1.0));
+                    s.world
+                        .insert(e, AngularBody::solid_box(1.0, Vec3::new(0.25, 0.125, 0.25)));
+                    if disabled_con_on_stack && i == 5 {
+                        let mut dc = DistanceConstraint::new_max_length(0.5)
+                            .with_target_point(Vec3::new(0.0, 5.0, 0.0));
+                        dc.enabled = false;
+                        s.world.insert(e, dc);
+                    }
+                    stack_ids.push(e);
+                }
+                // Untouched airborne zero-gravity dynamic body at `-0.0` X to verify `-0.0` parity.
+                let nz = s.world.spawn();
+                s.world
+                    .insert(nz, Transform::from_translation(Vec3::new(-0.0, 20.0, 0.0)));
+                let mut nz_rb = RigidBody::dynamic(1.0);
+                nz_rb.gravity_scale = 0.0;
+                s.world.insert(nz, nz_rb);
+                s.world.insert(nz, Collider::sphere(0.1));
+                neg_zero_body = Some(nz);
+            }
+
+            let mut constrained_bodies = Vec::new();
+            if with_constraints {
+                // 1) Rigid world tether on a floor-contacting sphere.
+                let b1 = s.world.spawn();
+                s.world
+                    .insert(b1, Transform::from_translation(Vec3::new(10.0, 0.08, 0.0)));
+                s.world.insert(b1, Collider::sphere(0.12));
+                s.world.insert(b1, RigidBody::dynamic(1.0));
+                s.world.insert(
+                    b1,
+                    DistanceConstraint::new_max_length(0.5)
+                        .with_target_point(Vec3::new(10.6, 0.4, 0.0)),
+                );
+                constrained_bodies.push(b1);
+
+                // 2) Dynamic-dynamic rod bridging two floor-contacting dynamic boxes, with a 2-hop
+                //    unconstrained dynamic rider stack (`rider_2` -> `rider_2_top`) atop `b2`.
+                let b2 = s.world.spawn();
+                s.world
+                    .insert(b2, Transform::from_translation(Vec3::new(14.0, 0.10, 0.0)));
+                s.world.insert(b2, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(b2, RigidBody::dynamic(1.0));
+                let b3 = s.world.spawn();
+                s.world
+                    .insert(b3, Transform::from_translation(Vec3::new(14.8, 0.10, 0.0)));
+                s.world.insert(b3, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(b3, RigidBody::dynamic(1.0));
+                s.world.insert(
+                    b2,
+                    DistanceConstraint::new_fixed_length(0.8).with_target_entity(b3),
+                );
+                let rider_2 = s.world.spawn();
+                s.world.insert(
+                    rider_2,
+                    Transform::from_translation(Vec3::new(14.0, 0.34, 0.0)),
+                );
+                s.world.insert(rider_2, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(rider_2, RigidBody::dynamic(1.0));
+                let rider_2_top = s.world.spawn();
+                s.world.insert(
+                    rider_2_top,
+                    Transform::from_translation(Vec3::new(14.0, 0.58, 0.0)),
+                );
+                s.world
+                    .insert(rider_2_top, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(rider_2_top, RigidBody::dynamic(1.0));
+                constrained_bodies.extend([b2, b3, rider_2, rider_2_top]);
+
+                // 3) Static-owner -> Dynamic-target constraint on a floor-contacting box with an
+                //    unconstrained dynamic rider stacked directly on top.
+                let anchor = s.world.spawn();
+                s.world.insert(
+                    anchor,
+                    Transform::from_translation(Vec3::new(18.0, 0.5, 0.0)),
+                );
+                s.world.insert(anchor, RigidBody::static_body());
+                let b4 = s.world.spawn();
+                s.world
+                    .insert(b4, Transform::from_translation(Vec3::new(18.6, 0.10, 0.0)));
+                s.world.insert(b4, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(b4, RigidBody::dynamic(1.0));
+                s.world.insert(
+                    anchor,
+                    DistanceConstraint::new_max_length(0.8).with_target_entity(b4),
+                );
+                let rider_4 = s.world.spawn();
+                s.world.insert(
+                    rider_4,
+                    Transform::from_translation(Vec3::new(18.6, 0.34, 0.0)),
+                );
+                s.world.insert(rider_4, Collider::cuboid(0.2, 0.12, 0.2));
+                s.world.insert(rider_4, RigidBody::dynamic(1.0));
+                constrained_bodies.extend([b4, rider_4]);
+
+                // 4) Compliant spring constraint on a floor-contacting body.
+                let b5 = s.world.spawn();
+                s.world
+                    .insert(b5, Transform::from_translation(Vec3::new(22.0, 0.08, 0.0)));
+                s.world.insert(b5, Collider::sphere(0.12));
+                s.world.insert(b5, RigidBody::dynamic(1.0));
+                s.world.insert(
+                    b5,
+                    DistanceConstraint::new_max_length(0.5)
+                        .with_target_point(Vec3::new(22.6, 0.4, 0.0))
+                        .with_compliance(0.02)
+                        .with_damping(1.0),
+                );
+                constrained_bodies.push(b5);
+            }
+
+            s.steps(180).unwrap();
+            let col = s.world.try_column::<Transform>().unwrap();
+            let con_pos: Vec<Vec3> = constrained_bodies
+                .iter()
+                .map(|&cb| col.get(cb).unwrap().translation)
+                .collect();
+            for &p in &con_pos {
+                assert!(
+                    p.is_finite() && p.y >= 0.05,
+                    "constrained body or rider bad pose: {p:?}"
+                );
+            }
+            let stack_pos = stack_ids
+                .iter()
+                .map(|&e| col.get(e).unwrap().translation)
+                .collect();
+            let nz_pos = neg_zero_body.map(|nz| col.get(nz).unwrap().translation);
+            (stack_pos, con_pos, nz_pos)
+        };
+
+        let (st_free, _, nz_free) = build_mixed_con(true, false, false);
+        let (st_con, con_mixed, nz_con) = build_mixed_con(true, true, false);
+        let (_, con_iso, _) = build_mixed_con(false, true, false);
+        let (st_disabled_only, _, _) = build_mixed_con(true, false, true);
+        let (st_disabled_and_other, _, _) = build_mixed_con(true, true, true);
+
+        for i in 0..12 {
+            let expected = (
+                st_free[i].x.to_bits(),
+                st_free[i].y.to_bits(),
+                st_free[i].z.to_bits(),
+            );
+            assert_eq!(
+                (
+                    st_con[i].x.to_bits(),
+                    st_con[i].y.to_bits(),
+                    st_con[i].z.to_bits()
+                ),
+                expected,
+                "enabled contacting DistanceConstraints perturbed unconstrained stack box {i}"
+            );
+            assert_eq!(
+                (
+                    st_disabled_only[i].x.to_bits(),
+                    st_disabled_only[i].y.to_bits(),
+                    st_disabled_only[i].z.to_bits()
+                ),
+                expected,
+                "disabled DistanceConstraint on stack box altered NAPGS stack box {i}"
+            );
+            assert_eq!(
+                (
+                    st_disabled_and_other[i].x.to_bits(),
+                    st_disabled_and_other[i].y.to_bits(),
+                    st_disabled_and_other[i].z.to_bits()
+                ),
+                expected,
+                "disabled stack DistanceConstraint alongside unrelated enabled constraint altered box {i}"
+            );
+        }
+        assert_eq!(con_mixed.len(), con_iso.len());
+        for (i, (&m, &iso)) in con_mixed.iter().zip(&con_iso).enumerate() {
+            assert_eq!(
+                (m.x.to_bits(), m.y.to_bits(), m.z.to_bits()),
+                (iso.x.to_bits(), iso.y.to_bits(), iso.z.to_bits()),
+                "unconstrained stack perturbed constrained island body/rider {i}"
+            );
+        }
+        let nz_free = nz_free.unwrap();
+        let nz_con = nz_con.unwrap();
+        assert_eq!(
+            nz_con.x.to_bits(),
+            nz_free.x.to_bits(),
+            "untouched dynamic body `-0.0` sign bit must match across constraint/non-constraint paths"
+        );
+        assert!(nz_con.x.is_sign_negative());
+
+        // Direct 2-hop `uf_union` propagation + anti-double-projection tick-1 oracle:
+        // `base` has a slack enabled `DistanceConstraint`; `rider_1` and `rider_2` are stacked
+        // directly on top with NO constraints. `uf_union` must propagate the constrained island
+        // through `(base, rider_1)` -> `(rider_1, rider_2)` so the result is bit-identical to
+        // constraining all three directly (and never double-projects `rider_1` or `base`).
+        let run_two_hop_oracle = |constrain_riders: bool| -> [Vec3; 3] {
+            let mut a = App::new();
+            a.tick_hz = 60;
+            a.plugin(&PLUGIN).plugin(&CONSTRAINTS_PLUGIN);
+            let mut s = a.build(&Config::default()).unwrap();
+            {
+                let mut cfg = s.world.try_resource_mut::<PhysicsConfig>().unwrap();
+                cfg.gravity = Vec3::ZERO;
+                cfg.floor_y = Some(0.0);
+                cfg.substeps = 1;
+                cfg.baumgarte = 0.25;
+                cfg.slop = 0.002;
+            }
+            let base = s.world.spawn();
+            s.world.insert(
+                base,
+                Transform::from_translation(Vec3::new(0.0, 0.105, 0.0)),
+            ); // floor depth = 0.020
+            s.world.insert(base, Collider::cuboid(0.25, 0.125, 0.25));
+            s.world.insert(base, RigidBody::dynamic(1.0));
+            s.world.insert(
+                base,
+                DistanceConstraint::new_max_length(5.0).with_target_point(Vec3::new(0.0, 5.0, 0.0)),
+            );
+
+            let rider_1 = s.world.spawn();
+            s.world.insert(
+                rider_1,
+                Transform::from_translation(Vec3::new(0.0, 0.335, 0.0)),
+            ); // pair depth = 0.020
+            s.world.insert(rider_1, Collider::cuboid(0.25, 0.125, 0.25));
+            s.world.insert(rider_1, RigidBody::dynamic(1.0));
+
+            let rider_2 = s.world.spawn();
+            s.world.insert(
+                rider_2,
+                Transform::from_translation(Vec3::new(0.0, 0.543, 0.0)),
+            ); // pair depth = 0.042
+            s.world.insert(rider_2, Collider::cuboid(0.25, 0.125, 0.25));
+            s.world.insert(rider_2, RigidBody::dynamic(1.0));
+
+            if constrain_riders {
+                for r in [rider_1, rider_2] {
+                    s.world.insert(
+                        r,
+                        DistanceConstraint::new_max_length(5.0)
+                            .with_target_point(Vec3::new(0.0, 5.0, 0.0)),
+                    );
+                }
+            }
+
+            s.step().unwrap();
+            let col = s.world.try_column::<Transform>().unwrap();
+            [
+                col.get(base).unwrap().translation,
+                col.get(rider_1).unwrap().translation,
+                col.get(rider_2).unwrap().translation,
+            ]
+        };
+        let prop_via_uf = run_two_hop_oracle(false);
+        let prop_direct = run_two_hop_oracle(true);
+        for i in 0..3 {
+            assert_eq!(
+                (
+                    prop_via_uf[i].x.to_bits(),
+                    prop_via_uf[i].y.to_bits(),
+                    prop_via_uf[i].z.to_bits()
+                ),
+                (
+                    prop_direct[i].x.to_bits(),
+                    prop_direct[i].y.to_bits(),
+                    prop_direct[i].z.to_bits()
+                ),
+                "2-hop uf_union propagation diverged on body {i}: {:?} vs {:?}",
+                prop_via_uf[i],
+                prop_direct[i]
+            );
+        }
+        // Anti-double-projection & coupled-island bounds: single-pass Step 2 GS lifts `base`
+        // by exact `rhs_floor = 0.0045m` to `0.1095m` (double-projection would overshoot ~0.114m),
+        // and coupled propagation lifts `rider_2` to `~0.5566m` (without `uf_union`, isolated NAPGS
+        // on `(rider_1, rider_2)` would leave `rider_2` near `0.548m`).
+        assert!(
+            (prop_via_uf[0].y - 0.1095).abs() < 1.0e-4,
+            "base double-projected or unprojected: {:?}",
+            prop_via_uf[0]
+        );
+        assert!(
+            prop_via_uf[2].y > 0.554 && prop_via_uf[2].y < 0.562,
+            "rider_2 did not ride coupled constrained island: {:?}",
+            prop_via_uf
+        );
+    }
+
+    // J. Asymmetric vise tick-1 direction/step check, `baumgarte = 1.0` vise controls,
+    //    and 2-box multi-body static vise symmetry.
+    {
+        // Tick-1 asymmetric vise: start at x = +0.05 -> dL = 0.05, dR = 0.15 -> must step toward 0
+        // by exact `0.5 * baumgarte * (dL - dR) = 0.5 * 0.25 * (-0.10) = -0.0125` on substep 1.
+        let mut s_asym1 = default_sim(&app);
+        {
+            let mut cfg = s_asym1.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = None;
+            cfg.substeps = 1;
+            cfg.baumgarte = 0.25;
+            cfg.slop = 0.002;
+        }
+        for sx in [-0.9_f32, 0.9_f32] {
+            let w = s_asym1.world.spawn();
+            s_asym1
+                .world
+                .insert(w, Transform::from_translation(Vec3::new(sx, 0.0, 0.0)));
+            s_asym1.world.insert(w, Collider::cuboid(0.5, 2.0, 2.0));
+            s_asym1.world.insert(w, RigidBody::static_body());
+        }
+        let db = s_asym1.world.spawn();
+        s_asym1
+            .world
+            .insert(db, Transform::from_translation(Vec3::new(0.05, 0.0, 0.0)));
+        s_asym1.world.insert(db, Collider::cuboid(0.5, 0.5, 0.5));
+        s_asym1.world.insert(db, RigidBody::dynamic(1.0));
+        s_asym1.step().unwrap();
+        let x1 = s_asym1
+            .world
+            .try_column::<Transform>()
+            .unwrap()
+            .get(db)
+            .unwrap()
+            .translation
+            .x;
+        assert!(
+            (x1 - 0.0375).abs() < 1.0e-4,
+            "tick-1 asymmetric vise step mismatch: got {x1}, expected 0.0375"
+        );
+
+        // `baumgarte = 1.0` symmetric & asymmetric vise stability.
+        for &(start_x, tol) in &[(0.0_f32, 1.0e-6_f32), (0.05_f32, 1.0e-5_f32)] {
+            let mut sv1 = default_sim(&app);
+            {
+                let mut cfg = sv1.world.try_resource_mut::<PhysicsConfig>().unwrap();
+                cfg.gravity = Vec3::ZERO;
+                cfg.floor_y = None;
+                cfg.substeps = 2;
+                cfg.baumgarte = 1.0;
+                cfg.slop = 0.0;
+            }
+            for sx in [-0.9_f32, 0.9_f32] {
+                let w = sv1.world.spawn();
+                sv1.world
+                    .insert(w, Transform::from_translation(Vec3::new(sx, 0.0, 0.0)));
+                sv1.world.insert(w, Collider::cuboid(0.5, 2.0, 2.0));
+                sv1.world.insert(w, RigidBody::static_body());
+            }
+            let b = sv1.world.spawn();
+            sv1.world
+                .insert(b, Transform::from_translation(Vec3::new(start_x, 0.0, 0.0)));
+            sv1.world.insert(b, Collider::cuboid(0.5, 0.5, 0.5));
+            sv1.world.insert(b, RigidBody::dynamic(1.0));
+            sv1.steps(30).unwrap();
+            let p = sv1
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(b)
+                .unwrap()
+                .translation;
+            assert!(
+                p.is_finite() && p.x.abs() <= tol,
+                "baumgarte=1.0 vise (start_x={start_x}) failed to center: {p:?}"
+            );
+        }
+
+        // 2-box multi-body static vise: walls at x in [-1.9,-0.9] and [0.9,1.9], gap = 1.8m,
+        // two 1.0m boxes crushed symmetrically at x = -0.45 and +0.45.
+        let mut s2v = default_sim(&app);
+        {
+            let mut cfg = s2v.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = None;
+            cfg.substeps = 2;
+        }
+        for sx in [-1.4_f32, 1.4_f32] {
+            let w = s2v.world.spawn();
+            s2v.world
+                .insert(w, Transform::from_translation(Vec3::new(sx, 0.0, 0.0)));
+            s2v.world.insert(w, Collider::cuboid(0.5, 2.0, 2.0));
+            s2v.world.insert(w, RigidBody::static_body());
+        }
+        let bl = s2v.world.spawn();
+        s2v.world
+            .insert(bl, Transform::from_translation(Vec3::new(-0.45, 0.0, 0.0)));
+        s2v.world.insert(bl, Collider::cuboid(0.5, 0.5, 0.5));
+        s2v.world.insert(bl, RigidBody::dynamic(1.0));
+        let br = s2v.world.spawn();
+        s2v.world
+            .insert(br, Transform::from_translation(Vec3::new(0.45, 0.0, 0.0)));
+        s2v.world.insert(br, Collider::cuboid(0.5, 0.5, 0.5));
+        s2v.world.insert(br, RigidBody::dynamic(1.0));
+        s2v.steps(60).unwrap();
+        let col = s2v.world.try_column::<Transform>().unwrap();
+        let pl = col.get(bl).unwrap().translation;
+        let pr = col.get(br).unwrap().translation;
+        assert!(pl.is_finite() && pr.is_finite());
+        assert!(
+            (pl.x + pr.x).abs() < 1.0e-5 && pl.x < -0.35 && pr.x > 0.35,
+            "2-box vise lost symmetry or ejected: left={pl:?}, right={pr:?}"
+        );
+    }
+
+    // K. Reversed (top-to-bottom) spawn order on the 12-box stack preserves stability.
+    {
+        let mut s_rev = default_sim(&app);
+        {
+            let mut cfg = s_rev.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 2;
+            cfg.solver_iterations = 6;
+        }
+        let mut ids = Vec::with_capacity(12);
+        for i in (0..12).rev() {
+            let e = s_rev.world.spawn();
+            s_rev.world.insert(
+                e,
+                Transform::from_translation(Vec3::Y * (0.125 + 0.25 * (i as f32))),
+            );
+            s_rev.world.insert(e, Collider::cuboid(0.25, 0.125, 0.25));
+            s_rev.world.insert(e, RigidBody::dynamic(1.0));
+            ids.push(e);
+        }
+        s_rev.steps(600).unwrap();
+        let col = s_rev.world.try_column::<Transform>().unwrap();
+        let top_rev = col.get(ids[0]).unwrap().translation.y + 0.125;
+        let base_rev = col.get(ids[11]).unwrap().translation.y - 0.125;
+        let tel = s_rev.world.try_resource::<PhysicsTelemetry>().unwrap();
+        assert!((2.93..=3.01).contains(&top_rev), "rev top={top_rev}");
+        assert!((-0.012..=0.002).contains(&base_rev), "rev base={base_rev}");
+        assert!(
+            tel.max_penetration <= 0.012,
+            "rev mp={}",
+            tel.max_penetration
+        );
+        assert_eq!(tel.contact_count, 12);
+    }
+
+    // L. Sub-slop neighbor activation: box 0 rests inside `slop` on floor (`depth = 0.001 <= 0.002`)
+    //    while overlapping box 1 above (`depth = 0.042`, `rhs = 0.010`); box 0's floor contact
+    //    must engage automatically so box 0 does not sink below `-slop` while box 1 lifts.
+    {
+        let mut s_sub = default_sim(&app);
+        {
+            let mut cfg = s_sub.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 1;
+            cfg.baumgarte = 0.25;
+            cfg.slop = 0.002;
+        }
+        let b0 = s_sub.world.spawn();
+        s_sub
+            .world
+            .insert(b0, Transform::from_translation(Vec3::new(0.0, 0.124, 0.0))); // floor depth = 0.001 < slop
+        s_sub.world.insert(b0, Collider::cuboid(0.25, 0.125, 0.25));
+        s_sub.world.insert(b0, RigidBody::dynamic(1.0));
+
+        let b1 = s_sub.world.spawn();
+        s_sub
+            .world
+            .insert(b1, Transform::from_translation(Vec3::new(0.0, 0.332, 0.0))); // pair depth = 0.042 -> rhs = 0.010
+        s_sub.world.insert(b1, Collider::cuboid(0.25, 0.125, 0.25));
+        s_sub.world.insert(b1, RigidBody::dynamic(1.0));
+
+        s_sub.step().unwrap();
+        let col = s_sub.world.try_column::<Transform>().unwrap();
+        let y0 = col.get(b0).unwrap().translation.y;
+        let y1 = col.get(b1).unwrap().translation.y;
+        // Exact LCP: floor allows at most -0.001 sink (to y0 = 0.123 = 0.125 - slop), and pair separates by +0.010.
+        assert!(
+            (y0 - 0.123).abs() < 1.0e-5,
+            "sub-slop floor contact failed to resist neighbor push: y0={y0}"
+        );
+        assert!(
+            ((y1 - y0) - (0.332 - 0.124 + 0.010)).abs() < 1.0e-5,
+            "upper box separation mismatch: y0={y0}, y1={y1}"
+        );
+    }
+
+    // M. Boundary `(baumgarte, slop)` combinations and extreme `1e9:1` allowed mass ratio
+    //    (`1_000_000.0 kg` atop `0.001 kg`). Note: `(baumgarte = 1.0, slop = 0.0)` removes 100%
+    //    of overlap down to `0.0`, intentionally dropping resting contacts on alternating substeps
+    //    (discrete narrowphase requires nonzero overlap), so it is checked for finite/ordered
+    //    stability while `(1.0, 0.002)` and `(0.25, 0.0)` verify tight stack holding.
+    for &(b_val, s_val, min_top, max_mp) in &[
+        (1.0_f32, 0.002_f32, 2.95_f32, 0.008_f32),
+        (0.25_f32, 0.0_f32, 2.95_f32, 0.010_f32),
+        (1.0_f32, 0.0_f32, 1.50_f32, 0.20_f32),
+    ] {
+        let mut s_full = default_sim(&app);
+        {
+            let mut cfg = s_full.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 2;
+            cfg.solver_iterations = 6;
+            cfg.baumgarte = b_val;
+            cfg.slop = s_val;
+        }
+        let mut ids = Vec::with_capacity(12);
+        for i in 0..12 {
+            let e = s_full.world.spawn();
+            s_full.world.insert(
+                e,
+                Transform::from_translation(Vec3::Y * (0.125 + 0.25 * (i as f32))),
+            );
+            s_full.world.insert(e, Collider::cuboid(0.25, 0.125, 0.25));
+            s_full.world.insert(e, RigidBody::dynamic(1.0));
+            ids.push(e);
+        }
+        s_full.steps(180).unwrap();
+        let col = s_full.world.try_column::<Transform>().unwrap();
+        for &e in &ids {
+            assert!(col.get(e).unwrap().translation.is_finite());
+        }
+        let top_full = col.get(ids[11]).unwrap().translation.y + 0.125;
+        let tel = s_full.world.try_resource::<PhysicsTelemetry>().unwrap();
+        assert!(
+            (min_top..=3.01).contains(&top_full) && tel.max_penetration <= max_mp,
+            "baumgarte={b_val}/slop={s_val} stack out of bounds: top={top_full}, mp={}",
+            tel.max_penetration
+        );
+    }
+    {
+        let mut s_ext = default_sim(&app);
+        {
+            let mut cfg = s_ext.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.floor_y = Some(0.0);
+            cfg.substeps = 2;
+            cfg.solver_iterations = 6;
+        }
+        let light = s_ext.world.spawn();
+        s_ext.world.insert(
+            light,
+            Transform::from_translation(Vec3::new(0.0, 0.125, 0.0)),
+        );
+        s_ext
+            .world
+            .insert(light, Collider::cuboid(0.25, 0.125, 0.25));
+        s_ext.world.insert(light, RigidBody::dynamic(0.001));
+        let heavy = s_ext.world.spawn();
+        s_ext.world.insert(
+            heavy,
+            Transform::from_translation(Vec3::new(0.0, 0.375, 0.0)),
+        );
+        s_ext
+            .world
+            .insert(heavy, Collider::cuboid(0.25, 0.125, 0.25));
+        s_ext.world.insert(heavy, RigidBody::dynamic(1_000_000.0));
+        s_ext.steps(60).unwrap();
+        let col = s_ext.world.try_column::<Transform>().unwrap();
+        let p_light = col.get(light).unwrap().translation;
+        let p_heavy = col.get(heavy).unwrap().translation;
+        assert!(p_light.is_finite() && p_heavy.is_finite());
+        assert!(
+            p_light.y > -0.25 && p_heavy.y > 0.0,
+            "1e9:1 mass-ratio stack sank unexpectedly: light={p_light:?}, heavy={p_heavy:?}"
+        );
     }
 }

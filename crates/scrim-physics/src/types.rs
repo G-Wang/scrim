@@ -772,9 +772,9 @@ reflect! {
         pub gravity: Vec3 ["m/s^2"] [-1000.0..=1000.0] = Vec3::new(0.0, -9.81, 0.0),
         /// Fixed deterministic substeps executed per simulation tick (`1..=16`).
         pub substeps: u32 [1..=16] = 2,
-        /// Projected Gauss-Seidel velocity solver iterations per substep (`1..=32`).
+        /// Projected Gauss-Seidel velocity solver iterations per substep (`1..=32`); also scales the stateless per-island positional projection iteration cap (`min(4 * solver_iterations, 64)`) for unconstrained contact islands (dynamic islands coupled to enabled `DistanceConstraint`s use the fixed 4-pass interleaved rigid+contact pass).
         pub solver_iterations: u32 [1..=32] = 6,
-        /// Positional depenetration fraction applied per substep (`0.0..=1.0`).
+        /// Positional depenetration fraction applied per substep (`0.0..=1.0`; `0.0` disables positional separation).
         pub baumgarte: f32 [0.0..=1.0] = 0.25,
         /// Small penetration allowance (`m`) before positional separation engages.
         pub slop: f32 ["m"] [0.0..=0.5] = 0.002,

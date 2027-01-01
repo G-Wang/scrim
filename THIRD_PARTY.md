@@ -86,10 +86,14 @@ a PR is merged.
   Standard computational geometry formulations from Christer Ericson, *Real-Time Collision Detection*
   (Morgan Kaufmann, 2004, §5.1.9 and §4.4.1), implemented cleanly from published equations.
 
-- **Sequential Impulse (Projected Gauss–Seidel) Contact Solver** (`crates/scrim-physics/src/solver.rs`):
+- **Sequential Impulse (Projected Gauss–Seidel) Contact Solver & Accelerated Positional Projection** (`crates/scrim-physics/src/solver.rs`):
   Iterative impulse accumulation and Baumgarte positional stabilization formulation published by
-  Erin Catto ("Iterative Dynamics with Temporal Coherence", *GDC*, 2005), implemented cleanly
-  from published equations.
+  Erin Catto ("Iterative Dynamics with Temporal Coherence", *GDC*, 2005), paired with Nesterov
+  accelerated momentum (A. Beck & M. Teboulle, "A Fast Iterative Shrinkage-Thresholding Algorithm
+  for Linear Inverse Problems", *SIAM J. Imaging Sciences*, 2009) and gradient-scheme adaptive
+  momentum restart (B. O'Donoghue & E. Candès, "Adaptive Restart for Accelerated Gradient
+  Schemes", *Foundations of Computational Mathematics*, 2015), implemented cleanly from published
+  equations.
 
 - **Extended Position-Based Dynamics (XPBD) Compliance Formulation** (`crates/scrim-physics/src/constraints.rs`):
   Time-step-independent compliance (`α = compliance / h²`) and Rayleigh damping (`γ = compliance · damping / h`)
