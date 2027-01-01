@@ -40,6 +40,22 @@ pub struct ObstacleFootprint {
     pub blocks_path: bool,
 }
 
+struct BoxLocalExact {
+    ux: f64,
+    uz: f64,
+    wx: f64,
+    wz: f64,
+    shift_a: i32,
+    lx: Exp,
+    lz: Exp,
+    lx_over: Exp,
+    lx_under: Exp,
+    lz_over: Exp,
+    lz_under: Exp,
+    dx_out: Exp,
+    dz_out: Exp,
+}
+
 impl ObstacleFootprint {
     /// Builds a runtime footprint from validated obstacle pose & shape parameters.
     pub fn from_pose(
@@ -100,7 +116,7 @@ impl ObstacleFootprint {
     }
 
     #[inline]
-    fn is_finite_footprint(&self) -> bool {
+    pub(crate) fn is_finite_footprint(&self) -> bool {
         self.center.is_finite()
             && self.half_extents.is_finite()
             && self.axis_x.is_finite()
@@ -437,9 +453,8 @@ impl ObstacleFootprint {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn push_out_box_exact(&self, x: f32, z: f32, r: f64) -> Option<(Vec3, f32)> {
+    #[inline]
+    fn project_box_local_exact(&self, px: f64, pz: f64) -> Option<BoxLocalExact> {
         let hx = self.half_extents.x as f64;
         let hz = self.half_extents.z as f64;
         if hx < 0.0 || hz < 0.0 {
@@ -464,10 +479,9 @@ impl ObstacleFootprint {
         let wz_s = scale_by_pow2(wz, -shift_a);
         let hx_s = scale_by_pow2(hx, -shift_a);
         let hz_s = scale_by_pow2(hz, -shift_a);
-        let r_s = scale_by_pow2(r, -shift_a);
 
-        let ox = two_sum(x as f64, -(self.center.x as f64));
-        let oz = two_sum(z as f64, -(self.center.z as f64));
+        let ox = two_sum(px, -(self.center.x as f64));
+        let oz = two_sum(pz, -(self.center.z as f64));
         let lx = Exp::dot2_pairs(ox, ux_s, oz, uz_s);
         let lz = Exp::dot2_pairs(ox, wx_s, oz, wz_s);
 
@@ -499,19 +513,42 @@ impl ObstacleFootprint {
             Exp::zero()
         };
 
-        if !dx_out.is_zero() || !dz_out.is_zero() {
+        Some(BoxLocalExact {
+            ux,
+            uz,
+            wx,
+            wz,
+            shift_a,
+            lx,
+            lz,
+            lx_over,
+            lx_under,
+            lz_over,
+            lz_under,
+            dx_out,
+            dz_out,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_out_box_exact(&self, x: f32, z: f32, r: f64) -> Option<(Vec3, f32)> {
+        let b = self.project_box_local_exact(x as f64, z as f64)?;
+        let r_s = scale_by_pow2(r, -b.shift_a);
+
+        if !b.dx_out.is_zero() || !b.dz_out.is_zero() {
             let r_exp = Exp::from_scalar(r_s);
-            let (neg_margin, shift_r) = exp_open_disk_margin(&dx_out, &dz_out, &r_exp)?;
-            let (dnx, dnz, shift_d) = Exp::normalize_pair(&dx_out, &dz_out)?;
+            let (neg_margin, shift_r) = exp_open_disk_margin(&b.dx_out, &b.dz_out, &r_exp)?;
+            let (dnx, dnz, shift_d) = Exp::normalize_pair(&b.dx_out, &b.dz_out)?;
             let fx = dnx.approx();
             let fz = dnz.approx();
             let dist_n = (fx * fx + fz * fz).sqrt();
             let ln_x = fx / dist_n;
             let ln_z = fz / dist_n;
             let wn = Vec3::new(
-                (ux * ln_x + wx * ln_z) as f32,
+                (b.ux * ln_x + b.wx * ln_z) as f32,
                 0.0,
-                (uz * ln_x + wz * ln_z) as f32,
+                (b.uz * ln_x + b.wz * ln_z) as f32,
             );
             let wn = try_normalize_xz(wn).unwrap_or(self.axis_x);
             let dist_s = scale_by_pow2(dist_n, shift_d);
@@ -521,18 +558,18 @@ impl ObstacleFootprint {
             } else {
                 0.0
             };
-            Some((wn, scale_by_pow2(depth_s, shift_a) as f32))
+            Some((wn, scale_by_pow2(depth_s, b.shift_a) as f32))
         } else {
             // Point center lies inside or on the core box `[-hx, hx] × [-hz, hz]`.
-            let pen_x = if lx.sign() >= 0 {
-                lx_over.negated()
+            let pen_x = if b.lx.sign() >= 0 {
+                b.lx_over.negated()
             } else {
-                lx_under.negated()
+                b.lx_under.negated()
             };
-            let pen_z = if lz.sign() >= 0 {
-                lz_over.negated()
+            let pen_z = if b.lz.sign() >= 0 {
+                b.lz_over.negated()
             } else {
-                lz_under.negated()
+                b.lz_under.negated()
             };
             if r == 0.0 && (pen_x.sign() <= 0 || pen_z.sign() <= 0) {
                 return None;
@@ -540,13 +577,92 @@ impl ObstacleFootprint {
             let mut pen_diff = pen_x;
             pen_diff.sub_exp(&pen_z);
             if pen_diff.sign() <= 0 {
-                let sign = if lx.sign() >= 0 { 1.0 } else { -1.0 };
-                let depth = scale_by_pow2(pen_x.approx() + r_s, shift_a);
+                let sign = if b.lx.sign() >= 0 { 1.0 } else { -1.0 };
+                let depth = scale_by_pow2(pen_x.approx() + r_s, b.shift_a);
                 Some((self.axis_x * sign, depth as f32))
             } else {
-                let sign = if lz.sign() >= 0 { 1.0 } else { -1.0 };
-                let depth = scale_by_pow2(pen_z.approx() + r_s, shift_a);
+                let sign = if b.lz.sign() >= 0 { 1.0 } else { -1.0 };
+                let depth = scale_by_pow2(pen_z.approx() + r_s, b.shift_a);
                 Some((self.axis_z * sign, depth as f32))
+            }
+        }
+    }
+
+    /// Computes the exact `f64` unit XZ outward normal from this obstacle's footprint at
+    /// `(px, pz)` using the same error-free `Exp` projections as [`Self::push_out_xz`].
+    ///
+    /// Returns `None` when inputs are non-finite, half-extents are negative, the vertical band is
+    /// inverted, or `(px, pz)` sits concentrically at a cylinder center (`dist <= 1e-9`, matching
+    /// `push_out_cylinder_exact`) or degenerate zero-extent box center so callers do not fabricate
+    /// an arbitrary half-plane normal.
+    pub(crate) fn outward_normal_xz_f64(&self, px: f64, pz: f64) -> Option<[f64; 2]> {
+        if !px.is_finite()
+            || !pz.is_finite()
+            || !self.is_finite_footprint()
+            || self.min_y > self.max_y
+        {
+            return None;
+        }
+        let canon = |v: f64| if v == 0.0 { 0.0 } else { v };
+        match self.kind {
+            ObstacleShape::Cylinder => {
+                if self.half_extents.x < 0.0 {
+                    return None;
+                }
+                let dx = Exp::from_two_sum(px, -(self.center.x as f64));
+                let dz = Exp::from_two_sum(pz, -(self.center.z as f64));
+                let (dnx, dnz, shift_d) = Exp::normalize_pair(&dx, &dz)?;
+                let fx = dnx.approx();
+                let fz = dnz.approx();
+                let dist_n = (fx * fx + fz * fz).sqrt();
+                let dist = scale_by_pow2(dist_n, shift_d);
+                if !dist.is_finite() || dist <= 1e-9 || dist_n <= 0.0 {
+                    return None;
+                }
+                Some([canon(fx / dist_n), canon(fz / dist_n)])
+            }
+            ObstacleShape::Box => {
+                let b = self.project_box_local_exact(px, pz)?;
+                let (raw_x, raw_z) = if !b.dx_out.is_zero() || !b.dz_out.is_zero() {
+                    let (dnx, dnz, _) = Exp::normalize_pair(&b.dx_out, &b.dz_out)?;
+                    let fx = dnx.approx();
+                    let fz = dnz.approx();
+                    let dist_n = (fx * fx + fz * fz).sqrt();
+                    if !dist_n.is_finite() || dist_n <= 0.0 {
+                        return None;
+                    }
+                    let ln_x = fx / dist_n;
+                    let ln_z = fz / dist_n;
+                    (b.ux * ln_x + b.wx * ln_z, b.uz * ln_x + b.wz * ln_z)
+                } else {
+                    let pen_x = if b.lx.sign() >= 0 {
+                        b.lx_over.negated()
+                    } else {
+                        b.lx_under.negated()
+                    };
+                    let pen_z = if b.lz.sign() >= 0 {
+                        b.lz_over.negated()
+                    } else {
+                        b.lz_under.negated()
+                    };
+                    if pen_x.sign() <= 0 && pen_z.sign() <= 0 && b.lx.is_zero() && b.lz.is_zero() {
+                        return None;
+                    }
+                    let mut pen_diff = pen_x;
+                    pen_diff.sub_exp(&pen_z);
+                    if pen_diff.sign() <= 0 {
+                        let sign = if b.lx.sign() >= 0 { 1.0 } else { -1.0 };
+                        (b.ux * sign, b.uz * sign)
+                    } else {
+                        let sign = if b.lz.sign() >= 0 { 1.0 } else { -1.0 };
+                        (b.wx * sign, b.wz * sign)
+                    }
+                };
+                let len = (raw_x * raw_x + raw_z * raw_z).sqrt();
+                if !len.is_finite() || len <= 1e-12 {
+                    return None;
+                }
+                Some([canon(raw_x / len), canon(raw_z / len)])
             }
         }
     }

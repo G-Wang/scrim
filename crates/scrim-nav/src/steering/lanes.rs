@@ -105,6 +105,11 @@ impl<'a> Obstacles<'a> {
         Self { items, index }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_indexed(&self) -> bool {
+        !self.index.is_empty()
+    }
+
     // Within seven and a half metres, truncation can move the signed
     // integer coordinates at most eight apart, so the cells are adjacent.
     // The broad test uses at most (4 + 2) + 1.5. A cylinder push uses at

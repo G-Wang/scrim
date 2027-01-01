@@ -1057,11 +1057,1837 @@ fn move_along_surface_for_push_out(
     Ok(best_return)
 }
 
+const MAX_MULTI_ESCAPE_ACTIVE: usize = 8;
+/// Maximum straight-line distance (`m`) explored by [`try_multi_obstacle_escape`].
+/// Strictly below `3.0 m` so `Obstacles::visit(cur_pos, Some(cand), radius, ...)` is guaranteed
+/// to cover every indexed cylinder (`r <= 4.0`, `radius <= 2.0`, `6.0 + 1.375 = 7.375 < 7.5 m`
+/// Lean-proved truncation-safe stripe reach in `lanes.rs`) with bit-exact indexed-vs-direct
+/// parity and zero multi-meter teleports.
+const MAX_MULTI_ESCAPE_DIST: f64 = 2.75;
+
+#[inline]
+fn same_obstacle_footprint(a: &ObstacleFootprint, b: &ObstacleFootprint) -> bool {
+    let bits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+    a.kind == b.kind
+        && bits(a.center.x) == bits(b.center.x)
+        && bits(a.center.y) == bits(b.center.y)
+        && bits(a.center.z) == bits(b.center.z)
+        && bits(a.half_extents.x) == bits(b.half_extents.x)
+        && bits(a.half_extents.y) == bits(b.half_extents.y)
+        && bits(a.half_extents.z) == bits(b.half_extents.z)
+        && bits(a.axis_x.x) == bits(b.axis_x.x)
+        && bits(a.axis_x.z) == bits(b.axis_x.z)
+        && bits(a.axis_z.x) == bits(b.axis_z.x)
+        && bits(a.axis_z.z) == bits(b.axis_z.z)
+        && bits(a.min_y) == bits(b.min_y)
+        && bits(a.max_y) == bits(b.max_y)
+}
+
+#[inline]
+fn push_unique_obs(
+    list: &mut [ObstacleFootprint; MAX_MULTI_ESCAPE_ACTIVE],
+    len: &mut usize,
+    obs: ObstacleFootprint,
+) -> bool {
+    if list[..*len]
+        .iter()
+        .any(|existing| same_obstacle_footprint(existing, &obs))
+    {
+        return false;
+    }
+    if *len < MAX_MULTI_ESCAPE_ACTIVE {
+        list[*len] = obs;
+        *len += 1;
+        return true;
+    }
+    false
+}
+
+/// Records the up to `MAX_MULTI_ESCAPE_ACTIVE` most recently pushed distinct obstacles in LRU
+/// order so early-pass contacts cannot evict a late-pass multi-obstacle wedge.
+#[inline]
+fn push_recent_obs(
+    list: &mut [ObstacleFootprint; MAX_MULTI_ESCAPE_ACTIVE],
+    len: &mut usize,
+    obs: ObstacleFootprint,
+) {
+    if let Some(pos) = list[..*len]
+        .iter()
+        .position(|existing| same_obstacle_footprint(existing, &obs))
+    {
+        list[pos..*len].rotate_left(1);
+        return;
+    }
+    if *len < MAX_MULTI_ESCAPE_ACTIVE {
+        list[*len] = obs;
+        *len += 1;
+    } else {
+        list.rotate_left(1);
+        list[MAX_MULTI_ESCAPE_ACTIVE - 1] = obs;
+    }
+}
+
+#[inline]
+fn normalize_xz_f64(x: f64, z: f64) -> Option<[f64; 2]> {
+    let peak = dmath::max_f64(x.abs(), z.abs());
+    if !peak.is_finite() || peak <= 1e-18 {
+        return None;
+    }
+    let sx = x / peak;
+    let sz = z / peak;
+    let len = (sx * sx + sz * sz).sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let nx = sx / len;
+    let nz = sz / len;
+    Some([
+        if nx == 0.0 { 0.0 } else { nx },
+        if nz == 0.0 { 0.0 } else { nz },
+    ])
+}
+
+/// Finds the unique unit XZ direction maximizing `min_k (w · normals[k])` over `S¹`, returning
+/// `Some((w, cos_min))` iff `cos_min > 1e-6`, or `None` when the normals positively span `ℝ²`
+/// (including antiparallel head-on pinches).
+///
+/// Exact comparison with canonical `(x.to_bits(), z.to_bits())` tie-breaking makes the selected
+/// unit direction bit-exact invariant under arbitrary permutations of `normals`.
+fn escape_cone_bisector_f64(normals: &[[f64; 2]]) -> Option<([f64; 2], f64)> {
+    let m = normals.len();
+    if m == 0 {
+        return None;
+    }
+    let mut best: Option<([f64; 2], f64)> = None;
+    let mut eval_dir = |d: [f64; 2]| {
+        let mut min_dot = 2.0_f64;
+        for n in normals {
+            let dot = d[0] * n[0] + d[1] * n[1];
+            if dot < min_dot {
+                min_dot = dot;
+            }
+        }
+        if min_dot <= 1e-6 {
+            return;
+        }
+        let beats = match best {
+            None => true,
+            Some((bd_dir, bd)) => {
+                min_dot > bd
+                    || (min_dot == bd
+                        && (d[0].to_bits(), d[1].to_bits())
+                            < (bd_dir[0].to_bits(), bd_dir[1].to_bits()))
+            }
+        };
+        if beats {
+            best = Some((d, min_dot));
+        }
+    };
+    for &n in normals {
+        let canon_n = [
+            if n[0] == 0.0 { 0.0 } else { n[0] },
+            if n[1] == 0.0 { 0.0 } else { n[1] },
+        ];
+        eval_dir(canon_n);
+    }
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let sx = normals[i][0] + normals[j][0];
+            let sz = normals[i][1] + normals[j][1];
+            if sx * sx + sz * sz > 1e-12
+                && let Some(bis) = normalize_xz_f64(sx, sz)
+            {
+                eval_dir(bis);
+            }
+        }
+    }
+    best
+}
+
+/// Returns the symmetric `f32` ULP magnitude around `v` (`max(|next_up - v|, |v - next_down|)`)
+/// so exact negative powers of two (e.g. `-65_536.0_f32`) do not underestimate ULP by 2×.
+#[inline]
+fn sym_ulp_f32(v: f32) -> f32 {
+    dmath::max((v.next_up() - v).abs(), (v - v.next_down()).abs())
+}
+
+/// Computes a directional grazing margin along `obs`'s outward normal at `pos` so mixed-magnitude
+/// coordinates (e.g. `x ≈ 1, z ≈ 1e5`) do not inflate grazing tolerance along a fine axis by the
+/// coarse orthogonal axis ULP.
+#[inline]
+fn obs_graze_margin(obs: &ObstacleFootprint, pos: Vec3) -> f32 {
+    let ulp_x = sym_ulp_f32(pos.x);
+    let ulp_z = sym_ulp_f32(pos.z);
+    let dir_ulp = match obs.outward_normal_xz_f64(pos.x as f64, pos.z as f64) {
+        Some([nx, nz]) => (nx.abs() as f32) * ulp_x + (nz.abs() as f32) * ulp_z,
+        None => dmath::min(ulp_x, ulp_z),
+    };
+    dmath::max(1e-4, dir_ulp * 3.0)
+}
+
+/// Computes directional tangent padding along the unit normal perpendicular to supporting tangent
+/// ray `[tx, tz]` (matching the obstacle's exact outward normal at the tangency point `T`) so
+/// mixed-magnitude coordinates neither over-pad fine-axis tangencies nor under-pad coarse-axis
+/// tangencies.
+#[inline]
+fn tangent_ray_pad([tx, tz]: [f64; 2], pos: Vec3) -> f64 {
+    let ulp_x = sym_ulp_f32(pos.x) as f64;
+    let ulp_z = sym_ulp_f32(pos.z) as f64;
+    let dir_ulp = tz.abs() * ulp_x + tx.abs() * ulp_z;
+    dmath::max_f64(1e-4, dir_ulp * 2.0)
+}
+
+/// Returns `true` iff `obs` is clear at `pos` yet stepping 1 representable `f32` ULP inward along
+/// both axes of `-outward_normal` re-enters `obs.push_out_xz(..., radius)` — matching the exact
+/// clearance boundary left by [`push_out_target_clear`] with zero arbitrary meter tolerances
+/// (diagonal stepping is intentionally paired with `probe_sole_active_fallback` so mixed-magnitude
+/// coordinates cannot falsely trap an open straight or wall-tangent escape).
+#[inline]
+fn is_one_ulp_grazing(obs: &ObstacleFootprint, pos: Vec3, radius: f32) -> bool {
+    let Some([nx, nz]) = obs.outward_normal_xz_f64(pos.x as f64, pos.z as f64) else {
+        return false;
+    };
+    let ix = step_f32_toward(pos.x, (-nx) as f32);
+    let iz = step_f32_toward(pos.z, (-nz) as f32);
+    obs.push_out_xz(Vec3::new(ix, pos.y, iz), radius).is_some()
+}
+
+/// Computes the two exact zero-trig `f64` supporting tangent unit rays from `(bx, bz)` around an
+/// inflated circle `(cx, cz, r_infl + eff_pad)` where `eff_pad = min(pad, 0.5 * (d - r_infl))`
+/// for any strictly clear circle (`d > r_infl`). Falls back to exact `±90°` perpendicular grazing
+/// rays only when `d <= r_infl`.
+fn circle_tangent_rays_f64(
+    cx: f64,
+    cz: f64,
+    r_infl: f64,
+    bx: f64,
+    bz: f64,
+    pad: f64,
+) -> [Option<[f64; 2]>; 2] {
+    let vx = cx - bx;
+    let vz = cz - bz;
+    let d_sq = vx * vx + vz * vz;
+    if !d_sq.is_finite() || d_sq <= 1e-24 {
+        return [None, None];
+    }
+    let d = d_sq.sqrt();
+    let ux = vx / d;
+    let uz = vz / d;
+    let px = -uz;
+    let pz = ux;
+    let clearance = d - r_infl;
+    if clearance > 0.0 {
+        let eff_pad = dmath::min_f64(dmath::max_f64(pad, 0.0), clearance * 0.5);
+        let r_pad = r_infl + eff_pad;
+        if r_pad <= 0.0 {
+            let ray = normalize_xz_f64(ux, uz);
+            return [ray, ray];
+        }
+        if d > r_pad {
+            let sin_a = r_pad / d;
+            let cos_a = dmath::max_f64((d - r_pad) * (d + r_pad), 0.0).sqrt() / d;
+            return [
+                normalize_xz_f64(cos_a * ux + sin_a * px, cos_a * uz + sin_a * pz),
+                normalize_xz_f64(cos_a * ux - sin_a * px, cos_a * uz - sin_a * pz),
+            ];
+        }
+    }
+    [normalize_xz_f64(px, pz), normalize_xz_f64(-px, -pz)]
+}
+
+/// Computes the exact zero-trig `f64` supporting tangent rays from `(bx, bz)` around a clear
+/// obstacle (`Cylinder` or rotated `Box`) inflated by `radius + eff_pad`.
+///
+/// Modeling clear blockers by their exact tangent cone instead of a `180°` half-plane prevents
+/// nearby clear obstacles from falsely closing genuinely open escape cones.
+fn blocker_tangent_rays_f64(
+    obs: &ObstacleFootprint,
+    bx: f64,
+    bz: f64,
+    radius: f32,
+    pad: f64,
+) -> [Option<[f64; 2]>; 2] {
+    if !bx.is_finite() || !bz.is_finite() || !obs.is_finite_footprint() || obs.min_y > obs.max_y {
+        return [None, None];
+    }
+    let r_ag = dmath::max_f64(radius as f64, 0.0);
+    match obs.kind {
+        ObstacleShape::Cylinder => {
+            let r_infl = dmath::max_f64(obs.half_extents.x as f64, 0.0) + r_ag;
+            circle_tangent_rays_f64(
+                obs.center.x as f64,
+                obs.center.z as f64,
+                r_infl,
+                bx,
+                bz,
+                pad,
+            )
+        }
+        ObstacleShape::Box => {
+            let hx = dmath::max_f64(obs.half_extents.x as f64, 0.0);
+            let hz = dmath::max_f64(obs.half_extents.z as f64, 0.0);
+            let ax_x = obs.axis_x.x as f64;
+            let ax_z = obs.axis_x.z as f64;
+            let az_x = obs.axis_z.x as f64;
+            let az_z = obs.axis_z.z as f64;
+            let cx0 = obs.center.x as f64;
+            let cz0 = obs.center.z as f64;
+            let dx = bx - cx0;
+            let dz = bz - cz0;
+            let lx = dx * ax_x + dz * ax_z;
+            let lz = dx * az_x + dz * az_z;
+            let qx = dmath::max_f64(lx.abs() - hx, 0.0);
+            let qz = dmath::max_f64(lz.abs() - hz, 0.0);
+            let dist_box = (qx * qx + qz * qz).sqrt();
+            if !dist_box.is_finite() {
+                return [None, None];
+            }
+            let clearance = dist_box - r_ag;
+            if clearance <= 0.0 {
+                if let Some([nx, nz]) = obs.outward_normal_xz_f64(bx, bz) {
+                    return [normalize_xz_f64(-nz, nx), normalize_xz_f64(nz, -nx)];
+                }
+                return [None, None];
+            }
+            let eff_pad = dmath::min_f64(dmath::max_f64(pad, 0.0), clearance * 0.5);
+            let Some([ucx, ucz]) = normalize_xz_f64(cx0 - bx, cz0 - bz) else {
+                return [None, None];
+            };
+            let mut best_ccw: Option<(f64, [f64; 2])> = None;
+            let mut best_cw: Option<(f64, [f64; 2])> = None;
+            let mut consider = |t: [f64; 2]| {
+                let cross = ucx * t[1] - ucz * t[0];
+                let dot = ucx * t[0] + ucz * t[1];
+                let ang_key = 1.0 - dot;
+                if cross >= 0.0 {
+                    if best_ccw.as_ref().is_none_or(|(bk, _)| ang_key > *bk) {
+                        best_ccw = Some((ang_key, t));
+                    }
+                } else if best_cw.as_ref().is_none_or(|(bk, _)| ang_key > *bk) {
+                    best_cw = Some((ang_key, t));
+                }
+            };
+            for sx in [-1.0_f64, 1.0_f64] {
+                for sz in [-1.0_f64, 1.0_f64] {
+                    let vx = cx0 + sx * hx * ax_x + sz * hz * az_x;
+                    let vz = cz0 + sx * hx * ax_z + sz * hz * az_z;
+                    for t in circle_tangent_rays_f64(vx, vz, r_ag, bx, bz, eff_pad)
+                        .into_iter()
+                        .flatten()
+                    {
+                        consider(t);
+                    }
+                }
+            }
+            [best_ccw.map(|(_, t)| t), best_cw.map(|(_, t)| t)]
+        }
+    }
+}
+
+/// Computes exact `f64` boundary intersection points of two overlapping inflated cylinders.
+fn circle_circle_intersections_f64(
+    a: &ObstacleFootprint,
+    b: &ObstacleFootprint,
+    radius: f32,
+) -> [Option<[f64; 2]>; 2] {
+    if a.kind != ObstacleShape::Cylinder || b.kind != ObstacleShape::Cylinder {
+        return [None, None];
+    }
+    let r_ag = dmath::max_f64(radius as f64, 0.0);
+    let r0 = dmath::max_f64(a.half_extents.x as f64, 0.0) + r_ag;
+    let r1 = dmath::max_f64(b.half_extents.x as f64, 0.0) + r_ag;
+    if r0 <= 0.0 || r1 <= 0.0 {
+        return [None, None];
+    }
+    let dx = (b.center.x as f64) - (a.center.x as f64);
+    let dz = (b.center.z as f64) - (a.center.z as f64);
+    let d_sq = dx * dx + dz * dz;
+    if !d_sq.is_finite() || d_sq <= 1e-24 {
+        return [None, None];
+    }
+    let d = d_sq.sqrt();
+    if d >= r0 + r1 || d <= (r0 - r1).abs() {
+        return [None, None];
+    }
+    let aa = ((r0 - r1) * (r0 + r1) + d_sq) / (2.0 * d);
+    let h_sq = (r0 - aa) * (r0 + aa);
+    if !h_sq.is_finite() || h_sq <= 0.0 {
+        return [None, None];
+    }
+    let h = h_sq.sqrt();
+    let ux = dx / d;
+    let uz = dz / d;
+    let mx = (a.center.x as f64) + aa * ux;
+    let mz = (a.center.z as f64) + aa * uz;
+    [
+        Some([mx - h * uz, mz + h * ux]),
+        Some([mx + h * uz, mz - h * ux]),
+    ]
+}
+
+#[inline]
+fn multi_escape_better(
+    cur_pos: Vec3,
+    cand_pos: Vec3,
+    best: Option<(f64, Vec3, Option<NavPoint>)>,
+) -> Option<f64> {
+    let dx = (cand_pos.x as f64) - (cur_pos.x as f64);
+    let dz = (cand_pos.z as f64) - (cur_pos.z as f64);
+    let d2 = dx * dx + dz * dz;
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let beats = match best {
+        None => true,
+        Some((bd, bp, _)) => {
+            d2 < bd
+                || (d2 == bd
+                    && (
+                        canon(cand_pos.x).to_bits(),
+                        canon(cand_pos.y).to_bits(),
+                        canon(cand_pos.z).to_bits(),
+                    ) < (
+                        canon(bp.x).to_bits(),
+                        canon(bp.y).to_bits(),
+                        canon(bp.z).to_bits(),
+                    ))
+        }
+    };
+    beats.then_some(d2)
+}
+
+enum MultiCandCheck {
+    Clear(Vec3, Option<NavPoint>),
+    OffSurface,
+    Blocked {
+        landed_pos: Vec3,
+        landed_np: Option<NavPoint>,
+        worst_active_hit: Option<(ObstacleFootprint, Vec3, f32)>,
+        first_new_blocker: Option<ObstacleFootprint>,
+    },
+}
+
+struct MultiEscapeCtx<'a> {
+    mesh: &'a NavMesh,
+    cur_np: Option<NavPoint>,
+    cur_pos: Vec3,
+    radius: f32,
+    area_mask: u32,
+    candidates: &'a Obstacles<'a>,
+    snap_to_surface: bool,
+}
+
+impl<'a> MultiEscapeCtx<'a> {
+    fn validate_candidate(
+        &self,
+        cand_pos: Vec3,
+        active: &[ObstacleFootprint],
+        known_blockers: &[ObstacleFootprint],
+        wall_out_n: Option<Vec3>,
+    ) -> Result<MultiCandCheck, Error> {
+        let (landed_pos, landed_np) = if self.snap_to_surface && !self.mesh.is_empty() {
+            if let Some(anchor_np) = self.cur_np {
+                let stepped = match wall_out_n {
+                    Some(out_n) => try_wall_edge_surface_point(
+                        self.mesh,
+                        anchor_np,
+                        cand_pos,
+                        out_n,
+                        self.area_mask,
+                    ),
+                    None => {
+                        try_connected_surface_point(self.mesh, anchor_np, cand_pos, self.area_mask)
+                    }
+                };
+                let Some(np) = stepped else {
+                    return Ok(MultiCandCheck::OffSurface);
+                };
+                (np.pos, Some(np))
+            } else {
+                (clamp_nav_pos(cand_pos), None)
+            }
+        } else {
+            (clamp_nav_pos(cand_pos), self.cur_np)
+        };
+
+        let dx = (landed_pos.x as f64) - (self.cur_pos.x as f64);
+        let dz = (landed_pos.z as f64) - (self.cur_pos.z as f64);
+        if dx * dx + dz * dz > MAX_MULTI_ESCAPE_DIST * MAX_MULTI_ESCAPE_DIST {
+            return Ok(MultiCandCheck::OffSurface);
+        }
+
+        // When crossing onto a different polygon, collect the piecewise-linear connected surface
+        // legs via `raycast_nav_checked` so non-coplanar crests, dips, and stepped risers check
+        // exact surface non-tunneling without heap allocations. Every leg lies on the XZ segment
+        // `[cur_pos.xz, landed_pos.xz]`, preserving `lanes.rs` indexed-vs-direct parity.
+        let mut surf_legs = [(Vec3::ZERO, Vec3::ZERO); 32];
+        let mut n_legs = 0usize;
+        let mut use_surf_legs = false;
+        if self.snap_to_surface
+            && !self.mesh.is_empty()
+            && let (Some(anchor_np), Some(np)) = (self.cur_np, landed_np)
+            && np.poly != anchor_np.poly
+        {
+            let start_np = if anchor_np.pos == self.cur_pos {
+                anchor_np
+            } else {
+                NavPoint {
+                    pos: self.cur_pos,
+                    poly: anchor_np.poly,
+                    dist_sq: 0.0,
+                }
+            };
+            let mut last_poly_entry = start_np.pos;
+            let mut last_p = start_np.pos;
+            let mut legs_overflow = false;
+            let (hit, _) =
+                raycast_nav_checked(self.mesh, start_np, landed_pos, self.area_mask, |la, lb| {
+                    last_poly_entry = la;
+                    last_p = lb;
+                    if n_legs < surf_legs.len() {
+                        surf_legs[n_legs] = (la, lb);
+                        n_legs += 1;
+                        false
+                    } else {
+                        legs_overflow = true;
+                        true
+                    }
+                })?;
+            if legs_overflow {
+                return Ok(MultiCandCheck::OffSurface);
+            }
+            if hit.hit_wall {
+                if hit.poly != np.poly {
+                    return Ok(MultiCandCheck::OffSurface);
+                }
+                if hit.point != last_p {
+                    if n_legs >= surf_legs.len() {
+                        return Ok(MultiCandCheck::OffSurface);
+                    }
+                    surf_legs[n_legs] = (last_p, hit.point);
+                    n_legs += 1;
+                    last_p = hit.point;
+                }
+            } else if hit.poly != np.poly {
+                // `raycast_nav_checked` returned early (`disp_len <= 1e-6` or `t_exit >= 1.0 -
+                // 1e-6`) before crossing into `np.poly`. Only allow a direct final riser leg
+                // `(last_p, landed_pos)` when an actual portal edge connecting `hit.poly` to
+                // `np.poly` intersects the 2D segment `(last_poly_entry, landed_pos)` so 3+
+                // polygon chains across a raised intermediate crest are never collapsed into a
+                // straight 3D chord.
+                let verts = self.mesh.vertices();
+                let direct_portal_crossed =
+                    self.mesh.polys().get(hit.poly as usize).is_some_and(|p| {
+                        let n = p.verts.len();
+                        let s0 = [last_poly_entry.x as f64, last_poly_entry.z as f64];
+                        let s1 = [landed_pos.x as f64, landed_pos.z as f64];
+                        (0..n).any(|ei| {
+                            if p.neighbors[ei] != Some(np.poly) {
+                                return false;
+                            }
+                            let va = verts[p.verts[ei] as usize];
+                            let vb = verts[p.verts[(ei + 1) % n] as usize];
+                            segments_intersect_xz_exact(
+                                s0,
+                                s1,
+                                [va.x as f64, va.z as f64],
+                                [vb.x as f64, vb.z as f64],
+                            )
+                        })
+                    });
+                if !direct_portal_crossed {
+                    return Ok(MultiCandCheck::OffSurface);
+                }
+            }
+            if landed_pos != last_p {
+                if n_legs >= surf_legs.len() {
+                    return Ok(MultiCandCheck::OffSurface);
+                }
+                surf_legs[n_legs] = (last_p, landed_pos);
+                n_legs += 1;
+            }
+            if n_legs > 0 {
+                use_surf_legs = true;
+            }
+        }
+
+        let mut any_blocked = false;
+        let mut worst_active_hit: Option<(ObstacleFootprint, Vec3, f32)> = None;
+        let mut first_new_blocker: Option<ObstacleFootprint> = None;
+
+        self.candidates
+            .visit(self.cur_pos, Some(landed_pos), self.radius, |obs| {
+                let is_active = active.iter().any(|a| same_obstacle_footprint(a, obs));
+                let is_known = is_active
+                    || known_blockers
+                        .iter()
+                        .any(|b| same_obstacle_footprint(b, obs));
+                if let Some((n_h, p_h)) = obs.push_out_xz(landed_pos, self.radius) {
+                    any_blocked = true;
+                    if is_active {
+                        if worst_active_hit.as_ref().is_none_or(|(_, _, bp)| p_h > *bp) {
+                            worst_active_hit = Some((*obs, n_h, p_h));
+                        }
+                    } else if !is_known && first_new_blocker.is_none() {
+                        first_new_blocker = Some(*obs);
+                    }
+                } else if obs.push_out_xz(self.cur_pos, self.radius).is_none() {
+                    let tunnels = if use_surf_legs {
+                        surf_legs[..n_legs].iter().any(|&(la, lb)| {
+                            obs.blocked_interval_on_segment(la, lb, self.radius)
+                                .is_some()
+                        })
+                    } else {
+                        obs.blocked_interval_on_segment(self.cur_pos, landed_pos, self.radius)
+                            .is_some()
+                    };
+                    if tunnels {
+                        any_blocked = true;
+                        if !is_known && first_new_blocker.is_none() {
+                            first_new_blocker = Some(*obs);
+                        }
+                    }
+                }
+                Ok(None)
+            })?;
+
+        // On sloped polygons (especially elevated ramps where `ULP(y) >> ULP(x)`), `find_path`
+        // calls `nearest_point` -> `closest_point_on_poly`, which projects perpendicular to the
+        // 3D triangle plane and can shift `(x, z)` by up to `~0.5 * slope * ULP(y)`. Reject
+        // candidates whose re-projection lands back inside or tunnels through any obstacle so
+        // `find_path` stays clear and indexed parity stays within `MAX_MULTI_ESCAPE_DIST`.
+        if self.snap_to_surface
+            && let Some(np) = landed_np
+            && self
+                .mesh
+                .polys()
+                .get(np.poly as usize)
+                .is_some_and(|p| p.aabb_min.y != p.aabb_max.y)
+        {
+            let (reproj, _) = self.mesh.closest_point_on_poly(np.poly, landed_pos);
+            if reproj != landed_pos {
+                let rdx = (reproj.x as f64) - (self.cur_pos.x as f64);
+                let rdz = (reproj.z as f64) - (self.cur_pos.z as f64);
+                if rdx * rdx + rdz * rdz > MAX_MULTI_ESCAPE_DIST * MAX_MULTI_ESCAPE_DIST {
+                    return Ok(MultiCandCheck::OffSurface);
+                }
+                let seg_a = if use_surf_legs {
+                    landed_pos
+                } else {
+                    self.cur_pos
+                };
+                self.candidates
+                    .visit(seg_a, Some(reproj), self.radius, |obs| {
+                        let is_active = active.iter().any(|a| same_obstacle_footprint(a, obs));
+                        let is_known = is_active
+                            || known_blockers
+                                .iter()
+                                .any(|b| same_obstacle_footprint(b, obs));
+                        if let Some((n_h, p_h)) = obs.push_out_xz(reproj, self.radius) {
+                            any_blocked = true;
+                            if is_active {
+                                if worst_active_hit.as_ref().is_none_or(|(_, _, bp)| p_h > *bp) {
+                                    worst_active_hit = Some((*obs, n_h, p_h));
+                                }
+                            } else if !is_known && first_new_blocker.is_none() {
+                                first_new_blocker = Some(*obs);
+                            }
+                        } else if obs.push_out_xz(self.cur_pos, self.radius).is_none()
+                            && obs
+                                .blocked_interval_on_segment(seg_a, reproj, self.radius)
+                                .is_some()
+                        {
+                            any_blocked = true;
+                            if !is_known && first_new_blocker.is_none() {
+                                first_new_blocker = Some(*obs);
+                            }
+                        }
+                        Ok(None)
+                    })?;
+            }
+        }
+
+        if !any_blocked {
+            Ok(MultiCandCheck::Clear(landed_pos, landed_np))
+        } else {
+            Ok(MultiCandCheck::Blocked {
+                landed_pos,
+                landed_np,
+                worst_active_hit,
+                first_new_blocker,
+            })
+        }
+    }
+}
+
+struct EscapeRay {
+    anchor_x: f64,
+    anchor_z: f64,
+    dir_x: f64,
+    dir_z: f64,
+    dir_y: f64,
+    s_init: f64,
+    s_max: f64,
+}
+
+struct BlockedSample {
+    pos: Vec3,
+    np: Option<NavPoint>,
+    worst_active: Option<(ObstacleFootprint, Vec3, f32)>,
+}
+
+impl<'a> MultiEscapeCtx<'a> {
+    fn probe_ray(
+        &self,
+        ray: EscapeRay,
+        active: &[ObstacleFootprint],
+        known_blockers: &[ObstacleFootprint],
+        wall_out_n: Option<Vec3>,
+        record_blocker: &mut Option<ObstacleFootprint>,
+    ) -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+        let mut hit_non_active = false;
+        self.probe_ray_inner(
+            ray,
+            active,
+            known_blockers,
+            wall_out_n,
+            record_blocker,
+            &mut hit_non_active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_ray_inner(
+        &self,
+        ray: EscapeRay,
+        active: &[ObstacleFootprint],
+        known_blockers: &[ObstacleFootprint],
+        wall_out_n: Option<Vec3>,
+        record_blocker: &mut Option<ObstacleFootprint>,
+        hit_non_active: &mut bool,
+    ) -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+        let dom_dir = dmath::max_f64(ray.dir_x.abs(), ray.dir_z.abs());
+        if dom_dir <= 1e-12 || ray.s_max < 0.0 {
+            return Ok(None);
+        }
+        let max_coord_f64 = MAX_NAV_COORD as f64;
+        let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let base_y = canon(self.cur_pos.y);
+        let polys = self.mesh.polys();
+        let from_cur_pos =
+            ray.anchor_x == (self.cur_pos.x as f64) && ray.anchor_z == (self.cur_pos.z as f64);
+        let mut s_cand = dmath::clamp_f64(ray.s_init, 0.0, ray.s_max);
+        let mut step_scale = 1.0_f64;
+        let mut non_active_scale = 1.0_f64;
+        let mut consecutive_base_non_active = 0usize;
+        let mut last_landed = self.cur_pos;
+
+        for iter in 0..16 {
+            let cx = dmath::clamp_f64(
+                ray.anchor_x + ray.dir_x * s_cand,
+                -max_coord_f64,
+                max_coord_f64,
+            ) as f32;
+            let cz = dmath::clamp_f64(
+                ray.anchor_z + ray.dir_z * s_cand,
+                -max_coord_f64,
+                max_coord_f64,
+            ) as f32;
+            let base = Vec3::new(canon(cx), base_y, canon(cz));
+            let ux = step_f32_toward(base.x, ray.dir_x as f32);
+            let uz = step_f32_toward(base.z, ray.dir_z as f32);
+            let dx_abs = (ux - base.x).abs();
+            let dz_abs = (uz - base.z).abs();
+            let cand_x = Vec3::new(ux, base.y, base.z);
+            let cand_z = Vec3::new(base.x, base.y, uz);
+            let both = Vec3::new(ux, base.y, uz);
+            let (first_axis, second_axis) = if dx_abs > 0.0 && (dz_abs == 0.0 || dx_abs <= dz_abs) {
+                (cand_x, cand_z)
+            } else {
+                (cand_z, cand_x)
+            };
+
+            let mut best_clear: Option<(f64, Vec3, Option<NavPoint>)> = None;
+            let mut any_on_surface = false;
+            let mut base_hit_non_active = false;
+            let mut rep_blocked: Option<BlockedSample> = None;
+            for (idx, cand) in [base, first_axis, second_axis, both]
+                .into_iter()
+                .enumerate()
+            {
+                if idx > 0 && cand == base {
+                    continue;
+                }
+                match self.validate_candidate(cand, active, known_blockers, wall_out_n)? {
+                    MultiCandCheck::Clear(p, np) => {
+                        any_on_surface = true;
+                        if let Some(d2) = multi_escape_better(self.cur_pos, p, best_clear) {
+                            best_clear = Some((d2, p, np));
+                        }
+                    }
+                    MultiCandCheck::OffSurface => {}
+                    MultiCandCheck::Blocked {
+                        landed_pos,
+                        landed_np,
+                        worst_active_hit,
+                        first_new_blocker,
+                    } => {
+                        any_on_surface = true;
+                        if idx == 0 && worst_active_hit.is_none() {
+                            base_hit_non_active = true;
+                        }
+                        if record_blocker.is_none()
+                            && let Some(nb) = first_new_blocker
+                        {
+                            *record_blocker = Some(nb);
+                        }
+                        if rep_blocked.is_none() {
+                            rep_blocked = Some(BlockedSample {
+                                pos: landed_pos,
+                                np: landed_np,
+                                worst_active: worst_active_hit,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some((_, p, np)) = best_clear {
+                return Ok(Some((p, np)));
+            }
+            if !any_on_surface {
+                break;
+            }
+
+            let step_x = if dx_abs > 0.0 && ray.dir_x.abs() > 1e-12 {
+                (dx_abs as f64) / ray.dir_x.abs()
+            } else {
+                f64::INFINITY
+            };
+            let step_z = if dz_abs > 0.0 && ray.dir_z.abs() > 1e-12 {
+                (dz_abs as f64) / ray.dir_z.abs()
+            } else {
+                f64::INFINITY
+            };
+            let min_axis_step = dmath::min_f64(step_x, step_z);
+            let xz_step = if min_axis_step.is_finite() {
+                min_axis_step
+            } else {
+                dmath::max_f64(dx_abs as f64, dz_abs as f64) / dom_dir
+            };
+
+            let mut pen_step = 0.0_f64;
+            let mut slope_y_step = 0.0_f64;
+            let mut non_active_stride = 0.0_f64;
+            if let Some(sample) = rep_blocked {
+                if sample.worst_active.is_none() {
+                    if from_cur_pos && base_hit_non_active {
+                        // Ray originates at `cur_pos` and its on-ray `base` sample cleared all
+                        // active obstacles yet hit a non-active blocker. Allow one 1-ULP step in
+                        // case `f32` rounding barely grazed a blocker, then stop immediately and
+                        // hand the blocker to the outer refinement round.
+                        step_scale = 1.0;
+                        consecutive_base_non_active += 1;
+                        if consecutive_base_non_active >= 2 || s_cand >= ray.s_max {
+                            *hit_non_active = true;
+                            break;
+                        }
+                    } else {
+                        // Either the ray is anchored off `cur_pos` (Sections 2 & 3, where advancing
+                        // `s_cand` rotates segment `[cur_pos, cand]` and can clear a grazing chord
+                        // blocker) or only an off-ray ULP neighbor hit a non-active blocker while
+                        // `base` was off-surface; sweep geometrically toward `ray.s_max`.
+                        consecutive_base_non_active = 0;
+                        non_active_stride = dmath::max_f64(1e-3, xz_step) * non_active_scale;
+                        non_active_scale = dmath::min_f64(non_active_scale * 2.0, 4096.0);
+                    }
+                } else {
+                    consecutive_base_non_active = 0;
+                    non_active_scale = 1.0;
+                    if iter == 0 {
+                        last_landed = sample.pos;
+                    } else {
+                        let progressed = ((sample.pos.x as f64) - (last_landed.x as f64))
+                            * ray.dir_x
+                            + ((sample.pos.z as f64) - (last_landed.z as f64)) * ray.dir_z
+                            > 0.0;
+                        if !progressed {
+                            step_scale = dmath::min_f64(step_scale * 2.0, 512.0);
+                            if let Some(np) = sample.np
+                                && polys
+                                    .get(np.poly as usize)
+                                    .is_some_and(|p| p.aabb_min.y != p.aabb_max.y)
+                            {
+                                let y_ulp = sym_ulp_f32(sample.pos.y);
+                                slope_y_step = (y_ulp as f64) * 0.5;
+                            }
+                        } else {
+                            last_landed = sample.pos;
+                            step_scale = 1.0;
+                        }
+                    }
+                    if let Some((obs_h, n_h, p_h)) = sample.worst_active
+                        && p_h > 0.0
+                    {
+                        let dot_h = (n_h.x as f64) * ray.dir_x + (n_h.z as f64) * ray.dir_z;
+                        let cp = p_h as f64;
+                        let mut est = if dot_h > 1e-3 {
+                            cp / dot_h
+                        } else if obs_h.kind == ObstacleShape::Cylinder {
+                            let r_eff = dmath::max_f64(obs_h.half_extents.x as f64, 0.0)
+                                + dmath::max_f64(self.radius as f64, 0.0);
+                            (2.0 * r_eff * cp).sqrt()
+                        } else {
+                            cp / 1e-3
+                        };
+                        if ray.dir_y != 0.0
+                            && let Some(v_step) = vertical_band_exit_s(
+                                sample.pos.y as f64,
+                                (obs_h.min_y as f64) - 0.5,
+                                (obs_h.max_y as f64) + 0.5,
+                                ray.dir_y,
+                            )
+                            && v_step > 0.0
+                            && v_step < est
+                        {
+                            est = v_step;
+                        }
+                        pen_step = dmath::min_f64(est, ray.s_max);
+                    }
+                }
+            }
+
+            let base_step = dmath::max_f64(dmath::max_f64(xz_step, pen_step), slope_y_step);
+            let step_advance = dmath::max_f64(base_step * step_scale, non_active_stride);
+            let s_next = s_cand + step_advance;
+            let s_next = if s_next == s_cand {
+                s_cand.next_up()
+            } else {
+                s_next
+            };
+            if !s_next.is_finite() {
+                break;
+            }
+            if s_next > ray.s_max {
+                if s_cand < ray.s_max {
+                    s_cand = ray.s_max;
+                    continue;
+                }
+                break;
+            }
+            s_cand = s_next;
+        }
+        Ok(None)
+    }
+
+    /// Walks piecewise-linear connected surface legs along `(dir_x, dir_z)` up to `ray_cap` via
+    /// `raycast_nav_checked`, probing connected polygon legs that clear every obstacle in `active`
+    /// with each leg's true slope `dir_y`. Handles steep-to-flat ramps, crests/peaks, flat-to-steep
+    /// transitions, wall-terminated rays, and stepped portal risers without chord collapse.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_surface_ray(
+        &self,
+        dir_x: f64,
+        dir_z: f64,
+        ray_cap: f64,
+        grid_ulp: f64,
+        active: &[ObstacleFootprint],
+        known_blockers: &[ObstacleFootprint],
+        record_blocker: &mut Option<ObstacleFootprint>,
+    ) -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+        let bx = self.cur_pos.x as f64;
+        let bz = self.cur_pos.z as f64;
+        let max_coord_f64 = MAX_NAV_COORD as f64;
+        let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let end_x = dmath::clamp_f64(bx + dir_x * ray_cap, -max_coord_f64, max_coord_f64) as f32;
+        let end_z = dmath::clamp_f64(bz + dir_z * ray_cap, -max_coord_f64, max_coord_f64) as f32;
+        let raw_end = Vec3::new(canon(end_x), canon(self.cur_pos.y), canon(end_z));
+
+        if self.snap_to_surface
+            && !self.mesh.is_empty()
+            && let Some(np) = self.cur_np
+        {
+            let start_np = if np.pos == self.cur_pos {
+                np
+            } else {
+                NavPoint {
+                    pos: self.cur_pos,
+                    poly: np.poly,
+                    dist_sq: 0.0,
+                }
+            };
+            if dist_sq_xz(start_np.pos, raw_end) > 1e-12 {
+                let mut clear_legs = [(0.0_f64, 0.0_f64, 0.0_f64); 16];
+                let mut n_clear = 0usize;
+                let mut last_p = start_np.pos;
+                let mut push_leg = |leg_a: Vec3, leg_b: Vec3| -> bool {
+                    if n_clear >= clear_legs.len() {
+                        return true;
+                    }
+                    let s0 = ((leg_a.x as f64) - bx) * dir_x + ((leg_a.z as f64) - bz) * dir_z;
+                    let s1 = ((leg_b.x as f64) - bx) * dir_x + ((leg_b.z as f64) - bz) * dir_z;
+                    let leg_len = s1 - s0;
+                    if leg_len <= 1e-12 {
+                        return false;
+                    }
+                    if let Some((s_rel, s_rel_hi)) = ray_clear_interval_over_active(
+                        leg_a,
+                        leg_b,
+                        dir_x,
+                        dir_z,
+                        active,
+                        self.radius,
+                    ) {
+                        let s_abs = dmath::clamp_f64(s0 + s_rel, 0.0, ray_cap);
+                        let s_hi_abs = dmath::clamp_f64(s0 + s_rel_hi, s_abs, ray_cap);
+                        let s_lim = if s_rel_hi < leg_len - 1e-9 {
+                            s_hi_abs
+                        } else {
+                            dmath::min_f64(
+                                ray_cap,
+                                dmath::max_f64(s_abs, s_hi_abs) + grid_ulp * 8.0,
+                            )
+                        };
+                        let y_ulp = dmath::max_f64(
+                            sym_ulp_f32(leg_a.y) as f64,
+                            sym_ulp_f32(leg_b.y) as f64,
+                        );
+                        let leg_dir_y = if leg_len > dmath::max_f64(1e-6, y_ulp * 2.0) {
+                            ((leg_b.y as f64) - (leg_a.y as f64)) / leg_len
+                        } else {
+                            0.0
+                        };
+                        clear_legs[n_clear] = (s_abs, s_lim, leg_dir_y);
+                        n_clear += 1;
+                        return n_clear >= clear_legs.len();
+                    }
+                    false
+                };
+                let (hit, _) = raycast_nav_checked(
+                    self.mesh,
+                    start_np,
+                    raw_end,
+                    self.area_mask,
+                    |leg_a, leg_b| {
+                        last_p = leg_b;
+                        push_leg(leg_a, leg_b)
+                    },
+                )?;
+                if hit.hit_wall {
+                    let _ = push_leg(last_p, hit.point);
+                }
+                for &(s_init, s_max, dir_y) in &clear_legs[..n_clear] {
+                    let mut leg_blocker = None;
+                    let mut hit_non_active = false;
+                    if let Some((p, np)) = self.probe_ray_inner(
+                        EscapeRay {
+                            anchor_x: bx,
+                            anchor_z: bz,
+                            dir_x,
+                            dir_z,
+                            dir_y,
+                            s_init,
+                            s_max,
+                        },
+                        active,
+                        known_blockers,
+                        None,
+                        &mut leg_blocker,
+                        &mut hit_non_active,
+                    )? {
+                        return Ok(Some((p, np)));
+                    }
+                    if let Some(nb) = leg_blocker {
+                        if record_blocker.is_none() {
+                            *record_blocker = Some(nb);
+                        }
+                        break;
+                    }
+                    if hit_non_active {
+                        break;
+                    }
+                }
+                return Ok(None);
+            }
+            let ray_end = if let Some(sp) =
+                try_connected_surface_point(self.mesh, start_np, raw_end, self.area_mask)
+            {
+                sp.pos
+            } else {
+                raw_end
+            };
+            if let Some((s_init, s_hi)) = ray_clear_interval_over_active(
+                self.cur_pos,
+                ray_end,
+                dir_x,
+                dir_z,
+                active,
+                self.radius,
+            ) {
+                let ray_s = ((ray_end.x as f64) - bx) * dir_x + ((ray_end.z as f64) - bz) * dir_z;
+                let dir_y = if ray_s > 1e-12 {
+                    ((ray_end.y as f64) - (self.cur_pos.y as f64)) / ray_s
+                } else {
+                    0.0
+                };
+                return self.probe_ray(
+                    EscapeRay {
+                        anchor_x: bx,
+                        anchor_z: bz,
+                        dir_x,
+                        dir_z,
+                        dir_y,
+                        s_init,
+                        s_max: dmath::min_f64(ray_cap, dmath::max_f64(s_init, s_hi)),
+                    },
+                    active,
+                    known_blockers,
+                    None,
+                    record_blocker,
+                );
+            }
+            return Ok(None);
+        }
+
+        if let Some((s_init, s_hi)) =
+            ray_clear_interval_over_active(self.cur_pos, raw_end, dir_x, dir_z, active, self.radius)
+        {
+            return self.probe_ray(
+                EscapeRay {
+                    anchor_x: bx,
+                    anchor_z: bz,
+                    dir_x,
+                    dir_z,
+                    dir_y: 0.0,
+                    s_init,
+                    s_max: dmath::min_f64(ray_cap, dmath::max_f64(s_init, s_hi)),
+                },
+                active,
+                known_blockers,
+                None,
+                record_blocker,
+            );
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_wall_tangents(
+        &self,
+        normals: &[[f64; 2]],
+        max_pen_f64: f64,
+        grid_ulp: f64,
+        geom_cap: f64,
+        active: &[ObstacleFootprint],
+        known_blockers: &[ObstacleFootprint],
+        record_blocker: &mut Option<ObstacleFootprint>,
+    ) -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+        if !self.snap_to_surface || self.mesh.is_empty() {
+            return Ok(None);
+        }
+        let Some(anchor_np) = self.cur_np else {
+            return Ok(None);
+        };
+        let polys = self.mesh.polys();
+        let Some(poly) = polys.get(anchor_np.poly as usize) else {
+            return Ok(None);
+        };
+        if (poly.area_mask & self.area_mask) == 0 {
+            return Ok(None);
+        }
+        let verts = self.mesh.vertices();
+        let n = poly.verts.len();
+        let bx = self.cur_pos.x as f64;
+        let bz = self.cur_pos.z as f64;
+        let max_coord_f64 = MAX_NAV_COORD as f64;
+        let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let near_wall_tol = dmath::max_f64(dmath::max_f64(max_pen_f64 * 1.5, 2e-4), grid_ulp * 2.0);
+        let is_sloped_poly = poly.aabb_min.y != poly.aabb_max.y;
+        let mut best: Option<(f64, Vec3, Option<NavPoint>)> = None;
+
+        for ei in 0..n {
+            let is_blocking = match poly.neighbors[ei] {
+                None => true,
+                Some(nb) => (polys[nb as usize].area_mask & self.area_mask) == 0,
+            };
+            if !is_blocking {
+                continue;
+            }
+            let va = verts[poly.verts[ei] as usize];
+            let vb = verts[poly.verts[(ei + 1) % n] as usize];
+            let va_x = va.x as f64;
+            let va_z = va.z as f64;
+            let ex = (vb.x as f64) - va_x;
+            let ez = (vb.z as f64) - va_z;
+            let e_len_sq = ex * ex + ez * ez;
+            let e_len = e_len_sq.sqrt();
+            if e_len <= 1e-9 {
+                continue;
+            }
+            let tx = ex / e_len;
+            let tz = ez / e_len;
+            let out_n = Vec3::new((-tz) as f32, 0.0, tx as f32);
+            let u_raw = ((bx - va_x) * ex + (bz - va_z) * ez) / e_len_sq;
+            let u_clamped = dmath::clamp_f64(u_raw, 0.0, 1.0);
+            let proj_x = va_x + ex * u_clamped;
+            let proj_z = va_z + ez * u_clamped;
+            let seg_dx = bx - proj_x;
+            let seg_dz = bz - proj_z;
+            let d_perp_sq = seg_dx * seg_dx + seg_dz * seg_dz;
+            if d_perp_sq > near_wall_tol * near_wall_tol
+                || d_perp_sq >= MAX_MULTI_ESCAPE_DIST * MAX_MULTI_ESCAPE_DIST
+            {
+                continue;
+            }
+            let max_along_edge = (MAX_MULTI_ESCAPE_DIST * MAX_MULTI_ESCAPE_DIST - d_perp_sq).sqrt();
+            let va_y = va.y as f64;
+            let edge_dy = (vb.y as f64) - va_y;
+            let proj_y_64 = if is_sloped_poly {
+                va_y + edge_dy * u_clamped
+            } else {
+                self.cur_pos.y as f64
+            };
+            let proj_y = canon(proj_y_64 as f32);
+
+            for (dir_x, dir_z, edge_sign, v_end) in
+                [(tx, tz, 1.0_f64, vb), (-tx, -tz, -1.0_f64, va)]
+            {
+                let mut min_t_dot = 2.0_f64;
+                for nk in normals {
+                    let d = dir_x * nk[0] + dir_z * nk[1];
+                    if d < min_t_dot {
+                        min_t_dot = d;
+                    }
+                }
+                if min_t_dot <= 1e-6 {
+                    continue;
+                }
+                let wall_lin = if min_t_dot > 1e-4 {
+                    (max_pen_f64 + grid_ulp * 2.0) / min_t_dot
+                } else {
+                    max_along_edge
+                };
+                let wall_cap = dmath::min_f64(
+                    max_along_edge,
+                    dmath::max_f64(
+                        dmath::min_f64(wall_lin * 1.25 + 1e-4, geom_cap),
+                        grid_ulp * 16.0,
+                    ),
+                );
+                let w_end_x =
+                    dmath::clamp_f64(proj_x + dir_x * wall_cap, -max_coord_f64, max_coord_f64)
+                        as f32;
+                let w_end_z =
+                    dmath::clamp_f64(proj_z + dir_z * wall_cap, -max_coord_f64, max_coord_f64)
+                        as f32;
+                // Linear edge elevation along `[va, vb]` stays exact on sloped diagonal
+                // walls even when `(w_end_x, w_end_z)` rounds 0.5 ULP outside the edge.
+                let dir_y = if is_sloped_poly {
+                    edge_sign * edge_dy / e_len
+                } else {
+                    0.0
+                };
+                let w_end_y = if is_sloped_poly {
+                    canon(dmath::clamp_f64(
+                        proj_y_64 + dir_y * wall_cap,
+                        -max_coord_f64,
+                        max_coord_f64,
+                    ) as f32)
+                } else {
+                    proj_y
+                };
+                let w_start = Vec3::new(canon(proj_x as f32), proj_y, canon(proj_z as f32));
+                let w_end = Vec3::new(canon(w_end_x), w_end_y, canon(w_end_z));
+                let mut found_on_edge = false;
+                if let Some((s_init, s_hi)) = ray_clear_interval_over_active(
+                    w_start,
+                    w_end,
+                    dir_x,
+                    dir_z,
+                    active,
+                    self.radius,
+                ) && let Some((p, np)) = self.probe_ray(
+                    EscapeRay {
+                        anchor_x: proj_x,
+                        anchor_z: proj_z,
+                        dir_x,
+                        dir_z,
+                        dir_y,
+                        s_init,
+                        s_max: dmath::min_f64(wall_cap, dmath::max_f64(s_init, s_hi)),
+                    },
+                    active,
+                    known_blockers,
+                    Some(out_n),
+                    record_blocker,
+                )? {
+                    if let Some(d2) = multi_escape_better(self.cur_pos, p, best) {
+                        best = Some((d2, p, np));
+                    }
+                    found_on_edge = true;
+                }
+                // Also check the finite edge vertex `v_end` if within `wall_cap` (catching
+                // tight corner escapes when `s_init` overshoots the edge length).
+                if !found_on_edge {
+                    let vdx = (v_end.x as f64) - proj_x;
+                    let vdz = (v_end.z as f64) - proj_z;
+                    if vdx * dir_x + vdz * dir_z > 0.0
+                        && vdx * vdx + vdz * vdz <= wall_cap * wall_cap
+                    {
+                        let v_cand = Vec3::new(canon(v_end.x), canon(v_end.y), canon(v_end.z));
+                        if let MultiCandCheck::Clear(p, np) =
+                            self.validate_candidate(v_cand, active, known_blockers, Some(out_n))?
+                            && let Some(d2) = multi_escape_better(self.cur_pos, p, best)
+                        {
+                            best = Some((d2, p, np));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(_, p, np)| (p, np)))
+    }
+}
+
+/// Computes the earliest clear sub-interval `[s_lo, s_hi]` (relative to `start` along `(dir_x,
+/// dir_z)`) on the straight segment `[start, ray_end]` that is free of every obstacle in `active`,
+/// or `None` if `active` covers the entire segment.
+fn ray_clear_interval_over_active(
+    start: Vec3,
+    ray_end: Vec3,
+    dir_x: f64,
+    dir_z: f64,
+    active: &[ObstacleFootprint],
+    radius: f32,
+) -> Option<(f64, f64)> {
+    let seg_s = ((ray_end.x as f64) - (start.x as f64)) * dir_x
+        + ((ray_end.z as f64) - (start.z as f64)) * dir_z;
+    if !seg_s.is_finite() || seg_s <= 0.0 || active.len() > MAX_MULTI_ESCAPE_ACTIVE {
+        return None;
+    }
+    let mut intervals = [(0.0_f64, 0.0_f64, false); MAX_MULTI_ESCAPE_ACTIVE];
+    let mut n_iv = 0usize;
+    for obs in active {
+        match obs.blocked_interval_on_segment(start, ray_end, radius) {
+            None => {
+                if obs.push_out_xz(ray_end, radius).is_some() {
+                    if obs.push_out_xz(start, radius).is_some() {
+                        return None;
+                    }
+                    intervals[n_iv] = (1.0, 1.0, true);
+                    n_iv += 1;
+                }
+            }
+            Some((t0, t1)) => {
+                let a = dmath::clamp_f64(t0 as f64, 0.0, 1.0);
+                let b = dmath::clamp_f64(t1 as f64, a, 1.0);
+                let blocks_end = b >= 1.0 && obs.push_out_xz(ray_end, radius).is_some();
+                if a <= 0.0 && blocks_end {
+                    return None;
+                }
+                intervals[n_iv] = (a, b, blocks_end);
+                n_iv += 1;
+            }
+        }
+    }
+
+    let mut t = 0.0_f64;
+    for _ in 0..=n_iv {
+        let mut advanced = false;
+        for &(a, b, blocks_end) in &intervals[..n_iv] {
+            if a <= t && (t < b || (blocks_end && t <= 1.0)) {
+                if blocks_end {
+                    return None;
+                }
+                if b > t {
+                    t = b;
+                    advanced = true;
+                }
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    if intervals[..n_iv]
+        .iter()
+        .any(|&(a, b, blocks_end)| a <= t && (t < b || (blocks_end && t >= 1.0)))
+    {
+        return None;
+    }
+    let mut t_hi = 1.0_f64;
+    for &(a, _, _) in &intervals[..n_iv] {
+        if a > t && a < t_hi {
+            t_hi = a;
+        }
+    }
+    Some((seg_s * t, seg_s * t_hi))
+}
+
+/// Resolves simultaneous multi-obstacle contacts left overlapping after the 3 sequential
+/// Gauss–Seidel passes (e.g., an acute two-cylinder wedge where resolving the second obstacle
+/// quantizes the agent back inside the first at the exact same representable `f32` point).
+///
+/// Only commits a position strictly clear of **all** obstacles on the connected walkable surface
+/// without tunneling along the walkable surface through any obstacle clear at `cur_pos`, so
+/// genuinely trapped agents (head-on pinches, closed obstacle pockets, wall traps) never drift or
+/// deepen overlap.
+fn try_multi_obstacle_escape(
+    ctx: &MultiEscapeCtx<'_>,
+    initial_active: &[ObstacleFootprint],
+    max_pen: f32,
+) -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+    if initial_active.len() < 2 {
+        return Ok(None);
+    }
+
+    let bx = ctx.cur_pos.x as f64;
+    let bz = ctx.cur_pos.z as f64;
+    let base_ulp = dmath::max_f64(
+        sym_ulp_f32(ctx.cur_pos.x) as f64,
+        sym_ulp_f32(ctx.cur_pos.z) as f64,
+    );
+    let sloped_y_ulp = if ctx.snap_to_surface
+        && let Some(np) = ctx.cur_np
+        && ctx
+            .mesh
+            .polys()
+            .get(np.poly as usize)
+            .is_some_and(|p| p.aabb_min.y != p.aabb_max.y)
+    {
+        sym_ulp_f32(ctx.cur_pos.y) as f64
+    } else {
+        0.0
+    };
+    let grid_ulp = dmath::max_f64(base_ulp, sloped_y_ulp);
+
+    // Separate strictly overlapping obstacles (`active`, genuine 180° half-plane constraints at
+    // `cur_pos`) from strictly clear obstacles (`clear_blockers`, modeled via exact zero-trig
+    // supporting tangent rays so they never falsely close an open escape cone). When only a single
+    // obstacle strictly overlaps `cur_pos` (the post-`push_out_target_clear` stall in `#329`,
+    // wall-assisted wedges, and head-on coaxial pinches), promote only exact 1-ULP opposing grazing
+    // neighbors (`opposes_sole && is_one_ulp_grazing`) into `active` so clear opposing obstacles
+    // (`8e-5 m` at origin or `1.6 cm` at `z = 99_970`) never close an open cone.
+    let mut active = [initial_active[0]; MAX_MULTI_ESCAPE_ACTIVE];
+    let mut n_active = 0usize;
+    let mut clear_blockers = [initial_active[0]; MAX_MULTI_ESCAPE_ACTIVE];
+    let mut n_clear_blockers = 0usize;
+    for &obs in initial_active {
+        if obs.push_out_xz(ctx.cur_pos, ctx.radius).is_some() {
+            push_unique_obs(&mut active, &mut n_active, obs);
+        }
+    }
+    if n_active == 0 {
+        return Ok(None);
+    }
+    let promote_one_ulp_graze = n_active == 1;
+    let sole_active_normal = if promote_one_ulp_graze {
+        active[0].outward_normal_xz_f64(bx, bz)
+    } else {
+        None
+    };
+    for &obs in initial_active {
+        if obs.push_out_xz(ctx.cur_pos, ctx.radius).is_some() {
+            continue;
+        }
+        let opposes_sole = sole_active_normal.is_some_and(|sn| {
+            obs.outward_normal_xz_f64(bx, bz)
+                .is_some_and(|on| sn[0] * on[0] + sn[1] * on[1] < -1e-6)
+        });
+        if promote_one_ulp_graze
+            && opposes_sole
+            && is_one_ulp_grazing(&obs, ctx.cur_pos, ctx.radius)
+        {
+            push_unique_obs(&mut active, &mut n_active, obs);
+        } else {
+            push_unique_obs(&mut clear_blockers, &mut n_clear_blockers, obs);
+        }
+    }
+    let promoted_grazing = promote_one_ulp_graze && n_active > 1;
+    if (n_active + n_clear_blockers) < 2 {
+        return Ok(None);
+    }
+
+    let max_pen_f64 = dmath::max_f64(max_pen as f64, 0.0);
+    let max_coord_f64 = MAX_NAV_COORD as f64;
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
+
+    // Constrained fallback when `n_active == 1` promoted 1-ULP grazing obstacles that closed either
+    // the half-plane cone or a wall-tangent escape: probes ONLY the sole strictly overlapping
+    // obstacle's outward normal and wall tangents against `active[..1]` (treating promoted grazing
+    // neighbors as `known_blockers` rather than `180°` half-plane walls, with no sideways tangent
+    // jumps so coaxial antiparallel pinches remain strictly blocked).
+    let probe_sole_active_fallback = |active_slice: &[ObstacleFootprint],
+                                      geom_cap: f64|
+     -> Result<Option<(Vec3, Option<NavPoint>)>, Error> {
+        let Some([snx, snz]) = sole_active_normal else {
+            return Ok(None);
+        };
+        let mut fb_best: Option<(f64, Vec3, Option<NavPoint>)> = None;
+        // Intentionally keep `sole_cap` tight to `active[0]`'s own penetration depth (plus ULP
+        // margin) so trapped pinches never leapfrog across distant geometry along `sole_normal`.
+        let sole_cap = dmath::min_f64(
+            MAX_MULTI_ESCAPE_DIST,
+            dmath::max_f64(max_pen_f64 * 1.25 + grid_ulp * 4.0 + 1e-4, grid_ulp * 16.0),
+        );
+        let mut ignored_blocker = None;
+        if let Some((p, np)) = ctx.probe_surface_ray(
+            snx,
+            snz,
+            sole_cap,
+            grid_ulp,
+            &active_slice[..1],
+            &active_slice[1..],
+            &mut ignored_blocker,
+        )? && let Some(d2) = multi_escape_better(ctx.cur_pos, p, fb_best)
+        {
+            fb_best = Some((d2, p, np));
+        }
+        if let Some((p, np)) = ctx.probe_wall_tangents(
+            &[[snx, snz]],
+            max_pen_f64,
+            grid_ulp,
+            geom_cap,
+            &active_slice[..1],
+            &active_slice[1..],
+            &mut ignored_blocker,
+        )? && let Some(d2) = multi_escape_better(ctx.cur_pos, p, fb_best)
+        {
+            fb_best = Some((d2, p, np));
+        }
+        Ok(fb_best.map(|(_, p, np)| (p, np)))
+    };
+
+    for round in 0..3 {
+        let mut normals = [[0.0_f64; 2]; MAX_MULTI_ESCAPE_ACTIVE];
+        let mut n_normals = 0usize;
+        let mut min_obs_r = f64::INFINITY;
+        for obs in &active[..n_active] {
+            if let Some(n) = obs.outward_normal_xz_f64(bx, bz) {
+                normals[n_normals] = n;
+                n_normals += 1;
+            }
+            let r_i = match obs.kind {
+                ObstacleShape::Cylinder => dmath::max_f64(obs.half_extents.x as f64, 0.0),
+                ObstacleShape::Box => {
+                    let hx = dmath::max_f64(obs.half_extents.x as f64, 0.0);
+                    let hz = dmath::max_f64(obs.half_extents.z as f64, 0.0);
+                    (hx * hx + hz * hz).sqrt()
+                }
+            } + dmath::max_f64(ctx.radius as f64, 0.0);
+            if r_i < min_obs_r {
+                min_obs_r = r_i;
+            }
+        }
+        if !min_obs_r.is_finite() {
+            min_obs_r = 0.0;
+        }
+        let geom_cap = dmath::max_f64(max_pen_f64 * 8.0, min_obs_r * 2.0) + 1.0;
+
+        let Some(([wx, wz], cos_min)) = escape_cone_bisector_f64(&normals[..n_normals]) else {
+            if round == 0 && promoted_grazing {
+                return probe_sole_active_fallback(&active[..n_active], geom_cap);
+            }
+            return Ok(None);
+        };
+
+        // Include `2 * grid_ulp / cos_min` so acute wedges at large coordinates or elevated
+        // sloped ramps widen to at least one full representable grid / re-projection cell.
+        let linear_bound = if cos_min > 1e-4 {
+            (max_pen_f64 + grid_ulp * 2.0) / cos_min
+        } else {
+            MAX_MULTI_ESCAPE_DIST
+        };
+        let ray_cap = dmath::min_f64(
+            MAX_MULTI_ESCAPE_DIST,
+            dmath::max_f64(
+                dmath::min_f64(linear_bound * 1.25 + 1e-4, geom_cap),
+                grid_ulp * 16.0,
+            ),
+        );
+
+        let mut best: Option<(f64, Vec3, Option<NavPoint>)> = None;
+        let mut new_blocker: Option<ObstacleFootprint> = None;
+        let mut record_clear = |p: Vec3, np: Option<NavPoint>| {
+            if let Some(d2) = multi_escape_better(ctx.cur_pos, p, best) {
+                best = Some((d2, p, np));
+            }
+        };
+
+        // 1a) Primary maximum-margin open-cone bisector ray from `cur_pos`, walking piecewise-
+        //     linear connected polygon surface legs via `raycast_nav_checked`.
+        if let Some((p, np)) = ctx.probe_surface_ray(
+            wx,
+            wz,
+            ray_cap,
+            grid_ulp,
+            &active[..n_active],
+            &clear_blockers[..n_clear_blockers],
+            &mut new_blocker,
+        )? {
+            record_clear(p, np);
+        }
+
+        // 1b) Supporting tangent rays around every clear blocker discovered so far, filtered to
+        //     stay strictly inside the open escape cone of `active`. Uses directional per-side
+        //     tangency-normal padding (`tangent_ray_pad`); when padding pushes a tangent ray past
+        //     `active`'s open cone or fails to land clearly, analytically clamps the ray between
+        //     the unpadded tangent (`pad = 0`) and the exact active cone boundary (`u_cone`) at
+        //     `0.5`, `0.25`, `0.75`, `0.875`, and `0.0` so mixed-magnitude `f32` quantization
+        //     preserves positive clearance inside the open cone.
+        for blocker in &clear_blockers[..n_clear_blockers] {
+            let unpadded_rays = blocker_tangent_rays_f64(blocker, bx, bz, ctx.radius, 0.0);
+            let min_active_dot = |[tx, tz]: [f64; 2]| -> f64 {
+                let mut md = 2.0_f64;
+                for nk in &normals[..n_normals] {
+                    let dot = tx * nk[0] + tz * nk[1];
+                    if dot < md {
+                        md = dot;
+                    }
+                }
+                md
+            };
+            let mut probe_tangent = |[tx, tz]: [f64; 2]| -> Result<bool, Error> {
+                let min_dot = min_active_dot([tx, tz]);
+                if min_dot <= 1e-6 {
+                    return Ok(false);
+                }
+                let tan_lin = if min_dot > 1e-4 {
+                    (max_pen_f64 + grid_ulp * 2.0) / min_dot
+                } else {
+                    MAX_MULTI_ESCAPE_DIST
+                };
+                let tan_cap = dmath::min_f64(
+                    MAX_MULTI_ESCAPE_DIST,
+                    dmath::max_f64(
+                        dmath::min_f64(tan_lin * 1.25 + 1e-4, geom_cap),
+                        grid_ulp * 16.0,
+                    ),
+                );
+                if let Some((p, np)) = ctx.probe_surface_ray(
+                    tx,
+                    tz,
+                    tan_cap,
+                    grid_ulp,
+                    &active[..n_active],
+                    &clear_blockers[..n_clear_blockers],
+                    &mut new_blocker,
+                )? {
+                    record_clear(p, np);
+                    return Ok(true);
+                }
+                Ok(false)
+            };
+            for (side, unpadded) in unpadded_rays.into_iter().enumerate() {
+                let Some(lo) = unpadded else {
+                    continue;
+                };
+                let side_pad = tangent_ray_pad(lo, ctx.cur_pos);
+                let padded_side =
+                    blocker_tangent_rays_f64(blocker, bx, bz, ctx.radius, side_pad)[side];
+                let padded_ok = match padded_side {
+                    Some(hi) => probe_tangent(hi)?,
+                    None => false,
+                };
+                if padded_ok {
+                    continue;
+                }
+                if min_active_dot(lo) <= 1e-6 {
+                    continue;
+                }
+                if let Some(hi) = padded_side {
+                    let mut u_cone = 1.0_f64;
+                    for nk in &normals[..n_normals] {
+                        let d_lo = lo[0] * nk[0] + lo[1] * nk[1];
+                        let d_hi = hi[0] * nk[0] + hi[1] * nk[1];
+                        if d_hi < 0.0 && d_lo > 0.0 {
+                            let uk = d_lo / (d_lo - d_hi);
+                            if uk < u_cone {
+                                u_cone = uk;
+                            }
+                        }
+                    }
+                    let mut found = false;
+                    for frac in [0.5_f64, 0.25_f64, 0.75_f64, 0.875_f64] {
+                        let u = frac * u_cone;
+                        if let Some(mid) = normalize_xz_f64(
+                            (1.0 - u) * lo[0] + u * hi[0],
+                            (1.0 - u) * lo[1] + u * hi[1],
+                        ) && probe_tangent(mid)?
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        let _ = probe_tangent(lo)?;
+                    }
+                } else {
+                    let _ = probe_tangent(lo)?;
+                }
+            }
+        }
+
+        // 2) Exact `f64` boundary intersection corners for overlapping cylinder pairs in `active`
+        //    (and pairs between `active` and nearby grazing `clear_blockers`, without ever adding
+        //    clear blockers to `normals`).
+        let corner_s_max = dmath::min_f64(
+            ray_cap,
+            dmath::max_f64(1e-2, (grid_ulp * 4.0) / dmath::max_f64(cos_min, 1e-3)),
+        );
+        let cur_poly_sloped = ctx.snap_to_surface
+            && ctx.cur_np.is_some_and(|np| {
+                ctx.mesh
+                    .polys()
+                    .get(np.poly as usize)
+                    .is_some_and(|p| p.aabb_min.y != p.aabb_max.y)
+            });
+        let mut corner_obs = [active[0]; MAX_MULTI_ESCAPE_ACTIVE * 2];
+        let mut n_corner_obs = n_active;
+        corner_obs[..n_active].copy_from_slice(&active[..n_active]);
+        for &cb in &clear_blockers[..n_clear_blockers] {
+            let gm = obs_graze_margin(&cb, ctx.cur_pos);
+            if cb.push_out_xz(ctx.cur_pos, ctx.radius + gm).is_some()
+                && n_corner_obs < corner_obs.len()
+            {
+                corner_obs[n_corner_obs] = cb;
+                n_corner_obs += 1;
+            }
+        }
+        for i in 0..n_active {
+            for j in (i + 1)..n_corner_obs {
+                for corner in
+                    circle_circle_intersections_f64(&corner_obs[i], &corner_obs[j], ctx.radius)
+                        .into_iter()
+                        .flatten()
+                {
+                    let cdx = corner[0] - bx;
+                    let cdz = corner[1] - bz;
+                    let c_dist_sq = cdx * cdx + cdz * cdz;
+                    if c_dist_sq > ray_cap * ray_cap || cdx * wx + cdz * wz < -1e-6 {
+                        continue;
+                    }
+                    let [cw_x, cw_z] = corner_obs[i]
+                        .outward_normal_xz_f64(corner[0], corner[1])
+                        .zip(corner_obs[j].outward_normal_xz_f64(corner[0], corner[1]))
+                        .and_then(|(ni, nj)| normalize_xz_f64(ni[0] + nj[0], ni[1] + nj[1]))
+                        .filter(|d| {
+                            active[..n_active].iter().all(|obs| {
+                                obs.outward_normal_xz_f64(corner[0], corner[1])
+                                    .is_none_or(|nk| d[0] * nk[0] + d[1] * nk[1] > 1e-6)
+                            })
+                        })
+                        .unwrap_or([wx, wz]);
+                    let corner_dir_y = if cur_poly_sloped
+                        && let Some(np) = ctx.cur_np
+                        && let Some(c_start) = try_connected_surface_point(
+                            ctx.mesh,
+                            np,
+                            Vec3::new(
+                                canon(dmath::clamp_f64(corner[0], -max_coord_f64, max_coord_f64)
+                                    as f32),
+                                canon(ctx.cur_pos.y),
+                                canon(dmath::clamp_f64(corner[1], -max_coord_f64, max_coord_f64)
+                                    as f32),
+                            ),
+                            ctx.area_mask,
+                        )
+                        && let Some(c_end) = try_connected_surface_point(
+                            ctx.mesh,
+                            c_start,
+                            Vec3::new(
+                                canon(dmath::clamp_f64(
+                                    corner[0] + cw_x * corner_s_max,
+                                    -max_coord_f64,
+                                    max_coord_f64,
+                                ) as f32),
+                                c_start.pos.y,
+                                canon(dmath::clamp_f64(
+                                    corner[1] + cw_z * corner_s_max,
+                                    -max_coord_f64,
+                                    max_coord_f64,
+                                ) as f32),
+                            ),
+                            ctx.area_mask,
+                        ) {
+                        let cs = ((c_end.pos.x as f64) - (c_start.pos.x as f64)) * cw_x
+                            + ((c_end.pos.z as f64) - (c_start.pos.z as f64)) * cw_z;
+                        if cs > 1e-12 {
+                            ((c_end.pos.y as f64) - (c_start.pos.y as f64)) / cs
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    if let Some((p, np)) = ctx.probe_ray(
+                        EscapeRay {
+                            anchor_x: corner[0],
+                            anchor_z: corner[1],
+                            dir_x: cw_x,
+                            dir_z: cw_z,
+                            dir_y: corner_dir_y,
+                            s_init: 0.0,
+                            s_max: corner_s_max,
+                        },
+                        &active[..n_active],
+                        &clear_blockers[..n_clear_blockers],
+                        None,
+                        &mut new_blocker,
+                    )? {
+                        record_clear(p, np);
+                    }
+                }
+            }
+        }
+
+        // 3) Wall-assisted escape along any nearby blocking boundary edge of `cur_np.poly` whose
+        //    tangent lies strictly inside the open escape cone of every active obstacle.
+        if let Some((p, np)) = ctx.probe_wall_tangents(
+            &normals[..n_normals],
+            max_pen_f64,
+            grid_ulp,
+            geom_cap,
+            &active[..n_active],
+            &clear_blockers[..n_clear_blockers],
+            &mut new_blocker,
+        )? {
+            record_clear(p, np);
+        }
+
+        if let Some((_, p, np)) = best {
+            return Ok(Some((p, np)));
+        }
+
+        if round == 0
+            && promoted_grazing
+            && let Some((p, np)) = probe_sole_active_fallback(&active[..n_active], geom_cap)?
+        {
+            return Ok(Some((p, np)));
+        }
+
+        if let Some(nb) = new_blocker {
+            // Only a blocker strictly overlapping `cur_pos` is a genuine 180° half-plane wall at
+            // `cur_pos`; every strictly clear newly discovered blocker enters `clear_blockers` so
+            // it generates supporting tangent rays instead of falsely closing the open escape cone.
+            let added = if nb.push_out_xz(ctx.cur_pos, ctx.radius).is_some() {
+                push_unique_obs(&mut active, &mut n_active, nb)
+            } else {
+                push_unique_obs(&mut clear_blockers, &mut n_clear_blockers, nb)
+            };
+            if added {
+                continue;
+            }
+        }
+        break;
+    }
+
+    Ok(None)
+}
+
 /// Resolves residual dynamic-obstacle penetration in up to 3 passes strictly along the
 /// connected navmesh surface (via [`push_out_target_clear`] and
-/// [`move_along_surface_for_push_out`]) when surface snapping is active, preventing obstacle
-/// push-out from leaving agents sub-ULP inside obstacles or teleporting across chasms, off
-/// bridges, or through static navmesh walls.
+/// [`move_along_surface_for_push_out`]) when surface snapping is active, followed by a bounded
+/// simultaneous multi-obstacle wedge/corner/wall escape pass whenever sequential resolution still
+/// leaves `>= 1` overlapping obstacle alongside `>= 1` other overlapping or grazing recently
+/// pushed obstacle.
 fn push_out_obstacles_on_surface(
     mesh: &NavMesh,
     start_np: Option<NavPoint>,
@@ -1073,12 +2899,22 @@ fn push_out_obstacles_on_surface(
 ) -> Result<(Vec3, Option<NavPoint>), Error> {
     let mut cur_pos = clamp_nav_pos(pos);
     let mut cur_np = start_np;
+    let mut recent_pushed = [ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        scrim_math::glam::Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::ZERO,
+        false,
+    ); MAX_MULTI_ESCAPE_ACTIVE];
+    let mut n_recent_pushed = 0usize;
+    let mut last_pass_pushed = false;
 
     for _ in 0..3 {
         let mut any_push = false;
         candidates.visit(cur_pos, None, radius, |obs| {
             if let Some((n, pen)) = obs.push_out_xz(cur_pos, radius) {
                 any_push = true;
+                push_recent_obs(&mut recent_pushed, &mut n_recent_pushed, *obs);
                 let desired = push_out_target_clear(obs, cur_pos, radius, n, pen);
                 if snap_to_surface && !mesh.is_empty() {
                     if let Some(np) = cur_np {
@@ -1106,8 +2942,51 @@ fn push_out_obstacles_on_surface(
             }
             Ok(None)
         })?;
+        last_pass_pushed = any_push;
         if !any_push {
             break;
+        }
+    }
+
+    if last_pass_pushed {
+        let mut active = recent_pushed;
+        let mut n_active = 0usize;
+        let mut max_pen = 0.0_f32;
+        candidates.visit(cur_pos, None, radius, |obs| {
+            if let Some((_, pen)) = obs.push_out_xz(cur_pos, radius) {
+                push_unique_obs(&mut active, &mut n_active, *obs);
+                if pen > max_pen {
+                    max_pen = pen;
+                }
+            }
+            Ok(None)
+        })?;
+        if n_active > 0 {
+            // Only pull in genuinely grazing `recent_pushed` neighbors along their own outward
+            // normal ULP, never distant clear obstacles or coarse-orthogonal-axis false contacts.
+            for &obs in &recent_pushed[..n_recent_pushed] {
+                let touch_margin = obs_graze_margin(&obs, cur_pos);
+                if obs.push_out_xz(cur_pos, radius + touch_margin).is_some() {
+                    push_unique_obs(&mut active, &mut n_active, obs);
+                }
+            }
+            if n_active >= 2 {
+                let ctx = MultiEscapeCtx {
+                    mesh,
+                    cur_np,
+                    cur_pos,
+                    radius,
+                    area_mask,
+                    candidates,
+                    snap_to_surface,
+                };
+                if let Some((escaped_pos, escaped_np)) =
+                    try_multi_obstacle_escape(&ctx, &active[..n_active], max_pen)?
+                {
+                    cur_pos = escaped_pos;
+                    cur_np = escaped_np;
+                }
+            }
         }
     }
 
@@ -4531,6 +6410,2678 @@ mod tests {
                 poly: 0,
                 dist_sq: 0.0,
             }
+        }
+    }
+
+    #[test]
+    fn issue_329_multi_obstacle_escape_unit_invariants() {
+        use crate::mesh::{NavMesh, NavPoint, PolyInput};
+        use crate::query::ObstacleFootprint;
+        use crate::types::ObstacleShape;
+        use scrim_math::glam::Quat;
+
+        // 1. `escape_cone_bisector_f64` invariants: empty, antiparallel, closed 3-normal
+        //    triangle -> None; acute wedge -> order-invariant unit bisector.
+        assert!(super::escape_cone_bisector_f64(&[]).is_none());
+        let (n_single, c_single) = super::escape_cone_bisector_f64(&[[0.0, 1.0]]).unwrap();
+        assert!((n_single[0]).abs() < 1e-12 && (n_single[1] - 1.0).abs() < 1e-12);
+        assert!((c_single - 1.0).abs() < 1e-12);
+        assert!(
+            super::escape_cone_bisector_f64(&[[1.0, 0.0], [-1.0, 0.0]]).is_none(),
+            "antiparallel head-on pinch must have no open escape cone"
+        );
+        let s3 = 3.0_f64.sqrt() * 0.5;
+        assert!(
+            super::escape_cone_bisector_f64(&[[1.0, 0.0], [-0.5, s3], [-0.5, -s3]]).is_none(),
+            "closed equilateral normal triad must have no open escape cone"
+        );
+        let n0 = super::normalize_xz_f64(-0.37, -0.93).unwrap();
+        let n1 = super::normalize_xz_f64(-0.072, 0.997).unwrap();
+        let (w_ab, c_ab) = super::escape_cone_bisector_f64(&[n0, n1]).unwrap();
+        let (w_ba, c_ba) = super::escape_cone_bisector_f64(&[n1, n0]).unwrap();
+        assert!(
+            w_ab[0] < -0.95 && c_ab > 0.2,
+            "expected -X bisector for acute wedge, got {w_ab:?} cos={c_ab}"
+        );
+        assert!((w_ab[0] - w_ba[0]).abs() < 1e-12 && (w_ab[1] - w_ba[1]).abs() < 1e-12);
+        assert!((c_ab - c_ba).abs() < 1e-12);
+        let d0 = w_ab[0] * n0[0] + w_ab[1] * n0[1];
+        let d1 = w_ab[0] * n1[0] + w_ab[1] * n1[1];
+        assert!((d0 - c_ab).abs() < 1e-12 && (d1 - c_ab).abs() < 1e-12);
+
+        // 2. `circle_circle_intersections_f64` invariants: disjoint, nested, box -> [None, None];
+        //    overlapping Issue #329 pair -> exact boundary intersections within 1e-12.
+        let c0 = ObstacleFootprint::from_pose(
+            Vec3::new(1.0, 0.0, 2.6),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(2.5, 1.0, 2.5),
+            true,
+        );
+        let c1 = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, -0.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.2, 1.0, 0.2),
+            true,
+        );
+        let far = ObstacleFootprint::from_pose(
+            Vec3::new(20.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            true,
+        );
+        let nested = ObstacleFootprint::from_pose(
+            Vec3::new(1.0, 0.0, 2.6),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            true,
+        );
+        let box_obs = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, -0.5),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.2, 1.0, 0.2),
+            true,
+        );
+        assert_eq!(
+            super::circle_circle_intersections_f64(&c0, &far, 0.3),
+            [None, None]
+        );
+        assert_eq!(
+            super::circle_circle_intersections_f64(&c0, &nested, 0.3),
+            [None, None]
+        );
+        assert_eq!(
+            super::circle_circle_intersections_f64(&c0, &box_obs, 0.3),
+            [None, None]
+        );
+        let ints = super::circle_circle_intersections_f64(&c0, &c1, 0.3);
+        let p_a = ints[0].expect("first intersection");
+        let p_b = ints[1].expect("second intersection");
+        let r_ag = 0.3_f32 as f64;
+        let r0_exact = c0.half_extents.x as f64 + r_ag;
+        let r1_exact = c1.half_extents.x as f64 + r_ag;
+        for p in [p_a, p_b] {
+            let d0x = p[0] - (c0.center.x as f64);
+            let d0z = p[1] - (c0.center.z as f64);
+            let r0 = ((d0x * d0x + d0z * d0z).sqrt() - r0_exact).abs();
+            let d1x = p[0] - (c1.center.x as f64);
+            let d1z = p[1] - (c1.center.z as f64);
+            let r1 = ((d1x * d1x + d1z * d1z).sqrt() - r1_exact).abs();
+            assert!(
+                r0 < 1e-12 && r1 < 1e-12,
+                "intersection residual too large: r0={r0} r1={r1}"
+            );
+        }
+        let left = if p_a[0] < p_b[0] { p_a } else { p_b };
+        assert!((left[0] - (-0.035981603)).abs() < 1e-6);
+        assert!((left[1] - (-0.0012963413)).abs() < 1e-6);
+
+        // 3. Direct push-out from Astra's exact stuck coordinate in both orders, non-blocking C1,
+        //    and 64+ indexed obstacle parity.
+        let floor = NavMesh::from_polys(
+            vec![
+                Vec3::new(-40.0, 0.0, -40.0),
+                Vec3::new(-40.0, 0.0, 40.0),
+                Vec3::new(40.0, 0.0, 40.0),
+                Vec3::new(40.0, 0.0, -40.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let stuck = Vec3::new(-0.035981603, 0.0, -0.0012963413);
+        let stuck_np = NavPoint {
+            pos: stuck,
+            poly: 0,
+            dist_sq: 0.0,
+        };
+        assert!(
+            c0.push_out_xz(stuck, 0.30).is_some(),
+            "stuck seed must overlap C0"
+        );
+
+        let obs_01 = [c0, c1];
+        let cands_01 = super::Obstacles::new(&obs_01, [0.30]);
+        let (out_01, np_01) = super::push_out_obstacles_on_surface(
+            &floor,
+            Some(stuck_np),
+            stuck,
+            0.30,
+            1,
+            &cands_01,
+            true,
+        )
+        .unwrap();
+        assert!(c0.push_out_xz(out_01, 0.30).is_none());
+        assert!(c1.push_out_xz(out_01, 0.30).is_none());
+        assert!(
+            (out_01 - stuck).length() < 1e-3,
+            "escape should stay near the wedge vertex, moved {}",
+            (out_01 - stuck).length()
+        );
+        // Second pass must be an exact fixed point.
+        let (out_01_again, _) =
+            super::push_out_obstacles_on_surface(&floor, np_01, out_01, 0.30, 1, &cands_01, true)
+                .unwrap();
+        assert_eq!(out_01_again.x.to_bits(), out_01.x.to_bits());
+        assert_eq!(out_01_again.z.to_bits(), out_01.z.to_bits());
+
+        // Reversed obstacle order `(c1, c0)` and non-blocking `c1` must also escape cleanly.
+        let obs_10 = [c1, c0];
+        let cands_10 = super::Obstacles::new(&obs_10, [0.30]);
+        let (out_10, _) = super::push_out_obstacles_on_surface(
+            &floor,
+            Some(stuck_np),
+            stuck,
+            0.30,
+            1,
+            &cands_10,
+            true,
+        )
+        .unwrap();
+        assert!(c0.push_out_xz(out_10, 0.30).is_none());
+        assert!(c1.push_out_xz(out_10, 0.30).is_none());
+        assert!((out_10 - stuck).length() < 1e-3);
+
+        let c1_non_blocking = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, -0.5),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.2, 1.0, 0.2),
+            false,
+        );
+        let obs_nb = [c0, c1_non_blocking];
+        let cands_nb = super::Obstacles::new(&obs_nb, [0.30]);
+        let (out_nb, _) = super::push_out_obstacles_on_surface(
+            &floor,
+            Some(stuck_np),
+            stuck,
+            0.30,
+            1,
+            &cands_nb,
+            true,
+        )
+        .unwrap();
+        assert!(c0.push_out_xz(out_nb, 0.30).is_none());
+        assert!(c1_non_blocking.push_out_xz(out_nb, 0.30).is_none());
+
+        // Indexed (64+ distant fillers) vs direct bit-exact parity.
+        let mut indexed_obs = Vec::with_capacity(70);
+        indexed_obs.push(c0);
+        indexed_obs.push(c1);
+        for i in 0..66 {
+            indexed_obs.push(ObstacleFootprint::from_pose(
+                Vec3::new(500.0 + (i as f32) * 8.0, 0.0, 500.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            ));
+        }
+        let cands_idx = super::Obstacles::new(&indexed_obs, [0.30; 4]);
+        assert!(
+            cands_idx.is_indexed(),
+            "sparse 68-cylinder set with 4 agents must activate Obstacles stripe index"
+        );
+        let (out_idx, _) = super::push_out_obstacles_on_surface(
+            &floor,
+            Some(stuck_np),
+            stuck,
+            0.30,
+            1,
+            &cands_idx,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out_idx.x.to_bits(), out_01.x.to_bits());
+        assert_eq!(out_idx.y.to_bits(), out_01.y.to_bits());
+        assert_eq!(out_idx.z.to_bits(), out_01.z.to_bits());
+
+        // 4. Far-origin `(10_000, 10_000)` and mixed-magnitude `(1, 99_990)` acute wedges
+        //    (ULP asymmetry > 1000x) must escape cleanly with zero residual overlap.
+        for (label, bx, bz) in [
+            ("far_origin", 10_000.0_f32, 10_000.0_f32),
+            ("mixed_mag", 1.0_f32, 99_970.0_f32),
+        ] {
+            let mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(bx - 20.0, 0.0, bz - 20.0),
+                    Vec3::new(bx - 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz - 20.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let o0 = ObstacleFootprint::from_pose(
+                Vec3::new(bx + 1.0, 0.0, bz + 2.6),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.5, 1.0, 2.5),
+                true,
+            );
+            let o1 = ObstacleFootprint::from_pose(
+                Vec3::new(bx, 0.0, bz - 0.49),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 1.0, 0.2),
+                true,
+            );
+            let seed = Vec3::new(bx - 0.02, 0.0, bz);
+            let p0 = o0
+                .push_out_xz(seed, 0.30)
+                .expect("seed must overlap o0 at all scales")
+                .1;
+            let p1 = o1
+                .push_out_xz(seed, 0.30)
+                .expect("seed must overlap o1 at all scales")
+                .1;
+            let pair = [o0, o1];
+            let cands = super::Obstacles::new(&pair, [0.30]);
+            let ctx = super::MultiEscapeCtx {
+                mesh: &mesh,
+                cur_np: Some(NavPoint {
+                    pos: seed,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: seed,
+                radius: 0.30,
+                area_mask: 1,
+                candidates: &cands,
+                snap_to_surface: true,
+            };
+            let (direct_out, _) = super::try_multi_obstacle_escape(&ctx, &pair, dmath::max(p0, p1))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: direct try_multi_obstacle_escape failed"));
+            assert!(
+                o0.push_out_xz(direct_out, 0.30).is_none()
+                    && o1.push_out_xz(direct_out, 0.30).is_none(),
+                "{label}: direct escape residual overlap at {direct_out:?}"
+            );
+            assert!(
+                (direct_out - seed).length() < 0.25,
+                "{label}: unexpected large direct escape jump {}",
+                (direct_out - seed).length()
+            );
+            let (out, _) = super::push_out_obstacles_on_surface(
+                &mesh,
+                Some(NavPoint {
+                    pos: seed,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                seed,
+                0.30,
+                1,
+                &cands,
+                true,
+            )
+            .unwrap();
+            assert!(
+                o0.push_out_xz(out, 0.30).is_none() && o1.push_out_xz(out, 0.30).is_none(),
+                "{label}: residual overlap at {out:?}"
+            );
+            assert!(
+                (out - seed).length() < 0.25,
+                "{label}: unexpected large jump {}",
+                (out - seed).length()
+            );
+        }
+
+        // 5. Genuinely trapped 3-cylinder pocket (zero clear escape without tunneling):
+        //    must not tunnel outside the triangle pocket.
+        let trap = [
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, 0.9),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.8, 1.0, 0.8),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(-0.8, 0.0, -0.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.8, 1.0, 0.8),
+                true,
+            ),
+            ObstacleFootprint::from_pose(
+                Vec3::new(0.8, 0.0, -0.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.8, 1.0, 0.8),
+                true,
+            ),
+        ];
+        let trap_cands = super::Obstacles::new(&trap, [0.30]);
+        let trap_seed = Vec3::new(0.0, 0.0, 0.0);
+        let trap_ctx = super::MultiEscapeCtx {
+            mesh: &floor,
+            cur_np: Some(NavPoint {
+                pos: trap_seed,
+                poly: 0,
+                dist_sq: 0.0,
+            }),
+            cur_pos: trap_seed,
+            radius: 0.30,
+            area_mask: 1,
+            candidates: &trap_cands,
+            snap_to_surface: true,
+        };
+        assert!(
+            super::try_multi_obstacle_escape(&trap_ctx, &trap, 0.20)
+                .unwrap()
+                .is_none(),
+            "try_multi_obstacle_escape must return None on a sealed 3-cylinder pocket"
+        );
+        let (trap_out, trap_np) = super::push_out_obstacles_on_surface(
+            &floor,
+            Some(NavPoint {
+                pos: trap_seed,
+                poly: 0,
+                dist_sq: 0.0,
+            }),
+            trap_seed,
+            0.30,
+            1,
+            &trap_cands,
+            true,
+        )
+        .unwrap();
+        let trap_out_max_pen = trap
+            .iter()
+            .filter_map(|o| o.push_out_xz(trap_out, 0.30).map(|(_, p)| p))
+            .fold(0.0_f32, dmath::max);
+        assert!(
+            trap_out.length() < 0.5,
+            "trapped 3-cylinder pocket must not tunnel out; landed at {trap_out:?}"
+        );
+        assert!(
+            trap_out_max_pen > 0.0,
+            "trapped agent inside sealed pocket must honestly remain overlapping"
+        );
+        // Verify `try_multi_obstacle_escape` itself returns `None` at `trap_out` too (never
+        // perturbing or deepening the pre-existing sequential Gauss-Seidel state), and that
+        // repeated push-out calls converge to a bounded stationary point inside the pocket.
+        let trap_out_ctx = super::MultiEscapeCtx {
+            mesh: &floor,
+            cur_np: trap_np,
+            cur_pos: trap_out,
+            radius: 0.30,
+            area_mask: 1,
+            candidates: &trap_cands,
+            snap_to_surface: true,
+        };
+        assert!(
+            super::try_multi_obstacle_escape(&trap_out_ctx, &trap, trap_out_max_pen)
+                .unwrap()
+                .is_none(),
+            "try_multi_obstacle_escape must also return None at settled trap_out"
+        );
+        let (mut cur_t, mut cur_tnp) = (trap_out, trap_np);
+        for _ in 0..8 {
+            let (next_t, next_tnp) = super::push_out_obstacles_on_surface(
+                &floor,
+                cur_tnp,
+                cur_t,
+                0.30,
+                1,
+                &trap_cands,
+                true,
+            )
+            .unwrap();
+            cur_t = next_t;
+            cur_tnp = next_tnp;
+        }
+        let (cur_t_next, _) = super::push_out_obstacles_on_surface(
+            &floor,
+            cur_tnp,
+            cur_t,
+            0.30,
+            1,
+            &trap_cands,
+            true,
+        )
+        .unwrap();
+        let pen_steady = trap
+            .iter()
+            .filter_map(|o| o.push_out_xz(cur_t, 0.30).map(|(_, p)| p))
+            .fold(0.0_f32, dmath::max);
+        let pen_next = trap
+            .iter()
+            .filter_map(|o| o.push_out_xz(cur_t_next, 0.30).map(|(_, p)| p))
+            .fold(0.0_f32, dmath::max);
+        assert!(
+            cur_t_next.length() < 0.5,
+            "trapped 3-cylinder pocket must stay bounded on repeated steps: {cur_t_next:?}"
+        );
+        assert!(
+            (cur_t_next - cur_t).length() < 1e-4 && pen_next <= pen_steady + 1e-4,
+            "trapped pocket must settle without drift or deepening: {cur_t:?} -> {cur_t_next:?} ({pen_steady} -> {pen_next})"
+        );
+
+        // 6. Pass 2 P0 #1 / Pass 3 P1 #3 regression: `validate_candidate` and
+        //    `try_multi_obstacle_escape` must never tunnel through an obstacle strictly clear at
+        //    `cur_pos` (even when included in `initial_active`/`known_blockers` or when the
+        //    tunneling endpoint is strictly clear and closer than every non-tunneling escape).
+        {
+            let cur_pos = Vec3::ZERO;
+            let p0_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.50, 0.0, -0.03),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.73315, 1.0, 0.73315),
+                true,
+            );
+            let p0_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.25, 0.0, -0.433),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.0479, 1.0, 1.0479),
+                true,
+            );
+            let p0_c2 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.30, 0.0, 0.40),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.10, 1.0, 0.10),
+                true,
+            );
+            assert!(p0_c0.push_out_xz(cur_pos, 0.3).is_some());
+            assert!(p0_c1.push_out_xz(cur_pos, 0.3).is_some());
+            assert!(
+                p0_c2.push_out_xz(cur_pos, 0.3).is_none(),
+                "p0_c2 must be clear at cur_pos"
+            );
+            let obs_p0 = [p0_c0, p0_c1, p0_c2];
+            let cands_p0 = super::Obstacles::new(&obs_p0, [0.3]);
+            let ctx_p0 = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: cur_pos,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &cands_p0,
+                snap_to_surface: true,
+            };
+            // Direct check: `(-0.0499, 0.0, 0.9000)` is strictly clear of all 3 obstacles yet
+            // tunnels through `p0_c2`, so `validate_candidate` MUST reject it even when `p0_c2`
+            // is in `active` or `known_blockers`.
+            let tunnel_corner = Vec3::new(-0.0499, 0.0, 0.9000);
+            assert!(p0_c0.push_out_xz(tunnel_corner, 0.3).is_none());
+            assert!(p0_c1.push_out_xz(tunnel_corner, 0.3).is_none());
+            assert!(p0_c2.push_out_xz(tunnel_corner, 0.3).is_none());
+            assert!(
+                p0_c2
+                    .blocked_interval_on_segment(cur_pos, tunnel_corner, 0.3)
+                    .is_some()
+            );
+            assert!(
+                matches!(
+                    ctx_p0
+                        .validate_candidate(tunnel_corner, &[p0_c0, p0_c1], &[p0_c2], None)
+                        .unwrap(),
+                    super::MultiCandCheck::Blocked { .. }
+                ),
+                "validate_candidate must reject tunneling through clear known blocker p0_c2"
+            );
+            assert!(
+                matches!(
+                    ctx_p0
+                        .validate_candidate(tunnel_corner, &obs_p0, &[], None)
+                        .unwrap(),
+                    super::MultiCandCheck::Blocked { .. }
+                ),
+                "validate_candidate must reject tunneling through clear active obstacle p0_c2"
+            );
+
+            // End-to-end non-vacuous tunneling trap: straight `-X` exit `(-0.874, 0.0)` clears
+            // `t_c0/t_c1` AND is strictly clear of `t_c2(-0.42, 0.0, r=0.05)` (`0.454 > 0.35`)
+            // while tunneling right through `t_c2`'s center at distance `0.874 m`, strictly
+            // shorter than every non-tunneling tangent escape around `t_c2` (`> 1.1 m`).
+            let t_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(0.8, 0.0, 0.3),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.4, 1.0, 1.4),
+                true,
+            );
+            let t_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(0.8, 0.0, -0.3),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.4, 1.0, 1.4),
+                true,
+            );
+            let t_c2 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.42, 0.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            );
+            let straight_tunnel = Vec3::new(-0.874, 0.0, 0.0);
+            assert!(t_c0.push_out_xz(cur_pos, 0.3).is_some());
+            assert!(t_c1.push_out_xz(cur_pos, 0.3).is_some());
+            assert!(t_c2.push_out_xz(cur_pos, 0.3).is_none());
+            assert!(t_c0.push_out_xz(straight_tunnel, 0.3).is_none());
+            assert!(t_c1.push_out_xz(straight_tunnel, 0.3).is_none());
+            assert!(t_c2.push_out_xz(straight_tunnel, 0.3).is_none());
+            assert!(
+                t_c2.blocked_interval_on_segment(cur_pos, straight_tunnel, 0.3)
+                    .is_some()
+            );
+            let t_obs = [t_c0, t_c1, t_c2];
+            let t_cands = super::Obstacles::new(&t_obs, [0.3]);
+            let t_ctx = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: cur_pos,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &t_cands,
+                snap_to_surface: true,
+            };
+            let (escaped, _) = super::try_multi_obstacle_escape(&t_ctx, &t_obs, 0.85)
+                .unwrap()
+                .expect("non-tunneling tangent escape around t_c2 must succeed");
+            for (i, o) in t_obs.iter().enumerate() {
+                assert!(
+                    o.push_out_xz(escaped, 0.3).is_none(),
+                    "P0 #1 escape must clear t_obs[{i}], landed at {escaped:?}"
+                );
+            }
+            assert!(
+                t_c2.blocked_interval_on_segment(cur_pos, escaped, 0.3)
+                    .is_none(),
+                "escape must never tunnel through clear blocker t_c2: {escaped:?}"
+            );
+            assert!(
+                escaped.length() > straight_tunnel.length() && escaped.z.abs() > 0.5,
+                "must detour around t_c2 instead of picking shorter straight tunnel: {escaped:?}"
+            );
+        }
+
+        // 7. Pass 2 P1 #3 regressions: (7a) connected multi-polygon sloped ramp vertical exit
+        //    across a portal before a cliff; (7b) sloped non-45° diagonal blocking-wall vertical
+        //    exit where 0.5 ULP edge rounding leaves `is_in_poly_xz_exact == false`.
+        {
+            let y_ramp = |x: f32| 2.5 + 0.5 * x;
+            let ramp_two_poly = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-5.0, y_ramp(-5.0), -5.0),
+                    Vec3::new(-5.0, y_ramp(-5.0), 5.0),
+                    Vec3::new(0.02, y_ramp(0.02), 5.0),
+                    Vec3::new(0.02, y_ramp(0.02), -5.0),
+                    Vec3::new(0.50, y_ramp(0.50), 5.0),
+                    Vec3::new(0.50, y_ramp(0.50), -5.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let rc0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.1, 0.52, 4.2),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.5, 4.0),
+                true,
+            );
+            let rc1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.1, 0.52, -4.2),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.5, 4.0),
+                true,
+            );
+            let r_start = Vec3::new(0.0, 2.5, 0.0);
+            assert!(rc0.push_out_xz(r_start, 0.3).is_some());
+            assert!(rc1.push_out_xz(r_start, 0.3).is_some());
+            let r_obs = [rc0, rc1];
+            let r_cands = super::Obstacles::new(&r_obs, [0.3]);
+            let r_ctx = super::MultiEscapeCtx {
+                mesh: &ramp_two_poly,
+                cur_np: Some(NavPoint {
+                    pos: r_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: r_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &r_cands,
+                snap_to_surface: true,
+            };
+            let (r_esc, r_np) = super::try_multi_obstacle_escape(&r_ctx, &r_obs, 0.15)
+                .unwrap()
+                .expect("connected multi-polygon ramp vertical exit must succeed");
+            assert!(rc0.push_out_xz(r_esc, 0.3).is_none());
+            assert!(rc1.push_out_xz(r_esc, 0.3).is_none());
+            assert_eq!(r_np.unwrap().poly, 1, "must climb onto connected poly 1");
+            assert!(
+                r_esc.x > 0.039 && r_esc.x <= 0.10,
+                "expected vertical-band exit near x=0.04 on poly 1, got {r_esc:?}"
+            );
+
+            // 7b: Non-45° sloped diagonal blocking edge `[(-1.1, 2.5, -1.0) -> (2.2, 4.0, 2.0)]`
+            //     passing through `(0.0, 3.0, 0.0)` with walkable interior on `+X, -Z`.
+            let diag_ramp = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-1.1, 2.5, -1.0),
+                    Vec3::new(2.2, 4.0, 2.0),
+                    Vec3::new(2.2, 3.0, -2.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2])],
+            )
+            .unwrap();
+            let dc0 = ObstacleFootprint::from_pose(
+                Vec3::new(2.0, 1.05, -2.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(3.5, 1.5, 3.5),
+                true,
+            );
+            let dc1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.05, -3.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(3.5, 1.5, 3.5),
+                true,
+            );
+            let d_start = Vec3::new(0.0, diag_ramp.poly_surface_y(0, 0.0, 0.0), 0.0);
+            assert!(dc0.push_out_xz(d_start, 0.3).is_some());
+            assert!(dc1.push_out_xz(d_start, 0.3).is_some());
+            let d_obs = [dc0, dc1];
+            let d_cands = super::Obstacles::new(&d_obs, [0.3]);
+            let d_ctx = super::MultiEscapeCtx {
+                mesh: &diag_ramp,
+                cur_np: Some(NavPoint {
+                    pos: d_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: d_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &d_cands,
+                snap_to_surface: true,
+            };
+            let (d_esc, _) = super::try_multi_obstacle_escape(&d_ctx, &d_obs, 0.6)
+                .unwrap()
+                .expect("diagonal sloped blocking-wall vertical exit must succeed");
+            assert!(dc0.push_out_xz(d_esc, 0.3).is_none());
+            assert!(dc1.push_out_xz(d_esc, 0.3).is_none());
+            assert!(
+                d_esc.y > 3.05 && d_esc.x > 0.05 && d_esc.x < 0.35,
+                "expected vertical exit climbing diagonal edge, got {d_esc:?}"
+            );
+        }
+
+        // 8. Pass 2 P1 #4 regression: 8 early-pass contacts before a #329 wedge `[O0..O7, C0, C1]`
+        //    must all genuinely push in Pass 0 and not evict `C0`/`C1` from `recent_pushed`
+        //    (LRU keeps late-pass wedge active and promotes re-pushed entries to the tail).
+        {
+            let mut lru_obs = Vec::with_capacity(10);
+            // Strictly decreasing `offset_x - R` (`-0.050, -0.055, ..., -0.085`) so EVERY `O0..O7`
+            // overlaps the result of the previous push in Pass 0 before `[wc0, wc1]` engage.
+            let mut sim_x = 0.0_f32;
+            for i in 0..8 {
+                let offset_x = 0.45 - (i as f32) * 0.005;
+                let oi = ObstacleFootprint::from_pose(
+                    Vec3::new(offset_x, 0.0, 0.0),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.20, 1.0, 0.20),
+                    true,
+                );
+                assert!(
+                    oi.push_out_xz(Vec3::new(sim_x, 0.0, 0.0), 0.30).is_some(),
+                    "O{i} must genuinely overlap sequential push state x={sim_x}"
+                );
+                sim_x = offset_x - 0.50;
+                lru_obs.push(oi);
+            }
+            // Shift `[c0, c1]` to sit right around `x = -0.085` where `O7` finishes pushing.
+            let wedge_x = -0.085_f32;
+            let wc0 = ObstacleFootprint::from_pose(
+                Vec3::new(wedge_x + 1.0, 0.0, 2.6),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.5, 1.0, 2.5),
+                true,
+            );
+            let wc1 = ObstacleFootprint::from_pose(
+                Vec3::new(wedge_x, 0.0, -0.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 1.0, 0.2),
+                true,
+            );
+            lru_obs.push(wc0);
+            lru_obs.push(wc1);
+            // Directly verify `push_recent_obs` LRU promotion (re-pushing O0 promotes it to tail
+            // so inserting wc0 evicts O1 rather than O0) and oldest-entry eviction beyond 8 slots.
+            let mut ring = [c0; super::MAX_MULTI_ESCAPE_ACTIVE];
+            let mut rlen = 0usize;
+            for &o in &lru_obs[..8] {
+                super::push_recent_obs(&mut ring, &mut rlen, o);
+            }
+            assert_eq!(rlen, super::MAX_MULTI_ESCAPE_ACTIVE);
+            super::push_recent_obs(&mut ring, &mut rlen, lru_obs[0]);
+            super::push_recent_obs(&mut ring, &mut rlen, wc0);
+            assert_eq!(rlen, super::MAX_MULTI_ESCAPE_ACTIVE);
+            assert!(
+                super::same_obstacle_footprint(&ring[rlen - 2], &lru_obs[0]),
+                "LRU promotion must preserve re-pushed O0 at tail-1"
+            );
+            assert!(
+                super::same_obstacle_footprint(&ring[rlen - 1], &wc0),
+                "newly pushed wc0 must sit at tail"
+            );
+            assert!(
+                !ring[..rlen]
+                    .iter()
+                    .any(|r| super::same_obstacle_footprint(r, &lru_obs[1])),
+                "oldest untouched O1 must be evicted once O0 was promoted"
+            );
+            super::push_recent_obs(&mut ring, &mut rlen, wc1);
+            assert!(super::same_obstacle_footprint(&ring[rlen - 2], &wc0));
+            assert!(super::same_obstacle_footprint(&ring[rlen - 1], &wc1));
+
+            let lru_cands = super::Obstacles::new(&lru_obs, [0.30]);
+            let lru_seed = Vec3::new(0.0, 0.0, 0.0);
+            let (lru_out, _) = super::push_out_obstacles_on_surface(
+                &floor,
+                Some(NavPoint {
+                    pos: lru_seed,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                lru_seed,
+                0.30,
+                1,
+                &lru_cands,
+                true,
+            )
+            .unwrap();
+            for (i, o) in lru_obs.iter().enumerate() {
+                assert!(
+                    o.push_out_xz(lru_out, 0.30).is_none(),
+                    "LRU regression: residual overlap with obs[{i}] at {lru_out:?}"
+                );
+            }
+        }
+
+        // 9. Pass 2 P1 #5 / P2 #1 / P2 #2 regressions: bit-exact permutation invariance of
+        //    `escape_cone_bisector_f64` at 1e-6 rad separation, `outward_normal_xz_f64` center /
+        //    `<= 1e-9` / non-finite guards, `-0.0 == +0.0` in `same_obstacle_footprint`, and
+        //    concentric exact-center cylinder paired with offset cylinder escaping cleanly.
+        {
+            let eps_rad = 1e-6_f64;
+            let n_a = [1.0_f64, 0.0_f64];
+            let n_b = super::normalize_xz_f64(1.0 - 0.5 * eps_rad * eps_rad, eps_rad).unwrap();
+            let res_ab = super::escape_cone_bisector_f64(&[n_a, n_b]).unwrap();
+            let res_ba = super::escape_cone_bisector_f64(&[n_b, n_a]).unwrap();
+            assert_eq!(res_ab.0[0].to_bits(), res_ba.0[0].to_bits());
+            assert_eq!(res_ab.0[1].to_bits(), res_ba.0[1].to_bits());
+            assert_eq!(res_ab.1.to_bits(), res_ba.1.to_bits());
+
+            // Concentric C0 at `(0, 0)` + offset C1 at `(+0.5, 0)` with blocking wall at `x <= 0.0`.
+            let left_half = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-10.0, 0.0, -10.0),
+                    Vec3::new(-10.0, 0.0, 10.0),
+                    Vec3::new(0.0, 0.0, 10.0),
+                    Vec3::new(0.0, 0.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let conc_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            let conc_c0_neg_zero = ObstacleFootprint::from_pose(
+                Vec3::new(-0.0, -0.0, -0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            assert!(
+                super::same_obstacle_footprint(&conc_c0, &conc_c0_neg_zero),
+                "same_obstacle_footprint must treat -0.0 and +0.0 as equal"
+            );
+            let conc_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(0.5, 0.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            assert!(
+                conc_c0.outward_normal_xz_f64(0.0, 0.0).is_none(),
+                "exact cylinder center must return None instead of fabricating +X"
+            );
+            assert!(
+                conc_c0.outward_normal_xz_f64(5e-10, 0.0).is_none(),
+                "sub-nanometer 0 < dist <= 1e-9 offset must also return None"
+            );
+            let bad_inf = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(f32::INFINITY, 1.0, 0.5),
+                true,
+            );
+            let bad_nan = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(f32::NAN, 1.0, 0.5),
+                true,
+            );
+            assert!(bad_inf.outward_normal_xz_f64(1.0, 0.0).is_none());
+            assert!(bad_nan.outward_normal_xz_f64(1.0, 0.0).is_none());
+            let conc_obs = [conc_c0, conc_c1];
+            let conc_cands = super::Obstacles::new(&conc_obs, [0.30]);
+            let conc_ctx = super::MultiEscapeCtx {
+                mesh: &left_half,
+                cur_np: Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: Vec3::ZERO,
+                radius: 0.30,
+                area_mask: 1,
+                candidates: &conc_cands,
+                snap_to_surface: true,
+            };
+            let (conc_esc, _) = super::try_multi_obstacle_escape(&conc_ctx, &conc_obs, 0.80)
+                .unwrap()
+                .expect("concentric C0 + offset C1 must escape along -X");
+            assert!(conc_c0.push_out_xz(conc_esc, 0.30).is_none());
+            assert!(conc_c1.push_out_xz(conc_esc, 0.30).is_none());
+            assert!(conc_esc.x <= -0.80, "expected -X exit, got {conc_esc:?}");
+        }
+
+        // 10. Pass 2 P1 #7 regressions: (10a) mixed-magnitude tight gap (`0.002 m < ULP(99_970)`)
+        //     where BOTH `mo0` and `mo1` overlap `mm_seed` does not overshoot by `ULP(large_axis)`
+        //     into `mm_blocker`; (10b) `probe_ray` clamps `s_next > ray.s_max` to exact `ray.s_max`.
+        {
+            let bx = 1.0_f32;
+            let bz = 99_970.0_f32;
+            let mm_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(bx - 20.0, 0.0, bz - 20.0),
+                    Vec3::new(bx - 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz - 20.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mo0 = ObstacleFootprint::from_pose(
+                Vec3::new(bx + 1.0, 0.0, bz + 2.6),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(2.5, 1.0, 2.5),
+                true,
+            );
+            let mo1 = ObstacleFootprint::from_pose(
+                Vec3::new(bx, 0.0, bz - 0.49),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 1.0, 0.2),
+                true,
+            );
+            let mm_seed = Vec3::new(bx - 0.02, 0.0, bz);
+            assert!(
+                mo0.push_out_xz(mm_seed, 0.30).is_some()
+                    && mo1.push_out_xz(mm_seed, 0.30).is_some(),
+                "both mo0 and mo1 must genuinely overlap mm_seed"
+            );
+            // In `f32`, `bz - 0.49` quantizes to `99_969.5078125` (`dz = 0.4921875`), so the
+            // exact `-X` exit on `z = bz` is `x = 1.0 - sqrt(0.5^2 - 0.4921875^2) ≈ 0.91195826`.
+            // Place `mm_blocker` so its right boundary sits at `0.909958`, leaving a `0.002 m`
+            // clear gap — strictly narrower than `ULP(99_970) = 0.0078125 m`.
+            let x_exit = 0.911_958_3_f32;
+            let mm_blocker = ObstacleFootprint::from_pose(
+                Vec3::new(x_exit - 0.502, 0.0, bz),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 1.0, 0.2),
+                true,
+            );
+            assert!(mm_blocker.push_out_xz(mm_seed, 0.30).is_none());
+            let mm_obs = [mo0, mo1, mm_blocker];
+            let mm_cands = super::Obstacles::new(&mm_obs, [0.30]);
+            // Directly probe the `-X` ray starting 0.003 m INSIDE `mo1` (short of the 0.002 m
+            // gap) so `probe_ray` MUST advance by the fine X-axis step rather than `ULP(99_970)`.
+            let ray_init_x = x_exit + 0.003;
+            assert!(
+                mo1.push_out_xz(Vec3::new(ray_init_x, 0.0, bz), 0.30)
+                    .is_some(),
+                "probe_ray s_init must start strictly inside mo1"
+            );
+            let mm_ctx = super::MultiEscapeCtx {
+                mesh: &mm_mesh,
+                cur_np: Some(NavPoint {
+                    pos: mm_seed,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: mm_seed,
+                radius: 0.30,
+                area_mask: 1,
+                candidates: &mm_cands,
+                snap_to_surface: true,
+            };
+            let mut mm_blk = None;
+            let (mm_ray_out, _) = mm_ctx
+                .probe_ray(
+                    super::EscapeRay {
+                        anchor_x: mm_seed.x as f64,
+                        anchor_z: mm_seed.z as f64,
+                        dir_x: -1.0,
+                        dir_z: 0.0,
+                        dir_y: 0.0,
+                        s_init: (mm_seed.x as f64) - (ray_init_x as f64),
+                        s_max: 0.15,
+                    },
+                    &[mo0, mo1],
+                    &[],
+                    None,
+                    &mut mm_blk,
+                )
+                .unwrap()
+                .expect("probe_ray must land inside the 0.002 m mixed-magnitude gap");
+            assert!(
+                mm_ray_out.x > x_exit - 0.002 && mm_ray_out.x < x_exit + 1e-5,
+                "expected landing inside 0.002 m gap ({}, {}), got {mm_ray_out:?}",
+                x_exit - 0.002,
+                x_exit
+            );
+            for (i, o) in mm_obs.iter().enumerate() {
+                assert!(
+                    o.push_out_xz(mm_ray_out, 0.30).is_none(),
+                    "obs[{i}] overlap"
+                );
+            }
+            let (mm_out, _) = super::push_out_obstacles_on_surface(
+                &mm_mesh,
+                Some(NavPoint {
+                    pos: mm_seed,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                mm_seed,
+                0.30,
+                1,
+                &mm_cands,
+                true,
+            )
+            .unwrap();
+            for (i, o) in mm_obs.iter().enumerate() {
+                assert!(
+                    o.push_out_xz(mm_out, 0.30).is_none(),
+                    "mixed_mag tight gap must clear obs[{i}] without overshooting: {mm_out:?}"
+                );
+            }
+
+            // 10b: `probe_ray` where `s_init + pen_step > ray.s_max` (`0.6 + 0.1199 = 0.7199 >
+            //      0.715`) MUST clamp to `ray.s_max = 0.715` rather than breaking early.
+            let end_obs = [ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.0, 0.7),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.7, 1.0, 0.7),
+                true,
+            )];
+            let end_cands = super::Obstacles::new(&end_obs, [0.30]);
+            let end_ctx = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: Vec3::ZERO,
+                radius: 0.30,
+                area_mask: 1,
+                candidates: &end_cands,
+                snap_to_surface: true,
+            };
+            let mut blk = None;
+            let exact_s_max = 0.715_f64;
+            let (ep, _) = end_ctx
+                .probe_ray(
+                    super::EscapeRay {
+                        anchor_x: 0.0,
+                        anchor_z: 0.0,
+                        dir_x: 1.0,
+                        dir_z: 0.0,
+                        dir_y: 0.0,
+                        s_init: 0.6,
+                        s_max: exact_s_max,
+                    },
+                    &end_obs,
+                    &[],
+                    None,
+                    &mut blk,
+                )
+                .unwrap()
+                .expect("probe_ray must clamp s_next > ray.s_max to probe exact ray.s_max");
+            assert!(end_obs[0].push_out_xz(ep, 0.30).is_none());
+            assert!(
+                (ep.x - 0.715).abs() < 1e-4,
+                "expected clamped exact s_max=0.715, got {ep:?}"
+            );
+        }
+
+        // 11. Pass 2 P1 #6 / P2 #6 regression: near-`MAX_MULTI_ESCAPE_DIST` (`2.60 m <= 2.75 m`)
+        //     indexed vs direct bit-exact parity with `radius = 2.0` and a non-active `r = 4.0`
+        //     cylinder in an adjacent 8 m stripe cell (`cell_z = 1` vs `cur_pos` in `cell_z = 0`),
+        //     plus proof that `sc_blk` genuinely altered the outcome vs running without `sc_blk`.
+        {
+            let big_floor = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-200.0, 0.0, -200.0),
+                    Vec3::new(-200.0, 0.0, 200.0),
+                    Vec3::new(200.0, 0.0, 200.0),
+                    Vec3::new(200.0, 0.0, -200.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start_p = Vec3::new(8.2, 0.0, 2.2);
+            let sc0 = ObstacleFootprint::from_pose(
+                Vec3::new(8.6, 0.0, 6.2),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(3.0, 1.0, 3.0),
+                true,
+            );
+            let sc1 = ObstacleFootprint::from_pose(
+                Vec3::new(8.6, 0.0, -1.8),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(3.0, 1.0, 3.0),
+                true,
+            );
+            // Adjacent-stripe `r = 4.0` blocker: clear at `start_p` (`6.09 > 6.0`) and at straight
+            // exit `(5.6, 0, 2.2)` (`6.09 > 6.0`), yet blocks midpoint `(6.9, 0, 2.2)` (`5.95 < 6.0`).
+            let sc_blk = ObstacleFootprint::from_pose(
+                Vec3::new(6.9, 0.0, 8.15),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            assert!(sc_blk.push_out_xz(start_p, 2.0).is_none());
+            assert!(sc_blk.push_out_xz(Vec3::new(5.6, 0.0, 2.2), 2.0).is_none());
+            assert!(
+                sc_blk
+                    .blocked_interval_on_segment(start_p, Vec3::new(5.6, 0.0, 2.2), 2.0)
+                    .is_some()
+            );
+
+            let without_blk = [sc0, sc1];
+            let direct_list = [sc0, sc1, sc_blk];
+            let mut indexed_list = Vec::with_capacity(70);
+            indexed_list.extend_from_slice(&direct_list);
+            for i in 0..64 {
+                indexed_list.push(ObstacleFootprint::from_pose(
+                    Vec3::new(
+                        -180.0 + ((i % 16) as f32) * 8.0,
+                        0.0,
+                        -180.0 + ((i / 16) as f32) * 16.0,
+                    ),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                ));
+            }
+            let cands_no_blk = super::Obstacles::new(&without_blk, [2.0; 4]);
+            let cands_dir = super::Obstacles::new(&direct_list, [2.0; 4]);
+            let cands_idx = super::Obstacles::new(&indexed_list, [2.0; 4]);
+            assert!(!cands_dir.is_indexed());
+            assert!(cands_idx.is_indexed());
+
+            let run_escape = |cands: &super::Obstacles<'_>| -> Option<Vec3> {
+                let ctx = super::MultiEscapeCtx {
+                    mesh: &big_floor,
+                    cur_np: Some(NavPoint {
+                        pos: start_p,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos: start_p,
+                    radius: 2.0,
+                    area_mask: 1,
+                    candidates: cands,
+                    snap_to_surface: true,
+                };
+                super::try_multi_obstacle_escape(&ctx, &[sc0, sc1], 0.98)
+                    .unwrap()
+                    .map(|(p, _)| p)
+            };
+            let out_no_blk = run_escape(&cands_no_blk);
+            let out_dir = run_escape(&cands_dir);
+            let out_idx = run_escape(&cands_idx);
+            assert!(
+                out_no_blk.is_some(),
+                "without sc_blk the straight -X escape at ~2.60 m must succeed"
+            );
+            assert_ne!(
+                out_dir.map(|v| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits())),
+                out_no_blk.map(|v| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits())),
+                "adjacent-stripe sc_blk must genuinely alter the escape outcome"
+            );
+            assert_eq!(
+                out_idx.map(|v| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits())),
+                out_dir.map(|v| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits())),
+                "near-2.75m r=4.0 adjacent-stripe indexed vs direct parity must be bit-exact"
+            );
+            if let Some(p) = out_dir {
+                assert!(sc_blk.push_out_xz(p, 2.0).is_none());
+                assert!(
+                    sc_blk
+                        .blocked_interval_on_segment(start_p, p, 2.0)
+                        .is_none()
+                );
+            }
+        }
+
+        // 12. Pass 3 P1 #1a regressions: piecewise-linear multi-polygon non-coplanar ramps
+        //     without 3D chord collapse: (12a) steep-to-flat ramp + distant blocker `rc2`,
+        //     (12b) up-then-down crest/peak, (12c) descending-leg active re-entry window.
+        {
+            // 12a: Steep Poly 0 (`x in [-1, 0.1]`, `y = 2.5 + 1.0 * x`) + flat Poly 1 (`x in
+            //      [0.1, 5.0]`, `y = 2.6`), `rc0/rc1` clear vertically at `x = 0.05` (`y = 2.55`),
+            //      `rc2` blocks flat Poly 1 at `x = 1.5`.
+            let steep_flat = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-1.0, 1.5, -5.0),
+                    Vec3::new(-1.0, 1.5, 5.0),
+                    Vec3::new(0.1, 2.6, 5.0),
+                    Vec3::new(0.1, 2.6, -5.0),
+                    Vec3::new(5.0, 2.6, 5.0),
+                    Vec3::new(5.0, 2.6, -5.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let sf_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.05, 3.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            let sf_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.05, -3.5),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            let sf_c2 = ObstacleFootprint::from_pose(
+                Vec3::new(1.5, 2.6, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            let sf_start = Vec3::new(0.0, 2.5, 0.0);
+            assert!(sf_c0.push_out_xz(sf_start, 0.3).is_some());
+            assert!(sf_c1.push_out_xz(sf_start, 0.3).is_some());
+            assert!(sf_c2.push_out_xz(sf_start, 0.3).is_none());
+            let sf_obs = [sf_c0, sf_c1, sf_c2];
+            let sf_cands = super::Obstacles::new(&sf_obs, [0.3]);
+            let sf_ctx = super::MultiEscapeCtx {
+                mesh: &steep_flat,
+                cur_np: Some(NavPoint {
+                    pos: sf_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: sf_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &sf_cands,
+                snap_to_surface: true,
+            };
+            let (sf_esc, sf_np) = super::try_multi_obstacle_escape(&sf_ctx, &[sf_c0, sf_c1], 0.8)
+                .unwrap()
+                .expect("steep-to-flat ramp must exit on Poly 0 before rc2");
+            assert_eq!(sf_np.unwrap().poly, 0);
+            assert!(
+                sf_esc.x > 0.049 && sf_esc.x < 0.10,
+                "expected vertical exit near x=0.05 on steep Poly 0, got {sf_esc:?}"
+            );
+            for (i, o) in sf_obs.iter().enumerate() {
+                assert!(o.push_out_xz(sf_esc, 0.3).is_none(), "sf obs[{i}] overlap");
+            }
+
+            // 12b: Up-then-down crest (`[-1, 0.5]` slope +1.0 up to `y = 3.0`, `[0.5, 3.0]` slope
+            //      -0.2222 back down to `y = 2.4445`): 3D chord `(0, 2.5) -> (2.75, 2.5)` never
+            //      exceeds `y_hi_band = 2.7`, yet the crest on Poly 0 clears at `x = 0.20`.
+            let crest = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-1.0, 1.5, -5.0),
+                    Vec3::new(-1.0, 1.5, 5.0),
+                    Vec3::new(0.5, 3.0, 5.0),
+                    Vec3::new(0.5, 3.0, -5.0),
+                    Vec3::new(3.0, 2.4445, 5.0),
+                    Vec3::new(3.0, 2.4445, -5.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let cr_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.2, 2.8),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            let cr_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.2, -2.8),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            let cr_obs = [cr_c0, cr_c1];
+            let cr_cands = super::Obstacles::new(&cr_obs, [0.3]);
+            let cr_ctx = super::MultiEscapeCtx {
+                mesh: &crest,
+                cur_np: Some(NavPoint {
+                    pos: sf_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: sf_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &cr_cands,
+                snap_to_surface: true,
+            };
+            let (cr_esc, cr_np) = super::try_multi_obstacle_escape(&cr_ctx, &cr_obs, 1.4)
+                .unwrap()
+                .expect("up-then-down crest must exit on clear Poly 0 crest");
+            assert_eq!(cr_np.unwrap().poly, 0);
+            assert!(
+                cr_esc.x > 0.199 && cr_esc.x <= 0.50 && cr_esc.y > 2.7,
+                "expected clear crest landing on Poly 0, got {cr_esc:?}"
+            );
+
+            // 12c: Descending-leg active re-entry window: Poly 0 rises `y = 2.5 -> 3.0` over
+            //      `x in [0, 0.5]` (clears `re_c0` vertically at `y = 2.7`, while `re_c1` reaches
+            //      `x = 0.65` horizontally and `y = 3.5` vertically); Poly 1 descends `y = 3.0 ->
+            //      1.8` over `x in [0.5, 2.0]` (clears `re_c1` at `x = 0.65` while `y = 2.88 >
+            //      2.7`, then re-enters `re_c0` at `x = 0.875` where `y = 2.7`).
+            let desc_crest = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-1.0, 1.5, -5.0),
+                    Vec3::new(-1.0, 1.5, 5.0),
+                    Vec3::new(0.5, 3.0, 5.0),
+                    Vec3::new(0.5, 3.0, -5.0),
+                    Vec3::new(2.0, 1.8, 5.0),
+                    Vec3::new(2.0, 1.8, -5.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let re_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 1.2, 2.8),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(4.0, 1.0, 4.0),
+                true,
+            );
+            let re_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.35, 2.0, -0.30),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.75, 1.0, 0.75),
+                true,
+            );
+            assert!(re_c0.push_out_xz(sf_start, 0.3).is_some());
+            assert!(re_c1.push_out_xz(sf_start, 0.3).is_some());
+            let re_obs = [re_c0, re_c1];
+            let re_cands = super::Obstacles::new(&re_obs, [0.3]);
+            let re_ctx = super::MultiEscapeCtx {
+                mesh: &desc_crest,
+                cur_np: Some(NavPoint {
+                    pos: sf_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: sf_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &re_cands,
+                snap_to_surface: true,
+            };
+            let (re_esc, re_np) = super::try_multi_obstacle_escape(&re_ctx, &re_obs, 0.7)
+                .unwrap()
+                .expect("must find clear window on descending leg before re_c0 re-enters");
+            assert_eq!(re_np.unwrap().poly, 1);
+            assert!(re_c0.push_out_xz(re_esc, 0.3).is_none());
+            assert!(re_c1.push_out_xz(re_esc, 0.3).is_none());
+            assert!(
+                re_esc.x > 0.60 && re_esc.x < 0.88 && re_esc.y > 2.7,
+                "expected clear window on Poly 1 before y drops to 2.7, got {re_esc:?}"
+            );
+        }
+
+        // 13. Pass 3 P1 #1b regression: `validate_candidate` checks per-polygon surface legs
+        //     rather than a single 3D chord `(cur_pos -> landed_pos)`, rejecting a candidate on
+        //     Poly 1 whose intermediate crest leg hits a vertically bounded clear obstacle even
+        //     when the straight 3D chord passes underneath it.
+        {
+            let hump = NavMesh::from_polys(
+                vec![
+                    Vec3::new(0.0, 2.5, -3.0),
+                    Vec3::new(0.0, 2.5, 3.0),
+                    Vec3::new(0.5, 3.6, 3.0),
+                    Vec3::new(0.5, 3.6, -3.0),
+                    Vec3::new(1.0, 2.5, 3.0),
+                    Vec3::new(1.0, 2.5, -3.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let h_start = Vec3::new(0.0, hump.poly_surface_y(0, 0.0, 0.0), 0.0);
+            let h_target = Vec3::new(1.0, hump.poly_surface_y(1, 1.0, 0.0), 0.0);
+            // Crest obstacle at `y = 3.6`, `hy = 0.1` (`y_band = [3.0, 4.2]`): straight 3D chord
+            // between `h_start` and `h_target` stays below `y = 3.0`, yet surface crest hits `3.6`.
+            let crest_blk = ObstacleFootprint::from_pose(
+                Vec3::new(0.5, 3.6, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.15, 0.1, 0.15),
+                true,
+            );
+            assert!(
+                crest_blk
+                    .blocked_interval_on_segment(h_start, h_target, 0.3)
+                    .is_none(),
+                "3D chord must pass underneath crest_blk so only surface-leg checking catches it"
+            );
+            assert!(crest_blk.push_out_xz(h_start, 0.3).is_none());
+            assert!(crest_blk.push_out_xz(h_target, 0.3).is_none());
+            let h_obs = [crest_blk];
+            let h_cands = super::Obstacles::new(&h_obs, [0.3]);
+            let h_ctx = super::MultiEscapeCtx {
+                mesh: &hump,
+                cur_np: Some(NavPoint {
+                    pos: h_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: h_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &h_cands,
+                snap_to_surface: true,
+            };
+            match h_ctx.validate_candidate(h_target, &[], &[], None).unwrap() {
+                super::MultiCandCheck::Blocked {
+                    first_new_blocker, ..
+                } => {
+                    assert!(
+                        first_new_blocker
+                            .is_some_and(|b| super::same_obstacle_footprint(&b, &crest_blk)),
+                        "crest_blk must be reported as first_new_blocker"
+                    );
+                }
+                super::MultiCandCheck::Clear(p, _) => {
+                    panic!("validate_candidate tunneled under crest_blk to {p:?}");
+                }
+                super::MultiCandCheck::OffSurface => {
+                    panic!("h_target on connected Poly 1 must not be OffSurface");
+                }
+            }
+        }
+
+        // 14. Pass 3 P1 #2 regressions: strictly clear blockers must use supporting tangent rays
+        //     instead of 180° half-planes that falsely close an open escape cone:
+        //     (14a) cylinder clear blocker `C2(-0.45, 0.0, r=0.1)` behind `C0(0.6, 0.05)` +
+        //           `C1(0.6, -0.05)`;
+        //     (14b) rotated `Box` clear blocker behind `C0/C1` where ±90° grazing rays lie outside
+        //           `C0/C1`'s open cone so exact OBB corner tangents must fire;
+        //     (14c) deep embed (`max_pen = 1.5 m`) with distant clear `recent_pushed` obstacle.
+        {
+            let p2_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(0.6, 0.0, 0.05),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            let p2_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(0.6, 0.0, -0.05),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            let p2_c2 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.45, 0.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.1, 1.0, 0.1),
+                true,
+            );
+            assert!(p2_c0.push_out_xz(Vec3::ZERO, 0.3).is_some());
+            assert!(p2_c1.push_out_xz(Vec3::ZERO, 0.3).is_some());
+            assert!(p2_c2.push_out_xz(Vec3::ZERO, 0.3).is_none());
+
+            // 14a direct + full `push_out_obstacles_on_surface`.
+            let p2_obs = [p2_c0, p2_c1, p2_c2];
+            let p2_cands = super::Obstacles::new(&p2_obs, [0.3]);
+            let p2_ctx = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: Vec3::ZERO,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &p2_cands,
+                snap_to_surface: true,
+            };
+            let (esc_a, _) = super::try_multi_obstacle_escape(&p2_ctx, &p2_obs, 0.2)
+                .unwrap()
+                .expect("clear blocker C2 must not falsely close C0/C1 open cone");
+            for (i, o) in p2_obs.iter().enumerate() {
+                assert!(o.push_out_xz(esc_a, 0.3).is_none(), "14a obs[{i}] overlap");
+            }
+            assert!(
+                p2_c2
+                    .blocked_interval_on_segment(Vec3::ZERO, esc_a, 0.3)
+                    .is_none(),
+                "14a must not tunnel through clear blocker C2"
+            );
+            let (po_a, _) = super::push_out_obstacles_on_surface(
+                &floor,
+                Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                Vec3::ZERO,
+                0.3,
+                1,
+                &p2_cands,
+                true,
+            )
+            .unwrap();
+            for (i, o) in p2_obs.iter().enumerate() {
+                assert!(
+                    o.push_out_xz(po_a, 0.3).is_none(),
+                    "14a push_out residual overlap obs[{i}] at {po_a:?}"
+                );
+            }
+
+            // 14b: Both axis-aligned (`yaw = 0.0`, where `±90°` grazing rays `(0, ±1)` have
+            //      negative dot `-0.083` against `C0`/`C1` so ONLY 4-corner OBB tangents can
+            //      succeed) and rotated (`yaw = 0.3`) `Box` clear blockers at `(-0.48, 0.0)`.
+            for (label, yaw) in [("axis_aligned_box", 0.0_f32), ("rotated_box", 0.3_f32)] {
+                let p2_box = ObstacleFootprint::from_pose(
+                    Vec3::new(-0.48, 0.0, 0.0),
+                    scrim_math::spatial::quat_from_rotation_y(yaw),
+                    ObstacleShape::Box,
+                    Vec3::new(0.1, 1.0, 0.1),
+                    true,
+                );
+                assert!(p2_box.push_out_xz(Vec3::ZERO, 0.3).is_none(), "{label}");
+                let p2b_obs = [p2_c0, p2_c1, p2_box];
+                let p2b_cands = super::Obstacles::new(&p2b_obs, [0.3]);
+                let p2b_ctx = super::MultiEscapeCtx {
+                    mesh: &floor,
+                    cur_np: Some(NavPoint {
+                        pos: Vec3::ZERO,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos: Vec3::ZERO,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &p2b_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_b, _) = super::try_multi_obstacle_escape(&p2b_ctx, &[p2_c0, p2_c1], 0.2)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("14b ({label}): Box clear blocker must escape via corner tangents")
+                    });
+                for (i, o) in p2b_obs.iter().enumerate() {
+                    assert!(
+                        o.push_out_xz(esc_b, 0.3).is_none(),
+                        "14b ({label}) obs[{i}] overlap"
+                    );
+                }
+                assert!(
+                    p2_box
+                        .blocked_interval_on_segment(Vec3::ZERO, esc_b, 0.3)
+                        .is_none(),
+                    "14b ({label}) must not tunnel through Box clear blocker"
+                );
+            }
+
+            // 14c: Deep embed (`max_pen ≈ 1.5 m`) with distant clear obstacle `~2.2 m` away that
+            //      an oversized `touch_margin = 2 * max_pen` would have pulled into `active`.
+            let deep_c0 = ObstacleFootprint::from_pose(
+                Vec3::new(0.6, 0.0, 0.1),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.8, 1.0, 1.8),
+                true,
+            );
+            let deep_c1 = ObstacleFootprint::from_pose(
+                Vec3::new(0.6, 0.0, -0.1),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(1.8, 1.0, 1.8),
+                true,
+            );
+            let far_clear = ObstacleFootprint::from_pose(
+                Vec3::new(-2.8, 0.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.3, 1.0, 0.3),
+                true,
+            );
+            assert!(far_clear.push_out_xz(Vec3::ZERO, 0.3).is_none());
+            let deep_obs = [deep_c0, deep_c1, far_clear];
+            let deep_cands = super::Obstacles::new(&deep_obs, [0.3]);
+            let deep_ctx = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: Vec3::ZERO,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &deep_cands,
+                snap_to_surface: true,
+            };
+            let (esc_c, _) = super::try_multi_obstacle_escape(&deep_ctx, &deep_obs, 1.5)
+                .unwrap()
+                .expect("distant clear obstacle must not close deep-embed escape cone");
+            for (i, o) in deep_obs.iter().enumerate() {
+                assert!(o.push_out_xz(esc_c, 0.3).is_none(), "14c obs[{i}] overlap");
+            }
+            assert!(
+                far_clear
+                    .blocked_interval_on_segment(Vec3::ZERO, esc_c, 0.3)
+                    .is_none()
+            );
+        }
+
+        // 15. Direct Section 3 wall-assisted escape test: wall `z <= 0.0` with two rotated boxes
+        //     whose open-cone bisector points strictly off the wall (`+Z`, failing Section 1) and
+        //     with zero cylinder-cylinder corners (bypassing Section 2), so ONLY Section 3 escapes
+        //     along `z = 0.0` to `x <= -0.50`.
+        {
+            let wall_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-9.0, 0.0, -7.0),
+                    Vec3::new(-9.0, 0.0, 0.0),
+                    Vec3::new(9.0, 0.0, 0.0),
+                    Vec3::new(9.0, 0.0, -7.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let wb0 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.18, 0.0, 0.7332121),
+                scrim_math::spatial::quat_from_rotation_y(0.41151684),
+                ObstacleShape::Box,
+                Vec3::new(2.0, 1.0, 0.5),
+                true,
+            );
+            let wb1 = ObstacleFootprint::from_pose(
+                Vec3::new(-0.036, 0.0, -0.7974359),
+                scrim_math::spatial::quat_from_rotation_y(-0.0800856),
+                ObstacleShape::Box,
+                Vec3::new(2.0, 1.0, 0.5),
+                true,
+            );
+            let w_pos = Vec3::new(-0.2338, 0.0, -0.015);
+            let wb0_pen = wb0.push_out_xz(w_pos, 0.3).expect("wb0 overlaps w_pos").1;
+            let wb1_pen = wb1.push_out_xz(w_pos, 0.3).expect("wb1 overlaps w_pos").1;
+            let max_w_pen = dmath::max(wb0_pen, wb1_pen);
+            let n0 = wb0
+                .outward_normal_xz_f64(w_pos.x as f64, w_pos.z as f64)
+                .unwrap();
+            let n1 = wb1
+                .outward_normal_xz_f64(w_pos.x as f64, w_pos.z as f64)
+                .unwrap();
+            let (bis, _) = super::escape_cone_bisector_f64(&[n0, n1]).unwrap();
+            assert!(
+                bis[1] > 0.1,
+                "bisector must point strictly off wall z<=0.0 so Section 1 fails, got {bis:?}"
+            );
+            let w_obs = [wb0, wb1];
+            let w_cands = super::Obstacles::new(&w_obs, [0.3]);
+            let w_ctx = super::MultiEscapeCtx {
+                mesh: &wall_mesh,
+                cur_np: Some(NavPoint {
+                    pos: w_pos,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: w_pos,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &w_cands,
+                snap_to_surface: true,
+            };
+            let (w_esc, _) = super::try_multi_obstacle_escape(&w_ctx, &w_obs, max_w_pen)
+                .unwrap()
+                .expect("Section 3 wall-assisted escape must clear both rotated boxes along z=0.0");
+            assert!(wb0.push_out_xz(w_esc, 0.3).is_none());
+            assert!(wb1.push_out_xz(w_esc, 0.3).is_none());
+            assert!(
+                w_esc.z <= 0.0 && w_esc.z >= -1e-4 && w_esc.x <= -0.499,
+                "expected wall-tangent landing on z=0.0 at x<=-0.50, got {w_esc:?}"
+            );
+        }
+
+        // 16. Pass 3 P1 #1 + P2 #3 regressions: mixed-magnitude `(1.0, 0.0, 99_970.0)` where
+        //     `ULP(z) = 0.0078125 m` (`8 * ULP(z) = 0.0625 m`, `4 * ULP(z) = 0.03125 m`) must NOT
+        //     promote a strictly clear fine-axis blocker `C2` (`0.05 m` or `0.02 m` clear along X)
+        //     into `active` or collapse its tangent rays to `±90°`.
+        {
+            let bx = 1.0_f32;
+            let bz = 99_970.0_f32;
+            let mm_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(bx - 20.0, 0.0, bz - 20.0),
+                    Vec3::new(bx - 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz + 20.0),
+                    Vec3::new(bx + 20.0, 0.0, bz - 20.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let cur_pos = Vec3::new(bx, 0.0, bz);
+            let mc0 = ObstacleFootprint::from_pose(
+                Vec3::new(bx + 0.6, 0.0, bz + 0.05),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            let mc1 = ObstacleFootprint::from_pose(
+                Vec3::new(bx + 0.6, 0.0, bz - 0.05),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.5, 1.0, 0.5),
+                true,
+            );
+            for (label, c2_x) in [("clear_5cm", 0.45_f32), ("clear_2cm", 0.48_f32)] {
+                let mc2 = ObstacleFootprint::from_pose(
+                    Vec3::new(c2_x, 0.0, bz),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                assert!(mc0.push_out_xz(cur_pos, 0.3).is_some(), "{label}");
+                assert!(mc1.push_out_xz(cur_pos, 0.3).is_some(), "{label}");
+                assert!(mc2.push_out_xz(cur_pos, 0.3).is_none(), "{label}");
+                let obs = [mc0, mc1, mc2];
+                let cands = super::Obstacles::new(&obs, [0.3]);
+                let ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &cands,
+                    snap_to_surface: true,
+                };
+                // Both when `mc2` is discovered in Round 0 (`&[mc0, mc1]`) AND when `mc2` is
+                // passed in `initial_active` (`&obs`), `mc2` must stay in `clear_blockers` and
+                // yield genuine supporting tangent rays.
+                for (mode, init) in [("discovered", &[mc0, mc1][..]), ("initial", &obs[..])] {
+                    let (esc, _) = super::try_multi_obstacle_escape(&ctx, init, 0.2)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("16 ({label}/{mode}): clear blocker at large z must escape")
+                        });
+                    for (i, o) in obs.iter().enumerate() {
+                        assert!(
+                            o.push_out_xz(esc, 0.3).is_none(),
+                            "16 ({label}/{mode}) obs[{i}] overlap at {esc:?}"
+                        );
+                    }
+                    assert!(
+                        mc2.blocked_interval_on_segment(cur_pos, esc, 0.3).is_none(),
+                        "16 ({label}/{mode}) tunneled through mc2 to {esc:?}"
+                    );
+                }
+                // Full `push_out_obstacles_on_surface` path (where `mc2` enters `recent_pushed`).
+                let (po, _) = super::push_out_obstacles_on_surface(
+                    &mm_mesh,
+                    Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    0.3,
+                    1,
+                    &cands,
+                    true,
+                )
+                .unwrap();
+                for (i, o) in obs.iter().enumerate() {
+                    assert!(
+                        o.push_out_xz(po, 0.3).is_none(),
+                        "16 ({label}/push_out) obs[{i}] residual overlap at {po:?}"
+                    );
+                }
+                // Sequential Passes 0..2 + multi-obstacle escape curve around `mc2`'s front arc
+                // (`x > mc2.center.x`), so `po` must stay on the `+X` side rather than jumping
+                // across `mc2`.
+                assert!(
+                    po.x > mc2.center.x,
+                    "16 ({label}/push_out) must curve around mc2's front side without jumping across it: {po:?}"
+                );
+            }
+
+            // 16b (Pass 4 P1 #1): Opposing strictly clear pair (`mc2`/`mc3` clear by `1.60 cm` at
+            //     `z = 99_970` and `8e-5 m` at origin) passed in `initial_active` alongside
+            //     overlapping `mc0`/`mc1` must NOT enter `active` and falsely close the `-X` cone.
+            {
+                let mc2_opp = ObstacleFootprint::from_pose(
+                    Vec3::new(0.98, 0.0, bz + 0.515_625),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                let mc3_opp = ObstacleFootprint::from_pose(
+                    Vec3::new(0.98, 0.0, bz - 0.515_625),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                assert!(mc2_opp.push_out_xz(cur_pos, 0.3).is_none());
+                assert!(mc3_opp.push_out_xz(cur_pos, 0.3).is_none());
+                let opp_obs = [mc0, mc1, mc2_opp, mc3_opp];
+                let opp_cands = super::Obstacles::new(&opp_obs, [0.3]);
+                let opp_ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &opp_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_opp, _) = super::try_multi_obstacle_escape(&opp_ctx, &opp_obs, 0.2)
+                    .unwrap()
+                    .expect("16b (large_z): opposing 1.6 cm clear pair must not close open cone");
+                for (i, o) in opp_obs.iter().enumerate() {
+                    assert!(o.push_out_xz(esc_opp, 0.3).is_none(), "16b obs[{i}]");
+                }
+                assert!(
+                    mc2_opp
+                        .blocked_interval_on_segment(cur_pos, esc_opp, 0.3)
+                        .is_none()
+                        && mc3_opp
+                            .blocked_interval_on_segment(cur_pos, esc_opp, 0.3)
+                            .is_none()
+                );
+
+                // Origin variant (`8e-5 m` clear opposing pair).
+                let o_c0 = ObstacleFootprint::from_pose(
+                    Vec3::new(0.6, 0.0, 0.05),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let o_c1 = ObstacleFootprint::from_pose(
+                    Vec3::new(0.6, 0.0, -0.05),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let o_c2 = ObstacleFootprint::from_pose(
+                    Vec3::new(-0.02, 0.0, 0.500_08),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                let o_c3 = ObstacleFootprint::from_pose(
+                    Vec3::new(-0.02, 0.0, -0.500_08),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                assert!(o_c2.push_out_xz(Vec3::ZERO, 0.3).is_none());
+                assert!(o_c3.push_out_xz(Vec3::ZERO, 0.3).is_none());
+                let orig_obs = [o_c0, o_c1, o_c2, o_c3];
+                let orig_cands = super::Obstacles::new(&orig_obs, [0.3]);
+                let orig_ctx = super::MultiEscapeCtx {
+                    mesh: &floor,
+                    cur_np: Some(NavPoint {
+                        pos: Vec3::ZERO,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos: Vec3::ZERO,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &orig_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_orig, _) = super::try_multi_obstacle_escape(&orig_ctx, &orig_obs, 0.2)
+                    .unwrap()
+                    .expect("16b (origin): opposing 8e-5 m clear pair must not close open cone");
+                for (i, o) in orig_obs.iter().enumerate() {
+                    assert!(o.push_out_xz(esc_orig, 0.3).is_none(), "16b orig[{i}]");
+                }
+
+                // Single strictly overlapping obstacle (`n_active == 1`) with two opposing `< 1
+                // ULP(z)` clear corridor cylinders ahead (`bz ± 0.5078125`, `r_infl = 0.50390625`,
+                // `3.9 mm` clear on `z = bz` yet re-entered in 1 `ULP(z)`): direct-normal fallback
+                // must clear straight through the open corridor without closing the cone.
+                let sc0 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 0.4, 0.0, bz),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let sc1 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx - 0.01, 0.0, bz + 0.507_812_5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.203_906_25, 1.0, 0.203_906_25),
+                    true,
+                );
+                let sc2 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx - 0.01, 0.0, bz - 0.507_812_5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.203_906_25, 1.0, 0.203_906_25),
+                    true,
+                );
+                assert!(sc0.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(sc1.push_out_xz(cur_pos, 0.3).is_none());
+                assert!(sc2.push_out_xz(cur_pos, 0.3).is_none());
+                assert!(super::is_one_ulp_grazing(&sc1, cur_pos, 0.3));
+                assert!(super::is_one_ulp_grazing(&sc2, cur_pos, 0.3));
+                let sc_obs = [sc0, sc1, sc2];
+                let sc_cands = super::Obstacles::new(&sc_obs, [0.3]);
+                let sc_ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &sc_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_sc, _) = super::try_multi_obstacle_escape(&sc_ctx, &sc_obs, 0.4)
+                    .unwrap()
+                    .expect("16b (single-active corridor): sub-ULP opposing pair must not close open straight escape");
+                for (i, o) in sc_obs.iter().enumerate() {
+                    assert!(o.push_out_xz(esc_sc, 0.3).is_none(), "16b sc[{i}]");
+                }
+                assert!(
+                    sc1.blocked_interval_on_segment(cur_pos, esc_sc, 0.3)
+                        .is_none()
+                );
+                assert!(
+                    sc2.blocked_interval_on_segment(cur_pos, esc_sc, 0.3)
+                        .is_none()
+                );
+
+                // Pass 5 P1 #3: Slanted overlapping `Box` (`sn = (-0.8, +0.6)`) + opposing 1-ULP
+                // clear `Cylinder` (`sc1` at `(bx - 0.01, 0, bz + 0.5078125)`) on wall `z >= bz`:
+                // promoting `sc1` makes Section 1a point off-wall (`z < bz`) and blocks Section 3's
+                // `(-1, 0)` tangent via `sc1`'s normal, so the constrained sole-active fallback
+                // must recover the valid wall-tangent escape on `z = bz`.
+                let wall_z_mesh = NavMesh::from_polys(
+                    vec![
+                        Vec3::new(bx - 10.0, 0.0, bz),
+                        Vec3::new(bx - 10.0, 0.0, bz + 10.0),
+                        Vec3::new(bx + 10.0, 0.0, bz + 10.0),
+                        Vec3::new(bx + 10.0, 0.0, bz),
+                    ],
+                    &[PolyInput::new(vec![0, 1, 2, 3])],
+                )
+                .unwrap();
+                // Rotate `+Z` axis `(sin yaw, cos yaw)` to `(-0.8, +0.6)` (`yaw = -atan2(0.8, 0.6)`):
+                // box center offset along `-sn` by `hz + r - pen = 0.5 + 0.3 - 0.03 = 0.77`.
+                let wb_yaw = -0.927_295_2_f32;
+                let wb_box = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 0.8 * 0.77, 0.0, bz - 0.6 * 0.77),
+                    scrim_math::spatial::quat_from_rotation_y(wb_yaw),
+                    ObstacleShape::Box,
+                    Vec3::new(2.0, 1.0, 0.5),
+                    true,
+                );
+                let (wb_n, wb_p) = wb_box
+                    .push_out_xz(cur_pos, 0.3)
+                    .expect("16b P1#3: box must strictly overlap cur_pos");
+                assert!(
+                    wb_n.x < -0.7 && wb_n.z > 0.5 && wb_p > 0.01,
+                    "16b P1#3: unexpected box push_out ({wb_n:?}, {wb_p})"
+                );
+                assert!(sc1.push_out_xz(cur_pos, 0.3).is_none());
+                assert!(super::is_one_ulp_grazing(&sc1, cur_pos, 0.3));
+                let w_obs = [wb_box, sc1];
+                let w_cands = super::Obstacles::new(&w_obs, [0.3]);
+                let w_ctx = super::MultiEscapeCtx {
+                    mesh: &wall_z_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &w_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_w, _) = super::try_multi_obstacle_escape(&w_ctx, &w_obs, wb_p)
+                    .unwrap()
+                    .expect("16b (P1#3 wall-tangent): constrained sole-active fallback must escape along z = bz");
+                assert!(
+                    esc_w.z >= bz && (esc_w.z - bz).abs() <= 1e-4,
+                    "16b (P1#3): expected wall landing on z = {bz}, got {esc_w:?}"
+                );
+                assert!(wb_box.push_out_xz(esc_w, 0.3).is_none());
+                assert!(sc1.push_out_xz(esc_w, 0.3).is_none());
+                assert!(
+                    sc1.blocked_interval_on_segment(cur_pos, esc_w, 0.3)
+                        .is_none()
+                );
+            }
+
+            // 16c (Pass 4 P1 #2 + Pass 5 P1 #5): Tighter active cone (`mc0/mc1` at
+            //     `bz ± 0.1484375`, `|n.z| ≈ 0.240`) with `2 cm` clear `mc2(0.48, 0.0, bz)`
+            //     (fine-X), its 90°-rotated coarse-Z counterpart (exercising analytical
+            //     cone-clamped tangent bisection), AND a far-X (`d = 2.0 m`) clear cylinder at
+            //     large `z` whose tangency normal lies mostly along coarse `Z`.
+            {
+                let tc0 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 0.6, 0.0, bz + 0.148_437_5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let tc1 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 0.6, 0.0, bz - 0.148_437_5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let tc2 = ObstacleFootprint::from_pose(
+                    Vec3::new(0.48, 0.0, bz),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                assert!(tc0.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(tc1.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(tc2.push_out_xz(cur_pos, 0.3).is_none());
+                let t_obs = [tc0, tc1, tc2];
+                let t_cands = super::Obstacles::new(&t_obs, [0.3]);
+                let t_ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &t_cands,
+                    snap_to_surface: true,
+                };
+                for (mode, init) in [("discovered", &[tc0, tc1][..]), ("initial", &t_obs[..])] {
+                    let (esc_t, _) = super::try_multi_obstacle_escape(&t_ctx, init, 0.2)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("16c ({mode}): directional pad must preserve 2 cm tangent cone")
+                        });
+                    for (i, o) in t_obs.iter().enumerate() {
+                        assert!(o.push_out_xz(esc_t, 0.3).is_none(), "16c ({mode}) obs[{i}]");
+                    }
+                    assert!(
+                        tc2.blocked_interval_on_segment(cur_pos, esc_t, 0.3)
+                            .is_none()
+                    );
+                }
+
+                // 90°-rotated coarse-Z variant where `tangent_ray_pad` along `Z` (`~2 * ULP(z)`)
+                // pushes the padded ray past `min_dot <= 1e-6`, proving analytical cone-clamped
+                // tangent bisection keeps positive `Z` clearance inside the open cone.
+                let rc0 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 0.148_437_5, 0.0, bz + 0.6),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let rc1 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx - 0.148_437_5, 0.0, bz + 0.6),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    true,
+                );
+                let rc2 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx, 0.0, bz - 0.523_437_5),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                assert!(rc0.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(rc1.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(rc2.push_out_xz(cur_pos, 0.3).is_none());
+                let r_obs = [rc0, rc1, rc2];
+                let r_cands = super::Obstacles::new(&r_obs, [0.3]);
+                let r_ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &r_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_r, _) = super::try_multi_obstacle_escape(&r_ctx, &[rc0, rc1], 0.2)
+                    .unwrap()
+                    .expect(
+                        "16c (coarse_z): cone-clamped tangent bisection must recover clear escape",
+                    );
+                for (i, o) in r_obs.iter().enumerate() {
+                    assert!(o.push_out_xz(esc_r, 0.3).is_none(), "16c coarse_z[{i}]");
+                }
+                assert!(
+                    rc2.blocked_interval_on_segment(cur_pos, esc_r, 0.3)
+                        .is_none()
+                );
+
+                // Pass 5 P1 #5: Clear cylinder offset `2.0 m` along fine `X` (`(-1.0, 0, bz)`,
+                // `r = 0.2`, `r_infl = 0.5`): at `cur_pos = (1.0, 0, bz)` its outward normal is
+                // `(+1, 0)` (fine `X`), yet at the tangency point `T` its outward normal is
+                // `(+0.25, ±0.96825)` (mostly coarse `Z`). Verify `tangent_ray_pad` uses the
+                // tangency-point normal (`>= 2 * dir_ulp_at_T ≈ 0.0151 m`, not `1e-4 m`) and
+                // escapes cleanly past a tight active wedge.
+                let far_x_blk = ObstacleFootprint::from_pose(
+                    Vec3::new(bx - 2.0, 0.0, bz),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.2, 1.0, 0.2),
+                    true,
+                );
+                let far_unpadded =
+                    super::blocker_tangent_rays_f64(&far_x_blk, bx as f64, bz as f64, 0.3, 0.0);
+                for ray in far_unpadded.into_iter().flatten() {
+                    let pad = super::tangent_ray_pad(ray, cur_pos);
+                    assert!(
+                        pad > 0.014,
+                        "16c (P1#5): tangency-normal pad must reflect coarse Z ULP (~0.0151 m), got {pad}"
+                    );
+                }
+                // Active wedge overlapping `(1.0, 0, bz)` whose straight `-X` exit sits at
+                // `x ≈ bx - 1.6866` (`d(far_x_blk) = 0.3134 < 0.5`, strictly inside `far_x_blk`),
+                // forcing Round 2 Section 1b to detour via the tangency-normal-padded rays.
+                let fx0 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 1.6, 0.0, bz + 0.30),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(3.0, 1.0, 3.0),
+                    true,
+                );
+                let fx1 = ObstacleFootprint::from_pose(
+                    Vec3::new(bx + 1.6, 0.0, bz - 0.30),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(3.0, 1.0, 3.0),
+                    true,
+                );
+                assert!(fx0.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(fx1.push_out_xz(cur_pos, 0.3).is_some());
+                assert!(
+                    far_x_blk
+                        .blocked_interval_on_segment(cur_pos, Vec3::new(bx - 1.70, 0.0, bz), 0.3)
+                        .is_some(),
+                    "16c (P1#5 far_x): straight bisector exit must be blocked by far_x_blk"
+                );
+                let fx_obs = [fx0, fx1, far_x_blk];
+                let fx_cands = super::Obstacles::new(&fx_obs, [0.3]);
+                let fx_ctx = super::MultiEscapeCtx {
+                    mesh: &mm_mesh,
+                    cur_np: Some(NavPoint {
+                        pos: cur_pos,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &fx_cands,
+                    snap_to_surface: true,
+                };
+                let (esc_fx, _) = super::try_multi_obstacle_escape(&fx_ctx, &[fx0, fx1], 1.68)
+                    .unwrap()
+                    .expect("16c (P1#5 far_x): tangency-normal padding must clear far-X blocker");
+                assert!(
+                    (esc_fx.z - bz).abs() > 0.2 && esc_fx.x < bx - 1.5,
+                    "16c (P1#5 far_x): must detour around far_x_blk via padded Section 1b tangent, got {esc_fx:?}"
+                );
+                for (i, o) in fx_obs.iter().enumerate() {
+                    assert!(o.push_out_xz(esc_fx, 0.3).is_none(), "16c far_x[{i}]");
+                }
+                assert!(
+                    far_x_blk
+                        .blocked_interval_on_segment(cur_pos, esc_fx, 0.3)
+                        .is_none()
+                );
+
+                // Symmetric ULP at negative power of two (Pass 6 P2 #1) and zero-radius unpadded
+                // circle tangent ray (Pass 6 P2 #5).
+                assert_eq!(super::sym_ulp_f32(-65_536.0_f32), 0.007_812_5_f32);
+                assert_eq!(
+                    super::circle_tangent_rays_f64(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    [Some([1.0, 0.0]), Some([1.0, 0.0])]
+                );
+            }
+        }
+
+        // 17. Pass 3 P1 #2 regressions: `validate_candidate` must catch stepped-portal vertical
+        //     riser obstacles even when `raycast_nav_checked` returns early with `hit_wall ==
+        //     false` via `t_exit >= 1.0 - 1e-6` or `disp_len <= 1e-6`.
+        {
+            let stepped = NavMesh::from_raw_parts(
+                vec![
+                    Vec3::new(-2.0, 0.0, -2.0),
+                    Vec3::new(-2.0, 0.0, 2.0),
+                    Vec3::new(0.0, 0.0, 2.0),
+                    Vec3::new(0.0, 0.0, -2.0),
+                    Vec3::new(0.0, 2.0, -2.0),
+                    Vec3::new(0.0, 2.0, 2.0),
+                    Vec3::new(2.0, 2.0, 2.0),
+                    Vec3::new(2.0, 2.0, -2.0),
+                ],
+                vec![
+                    crate::mesh::RawPolySpec {
+                        verts: vec![0, 1, 2, 3],
+                        neighbors: vec![None, None, Some(1), None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![4, 5, 6, 7],
+                        neighbors: vec![Some(0), None, None, None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            let riser_obs = ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 1.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 0.0, 0.2),
+                true,
+            );
+            let r_obs = [riser_obs];
+            let r_cands = super::Obstacles::new(&r_obs, [0.3]);
+            for (label, start, target) in [
+                (
+                    "t_exit_near_one",
+                    Vec3::new(-1.0, 0.0, 0.0),
+                    Vec3::new(5e-7, 2.0, 0.0),
+                ),
+                (
+                    "disp_len_le_1e6",
+                    Vec3::new(-1e-7, 0.0, 0.0),
+                    Vec3::new(1e-7, 2.0, 0.0),
+                ),
+            ] {
+                assert!(riser_obs.push_out_xz(start, 0.3).is_none(), "{label}");
+                assert!(riser_obs.push_out_xz(target, 0.3).is_none(), "{label}");
+                let ctx = super::MultiEscapeCtx {
+                    mesh: &stepped,
+                    cur_np: Some(NavPoint {
+                        pos: start,
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    cur_pos: start,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &r_cands,
+                    snap_to_surface: true,
+                };
+                match ctx.validate_candidate(target, &[], &[], None).unwrap() {
+                    super::MultiCandCheck::Blocked {
+                        first_new_blocker, ..
+                    } => {
+                        assert!(
+                            first_new_blocker
+                                .is_some_and(|b| super::same_obstacle_footprint(&b, &riser_obs)),
+                            "17 ({label}): riser_obs must be reported as first_new_blocker"
+                        );
+                    }
+                    super::MultiCandCheck::Clear(p, _) => {
+                        panic!("17 ({label}): validate_candidate tunneled through riser to {p:?}");
+                    }
+                    super::MultiCandCheck::OffSurface => {
+                        panic!("17 ({label}): connected stepped target must not be OffSurface");
+                    }
+                }
+            }
+        }
+
+        // 18. Pass 4 P1 #3 regression: when `try_connected_surface_point` crosses a collinear
+        //     portal onto a raised intermediate polygon (`y = 3.6`) into Poly 2 (`y = 2.5`) while
+        //     `raycast_nav_checked` hits a wall on Poly 0 (`hit.hit_wall && hit.poly != np.poly`),
+        //     `validate_candidate` MUST return `OffSurface` instead of collapsing the skipped
+        //     raised crest into a 3D chord underneath `crest_obs`.
+        {
+            let bridge = NavMesh::from_raw_parts(
+                vec![
+                    // Poly 0 (`y = 2.5`): `[0, 0.5] x [-1, 0]` (edge 1 on `z = 0` -> Poly 1; edge 2
+                    // on `x = 0.5` is a wall).
+                    Vec3::new(0.0, 2.5, -1.0),
+                    Vec3::new(0.0, 2.5, 0.0),
+                    Vec3::new(0.5, 2.5, 0.0),
+                    Vec3::new(0.5, 2.5, -1.0),
+                    // Poly 1 (raised crest `y = 3.6`): `[0, 0.7] x [0, 1]` with split bottom
+                    // portals `(0.7, 0) -> (0.5, 0)` (to Poly 2) and `(0.5, 0) -> (0, 0)` (to
+                    // Poly 0), ending before `x = 0.9` so `b_target` lies exclusively in Poly 2.
+                    Vec3::new(0.0, 3.6, 0.0),
+                    Vec3::new(0.0, 3.6, 1.0),
+                    Vec3::new(0.7, 3.6, 1.0),
+                    Vec3::new(0.7, 3.6, 0.0),
+                    Vec3::new(0.5, 3.6, 0.0),
+                    // Poly 2 (`y = 2.5`): `[0.5, 1] x [-1, 0]` (edge 1 on `z = 0` from `0.5` to
+                    // `0.7` -> Poly 1; edge 0 on `x = 0.5` is a wall).
+                    Vec3::new(0.5, 2.5, -1.0),
+                    Vec3::new(0.5, 2.5, 0.0),
+                    Vec3::new(0.7, 2.5, 0.0),
+                    Vec3::new(1.0, 2.5, 0.0),
+                    Vec3::new(1.0, 2.5, -1.0),
+                ],
+                vec![
+                    crate::mesh::RawPolySpec {
+                        verts: vec![0, 1, 2, 3],
+                        neighbors: vec![None, Some(1), None, None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![4, 5, 6, 7, 8],
+                        neighbors: vec![None, None, None, Some(2), Some(0)],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![9, 10, 11, 12, 13],
+                        neighbors: vec![None, Some(1), None, None, None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            let b_start = Vec3::new(0.1, 2.5, 0.0);
+            let b_target = Vec3::new(0.9, 2.5, 0.0);
+            let start_np = NavPoint {
+                pos: b_start,
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            // Verify preconditions: `try_connected_surface_point` reaches Poly 2 across raised
+            // Poly 1 via collinear portals on `z = 0`, while `raycast_nav_checked` stops with
+            // `hit_wall == true, poly == 0 != 2`.
+            let conn = super::try_connected_surface_point(&bridge, start_np, b_target, 1)
+                .expect("try_connected_surface_point must reach Poly 2 via collinear portals");
+            assert_eq!(conn.poly, 2);
+            let (rc_hit, _) =
+                crate::query::raycast_nav_checked(&bridge, start_np, b_target, 1, |_, _| false)
+                    .unwrap();
+            assert!(
+                rc_hit.hit_wall && rc_hit.poly == 0,
+                "raycast_nav_checked must stop at Poly 0 wall: {rc_hit:?}"
+            );
+
+            let crest_obs = ObstacleFootprint::from_pose(
+                Vec3::new(0.55, 3.6, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.15, 0.1, 0.15),
+                true,
+            );
+            assert!(
+                crest_obs
+                    .blocked_interval_on_segment(b_start, b_target, 0.3)
+                    .is_none()
+            );
+            let b_obs = [crest_obs];
+            let b_cands = super::Obstacles::new(&b_obs, [0.3]);
+            let b_ctx = super::MultiEscapeCtx {
+                mesh: &bridge,
+                cur_np: Some(start_np),
+                cur_pos: b_start,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &b_cands,
+                snap_to_surface: true,
+            };
+            assert!(
+                matches!(
+                    b_ctx.validate_candidate(b_target, &[], &[], None).unwrap(),
+                    super::MultiCandCheck::OffSurface
+                ),
+                "validate_candidate must reject cross-poly hit_wall mismatch as OffSurface"
+            );
+
+            // 18b (Pass 5 P1 #1): 3-polygon raised-crest mesh where `raycast_nav_checked` returns
+            //     `!hit.hit_wall && hit.poly == 0 != np.poly == 2` via BOTH `disp_len <= 1e-6` and
+            //     `t_exit >= 1.0 - 1e-6`. Because Poly 0 shares no direct portal edge with Poly 2,
+            //     `validate_candidate` MUST return `OffSurface` instead of skipping raised Poly 1.
+            let crest3 = NavMesh::from_raw_parts(
+                vec![
+                    // Poly 0 (`y = 2.5`): `[-1, 0] x [-1, 1]`, edge 2 `(0, 1) -> (0, -1)` -> Poly 1.
+                    Vec3::new(-1.0, 2.5, -1.0),
+                    Vec3::new(-1.0, 2.5, 1.0),
+                    Vec3::new(0.0, 2.5, 1.0),
+                    Vec3::new(0.0, 2.5, -1.0),
+                    // Poly 1 (`y = 3.6`, raised crest): `(0, 1), (0.5, 0), (0, -1)`, edge 0
+                    // `(0, 1) -> (0.5, 0)` -> Poly 2, edge 2 `(0, -1) -> (0, 1)` -> Poly 0.
+                    Vec3::new(0.0, 3.6, 1.0),
+                    Vec3::new(0.5, 3.6, 0.0),
+                    Vec3::new(0.0, 3.6, -1.0),
+                    // Poly 2 (`y = 2.5`): `(0, 1), (1, 1), (0.5, 0)`, edge 2
+                    // `(0.5, 0) -> (0, 1)` -> Poly 1.
+                    Vec3::new(0.0, 2.5, 1.0),
+                    Vec3::new(1.0, 2.5, 1.0),
+                    Vec3::new(0.5, 2.5, 0.0),
+                ],
+                vec![
+                    crate::mesh::RawPolySpec {
+                        verts: vec![0, 1, 2, 3],
+                        neighbors: vec![None, None, Some(1), None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![4, 5, 6],
+                        neighbors: vec![Some(2), None, Some(0)],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![7, 8, 9],
+                        neighbors: vec![None, None, Some(1)],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            let z_near = 1.0_f32 - 5.960_464_5e-7_f32;
+            let c3_target = Vec3::new(5e-7, 2.5, z_near);
+            let c3_obs = [ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 3.6, 1.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.15, 0.1, 0.15),
+                true,
+            )];
+            let c3_cands = super::Obstacles::new(&c3_obs, [0.3]);
+            for (label, c3_start) in [
+                ("disp_len_le_1e6", Vec3::new(-1e-7, 2.5, z_near)),
+                ("t_exit_near_one", Vec3::new(-1.0, 2.5, z_near)),
+            ] {
+                let s_np = NavPoint {
+                    pos: c3_start,
+                    poly: 0,
+                    dist_sq: 0.0,
+                };
+                let conn3 = super::try_connected_surface_point(&crest3, s_np, c3_target, 1)
+                    .unwrap_or_else(|| {
+                        panic!("18b ({label}): try_connected_surface_point must reach Poly 2")
+                    });
+                assert_eq!(conn3.poly, 2, "18b ({label})");
+                let (rc3, _) =
+                    crate::query::raycast_nav_checked(&crest3, s_np, c3_target, 1, |_, _| false)
+                        .unwrap();
+                assert!(
+                    !rc3.hit_wall && rc3.poly == 0,
+                    "18b ({label}): expected early !hit_wall on Poly 0, got {rc3:?}"
+                );
+                let c3_ctx = super::MultiEscapeCtx {
+                    mesh: &crest3,
+                    cur_np: Some(s_np),
+                    cur_pos: c3_start,
+                    radius: 0.3,
+                    area_mask: 1,
+                    candidates: &c3_cands,
+                    snap_to_surface: true,
+                };
+                assert!(
+                    matches!(
+                        c3_ctx
+                            .validate_candidate(c3_target, &[], &[], None)
+                            .unwrap(),
+                        super::MultiCandCheck::OffSurface
+                    ),
+                    "18b ({label}): validate_candidate must reject non-adjacent !hit_wall mismatch as OffSurface"
+                );
+            }
+        }
+
+        // 19. Pass 5 P1 #4 regressions: `probe_ray` with `anchor != cur_pos` (Sections 2 & 3)
+        //     must NOT abort early on a non-active chord blocker at `s_init`, because advancing
+        //     `s_cand` rotates `[cur_pos, cand]` clear of the grazing blocker.
+        {
+            // Section 2 off-anchor corner ray: `cur_pos = (0, 0)`, `corner = (-1, 0)`,
+            // `cw = (0, +1)`, clear blocker at `(-0.5, -0.349)` (`r = 0.05`, `r_infl = 0.35`).
+            let s2_blk = ObstacleFootprint::from_pose(
+                Vec3::new(-0.5, 0.0, -0.349),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            );
+            assert!(s2_blk.push_out_xz(Vec3::ZERO, 0.3).is_none());
+            assert!(
+                s2_blk
+                    .blocked_interval_on_segment(Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0), 0.3)
+                    .is_some()
+            );
+            let s2_obs = [s2_blk];
+            let s2_cands = super::Obstacles::new(&s2_obs, [0.3]);
+            let s2_ctx = super::MultiEscapeCtx {
+                mesh: &floor,
+                cur_np: Some(NavPoint {
+                    pos: Vec3::ZERO,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: Vec3::ZERO,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &s2_cands,
+                snap_to_surface: true,
+            };
+            let mut rec2 = None;
+            let (p2, _) = s2_ctx
+                .probe_ray(
+                    super::EscapeRay {
+                        anchor_x: -1.0,
+                        anchor_z: 0.0,
+                        dir_x: 0.0,
+                        dir_z: 1.0,
+                        dir_y: 0.0,
+                        s_init: 0.0,
+                        s_max: 0.2,
+                    },
+                    &[],
+                    &[],
+                    None,
+                    &mut rec2,
+                )
+                .unwrap()
+                .expect("19 (Sec 2 off-anchor): probe_ray must advance past grazing chord blocker");
+            assert!(s2_blk.push_out_xz(p2, 0.3).is_none());
+            assert!(
+                s2_blk
+                    .blocked_interval_on_segment(Vec3::ZERO, p2, 0.3)
+                    .is_none()
+            );
+
+            // Section 3 off-anchor wall ray: wall `z <= 0`, `cur_pos = (0, -0.0002)`,
+            // `anchor = (0, 0)`, `dir = (-1, 0)`, clear blocker just outside the wall at
+            // `(-0.4, +0.34988)` (`r_infl = 0.35`: blocks `s = 0.8` chord where `z = -0.00010`,
+            // `dz = 0.34998 < 0.35`; clears `s = 1.6` chord where `z = -0.00015`, `dz = 0.35003`).
+            let wall_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-5.0, 0.0, -5.0),
+                    Vec3::new(-5.0, 0.0, 0.0),
+                    Vec3::new(5.0, 0.0, 0.0),
+                    Vec3::new(5.0, 0.0, -5.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let w_cur = Vec3::new(0.0, 0.0, -0.000_2);
+            let s3_blk = ObstacleFootprint::from_pose(
+                Vec3::new(-0.4, 0.0, 0.349_88),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.05, 1.0, 0.05),
+                true,
+            );
+            assert!(s3_blk.push_out_xz(w_cur, 0.3).is_none());
+            assert!(
+                s3_blk
+                    .blocked_interval_on_segment(w_cur, Vec3::new(-0.8, 0.0, 0.0), 0.3)
+                    .is_some()
+            );
+            let s3_obs = [s3_blk];
+            let s3_cands = super::Obstacles::new(&s3_obs, [0.3]);
+            let s3_ctx = super::MultiEscapeCtx {
+                mesh: &wall_mesh,
+                cur_np: Some(NavPoint {
+                    pos: w_cur,
+                    poly: 0,
+                    dist_sq: 0.0,
+                }),
+                cur_pos: w_cur,
+                radius: 0.3,
+                area_mask: 1,
+                candidates: &s3_cands,
+                snap_to_surface: true,
+            };
+            let mut rec3 = None;
+            let (p3, _) = s3_ctx
+                .probe_ray(
+                    super::EscapeRay {
+                        anchor_x: 0.0,
+                        anchor_z: 0.0,
+                        dir_x: -1.0,
+                        dir_z: 0.0,
+                        dir_y: 0.0,
+                        s_init: 0.8,
+                        s_max: 2.0,
+                    },
+                    &[],
+                    &[],
+                    Some(Vec3::Z),
+                    &mut rec3,
+                )
+                .unwrap()
+                .expect(
+                    "19 (Sec 3 off-anchor): probe_ray must advance along wall past chord graze",
+                );
+            assert!(s3_blk.push_out_xz(p3, 0.3).is_none());
+            assert!(s3_blk.blocked_interval_on_segment(w_cur, p3, 0.3).is_none());
         }
     }
 }
