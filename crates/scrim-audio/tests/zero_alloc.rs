@@ -4,8 +4,8 @@
 //! observes deterministic DSP mixing without concurrent test threads interfering.
 
 use scrim_audio::{
-    AdsrEnv, AudioEventKind, AudioState, ClipId, ClipMeta, Cue, MAX_VOICES, MixScratch, NullSink,
-    SAMPLE_RATE_HZ, Waveform,
+    AdsrEnv, AudioCursor, AudioEventKind, AudioState, BLOCK_STEREO_SAMPLES, ClipId, ClipMeta, Cue,
+    MAX_VOICES, MixScratch, NullSink, SAMPLE_RATE_HZ, TapRing, Waveform,
 };
 use scrim_core::glam::Vec3;
 use scrim_math::dmath;
@@ -228,6 +228,42 @@ fn steady_state_mix_block_performs_zero_heap_allocations() {
     let rev = restored.drain_events();
     assert!(rev.iter().any(|e| e.kind == AudioEventKind::Stopped));
     assert!(rev.iter().any(|e| e.kind == AudioEventKind::Clipped));
+
+    // Prove TapRing::push + AudioCursor::drain_ring allocate 0 bytes in steady state,
+    // when switching between live rings, and when rebinding after the previous TapRing
+    // was dropped (upgrade() == None, matching Sim::restore).
+    let mut ring_a = Box::new(TapRing::new());
+    let mut ring_b = Some(Box::new(TapRing::new()));
+    let mut ring_c = Box::new(TapRing::new());
+    let mut cursor = AudioCursor::new();
+    let block = [0.125f32; BLOCK_STEREO_SAMPLES];
+    ring_a.push(0, &block);
+    assert_eq!(cursor.drain_ring(&ring_a, &mut sink).blocks_read, 1);
+
+    let drain_allocs = measure_allocs(|| {
+        for i in 1..32u64 {
+            ring_a.push(i, &block);
+            let st = cursor.drain_ring(&ring_a, &mut sink);
+            assert_eq!(st.blocks_read, 1);
+            assert_eq!(st.blocks_missed, 0);
+        }
+        let rb = ring_b.as_mut().unwrap();
+        rb.push(0, &block);
+        let rebound_live = cursor.drain_ring(rb, &mut sink);
+        assert_eq!(rebound_live.blocks_read, 1);
+        assert_eq!(rebound_live.blocks_missed, 0);
+        // Drop the previously attached TapRing before draining ring_c so ring_epoch.upgrade()
+        // returns None and overwrites the expired Weak<()> inside the zero-alloc window.
+        drop(ring_b.take());
+        ring_c.push(0, &block);
+        let rebound_dropped = cursor.drain_ring(&ring_c, &mut sink);
+        assert_eq!(rebound_dropped.blocks_read, 1);
+        assert_eq!(rebound_dropped.blocks_missed, 0);
+    });
+    assert_eq!(
+        drain_allocs, 0,
+        "TapRing::push and AudioCursor::drain_ring (steady-state + live/dropped epoch rebind) must allocate 0 bytes, observed {drain_allocs}"
+    );
 }
 
 #[test]

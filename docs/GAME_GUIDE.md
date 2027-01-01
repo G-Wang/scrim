@@ -142,7 +142,10 @@ Place the listener and emitter in world space. Capture the `scrim-audio` mix wit
 an `AudioCursor` and a sink. Keep `AudioConfig::mix_in_step` enabled (default;
 disabling it leaves the tap ring empty), drain with `drain_sim` within the
 `64`-block `TapRing` capacity (~0.34 s at 48 kHz), and verify `blocks_missed == 0`
-on each drain plus cumulative `blocks_read > 0` across the run.
+on each drain plus cumulative `blocks_read > 0` across the run. Reusing the same
+`AudioCursor` across `Sim::restore` automatically rebinds to the restored
+transient `TapRing` from sequence `0`, so the first post-restore drain captures
+every block mixed since restore without skipping or needing a manual reset.
 Try an impact, sustained rest and enough simultaneous
 hits to exhaust a voice budget. Check `audio::audible` alongside `audio::no_clip`
 and inspect dropped and stolen voices. A silent mix can have perfect headroom.

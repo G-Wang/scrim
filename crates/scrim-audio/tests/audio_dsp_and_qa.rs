@@ -3458,3 +3458,514 @@ fn step_audio_generation_exhaustion_is_atomic_including_dynamic_resumes_and_rng(
     );
     assert_eq!(sim_d.world.opaque::<AudioStore>().state().stats.dropped, 0);
 }
+
+#[test]
+fn issue_323_reused_audio_cursor_rebinds_cleanly_after_restore_and_clear() {
+    use scrim_audio::{BLOCK_STEREO_SAMPLES, DrainStats, TAP_RING_BLOCKS, TapRing};
+
+    struct BlockIndexRecorder {
+        indices: Vec<u64>,
+        samples: Vec<f32>,
+    }
+    impl AudioSink for BlockIndexRecorder {
+        fn on_block(&mut self, block_index: u64, interleaved_stereo: &[f32; BLOCK_STEREO_SAMPLES]) {
+            self.indices.push(block_index);
+            self.samples.extend_from_slice(interleaved_stereo);
+        }
+    }
+
+    let build_repro_sim = || {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&PLUGIN);
+        let sim = app.build(&Config::default()).unwrap();
+        {
+            let mut store = sim.world.opaque_mut::<AudioStore>();
+            store
+                .register_pcm(
+                    ClipId(1),
+                    "test",
+                    SAMPLE_RATE_HZ,
+                    (0..48_000)
+                        .map(|i| (i % 81) as f32 * 0.002 - 0.08)
+                        .collect(),
+                    0,
+                    48_000,
+                    ClipMeta {
+                        looping: true,
+                        ..ClipMeta::default()
+                    },
+                )
+                .unwrap();
+            assert!(store.play(&Cue::new(1)).unwrap().is_some());
+        }
+        sim
+    };
+
+    // 1. Exact #323 reproduction: cursor at seq=6 -> restore -> step 1 tick (equal 6 blocks).
+    let mut sim = build_repro_sim();
+    let mut cursor = AudioCursor::new();
+    sim.step().unwrap();
+    let first = cursor.drain_sim(&sim, &mut VecSink::default()).unwrap();
+    assert_eq!(
+        first,
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(cursor.blocks_observed(), 6);
+
+    let saved = sim.try_snapshot().unwrap();
+    let saved_saud = sim.world.opaque::<AudioStore>().to_bytes();
+
+    // Uninterrupted 1-tick and 2-tick continuations from the same snapshot point.
+    let mut control_one = cursor.clone();
+    let mut expected_one = VecSink::default();
+    sim.step().unwrap();
+    let ctrl1_stats = control_one.drain_sim(&sim, &mut expected_one).unwrap();
+    assert_eq!(
+        ctrl1_stats,
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(expected_one.frames(), 6 * BLOCK_SAMPLES);
+    assert!(expected_one.samples.iter().any(|v| v.abs() > 0.001));
+    let hash_after_one = sim.hash().unwrap();
+    let saud_after_one = sim.world.opaque::<AudioStore>().to_bytes();
+
+    let mut expected_two = expected_one.samples.clone();
+    let mut second_tick_sink = VecSink::default();
+    sim.step().unwrap();
+    let ctrl2_stats = control_one.drain_sim(&sim, &mut second_tick_sink).unwrap();
+    assert_eq!(
+        ctrl2_stats,
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    expected_two.extend_from_slice(&second_tick_sink.samples);
+    assert_eq!(expected_two.len(), 12 * BLOCK_STEREO_SAMPLES);
+
+    // Restore and step 1 tick -> equal block count (6 == 6) must rebind and read all 6 blocks.
+    sim.restore(&saved).unwrap();
+    assert_eq!(sim.world.opaque::<AudioStore>().to_bytes(), saved_saud);
+    sim.step().unwrap();
+
+    let mut out = VecSink::default();
+    let reused = cursor.drain_sim(&sim, &mut out).unwrap();
+    assert_eq!(
+        reused,
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(cursor.blocks_observed(), 12);
+    assert_eq!(out.samples, expected_one.samples);
+
+    let mut fresh = VecSink::default();
+    let fresh_stats = AudioCursor::new().drain_sim(&sim, &mut fresh).unwrap();
+    assert_eq!(fresh_stats, reused);
+    assert_eq!(fresh.samples, expected_one.samples);
+    assert_eq!(sim.hash().unwrap(), hash_after_one);
+    assert_eq!(sim.world.opaque::<AudioStore>().to_bytes(), saud_after_one);
+
+    // Second drain without stepping must read nothing and report zero misses.
+    let mut empty_sink = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut empty_sink).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+    assert!(empty_sink.samples.is_empty());
+
+    // Explicit reset re-reads the current ring and continues seamlessly on subsequent ticks.
+    cursor.reset();
+    assert_eq!(cursor.blocks_observed(), 0);
+    let mut retry = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut retry).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(retry.samples, expected_one.samples);
+    sim.step().unwrap();
+    let mut next_tick = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut next_tick).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(next_tick.samples, second_tick_sink.samples);
+
+    // 2. New ring with FEWER blocks than previous cursor position (seq=12 -> restored 6 blocks).
+    assert_eq!(cursor.blocks_observed(), 12);
+    sim.restore(&saved).unwrap();
+    sim.step().unwrap();
+    let mut fewer_out = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut fewer_out).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(fewer_out.samples, expected_one.samples);
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // 3. New ring with MORE blocks than previous cursor position (seq=6 -> restored 12 blocks).
+    sim.restore(&saved).unwrap();
+    sim.steps(2).unwrap();
+    let mut more_out = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut more_out).unwrap(),
+        DrainStats {
+            blocks_read: 12,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(more_out.samples, expected_two);
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // 4. Empty ring drained immediately after restore before stepping, then stepped and drained.
+    sim.restore(&saved).unwrap();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+    sim.step().unwrap();
+    let mut after_empty = VecSink::default();
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut after_empty).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(after_empty.samples, expected_one.samples);
+    assert_eq!(
+        cursor.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // 5. Overflowed new ring (> TAP_RING_BLOCKS written before drain): both a low-seq cursor
+    //    (seq=6) and a high-seq cursor (seq >= 100 > total=75) must report exact blocks_missed == 11
+    //    (at 30 Hz, 48_000 / 30 = 1600 frames = 6.25 blocks/tick; tick 1 leaves 64 residual frames
+    //    in `saved`, so 12 steps mix 12 * 1600 + 64 = 19_264 frames = 75 blocks -> 75 - 64 = 11 missed).
+    let mut high_seq_cursor = AudioCursor::new();
+    {
+        let mut sim_hi = build_repro_sim();
+        for _ in 0..17 {
+            sim_hi.step().unwrap();
+            high_seq_cursor.drain_sim(&sim_hi, &mut NullSink).unwrap();
+        }
+        assert!(high_seq_cursor.blocks_observed() >= 100);
+    }
+    sim.restore(&saved).unwrap();
+    sim.steps(12).unwrap();
+    let expected_total = sim.world.opaque::<AudioStore>().tap_ring().total_written();
+    assert_eq!(expected_total, 75);
+    let expected_missed = expected_total - TAP_RING_BLOCKS as u64;
+    assert_eq!(expected_missed, 11);
+
+    let mut fresh_ov = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    let fresh_ov_stats = AudioCursor::new().drain_sim(&sim, &mut fresh_ov).unwrap();
+    assert_eq!(
+        fresh_ov_stats,
+        DrainStats {
+            blocks_read: TAP_RING_BLOCKS as u64,
+            blocks_missed: expected_missed,
+        }
+    );
+
+    let mut low_ov = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(cursor.drain_sim(&sim, &mut low_ov).unwrap(), fresh_ov_stats);
+    assert_eq!(low_ov.indices, fresh_ov.indices);
+    assert_eq!(low_ov.samples, fresh_ov.samples);
+
+    let mut high_ov = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        high_seq_cursor.drain_sim(&sim, &mut high_ov).unwrap(),
+        fresh_ov_stats
+    );
+    assert_eq!(high_ov.indices, fresh_ov.indices);
+    assert_eq!(high_ov.samples, fresh_ov.samples);
+
+    // 6. sync_to_ring before restore (both overflowed 75->6 and equal 6==6), AudioCursor::clone
+    //    taken before restore, failed Sim::restore preserving attachment, never-drained Sim::hash
+    //    parity, and AudioStore::PartialEq / clone / from_bytes epoch isolation.
+    let mut never_drained = build_repro_sim();
+    never_drained.steps(2).unwrap();
+    assert_eq!(never_drained.hash().unwrap(), hash_after_one);
+
+    let mut synced = AudioCursor::new();
+    synced.sync_to_ring(sim.world.opaque::<AudioStore>().tap_ring());
+    assert_eq!(
+        synced.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+    sim.restore(&saved).unwrap();
+    sim.step().unwrap();
+    let mut synced_out = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        synced.drain_sim(&sim, &mut synced_out).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(synced_out.indices, vec![6, 7, 8, 9, 10, 11]);
+    assert_eq!(synced_out.samples, expected_one.samples);
+
+    // Failed restore must leave the cursor attached so draining does not duplicate blocks.
+    assert!(sim.restore(b"NOT_A_VALID_SNAPSHOT").is_err());
+    assert_eq!(
+        synced.drain_sim(&sim, &mut VecSink::default()).unwrap(),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // Equal-count sync_to_ring (6 == 6) and cloned cursor taken before restore both rebind.
+    let mut synced_eq = AudioCursor::new();
+    synced_eq.sync_to_ring(sim.world.opaque::<AudioStore>().tap_ring());
+    let mut cloned_before_restore = synced.clone();
+    sim.restore(&saved).unwrap();
+    sim.step().unwrap();
+    let mut synced_eq_out = VecSink::default();
+    assert_eq!(
+        synced_eq.drain_sim(&sim, &mut synced_eq_out).unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(synced_eq_out.samples, expected_one.samples);
+    let mut cloned_out = VecSink::default();
+    assert_eq!(
+        cloned_before_restore
+            .drain_sim(&sim, &mut cloned_out)
+            .unwrap(),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(cloned_out.samples, expected_one.samples);
+
+    // AudioStore::PartialEq ignores tap_ring/epoch; AudioStore::clone and from_bytes isolate epochs.
+    let store_a = sim.world.opaque::<AudioStore>().clone();
+    let store_b = AudioStore::from_bytes(&store_a.to_bytes()).unwrap();
+    assert_eq!(store_a, store_b);
+    let mut store_cur = AudioCursor::new();
+    assert_eq!(
+        store_cur.drain_ring(store_a.tap_ring(), &mut NullSink),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    let store_a_clone = store_a.clone();
+    assert_eq!(store_a, store_a_clone);
+    assert_eq!(
+        store_cur.drain_ring(store_a_clone.tap_ring(), &mut NullSink),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(
+        store_cur.drain_ring(store_b.tap_ring(), &mut NullSink),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // 7. Direct TapRing::clear (fewer/equal/more/overflow + sync_to_ring on empty & populated)
+    //    and TapRing::clone epoch isolation.
+    let make_block = |tag: f32| [tag; BLOCK_STEREO_SAMPLES];
+    let mut ring = TapRing::new();
+    let mut rc = AudioCursor::new();
+    rc.sync_to_ring(&ring);
+    assert_eq!(
+        rc.drain_ring(&ring, &mut NullSink),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+    for i in 0..4u64 {
+        ring.push(100 + i, &make_block((i + 1) as f32 * 0.1));
+    }
+    let mut rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut rec),
+        DrainStats {
+            blocks_read: 4,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(rec.indices, vec![100, 101, 102, 103]);
+
+    // Clone gets a fresh independent epoch: draining the clone rebinds and reads its blocks.
+    let mut cloned_ring = ring.clone();
+    let mut clone_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&cloned_ring, &mut clone_rec),
+        DrainStats {
+            blocks_read: 4,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(clone_rec.indices, vec![100, 101, 102, 103]);
+    // Divergent push on original ring vs clone: switching back rebinds cleanly.
+    ring.push(104, &make_block(0.5));
+    cloned_ring.push(999, &make_block(-0.5));
+    let mut back_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut back_rec),
+        DrainStats {
+            blocks_read: 5,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(back_rec.indices, vec![100, 101, 102, 103, 104]);
+
+    // Clear + equal count refill (5 == 5) after sync_to_ring.
+    rc.sync_to_ring(&ring);
+    ring.clear();
+    for i in 0..5u64 {
+        ring.push(200 + i, &make_block((i + 1) as f32 * 0.2));
+    }
+    let mut eq_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut eq_rec),
+        DrainStats {
+            blocks_read: 5,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(eq_rec.indices, vec![200, 201, 202, 203, 204]);
+    assert_eq!(
+        rc.drain_ring(&ring, &mut NullSink),
+        DrainStats {
+            blocks_read: 0,
+            blocks_missed: 0,
+        }
+    );
+
+    // Clear + fewer refill (2 < 5).
+    ring.clear();
+    for i in 0..2u64 {
+        ring.push(300 + i, &make_block(0.3));
+    }
+    let mut less_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut less_rec),
+        DrainStats {
+            blocks_read: 2,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(less_rec.indices, vec![300, 301]);
+
+    // Clear + more refill (6 > 2).
+    ring.clear();
+    for i in 0..6u64 {
+        ring.push(400 + i, &make_block(0.4));
+    }
+    let mut more_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut more_rec),
+        DrainStats {
+            blocks_read: 6,
+            blocks_missed: 0,
+        }
+    );
+    assert_eq!(more_rec.indices, vec![400, 401, 402, 403, 404, 405]);
+
+    // Clear + overflow (> TAP_RING_BLOCKS) reports exact blocks_missed.
+    ring.clear();
+    for i in 0..(TAP_RING_BLOCKS as u64 + 7) {
+        ring.push(500 + i, &make_block(0.5));
+    }
+    let mut ov_rec = BlockIndexRecorder {
+        indices: Vec::new(),
+        samples: Vec::new(),
+    };
+    assert_eq!(
+        rc.drain_ring(&ring, &mut ov_rec),
+        DrainStats {
+            blocks_read: TAP_RING_BLOCKS as u64,
+            blocks_missed: 7,
+        }
+    );
+    assert_eq!(ov_rec.indices.first(), Some(&507));
+    assert_eq!(
+        ov_rec.indices.last(),
+        Some(&(500 + TAP_RING_BLOCKS as u64 + 6))
+    );
+}
