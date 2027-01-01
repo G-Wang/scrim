@@ -3614,3 +3614,1079 @@ fn issue_310_pivot_invariant_translucent_order_across_refraction_alpha_multiview
         "probe bake +Z face swapped control must sort closer green sheet in front of red: {sample_swapped:?}"
     );
 }
+
+#[test]
+fn issue_334_refraction_edge_shortening_across_four_edges_motion_and_controls() {
+    // 1. Exact Issue #334 reproducer (640 x 360, two horizontal planes, flat normal,
+    //    luminous z-stripes beneath a clear refractive sheet).
+    let mut r = new_test_renderer(640, 360);
+    let make_repro = |target_y: f32, up: Vec3, sky_blue: f32, pure_red_stripes: bool| -> Frame {
+        let mut f = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 1.7, 2.0),
+                target: Vec3::new(0.0, target_y, -1.0),
+                up,
+                fov_y_deg: 64.0,
+                near: 0.02,
+                far: 70.0,
+            },
+            ..Frame::default()
+        };
+        f.environment.sky_top = [0.0, 0.0, sky_blue];
+        f.environment.sky_horizon = [0.0, 0.0, sky_blue];
+        f.environment.ground_color = [0.0, 0.0, 0.0];
+        f.environment.ambient_intensity = 0.0;
+        f.environment.fog_density = 0.0;
+        f.sun.intensity = 0.0;
+        f.sun.casts_shadow = false;
+        f.post_fx.hdr_pipeline = true;
+        let stripe_src = if pure_red_stripes {
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+               var o = surface_output_from_input(in);\n\
+               o.emissive = vec3f(0.62 + 0.60 * sin(in.world_pos.z * 160.0), 0.0, 0.0);\n\
+               return o;\n\
+             }"
+        } else {
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+               var o = surface_output_from_input(in);\n\
+               o.emissive = vec3f(0.62 + 0.60 * sin(in.world_pos.z * 160.0));\n\
+               return o;\n\
+             }"
+        };
+        f.surface_shaders
+            .insert(1, SurfaceShaderData::new(stripe_src).unwrap());
+        f.instances.push(Instance::new(
+            1,
+            "stripes",
+            Primitive::plane(15.0, 15.0),
+            Vec3::new(0.0, -0.75, 0.0),
+            Material::matte(0.0, 0.0, 0.0, 1.0).with_surface_shader(1, [[0.0; 4]; 4]),
+        ));
+        f.instances.push(Instance::new(
+            2,
+            "sheet",
+            Primitive::plane(15.0, 15.0),
+            Vec3::ZERO,
+            Material::matte(0.0, 0.0, 0.0, 0.14),
+        ));
+        f
+    };
+
+    // CPU mirror of `sample_refraction` on the horizontal water plane `y = 0` (`n = +Y`).
+    // Returns `(raw_x, raw_y, short_x, short_y, delta_x, delta_y, headroom_x, headroom_y)`
+    // in texel-center coordinates for pixel `(px, py)`.
+    let predict_water_refraction_xy =
+        |cam: &Camera, width: u32, height: u32, px: u32, py: u32, ior: f32, thickness: f32| {
+            use scrim_math::dmath;
+            let vp = cam.view_projection(width, height);
+            let fwd = (cam.target - cam.eye).normalize();
+            let right = fwd.cross(cam.up.normalize()).normalize();
+            let cam_up = right.cross(fwd);
+            let half_rad = (cam.fov_y_deg * 0.5) * (std::f32::consts::PI / 180.0);
+            let (sin_h, cos_h) = dmath::sin_cos(half_rad);
+            let tan_half = sin_h / cos_h;
+            let aspect = (width as f32) / (height.max(1) as f32);
+
+            let base_u = (px as f32 + 0.5) / width as f32;
+            let base_v = (py as f32 + 0.5) / height as f32;
+            let ndc_x = base_u * 2.0 - 1.0;
+            let ndc_y = 1.0 - base_v * 2.0;
+            let ray_dir = (fwd + right * (ndc_x * aspect * tan_half) + cam_up * (ndc_y * tan_half))
+                .normalize();
+            let t_plane = -cam.eye.y / ray_dir.y;
+            assert!(t_plane > 0.0, "ray at ({px}, {py}) did not hit y=0 plane");
+            let world_pos = cam.eye + ray_dir * t_plane;
+
+            let v = (cam.eye - world_pos).normalize();
+            let n = Vec3::Y;
+            assert!(
+                n.dot(v) >= 0.05,
+                "grazing view at ({px}, {py}) would trigger n_push in shader.wgsl"
+            );
+            let eta = 1.0 / ior;
+            let inc = -v;
+            let cos_i = n.dot(inc);
+            let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+            assert!(k > 0.0, "unexpected total internal reflection");
+            let refr_dir = (eta * inc - (eta * cos_i + k.sqrt()) * n).normalize();
+            let refr_world = world_pos + refr_dir * thickness;
+            let refr_clip = vp * refr_world.extend(1.0);
+            assert!(refr_clip.w > 1e-4);
+            let cand_u = 0.5 + 0.5 * (refr_clip.x / refr_clip.w);
+            let cand_v = 0.5 - 0.5 * (refr_clip.y / refr_clip.w);
+            assert!(
+                cand_u.is_finite() && cand_v.is_finite(),
+                "predicted cand_uv must be finite at ({px}, {py})"
+            );
+
+            let shorten_axis = |base: f32, cand: f32, dim: u32| -> (f32, f32, f32, f32) {
+                let d_f = dim as f32;
+                let half_tex = 0.5 / d_f;
+                let delta = dmath::clamp(cand, -1e4, 1e4) - base;
+                let disp_abs = delta.abs();
+                let headroom = if delta >= 0.0 {
+                    dmath::max((1.0 - half_tex) - base, 0.0)
+                } else {
+                    dmath::max(base - half_tex, 0.0)
+                };
+                let x = headroom / dmath::max(2.0 * disp_abs, 1e-7);
+                let knee = dmath::max(0.5 - (x - 1.0).abs(), 0.0);
+                let edge_scale = if disp_abs > 1e-7 {
+                    dmath::clamp(dmath::min(x, 1.0) - 0.5 * knee * knee, 0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let adj = if headroom >= 3.0 * disp_abs {
+                    cand
+                } else {
+                    base + delta * edge_scale
+                };
+                let refr = dmath::clamp(adj, half_tex, 1.0 - half_tex);
+                (
+                    cand * d_f - 0.5,
+                    refr * d_f - 0.5,
+                    delta * d_f,
+                    headroom * d_f,
+                )
+            };
+
+            let (raw_x, short_x, delta_x, headroom_x) = shorten_axis(base_u, cand_u, width);
+            let (raw_y, short_y, delta_y, headroom_y) = shorten_axis(base_v, cand_v, height);
+            (
+                raw_x, raw_y, short_x, short_y, delta_x, delta_y, headroom_x, headroom_y,
+            )
+        };
+
+    let srgb_u8_to_lin = |c: u8| -> f32 {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            scrim_math::dmath::powf((s + 0.055) / 1.055, 2.4)
+        }
+    };
+    let lin_to_srgb_f32 = |l: f32| -> f32 {
+        let c = scrim_math::dmath::clamp(l, 0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * scrim_math::dmath::powf(c, 1.0 / 2.4) - 0.055
+        };
+        s * 255.0
+    };
+    // Decodes adjacent sRGB `u8` samples to linear light, linearly interpolates, and re-encodes
+    // to sRGB `[0.0, 255.0]` for apples-to-apples comparison against rendered `u8` pixels.
+    let sample_ch_srgb_linear_interp_y =
+        |img: &RenderedImage, x: u32, y_f: f32, ch: usize| -> f32 {
+            let max_y = (img.height() - 1) as f32;
+            let yc = scrim_math::dmath::clamp(y_f, 0.0, max_y);
+            let y0 = yc.floor() as u32;
+            let y1 = (y0 + 1).min(img.height() - 1);
+            let frac = yc - y0 as f32;
+            let c0 = srgb_u8_to_lin(img.pixel(x, y0).unwrap()[ch]);
+            let c1 = srgb_u8_to_lin(img.pixel(x, y1).unwrap()[ch]);
+            lin_to_srgb_f32(c0 * (1.0 - frac) + c1 * frac)
+        };
+    let sample_ch_srgb_bilinear_xy = |img: &RenderedImage, x_f: f32, y_f: f32, ch: usize| -> f32 {
+        let max_x = (img.width() - 1) as f32;
+        let max_y = (img.height() - 1) as f32;
+        let xc = scrim_math::dmath::clamp(x_f, 0.0, max_x);
+        let yc = scrim_math::dmath::clamp(y_f, 0.0, max_y);
+        let x0 = xc.floor() as u32;
+        let y0 = yc.floor() as u32;
+        let x1 = (x0 + 1).min(img.width() - 1);
+        let y1 = (y0 + 1).min(img.height() - 1);
+        let fx = xc - x0 as f32;
+        let fy = yc - y0 as f32;
+        let c00 = srgb_u8_to_lin(img.pixel(x0, y0).unwrap()[ch]);
+        let c10 = srgb_u8_to_lin(img.pixel(x1, y0).unwrap()[ch]);
+        let c01 = srgb_u8_to_lin(img.pixel(x0, y1).unwrap()[ch]);
+        let c11 = srgb_u8_to_lin(img.pixel(x1, y1).unwrap()[ch]);
+        let top = c00 * (1.0 - fx) + c10 * fx;
+        let bot = c01 * (1.0 - fx) + c11 * fx;
+        lin_to_srgb_f32(top * (1.0 - fy) + bot * fy)
+    };
+
+    // Returns `(trailing_edge_flat_run, max_contiguous_flat_run)` over `samples`, where two
+    // adjacent samples count as flat when `abs_diff <= 1`.
+    let flat_run_stats = |samples: &[u8]| -> (usize, usize) {
+        let edge_val = samples[samples.len() - 1];
+        let trailing = samples
+            .iter()
+            .rev()
+            .take_while(|&&v| v.abs_diff(edge_val) <= 1)
+            .count();
+        let mut best = 1usize;
+        let mut cur = 1usize;
+        for w in samples.windows(2) {
+            if w[0].abs_diff(w[1]) <= 1 {
+                cur += 1;
+                best = best.max(cur);
+            } else {
+                cur = 1;
+            }
+        }
+        (trailing, best)
+    };
+
+    let mut f = make_repro(1.25, Vec3::Y, 0.0, false);
+    let mut ctrl_ior1_img = None;
+    let mut ctrl_thick0_img = None;
+    let mut refr_014_img = None;
+    let mut refr_028_img = None;
+
+    for (ior, thickness) in [
+        (1.0_f32, 0.14_f32),
+        (1.333, 0.0),
+        (1.333, 0.035),
+        (1.333, 0.14),
+        (1.333, 0.28),
+    ] {
+        f.instances[1].material.transmission = TransmissionConfig::new(1.0, ior, thickness);
+        let im = r.render(&f).expect("render Issue #334 case");
+        let bottom: Vec<u8> = (326..360).map(|y| im.pixel(320, y).unwrap()[0]).collect();
+        let edge_tail = &bottom[bottom.len() - 12..];
+        let (flat, max_tail_flat) = flat_run_stats(edge_tail);
+        let min_r = *edge_tail.iter().min().unwrap();
+        let max_r = *edge_tail.iter().max().unwrap();
+        assert!(
+            flat <= 2 && max_tail_flat <= 3,
+            "ior={ior} thickness={thickness}: bottom edge flattened (trailing={flat}, max_tail={max_tail_flat}): {bottom:?}"
+        );
+        assert!(
+            max_r.saturating_sub(min_r) >= 40,
+            "ior={ior} thickness={thickness}: bottom 12 rows lost stripe variation ({min_r}..={max_r}): {edge_tail:?}"
+        );
+        if (ior - 1.0).abs() < 1e-6 {
+            ctrl_ior1_img = Some(im);
+        } else if thickness == 0.0 {
+            ctrl_thick0_img = Some(im);
+        } else if (thickness - 0.14).abs() < 1e-6 {
+            refr_014_img = Some(im);
+        } else if (thickness - 0.28).abs() < 1e-6 {
+            refr_028_img = Some(im);
+        }
+    }
+
+    // Unit-IOR control (1.0, 0.14) must match (1.0, 0.0) bit-for-bit (zero displacement),
+    // and zero-thickness (1.333, 0.0) keeps exact un-displaced stripe phase with dielectric
+    // Fresnel transmission attenuation (`<= ctrl_ior1`).
+    let ctrl_ior1 = ctrl_ior1_img.unwrap();
+    let ctrl_thick0 = ctrl_thick0_img.unwrap();
+    let refr_014 = refr_014_img.unwrap();
+    let refr_028 = refr_028_img.unwrap();
+    f.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.0, 0.0);
+    let ctrl_ior1_t0 = r.render(&f).expect("render (1.0, 0.0) control");
+    assert!(
+        ctrl_ior1.rgba() == ctrl_ior1_t0.rgba(),
+        "unit-IOR refraction must remain bit-identical across thicknesses"
+    );
+    for y in 260..360u32 {
+        let r_ior1 = ctrl_ior1.pixel(320, y).unwrap()[0];
+        let r_t0 = ctrl_thick0.pixel(320, y).unwrap()[0];
+        assert!(
+            r_t0 <= r_ior1.saturating_add(1),
+            "row {y}: Fresnel-attenuated thickness=0 control ({r_t0}) exceeded unit-IOR ({r_ior1})"
+        );
+    }
+
+    // Discriminating exact interior Snell check: for rows well inside the viewport
+    // (`headroom >= 3 * |delta|`), rendered pixels MUST match the full 1.0x Snell-shifted
+    // `ctrl_thick0` closely and clearly reject both 0.5x shortened and 0.0x unshifted hypotheses.
+    // On the high-frequency `sin(z * 160)` reproducer (~1 cycle/px), pre-tonemap linear HDR
+    // bilinear filtering differs slightly from post-tonemap interpolation, so we verify both
+    // the high-frequency reproducer AND a smooth `sin(z * 24)` stripe field (tight <= 3 LSB)
+    // across BOTH the unshortened interior AND the C^1 border-shortening strip (`+delta` bottom
+    // and `-delta` top, including dedicated quadratic-knee C^0 / half-knee comparators).
+    for (label, thickness, img, row_range) in [
+        ("thickness=0.14", 0.14_f32, &refr_014, 260..305u32),
+        ("thickness=0.28", 0.28_f32, &refr_028, 260..295u32),
+    ] {
+        let mut sum_full = 0.0_f32;
+        let mut sum_half = 0.0_f32;
+        let mut sum_zero = 0.0_f32;
+        let count = row_range.len() as f32;
+        for y in row_range {
+            let (_, raw_y, _, short_y, _, delta_y, _, headroom_y) =
+                predict_water_refraction_xy(&f.camera, 640, 360, 320, y, 1.333, thickness);
+            assert!(
+                headroom_y >= 3.0 * delta_y.abs() && (short_y - raw_y).abs() < 1e-4,
+                "{label} row {y} unexpectedly inside border knee (headroom={headroom_y}, delta={delta_y})"
+            );
+            let actual = f32::from(img.pixel(320, y).unwrap()[0]);
+            let pred_full = sample_ch_srgb_linear_interp_y(&ctrl_thick0, 320, raw_y, 0);
+            let pred_half =
+                sample_ch_srgb_linear_interp_y(&ctrl_thick0, 320, y as f32 + 0.5 * delta_y, 0);
+            let pred_zero = f32::from(ctrl_thick0.pixel(320, y).unwrap()[0]);
+            sum_full += (actual - pred_full).abs();
+            sum_half += (actual - pred_half).abs();
+            sum_zero += (actual - pred_zero).abs();
+        }
+        let mae_full = sum_full / count;
+        let mae_half = sum_half / count;
+        let mae_zero = sum_zero / count;
+        assert!(
+            mae_full <= 10.0,
+            "{label}: high-freq interior refraction deviated from 1.0x Snell shift (mae_full={mae_full:.2}, mae_half={mae_half:.2}, mae_zero={mae_zero:.2})"
+        );
+        assert!(
+            mae_half >= 30.0 && mae_half >= mae_full * 4.0 && mae_zero >= 35.0,
+            "{label}: high-freq interior check failed to discriminate 1.0x vs 0.5x/0.0x (mae_full={mae_full:.2}, mae_half={mae_half:.2}, mae_zero={mae_zero:.2})"
+        );
+    }
+    {
+        let smooth_src = "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+                            var o = surface_output_from_input(in);\n\
+                            o.emissive = vec3f(0.45 + 0.40 * sin(in.world_pos.z * 24.0));\n\
+                            return o;\n\
+                          }";
+        let mut sf = make_repro(1.25, Vec3::Y, 0.0, false);
+        sf.surface_shaders
+            .insert(1, SurfaceShaderData::new(smooth_src).unwrap());
+        sf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let smooth_t0 = r.render(&sf).expect("render smooth thick=0 ref");
+        sf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.28);
+        let smooth_028 = r.render(&sf).expect("render smooth thick=0.28");
+
+        // Interior (`headroom >= 3 * |delta|`): exact 1.0x Snell shift within <= 3 LSB.
+        let rows = 260..295u32;
+        let count = rows.len() as f32;
+        let (mut sum_full, mut sum_half, mut sum_zero) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for y in rows {
+            let (_, raw_y, _, short_y, _, delta_y, _, headroom_y) =
+                predict_water_refraction_xy(&sf.camera, 640, 360, 320, y, 1.333, 0.28);
+            assert!(headroom_y >= 3.0 * delta_y.abs() && (short_y - raw_y).abs() < 1e-4);
+            let actual = f32::from(smooth_028.pixel(320, y).unwrap()[0]);
+            sum_full += (actual - sample_ch_srgb_linear_interp_y(&smooth_t0, 320, raw_y, 0)).abs();
+            sum_half += (actual
+                - sample_ch_srgb_linear_interp_y(&smooth_t0, 320, y as f32 + 0.5 * delta_y, 0))
+            .abs();
+            sum_zero += (actual - f32::from(smooth_t0.pixel(320, y).unwrap()[0])).abs();
+        }
+        let (mae_full, mae_half, mae_zero) = (sum_full / count, sum_half / count, sum_zero / count);
+        assert!(
+            mae_full <= 3.0 && mae_half >= 20.0 && mae_zero >= 30.0,
+            "smooth interior Snell check must match 1.0x within 3 LSB and reject 0.5x/0.0x (mae_full={mae_full:.2}, mae_half={mae_half:.2}, mae_zero={mae_zero:.2})"
+        );
+
+        // Border-strip & quadratic-knee GPU curve check (`thickness = 0.90` yields `|delta| ~ 30 px`
+        // so the quadratic knee peak `0.125 * |delta| ~ 3.8 px` spans dozens of smooth rows):
+        // proves the GPU executes BOTH the `0.5x` border ramp AND the exact `-0.5 * knee^2`
+        // quadratic knee across `+delta` (bottom) and `-delta` (top), decisively rejecting
+        // disabled (`base_uv`), hard-clamped, `0.25x`-slope, `C^0` (deleted knee), and half-knee
+        // (`-0.25 * knee^2`) mutations.
+        let verify_smooth_knee = |label: &str,
+                                  cam: &Camera,
+                                  ref_t0: &RenderedImage,
+                                  refr_img: &RenderedImage,
+                                  thickness: f32,
+                                  strip_rows: std::ops::Range<u32>,
+                                  expect_positive_delta: bool| {
+            let mut n_strip = 0usize;
+            let (mut s_short, mut s_zero, mut s_clamp, mut s_quarter) =
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let mut n_knee = 0usize;
+            let (mut k_short, mut k_c0, mut k_hk) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for y in strip_rows {
+                let (_, raw_y, _, short_y, _, delta_y, _, headroom_y) =
+                    predict_water_refraction_xy(cam, 640, 360, 320, y, 1.333, thickness);
+                assert!(
+                    (delta_y > 0.0) == expect_positive_delta,
+                    "{label} row {y} had unexpected delta sign (delta={delta_y})"
+                );
+                if headroom_y >= 3.0 * delta_y.abs() {
+                    continue;
+                }
+                n_strip += 1;
+                let actual = f32::from(refr_img.pixel(320, y).unwrap()[0]);
+                let disp_abs = delta_y.abs();
+                let x_norm = headroom_y / scrim_math::dmath::max(2.0 * disp_abs, 1e-7);
+                let x_q = headroom_y / scrim_math::dmath::max(4.0 * disp_abs, 1e-7);
+                let quarter_y = y as f32 + delta_y * scrim_math::dmath::min(x_q, 1.0);
+                let err_short =
+                    (actual - sample_ch_srgb_linear_interp_y(ref_t0, 320, short_y, 0)).abs();
+                s_short += err_short;
+                s_zero += (actual - f32::from(ref_t0.pixel(320, y).unwrap()[0])).abs();
+                s_clamp += (actual - sample_ch_srgb_linear_interp_y(ref_t0, 320, raw_y, 0)).abs();
+                s_quarter +=
+                    (actual - sample_ch_srgb_linear_interp_y(ref_t0, 320, quarter_y, 0)).abs();
+
+                if (0.55..=1.45).contains(&x_norm) {
+                    n_knee += 1;
+                    let knee = scrim_math::dmath::max(0.5 - (x_norm - 1.0).abs(), 0.0);
+                    let scale_c0 = scrim_math::dmath::min(x_norm, 1.0);
+                    let scale_hk =
+                        scrim_math::dmath::clamp(scale_c0 - 0.25 * knee * knee, 0.0, 1.0);
+                    let c0_y = y as f32 + delta_y * scale_c0;
+                    let hk_y = y as f32 + delta_y * scale_hk;
+                    k_short += err_short;
+                    k_c0 += (actual - sample_ch_srgb_linear_interp_y(ref_t0, 320, c0_y, 0)).abs();
+                    k_hk += (actual - sample_ch_srgb_linear_interp_y(ref_t0, 320, hk_y, 0)).abs();
+                }
+            }
+            assert!(
+                n_strip >= 40 && n_knee >= 20,
+                "{label}: expected >= 40 border-strip and >= 20 quadratic-knee rows (got strip={n_strip}, knee={n_knee})"
+            );
+            let (mae_short, mae_zero, mae_clamp, mae_quarter) = (
+                s_short / n_strip as f32,
+                s_zero / n_strip as f32,
+                s_clamp / n_strip as f32,
+                s_quarter / n_strip as f32,
+            );
+            let (knee_short, knee_c0, knee_hk) = (
+                k_short / n_knee as f32,
+                k_c0 / n_knee as f32,
+                k_hk / n_knee as f32,
+            );
+            assert!(
+                mae_short <= 2.5 && knee_short <= 2.5,
+                "{label}: GPU border strip deviated from exact C^1 curve (mae_short={mae_short:.2}, knee_short={knee_short:.2})"
+            );
+            assert!(
+                mae_zero >= 25.0
+                    && mae_clamp >= 20.0
+                    && mae_quarter >= 12.0
+                    && mae_quarter >= mae_short * 4.0,
+                "{label}: border strip failed to reject base_uv/hard-clamp/0.25x-slope (short={mae_short:.2}, zero={mae_zero:.2}, clamp={mae_clamp:.2}, quarter={mae_quarter:.2})"
+            );
+            assert!(
+                knee_c0 >= 15.0
+                    && knee_c0 >= knee_short * 5.0
+                    && knee_hk >= 8.0
+                    && knee_hk >= knee_short * 3.0,
+                "{label}: quadratic-knee sub-band failed to reject C^0 / half-knee mutations (short={knee_short:.2}, c0={knee_c0:.2}, half_knee={knee_hk:.2})"
+            );
+        };
+        sf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.90);
+        let smooth_090 = r.render(&sf).expect("render smooth thick=0.90");
+        verify_smooth_knee(
+            "bottom-knee (+delta)",
+            &sf.camera,
+            &smooth_t0,
+            &smooth_090,
+            0.90,
+            265..358,
+            true,
+        );
+        let mut sf_top = make_repro(1.25, -Vec3::Y, 0.0, false);
+        sf_top
+            .surface_shaders
+            .insert(1, SurfaceShaderData::new(smooth_src).unwrap());
+        sf_top.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let smooth_top_t0 = r.render(&sf_top).expect("render smooth top thick=0 ref");
+        sf_top.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.90);
+        let smooth_top_090 = r.render(&sf_top).expect("render smooth top thick=0.90");
+        verify_smooth_knee(
+            "top-knee (-delta)",
+            &sf_top.camera,
+            &smooth_top_t0,
+            &smooth_top_090,
+            0.90,
+            2..95,
+            false,
+        );
+    }
+
+    // 1b. Per-axis independence on non-square 640x360: tilted 45-deg camera near the right edge
+    //     (`x = 620..638`, `y = 220`) pushes BOTH `delta_x > 0` and `delta_y > 0` strongly, while
+    //     only X enters its border strip (`headroom_x < 3 * |delta_x|`) and Y stays strictly
+    //     interior (`headroom_y >= 3 * |delta_y|`). A 2-channel orthogonal world-XZ stripe field
+    //     proves X follows exact C^1 shortening while Y keeps exact unshortened `raw_y` (rejecting
+    //     coupled isotropic `min(edge_scale_x, edge_scale_y)` mutations).
+    {
+        let ortho_src = "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+                           var o = surface_output_from_input(in);\n\
+                           o.emissive = vec3f(\n\
+                             0.45 + 0.40 * sin(in.world_pos.x * 20.0),\n\
+                             0.45 + 0.40 * sin(in.world_pos.z * 20.0),\n\
+                             0.0,\n\
+                           );\n\
+                           return o;\n\
+                         }";
+        let mut af = make_repro(1.25, Vec3::new(1.0, 1.0, 0.0).normalize(), 0.0, false);
+        af.surface_shaders
+            .insert(1, SurfaceShaderData::new(ortho_src).unwrap());
+        af.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let ortho_t0 = r.render(&af).expect("render per-axis ortho thick=0 ref");
+        af.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.35);
+        let ortho_035 = r.render(&af).expect("render per-axis ortho thick=0.35");
+
+        let y = 220u32;
+        let mut n_asym = 0usize;
+        let (mut sum_per_axis, mut sum_coupled, mut sum_zero) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for x in 620..638u32 {
+            let (raw_x, raw_y, short_x, short_y, delta_x, delta_y, headroom_x, headroom_y) =
+                predict_water_refraction_xy(&af.camera, 640, 360, x, y, 1.333, 0.35);
+            assert!(
+                delta_x > 5.0 && delta_y > 5.0,
+                "asymmetric pixel ({x}, {y}) must have strong dual-axis displacement (dx={delta_x}, dy={delta_y})"
+            );
+            assert!(
+                headroom_x < 3.0 * delta_x.abs()
+                    && headroom_y >= 3.0 * delta_y.abs()
+                    && (short_y - raw_y).abs() < 1e-4,
+                "asymmetric pixel ({x}, {y}) must be in X-knee and Y-interior (hx={headroom_x}, dx={delta_x}, hy={headroom_y}, dy={delta_y})"
+            );
+            let scale_x = (short_x - x as f32) / delta_x;
+            assert!(
+                scale_x < 0.96 && (raw_x - short_x).abs() > 0.3,
+                "expected active X shortening at ({x}, {y}): scale_x={scale_x}"
+            );
+            let coupled_y = y as f32 + delta_y * scale_x;
+            let px = ortho_035.pixel(x, y).unwrap();
+            let px_t0 = ortho_t0.pixel(x, y).unwrap();
+            for ch in 0..2usize {
+                let actual = f32::from(px[ch]);
+                sum_per_axis +=
+                    (actual - sample_ch_srgb_bilinear_xy(&ortho_t0, short_x, short_y, ch)).abs();
+                sum_coupled +=
+                    (actual - sample_ch_srgb_bilinear_xy(&ortho_t0, short_x, coupled_y, ch)).abs();
+                sum_zero += (actual - f32::from(px_t0[ch])).abs();
+            }
+            n_asym += 2;
+        }
+        let mae_per_axis = sum_per_axis / n_asym as f32;
+        let mae_coupled = sum_coupled / n_asym as f32;
+        let mae_zero = sum_zero / n_asym as f32;
+        assert!(
+            mae_per_axis <= 3.5
+                && mae_coupled >= 15.0
+                && mae_coupled >= mae_per_axis * 4.0
+                && mae_zero >= 20.0,
+            "per-axis shortening check failed to match independent X-short/Y-exact or reject coupled isotropic scaling (per_axis={mae_per_axis:.2}, coupled={mae_coupled:.2}, zero={mae_zero:.2})"
+        );
+    }
+
+    // 1c. Non-square extreme-aspect (640x64) X-axis `half_tex.x` verification: swapping
+    //     `half_tex.y` (`0.5/64 -> 5 px` inward) into X would clamp the final 5 columns flat.
+    {
+        let mut r_wide = new_test_renderer(640, 64);
+        let smooth_x_src = "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n\
+                              var o = surface_output_from_input(in);\n\
+                              o.emissive = vec3f(0.45 + 0.40 * sin(in.world_pos.z * 60.0), 0.0, 0.0);\n\
+                              return o;\n\
+                            }";
+        let mut wf = make_repro(1.25, Vec3::X, 4.0, true);
+        wf.camera.fov_y_deg = 12.0;
+        wf.surface_shaders
+            .insert(1, SurfaceShaderData::new(smooth_x_src).unwrap());
+        wf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let wide_t0 = r_wide.render(&wf).expect("render 640x64 thick=0 ref");
+        wf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.28);
+        let wide_028 = r_wide.render(&wf).expect("render 640x64 thick=0.28");
+
+        let y = 32u32;
+        let opp_sky = wide_028.pixel(4, y).unwrap();
+        assert!(
+            opp_sky[2] >= 160,
+            "640x64 right-edge test: opposite left sky must be vivid blue: {opp_sky:?}"
+        );
+        let tail_cols: Vec<u8> = (628..640u32)
+            .map(|x| wide_028.pixel(x, y).unwrap()[0])
+            .collect();
+        let (trailing_flat, max_flat) = flat_run_stats(&tail_cols);
+        assert!(
+            trailing_flat <= 2 && max_flat <= 3,
+            "640x64 right edge flattened (trailing={trailing_flat}, max={max_flat}): {tail_cols:?}"
+        );
+        let mut sum_exact = 0.0_f32;
+        let mut sum_swapped = 0.0_f32;
+        let cols = 630..640u32;
+        for x in cols.clone() {
+            let (raw_x, _, short_x, _, delta_x, _, headroom_x, _) =
+                predict_water_refraction_xy(&wf.camera, 640, 64, x, y, 1.333, 0.28);
+            assert!(
+                delta_x > 2.0 && headroom_x < 3.0 * delta_x.abs(),
+                "640x64 col {x} must be inside right-edge X knee (dx={delta_x}, hx={headroom_x})"
+            );
+            let actual = f32::from(wide_028.pixel(x, y).unwrap()[0]);
+            // Hypothetical bug: using `half_tex.y = 0.5 / 64.0` (5 px from right edge) for X.
+            let swapped_border = 640.0 * (1.0 - 0.5 / 64.0) - 0.5;
+            let swapped_x = scrim_math::dmath::min(raw_x, swapped_border);
+            sum_exact +=
+                (actual - sample_ch_srgb_bilinear_xy(&wide_t0, short_x, y as f32, 0)).abs();
+            sum_swapped +=
+                (actual - sample_ch_srgb_bilinear_xy(&wide_t0, swapped_x, y as f32, 0)).abs();
+        }
+        let mae_exact = sum_exact / cols.len() as f32;
+        let mae_swapped = sum_swapped / cols.len() as f32;
+        assert!(
+            mae_exact <= 3.5 && mae_swapped >= 15.0 && mae_swapped >= mae_exact * 4.0,
+            "640x64 non-square X half_tex check failed (exact={mae_exact:.2}, swapped_y_half_tex={mae_swapped:.2})"
+        );
+    }
+
+    // 2. Multi-step camera pitch sweep across the border knee: stripes must travel smoothly
+    //    into the bottom edge without flat bands or stalls.
+    let mut prev_strip: Option<Vec<u8>> = None;
+    for target_y in [1.30_f32, 1.25, 1.20, 1.15, 1.10] {
+        let mut pf = make_repro(target_y, Vec3::Y, 0.0, false);
+        pf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.14);
+        let im = r.render(&pf).expect("render pitch sweep frame");
+        let strip: Vec<u8> = (326..360).map(|y| im.pixel(320, y).unwrap()[0]).collect();
+        let tail = &strip[strip.len() - 12..];
+        let (flat, max_tail_flat) = flat_run_stats(tail);
+        let min_r = *tail.iter().min().unwrap();
+        let max_r = *tail.iter().max().unwrap();
+        assert!(
+            flat <= 2 && max_tail_flat <= 3,
+            "pitch sweep target_y={target_y}: bottom edge flattened (trailing={flat}, max_tail={max_tail_flat}): {strip:?}"
+        );
+        assert!(
+            max_r.saturating_sub(min_r) >= 40,
+            "pitch sweep target_y={target_y}: bottom tail lost contrast ({min_r}..={max_r}): {tail:?}"
+        );
+        if let Some(prev) = &prev_strip {
+            let mad = strip
+                .iter()
+                .zip(prev.iter())
+                .map(|(&a, &b)| f32::from(a.abs_diff(b)))
+                .sum::<f32>()
+                / strip.len() as f32;
+            assert!(
+                mad >= 4.0,
+                "pitch sweep target_y={target_y}: border strip stalled across camera motion (mad={mad:.2})"
+            );
+        }
+        prev_strip = Some(strip);
+    }
+
+    // 3. All four screen edges, dual-axis 45° corner, extreme valid (ior=3.0, thickness=16.0),
+    //    near-plane `|cand_uv| > 1e4` & `refr_clip.w <= 1e-4` crossing, and 1x1 render target:
+    //    every border must retain stripe variation and NEVER wrap opposite-edge blue sky pixels.
+    let mut r4 = new_test_renderer(320, 320);
+    let edges: [(&str, Vec3); 4] = [
+        ("bottom", Vec3::Y),
+        ("top", -Vec3::Y),
+        ("left", -Vec3::X),
+        ("right", Vec3::X),
+    ];
+    for (edge_name, up) in edges {
+        for target_y in [1.25_f32, 0.95_f32] {
+            let mut ef = make_repro(target_y, up, 4.0, true);
+            ef.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.22);
+            let im = r4.render(&ef).expect("render 4-edge motion case");
+
+            // Confirm opposite-edge sky is genuinely bright blue (non-vacuous non-wrap check).
+            let opp_px = match edge_name {
+                "bottom" => im.pixel(160, 4).unwrap(),
+                "top" => im.pixel(160, 315).unwrap(),
+                "left" => im.pixel(315, 160).unwrap(),
+                "right" => im.pixel(4, 160).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                opp_px[2] >= 160,
+                "edge={edge_name} target_y={target_y}: opposite edge must be vivid blue: {opp_px:?}"
+            );
+
+            // Verify outer border pixels genuinely enter the shortening knee along the active axis.
+            let (probe_x, probe_y) = match edge_name {
+                "bottom" => (160, 315),
+                "top" => (160, 4),
+                "left" => (4, 160),
+                "right" => (315, 160),
+                _ => unreachable!(),
+            };
+            let (_, _, _, _, dx, dy, hx, hy) =
+                predict_water_refraction_xy(&ef.camera, 320, 320, probe_x, probe_y, 1.333, 0.22);
+            let in_knee = match edge_name {
+                "bottom" => dy > 0.0 && hy < 3.0 * dy.abs(),
+                "top" => dy < 0.0 && hy < 3.0 * dy.abs(),
+                "left" => dx < 0.0 && hx < 3.0 * dx.abs(),
+                "right" => dx > 0.0 && hx < 3.0 * dx.abs(),
+                _ => unreachable!(),
+            };
+            assert!(
+                in_knee,
+                "edge={edge_name} target_y={target_y}: border probe ({probe_x}, {probe_y}) did not enter shortening knee (dx={dx}, dy={dy}, hx={hx}, hy={hy})"
+            );
+
+            // Sample 24 pixels running inward -> outward to the tested screen border.
+            let strip_rgba: Vec<[u8; 4]> = (0..24u32)
+                .map(|i| match edge_name {
+                    "bottom" => im.pixel(160, 296 + i).unwrap(),
+                    "top" => im.pixel(160, 23 - i).unwrap(),
+                    "left" => im.pixel(23 - i, 160).unwrap(),
+                    "right" => im.pixel(296 + i, 160).unwrap(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let reds: Vec<u8> = strip_rgba.iter().map(|p| p[0]).collect();
+            let tail = &reds[reds.len() - 12..];
+            let (flat, max_tail_flat) = flat_run_stats(tail);
+            let min_r = *tail.iter().min().unwrap();
+            let max_r = *tail.iter().max().unwrap();
+            let max_b = strip_rgba.iter().map(|p| p[2]).max().unwrap();
+            assert!(
+                flat <= 2 && max_tail_flat <= 3,
+                "edge={edge_name} target_y={target_y}: border flattened (trailing={flat}, max_tail={max_tail_flat}): {reds:?}"
+            );
+            assert!(
+                max_r.saturating_sub(min_r) >= 40,
+                "edge={edge_name} target_y={target_y}: border tail lost stripe contrast ({min_r}..={max_r}): {tail:?}"
+            );
+            assert!(
+                max_b <= 12,
+                "edge={edge_name} target_y={target_y}: opposite-edge blue leaked into border (max_b={max_b}): {strip_rgba:?}"
+            );
+        }
+    }
+
+    // 3b. Dual-axis corner where BOTH X and Y displacements enter their edge knees together.
+    {
+        let mut cf = make_repro(1.25, Vec3::new(1.0, 1.0, 0.0).normalize(), 4.0, true);
+        cf.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.22);
+        let im = r4.render(&cf).expect("render dual-axis 45-deg corner");
+        let opp_corner = im.pixel(4, 4).unwrap();
+        assert!(
+            opp_corner[2] >= 160,
+            "dual-axis corner: opposite top-left sky must be vivid blue: {opp_corner:?}"
+        );
+        // Confirm every pixel in the outer 12-px corner tail sits inside BOTH X and Y knees.
+        for i in 12..24u32 {
+            let p = 296 + i;
+            let (_, _, _, _, dx, dy, hx, hy) =
+                predict_water_refraction_xy(&cf.camera, 320, 320, p, p, 1.333, 0.22);
+            assert!(
+                dx > 0.0 && dy > 0.0 && hx < 3.0 * dx.abs() && hy < 3.0 * dy.abs(),
+                "dual-axis corner pixel ({p}, {p}) must sit inside BOTH X and Y knees (dx={dx}, dy={dy}, hx={hx}, hy={hy})"
+            );
+        }
+        let diag_rgba: Vec<[u8; 4]> = (0..24u32)
+            .map(|i| im.pixel(296 + i, 296 + i).unwrap())
+            .collect();
+        let reds: Vec<u8> = diag_rgba.iter().map(|p| p[0]).collect();
+        let tail = &reds[reds.len() - 12..];
+        let (flat, max_tail_flat) = flat_run_stats(tail);
+        let min_r = *tail.iter().min().unwrap();
+        let max_r = *tail.iter().max().unwrap();
+        let max_b = diag_rgba.iter().map(|p| p[2]).max().unwrap();
+        assert!(
+            flat <= 2 && max_tail_flat <= 3,
+            "dual-axis corner flattened (trailing={flat}, max_tail={max_tail_flat}): {reds:?}"
+        );
+        assert!(
+            max_r.saturating_sub(min_r) >= 40,
+            "dual-axis corner lost stripe contrast ({min_r}..={max_r}): {tail:?}"
+        );
+        assert!(
+            max_b <= 12,
+            "dual-axis corner wrapped opposite-corner blue (max_b={max_b}): {diag_rgba:?}"
+        );
+    }
+
+    // 3c. Extreme valid boundary parameters: `ior = 3.0, thickness = 16.0` (must stay finite,
+    //     non-black, non-wrapping, and retain stripe contrast near the edge).
+    {
+        let mut xf = make_repro(1.25, Vec3::Y, 4.0, true);
+        xf.instances[1].material.transmission = TransmissionConfig::new(1.0, 3.0, 16.0);
+        let im = r4
+            .render(&xf)
+            .expect("render extreme ior=3.0 thickness=16.0");
+        let opp_sky = im.pixel(160, 4).unwrap();
+        assert!(
+            opp_sky[2] >= 160,
+            "extreme (ior=3.0, thickness=16.0): opposite top sky must be vivid blue: {opp_sky:?}"
+        );
+        let strip_rgba: Vec<[u8; 4]> = (296..320u32).map(|y| im.pixel(160, y).unwrap()).collect();
+        let reds: Vec<u8> = strip_rgba.iter().map(|p| p[0]).collect();
+        let tail = &reds[reds.len() - 12..];
+        let (flat, max_tail_flat) = flat_run_stats(tail);
+        let min_r = *tail.iter().min().unwrap();
+        let max_r = *tail.iter().max().unwrap();
+        let max_b = strip_rgba.iter().map(|p| p[2]).max().unwrap();
+        assert!(
+            flat <= 2 && max_tail_flat <= 3,
+            "extreme (ior=3.0, thickness=16.0) flattened bottom edge (trailing={flat}, max_tail={max_tail_flat}): {reds:?}"
+        );
+        assert!(
+            max_r >= 80 && max_r.saturating_sub(min_r) >= 40,
+            "extreme (ior=3.0, thickness=16.0) lost stripe contrast ({min_r}..={max_r}): {tail:?}"
+        );
+        assert!(
+            max_b <= 12,
+            "extreme (ior=3.0, thickness=16.0) wrapped opposite-edge blue (max_b={max_b})"
+        );
+    }
+
+    // 3d. 1x1 render target boundary (`half_tex = 0.5`, `headroom = 0.0`): must not produce
+    //     NaN/Inf and must collapse cleanly to the center texel matching zero thickness.
+    {
+        let mut r1 = new_test_renderer(1, 1);
+        let mut f1 = make_repro(0.0, Vec3::Y, 0.0, true);
+        f1.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.22);
+        let im_refr = r1.render(&f1).expect("render 1x1 refracted target");
+        f1.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let im_t0 = r1.render(&f1).expect("render 1x1 zero-thickness target");
+        let p_refr = im_refr.pixel(0, 0).unwrap();
+        let p_t0 = im_t0.pixel(0, 0).unwrap();
+        assert!(
+            p_refr[0] >= 20 && p_refr[1] <= 4 && p_refr[2] <= 4,
+            "1x1 refractive target failed to render pure-red stripe: {p_refr:?}"
+        );
+        assert_eq!(
+            p_refr, p_t0,
+            "1x1 refractive target with zero headroom must collapse cleanly to center texel"
+        );
+    }
+
+    // 3e. Near-plane `refr_clip.w <= 1e-4` and `|cand_uv| > 1e4` overflow-clamp boundary:
+    //     a wide-FOV angled refractive sheet (`ior = 3.0, thickness = 16.0`) bends rays smoothly
+    //     from `refr_clip.w > 1.0` across `w = 0` into `refr_clip.w < -1.0`, so actual integer
+    //     GPU pixels exercise BOTH `refr_clip.w <= 1e-4` fallback to `base_uv` AND huge
+    //     `|cand_uv| > 1e4` clamping without NaN/Inf/black collapse.
+    {
+        let mut nf = Frame {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, 2.0),
+                target: Vec3::new(0.0, 0.0, 0.0),
+                up: Vec3::Y,
+                fov_y_deg: 110.0,
+                near: 0.02,
+                far: 70.0,
+            },
+            ..Frame::default()
+        };
+        nf.environment.sky_top = [0.0, 0.0, 0.0];
+        nf.environment.sky_horizon = [0.0, 0.0, 0.0];
+        nf.environment.ground_color = [0.0, 0.0, 0.0];
+        nf.environment.ambient_intensity = 0.0;
+        nf.environment.fog_density = 0.0;
+        nf.sun.intensity = 0.0;
+        nf.sun.casts_shadow = false;
+        nf.post_fx.hdr_pipeline = true;
+        // Solid red emissive backdrop behind the angled refractive glass wall.
+        nf.instances.push(Instance::new(
+            1,
+            "red_backdrop",
+            Primitive::cube(50.0, 50.0, 0.1),
+            Vec3::new(0.0, 0.0, -14.0),
+            Material::emissive(1.0, 0.0, 0.0, 1.0),
+        ));
+        // Slight Y tilt in the sheet normal slants the `w = 0` crossing across rows so integer
+        // GPU texel centers directly land in `refr_clip.w ∈ (1e-4, 5e-4)` (`|cand_uv| > 1e4`).
+        let sheet_normal = Vec3::new(-0.866_025_4, 0.05, -0.5).normalize();
+        let sheet_center = Vec3::new(4.5, 0.0, -1.0);
+        let sheet_rot = scrim_math::spatial::quat_from_rotation_arc(Vec3::Y, sheet_normal);
+        let mut sheet_inst = Instance::new(
+            2,
+            "angled_glass",
+            Primitive::plane(10.0, 10.0),
+            sheet_center,
+            Material::matte(0.0, 0.0, 0.0, 0.14)
+                .with_transmission(TransmissionConfig::new(1.0, 3.0, 16.0)),
+        );
+        sheet_inst.rotation = sheet_rot;
+        nf.instances.push(sheet_inst);
+
+        let vp = nf.camera.view_projection(640, 360);
+        let half_rad = (nf.camera.fov_y_deg * 0.5) * (std::f32::consts::PI / 180.0);
+        let (sin_h, cos_h) = scrim_math::dmath::sin_cos(half_rad);
+        let tan_half = sin_h / cos_h;
+        let aspect = 640.0_f32 / 360.0_f32;
+        let mut neg_w_pixels = Vec::new();
+        let mut huge_uv_pixels = Vec::new();
+        let mut pos_w_pixels = Vec::new();
+        for y in 40..320u32 {
+            let ndc_y = 1.0 - ((y as f32 + 0.5) / 360.0) * 2.0;
+            for x in 420..638u32 {
+                let ndc_x = ((x as f32 + 0.5) / 640.0) * 2.0 - 1.0;
+                let ray_dir =
+                    Vec3::new(ndc_x * aspect * tan_half, ndc_y * tan_half, -1.0).normalize();
+                let denom = ray_dir.dot(sheet_normal);
+                if denom >= -1e-4 {
+                    continue;
+                }
+                let t = (sheet_center - nf.camera.eye).dot(sheet_normal) / denom;
+                if t <= 0.05 || t >= 12.0 {
+                    continue;
+                }
+                let wp = nf.camera.eye + ray_dir * t;
+                // Confirm hit lies inside the 10x10 sheet plane extent.
+                if (wp - sheet_center).length() > 9.0 {
+                    continue;
+                }
+                let v = -ray_dir;
+                let cos_i = sheet_normal.dot(ray_dir);
+                let eta = 1.0_f32 / 3.0;
+                let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+                if k <= 0.0 || sheet_normal.dot(v) < 0.05 {
+                    continue;
+                }
+                let refr_dir =
+                    (eta * ray_dir - (eta * cos_i + k.sqrt()) * sheet_normal).normalize();
+                let refr_clip = vp * (wp + refr_dir * 16.0).extend(1.0);
+                if refr_clip.w <= 1e-4 {
+                    if y == 180 {
+                        neg_w_pixels.push((x, y));
+                    }
+                } else {
+                    let cand_u = 0.5 + 0.5 * (refr_clip.x / refr_clip.w);
+                    if cand_u.abs() > 1e4 {
+                        huge_uv_pixels.push((x, y));
+                    } else if y == 180 {
+                        pos_w_pixels.push((x, y));
+                    }
+                }
+            }
+        }
+        assert!(
+            !neg_w_pixels.is_empty() && !huge_uv_pixels.is_empty() && !pos_w_pixels.is_empty(),
+            "near-plane boundary fixture must hit integer pixels across w<=1e-4 ({}), |cand_uv|>1e4 ({}), and normal w>1e-4 ({})",
+            neg_w_pixels.len(),
+            huge_uv_pixels.len(),
+            pos_w_pixels.len()
+        );
+        let im_near = r
+            .render(&nf)
+            .expect("render near-plane w<=1e-4 & |cand_uv|>1e4 boundary");
+        for &(x, y) in neg_w_pixels
+            .iter()
+            .chain(huge_uv_pixels.iter())
+            .chain(pos_w_pixels.iter())
+        {
+            let p = im_near.pixel(x, y).unwrap();
+            assert!(
+                p[0] >= 120 && p[1] <= 10 && p[2] <= 10,
+                "near-plane crossing pixel ({x}, {y}) corrupted or collapsed to black: {p:?}"
+            );
+        }
+    }
+
+    // 4a. Beer-Lambert depth absorption near the bottom edge.
+    {
+        let mut att_f = make_repro(1.25, Vec3::Y, 0.0, false);
+        att_f.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.14)
+            .with_attenuation_color([0.15, 0.45, 1.0])
+            .with_attenuation_distance(1.2);
+        let att_img = r.render(&att_f).expect("render Beer-Lambert bottom edge");
+        let att_bottom_b: Vec<u8> = (326..360)
+            .map(|y| att_img.pixel(320, y).unwrap()[2])
+            .collect();
+        let att_tail_b = &att_bottom_b[att_bottom_b.len() - 12..];
+        let (att_flat, att_max_flat) = flat_run_stats(att_tail_b);
+        let min_b = *att_tail_b.iter().min().unwrap();
+        let max_b = *att_tail_b.iter().max().unwrap();
+        assert!(
+            att_flat <= 2 && att_max_flat <= 3,
+            "attenuated bottom edge flattened (trailing={att_flat}, max_tail={att_max_flat}): {att_bottom_b:?}"
+        );
+        assert!(
+            max_b.saturating_sub(min_b) >= 40,
+            "attenuated bottom tail lost blue stripe contrast ({min_b}..={max_b}): {att_tail_b:?}"
+        );
+        let mut sum_att_r = 0u32;
+        let mut sum_att_b = 0u32;
+        let mut sum_unatt_r = 0u32;
+        for y in 348..360 {
+            let p = att_img.pixel(320, y).unwrap();
+            let u = refr_014.pixel(320, y).unwrap();
+            sum_att_r += u32::from(p[0]);
+            sum_att_b += u32::from(p[2]);
+            sum_unatt_r += u32::from(u[0]);
+        }
+        assert!(
+            sum_att_r * 2 < sum_unatt_r,
+            "Beer-Lambert absorption must strongly attenuate red near the bottom edge: att_r={sum_att_r}, unatt_r={sum_unatt_r}"
+        );
+        assert!(
+            sum_att_b > sum_att_r + 120,
+            "Beer-Lambert blue tint must survive near the bottom edge: att_b={sum_att_b}, att_r={sum_att_r}"
+        );
+    }
+
+    // 4b. Non-vacuous foreground-occluder rejection INSIDE the bottom edge-shortening knee:
+    //     place a vivid green opaque blocker strictly in front of the water at the bottom rows
+    //     (`z in [0.38, 0.46]`, `view_z ≈ 1.78 m` vs water `view_z ≈ 2.40 m`) over pure-red
+    //     stripes. Water pixels directly above its top silhouette (`top_row - 2`) lie inside
+    //     the bottom edge knee (`headroom < 3 * |delta|`) and their shortened Snell taps land
+    //     squarely on the green blocker — foreground depth rejection must block all green bleed
+    //     and fall back cleanly to the unrefracted pure-red stripe behind the water.
+    {
+        let mut fg_f = make_repro(1.25, Vec3::Y, 0.0, true);
+        fg_f.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.0);
+        let red_thick0 = r
+            .render(&fg_f)
+            .expect("render pure-red thick=0 fallback ref");
+        fg_f.instances[1].material.transmission = TransmissionConfig::new(1.0, 1.333, 0.28);
+        fg_f.instances.push(Instance::new(
+            3,
+            "fg_blocker",
+            Primitive::cube(0.14, 0.21, 0.04),
+            Vec3::new(0.45, 0.21, 0.42),
+            Material::emissive(0.0, 1.0, 0.0, 4.0),
+        ));
+        let fg_img = r
+            .render(&fg_f)
+            .expect("render foreground blocker in edge knee");
+
+        // Locate the blocker's horizontal center on row 358 and its topmost visible row there.
+        let mut green_cols = Vec::new();
+        for x in 320..640u32 {
+            let p = fg_img.pixel(x, 358).unwrap();
+            if p[1] > 180 && p[0] < 20 && p[2] < 20 {
+                green_cols.push(x);
+            }
+        }
+        assert!(
+            green_cols.len() >= 20,
+            "foreground green blocker must span >= 20 px at row 358, got {} px",
+            green_cols.len()
+        );
+        let mid_x = green_cols[green_cols.len() / 2];
+        let top_row = (300..359u32)
+            .find(|&y| {
+                let p = fg_img.pixel(mid_x, y).unwrap();
+                p[1] > 180 && p[0] < 20 && p[2] < 20
+            })
+            .expect("foreground blocker must have a visible top edge at mid_x");
+        assert!(
+            (335..=354).contains(&top_row),
+            "foreground blocker top row ({top_row}) must sit inside the bottom edge knee"
+        );
+        for y in top_row..360u32 {
+            let p = fg_img.pixel(mid_x, y).unwrap();
+            assert!(
+                p[1] > 180 && p[0] < 20,
+                "blocker must remain solid vivid green from top_row={top_row} to bottom edge (row {y}: {p:?})"
+            );
+        }
+
+        // Verify water pixel `(mid_x, test_y)` is inside the bottom edge knee and all 4 bilinear
+        // taps of `(short_x, short_y)` land strictly inside the solid green blocker.
+        let test_y = top_row - 2;
+        let (_, _, short_x, short_y, _, delta_y, _, headroom_y) =
+            predict_water_refraction_xy(&fg_f.camera, 640, 360, mid_x, test_y, 1.333, 0.28);
+        assert!(
+            headroom_y < 3.0 * delta_y.abs(),
+            "foreground test pixel ({mid_x}, {test_y}) must lie inside edge-shortening knee (headroom={headroom_y}, delta={delta_y})"
+        );
+        assert!(
+            short_x >= green_cols[0] as f32 + 1.0
+                && short_x <= *green_cols.last().unwrap() as f32 - 1.0
+                && short_y >= top_row as f32 + 1.0
+                && short_y <= 359.0,
+            "shortened refraction tap ({short_x:.2}, {short_y:.2}) from ({mid_x}, {test_y}) must land strictly inside green blocker x=[{}, {}], y=[{top_row}, 359]",
+            green_cols[0],
+            green_cols.last().unwrap()
+        );
+
+        // Water pixels directly above the blocker must reject all 4 green foreground taps
+        // (`G <= 8`) and match the unrefracted pure-red `base_coord` fallback cleanly.
+        for y in (top_row - 4)..top_row {
+            let p = fg_img.pixel(mid_x, y).unwrap();
+            assert!(
+                p[1] <= 8,
+                "foreground green blocker leaked into refracted knee water pixel ({mid_x}, {y}): {p:?}"
+            );
+        }
+        let p_test = fg_img.pixel(mid_x, test_y).unwrap();
+        let p_fallback = red_thick0.pixel(mid_x, test_y).unwrap();
+        assert!(
+            p_test[0].abs_diff(p_fallback[0]) <= 4 && p_test[1] <= 8,
+            "fully-occluded knee pixel ({mid_x}, {test_y}) must fall back cleanly to unrefracted base_coord red: got {p_test:?}, expected ~{p_fallback:?}"
+        );
+    }
+}

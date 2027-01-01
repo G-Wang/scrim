@@ -251,7 +251,10 @@ fn is_default_transmission_attenuation_color(v: &[f32; 3]) -> bool {
 /// single-opaque-snapshot screen-space open-water approximation:
 /// - **Foreground occluders** strictly closer than the water fragment are rejected per tap (and
 ///   fall back to the unrefracted pixel `base_coord` behind the water when all 4 taps are blocked).
-/// - **Off-screen refracted UVs** clamp to the viewport half-texel border before depth lookup.
+/// - **Off-screen refracted UVs** smoothly shorten per-axis displacement over a `C¹` border strip
+///   (`headroom < 3 * |delta|`, keeping interior refraction exact for `headroom >= 3 * |delta|`
+///   and `>= 0.5×` border sampling slope for fixed `delta`) with a final viewport half-texel
+///   clamp before depth lookup.
 /// - **No opaque hit / sky** (`opaque_depth == 1.0`) linearizes to `camera.far`, yielding a large
 ///   bounded path `min(max(far - z_frag, 0), 1e15) / max(dot(-v, cam_fwd), 0.05)` that absorbs
 ///   non-white channels (`< 1.0`) toward `0` while passing pure white (`1.0`) unattenuated.
