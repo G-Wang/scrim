@@ -435,6 +435,7 @@ impl App {
             range_checks: true,
             lead: 1,
             tick_hz: self.tick_hz,
+            history: crate::snapshot::HistoryDigestState::new(cfg.seed, self.tick_hz),
         };
 
         // Pass 0: validate scene atomically against the initial world before applying any sets.
@@ -689,6 +690,8 @@ pub struct Sim {
     /// without yet ticking; `0`: driven by `advance`.
     pub(crate) lead: u8,
     pub(crate) tick_hz: u32,
+    /// Incremental `< self.tick` history-digest cache and prefix boundaries (unhashed).
+    pub(crate) history: crate::snapshot::HistoryDigestState,
 }
 
 impl std::fmt::Debug for Sim {
@@ -1147,7 +1150,11 @@ impl Sim {
         for delta_name in &self.delta_actions {
             self.actions.remove(delta_name);
         }
+        let prev_tick = self.tick;
         self.tick = self.tick.saturating_add(1);
+        if self.tick > prev_tick {
+            self.history.advance_tick(&self.log, self.cmds.log.len());
+        }
 
         if !self.watches.is_empty() {
             let sampled: Vec<Value> = self
