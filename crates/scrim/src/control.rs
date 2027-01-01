@@ -1540,6 +1540,7 @@ fn serve_tcp_connection(
     stream: TcpStream,
     io_timeout: Duration,
 ) -> Result<(), Error> {
+    let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(io_timeout))
         .map_err(|e| io_err(format!("set TCP read timeout: {e}")))?;
@@ -1955,11 +1956,11 @@ fn handle_mcp_line(state: &mut ControlState, line: &str) -> Option<Value> {
 }
 
 fn write_ndjson_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), Error> {
-    let line = serde_json::to_string(value)
+    let mut line = serde_json::to_string(value)
         .map_err(|e| control_err(format!("failed to serialize NDJSON frame: {e}")))?;
+    line.push('\n');
     writer
         .write_all(line.as_bytes())
-        .and_then(|()| writer.write_all(b"\n"))
         .and_then(|()| writer.flush())
         .map_err(|e| io_err(format!("control stream write error: {e}")))
 }
@@ -1979,6 +1980,7 @@ fn connect_loopback(addr_str: &str, timeout_ms: u64) -> Result<(SocketAddr, TcpS
     let timeout = Duration::from_millis(timeout_ms);
     let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| control_err(format!("failed to connect to `{addr}`: {e}")))?;
+    let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| control_err(format!("failed to configure read timeout: {e}")))?;
@@ -2480,6 +2482,111 @@ mod tests {
             assert!(
                 outside_entries.is_empty(),
                 "external directory must remain untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_342_write_ndjson_line_single_write_short_write_and_error_handling() {
+        enum Mode {
+            Whole,
+            ShortWithEintr { max_chunk: usize, eintr_left: usize },
+            WriteZero,
+            WriteErr,
+            FlushErr,
+        }
+
+        struct RecordingWriter {
+            mode: Mode,
+            writes: Vec<Vec<u8>>,
+            flushes: usize,
+        }
+
+        impl RecordingWriter {
+            fn new(mode: Mode) -> Self {
+                Self {
+                    mode,
+                    writes: Vec::new(),
+                    flushes: 0,
+                }
+            }
+
+            fn joined(&self) -> Vec<u8> {
+                self.writes.iter().flatten().copied().collect()
+            }
+        }
+
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match &mut self.mode {
+                    Mode::Whole | Mode::FlushErr => {
+                        self.writes.push(buf.to_vec());
+                        Ok(buf.len())
+                    }
+                    Mode::ShortWithEintr {
+                        max_chunk,
+                        eintr_left,
+                    } => {
+                        if *eintr_left > 0 {
+                            *eintr_left -= 1;
+                            return Err(std::io::Error::from(ErrorKind::Interrupted));
+                        }
+                        let n = buf.len().min(*max_chunk);
+                        self.writes.push(buf[..n].to_vec());
+                        Ok(n)
+                    }
+                    Mode::WriteZero => Ok(0),
+                    Mode::WriteErr => Err(std::io::Error::from(ErrorKind::BrokenPipe)),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if matches!(self.mode, Mode::FlushErr) {
+                    return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+                }
+                Ok(())
+            }
+        }
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": { "tick": 0, "ok": true, "note": "single-write-frame" },
+        });
+        let mut expected = serde_json::to_string(&payload).expect("serialize");
+        expected.push('\n');
+
+        // 1. Whole-buffer writer receives the complete JSON + '\n' frame in one write() + one flush().
+        let mut whole = RecordingWriter::new(Mode::Whole);
+        write_ndjson_line(&mut whole, &payload).expect("whole write");
+        assert_eq!(whole.writes.len(), 1);
+        assert_eq!(whole.flushes, 1);
+        assert_eq!(whole.writes[0], expected.as_bytes());
+        assert!(whole.writes[0].ends_with(b"\n"));
+
+        // 2. Short-write + EINTR writer still reassembles the exact single-line frame + flushes once.
+        let mut short = RecordingWriter::new(Mode::ShortWithEintr {
+            max_chunk: 5,
+            eintr_left: 2,
+        });
+        write_ndjson_line(&mut short, &payload).expect("short write");
+        assert!(short.writes.len() > 1);
+        assert_eq!(short.flushes, 1);
+        assert_eq!(short.joined(), expected.as_bytes());
+
+        // 3. WriteZero, write error, and flush error preserve E-IO error handling.
+        for (label, mode) in [
+            ("WriteZero", Mode::WriteZero),
+            ("WriteErr", Mode::WriteErr),
+            ("FlushErr", Mode::FlushErr),
+        ] {
+            let mut w = RecordingWriter::new(mode);
+            let err = write_ndjson_line(&mut w, &payload).expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code, "E-IO", "{label} must map to E-IO: {err:?}");
+            assert!(
+                err.message.contains("control stream write error"),
+                "unexpected message for {label}: {err:?}"
             );
         }
     }
