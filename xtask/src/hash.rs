@@ -681,6 +681,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::nav_pinched_corner_clearance_hash".to_string(),
         case_m8_nav_pinched_corner_clearance_hash(),
     );
+    cases.insert(
+        "m8::kit_surface_authoring_hash".to_string(),
+        case_m8_kit_surface_authoring_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -12427,6 +12431,173 @@ fn case_m8_nav_pinched_corner_clearance_hash() -> u64 {
     h.finish()
 }
 
+/// 61st canonical cross-architecture determinism golden (`#312`): exercises
+/// `scrim_kit::surface_authoring` across Issue `#312`'s 140-band `18,370 B` annotated WGSL
+/// repro, multi-fragment compaction with nested block comments / CRLF / UTF-8 comments /
+/// tricky token-fusion pairs (`/ *p`, `- -b`, hex floats), exact `(line, col, end_col)`
+/// `SurfaceSourceMap` span remapping, oversized per-fragment ranking, and preflight origin
+/// annotation without modifying `scrim-render-ir`.
+fn case_m8_kit_surface_authoring_hash() -> u64 {
+    use scrim_kit::surface_authoring::{
+        SurfaceShaderFragment, build_surface_shader, build_surface_shader_from_fragments,
+        compact_surface_fragments,
+    };
+    use scrim_render::{MAX_SURFACE_SHADER_BYTES, SurfaceDiagnosticSpanRole, SurfaceShaderData};
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::kit_surface_authoring_hash");
+
+    // 1. Issue #312 exact 140-band annotated repro (18,370 B raw > 16,384 B cap).
+    let mut wgsl_140 = String::from(
+        "fn eval_surface(in:SurfaceInput)->SurfaceOutput{\n    var out=surface_output_from_input(in);\n",
+    );
+    for i in 0..140 {
+        wgsl_140.push_str(&format!(
+            "    // band {i:03} starts here and continues up to the next threshold\n    if in.params[0].x > {i}.0 {{ out.roughness = {i}.0 / 160.0; }}\n"
+        ));
+    }
+    wgsl_140.push_str("    return out;\n}\n");
+    assert_eq!(wgsl_140.len(), 18_370);
+    assert!(SurfaceShaderData::new(&wgsl_140).is_err());
+
+    let built_140 = build_surface_shader("bands.wgsl", &wgsl_140).expect("140-band shader fits");
+    assert!(built_140.report.is_within_budget());
+    assert!(built_140.report.compact_bytes < 8_000);
+    assert_eq!(built_140.shader.byte_size(), built_140.report.compact_bytes);
+    h.write_u64(built_140.report.raw_bytes as u64);
+    h.write_u64(built_140.report.normalized_bytes as u64);
+    h.write_u64(built_140.report.compact_bytes as u64);
+    h.write_u64(built_140.report.remaining_bytes as u64);
+    h.write_u64(built_140.report.excess_bytes as u64);
+    h.write_u64(built_140.shader.content_hash()[0]);
+    h.write_u64(built_140.shader.content_hash()[1]);
+    h.write_u64(built_140.source_map.compact_line_count() as u64);
+    let band_120_loc = built_140
+        .source_map
+        .remap_location(123, 1)
+        .expect("band 120 line remaps");
+    h.write_str(&band_120_loc.fragment_name);
+    h.write_u32(band_120_loc.line);
+    h.write_u32(band_120_loc.col);
+
+    // 2. Multi-fragment compaction with comment-only header, nested comments, CRLF, UTF-8,
+    // and tricky WGSL token-fusion pairs (`- -`, hex floats, offline `/ *`) + span remapping.
+    let license = "/* header /* nested */ end */\r\n// comment only\r\n";
+    let helpers = concat!(
+        "// Helper αβγ\r\n",
+        "fn safe_div(d: f32) -> f32 {\r\n",
+        "    /* δ */ return 1.0 / /* safe */ max(d, 0.5);\r\n",
+        "}\r\n",
+    );
+    let main_src = concat!(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n",
+        "    var out = surface_output_from_input(in);\n",
+        "    let d = 2.0;\n",
+        "    /* λμ */ let v = 0x1.fp-2f + .25e+0f + 1. - -safe_div(d);\n",
+        "    out.roughness = clamp(v * 0.25, 0.05, 0.95);\n",
+        "    return /* keep */ out;\n",
+        "}\n",
+    );
+    let multi = build_surface_shader_from_fragments(&[
+        SurfaceShaderFragment::new("license.wgsl", license),
+        SurfaceShaderFragment::new("helpers.wgsl", helpers),
+        SurfaceShaderFragment::new("main.wgsl", main_src),
+    ])
+    .expect("multi-fragment shader builds");
+    assert_eq!(multi.report.inter_fragment_bytes, 1);
+    assert!(multi.compact_source().contains("- -safe_div(d)"));
+    let div_star = compact_surface_fragments(&[SurfaceShaderFragment::new(
+        "div_star.wgsl",
+        "let q = a / /* deref */ *p;\n",
+    )])
+    .expect("offline div-star compaction");
+    assert_eq!(div_star.compact_source, "let q=a/ *p;");
+    h.write_str(&div_star.compact_source);
+    h.write_u64(multi.report.inter_fragment_bytes as u64);
+    h.write_u64(multi.report.compact_bytes as u64);
+    h.write_u64(multi.shader.content_hash()[0]);
+    h.write_u64(multi.shader.content_hash()[1]);
+    for f in &multi.report.fragments {
+        h.write_str(&f.name);
+        h.write_u64(f.raw_bytes as u64);
+        h.write_u64(f.normalized_bytes as u64);
+        h.write_u64(f.compact_bytes as u64);
+        h.write_u64(f.non_empty_lines as u64);
+    }
+
+    // Synthetic multi-span Naga error matching `parse_surface_diagnostic_spans` format.
+    let synthetic_err = concat!(
+        "surface shader compile error\n",
+        "spans: [",
+        "{\"role\":\"primary\",\"line\":2,\"col\":1,\"end\":14},",
+        "{\"role\":\"secondary\",\"line\":7,\"col\":1,\"end\":27},",
+        "{\"role\":\"enclosing_function\",\"line\":4,\"col\":1}",
+        "]\n"
+    );
+    let remapped = multi.source_map.remap_error_message(synthetic_err);
+    assert_eq!(remapped.len(), 3);
+    assert_eq!(remapped[0].role, SurfaceDiagnosticSpanRole::Primary);
+    assert_eq!(remapped[0].origin.fragment_name, "helpers.wgsl");
+    assert_eq!(remapped[0].origin.line, 3);
+    assert_eq!(remapped[1].origin.fragment_name, "main.wgsl");
+    assert_eq!(remapped[1].origin.line, 4);
+    assert_eq!(remapped[2].origin.fragment_name, "main.wgsl");
+    assert_eq!(remapped[2].origin.line, 1);
+    for span in &remapped {
+        h.write_str(&span.origin.fragment_name);
+        h.write_u64(span.origin.fragment_index as u64);
+        h.write_u32(span.origin.line);
+        h.write_u32(span.origin.col);
+        h.write_u32(span.end_col.unwrap_or(0));
+    }
+
+    // 3. Oversized compacted shader reports exact excess bytes and deterministic fragment ranking.
+    let mut huge = String::from(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    var out = surface_output_from_input(in);\n",
+    );
+    for i in 0..380 {
+        huge.push_str(&format!(
+            "    if in.params[0].x > {i}.0 {{ out.roughness = {i}.0 / 400.0; }}\n"
+        ));
+    }
+    huge.push_str("    return out;\n}\n");
+    let oversized_frags = [
+        SurfaceShaderFragment::new("small.wgsl", helpers),
+        SurfaceShaderFragment::new("huge_bands.wgsl", &huge),
+    ];
+    let compacted_big = compact_surface_fragments(&oversized_frags).expect("compacts offline");
+    assert!(!compacted_big.report.is_within_budget());
+    assert_eq!(
+        compacted_big.report.excess_bytes,
+        compacted_big.report.compact_bytes - MAX_SURFACE_SHADER_BYTES
+    );
+    let top = compacted_big.report.largest_fragments(2);
+    assert_eq!(top[0].name, "huge_bands.wgsl");
+    h.write_u64(compacted_big.report.excess_bytes as u64);
+    for f in top {
+        h.write_str(&f.name);
+        h.write_u64(f.compact_bytes as u64);
+    }
+    let big_err = build_surface_shader_from_fragments(&oversized_frags)
+        .expect_err("oversized compact output must fail build");
+    assert_eq!(big_err.code, "E-RENDER");
+    h.write_str(&big_err.message);
+
+    // 4. Preflight failure in a secondary fragment annotates original fragment + line.
+    let bad_preflight = build_surface_shader_from_fragments(&[
+        SurfaceShaderFragment::new("helpers.wgsl", helpers),
+        SurfaceShaderFragment::new(
+            "bad_main.wgsl",
+            "// comment\nfn eval_surface(in: SurfaceInput) -> SurfaceOutput {\n    discard;\n}\n",
+        ),
+    ])
+    .expect_err("forbidden discard must fail preflight");
+    assert!(bad_preflight.message.contains("[origin bad_main.wgsl:3]"));
+    h.write_str(&bad_preflight.message);
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -12867,7 +13038,11 @@ mod tests {
             report.cases.get("m8::nav_pinched_corner_clearance_hash"),
             Some(&0xb160_847e_3572_70d7)
         );
-        assert_eq!(report.aggregate_hash, 0x6594_ff3d_ca05_aaec);
+        assert_eq!(
+            report.cases.get("m8::kit_surface_authoring_hash"),
+            Some(&0x2b44_dfd3_0ac5_6e17)
+        );
+        assert_eq!(report.aggregate_hash, 0xb376_f20a_10ca_bdb6);
     }
 
     #[test]

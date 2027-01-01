@@ -26,7 +26,7 @@ Resolve all `P0`/`P1` findings before requesting merge.
 cargo xtask verify
 ```
 
-This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, isolated feature-subset checks for `scrim-gltf` (`--no-default-features --features render`) and `scrim-kit` (`--no-default-features` clippy/doc, per-feature clippy, and `surface-presets` test), and a determinism hash self-check.
+This runs `ip-check`, `fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `test --workspace --locked`, isolated feature-subset checks for `scrim-gltf` (`--no-default-features --features render`) and `scrim-kit` (`--no-default-features` clippy/doc, per-feature clippy, and `surface-presets`/`surface-authoring` tests), and a determinism hash self-check.
 
 On-demand CI (`workflow_dispatch`, or applying the `run-ci` label to a pull request targeting `main`; new pushes do not auto-trigger — re-apply `run-ci` or run `workflow_dispatch`) runs these 11 checks:
 - `Check, lint & test (x86_64)`

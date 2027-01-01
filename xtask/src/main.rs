@@ -718,7 +718,13 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
         ],
         &[(doc_env_key, doc_env_val.as_str())],
     )?;
-    for feat in ["qa", "physics-handoff", "rig-helpers", "surface-presets"] {
+    for feat in [
+        "qa",
+        "physics-handoff",
+        "rig-helpers",
+        "surface-presets",
+        "surface-authoring",
+    ] {
         run_cargo(
             &root,
             &[
@@ -736,18 +742,20 @@ fn cmd_verify(denylist: Option<&Path>) -> Result<(), String> {
             ],
         )?;
     }
-    run_cargo(
-        &root,
-        &[
-            "test",
-            "-p",
-            "scrim-kit",
-            "--no-default-features",
-            "--features",
-            "surface-presets",
-            "--locked",
-        ],
-    )?;
+    for feat in ["surface-presets", "surface-authoring"] {
+        run_cargo(
+            &root,
+            &[
+                "test",
+                "-p",
+                "scrim-kit",
+                "--no-default-features",
+                "--features",
+                feat,
+                "--locked",
+            ],
+        )?;
+    }
 
     let first = hash::run_suite()?;
     let second = hash::run_suite()?;

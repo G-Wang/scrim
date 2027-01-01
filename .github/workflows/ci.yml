@@ -74,6 +74,8 @@ jobs:
           cargo clippy -p scrim-kit --no-default-features --features rig-helpers --all-targets --locked -- -D warnings
           cargo clippy -p scrim-kit --no-default-features --features surface-presets --all-targets --locked -- -D warnings
           cargo test -p scrim-kit --no-default-features --features surface-presets --locked
+          cargo clippy -p scrim-kit --no-default-features --features surface-authoring --all-targets --locked -- -D warnings
+          cargo test -p scrim-kit --no-default-features --features surface-authoring --locked
           cargo clippy -p scrim-kit --features full --all-targets --locked -- -D warnings
           cargo test -p scrim-kit --features full --locked
       - name: Run offline helper script unit tests
