@@ -15,10 +15,11 @@ use scrim_math::hash::Fnv1a64;
 use crate::mesh::{NavMesh, NavPoint, try_normalize_xz, vec3_len_sq};
 use crate::nav_err;
 use crate::query::{
-    ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz, find_path,
-    move_along_surface, nearest_point, raycast_nav, raycast_nav_checked,
-    segments_intersect_xz_exact,
+    ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz,
+    find_path_with_diagnostics, move_along_surface, nearest_point, raycast_nav,
+    raycast_nav_checked, segments_intersect_xz_exact,
 };
+use crate::trace::{NavUnreachableSample, NavUnreachableTrace};
 use crate::types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,
     NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform, vec3_in_range,
@@ -3408,9 +3409,12 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     agents.sort_unstable_by_key(|a| a.entity);
 
     // Pause preservation: validation already ran above; do not mutate state when `dt == 0.0`.
+    let tick = ctx.tick();
     if dt == 0.0 {
+        ctx.observe::<NavUnreachableTrace>(|trace| trace.commit_empty_tick(tick))?;
         return Ok(());
     }
+    ctx.observe::<NavUnreachableTrace>(|trace| trace.begin_staged(tick))?;
 
     let mut repath_cursor = ctx.res::<NavTelemetry>()?.repath_cursor as usize;
     let mut events: Vec<NavEvent> = Vec::new();
@@ -3564,7 +3568,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     agent_radius: aw.agent.radius,
                     obstacles: &obs_footprints,
                 };
-                let mut res = find_path(&mesh, aw.pos, need.target, &pq)?;
+                let (mut res, unreachable_reason) =
+                    find_path_with_diagnostics(&mesh, aw.pos, need.target, &pq)?;
                 if res.waypoints.len() > MAX_AGENT_PATH_LEN {
                     res.waypoints.truncate(MAX_AGENT_PATH_LEN);
                     if res.status == PathStatus::Complete {
@@ -3729,7 +3734,9 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         aw.agent.velocity = Vec3::ZERO;
                         aw.steered_vel = Vec3::ZERO;
                         aw.agent.status = NavAgentStatus::Unreachable;
-                        if prev_status != NavAgentStatus::Unreachable || state_invalidated {
+                        let emitted_event =
+                            prev_status != NavAgentStatus::Unreachable || state_invalidated;
+                        if emitted_event {
                             repath_events[idx] = Some(NavEvent {
                                 agent: aw.entity,
                                 kind: NavEventKind::Unreachable,
@@ -3737,6 +3744,26 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                 path_len: 0,
                                 remaining_distance: need.horiz_dist_goal,
                             });
+                        }
+                        if let Some(reason) = unreachable_reason {
+                            ctx.observe::<NavUnreachableTrace>(|trace| {
+                                let obstacle_entity = reason
+                                    .obstacle_index()
+                                    .and_then(|oi| obstacles.get(oi).map(|(e, _)| *e));
+                                trace.stage_sample(NavUnreachableSample {
+                                    tick,
+                                    agent: aw.entity,
+                                    start: aw.pos,
+                                    target: need.target,
+                                    area_mask: aw.agent.mask,
+                                    agent_radius: aw.agent.radius,
+                                    max_vertical_snap: cfg.max_vertical_snap,
+                                    expansions: res.expansions,
+                                    emitted_event,
+                                    reason,
+                                    obstacle_entity,
+                                });
+                            })?;
                         }
                     }
                 }
@@ -4653,6 +4680,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     for ev in events {
         ctx.send(ev)?;
     }
+
+    ctx.observe::<NavUnreachableTrace>(|trace| trace.commit_staged())?;
 
     Ok(())
 }

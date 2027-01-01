@@ -16020,3 +16020,837 @@ fn issue_329_simultaneous_multi_obstacle_escape_and_trapped_safety() {
         );
     }
 }
+
+#[test]
+fn issue_335_unreachable_diagnostics_at_query_and_steering_time() {
+    use scrim_math::hash::Fnv1a64;
+    use scrim_nav::{
+        MAX_NAV_UNREACHABLE_TRACE_SAMPLES, NavUnreachableTrace, UnreachableReason,
+        attach_nav_unreachable_trace, attach_nav_unreachable_trace_with_limit,
+        detach_nav_unreachable_trace, find_path_with_diagnostics, nav_unreachable_trace,
+        nav_unreachable_trace_mut,
+    };
+
+    // 1. Exact Issue #335 five-row query reproducer table on a single 10 m square floor.
+    let floor = NavMesh::from_polys(
+        vec![
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(-5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .expect("build Issue #335 floor");
+
+    let start_ok = Vec3::new(-3.0, 0.0, 0.0);
+    let goal_ok = Vec3::new(3.0, 0.0, 0.0);
+    let base_query = PathQuery {
+        agent_radius: 0.3,
+        max_vertical_snap: 2.0,
+        ..Default::default()
+    };
+    let cyl_fp = |center: Vec3, blocks_path: bool| {
+        let obs = NavObstacle::cylinder(0.5, 1.0);
+        ObstacleFootprint::from_pose(
+            center,
+            Quat::IDENTITY,
+            obs.kind,
+            obs.half_extents,
+            blocks_path,
+        )
+    };
+
+    let expected_start_pt = nearest_point(&floor, start_ok, 2.0, base_query.area_mask)
+        .unwrap()
+        .expect("start snaps");
+    let expected_goal_pt = nearest_point(&floor, goal_ok, 2.0, base_query.area_mask)
+        .unwrap()
+        .expect("goal snaps");
+
+    // Row 1: None -> Complete, expansions = 1, reason = None.
+    {
+        let p_plain = find_path(&floor, start_ok, goal_ok, &base_query).unwrap();
+        let (p_diag, reason) =
+            find_path_with_diagnostics(&floor, start_ok, goal_ok, &base_query).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Complete);
+        assert_eq!(p_diag.expansions, 1);
+        assert_eq!(reason, None);
+    }
+
+    // Row 2: Start y = 3 -> StartSnapFailed, expansions = 0.
+    {
+        let s_high = Vec3::new(-3.0, 3.0, 0.0);
+        let p_plain = find_path(&floor, s_high, goal_ok, &base_query).unwrap();
+        let (p_diag, reason) =
+            find_path_with_diagnostics(&floor, s_high, goal_ok, &base_query).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert_eq!(p_diag.expansions, 0);
+        assert_eq!(reason, Some(UnreachableReason::StartSnapFailed));
+        let r = reason.unwrap();
+        assert_eq!(r.start_point(), None);
+        assert_eq!(r.goal_point(), None);
+        assert_eq!(r.obstacle_index(), None);
+    }
+
+    // Row 3: Goal y = 3 -> GoalSnapFailed { start_point }, expansions = 0.
+    {
+        let g_high = Vec3::new(3.0, 3.0, 0.0);
+        let p_plain = find_path(&floor, start_ok, g_high, &base_query).unwrap();
+        let (p_diag, reason) =
+            find_path_with_diagnostics(&floor, start_ok, g_high, &base_query).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert_eq!(p_diag.expansions, 0);
+        assert_eq!(
+            reason,
+            Some(UnreachableReason::GoalSnapFailed {
+                start_point: expected_start_pt,
+            })
+        );
+        let r = reason.unwrap();
+        assert_eq!(r.start_point(), Some(expected_start_pt));
+        assert_eq!(r.goal_point(), None);
+        assert_eq!(r.obstacle_index(), None);
+    }
+
+    // Row 4: Cylinder at start -> StartObstructed { start_point, goal_point, obstacle_index: 0 }.
+    {
+        let obs = [cyl_fp(start_ok, true)];
+        let q = PathQuery {
+            obstacles: &obs,
+            ..base_query
+        };
+        let p_plain = find_path(&floor, start_ok, goal_ok, &q).unwrap();
+        let (p_diag, reason) = find_path_with_diagnostics(&floor, start_ok, goal_ok, &q).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert_eq!(p_diag.expansions, 0);
+        assert_eq!(
+            reason,
+            Some(UnreachableReason::StartObstructed {
+                start_point: expected_start_pt,
+                goal_point: expected_goal_pt,
+                obstacle_index: 0,
+            })
+        );
+        let r = reason.unwrap();
+        assert_eq!(r.start_point(), Some(expected_start_pt));
+        assert_eq!(r.goal_point(), Some(expected_goal_pt));
+        assert_eq!(r.obstacle_index(), Some(0));
+    }
+
+    // Row 5: Cylinder at goal -> GoalObstructed { start_point, goal_point, obstacle_index: 0 }.
+    {
+        let obs = [cyl_fp(goal_ok, true)];
+        let q = PathQuery {
+            obstacles: &obs,
+            ..base_query
+        };
+        let p_plain = find_path(&floor, start_ok, goal_ok, &q).unwrap();
+        let (p_diag, reason) = find_path_with_diagnostics(&floor, start_ok, goal_ok, &q).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert_eq!(p_diag.expansions, 0);
+        assert_eq!(
+            reason,
+            Some(UnreachableReason::GoalObstructed {
+                start_point: expected_start_pt,
+                goal_point: expected_goal_pt,
+                obstacle_index: 0,
+            })
+        );
+        let r = reason.unwrap();
+        assert_eq!(r.start_point(), Some(expected_start_pt));
+        assert_eq!(r.goal_point(), Some(expected_goal_pt));
+        assert_eq!(r.obstacle_index(), Some(0));
+    }
+
+    // 2. Remaining query branches, obstacle-index stability, Partial control, and error parity.
+    // 2a. EmptyMesh (takes precedence even when area_mask == 0) & EmptyAreaMask.
+    let empty_mesh = NavMesh::empty();
+    let (p_empty, r_empty) = find_path_with_diagnostics(
+        &empty_mesh,
+        start_ok,
+        goal_ok,
+        &PathQuery {
+            area_mask: 0,
+            ..base_query
+        },
+    )
+    .unwrap();
+    assert_eq!(p_empty.status, PathStatus::Unreachable);
+    assert_eq!(r_empty, Some(UnreachableReason::EmptyMesh));
+
+    let (p_mask0, r_mask0) = find_path_with_diagnostics(
+        &floor,
+        start_ok,
+        goal_ok,
+        &PathQuery {
+            area_mask: 0,
+            ..base_query
+        },
+    )
+    .unwrap();
+    assert_eq!(p_mask0.status, PathStatus::Unreachable);
+    assert_eq!(r_mask0, Some(UnreachableReason::EmptyAreaMask));
+
+    // 2b. Multi-obstacle canonical index attribution: non-blocking index 0 (`blocks_path = false`)
+    //     and far index 1 are skipped; lowest covering blocking index `2` wins over `3`, and
+    //     StartObstructed takes precedence when both start and goal are covered.
+    {
+        let obs = [
+            cyl_fp(start_ok, false),
+            cyl_fp(Vec3::new(0.0, 0.0, 4.0), true),
+            cyl_fp(start_ok, true),
+            cyl_fp(start_ok, true),
+            cyl_fp(goal_ok, true),
+        ];
+        let q = PathQuery {
+            obstacles: &obs,
+            ..base_query
+        };
+        let (p_both, r_both) = find_path_with_diagnostics(&floor, start_ok, goal_ok, &q).unwrap();
+        assert_eq!(p_both.status, PathStatus::Unreachable);
+        assert_eq!(
+            r_both,
+            Some(UnreachableReason::StartObstructed {
+                start_point: expected_start_pt,
+                goal_point: expected_goal_pt,
+                obstacle_index: 2,
+            })
+        );
+    }
+
+    // 2c. Multi-polygon chain (4 adjacent quads along X): test GoalObstructed on a different
+    //     polygon, Partial budget control (both obstacle-free and obstacle-aware -> reason=None),
+    //     and obstacle-sealed NoRoute (`active_obstacle_count >= 1`).
+    let chain = NavMesh::from_polys(
+        vec![
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(2.0, 0.0, -2.0),
+            Vec3::new(4.0, 0.0, 2.0),
+            Vec3::new(4.0, 0.0, -2.0),
+            Vec3::new(6.0, 0.0, 2.0),
+            Vec3::new(6.0, 0.0, -2.0),
+            Vec3::new(8.0, 0.0, 2.0),
+            Vec3::new(8.0, 0.0, -2.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![3, 2, 4, 5]),
+            PolyInput::new(vec![5, 4, 6, 7]),
+            PolyInput::new(vec![7, 6, 8, 9]),
+        ],
+    )
+    .expect("build 4-poly chain");
+    let chain_start = Vec3::new(1.0, 0.0, 0.0);
+    let chain_goal = Vec3::new(7.0, 0.0, 0.0);
+
+    // Different-polygon GoalObstructed (non-blocking at index 0, blocking at goal at index 1).
+    {
+        let obs = [cyl_fp(chain_goal, false), cyl_fp(chain_goal, true)];
+        let q = PathQuery {
+            obstacles: &obs,
+            ..base_query
+        };
+        let (p_plain, (p_diag, reason)) = (
+            find_path(&chain, chain_start, chain_goal, &q).unwrap(),
+            find_path_with_diagnostics(&chain, chain_start, chain_goal, &q).unwrap(),
+        );
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        match reason {
+            Some(UnreachableReason::GoalObstructed {
+                start_point,
+                goal_point,
+                obstacle_index,
+            }) => {
+                assert_ne!(start_point.poly, goal_point.poly);
+                assert_eq!(obstacle_index, 1);
+            }
+            other => panic!("expected cross-poly GoalObstructed, got {other:?}"),
+        }
+    }
+
+    // Partial expansion-budget controls (obstacle-free AND obstacle-aware): reason MUST be None.
+    {
+        let q_part_free = PathQuery {
+            max_expansions: 2,
+            ..base_query
+        };
+        let p_plain = find_path(&chain, chain_start, chain_goal, &q_part_free).unwrap();
+        let (p_diag, reason) =
+            find_path_with_diagnostics(&chain, chain_start, chain_goal, &q_part_free).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Partial);
+        assert_eq!(p_diag.expansions, 2);
+        assert_eq!(reason, None);
+
+        let far_obs = [cyl_fp(Vec3::new(4.0, 0.0, 1.8), true)];
+        let q_part_obs = PathQuery {
+            max_expansions: 2,
+            obstacles: &far_obs,
+            ..base_query
+        };
+        let p_plain_o = find_path(&chain, chain_start, chain_goal, &q_part_obs).unwrap();
+        let (p_diag_o, reason_o) =
+            find_path_with_diagnostics(&chain, chain_start, chain_goal, &q_part_obs).unwrap();
+        assert_eq!(p_diag_o, p_plain_o);
+        assert_eq!(p_diag_o.status, PathStatus::Partial);
+        assert_eq!(p_diag_o.expansions, 2);
+        assert_eq!(reason_o, None);
+    }
+
+    // Obstacle-sealed corridor -> NoRoute with active_obstacle_count == 1 and expansions >= 1.
+    let no_route_obs_reason = {
+        let wall_obs = NavObstacle::cuboid(0.5, 1.0, 2.5);
+        let obs = [ObstacleFootprint::from_pose(
+            Vec3::new(4.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            wall_obs.kind,
+            wall_obs.half_extents,
+            true,
+        )];
+        let q = PathQuery {
+            obstacles: &obs,
+            ..base_query
+        };
+        let p_plain = find_path(&chain, chain_start, chain_goal, &q).unwrap();
+        let (p_diag, reason) =
+            find_path_with_diagnostics(&chain, chain_start, chain_goal, &q).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert!(p_diag.expansions >= 1);
+        match reason {
+            Some(
+                r @ UnreachableReason::NoRoute {
+                    start_point,
+                    goal_point,
+                    best_frontier_poly,
+                    best_frontier_pos,
+                    active_obstacle_count,
+                },
+            ) => {
+                assert_eq!(start_point.poly, 0);
+                assert_eq!(goal_point.poly, 3);
+                assert!(best_frontier_poly < 3);
+                assert!(best_frontier_pos.is_finite());
+                assert_eq!(active_obstacle_count, 1);
+                r
+            }
+            other => panic!("expected obstacle-sealed NoRoute, got {other:?}"),
+        }
+    };
+
+    // Disconnected two-island mesh -> obstacle-free NoRoute (`active_obstacle_count == 0`).
+    let islands = NavMesh::from_polys(
+        vec![
+            Vec3::new(-6.0, 0.0, -2.0),
+            Vec3::new(-6.0, 0.0, 2.0),
+            Vec3::new(-2.0, 0.0, 2.0),
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(6.0, 0.0, 2.0),
+            Vec3::new(6.0, 0.0, -2.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![4, 5, 6, 7]),
+        ],
+    )
+    .expect("build disconnected islands");
+    let no_route_free_reason = {
+        let s = Vec3::new(-4.0, 0.0, 0.0);
+        let g = Vec3::new(4.0, 0.0, 0.0);
+        let p_plain = find_path(&islands, s, g, &base_query).unwrap();
+        let (p_diag, reason) = find_path_with_diagnostics(&islands, s, g, &base_query).unwrap();
+        assert_eq!(p_diag, p_plain);
+        assert_eq!(p_diag.status, PathStatus::Unreachable);
+        assert_eq!(p_diag.expansions, 1);
+        match reason {
+            Some(
+                r @ UnreachableReason::NoRoute {
+                    start_point,
+                    goal_point,
+                    best_frontier_poly,
+                    best_frontier_pos,
+                    active_obstacle_count,
+                },
+            ) => {
+                assert_eq!(start_point.poly, 0);
+                assert_eq!(goal_point.poly, 1);
+                assert_eq!(best_frontier_poly, 0);
+                assert_eq!(best_frontier_pos, start_point.pos);
+                assert_eq!(active_obstacle_count, 0);
+                r
+            }
+            other => panic!("expected obstacle-free NoRoute, got {other:?}"),
+        }
+    };
+
+    // Validation error parity between `find_path` and `find_path_with_diagnostics`.
+    for (s, g, q) in [
+        (Vec3::new(f32::NAN, 0.0, 0.0), goal_ok, base_query.clone()),
+        (
+            start_ok,
+            goal_ok,
+            PathQuery {
+                max_vertical_snap: -0.1,
+                ..base_query
+            },
+        ),
+        (
+            start_ok,
+            goal_ok,
+            PathQuery {
+                agent_radius: -0.1,
+                ..base_query
+            },
+        ),
+        (
+            start_ok,
+            goal_ok,
+            PathQuery {
+                max_expansions: 0,
+                ..base_query
+            },
+        ),
+    ] {
+        let e1 = find_path(&floor, s, g, &q).unwrap_err();
+        let e2 = find_path_with_diagnostics(&floor, s, g, &q).unwrap_err();
+        assert_eq!(e1.code, "E-NAV");
+        assert_eq!(e1, e2);
+    }
+
+    // Distinct cross-arch Fnv1a64 hashes across all UnreachableReason variants.
+    let all_reasons = [
+        UnreachableReason::EmptyMesh,
+        UnreachableReason::EmptyAreaMask,
+        UnreachableReason::StartSnapFailed,
+        UnreachableReason::GoalSnapFailed {
+            start_point: expected_start_pt,
+        },
+        UnreachableReason::StartObstructed {
+            start_point: expected_start_pt,
+            goal_point: expected_goal_pt,
+            obstacle_index: 0,
+        },
+        UnreachableReason::GoalObstructed {
+            start_point: expected_start_pt,
+            goal_point: expected_goal_pt,
+            obstacle_index: 0,
+        },
+        no_route_free_reason,
+        no_route_obs_reason,
+    ];
+    let mut hashes = std::collections::BTreeSet::new();
+    for r in all_reasons {
+        let mut h = Fnv1a64::new();
+        r.hash_into(&mut h);
+        assert!(hashes.insert(h.finish()), "duplicate reason hash for {r:?}");
+    }
+
+    // 3. Steering-time `NavUnreachableTrace` end-to-end: hash/snapshot/layout_id invisibility,
+    //    all failure reasons + obstacle Entity mapping + canonical Entity ordering under non-zero
+    //    repath_cursor + periodic repath `emitted_event` flag + pause + restore + ring eviction.
+    let build_steering_world = |mesh: NavMesh| {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world.opaque_mut::<NavMesh>().replace(mesh);
+        {
+            let mut cfg = sim.world.resource_mut::<NavConfig>();
+            cfg.max_vertical_snap = 2.0;
+            cfg.max_repaths_per_tick = 16;
+            cfg.max_astar_expansions = 64;
+        }
+        // Spawn a non-blocking obstacle first so ECS Entity -> obstacle_index mapping is
+        // non-trivial (blocking obstacles sit at indices 1, 2, 3 in sorted `obstacles`).
+        let obs_non_blocking = sim.world.spawn();
+        sim.world.insert(
+            obs_non_blocking,
+            Transform::from_translation(Vec3::new(-4.0, 0.0, -1.0)),
+        );
+        let mut nb = NavObstacle::cylinder(0.5, 1.0);
+        nb.blocks_path = false;
+        sim.world.insert(obs_non_blocking, nb);
+
+        let obs_start_a = sim.world.spawn();
+        sim.world.insert(
+            obs_start_a,
+            Transform::from_translation(Vec3::new(-4.0, 0.0, -1.0)),
+        );
+        sim.world
+            .insert(obs_start_a, NavObstacle::cylinder(0.5, 1.0));
+
+        let obs_start_b = sim.world.spawn();
+        sim.world.insert(
+            obs_start_b,
+            Transform::from_translation(Vec3::new(-4.0, 0.0, -1.0)),
+        );
+        sim.world
+            .insert(obs_start_b, NavObstacle::cylinder(0.5, 1.0));
+
+        let obs_goal = sim.world.spawn();
+        sim.world.insert(
+            obs_goal,
+            Transform::from_translation(Vec3::new(-2.5, 0.0, 1.0)),
+        );
+        sim.world.insert(obs_goal, NavObstacle::cylinder(0.5, 1.0));
+
+        let spawn_agent = |sim: &mut Sim, pos: Vec3, target: Vec3, mask: u32| {
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(pos));
+            let mut ag = NavAgent::new(0.3, 3.0).with_target(target).with_mask(mask);
+            ag.repath_interval = 0.05; // triggers steady-state periodic repath within 2 ticks at 30 Hz
+            sim.world.insert(e, ag);
+            e
+        };
+
+        let ag_start_snap = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.0, 3.0, 0.0),
+            Vec3::new(-3.0, 0.0, 0.0),
+            0xffff_ffff,
+        );
+        let ag_goal_snap = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.5, 0.0, 0.0),
+            Vec3::new(-3.0, 3.0, 0.0),
+            0xffff_ffff,
+        );
+        let ag_start_obs = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.0, 0.0, -1.0),
+            Vec3::new(-3.0, 0.0, -1.0),
+            0xffff_ffff,
+        );
+        let ag_goal_obs = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.5, 0.0, 1.0),
+            Vec3::new(-2.5, 0.0, 1.0),
+            0xffff_ffff,
+        );
+        let ag_no_route = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.5, 0.0, 0.5),
+            Vec3::new(4.0, 0.0, 0.0),
+            0xffff_ffff,
+        );
+        let ag_mask0 = spawn_agent(
+            &mut sim,
+            Vec3::new(-4.5, 0.0, -0.5),
+            Vec3::new(-3.0, 0.0, -0.5),
+            0,
+        );
+        let ag_clear = spawn_agent(
+            &mut sim,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            0xffff_ffff,
+        );
+
+        // Start with non-zero repath_cursor to prove trace commits in canonical Entity order
+        // even under round-robin repathing wrap-around.
+        sim.world.resource_mut::<NavTelemetry>().repath_cursor = 4;
+
+        (
+            sim,
+            [
+                ag_start_snap,
+                ag_goal_snap,
+                ag_start_obs,
+                ag_goal_obs,
+                ag_no_route,
+                ag_mask0,
+                ag_clear,
+            ],
+            [obs_non_blocking, obs_start_a, obs_start_b, obs_goal],
+        )
+    };
+
+    let (mut sim_untraced, _, _) = build_steering_world(islands.clone());
+    let (mut sim_traced, agents, obs_ents) = build_steering_world(islands.clone());
+    assert!(nav_unreachable_trace(&sim_traced).is_none());
+    assert!(attach_nav_unreachable_trace(&mut sim_traced).is_none());
+    assert_eq!(
+        nav_unreachable_trace(&sim_traced).unwrap().max_samples(),
+        MAX_NAV_UNREACHABLE_TRACE_SAMPLES
+    );
+
+    // Schema hash, layout_id, state hash, and snapshot bytes MUST be bit-identical.
+    assert_eq!(sim_traced.schema_hash(), sim_untraced.schema_hash());
+    assert_eq!(sim_traced.layout_id(), sim_untraced.layout_id());
+    assert_eq!(sim_traced.hash(), sim_untraced.hash());
+    assert_eq!(sim_traced.snapshot(), sim_untraced.snapshot());
+
+    // Step 1: initial Unreachable transitions for the 6 failing agents; clear agent excluded.
+    sim_untraced.step().unwrap();
+    sim_traced.step().unwrap();
+    assert_eq!(sim_traced.hash(), sim_untraced.hash());
+    assert_eq!(sim_traced.snapshot(), sim_untraced.snapshot());
+
+    let unreachable_ev_agents: Vec<_> = sim_traced
+        .world
+        .events::<NavEvent>()
+        .iter_window()
+        .filter(|e| e.kind == NavEventKind::Unreachable)
+        .map(|e| e.agent)
+        .collect();
+    assert_eq!(unreachable_ev_agents, agents[0..6].to_vec());
+
+    {
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert_eq!(trace.last_tick(), Some(0));
+        let last: Vec<_> = trace.last_tick_samples().copied().collect();
+        assert_eq!(last.len(), 6);
+        // Canonical Entity order despite repath_cursor == 4.
+        assert_eq!(
+            last.iter().map(|s| s.agent).collect::<Vec<_>>(),
+            agents[0..6].to_vec()
+        );
+        assert!(last.iter().all(|s| s.tick == 0 && s.emitted_event));
+        assert!(trace.last_for_agent(agents[6]).is_none());
+
+        assert_eq!(last[0].reason, UnreachableReason::StartSnapFailed);
+        assert_eq!(last[0].obstacle_entity, None);
+
+        assert!(matches!(
+            last[1].reason,
+            UnreachableReason::GoalSnapFailed { .. }
+        ));
+        assert_eq!(last[1].obstacle_entity, None);
+
+        assert!(matches!(
+            last[2].reason,
+            UnreachableReason::StartObstructed {
+                obstacle_index: 1,
+                ..
+            }
+        ));
+        // `obs_ents[0]` has `blocks_path == false`; `obs_ents[1]` is the first blocking entity.
+        assert_eq!(last[2].obstacle_entity, Some(obs_ents[1]));
+
+        assert!(matches!(
+            last[3].reason,
+            UnreachableReason::GoalObstructed {
+                obstacle_index: 3,
+                ..
+            }
+        ));
+        assert_eq!(last[3].obstacle_entity, Some(obs_ents[3]));
+
+        assert!(matches!(
+            last[4].reason,
+            UnreachableReason::NoRoute {
+                best_frontier_poly: 0,
+                active_obstacle_count: 3,
+                ..
+            }
+        ));
+        assert_eq!(last[4].obstacle_entity, None);
+        assert!(last[4].expansions >= 1);
+
+        assert_eq!(last[5].reason, UnreachableReason::EmptyAreaMask);
+        assert_eq!(last[5].obstacle_entity, None);
+
+        // Verify `NavUnreachableSample::hash_into` is deterministic and distinguishes samples.
+        let mut sh = std::collections::BTreeSet::new();
+        for s in &last {
+            let mut h = Fnv1a64::new();
+            s.hash_into(&mut h);
+            assert!(sh.insert(h.finish()));
+        }
+    }
+
+    // Step 2 & 3: on tick 0 `push_out_obstacles_on_surface` rescues `ag_start_obs` (`agents[2]`)
+    // out of the cylinder onto walkable surface, so on tick 2 (`repath_interval = 0.05s` at 30Hz)
+    // it recovers (`Moving`/`Arrived`) while the 5 still-unreachable agents re-evaluate with
+    // `emitted_event == false` (no duplicate `NavEventKind::Unreachable`).
+    sim_untraced.steps(2).unwrap();
+    sim_traced.steps(2).unwrap();
+    assert_eq!(sim_traced.hash(), sim_untraced.hash());
+    assert_ne!(
+        sim_traced
+            .world
+            .column::<NavAgent>()
+            .get(agents[2])
+            .unwrap()
+            .status,
+        NavAgentStatus::Unreachable
+    );
+    {
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert_eq!(trace.last_tick(), Some(2));
+        let last: Vec<_> = trace.last_tick_samples().copied().collect();
+        assert_eq!(last.len(), 5);
+        assert_eq!(
+            last.iter().map(|s| s.agent).collect::<Vec<_>>(),
+            vec![agents[0], agents[1], agents[3], agents[4], agents[5]]
+        );
+        assert!(last.iter().all(|s| !s.emitted_event));
+        assert_eq!(trace.samples().len(), 11);
+        assert_eq!(trace.last_for_agent(agents[2]).unwrap().tick, 0);
+        assert_eq!(trace.last_for_agent(agents[3]).unwrap().tick, 2);
+    }
+
+    // Paused tick (`dt == 0.0`): commits empty tick without erasing prior samples.
+    sim_untraced.world.resource_mut::<Time>().paused = true;
+    sim_traced.world.resource_mut::<Time>().paused = true;
+    sim_untraced.step().unwrap();
+    sim_traced.step().unwrap();
+    assert_eq!(sim_traced.hash(), sim_untraced.hash());
+    {
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert_eq!(trace.last_tick(), Some(3));
+        assert_eq!(trace.last_tick_samples().count(), 0);
+        assert_eq!(trace.samples().len(), 11);
+    }
+    sim_untraced.world.resource_mut::<Time>().paused = false;
+    sim_traced.world.resource_mut::<Time>().paused = false;
+
+    // Failed step atomicity: injecting an invalid NaN agent fails with E-NAV and leaves
+    // previously committed trace samples/last_tick/dropped untouched.
+    let snap_before_err = sim_traced.snapshot();
+    {
+        let bad = sim_traced.world.spawn();
+        sim_traced.world.insert(
+            bad,
+            Transform::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+        );
+        sim_traced
+            .world
+            .insert(bad, NavAgent::new(0.3, 3.0).with_target(Vec3::ZERO));
+        let err = sim_traced.step().unwrap_err();
+        assert_eq!(err.code, "E-NAV");
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert_eq!(trace.last_tick(), Some(3));
+        assert_eq!(trace.samples().len(), 11);
+        assert_eq!(trace.dropped(), 0);
+    }
+
+    // `Sim::restore()` automatically clears the attached observer while preserving hash parity.
+    sim_traced.restore(&snap_before_err).unwrap();
+    assert_eq!(sim_traced.hash(), sim_untraced.hash());
+    {
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert!(trace.samples().is_empty());
+        assert_eq!(trace.last_tick(), None);
+        assert_eq!(trace.last_tick_samples().count(), 0);
+        assert_eq!(trace.dropped(), 0);
+    }
+
+    // Bounded capacity eviction (`max_samples = 2`) & `max_samples = 0` zero-retention counter,
+    // plus `drain()`, `clear()`, and `detach_nav_unreachable_trace()`.
+    let prev = attach_nav_unreachable_trace_with_limit(&mut sim_traced, 2);
+    assert!(prev.is_some());
+    // Invalidate mesh version so all 5 still-unreachable agents replan immediately on next tick.
+    sim_traced
+        .world
+        .opaque_mut::<NavMesh>()
+        .replace(islands.clone());
+    sim_traced.step().unwrap();
+    {
+        let mut trace = nav_unreachable_trace_mut(&mut sim_traced).unwrap();
+        assert_eq!(trace.samples().len(), 2);
+        assert_eq!(trace.last_tick_samples().count(), 2);
+        assert_eq!(trace.dropped(), 3);
+        // Retained tail must be the last 2 canonical entities (agents[4], agents[5]).
+        assert_eq!(
+            trace.samples().iter().map(|s| s.agent).collect::<Vec<_>>(),
+            vec![agents[4], agents[5]]
+        );
+        let drained = trace.drain();
+        assert_eq!(drained.len(), 2);
+        assert!(trace.samples().is_empty());
+        assert_eq!(trace.last_tick_samples().count(), 0);
+        trace.clear();
+        assert_eq!(trace.dropped(), 0);
+        assert_eq!(trace.last_tick(), None);
+    }
+
+    // `max_samples == 0` counts dropped samples without storing any.
+    attach_nav_unreachable_trace_with_limit(&mut sim_traced, 0);
+    sim_traced
+        .world
+        .opaque_mut::<NavMesh>()
+        .replace(islands.clone());
+    sim_traced.step().unwrap();
+    {
+        let trace = nav_unreachable_trace(&sim_traced).unwrap();
+        assert!(trace.samples().is_empty());
+        assert_eq!(trace.last_tick_samples().count(), 0);
+        assert_eq!(trace.dropped(), 5);
+    }
+    let detached = detach_nav_unreachable_trace(&mut sim_traced);
+    assert!(detached.is_some());
+    assert!(nav_unreachable_trace(&sim_traced).is_none());
+
+    // Partial steering control (`max_astar_expansions = 16` on a 20-poly chain): status becomes
+    // Blocked (`PathStatus::Partial`), NEVER emitting an unreachable trace sample.
+    {
+        let mut long_verts = Vec::new();
+        let mut long_polys = Vec::new();
+        for i in 0..=20u32 {
+            let x = i as f32 * 2.0;
+            long_verts.push(Vec3::new(x, 0.0, -2.0));
+            long_verts.push(Vec3::new(x, 0.0, 2.0));
+        }
+        for i in 0..20u32 {
+            let v0 = i * 2;
+            let v1 = i * 2 + 1;
+            let v2 = (i + 1) * 2 + 1;
+            let v3 = (i + 1) * 2;
+            long_polys.push(PolyInput::new(vec![v0, v1, v2, v3]));
+        }
+        let long_chain = NavMesh::from_polys(long_verts, &long_polys).expect("build 20-poly chain");
+        let app = nav_app(30);
+        let mut sim_p = default_sim(&app);
+        sim_p.world.opaque_mut::<NavMesh>().replace(long_chain);
+        sim_p.world.resource_mut::<NavConfig>().max_astar_expansions = 16;
+        attach_nav_unreachable_trace(&mut sim_p);
+        let e = sim_p.world.spawn();
+        sim_p
+            .world
+            .insert(e, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        sim_p.world.insert(
+            e,
+            NavAgent::new(0.3, 3.0).with_target(Vec3::new(39.0, 0.0, 0.0)),
+        );
+        sim_p.step().unwrap();
+        assert_eq!(
+            sim_p.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Blocked
+        );
+        let trace = nav_unreachable_trace(&sim_p).unwrap();
+        assert_eq!(trace.last_tick(), Some(0));
+        assert!(trace.samples().is_empty());
+    }
+
+    // Empty-mesh steering control records `UnreachableReason::EmptyMesh`.
+    {
+        let app = nav_app(30);
+        let mut sim_e = default_sim(&app);
+        attach_nav_unreachable_trace(&mut sim_e);
+        let e = sim_e.world.spawn();
+        sim_e.world.insert(e, Transform::from_translation(start_ok));
+        sim_e
+            .world
+            .insert(e, NavAgent::new(0.3, 3.0).with_target(goal_ok));
+        sim_e.step().unwrap();
+        let trace = nav_unreachable_trace(&sim_e).unwrap();
+        assert_eq!(trace.samples().len(), 1);
+        assert_eq!(trace.samples()[0].reason, UnreachableReason::EmptyMesh);
+        assert_eq!(trace.samples()[0].obstacle_entity, None);
+    }
+
+    // Default `NavUnreachableTrace::default()` smoke check.
+    let def_trace = NavUnreachableTrace::default();
+    assert_eq!(def_trace.max_samples(), MAX_NAV_UNREACHABLE_TRACE_SAMPLES);
+    assert!(def_trace.samples().is_empty());
+}
