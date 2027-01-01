@@ -8,6 +8,7 @@ use scrim_core::{Entity, Error};
 use scrim_math::dmath;
 use scrim_math::rng::Rng;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 
 use crate::audio_err;
 use crate::bank::{AudioBank, ClipId, ClipSource};
@@ -187,11 +188,27 @@ pub struct DrainStats {
 /// Transient, non-serialized, hash-invisible ring buffer storing the most recent
 /// mixed blocks so external [`AudioCursor`] observers can read audio via `&Sim`
 /// without mutating simulation state or using `thread_local!`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TapRing {
     blocks: [[f32; BLOCK_STEREO_SAMPLES]; TAP_RING_BLOCKS],
     block_indices: [u64; TAP_RING_BLOCKS],
     total_written: u64,
+    /// Per-timeline identity token (zero globals, hash-invisible, never serialized).
+    /// Rotated on [`TapRing::clear`] and freshly allocated on [`TapRing::new`] /
+    /// [`Clone::clone`] so [`AudioCursor`] detects restored, cleared, or distinct rings
+    /// even when `total_written >= next_tap_seq`.
+    epoch: Arc<()>,
+}
+
+impl Clone for TapRing {
+    fn clone(&self) -> Self {
+        Self {
+            blocks: self.blocks,
+            block_indices: self.block_indices,
+            total_written: self.total_written,
+            epoch: Arc::new(()),
+        }
+    }
 }
 
 impl Default for TapRing {
@@ -206,11 +223,17 @@ impl TapRing {
             blocks: [[0.0; BLOCK_STEREO_SAMPLES]; TAP_RING_BLOCKS],
             block_indices: [0; TAP_RING_BLOCKS],
             total_written: 0,
+            epoch: Arc::new(()),
         }
     }
 
+    /// Resets the ring's write sequence to `0` and starts a new timeline epoch so
+    /// previously attached [`AudioCursor`] instances rebind from sequence `0` on
+    /// their next drain. Allocates one new `Arc<()>` epoch token (unlike
+    /// [`TapRing::push`], which is strictly zero-allocation).
     pub fn clear(&mut self) {
         self.total_written = 0;
+        self.epoch = Arc::new(());
     }
 
     #[inline]
@@ -320,11 +343,14 @@ impl MixScratch {
 
 /// Caller-owned, hash-invisible audio observation cursor.
 ///
-/// Holds its own [`MixScratch`] (for direct `mix_next_block` driving) and a
-/// monotonic sequence cursor for read-only draining of `Sim`'s transient [`TapRing`].
+/// Holds its own [`MixScratch`] (for direct [`Self::mix_block`] driving), a weak
+/// attachment to the last observed [`TapRing`] timeline epoch, and a per-epoch
+/// monotonic sequence cursor (resetting to `0` on [`Self::reset`] or epoch
+/// change) for read-only draining of `Sim`'s transient [`TapRing`].
 #[derive(Clone, Debug)]
 pub struct AudioCursor {
     scratch: MixScratch,
+    ring_epoch: Weak<()>,
     next_tap_seq: u64,
     blocks_observed: u64,
 }
@@ -339,22 +365,29 @@ impl AudioCursor {
     pub fn new() -> Self {
         Self {
             scratch: MixScratch::new(),
+            ring_epoch: Weak::new(),
             next_tap_seq: 0,
             blocks_observed: 0,
         }
     }
 
-    /// Resets the cursor's sequence position to `0`.
+    /// Detaches from any previously observed [`TapRing`] and resets the cursor's
+    /// sequence position and observed-block counter to `0`.
     pub fn reset(&mut self) {
+        self.ring_epoch = Weak::new();
         self.next_tap_seq = 0;
         self.blocks_observed = 0;
     }
 
-    /// Synchronizes the cursor to start observing from the ring's current write head.
+    /// Synchronizes the cursor to start observing from `ring`'s current epoch and write head.
     pub fn sync_to_ring(&mut self, ring: &TapRing) {
+        self.ring_epoch = Arc::downgrade(&ring.epoch);
         self.next_tap_seq = ring.total_written();
     }
 
+    /// Total blocks observed by this cursor across [`Self::drain_ring`], [`Self::drain_sim`],
+    /// and [`Self::mix_block`]. Continues accumulating across timeline epoch rebinds until
+    /// [`Self::reset`] is called.
     #[inline]
     pub fn blocks_observed(&self) -> u64 {
         self.blocks_observed
@@ -366,13 +399,23 @@ impl AudioCursor {
     }
 
     /// Drains all newly mixed blocks from an immutable [`TapRing`] into `sink`.
-    /// Never mutates simulation state.
+    ///
+    /// Never mutates simulation state and allocates zero heap memory during
+    /// steady-state draining or timeline rebinding. When `ring` belongs to a new
+    /// or cleared timeline (for example after `Sim::restore` or [`TapRing::clear`]),
+    /// the cursor automatically rebinds to `ring`'s epoch and starts draining from
+    /// sequence `0` so newly mixed blocks are never silently skipped and any
+    /// pre-drain wrap past [`TAP_RING_BLOCKS`] is reported in [`DrainStats::blocks_missed`].
     pub fn drain_ring(&mut self, ring: &TapRing, sink: &mut impl AudioSink) -> DrainStats {
-        let total = ring.total_written();
-        if total < self.next_tap_seq {
-            // Ring was reset (e.g., after Sim::restore); align to its current origin.
-            self.next_tap_seq = ring.oldest_available();
+        let same_ring = self
+            .ring_epoch
+            .upgrade()
+            .is_some_and(|attached| Arc::ptr_eq(&attached, &ring.epoch));
+        if !same_ring {
+            self.ring_epoch = Arc::downgrade(&ring.epoch);
+            self.next_tap_seq = 0;
         }
+        let total = ring.total_written();
         let oldest = ring.oldest_available();
         let mut missed = 0u64;
         if self.next_tap_seq < oldest {
@@ -395,7 +438,10 @@ impl AudioCursor {
     }
 
     /// Drains all newly mixed blocks from a [`scrim_core::Sim`] via shared `&Sim`.
-    /// Statically guaranteed hash-invisible because `&Sim` is immutable.
+    ///
+    /// Statically guaranteed hash-invisible because `&Sim` is immutable. Reusing
+    /// the same cursor across `Sim::restore` automatically rebinds to the restored
+    /// store's transient [`TapRing`] from sequence `0` (see [`Self::drain_ring`]).
     pub fn drain_sim(
         &mut self,
         sim: &scrim_core::Sim,
