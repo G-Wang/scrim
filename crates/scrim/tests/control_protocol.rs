@@ -2068,3 +2068,179 @@ fn tcp_server_blocks_http_post_smuggling_and_protects_non_snapshot_files() {
     assert!(!snap_dir.0.join(".git").exists());
     assert!(!snap_dir.0.join("newdir").exists());
 }
+
+#[test]
+fn issue_342_control_replies_emit_single_write_frames_and_persistent_loopback() {
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+        max_chunk: Option<usize>,
+        inject_eintr_once: bool,
+    }
+
+    impl RecordingWriter {
+        fn whole() -> Self {
+            Self {
+                writes: Vec::new(),
+                flushes: 0,
+                max_chunk: None,
+                inject_eintr_once: false,
+            }
+        }
+
+        fn chunked(max_chunk: usize) -> Self {
+            Self {
+                writes: Vec::new(),
+                flushes: 0,
+                max_chunk: Some(max_chunk),
+                inject_eintr_once: true,
+            }
+        }
+
+        fn joined(&self) -> Vec<u8> {
+            self.writes.iter().flatten().copied().collect()
+        }
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.inject_eintr_once {
+                self.inject_eintr_once = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = match self.max_chunk {
+                Some(cap) => buf.len().min(cap),
+                None => buf.len(),
+            };
+            self.writes.push(buf[..n].to_vec());
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    // 1. Whole-buffer writer through `serve_mcp_io`: every NDJSON reply (including its trailing
+    //    `\n`) must arrive in a single `write()` call followed by `flush()`.
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"scrim_status\",\"arguments\":{}}}\n",
+        "not-valid-json\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"scrim_quit\",\"arguments\":{}}}\n"
+    );
+    {
+        let mut st = make_control_state(1);
+        let mut reader = BufReader::new(Cursor::new(requests.as_bytes()));
+        let mut writer = RecordingWriter::whole();
+        serve_mcp_io(&mut st, &mut reader, &mut writer).unwrap();
+
+        assert_eq!(
+            writer.writes.len(),
+            4,
+            "each of the 4 NDJSON replies must arrive in exactly 1 write() call, got {} writes",
+            writer.writes.len()
+        );
+        assert_eq!(writer.flushes, 4, "each reply must flush once");
+        for (idx, frame) in writer.writes.iter().enumerate() {
+            assert!(
+                frame.ends_with(b"\n"),
+                "reply {idx} must include its trailing newline in the same write()"
+            );
+            let body = &frame[..frame.len() - 1];
+            assert!(
+                !body.contains(&b'\n'),
+                "reply {idx} must be a single NDJSON line"
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            if idx == 0 {
+                assert_eq!(parsed["id"], 1);
+            } else if idx == 1 {
+                assert_eq!(parsed["id"], 2);
+            } else if idx == 2 {
+                assert_eq!(parsed["error"]["code"], -32700);
+            } else {
+                assert_eq!(parsed["id"], 3);
+            }
+        }
+    }
+
+    // 2. Short-write + EINTR writer through `serve_mcp_io`: partial writes must still deliver
+    //    identical reassembled NDJSON lines and flush once per reply.
+    {
+        let mut st_whole = make_control_state(1);
+        let mut w_whole = RecordingWriter::whole();
+        serve_mcp_io(
+            &mut st_whole,
+            &mut BufReader::new(Cursor::new(requests.as_bytes())),
+            &mut w_whole,
+        )
+        .unwrap();
+
+        let mut st_chunked = make_control_state(1);
+        let mut w_chunked = RecordingWriter::chunked(7);
+        serve_mcp_io(
+            &mut st_chunked,
+            &mut BufReader::new(Cursor::new(requests.as_bytes())),
+            &mut w_chunked,
+        )
+        .unwrap();
+
+        assert!(
+            w_chunked.writes.len() > 4,
+            "chunked writer must exercise multi-call short writes"
+        );
+        assert_eq!(w_chunked.flushes, 4);
+        assert_eq!(w_chunked.joined(), w_whole.joined());
+    }
+
+    // 3. Persistent loopback TCP connection running 34 back-to-back requests on one socket
+    //    (matching the #342 repro protocol flow): verifies intact framing, ids, and clean quit.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut ready = Vec::<u8>::new();
+    let server = thread::spawn(move || {
+        let mut st = make_control_state(1);
+        serve_tcp_on_listener(&mut st, listener, &mut ready).unwrap();
+        ready
+    });
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    for i in 0..34u64 {
+        let method = if i == 33 { "quit" } else { "status" };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": i,
+            "method": method,
+            "params": {},
+        });
+        let mut raw = serde_json::to_string(&req).unwrap();
+        raw.push('\n');
+        stream.write_all(raw.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF on request {i}");
+        assert!(line.ends_with('\n'));
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], i);
+        assert_eq!(reply["result"]["tick"], 0);
+    }
+
+    let ready_bytes = server.join().unwrap();
+    assert!(ready_bytes.ends_with(b"\n"));
+    let ready_json: serde_json::Value = serde_json::from_slice(&ready_bytes).unwrap();
+    assert_eq!(ready_json["addr"], addr.to_string());
+}
