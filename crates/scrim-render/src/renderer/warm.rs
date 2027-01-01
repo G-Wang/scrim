@@ -830,7 +830,8 @@ impl Renderer {
 
         // Phase 2: Infallible built-in pass setup using the exact same ensure_* helpers
         // as `draw_views`, with zero GPU draw submissions, zero uniform/mesh/texture
-        // uploads, and zero mutation of `last_stats` / `last_shadow_diagnostics` / `timing`.
+        // uploads, and zero mutation of `last_stats` / `last_shadow_diagnostics` /
+        // `last_surface_shader_misses` / `timing`.
         let mut rec = PassSetupRecorder::new(true);
         let mut need_builtin_bg_rebuild = self.ensure_sun_shadow_pass(
             sun_plan.desired_shadow_dims,

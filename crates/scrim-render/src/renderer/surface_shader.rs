@@ -11,6 +11,7 @@ use super::surface_shader_splice::{remap_spliced_line, splice_surface_shader_wgs
 use crate::ir::{Frame, Instance, render_err};
 use crate::surface_shader::{SurfaceDiagnosticSpan, SurfaceDiagnosticSpanRole, SurfaceShaderData};
 use scrim_core::Error;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of compiled `SurfaceShader` [`wgpu::RenderPipeline`] entries retained in the
@@ -21,29 +22,138 @@ pub const MAX_SURFACE_SHADER_CACHE_PIPELINES: usize = 64;
 /// renderer's persistent deterministic LRU cache.
 pub const MAX_SURFACE_SHADER_CACHE_MODULES: usize = 32;
 
-/// Target color attachment format class for a cached `SurfaceShader` pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SurfaceTargetFormat {
-    /// Renderer's primary SDR target format (`self.target_format`).
+/// Maximum number of [`SurfaceShaderPipelineMiss`] attribution entries retained in
+/// [`SurfaceShaderMissReport::pipelines`] for a single render submission.
+pub const MAX_SURFACE_SHADER_MISS_DIAGNOSTICS: usize = MAX_SURFACE_SHADER_CACHE_PIPELINES;
+
+/// Target color attachment format class for a compiled `SurfaceShader` pipeline variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceShaderTarget {
+    /// Renderer's primary SDR target format (`Renderer::target_format()`).
     Sdr,
-    /// Linear `Rgba16Float` target (HDR scene pass or planar reflection Pass 0r).
+    /// Linear `Rgba16Float` target (HDR scene pass or Pass 0r planar reflection).
     Hdr,
 }
 
-/// Color/alpha blend and depth-write class for a cached `SurfaceShader` pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SurfaceBlendMode {
+/// Color/alpha blend and depth-write class for a compiled `SurfaceShader` pipeline variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceShaderBlend {
+    /// Opaque or `alpha_cutoff` depth-writing pipeline.
     Opaque,
+    /// Alpha-blended translucent pipeline (depth-test, no depth-write).
     Translucent,
+    /// SDR `transparent_background` translucent pipeline with separate alpha blending.
     TransparentTranslucent,
+}
+
+/// Attribution record for a single `SurfaceShader` render pipeline variant compiled on
+/// cache miss during a render submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SurfaceShaderPipelineMiss {
+    /// Smallest [`Frame::surface_shaders`] key on an instance that requested this
+    /// pipeline variant during the submission.
+    pub shader_key: u64,
+    /// Canonical 128-bit content hash ([`SurfaceShaderData::content_hash`]) keying the
+    /// renderer's shader module and pipeline caches.
+    pub shader_hash: [u64; 2],
+    /// Target color attachment format class (`Sdr` vs `Hdr`).
+    pub target: SurfaceShaderTarget,
+    /// Color/alpha blend and depth-write class.
+    pub blend: SurfaceShaderBlend,
+    /// Whether this variant uses the skinned vertex layout (`Instance::skin_palette.is_some()`).
+    pub skinned: bool,
+    /// Whether this variant targets the clockwise-wound Pass 0r planar reflection pass.
+    pub reflection_cw: bool,
+    /// Effective render-target sample count (`1` or `4` for 4× MSAA).
+    pub sample_count: u32,
+    /// Whether this shader's WGSL module was also compiled on a cache miss in the same
+    /// submission (`true` for every missed pipeline sharing a newly compiled `shader_hash`;
+    /// see [`SurfaceShaderMissReport::module_misses`] for the distinct module compile count).
+    pub module_compiled: bool,
+}
+
+/// Bounded attribution report of `SurfaceShader` module and pipeline cache misses for the
+/// most recent completed [`super::Renderer::render`], [`super::Renderer::render_prepared`],
+/// [`super::Renderer::render_to_view`], [`super::Renderer::render_to_view_prepared`],
+/// [`super::Renderer::render_to_view_paced`], [`super::Renderer::render_to_view_prepared_paced`],
+/// or [`crate::MultiviewCapture::capture_frame`] submission.
+///
+/// Exposed via [`super::Renderer::last_surface_shader_misses`] as a caller-polled observer
+/// strictly isolated from [`Frame::ir_hash`], [`super::FrameRenderStats`], and rendered pixels.
+/// Warm frames record an empty `pipelines` list with zero heap allocation; rejected frames
+/// preserve the previous successful report identically to [`super::Renderer::last_render_stats`]
+/// (if a failure occurs after pipeline commit during queue submission or readback, the previous
+/// report stays intact and already-committed pipelines will not miss again on retry).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SurfaceShaderMissReport {
+    /// Total distinct `SurfaceShader` WGSL modules compiled on cache miss in this submission
+    /// (matches [`super::FrameRenderStats::surface_shader_module_misses`]).
+    pub module_misses: usize,
+    /// Total `SurfaceShader` render pipeline variants compiled on cache miss in this submission
+    /// (matches [`super::FrameRenderStats::surface_shader_pipeline_misses`]).
+    pub pipeline_misses: usize,
+    /// Deterministic sorted attribution entries for newly compiled pipeline variants, capped at
+    /// [`MAX_SURFACE_SHADER_MISS_DIAGNOSTICS`] (`64`). Ordered by
+    /// `(shader_key, shader_hash, target, blend, skinned, reflection_cw, sample_count, module_compiled)`.
+    pub pipelines: Vec<SurfaceShaderPipelineMiss>,
+    /// Number of additional missed pipeline variants beyond [`MAX_SURFACE_SHADER_MISS_DIAGNOSTICS`]
+    /// omitted from [`Self::pipelines`] (`pipelines.len() + overflow_pipelines == pipeline_misses`).
+    pub overflow_pipelines: usize,
+}
+
+impl SurfaceShaderMissReport {
+    /// Returns `true` when zero shader modules and zero pipeline variants missed the cache.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.module_misses == 0
+            && self.pipeline_misses == 0
+            && self.pipelines.is_empty()
+            && self.overflow_pipelines == 0
+    }
+
+    /// Returns `true` when more than [`MAX_SURFACE_SHADER_MISS_DIAGNOSTICS`] pipeline
+    /// variants missed in a single submission and trailing entries were omitted.
+    #[inline]
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.overflow_pipelines > 0
+    }
+
+    pub(super) fn from_misses(
+        module_misses: usize,
+        mut misses: Vec<SurfaceShaderPipelineMiss>,
+        max_entries: usize,
+    ) -> Self {
+        let pipeline_misses = misses.len();
+        if pipeline_misses == 0 && module_misses == 0 {
+            return Self::default();
+        }
+        misses.sort_unstable();
+        let overflow_pipelines = pipeline_misses.saturating_sub(max_entries);
+        misses.truncate(max_entries);
+        if overflow_pipelines > 0 {
+            misses.shrink_to_fit();
+        }
+        Self {
+            module_misses,
+            pipeline_misses,
+            pipelines: misses,
+            overflow_pipelines,
+        }
+    }
 }
 
 /// Deterministic cache key uniquely identifying one compiled `SurfaceShader` pipeline variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SurfacePipelineKey {
     pub(super) shader_hash: [u64; 2],
-    pub(super) target: SurfaceTargetFormat,
-    pub(super) blend: SurfaceBlendMode,
+    pub(super) target: SurfaceShaderTarget,
+    pub(super) blend: SurfaceShaderBlend,
     pub(super) skinned: bool,
     pub(super) reflection_cw: bool,
     pub(super) sample_count: u32,
@@ -63,24 +173,28 @@ struct CachedPipeline {
 /// preparation succeeds.
 pub(super) struct SurfaceShaderStage {
     needed_shaders: BTreeSet<[u64; 2]>,
-    needed_keys: BTreeSet<SurfacePipelineKey>,
+    needed_keys: BTreeMap<SurfacePipelineKey, u64>,
     new_modules: BTreeMap<[u64; 2], wgpu::ShaderModule>,
     new_pipelines: BTreeMap<SurfacePipelineKey, wgpu::RenderPipeline>,
     staged_skin_pl: Option<wgpu::PipelineLayout>,
     compiled_modules: usize,
     compiled_pipelines: usize,
+    #[cfg(test)]
+    compiled_module_keys: Vec<([u64; 2], u64)>,
 }
 
 impl SurfaceShaderStage {
     pub(super) fn empty() -> Self {
         Self {
             needed_shaders: BTreeSet::new(),
-            needed_keys: BTreeSet::new(),
+            needed_keys: BTreeMap::new(),
             new_modules: BTreeMap::new(),
             new_pipelines: BTreeMap::new(),
             staged_skin_pl: None,
             compiled_modules: 0,
             compiled_pipelines: 0,
+            #[cfg(test)]
+            compiled_module_keys: Vec::new(),
         }
     }
 
@@ -103,6 +217,31 @@ impl SurfaceShaderStage {
     pub(super) fn compiled_pipelines(&self) -> usize {
         self.compiled_pipelines
     }
+
+    pub(super) fn miss_report(&self, max_entries: usize) -> SurfaceShaderMissReport {
+        if self.compiled_pipelines == 0 && self.compiled_modules == 0 {
+            return SurfaceShaderMissReport::default();
+        }
+        let mut misses = Vec::with_capacity(self.new_pipelines.len());
+        for &key in self.new_pipelines.keys() {
+            debug_assert!(
+                self.needed_keys.contains_key(&key),
+                "every newly compiled pipeline key must exist in needed_keys"
+            );
+            let shader_key = self.needed_keys.get(&key).copied().unwrap_or(0);
+            misses.push(SurfaceShaderPipelineMiss {
+                shader_key,
+                shader_hash: key.shader_hash,
+                target: key.target,
+                blend: key.blend,
+                skinned: key.skinned,
+                reflection_cw: key.reflection_cw,
+                sample_count: key.sample_count,
+                module_compiled: self.new_modules.contains_key(&key.shader_hash),
+            });
+        }
+        SurfaceShaderMissReport::from_misses(self.compiled_modules, misses, max_entries)
+    }
 }
 
 /// Persistent deterministic `BTreeMap` LRU cache of compiled `SurfaceShader` modules
@@ -114,10 +253,13 @@ pub(super) struct SurfaceShaderCache {
     use_seq: u64,
     max_pipelines: usize,
     max_modules: usize,
+    max_miss_diagnostics: usize,
     #[cfg(test)]
     total_module_compiles: usize,
     #[cfg(test)]
     total_pipeline_compiles: usize,
+    #[cfg(test)]
+    last_compiled_module_keys: Vec<([u64; 2], u64)>,
 }
 
 impl SurfaceShaderCache {
@@ -129,10 +271,13 @@ impl SurfaceShaderCache {
             use_seq: 0,
             max_pipelines: MAX_SURFACE_SHADER_CACHE_PIPELINES,
             max_modules: MAX_SURFACE_SHADER_CACHE_MODULES,
+            max_miss_diagnostics: MAX_SURFACE_SHADER_MISS_DIAGNOSTICS,
             #[cfg(test)]
             total_module_compiles: 0,
             #[cfg(test)]
             total_pipeline_compiles: 0,
+            #[cfg(test)]
+            last_compiled_module_keys: Vec::new(),
         }
     }
 
@@ -141,10 +286,25 @@ impl SurfaceShaderCache {
         (self.modules.len(), self.pipelines.len())
     }
 
+    #[inline]
+    pub(super) fn max_miss_diagnostics(&self) -> usize {
+        self.max_miss_diagnostics
+    }
+
     #[cfg(test)]
     pub(super) fn set_caps_for_test(&mut self, max_pipelines: usize, max_modules: usize) {
         self.max_pipelines = max_pipelines.max(1);
         self.max_modules = max_modules.max(1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_miss_diagnostics_cap_for_test(&mut self, max_entries: usize) {
+        self.max_miss_diagnostics = max_entries;
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_compiled_module_keys(&self) -> &[([u64; 2], u64)] {
+        &self.last_compiled_module_keys
     }
 
     #[cfg(test)]
@@ -177,8 +337,8 @@ impl SurfaceShaderCache {
         refl_active: bool,
         main_sample_count: u32,
     ) -> Result<SurfaceShaderStage, Error> {
-        let mut needed_shaders: BTreeMap<[u64; 2], (u64, &SurfaceShaderData)> = BTreeMap::new();
-        let mut needed_keys: BTreeSet<SurfacePipelineKey> = BTreeSet::new();
+        let mut needed_shaders: BTreeMap<[u64; 2], &SurfaceShaderData> = BTreeMap::new();
+        let mut needed_keys: BTreeMap<SurfacePipelineKey, u64> = BTreeMap::new();
         let mut needs_skinned = false;
 
         for inst in instances {
@@ -192,7 +352,7 @@ impl SurfaceShaderCache {
                 ))
             })?;
             let hash = shader.content_hash();
-            needed_shaders.entry(hash).or_insert((shader_key, shader));
+            needed_shaders.entry(hash).or_insert(shader);
 
             let translucent = super::texture::translucent(frame, &inst.material);
             let skinned = inst.skin_palette.is_some();
@@ -200,40 +360,48 @@ impl SurfaceShaderCache {
                 needs_skinned = true;
             }
             let main_target = if use_hdr {
-                SurfaceTargetFormat::Hdr
+                SurfaceShaderTarget::Hdr
             } else {
-                SurfaceTargetFormat::Sdr
+                SurfaceShaderTarget::Sdr
             };
             let main_blend = if !translucent {
-                SurfaceBlendMode::Opaque
+                SurfaceShaderBlend::Opaque
             } else if !use_hdr && transparent_bg {
-                SurfaceBlendMode::TransparentTranslucent
+                SurfaceShaderBlend::TransparentTranslucent
             } else {
-                SurfaceBlendMode::Translucent
+                SurfaceShaderBlend::Translucent
             };
-            needed_keys.insert(SurfacePipelineKey {
+            let main_key = SurfacePipelineKey {
                 shader_hash: hash,
                 target: main_target,
                 blend: main_blend,
                 skinned,
                 reflection_cw: false,
                 sample_count: main_sample_count,
-            });
+            };
+            needed_keys
+                .entry(main_key)
+                .and_modify(|k| *k = (*k).min(shader_key))
+                .or_insert(shader_key);
             // Non-reflective casters also render into planar reflection Pass 0r (Rgba16Float, Cw, 1x).
             if refl_active && inst.material.reflection_strength <= 0.0 {
                 let refl_blend = if translucent {
-                    SurfaceBlendMode::Translucent
+                    SurfaceShaderBlend::Translucent
                 } else {
-                    SurfaceBlendMode::Opaque
+                    SurfaceShaderBlend::Opaque
                 };
-                needed_keys.insert(SurfacePipelineKey {
+                let refl_key = SurfacePipelineKey {
                     shader_hash: hash,
-                    target: SurfaceTargetFormat::Hdr,
+                    target: SurfaceShaderTarget::Hdr,
                     blend: refl_blend,
                     skinned,
                     reflection_cw: true,
                     sample_count: 1,
-                });
+                };
+                needed_keys
+                    .entry(refl_key)
+                    .and_modify(|k| *k = (*k).min(shader_key))
+                    .or_insert(shader_key);
             }
         }
 
@@ -245,16 +413,29 @@ impl SurfaceShaderCache {
         // uncached RenderPipeline variant — already-built RenderPipelines stay valid in wgpu
         // after their ShaderModule LRU entry is evicted past MAX_SURFACE_SHADER_CACHE_MODULES,
         // so resident pipelines must not trigger spurious module recompiles or false misses.
-        let missing_pipeline_shaders: BTreeSet<[u64; 2]> = needed_keys
-            .iter()
-            .filter(|k| !self.pipelines.contains_key(k))
-            .map(|k| k.shader_hash)
-            .collect();
+        // Attribute each newly compiled module to the smallest shader_key among the uncached
+        // pipeline variants requesting it (never a lower-key warm pipeline aliasing the same hash).
+        let mut missing_pipeline_shaders: BTreeMap<[u64; 2], u64> = BTreeMap::new();
+        for (key, &shader_key) in &needed_keys {
+            if !self.pipelines.contains_key(key) {
+                missing_pipeline_shaders
+                    .entry(key.shader_hash)
+                    .and_modify(|k| *k = (*k).min(shader_key))
+                    .or_insert(shader_key);
+            }
+        }
         let mut new_modules = BTreeMap::new();
-        for (&hash, &(shader_key, shader)) in &needed_shaders {
-            if missing_pipeline_shaders.contains(&hash) && !self.modules.contains_key(&hash) {
+        #[cfg(test)]
+        let mut compiled_module_keys = Vec::new();
+        for (&hash, &shader_key) in &missing_pipeline_shaders {
+            if !self.modules.contains_key(&hash) {
+                let shader = needed_shaders.get(&hash).copied().ok_or_else(|| {
+                    render_err("internal error: staged surface shader source missing")
+                })?;
                 let module = compile_surface_shader_module(device, shader_key, shader)?;
                 new_modules.insert(hash, module);
+                #[cfg(test)]
+                compiled_module_keys.push((hash, shader_key));
             }
         }
 
@@ -282,13 +463,10 @@ impl SurfaceShaderCache {
         let skin_pl_ref = self.skin_pl.as_ref().or(staged_skin_pl.as_ref());
 
         let mut new_pipelines = BTreeMap::new();
-        for &key in &needed_keys {
+        for (&key, &shader_key) in &needed_keys {
             if self.pipelines.contains_key(&key) {
                 continue;
             }
-            let &(shader_key, _) = needed_shaders.get(&key.shader_hash).ok_or_else(|| {
-                render_err("internal error: staged surface shader missing metadata")
-            })?;
             let module = self
                 .modules
                 .get(&key.shader_hash)
@@ -325,6 +503,8 @@ impl SurfaceShaderCache {
             staged_skin_pl,
             compiled_modules,
             compiled_pipelines,
+            #[cfg(test)]
+            compiled_module_keys,
         })
     }
 
@@ -336,6 +516,8 @@ impl SurfaceShaderCache {
         stage: SurfaceShaderStage,
     ) -> BTreeMap<SurfacePipelineKey, wgpu::RenderPipeline> {
         if stage.needed_keys.is_empty() {
+            #[cfg(test)]
+            self.last_compiled_module_keys.clear();
             return BTreeMap::new();
         }
         if let Some(pl) = stage.staged_skin_pl {
@@ -345,13 +527,14 @@ impl SurfaceShaderCache {
         {
             self.total_module_compiles += stage.compiled_modules;
             self.total_pipeline_compiles += stage.compiled_pipelines;
+            self.last_compiled_module_keys = stage.compiled_module_keys;
         }
 
         self.use_seq = self.use_seq.saturating_add(1);
         let now = self.use_seq;
 
         // Touch all hit pipelines and modules first.
-        for &key in &stage.needed_keys {
+        for &key in stage.needed_keys.keys() {
             if let Some(entry) = self.pipelines.get_mut(&key) {
                 entry.last_used = now;
             }
@@ -371,7 +554,7 @@ impl SurfaceShaderCache {
             let mut cold: Vec<(u64, SurfacePipelineKey)> = self
                 .pipelines
                 .iter()
-                .filter(|(k, _)| !stage.needed_keys.contains(k))
+                .filter(|(k, _)| !stage.needed_keys.contains_key(k))
                 .map(|(&k, v)| (v.last_used, k))
                 .collect();
             cold.sort_unstable();
@@ -1140,12 +1323,12 @@ fn create_surface_pipeline_checked(
     key: SurfacePipelineKey,
 ) -> Result<wgpu::RenderPipeline, Error> {
     let format = match key.target {
-        SurfaceTargetFormat::Sdr => sdr_format,
-        SurfaceTargetFormat::Hdr => wgpu::TextureFormat::Rgba16Float,
+        SurfaceShaderTarget::Sdr => sdr_format,
+        SurfaceShaderTarget::Hdr => wgpu::TextureFormat::Rgba16Float,
     };
     let (blend, depth_write) = match key.blend {
-        SurfaceBlendMode::Opaque => (wgpu::BlendState::REPLACE, true),
-        SurfaceBlendMode::Translucent => (
+        SurfaceShaderBlend::Opaque => (wgpu::BlendState::REPLACE, true),
+        SurfaceShaderBlend::Translucent => (
             wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -1160,7 +1343,7 @@ fn create_surface_pipeline_checked(
             },
             false,
         ),
-        SurfaceBlendMode::TransparentTranslucent => (
+        SurfaceShaderBlend::TransparentTranslucent => (
             wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,

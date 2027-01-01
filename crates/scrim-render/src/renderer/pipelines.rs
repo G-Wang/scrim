@@ -1127,6 +1127,7 @@ impl Renderer {
             highlight: None,
             last_stats: None,
             last_shadow_diagnostics: Vec::new(),
+            last_surface_shader_misses: None,
             timing,
             pick: None,
         })

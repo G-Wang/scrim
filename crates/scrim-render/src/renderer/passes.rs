@@ -318,6 +318,8 @@ impl Renderer {
         {
             cpu_timing.surface_shader_compile_ms += sw.elapsed_ms();
         }
+        let surface_shader_misses =
+            surface_stage.miss_report(self.surface_shaders.max_miss_diagnostics());
         let ephemeral_surface_pipelines = self.surface_shaders.commit(surface_stage);
         if self.primitive_cache.len() == MAX_CACHED_PRIMITIVES && !pending.is_empty() {
             let live: BTreeSet<&str> = draw_items
@@ -984,6 +986,7 @@ impl Renderer {
         frame_stats.pass_setup = pass_setup_counts;
         self.last_stats = Some(frame_stats);
         self.last_shadow_diagnostics = shadow_diagnostics;
+        self.last_surface_shader_misses = Some(surface_shader_misses);
         if let Some(sw) = outer_sw {
             cpu_timing.pass_setup_ms = pass_setup_timings.total_ms;
             cpu_timing.pass_setup_breakdown = pass_setup_timings;
@@ -1412,8 +1415,8 @@ impl Renderer {
                 refl_skin_opaque,
                 refl_skin_translucent,
                 ephemeral_surface_pipelines,
-                surface_shader::SurfaceTargetFormat::Hdr,
-                surface_shader::SurfaceBlendMode::Translucent,
+                surface_shader::SurfaceShaderTarget::Hdr,
+                surface_shader::SurfaceShaderBlend::Translucent,
                 true,
                 1,
                 &refl.reflection_pass_shadow_bg,
@@ -1587,14 +1590,14 @@ impl Renderer {
             wgpu::Color::BLACK
         };
         let main_target = if use_hdr {
-            surface_shader::SurfaceTargetFormat::Hdr
+            surface_shader::SurfaceShaderTarget::Hdr
         } else {
-            surface_shader::SurfaceTargetFormat::Sdr
+            surface_shader::SurfaceShaderTarget::Sdr
         };
         let main_translucent_blend = if !use_hdr && transparent_bg {
-            surface_shader::SurfaceBlendMode::TransparentTranslucent
+            surface_shader::SurfaceShaderBlend::TransparentTranslucent
         } else {
-            surface_shader::SurfaceBlendMode::Translucent
+            surface_shader::SurfaceShaderBlend::Translucent
         };
         let need_depth_resolve = msaa_active && (use_hdr || cue_active);
 
@@ -2362,7 +2365,7 @@ impl Renderer {
         opaque_pipe: &'a wgpu::RenderPipeline,
         skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
         ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
-        surface_target: surface_shader::SurfaceTargetFormat,
+        surface_target: surface_shader::SurfaceShaderTarget,
         reflection_cw: bool,
         sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
@@ -2386,7 +2389,7 @@ impl Renderer {
                 cache: &self.surface_shaders,
                 ephemeral: ephemeral_surface_pipelines,
                 target: surface_target,
-                blend: surface_shader::SurfaceBlendMode::Opaque,
+                blend: surface_shader::SurfaceShaderBlend::Opaque,
                 reflection_cw,
                 sample_count,
             }),
@@ -2444,8 +2447,8 @@ impl Renderer {
         translucent_pipe: &'a wgpu::RenderPipeline,
         skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
         ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
-        surface_target: surface_shader::SurfaceTargetFormat,
-        translucent_blend: surface_shader::SurfaceBlendMode,
+        surface_target: surface_shader::SurfaceShaderTarget,
+        translucent_blend: surface_shader::SurfaceShaderBlend,
         reflection_cw: bool,
         sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,
@@ -2528,8 +2531,8 @@ impl Renderer {
         skin_opaque_pipe: Option<&'a wgpu::RenderPipeline>,
         skin_translucent_pipe: Option<&'a wgpu::RenderPipeline>,
         ephemeral_surface_pipelines: &'a EphemeralSurfacePipelines,
-        surface_target: surface_shader::SurfaceTargetFormat,
-        translucent_blend: surface_shader::SurfaceBlendMode,
+        surface_target: surface_shader::SurfaceShaderTarget,
+        translucent_blend: surface_shader::SurfaceShaderBlend,
         reflection_cw: bool,
         sample_count: u32,
         shadow_bg: &'a wgpu::BindGroup,

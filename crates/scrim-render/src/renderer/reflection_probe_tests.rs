@@ -500,6 +500,7 @@ fn reflection_probe_stateless_legacy_parity_and_non_recursive_bake_isolation() {
     // Observer isolation + non-recursion of bake_reflection_probe:
     let stats_before = renderer.last_render_stats().cloned();
     let shadow_before = renderer.last_shadow_diagnostics().to_vec();
+    let ss_misses_before = renderer.last_surface_shader_misses().cloned();
     let timing_before = renderer.last_frame_timing().cloned();
 
     let bake_spec = ReflectionProbeBakeSpec::new(Vec3::new(0.0, 0.8, 0.0))
@@ -520,6 +521,10 @@ fn reflection_probe_stateless_legacy_parity_and_non_recursive_bake_isolation() {
     );
     assert_eq!(renderer.last_render_stats(), stats_before.as_ref());
     assert_eq!(renderer.last_shadow_diagnostics(), shadow_before.as_slice());
+    assert_eq!(
+        renderer.last_surface_shader_misses(),
+        ss_misses_before.as_ref()
+    );
     assert_eq!(renderer.last_frame_timing(), timing_before.as_ref());
 }
 

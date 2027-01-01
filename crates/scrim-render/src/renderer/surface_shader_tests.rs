@@ -2402,7 +2402,7 @@ fn eval_surface(in: SurfaceInput) -> SurfaceOutput {
     assert_eq!(sdr_refl_stats.surface_shader_module_misses, 0);
     assert_eq!(sdr_refl_stats.surface_shader_pipeline_misses, 0);
 
-    // SDR transparent_background translucent variant (SurfaceBlendMode::TransparentTranslucent).
+    // SDR transparent_background translucent variant (SurfaceShaderBlend::TransparentTranslucent).
     let sdr_tbg = make_single(1, &shader_a, 0.5, false, true);
     let tbg_ws = variant_renderer.warm_surface_shaders(&sdr_tbg).unwrap();
     assert_eq!(tbg_ws.referenced_modules, 1);
@@ -2670,4 +2670,723 @@ fn surface_shader_warm_errors_are_atomic_report_overflow_and_serde_defaults() {
     let decoded2: FrameRenderStats = serde_json::from_str(&re).unwrap();
     assert_eq!(decoded2.surface_shader_module_misses, 2);
     assert_eq!(decoded2.surface_shader_pipeline_misses, 5);
+}
+
+#[test]
+fn surface_shader_miss_report_sorting_truncation_and_serde() {
+    use super::{
+        MAX_SURFACE_SHADER_MISS_DIAGNOSTICS, SurfaceShaderBlend, SurfaceShaderMissReport,
+        SurfaceShaderPipelineMiss, SurfaceShaderTarget,
+    };
+
+    assert_eq!(
+        MAX_SURFACE_SHADER_MISS_DIAGNOSTICS,
+        MAX_SURFACE_SHADER_CACHE_PIPELINES
+    );
+
+    // Empty report must not allocate heap storage.
+    let empty = SurfaceShaderMissReport::from_misses(0, Vec::new(), 64);
+    assert!(empty.is_empty());
+    assert!(!empty.is_truncated());
+    assert_eq!(empty.pipelines.capacity(), 0);
+    assert_eq!(empty.overflow_pipelines, 0);
+
+    // Unsorted misses across multiple keys, targets, blends, skinned, reflection_cw, and sample_count.
+    let m1 = SurfaceShaderPipelineMiss {
+        shader_key: 7,
+        shader_hash: [0x11, 0x22],
+        target: SurfaceShaderTarget::Hdr,
+        blend: SurfaceShaderBlend::Translucent,
+        skinned: false,
+        reflection_cw: true,
+        sample_count: 1,
+        module_compiled: false,
+    };
+    let m2 = SurfaceShaderPipelineMiss {
+        shader_key: 2,
+        shader_hash: [0xaa, 0xbb],
+        target: SurfaceShaderTarget::Hdr,
+        blend: SurfaceShaderBlend::Translucent,
+        skinned: false,
+        reflection_cw: true,
+        sample_count: 1,
+        module_compiled: true,
+    };
+    let m3 = SurfaceShaderPipelineMiss {
+        shader_key: 2,
+        shader_hash: [0xaa, 0xbb],
+        target: SurfaceShaderTarget::Hdr,
+        blend: SurfaceShaderBlend::Translucent,
+        skinned: false,
+        reflection_cw: false,
+        sample_count: 4,
+        module_compiled: true,
+    };
+    let m4 = SurfaceShaderPipelineMiss {
+        shader_key: 2,
+        shader_hash: [0xaa, 0xbb],
+        target: SurfaceShaderTarget::Sdr,
+        blend: SurfaceShaderBlend::TransparentTranslucent,
+        skinned: true,
+        reflection_cw: false,
+        sample_count: 1,
+        module_compiled: true,
+    };
+
+    // Full unbounded report sorts deterministically by shader_key first, then target/blend/etc.
+    let full = SurfaceShaderMissReport::from_misses(1, vec![m1, m2, m3, m4], 64);
+    assert!(!full.is_empty());
+    assert!(!full.is_truncated());
+    assert_eq!(full.module_misses, 1);
+    assert_eq!(full.pipeline_misses, 4);
+    assert_eq!(full.overflow_pipelines, 0);
+    assert_eq!(full.pipelines, vec![m4, m3, m2, m1]);
+
+    // Truncation keeps lexicographically smallest prefix, shrinks capacity, and preserves sum.
+    let capped = SurfaceShaderMissReport::from_misses(1, vec![m1, m2, m3, m4], 2);
+    assert!(capped.is_truncated());
+    assert_eq!(capped.pipeline_misses, 4);
+    assert_eq!(capped.overflow_pipelines, 2);
+    assert_eq!(capped.pipelines.len() + capped.overflow_pipelines, 4);
+    assert_eq!(capped.pipelines.capacity(), 2);
+    assert_eq!(capped.pipelines, vec![m4, m3]);
+
+    // Zero cap still preserves exact counts, zero capacity, and overflow sum.
+    let zero_cap = SurfaceShaderMissReport::from_misses(1, vec![m1, m2], 0);
+    assert!(zero_cap.is_truncated());
+    assert!(zero_cap.pipelines.is_empty());
+    assert_eq!(zero_cap.pipelines.capacity(), 0);
+    assert_eq!(zero_cap.overflow_pipelines, 2);
+    assert_eq!(zero_cap.pipeline_misses, 2);
+
+    // Non-zero module_misses alone is non-empty.
+    let mod_only = SurfaceShaderMissReport::from_misses(1, Vec::new(), 64);
+    assert!(!mod_only.is_empty());
+    assert!(!mod_only.is_truncated());
+    assert_eq!(mod_only.module_misses, 1);
+    assert_eq!(mod_only.pipeline_misses, 0);
+    assert_eq!(mod_only.overflow_pipelines, 0);
+    assert_eq!(mod_only.pipelines.capacity(), 0);
+
+    // Lossless JSON serde round-trip with snake_case enum tags (including "opaque").
+    let json = serde_json::to_string(&capped).unwrap();
+    assert!(json.contains("\"sdr\""));
+    assert!(json.contains("\"hdr\""));
+    assert!(json.contains("\"transparent_translucent\""));
+    assert!(json.contains("\"translucent\""));
+    let roundtrip: SurfaceShaderMissReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, capped);
+    let opaque_json = serde_json::to_string(&SurfaceShaderBlend::Opaque).unwrap();
+    assert_eq!(opaque_json, "\"opaque\"");
+    let opaque_back: SurfaceShaderBlend = serde_json::from_str(&opaque_json).unwrap();
+    assert_eq!(opaque_back, SurfaceShaderBlend::Opaque);
+}
+
+#[test]
+fn issue_332_surface_shader_miss_report_attribution_and_invariants() {
+    use super::{SurfaceShaderBlend, SurfaceShaderTarget};
+
+    // 1. Exact Issue #332 reproducer: two cubes (keys 2 and 3) + reflecting plane under HDR.
+    let mut r = headless_renderer(128, 72);
+    assert!(
+        r.last_surface_shader_misses().is_none(),
+        "before first render, last_surface_shader_misses must be None"
+    );
+
+    let make_repro_frame = || {
+        let mut f = flat_scene_frame();
+        f.post_fx.hdr_pipeline = true;
+        f.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+        let mut plane_mat = Material::matte(0.5, 0.5, 0.5, 0.4);
+        plane_mat.reflection_strength = 0.5;
+        f.instances.push(Instance::new(
+            1,
+            "plane",
+            Primitive::plane(8.0, 8.0),
+            Vec3::ZERO,
+            plane_mat,
+        ));
+        for k in [2u64, 3u64] {
+            let src = format!(
+                "fn eval_surface(in: SurfaceInput) -> SurfaceOutput {{\n\
+                 var o = surface_output_from_input(in);\n\
+                 o.roughness = 0.{k};\n\
+                 return o;\n\
+                 }}"
+            );
+            f.surface_shaders
+                .insert(k, SurfaceShaderData::new(src).unwrap());
+            f.instances.push(Instance::new(
+                k,
+                "cube",
+                Primitive::cube(1.0, 1.0, 1.0),
+                Vec3::new(k as f32 - 2.5, 1.0, 0.0),
+                Material::matte(0.6, 0.7, 0.5, 0.5).with_surface_shader(k, [[0.0; 4]; 4]),
+            ));
+        }
+        f
+    };
+
+    let mut f = make_repro_frame();
+    let hash_2 = f.surface_shaders[&2].content_hash();
+    let hash_3 = f.surface_shaders[&3].content_hash();
+    assert_ne!(hash_2, hash_3);
+
+    // Pre-warming must NOT mutate last_surface_shader_misses.
+    r.warm_surface_shaders(&f).unwrap();
+    assert!(r.last_surface_shader_misses().is_none());
+
+    // Frame 0: (1.0, 1.0) — warm opaque draws -> empty report, zero heap allocation.
+    let _img_warm = r.render(&f).unwrap();
+    let stats_0 = r.last_render_stats().unwrap();
+    assert_eq!(stats_0.surface_shader_module_misses, 0);
+    assert_eq!(stats_0.surface_shader_pipeline_misses, 0);
+    let rep_0 = r.last_surface_shader_misses().unwrap();
+    assert!(rep_0.is_empty());
+    assert!(!rep_0.is_truncated());
+    assert!(rep_0.pipelines.is_empty());
+    assert_eq!(rep_0.pipelines.capacity(), 0);
+    assert_eq!(rep_0.overflow_pipelines, 0);
+
+    // Frame 1: (0.5, 1.0) — key 2 transitions to translucent -> main + reflection misses for key 2.
+    f.instances[1].material.albedo[3] = 0.5;
+    let ir_hash_before = f.ir_hash();
+    let img_key2 = r.render(&f).unwrap();
+    assert_eq!(
+        f.ir_hash(),
+        ir_hash_before,
+        "diagnostics must never alter Frame::ir_hash"
+    );
+    let stats_1 = r.last_render_stats().unwrap().clone();
+    assert_eq!(stats_1.surface_shader_module_misses, 0);
+    assert_eq!(stats_1.surface_shader_pipeline_misses, 2);
+    let rep_1 = r.last_surface_shader_misses().unwrap().clone();
+    assert_eq!(rep_1.module_misses, 0);
+    assert_eq!(rep_1.pipeline_misses, 2);
+    assert_eq!(rep_1.overflow_pipelines, 0);
+    assert_eq!(rep_1.pipelines.len(), 2);
+    for (idx, expected_refl_cw) in [(0, false), (1, true)] {
+        let m = &rep_1.pipelines[idx];
+        assert_eq!(m.shader_key, 2);
+        assert_eq!(m.shader_hash, hash_2);
+        assert_eq!(m.target, SurfaceShaderTarget::Hdr);
+        assert_eq!(m.blend, SurfaceShaderBlend::Translucent);
+        assert!(!m.skinned);
+        assert_eq!(m.reflection_cw, expected_refl_cw);
+        assert_eq!(m.sample_count, 1);
+        assert!(!m.module_compiled);
+    }
+
+    // Pixel parity against a separately pre-warmed renderer (zero visual perturbation).
+    let mut prewarmed = headless_renderer(128, 72);
+    prewarmed.warm_surface_shaders(&f).unwrap();
+    let img_key2_warm = prewarmed.render(&f).unwrap();
+    assert_eq!(
+        img_key2.rgba(),
+        img_key2_warm.rgba(),
+        "miss attribution must produce bit-identical pixels vs pre-warmed render"
+    );
+    assert!(prewarmed.last_surface_shader_misses().unwrap().is_empty());
+
+    // Rejected frame (missing shader key + invalid WGSL) must preserve rep_1 and stats_1 verbatim!
+    let mut missing_key_frame = f.clone();
+    missing_key_frame.instances[1].material.surface_shader = Some(999);
+    assert!(r.render(&missing_key_frame).is_err());
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+    assert_eq!(r.last_render_stats(), Some(&stats_1));
+
+    let mut bad_wgsl_frame = f.clone();
+    bad_wgsl_frame.surface_shaders.insert(
+        77,
+        SurfaceShaderData::new(
+            "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { return does_not_exist; }",
+        )
+        .unwrap(),
+    );
+    bad_wgsl_frame.instances[1].material.surface_shader = Some(77);
+    assert!(r.render(&bad_wgsl_frame).is_err());
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+    assert_eq!(r.last_render_stats(), Some(&stats_1));
+
+    // Auxiliary renderer operations (including compiling brand-new cold passes and shaders!)
+    // must preserve last_surface_shader_misses and last_render_stats unchanged.
+    let mut cold_pass_f = f.clone();
+    cold_pass_f.point_lights.push(crate::PointLight {
+        position: Vec3::new(1.5, 2.0, 1.5),
+        color: [1.0, 0.85, 0.6],
+        intensity: 4.0,
+        range: 12.0,
+        casts_shadow: true,
+    });
+    let pw = r.warm_passes(&cold_pass_f).unwrap();
+    assert!(
+        !pw.is_noop(),
+        "warm_passes isolation check must exercise cold built-in pass setup"
+    );
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+    assert_eq!(r.last_render_stats(), Some(&stats_1));
+
+    let aux_cold_shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = vec3<f32>(0.2, 0.8, 0.4); return o; }",
+    )
+    .unwrap();
+    let mut aux_warm_f = flat_scene_frame();
+    aux_warm_f.post_fx.hdr_pipeline = true;
+    aux_warm_f.surface_shaders.insert(88, aux_cold_shader);
+    aux_warm_f.instances.push(Instance::new(
+        1,
+        "aux_warm",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(88, [[0.0; 4]; 4]),
+    ));
+    let aux_ws = r.warm_surface_shaders(&aux_warm_f).unwrap();
+    assert_eq!(aux_ws.compiled_modules, 1);
+    assert_eq!(aux_ws.compiled_pipelines, 1);
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+    assert_eq!(r.last_render_stats(), Some(&stats_1));
+
+    let _ = r.pick_visible_instance(&f, 64, 36).unwrap();
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+
+    let probe_cold_shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = vec3<f32>(0.8, 0.2, 0.6); return o; }",
+    )
+    .unwrap();
+    let mut probe_cold_f = flat_scene_frame();
+    probe_cold_f.surface_shaders.insert(89, probe_cold_shader);
+    probe_cold_f.instances.push(Instance::new(
+        89,
+        "probe_cold",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(0.0, 1.0, -2.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(89, [[0.0; 4]; 4]),
+    ));
+    let probe_spec = crate::ReflectionProbeBakeSpec::new(Vec3::new(0.0, 1.5, 0.0))
+        .with_face_size(32)
+        .with_probe_size(16)
+        .with_mip_levels(2);
+    let ss_before_probe = r.surface_shader_cache_stats();
+    let _ = r.bake_reflection_probe(&probe_cold_f, &probe_spec).unwrap();
+    let ss_after_probe = r.surface_shader_cache_stats();
+    assert_eq!(
+        ss_after_probe.2,
+        ss_before_probe.2 + 1,
+        "bake_reflection_probe must actually compile cold shader 89 module"
+    );
+    assert_eq!(
+        ss_after_probe.3,
+        ss_before_probe.3 + 1,
+        "bake_reflection_probe must actually compile cold shader 89 pipeline"
+    );
+    assert_eq!(r.last_surface_shader_misses(), Some(&rep_1));
+    assert_eq!(r.last_render_stats(), Some(&stats_1));
+
+    // Frame 2: (1.0, 0.5) — key 3 transitions to translucent -> exact pair for key 3.
+    f.instances[1].material.albedo[3] = 1.0;
+    f.instances[2].material.albedo[3] = 0.5;
+    r.render(&f).unwrap();
+    let stats_2 = r.last_render_stats().unwrap();
+    assert_eq!(stats_2.surface_shader_module_misses, 0);
+    assert_eq!(stats_2.surface_shader_pipeline_misses, 2);
+    let rep_2 = r.last_surface_shader_misses().unwrap();
+    assert_ne!(rep_2.pipelines, rep_1.pipelines);
+    assert_eq!(rep_2.module_misses, 0);
+    assert_eq!(rep_2.pipeline_misses, 2);
+    assert_eq!(rep_2.pipelines.len(), 2);
+    for (idx, expected_refl_cw) in [(0, false), (1, true)] {
+        let m = &rep_2.pipelines[idx];
+        assert_eq!(m.shader_key, 3);
+        assert_eq!(m.shader_hash, hash_3);
+        assert_eq!(m.target, SurfaceShaderTarget::Hdr);
+        assert_eq!(m.blend, SurfaceShaderBlend::Translucent);
+        assert!(!m.skinned);
+        assert_eq!(m.reflection_cw, expected_refl_cw);
+        assert_eq!(m.sample_count, 1);
+        assert!(!m.module_compiled);
+    }
+
+    // Frame 3: (0.5, 0.5) — both translucent variants already cached -> empty report!
+    f.instances[1].material.albedo[3] = 0.5;
+    r.render(&f).unwrap();
+    let rep_3 = r.last_surface_shader_misses().unwrap();
+    assert!(rep_3.is_empty());
+    assert!(rep_3.pipelines.is_empty());
+    assert_eq!(rep_3.overflow_pipelines, 0);
+
+    // 2. Cold module compile + bounded overflow cap on live GPU path.
+    let mut cap_r = headless_renderer(64, 64);
+    cap_r.set_surface_shader_miss_diagnostics_cap_for_test(1);
+    let mut cold_f = flat_scene_frame();
+    cold_f.post_fx.hdr_pipeline = true;
+    cold_f.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+    let mut mirror = Material::matte(0.5, 0.5, 0.5, 0.4);
+    mirror.reflection_strength = 0.5;
+    cold_f.instances.push(Instance::new(
+        1,
+        "mirror",
+        Primitive::plane(4.0, 4.0),
+        Vec3::ZERO,
+        mirror,
+    ));
+    let cold_shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.metallic = 0.8; return o; }",
+    )
+    .unwrap();
+    let cold_hash = cold_shader.content_hash();
+    cold_f.surface_shaders.insert(5, cold_shader.clone());
+    cold_f.instances.push(Instance::new(
+        2,
+        "cold_cube",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::new(0.0, 1.0, 0.0),
+        Material::matte(0.6, 0.6, 0.6, 0.4).with_surface_shader(5, [[0.0; 4]; 4]),
+    ));
+    cap_r.render(&cold_f).unwrap();
+    let cap_rep = cap_r.last_surface_shader_misses().unwrap();
+    assert_eq!(cap_rep.module_misses, 1);
+    assert_eq!(cap_rep.pipeline_misses, 2);
+    assert!(cap_rep.is_truncated());
+    assert_eq!(cap_rep.overflow_pipelines, 1);
+    assert_eq!(cap_rep.pipelines.len(), 1);
+    assert_eq!(cap_rep.pipelines.capacity(), 1);
+    assert_eq!(cap_rep.pipelines[0].shader_key, 5);
+    assert_eq!(cap_rep.pipelines[0].shader_hash, cold_hash);
+    assert_eq!(cap_rep.pipelines[0].target, SurfaceShaderTarget::Hdr);
+    assert_eq!(cap_rep.pipelines[0].blend, SurfaceShaderBlend::Opaque);
+    assert!(!cap_rep.pipelines[0].skinned);
+    assert!(!cap_rep.pipelines[0].reflection_cw);
+    assert_eq!(cap_rep.pipelines[0].sample_count, 1);
+    assert!(cap_rep.pipelines[0].module_compiled);
+
+    // 3. Aliased content_hash across distinct shader keys must attribute the exact requesting
+    //    key (both lower-than-warm and higher-than-warm!), deterministic min key when multiple
+    //    aliased keys miss the same variant, AND exact cold key on evicted-module recompile.
+    let mut alias_r = headless_renderer(64, 64);
+    let mut alias_warm = flat_scene_frame();
+    alias_warm.post_fx.hdr_pipeline = true;
+    alias_warm.surface_shaders.insert(10, cold_shader.clone());
+    alias_warm.instances.push(Instance::new(
+        1,
+        "warm_10",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(-0.8, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(10, [[0.0; 4]; 4]),
+    ));
+    alias_r.warm_surface_shaders(&alias_warm).unwrap();
+
+    // 3a. Key 10 warm opaque first + key 2 cold translucent second -> reports shader_key == 2.
+    let mut alias_f = alias_warm.clone();
+    alias_f.surface_shaders.insert(2, cold_shader.clone());
+    let mut m_trans_2 = Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(2, [[0.0; 4]; 4]);
+    m_trans_2.albedo[3] = 0.5;
+    alias_f.instances.push(
+        Instance::new(
+            2,
+            "cold_2_trans",
+            Primitive::cube(0.4, 0.4, 0.4),
+            Vec3::new(0.8, 0.0, 0.0),
+            m_trans_2,
+        )
+        .with_cast_shadow(false),
+    );
+    alias_r.render(&alias_f).unwrap();
+    let alias_rep = alias_r.last_surface_shader_misses().unwrap();
+    assert_eq!(alias_rep.module_misses, 0);
+    assert_eq!(alias_rep.pipeline_misses, 1);
+    assert_eq!(alias_rep.pipelines[0].shader_key, 2);
+    assert_eq!(alias_rep.pipelines[0].shader_hash, cold_hash);
+    assert_eq!(
+        alias_rep.pipelines[0].blend,
+        SurfaceShaderBlend::Translucent
+    );
+    assert!(!alias_rep.pipelines[0].module_compiled);
+
+    // 3b. Reverse discriminating alias test + evicted-module recompile (P1 #1 / P1 #2):
+    //     First verify non-evicted reverse alias (warm key 2 opaque, cold key 10 translucent ->
+    //     shader_key == 10, NOT 2). Then evict module `cold_hash` while keeping key 2's opaque
+    //     pipeline resident and verify BOTH module compile attribution AND pipeline miss report
+    //     name shader_key == 10.
+    let mut rev_alias_r = headless_renderer(64, 64);
+    let mut warm_2_f = flat_scene_frame();
+    warm_2_f.post_fx.hdr_pipeline = true;
+    warm_2_f.surface_shaders.insert(2, cold_shader.clone());
+    warm_2_f.instances.push(Instance::new(
+        1,
+        "warm_2",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(-0.8, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(2, [[0.0; 4]; 4]),
+    ));
+    rev_alias_r.warm_surface_shaders(&warm_2_f).unwrap();
+
+    let mut rev_alias_f = warm_2_f.clone();
+    rev_alias_f.surface_shaders.insert(10, cold_shader.clone());
+    let mut m_trans_10 = Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(10, [[0.0; 4]; 4]);
+    m_trans_10.albedo[3] = 0.5;
+    rev_alias_f.instances.push(
+        Instance::new(
+            2,
+            "cold_10_trans",
+            Primitive::cube(0.4, 0.4, 0.4),
+            Vec3::new(0.8, 0.0, 0.0),
+            m_trans_10,
+        )
+        .with_cast_shadow(false),
+    );
+    rev_alias_r.render(&rev_alias_f).unwrap();
+    let rev_rep = rev_alias_r.last_surface_shader_misses().unwrap();
+    assert_eq!(rev_rep.module_misses, 0);
+    assert_eq!(rev_rep.pipeline_misses, 1);
+    assert_eq!(rev_rep.pipelines[0].shader_key, 10);
+    assert_eq!(rev_rep.pipelines[0].shader_hash, cold_hash);
+    assert_eq!(rev_rep.pipelines[0].blend, SurfaceShaderBlend::Translucent);
+    assert!(!rev_rep.pipelines[0].module_compiled);
+
+    // Evict module `cold_hash` via an unrelated shader (cap = 1 module, 4 pipelines) while
+    // keeping key 2's HDR opaque pipeline resident, then render key 2 (warm opaque) + key 10
+    // (aliased hash, cold translucent).
+    let mut evict_mod_r = headless_renderer(64, 64);
+    evict_mod_r.set_surface_shader_cache_caps_for_test(4, 1);
+    evict_mod_r.warm_surface_shaders(&warm_2_f).unwrap();
+    let evictor_shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.roughness = 0.91; return o; }",
+    )
+    .unwrap();
+    let mut evictor_f = flat_scene_frame();
+    evictor_f.post_fx.hdr_pipeline = true;
+    evictor_f.surface_shaders.insert(99, evictor_shader);
+    evictor_f.instances.push(Instance::new(
+        1,
+        "evictor",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(99, [[0.0; 4]; 4]),
+    ));
+    let ev_ws = evict_mod_r.warm_surface_shaders(&evictor_f).unwrap();
+    assert_eq!(ev_ws.cached_modules, 1);
+    assert_eq!(ev_ws.cached_pipelines, 2);
+
+    // Key 2's opaque pipeline is STILL resident; key 10 (aliased hash) triggers module recompile
+    // + translucent pipeline compile. Compiled module key MUST be 10 (not warm lower key 2).
+    evict_mod_r.render(&rev_alias_f).unwrap();
+    let ev_rep = evict_mod_r.last_surface_shader_misses().unwrap();
+    assert_eq!(ev_rep.module_misses, 1);
+    assert_eq!(ev_rep.pipeline_misses, 1);
+    assert_eq!(ev_rep.pipelines[0].shader_key, 10);
+    assert_eq!(ev_rep.pipelines[0].shader_hash, cold_hash);
+    assert_eq!(ev_rep.pipelines[0].blend, SurfaceShaderBlend::Translucent);
+    assert!(ev_rep.pipelines[0].module_compiled);
+    assert_eq!(
+        evict_mod_r.last_compiled_surface_module_keys(),
+        &[(cold_hash, 10)],
+        "evicted-module recompile must attribute to the cold requesting key 10, not warm key 2"
+    );
+
+    // 3c. When both key 10 and key 2 request the same brand-new SDR opaque variant (with 10 first),
+    //     shader_key must deterministically report min(10, 2) == 2 regardless of instance order
+    //     (both on a warm module and on a brand-new cold module!).
+    let mut alias_sdr = flat_scene_frame();
+    alias_sdr.surface_shaders.insert(10, cold_shader.clone());
+    alias_sdr.surface_shaders.insert(2, cold_shader.clone());
+    alias_sdr.instances.push(Instance::new(
+        1,
+        "alias_10_first",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(-0.8, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(10, [[0.0; 4]; 4]),
+    ));
+    alias_sdr.instances.push(Instance::new(
+        2,
+        "alias_2_second",
+        Primitive::cube(0.4, 0.4, 0.4),
+        Vec3::new(0.8, 0.0, 0.0),
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(2, [[0.0; 4]; 4]),
+    ));
+    alias_r.render(&alias_sdr).unwrap();
+    let alias_sdr_rep = alias_r.last_surface_shader_misses().unwrap();
+    assert_eq!(alias_sdr_rep.module_misses, 0);
+    assert_eq!(alias_sdr_rep.pipeline_misses, 1);
+    assert_eq!(alias_sdr_rep.pipelines[0].shader_key, 2);
+    assert_eq!(alias_sdr_rep.pipelines[0].target, SurfaceShaderTarget::Sdr);
+    assert_eq!(alias_sdr_rep.pipelines[0].blend, SurfaceShaderBlend::Opaque);
+    assert!(!alias_sdr_rep.pipelines[0].module_compiled);
+
+    let mut cold_alias_r = headless_renderer(64, 64);
+    cold_alias_r.render(&alias_sdr).unwrap();
+    let cold_alias_rep = cold_alias_r.last_surface_shader_misses().unwrap();
+    assert_eq!(cold_alias_rep.module_misses, 1);
+    assert_eq!(cold_alias_rep.pipeline_misses, 1);
+    assert_eq!(cold_alias_rep.pipelines[0].shader_key, 2);
+    assert!(cold_alias_rep.pipelines[0].module_compiled);
+    assert_eq!(
+        cold_alias_r.last_compiled_surface_module_keys(),
+        &[(cold_hash, 2)]
+    );
+
+    // 4. SDR + TransparentTranslucent + skinned + 4x MSAA (when supported) variant fields.
+    let mut var_r = headless_renderer(64, 64);
+    let mut var_f = flat_scene_frame();
+    var_f.environment.transparent_background = true;
+    var_f.surface_shaders.insert(42, cold_shader.clone());
+    let cube_mesh = build_cube(Vec3::splat(0.4));
+    let infs = vec![SkinInfluence::rigid(0); cube_mesh.vertices.len()];
+    var_f.custom_meshes.insert("skinned_cube".into(), cube_mesh);
+    var_f
+        .skin_influences
+        .insert("skinned_cube".into(), SkinInfluenceData::new(infs).unwrap());
+    var_f.skin_palettes.insert(
+        1,
+        SkinPaletteData::new(vec![Mat4::IDENTITY.to_cols_array()]).unwrap(),
+    );
+    let mut tbg_mat = Material::matte(0.5, 0.6, 0.7, 0.4).with_surface_shader(42, [[0.0; 4]; 4]);
+    tbg_mat.albedo[3] = 0.5;
+    var_f.instances.push(
+        Instance::new(
+            1,
+            "skinned_tbg",
+            Primitive::Custom("skinned_cube".into()),
+            Vec3::ZERO,
+            tbg_mat,
+        )
+        .with_skin_palette(1)
+        .with_cast_shadow(false),
+    );
+    var_r.render(&var_f).unwrap();
+    let var_rep = var_r.last_surface_shader_misses().unwrap();
+    assert_eq!(var_rep.module_misses, 1);
+    assert_eq!(var_rep.pipeline_misses, 1);
+    let vm = &var_rep.pipelines[0];
+    assert_eq!(vm.shader_key, 42);
+    assert_eq!(vm.target, SurfaceShaderTarget::Sdr);
+    assert_eq!(vm.blend, SurfaceShaderBlend::TransparentTranslucent);
+    assert!(vm.skinned);
+    assert!(!vm.reflection_cw);
+    assert_eq!(vm.sample_count, 1);
+    assert!(vm.module_compiled);
+
+    if var_r.msaa_4x_supported(true) {
+        let mut msaa_f = flat_scene_frame();
+        msaa_f.post_fx.hdr_pipeline = true;
+        msaa_f.post_fx.msaa_samples = 4;
+        msaa_f.planar_reflection = Some(PlanarReflectionConfig::new(0.0));
+        let mut floor_m = Material::matte(0.5, 0.5, 0.5, 0.4);
+        floor_m.reflection_strength = 0.5;
+        msaa_f.instances.push(Instance::new(
+            1,
+            "floor",
+            Primitive::plane(4.0, 4.0),
+            Vec3::ZERO,
+            floor_m,
+        ));
+        msaa_f.surface_shaders.insert(42, cold_shader.clone());
+        msaa_f.instances.push(Instance::new(
+            2,
+            "msaa_cube",
+            Primitive::cube(0.5, 0.5, 0.5),
+            Vec3::new(0.0, 1.0, 0.0),
+            Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(42, [[0.0; 4]; 4]),
+        ));
+        var_r.render(&msaa_f).unwrap();
+        let msaa_rep = var_r.last_surface_shader_misses().unwrap();
+        assert_eq!(msaa_rep.module_misses, 0, "module 42 already resident");
+        assert_eq!(msaa_rep.pipeline_misses, 2);
+        for (idx, expected_refl_cw, expected_samples) in [(0, false, 4u32), (1, true, 1u32)] {
+            let m = &msaa_rep.pipelines[idx];
+            assert_eq!(m.shader_key, 42);
+            assert_eq!(m.shader_hash, cold_hash);
+            assert_eq!(m.target, SurfaceShaderTarget::Hdr);
+            assert_eq!(m.blend, SurfaceShaderBlend::Opaque);
+            assert!(!m.skinned);
+            assert_eq!(m.reflection_cw, expected_refl_cw);
+            assert_eq!(m.sample_count, expected_samples);
+            assert!(!m.module_compiled);
+        }
+    }
+
+    // 5. MultiviewCapture::capture_frame populates last_surface_shader_misses cleanly.
+    let mut mv_r = headless_renderer(64, 64);
+    let mut mv_f = flat_scene_frame();
+    mv_f.surface_shaders.insert(9, cold_shader);
+    mv_f.instances.push(Instance::new(
+        1,
+        "mv_cube",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(9, [[0.0; 4]; 4]),
+    ));
+    let mv_cfg = crate::MultiviewConfig {
+        selection: crate::InstanceSelection::Ids(vec![1]),
+        isolate: false,
+        views: vec![crate::ViewSpec {
+            name: "front".into(),
+            camera: crate::ViewCamera::Absolute(mv_f.camera.clone()),
+        }],
+        max_ticks: 1,
+        width: 64,
+        height: 64,
+        cols: 1,
+        pad: 0,
+    };
+    let mut cap = crate::MultiviewCapture::new(mv_cfg).unwrap();
+    cap.capture_frame(&mut mv_r, &mv_f).unwrap();
+    let mv_rep = mv_r.last_surface_shader_misses().unwrap();
+    assert_eq!(mv_rep.module_misses, 1);
+    assert_eq!(mv_rep.pipeline_misses, 1);
+    assert_eq!(mv_rep.pipelines[0].shader_key, 9);
+    assert_eq!(mv_rep.pipelines[0].target, SurfaceShaderTarget::Sdr);
+    assert_eq!(mv_rep.pipelines[0].blend, SurfaceShaderBlend::Opaque);
+    assert!(mv_rep.pipelines[0].module_compiled);
+
+    // 6. render_to_view populates last_surface_shader_misses, and pre-draw_views rejections
+    //    (target_config mismatch and PreparedFrame::prepare error) preserve it verbatim.
+    let host_tex = mv_r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("issue-332-host-target"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: mv_r.target_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let host_view = host_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let rtv_shader = SurfaceShaderData::new(
+        "fn eval_surface(in: SurfaceInput) -> SurfaceOutput { var o = surface_output_from_input(in); o.albedo = vec3<f32>(0.4, 0.5, 0.9); return o; }",
+    )
+    .unwrap();
+    let rtv_hash = rtv_shader.content_hash();
+    let mut rtv_f = flat_scene_frame();
+    rtv_f.surface_shaders.insert(17, rtv_shader);
+    rtv_f.instances.push(Instance::new(
+        1,
+        "rtv_cube",
+        Primitive::cube(0.5, 0.5, 0.5),
+        Vec3::ZERO,
+        Material::matte(0.5, 0.5, 0.5, 0.4).with_surface_shader(17, [[0.0; 4]; 4]),
+    ));
+    mv_r.render_to_view(&rtv_f, &host_view, 64, 64).unwrap();
+    let rtv_rep = mv_r.last_surface_shader_misses().unwrap().clone();
+    assert_eq!(rtv_rep.module_misses, 1);
+    assert_eq!(rtv_rep.pipeline_misses, 1);
+    assert_eq!(rtv_rep.pipelines[0].shader_key, 17);
+    assert_eq!(rtv_rep.pipelines[0].shader_hash, rtv_hash);
+    assert_eq!(rtv_rep.pipelines[0].target, SurfaceShaderTarget::Sdr);
+    assert_eq!(rtv_rep.pipelines[0].blend, SurfaceShaderBlend::Opaque);
+    assert!(rtv_rep.pipelines[0].module_compiled);
+
+    // Rejected in target_config (dimension mismatch before draw_views): must preserve rtv_rep.
+    assert!(mv_r.render_to_view(&rtv_f, &host_view, 32, 32).is_err());
+    assert_eq!(mv_r.last_surface_shader_misses(), Some(&rtv_rep));
+
+    // Rejected in PreparedFrame::prepare (NaN albedo before draw_views): must preserve rtv_rep.
+    let mut invalid_f = rtv_f.clone();
+    invalid_f.instances[0].material.albedo[0] = f32::NAN;
+    assert!(mv_r.render_to_view(&invalid_f, &host_view, 64, 64).is_err());
+    assert_eq!(mv_r.last_surface_shader_misses(), Some(&rtv_rep));
 }

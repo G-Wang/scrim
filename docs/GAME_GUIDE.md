@@ -399,9 +399,14 @@ Follow this order when authoring custom materials:
   variants for `(hdr_pipeline, transparent_background, msaa_samples)` plus `Hdr`
   planar-reflection variants alongside `warm_passes`' active built-in passes,
   separate from lazy `pick_visible_instance*` or different-format / `1×` /
-  opaque-bg probe bakes), and check `Frame::surface_shader_budget()`,
-  `Frame::texture_budget()`, and `Frame::custom_mesh_budget()` before hitting
-  validation caps.
+  opaque-bg probe bakes). If a later frame still reports
+  `surface_shader_pipeline_misses > 0`, read
+  `renderer.last_surface_shader_misses()` (`SurfaceShaderMissReport`) to see
+  each newly compiled `(shader_key, shader_hash, target, blend, skinned,
+  reflection_cw, sample_count, module_compiled)` variant (bounded to
+  `MAX_SURFACE_SHADER_MISS_DIAGNOSTICS = 64` with `overflow_pipelines`), and
+  check `Frame::surface_shader_budget()`, `Frame::texture_budget()`, and
+  `Frame::custom_mesh_budget()` before hitting validation caps.
 - **Respect pass scope:** `eval_surface` runs in the main color pass,
   planar-reflection pass, `Renderer::bake_reflection_probe`, and
   `Renderer::pick_visible_instance*` (`fs_pick`, opaque/alpha-cutout only).

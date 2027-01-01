@@ -103,7 +103,11 @@ pub use config::{
 };
 pub use mesh_cache::{MAX_CACHED_CUSTOM_MESHES, MAX_CUSTOM_MESH_CACHE_BYTES};
 pub use pick::PixelHit;
-pub use surface_shader::{MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES};
+pub use surface_shader::{
+    MAX_SURFACE_SHADER_CACHE_MODULES, MAX_SURFACE_SHADER_CACHE_PIPELINES,
+    MAX_SURFACE_SHADER_MISS_DIAGNOSTICS, SurfaceShaderBlend, SurfaceShaderMissReport,
+    SurfaceShaderPipelineMiss, SurfaceShaderTarget,
+};
 pub use texture::{MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES};
 pub use timing::{
     CpuTimingBreakdown, FrameTimingReport, GpuPassTiming, GpuTimingReport, GpuTimingStatus,
@@ -196,6 +200,7 @@ pub struct Renderer {
     highlight: Option<highlight::Highlight>,
     last_stats: Option<FrameRenderStats>,
     last_shadow_diagnostics: Vec<ViewShadowDiagnostics>,
+    last_surface_shader_misses: Option<SurfaceShaderMissReport>,
     timing: timing::TimingState,
     pick: Option<pick::PickState>,
 }
@@ -218,6 +223,17 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn surface_shader_cache_stats(&self) -> (usize, usize, usize, usize) {
         self.surface_shaders.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_surface_shader_miss_diagnostics_cap_for_test(&mut self, max_entries: usize) {
+        self.surface_shaders
+            .set_miss_diagnostics_cap_for_test(max_entries);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_compiled_surface_module_keys(&self) -> &[([u64; 2], u64)] {
+        self.surface_shaders.last_compiled_module_keys()
     }
 
     #[cfg(test)]
@@ -333,6 +349,26 @@ impl Renderer {
     #[inline]
     pub fn last_shadow_diagnostics(&self) -> &[ViewShadowDiagnostics] {
         &self.last_shadow_diagnostics
+    }
+
+    /// Returns bounded attribution details for `SurfaceShader` module and pipeline cache misses
+    /// on the most recent completed [`Renderer::render`], [`Renderer::render_prepared`],
+    /// [`Renderer::render_to_view`], [`Renderer::render_to_view_prepared`],
+    /// [`Renderer::render_to_view_paced`], [`Renderer::render_to_view_prepared_paced`], or
+    /// [`crate::MultiviewCapture::capture_frame`] call.
+    ///
+    /// Returns `None` before the first completed render. Warm frames record an empty report
+    /// (`is_empty() == true`) with zero heap allocation. The report resets on every successful
+    /// render, remains unchanged if a subsequent frame is rejected before completion (if a
+    /// failure occurs after pipeline commit during queue submission or readback, the previous
+    /// report stays intact and already-committed pipelines will not miss again on retry) or
+    /// during [`Self::warm_surface_shaders`], [`Self::warm_surface_shaders_prepared`],
+    /// [`Self::warm_passes`], [`Self::warm_passes_prepared`], [`Self::warm_passes_for_size`],
+    /// [`Self::warm_passes_for_size_prepared`], [`Self::bake_reflection_probe`], or
+    /// `pick_visible_instance*`, and never enters [`Frame::ir_hash`] or simulation hashes.
+    #[inline]
+    pub fn last_surface_shader_misses(&self) -> Option<&SurfaceShaderMissReport> {
+        self.last_surface_shader_misses.as_ref()
     }
 
     /// Enables or disables opt-in CPU preparation and optional GPU pass timing collection.
@@ -470,7 +506,7 @@ impl Renderer {
     /// Pre-compiles and caches every `SurfaceShader` WGSL module and render pipeline
     /// variant referenced by `frame` without submitting a GPU render pass, polling the
     /// queue, or mutating [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`],
-    /// or [`Self::last_frame_timing`].
+    /// [`Self::last_surface_shader_misses`], or [`Self::last_frame_timing`].
     ///
     /// Uses the exact same variant key selection as [`Self::render`] and
     /// [`Self::render_to_view`] across HDR/SDR target format, opaque/translucent/
@@ -526,7 +562,8 @@ impl Renderer {
     /// `frame.camera` falls back still resize the sun shadow atlas on first capture):
     /// - Never steps any simulation, submits GPU draw passes, uploads frame meshes/textures/uniforms,
     ///   advances `frame_seq`, or mutates [`Self::last_render_stats`],
-    ///   [`Self::last_shadow_diagnostics`], or [`Self::last_frame_timing`].
+    ///   [`Self::last_shadow_diagnostics`], [`Self::last_surface_shader_misses`], or
+    ///   [`Self::last_frame_timing`].
     /// - A second identical call is an exact no-op (`stats.is_noop() == true`).
     /// - Calling [`Self::warm_passes_for_size`] with new dimensions resizes only
     ///   size-dependent targets (`stats.total_pipelines_built() == 0`).

@@ -150,8 +150,8 @@ impl Renderer {
     /// - Post-FX (`bloom`, `depth_fog`, `fog_max_distance`, `local_fog_volumes`) is disabled
     ///   during capture, so any non-zero `environment.fog_density` evaluates inline exponential
     ///   distance fog directly in the cube-face pass.
-    /// - Preserves [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`], and
-    ///   [`Self::last_frame_timing`] untouched.
+    /// - Preserves [`Self::last_render_stats`], [`Self::last_shadow_diagnostics`],
+    ///   [`Self::last_surface_shader_misses`], and [`Self::last_frame_timing`] untouched.
     pub fn bake_reflection_probe(
         &mut self,
         frame: &crate::ir::Frame,
@@ -691,9 +691,9 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
 
                 let target_fmt = if use_hdr {
-                    surface_shader::SurfaceTargetFormat::Hdr
+                    surface_shader::SurfaceShaderTarget::Hdr
                 } else {
-                    surface_shader::SurfaceTargetFormat::Sdr
+                    surface_shader::SurfaceShaderTarget::Sdr
                 };
                 let face_fwd = Vec3::new(
                     uniforms.cam_fwd[0],
@@ -708,7 +708,7 @@ impl Renderer {
                     skin_translucent,
                     &ephemeral_surface_pipelines,
                     target_fmt,
-                    surface_shader::SurfaceBlendMode::Translucent,
+                    surface_shader::SurfaceShaderBlend::Translucent,
                     false,
                     1,
                     &self.shadow_bind_group,
