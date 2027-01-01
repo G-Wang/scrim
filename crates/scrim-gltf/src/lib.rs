@@ -77,6 +77,9 @@ pub const MAX_JOINTS: usize = 256;
 pub const MAX_ANIMATIONS: usize = 256;
 /// Maximum input keyframes per animation channel (matches `scrim-anim`).
 pub const MAX_KEYFRAMES: usize = 8_192;
+/// Maximum total decoded keyframes across all animations and channels in a single glTF asset
+/// (~20 MiB worst-case retained `Keyframe<Quat>` storage, preventing aliased-sampler OOM across clips).
+pub const MAX_TOTAL_ANIM_KEYFRAMES: usize = 1_048_576;
 /// Maximum textures / images per glTF asset (matches `scrim-render`).
 pub const MAX_TEXTURES: usize = 256;
 /// Maximum width or height of any decoded image (PNG, or JPEG with the `jpeg` feature; matches `scrim-render`).
