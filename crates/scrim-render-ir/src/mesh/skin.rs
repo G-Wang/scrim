@@ -1639,9 +1639,470 @@ fn bone_weight_for(inf: &SkinInfluence, bone: u16) -> f64 {
     w
 }
 
+/// Zero-cost instrumentation hook for verifying Tier A modifier culling without wall-clock
+/// benchmarks or production overhead.
+trait DqsWorkCounter {
+    #[inline]
+    fn on_crease_segment_query(&mut self) {}
+    #[inline]
+    fn on_muscle_bone_weight_check(&mut self) {}
+    #[inline]
+    fn on_muscle_segment_query(&mut self) {}
+    #[inline]
+    fn on_tile_culled_crease(&mut self) {}
+    #[inline]
+    fn on_tile_culled_muscle(&mut self) {}
+    #[inline]
+    fn on_sample_culled_crease(&mut self) {}
+    #[inline]
+    fn on_sample_culled_muscle(&mut self) {}
+}
+
+struct NoopDqsWorkCounter;
+impl DqsWorkCounter for NoopDqsWorkCounter {}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DqsTierAWorkStats {
+    crease_segment_queries: u64,
+    muscle_bone_weight_checks: u64,
+    muscle_segment_queries: u64,
+    tile_culled_creases: u64,
+    tile_culled_muscles: u64,
+    sample_culled_creases: u64,
+    sample_culled_muscles: u64,
+}
+
+#[cfg(test)]
+impl DqsWorkCounter for DqsTierAWorkStats {
+    #[inline]
+    fn on_crease_segment_query(&mut self) {
+        self.crease_segment_queries += 1;
+    }
+    #[inline]
+    fn on_muscle_bone_weight_check(&mut self) {
+        self.muscle_bone_weight_checks += 1;
+    }
+    #[inline]
+    fn on_muscle_segment_query(&mut self) {
+        self.muscle_segment_queries += 1;
+    }
+    #[inline]
+    fn on_tile_culled_crease(&mut self) {
+        self.tile_culled_creases += 1;
+    }
+    #[inline]
+    fn on_tile_culled_muscle(&mut self) {
+        self.tile_culled_muscles += 1;
+    }
+    #[inline]
+    fn on_sample_culled_crease(&mut self) {
+        self.sample_culled_creases += 1;
+    }
+    #[inline]
+    fn on_sample_culled_muscle(&mut self) {
+        self.sample_culled_muscles += 1;
+    }
+}
+
+/// Conservative `f64` AABB around segment `[p0, p1]` inflated by `radius` plus `64 * f64::EPSILON`
+/// rounding slack so any point strictly outside the box is guaranteed to satisfy `dist >= radius`.
+#[inline]
+fn conservative_segment_aabb(p0: [f64; 3], p1: [f64; 3], radius: f64) -> ([f64; 3], [f64; 3]) {
+    let mut min = [0.0_f64; 3];
+    let mut max = [0.0_f64; 3];
+    for k in 0..3 {
+        let s = dmath::max_f64(p0[k].abs(), p1[k].abs()) + radius;
+        let pad = radius + 64.0 * f64::EPSILON * s;
+        min[k] = dmath::min_f64(p0[k], p1[k]) - pad;
+        max[k] = dmath::max_f64(p0[k], p1[k]) + pad;
+    }
+    (min, max)
+}
+
+/// Returns `true` strictly when `p` lies outside `[min, max]` on at least one axis.
+/// Fails open (`false`) on `NaN` so malformed/non-finite samples are never skipped.
+#[inline]
+fn point_outside_aabb(p: [f64; 3], min: [f64; 3], max: [f64; 3]) -> bool {
+    p[0] < min[0]
+        || p[0] > max[0]
+        || p[1] < min[1]
+        || p[1] > max[1]
+        || p[2] < min[2]
+        || p[2] > max[2]
+}
+
+/// Returns `true` strictly when a tile's AABB inflated by `r_cum` (plus `16 * f64::EPSILON`
+/// coordinate-scaled rounding slack) is disjoint from `[b_min, b_max]`. Fails open (`false`) on
+/// `NaN`/`Inf`.
+#[inline]
+fn tile_disjoint_from_aabb(
+    tile_min: [f64; 3],
+    tile_max: [f64; 3],
+    r_cum: f64,
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+) -> bool {
+    let scale = dmath::max_f64(tile_min[0].abs(), tile_max[0].abs())
+        + dmath::max_f64(tile_min[1].abs(), tile_max[1].abs())
+        + dmath::max_f64(tile_min[2].abs(), tile_max[2].abs())
+        + r_cum;
+    let pad = r_cum + 16.0 * f64::EPSILON * scale;
+    (tile_max[0] + pad) < b_min[0]
+        || (tile_min[0] - pad) > b_max[0]
+        || (tile_max[1] + pad) < b_min[1]
+        || (tile_min[1] - pad) > b_max[1]
+        || (tile_max[2] + pad) < b_min[2]
+        || (tile_min[2] - pad) > b_max[2]
+}
+
+struct PreparedCreasePair {
+    bone_a: u16,
+    bone_b: u16,
+    a0: [f64; 3],
+    a1: [f64; 3],
+    b0: [f64; 3],
+    b1: [f64; 3],
+    ra: f64,
+    rb: f64,
+    bend_angle_rad: f64,
+    bulge_height: f64,
+    crease_band: f64,
+    dorsal_dir: Option<[f64; 3]>,
+    min: [f64; 3],
+    max: [f64; 3],
+    empty: bool,
+    max_disp: f64,
+}
+
+impl PreparedCreasePair {
+    fn from_spec(cp: &CapsuleCreasePair) -> Self {
+        let a0 = vec3_to_d3(cp.a_start);
+        let a1 = vec3_to_d3(cp.a_end);
+        let b0 = vec3_to_d3(cp.b_start);
+        let b1 = vec3_to_d3(cp.b_end);
+        let ra = f64::from(cp.a_radius);
+        let rb = f64::from(cp.b_radius);
+        let bend_angle_rad = f64::from(cp.bend_angle_rad);
+        let bulge_height = f64::from(cp.bulge_height);
+        let bulge_active = bulge_height > 0.0 && smoothstep_f64(0.35, 1.57, bend_angle_rad) > 0.0;
+        // When rim bulge is inactive (`bulge_height == 0.0` or `bend_gate == 0.0`), only the
+        // Voronoi clamp (`fa > 0.25 && fb > 0.25`, i.e. `da < ra && db < rb`) can move `pos`;
+        // otherwise the rim bulge uses `fa > 0 && fb > 0` (`da < 2*ra && db < 2*rb`). Both
+        // capsules must contain `pos`, so intersect their boxes.
+        let ra_sup = if bulge_active { 2.0 * ra } else { ra };
+        let rb_sup = if bulge_active { 2.0 * rb } else { rb };
+        let (min_a, max_a) = conservative_segment_aabb(a0, a1, ra_sup);
+        let (min_b, max_b) = conservative_segment_aabb(b0, b1, rb_sup);
+        let min = [
+            dmath::max_f64(min_a[0], min_b[0]),
+            dmath::max_f64(min_a[1], min_b[1]),
+            dmath::max_f64(min_a[2], min_b[2]),
+        ];
+        let max = [
+            dmath::min_f64(max_a[0], max_b[0]),
+            dmath::min_f64(max_a[1], max_b[1]),
+            dmath::min_f64(max_a[2], max_b[2]),
+        ];
+        let empty = min[0] > max[0] || min[1] > max[1] || min[2] > max[2];
+        // Voronoi clamp shifts by at most `0.5 * |sa - sb| <= 0.5 * max(ra, rb)` when `da < ra &&
+        // db < rb`; active rim bulge shifts by at most `bulge_height`.
+        let bulge_disp = if bulge_active { bulge_height } else { 0.0 };
+        let max_disp = (0.5 * dmath::max_f64(ra, rb) + bulge_disp) * (1.0 + 32.0 * f64::EPSILON);
+        Self {
+            bone_a: cp.bone_a,
+            bone_b: cp.bone_b,
+            a0,
+            a1,
+            b0,
+            b1,
+            ra,
+            rb,
+            bend_angle_rad,
+            bulge_height,
+            crease_band: f64::from(cp.crease_band),
+            dorsal_dir: cp.dorsal_dir.map(vec3_to_d3),
+            min,
+            max,
+            empty,
+            max_disp,
+        }
+    }
+}
+
+struct PreparedSoftPad {
+    bone_idx: Option<u16>,
+    center: [f64; 3],
+    n_prop: [f64; 3],
+    n_prop_len: f64,
+    palmar: [f64; 3],
+    a_patch: f64,
+    delta: f64,
+    r_in: f64,
+    r_out: f64,
+    peak: f64,
+    axial_flare: f64,
+    indent_active: bool,
+    bulge_active: bool,
+    active: bool,
+}
+
+impl PreparedSoftPad {
+    fn from_spec(pad: &SoftPadDeformSpec) -> Self {
+        let n_prop = vec3_to_d3(pad.prop_normal);
+        let a_patch = f64::from(pad.patch_radius);
+        let delta = f64::from(pad.indentation);
+        let r_in = f64::from(pad.bulge_inner_radius);
+        let r_out = f64::from(pad.bulge_outer_radius);
+        let peak = f64::from(pad.peak_radial_bulge);
+        let indent_active = a_patch > 1e-12 && delta > 0.0;
+        let bulge_active = peak > 0.0 && r_out > r_in;
+        Self {
+            bone_idx: pad.bone_idx,
+            center: vec3_to_d3(pad.contact_center),
+            n_prop,
+            n_prop_len: d3_len(n_prop),
+            palmar: vec3_to_d3(pad.palmar_dir),
+            a_patch,
+            delta,
+            r_in,
+            r_out,
+            peak,
+            axial_flare: f64::from(pad.axial_flare),
+            indent_active,
+            bulge_active,
+            active: indent_active || bulge_active,
+        }
+    }
+
+    #[inline]
+    fn max_disp(&self, w_max: f64) -> f64 {
+        let indent_bound = if self.indent_active {
+            self.delta * self.n_prop_len
+        } else {
+            0.0
+        };
+        let bulge_bound = if self.bulge_active {
+            self.peak * (1.0 + self.axial_flare * self.n_prop_len)
+        } else {
+            0.0
+        };
+        w_max * (indent_bound + bulge_bound) * (1.0 + 32.0 * f64::EPSILON)
+    }
+}
+
+struct PreparedMuscle {
+    bone_idx: Option<u16>,
+    o: [f64; 3],
+    ins: [f64; 3],
+    r_belly: f64,
+    peak: f64,
+    bulge_ratio: f64,
+    tension_mod: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+    active: bool,
+}
+
+impl PreparedMuscle {
+    fn from_spec(mus: &MuscleBellyDeformSpec) -> Self {
+        let o = vec3_to_d3(mus.origin);
+        let ins = vec3_to_d3(mus.insertion);
+        let r_belly = f64::from(mus.belly_radius);
+        let (min, max) = conservative_segment_aabb(o, ins, r_belly);
+        Self {
+            bone_idx: mus.bone_idx,
+            o,
+            ins,
+            r_belly,
+            peak: f64::from(mus.peak_displacement),
+            bulge_ratio: f64::from(mus.bulge_ratio),
+            tension_mod: 0.3 + 0.7 * f64::from(mus.tension_norm),
+            min,
+            max,
+            active: mus.peak_displacement > 0.0 && mus.bulge_ratio != 0.0,
+        }
+    }
+
+    #[inline]
+    fn max_disp(&self, w_max: f64) -> f64 {
+        // `bulge_ratio` may be negative (`[-0.20, 0.35]`), so bound magnitude via `.abs()`.
+        w_max * self.peak * self.bulge_ratio.abs() * self.tension_mod * (1.0 + 32.0 * f64::EPSILON)
+    }
+}
+
 /// Evaluates the closed-form Tier A analytical soft-tissue displacement `Δp(p, n)` for one
-/// DQS-skinned sample point `p` with unit DQS normal `n` and bone influence `inf`.
-fn eval_tier_a_displacement(
+/// DQS-skinned sample point `p` with unit DQS normal `n`, bone influence `inf`, and
+/// tile-filtered prepared descriptor indices, applying per-sample conservative `f64` AABB guards
+/// against the **current displaced point** `pos` while preserving exact modifier order and
+/// bit-identical floating-point results.
+#[allow(clippy::too_many_arguments)]
+fn eval_tier_a_displacement_prepared<C: DqsWorkCounter>(
+    p: [f64; 3],
+    n_dqs: [f64; 3],
+    inf: &SkinInfluence,
+    creases: &[PreparedCreasePair],
+    active_creases: &[usize],
+    pads: &[PreparedSoftPad],
+    active_pads: &[usize],
+    muscles: &[PreparedMuscle],
+    active_muscles: &[usize],
+    counter: &mut C,
+) -> Result<[f64; 3], Error> {
+    if active_creases.is_empty() && active_pads.is_empty() && active_muscles.is_empty() {
+        return Ok([0.0; 3]);
+    }
+    let mut pos = p;
+
+    // Stage 2: Simplified Vaillant adjacent-bone capsule crease clamp & rim bulge.
+    for &idx in active_creases {
+        let cp = &creases[idx];
+        if point_outside_aabb(pos, cp.min, cp.max) {
+            counter.on_sample_culled_crease();
+            continue;
+        }
+        counter.on_crease_segment_query();
+        let (ca, _) = scrim_math::sdf::closest_point_on_segment_f64(cp.a0, cp.a1, pos)
+            .map_err(|e| render_err(format!("dqs crease capsule A query failed: {e}")))?;
+        let (cb, _) = scrim_math::sdf::closest_point_on_segment_f64(cp.b0, cp.b1, pos)
+            .map_err(|e| render_err(format!("dqs crease capsule B query failed: {e}")))?;
+        let va = d3_sub(pos, ca);
+        let vb = d3_sub(pos, cb);
+        let da = d3_len(va);
+        let db = d3_len(vb);
+        let fa_lin = dmath::max_f64(0.0, 1.0 - da / (2.0 * cp.ra));
+        let fb_lin = dmath::max_f64(0.0, 1.0 - db / (2.0 * cp.rb));
+        let fa = fa_lin * fa_lin;
+        let fb = fb_lin * fb_lin;
+        if fa <= 0.0 || fb <= 0.0 {
+            continue;
+        }
+        let ga = if da > 1e-12 {
+            d3_scale(va, 1.0 / da)
+        } else {
+            n_dqs
+        };
+        let gb = if db > 1e-12 {
+            d3_scale(vb, 1.0 / db)
+        } else {
+            n_dqs
+        };
+        let g_dot = dmath::clamp_f64(d3_dot(ga, gb), -1.0, 1.0);
+
+        // Crease self-intersection clamp onto Voronoi separating surface `d_a - r_a == d_b - r_b`.
+        if fa > 0.25 && fb > 0.25 && g_dot < 0.0 {
+            let sa = da - cp.ra;
+            let sb = db - cp.rb;
+            let wa = bone_weight_for(inf, cp.bone_a);
+            let wb = bone_weight_for(inf, cp.bone_b);
+            if wa > wb || ((wa - wb).abs() <= 1e-9 && sa > sb) {
+                if sb < sa {
+                    pos = d3_add(pos, d3_scale(gb, 0.5 * (sa - sb)));
+                }
+            } else if sa < sb {
+                pos = d3_add(pos, d3_scale(ga, 0.5 * (sb - sa)));
+            }
+        }
+
+        // Localized crease rim bulge modulated by joint bend and gradient angle.
+        let u = dmath::max_f64(0.0, 1.0 - (fa - fb).abs() / cp.crease_band);
+        if u > 0.0 && cp.bulge_height > 0.0 {
+            let bend_gate = smoothstep_f64(0.35, 1.57, cp.bend_angle_rad);
+            let theta = f64::from(dmath::acos_clamped(g_dot as f32));
+            let ang_gate = smoothstep_f64(0.6, 2.5, theta);
+            let dorsal_gate = match cp.dorsal_dir {
+                Some(d) => 1.0 - smoothstep_f64(-0.15, 0.35, d3_dot(n_dqs, d)),
+                None => 1.0,
+            };
+            let amp = cp.bulge_height * bend_gate * (u * u) * ang_gate * dorsal_gate;
+            pos = d3_add(pos, d3_scale(n_dqs, amp));
+        }
+    }
+
+    // Stage 3: Soft-pad indentation flattening + exact `16 u^2 (1 - u)^2` annular lateral bulge.
+    // Note: indentation extends along the semi-infinite half-cylinder `h < 0`, so soft pads are
+    // not box-culled spatially (only statically inactive and zero-region-weight pads are skipped).
+    for &idx in active_pads {
+        let pad = &pads[idx];
+        let w_bone = match pad.bone_idx {
+            Some(bi) => bone_weight_for(inf, bi),
+            None => 1.0,
+        };
+        if w_bone <= 0.0 {
+            continue;
+        }
+        let m_palmar = smoothstep_f64(-0.15, 0.35, d3_dot(n_dqs, pad.palmar));
+        if m_palmar <= 0.0 {
+            continue;
+        }
+        let d_vec = d3_sub(pos, pad.center);
+        let h = d3_dot(d_vec, pad.n_prop);
+        let d_tan = d3_sub(d_vec, d3_scale(pad.n_prop, h));
+        let r = d3_len(d_tan);
+
+        // Indentation flatten inside contact patch when vertex penetrates below prop plane (`h < 0`).
+        if pad.a_patch > 1e-12 && pad.delta > 0.0 && r < pad.a_patch && h < 0.0 {
+            let rho = r / pad.a_patch;
+            let taper = 1.0 - rho * rho;
+            let lift = dmath::min_f64(-h, pad.delta) * taper * m_palmar * w_bone;
+            pos = d3_add(pos, d3_scale(pad.n_prop, lift));
+        }
+
+        // Volume-preserving `C^1` annular lateral bulge ring (`r_in < r < r_out`).
+        if pad.peak > 0.0 && pad.r_out > pad.r_in && r > pad.r_in && r < pad.r_out {
+            let axial_band = 1.0 - smoothstep_f64(0.75 * pad.r_out, 2.0 * pad.r_out, h.abs());
+            if axial_band > 0.0 {
+                let u = (r - pad.r_in) / (pad.r_out - pad.r_in);
+                let om = 1.0 - u;
+                let bell = 16.0 * (u * u) * (om * om);
+                let e_r = d3_scale(d_tan, 1.0 / r);
+                let flare = d3_add(e_r, d3_scale(pad.n_prop, pad.axial_flare));
+                let amp = pad.peak * bell * m_palmar * w_bone * axial_band;
+                pos = d3_add(pos, d3_scale(flare, amp));
+            }
+        }
+    }
+
+    // Stage 4: Constant-volume Hill muscle-belly radial bulge.
+    for &idx in active_muscles {
+        let mus = &muscles[idx];
+        let w_bone = match mus.bone_idx {
+            Some(bi) => {
+                counter.on_muscle_bone_weight_check();
+                bone_weight_for(inf, bi)
+            }
+            None => 1.0,
+        };
+        if w_bone <= 0.0 {
+            continue;
+        }
+        if point_outside_aabb(pos, mus.min, mus.max) {
+            counter.on_sample_culled_muscle();
+            continue;
+        }
+        counter.on_muscle_segment_query();
+        let (closest, t) = scrim_math::sdf::closest_point_on_segment_f64(mus.o, mus.ins, pos)
+            .map_err(|e| render_err(format!("dqs muscle belly query failed: {e}")))?;
+        let d_rad = d3_len(d3_sub(pos, closest));
+        if d_rad >= mus.r_belly {
+            continue;
+        }
+        let bell_t = 4.0 * t * (1.0 - t);
+        let e_long = bell_t * bell_t;
+        let rad_lin = 1.0 - d_rad / mus.r_belly;
+        let e_rad = rad_lin * rad_lin;
+        let w_m = w_bone * e_long * e_rad;
+        let amp = w_m * mus.peak * mus.bulge_ratio * mus.tension_mod;
+        pos = d3_add(pos, d3_scale(n_dqs, amp));
+    }
+
+    Ok(d3_sub(pos, p))
+}
+
+/// Evaluates the exact unculled Tier A analytical soft-tissue displacement `Δp(p, n)` — retained
+/// strictly under `#[cfg(test)]` as the bit-exact reference oracle for verifying spatial culling.
+#[cfg(test)]
+fn eval_tier_a_displacement_reference(
     p: [f64; 3],
     n_dqs: [f64; 3],
     inf: &SkinInfluence,
@@ -1684,7 +2145,6 @@ fn eval_tier_a_displacement(
         };
         let g_dot = dmath::clamp_f64(d3_dot(ga, gb), -1.0, 1.0);
 
-        // Crease self-intersection clamp onto Voronoi separating surface `d_a - r_a == d_b - r_b`.
         if fa > 0.25 && fb > 0.25 && g_dot < 0.0 {
             let sa = da - ra;
             let sb = db - rb;
@@ -1699,7 +2159,6 @@ fn eval_tier_a_displacement(
             }
         }
 
-        // Localized crease rim bulge modulated by joint bend and gradient angle.
         let band = f64::from(cp.crease_band);
         let u = dmath::max_f64(0.0, 1.0 - (fa - fb).abs() / band);
         if u > 0.0 && cp.bulge_height > 0.0 {
@@ -1739,7 +2198,6 @@ fn eval_tier_a_displacement(
         let d_tan = d3_sub(d_vec, d3_scale(n_prop, h));
         let r = d3_len(d_tan);
 
-        // Indentation flatten inside contact patch when vertex penetrates below prop plane (`h < 0`).
         let a_patch = f64::from(pad.patch_radius);
         let delta = f64::from(pad.indentation);
         if a_patch > 1e-12 && delta > 0.0 && r < a_patch && h < 0.0 {
@@ -1749,7 +2207,6 @@ fn eval_tier_a_displacement(
             pos = d3_add(pos, d3_scale(n_prop, lift));
         }
 
-        // Volume-preserving `C^1` annular lateral bulge ring (`r_in < r < r_out`).
         let r_in = f64::from(pad.bulge_inner_radius);
         let r_out = f64::from(pad.bulge_outer_radius);
         let peak = f64::from(pad.peak_radial_bulge);
@@ -1798,6 +2255,188 @@ fn eval_tier_a_displacement(
     Ok(d3_sub(pos, p))
 }
 
+#[inline]
+fn eval_dqs_vertex_pose(
+    i: usize,
+    v: &Vertex,
+    inf: &SkinInfluence,
+    dq_bones: &[DualQuatBone],
+) -> Result<([f64; 3], [f64; 3]), Error> {
+    let len_n = norm_sq(v.normal);
+    if !v.uv.iter().chain(&v.position).all(|c| c.is_finite())
+        || !len_n.is_finite()
+        || len_n <= 1e-12
+    {
+        return Err(render_err(format!("invalid dqs bind vertex[{i}]")));
+    }
+
+    // Deterministic antipodality reference: highest weight lane, tie-break smallest joint then lane.
+    let mut ref_lane = 0usize;
+    for l in 1..4 {
+        let wl = inf.weights[l];
+        let wr = inf.weights[ref_lane];
+        if wl > wr || (wl == wr && inf.joints[l] < inf.joints[ref_lane]) {
+            ref_lane = l;
+        }
+    }
+    let q_ref = dq_bones[usize::from(inf.joints[ref_lane])].qr;
+
+    let mut br = [0.0_f64; 4];
+    let mut bd = [0.0_f64; 4];
+    let mut b_scale = [0.0_f64; 3];
+    for l in 0..4 {
+        let w = f64::from(inf.weights[l]);
+        if w == 0.0 {
+            continue;
+        }
+        let bone = dq_bones[usize::from(inf.joints[l])];
+        let sign = if d4_dot(bone.qr, q_ref) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let ws = w * sign;
+        for k in 0..4 {
+            br[k] += ws * bone.qr[k];
+            bd[k] += ws * bone.qd[k];
+        }
+        for k in 0..3 {
+            b_scale[k] += w * bone.scale[k];
+        }
+    }
+
+    let norm_r = d4_dot(br, br).sqrt();
+    if !norm_r.is_finite() || norm_r <= 1e-6 {
+        return Err(render_err(format!(
+            "dqs vertex[{i}] blended dual quaternion norm {norm_r} is degenerate"
+        )));
+    }
+    let inv_r = 1.0 / norm_r;
+    let r = [br[0] * inv_r, br[1] * inv_r, br[2] * inv_r, br[3] * inv_r];
+    let d_raw = [bd[0] * inv_r, bd[1] * inv_r, bd[2] * inv_r, bd[3] * inv_r];
+    // Enforce exact unit-dual-quaternion orthogonality `r · d == 0`.
+    let rd = d4_dot(r, d_raw);
+    let d = [
+        d_raw[0] - r[0] * rd,
+        d_raw[1] - r[1] * rd,
+        d_raw[2] - r[2] * rd,
+        d_raw[3] - r[3] * rd,
+    ];
+
+    let vr = [r[0], r[1], r[2]];
+    let wr = r[3];
+    let vd = [d[0], d[1], d[2]];
+    let wd = d[3];
+
+    // Scale bind position & cofactor-scale bind normal before unit-quaternion rotation.
+    let p_s = [
+        f64::from(v.position[0]) * b_scale[0],
+        f64::from(v.position[1]) * b_scale[1],
+        f64::from(v.position[2]) * b_scale[2],
+    ];
+    let p_rot = d3_add(
+        p_s,
+        d3_scale(
+            d3_cross(vr, d3_add(d3_cross(vr, p_s), d3_scale(p_s, wr))),
+            2.0,
+        ),
+    );
+    let t_dqs = d3_scale(
+        d3_add(d3_sub(d3_scale(vd, wr), d3_scale(vr, wd)), d3_cross(vr, vd)),
+        2.0,
+    );
+    let p_dqs = d3_add(p_rot, t_dqs);
+
+    let n_cof = [
+        f64::from(v.normal[0]) * (b_scale[1] * b_scale[2]),
+        f64::from(v.normal[1]) * (b_scale[2] * b_scale[0]),
+        f64::from(v.normal[2]) * (b_scale[0] * b_scale[1]),
+    ];
+    let n_rot = d3_add(
+        n_cof,
+        d3_scale(
+            d3_cross(vr, d3_add(d3_cross(vr, n_cof), d3_scale(n_cof, wr))),
+            2.0,
+        ),
+    );
+    let n_rot_len = d3_len(n_rot);
+    if !n_rot_len.is_finite() || n_rot_len <= 1e-12 {
+        return Err(render_err(format!(
+            "dqs vertex[{i}] produced degenerate rotated normal"
+        )));
+    }
+    let n_dqs = d3_scale(n_rot, 1.0 / n_rot_len);
+    Ok((p_dqs, n_dqs))
+}
+
+#[inline]
+fn finalize_dqs_vertex(
+    i: usize,
+    v: &Vertex,
+    p_final: [f64; 3],
+    n_final: [f64; 3],
+) -> Result<Vertex, Error> {
+    let out_pos = [
+        c0(p_final[0] as f32),
+        c0(p_final[1] as f32),
+        c0(p_final[2] as f32),
+    ];
+    let out_nrm = [n_final[0] as f32, n_final[1] as f32, n_final[2] as f32];
+    let out_n_sq = norm_sq(out_nrm);
+    if !out_pos.iter().all(|c| c.is_finite())
+        || !out_nrm.iter().all(|c| c.is_finite())
+        || !out_n_sq.is_finite()
+        || out_n_sq <= 1e-12
+    {
+        return Err(render_err(format!(
+            "dqs vertex[{i}] produced non-finite position or degenerate normal"
+        )));
+    }
+    let inv_n32 = 1.0 / out_n_sq.sqrt();
+    Ok(Vertex::new(
+        out_pos,
+        [
+            c0(out_nrm[0] * inv_n32),
+            c0(out_nrm[1] * inv_n32),
+            c0(out_nrm[2] * inv_n32),
+        ],
+        [c0(v.uv[0]), c0(v.uv[1])],
+    ))
+}
+
+/// Accumulates per-bone maximum summed vertex weight for one vertex into `tile_max_w`,
+/// accurately summing duplicate joint lanes (weights may sum up to `1.001`).
+#[inline]
+fn accum_tile_bone_weights(inf: &SkinInfluence, tile_max_w: &mut [f64]) {
+    for l in 0..4 {
+        let w = f64::from(inf.weights[l]);
+        if w == 0.0 {
+            continue;
+        }
+        let bi = inf.joints[l];
+        let mut seen = false;
+        for prev in 0..l {
+            if inf.weights[prev] != 0.0 && inf.joints[prev] == bi {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            continue;
+        }
+        let mut sum_w = w;
+        for m in (l + 1)..4 {
+            if inf.joints[m] == bi {
+                sum_w += f64::from(inf.weights[m]);
+            }
+        }
+        let slot = &mut tile_max_w[usize::from(bi)];
+        if sum_w > *slot {
+            *slot = sum_w;
+        }
+    }
+}
+
 /// Deforms a bind mesh into `out_vertices` using pure-`f64` **Dual Quaternion Skinning**
 /// (Kavan et al. 2008 — zero candy-wrapper twist collapse) followed by optional closed-form
 /// Tier A analytical soft-tissue modifiers (Vaillant-inspired capsule crease clamping/bulge,
@@ -1813,6 +2452,28 @@ pub fn skin_vertices_dqs_into(
     palette: &[[f32; 16]],
     deform: &TierADeformParams<'_>,
     out_vertices: &mut [Vertex],
+) -> Result<(), Error> {
+    let mut noop = NoopDqsWorkCounter;
+    skin_vertices_dqs_into_inner(
+        bind_vertices,
+        influences,
+        palette,
+        deform,
+        out_vertices,
+        &mut noop,
+    )
+}
+
+/// Fixed vertex tile size for exact region-level modifier culling (bit-identical output).
+const DQS_DEFORM_TILE: usize = 1024;
+
+fn skin_vertices_dqs_into_inner<C: DqsWorkCounter>(
+    bind_vertices: &[Vertex],
+    influences: &[SkinInfluence],
+    palette: &[[f32; 16]],
+    deform: &TierADeformParams<'_>,
+    out_vertices: &mut [Vertex],
+    counter: &mut C,
 ) -> Result<(), Error> {
     if bind_vertices.len() != out_vertices.len() || bind_vertices.len() != influences.len() {
         return Err(render_err(format!(
@@ -1836,119 +2497,172 @@ pub fn skin_vertices_dqs_into(
         || !deform.muscles.is_empty();
     let mut staged = Vec::with_capacity(bind_vertices.len());
 
-    for (i, (v, inf)) in bind_vertices.iter().zip(influences).enumerate() {
-        let len_n = norm_sq(v.normal);
-        if !v.uv.iter().chain(&v.position).all(|c| c.is_finite())
-            || !len_n.is_finite()
-            || len_n <= 1e-12
-        {
-            return Err(render_err(format!("invalid dqs bind vertex[{i}]")));
+    if !has_deform {
+        for (i, (v, inf)) in bind_vertices.iter().zip(influences).enumerate() {
+            let (p_dqs, n_dqs) = eval_dqs_vertex_pose(i, v, inf, &dq_bones)?;
+            staged.push(finalize_dqs_vertex(i, v, p_dqs, n_dqs)?);
+        }
+        out_vertices.copy_from_slice(&staged);
+        return Ok(());
+    }
+
+    // Meter-scale finite-difference tangent step (0.1 mm, tuned for anatomical
+    // finger/hand/limb meshes in SI meters).
+    const FD_EPS: f64 = 1.0e-4;
+
+    let prepared_creases: Vec<PreparedCreasePair> = deform
+        .crease_pairs
+        .iter()
+        .map(PreparedCreasePair::from_spec)
+        .collect();
+    let prepared_pads: Vec<PreparedSoftPad> = deform
+        .soft_pads
+        .iter()
+        .map(PreparedSoftPad::from_spec)
+        .collect();
+    let prepared_muscles: Vec<PreparedMuscle> = deform
+        .muscles
+        .iter()
+        .map(PreparedMuscle::from_spec)
+        .collect();
+
+    let need_bone_weights = prepared_pads
+        .iter()
+        .any(|p| p.active && p.bone_idx.is_some())
+        || prepared_muscles
+            .iter()
+            .any(|m| m.active && m.bone_idx.is_some());
+    let mut tile_max_w = if need_bone_weights {
+        vec![0.0_f64; palette.len()]
+    } else {
+        Vec::new()
+    };
+
+    let tile_cap = bind_vertices.len().min(DQS_DEFORM_TILE);
+    let mut tile_poses: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(tile_cap);
+    let mut active_creases: Vec<usize> = Vec::with_capacity(prepared_creases.len());
+    let mut active_pads: Vec<usize> = Vec::with_capacity(prepared_pads.len());
+    let mut active_muscles: Vec<usize> = Vec::with_capacity(prepared_muscles.len());
+
+    let n_verts = bind_vertices.len();
+    let mut tile_start = 0usize;
+    while tile_start < n_verts {
+        let tile_end = (tile_start + DQS_DEFORM_TILE).min(n_verts);
+        tile_poses.clear();
+        if need_bone_weights {
+            tile_max_w.fill(0.0);
         }
 
-        // Deterministic antipodality reference: highest weight lane, tie-break smallest joint then lane.
-        let mut ref_lane = 0usize;
-        for l in 1..4 {
-            let wl = inf.weights[l];
-            let wr = inf.weights[ref_lane];
-            if wl > wr || (wl == wr && inf.joints[l] < inf.joints[ref_lane]) {
-                ref_lane = l;
-            }
-        }
-        let q_ref = dq_bones[usize::from(inf.joints[ref_lane])].qr;
-
-        let mut br = [0.0_f64; 4];
-        let mut bd = [0.0_f64; 4];
-        let mut b_scale = [0.0_f64; 3];
-        for l in 0..4 {
-            let w = f64::from(inf.weights[l]);
-            if w == 0.0 {
-                continue;
-            }
-            let bone = dq_bones[usize::from(inf.joints[l])];
-            let sign = if d4_dot(bone.qr, q_ref) < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            let ws = w * sign;
-            for k in 0..4 {
-                br[k] += ws * bone.qr[k];
-                bd[k] += ws * bone.qd[k];
+        let mut tile_min = [f64::INFINITY; 3];
+        let mut tile_max = [f64::NEG_INFINITY; 3];
+        for i in tile_start..tile_end {
+            let v = &bind_vertices[i];
+            let inf = &influences[i];
+            let (p_dqs, n_dqs) = eval_dqs_vertex_pose(i, v, inf, &dq_bones)?;
+            if !p_dqs[0].is_finite() || !p_dqs[1].is_finite() || !p_dqs[2].is_finite() {
+                return Err(render_err(format!(
+                    "dqs vertex[{i}] produced non-finite position or degenerate normal"
+                )));
             }
             for k in 0..3 {
-                b_scale[k] += w * bone.scale[k];
+                tile_min[k] = dmath::min_f64(tile_min[k], p_dqs[k]);
+                tile_max[k] = dmath::max_f64(tile_max[k], p_dqs[k]);
             }
+            if need_bone_weights {
+                accum_tile_bone_weights(inf, &mut tile_max_w);
+            }
+            tile_poses.push((p_dqs, n_dqs));
         }
 
-        let norm_r = d4_dot(br, br).sqrt();
-        if !norm_r.is_finite() || norm_r <= 1e-6 {
-            return Err(render_err(format!(
-                "dqs vertex[{i}] blended dual quaternion norm {norm_r} is degenerate"
-            )));
-        }
-        let inv_r = 1.0 / norm_r;
-        let r = [br[0] * inv_r, br[1] * inv_r, br[2] * inv_r, br[3] * inv_r];
-        let d_raw = [bd[0] * inv_r, bd[1] * inv_r, bd[2] * inv_r, bd[3] * inv_r];
-        // Enforce exact unit-dual-quaternion orthogonality `r · d == 0`.
-        let rd = d4_dot(r, d_raw);
-        let d = [
-            d_raw[0] - r[0] * rd,
-            d_raw[1] - r[1] * rd,
-            d_raw[2] - r[2] * rd,
-            d_raw[3] - r[3] * rd,
-        ];
-
-        let vr = [r[0], r[1], r[2]];
-        let wr = r[3];
-        let vd = [d[0], d[1], d[2]];
-        let wd = d[3];
-
-        // Scale bind position & cofactor-scale bind normal before unit-quaternion rotation.
-        let p_s = [
-            f64::from(v.position[0]) * b_scale[0],
-            f64::from(v.position[1]) * b_scale[1],
-            f64::from(v.position[2]) * b_scale[2],
-        ];
-        let p_rot = d3_add(
-            p_s,
-            d3_scale(
-                d3_cross(vr, d3_add(d3_cross(vr, p_s), d3_scale(p_s, wr))),
-                2.0,
+        // Build per-tile active modifier lists in exact original declaration order, advancing a
+        // conservative cumulative displacement bound `r_cum` for every retained modifier so a
+        // preceding modifier pushing vertices into a later modifier's AABB never causes false
+        // culling (and tangent FD probes stay inside `r_cum` from the start). Every retained
+        // modifier charges coordinate-scaled `d3_add` rounding slack (`16 * eps * (tile_abs + next)`)
+        // so up to 320 sequential outward `f64` roundings at large coordinates can never outrun
+        // `r_cum`.
+        active_creases.clear();
+        active_pads.clear();
+        active_muscles.clear();
+        let tile_abs = dmath::max_f64(
+            dmath::max_f64(tile_min[0].abs(), tile_max[0].abs()),
+            dmath::max_f64(
+                dmath::max_f64(tile_min[1].abs(), tile_max[1].abs()),
+                dmath::max_f64(tile_min[2].abs(), tile_max[2].abs()),
             ),
         );
-        let t_dqs = d3_scale(
-            d3_add(d3_sub(d3_scale(vd, wr), d3_scale(vr, wd)), d3_cross(vr, vd)),
-            2.0,
-        );
-        let p_dqs = d3_add(p_rot, t_dqs);
+        let mut r_cum = if deform.recompute_normals_fd {
+            let base = FD_EPS * (1.0 + 128.0 * f64::EPSILON);
+            base + 16.0 * f64::EPSILON * (tile_abs + base)
+        } else {
+            0.0
+        };
 
-        let n_cof = [
-            f64::from(v.normal[0]) * (b_scale[1] * b_scale[2]),
-            f64::from(v.normal[1]) * (b_scale[2] * b_scale[0]),
-            f64::from(v.normal[2]) * (b_scale[0] * b_scale[1]),
-        ];
-        let n_rot = d3_add(
-            n_cof,
-            d3_scale(
-                d3_cross(vr, d3_add(d3_cross(vr, n_cof), d3_scale(n_cof, wr))),
-                2.0,
-            ),
-        );
-        let n_rot_len = d3_len(n_rot);
-        if !n_rot_len.is_finite() || n_rot_len <= 1e-12 {
-            return Err(render_err(format!(
-                "dqs vertex[{i}] produced degenerate rotated normal"
-            )));
+        for (idx, cp) in prepared_creases.iter().enumerate() {
+            if cp.empty || tile_disjoint_from_aabb(tile_min, tile_max, r_cum, cp.min, cp.max) {
+                counter.on_tile_culled_crease();
+                continue;
+            }
+            active_creases.push(idx);
+            let next = r_cum + cp.max_disp;
+            r_cum = next + 16.0 * f64::EPSILON * (tile_abs + next);
         }
-        let n_dqs = d3_scale(n_rot, 1.0 / n_rot_len);
 
-        let (p_final, n_final) = if has_deform {
-            let disp0 = eval_tier_a_displacement(p_dqs, n_dqs, inf, deform)?;
+        for (idx, pad) in prepared_pads.iter().enumerate() {
+            if !pad.active {
+                continue;
+            }
+            let w_max = match pad.bone_idx {
+                Some(bi) => tile_max_w[usize::from(bi)],
+                None => 1.0,
+            };
+            if w_max <= 0.0 {
+                continue;
+            }
+            active_pads.push(idx);
+            let d_pad = pad.max_disp(w_max);
+            let next = r_cum + d_pad;
+            r_cum = next + 16.0 * f64::EPSILON * (tile_abs + next);
+        }
+
+        for (idx, mus) in prepared_muscles.iter().enumerate() {
+            if !mus.active {
+                counter.on_tile_culled_muscle();
+                continue;
+            }
+            let w_max = match mus.bone_idx {
+                Some(bi) => tile_max_w[usize::from(bi)],
+                None => 1.0,
+            };
+            if w_max <= 0.0 || tile_disjoint_from_aabb(tile_min, tile_max, r_cum, mus.min, mus.max)
+            {
+                counter.on_tile_culled_muscle();
+                continue;
+            }
+            active_muscles.push(idx);
+            let d_mus = mus.max_disp(w_max);
+            let next = r_cum + d_mus;
+            r_cum = next + 16.0 * f64::EPSILON * (tile_abs + next);
+        }
+
+        for (local_i, &(p_dqs, n_dqs)) in tile_poses.iter().enumerate() {
+            let i = tile_start + local_i;
+            let v = &bind_vertices[i];
+            let inf = &influences[i];
+            let disp0 = eval_tier_a_displacement_prepared(
+                p_dqs,
+                n_dqs,
+                inf,
+                &prepared_creases,
+                &active_creases,
+                &prepared_pads,
+                &active_pads,
+                &prepared_muscles,
+                &active_muscles,
+                counter,
+            )?;
             let p_def = d3_add(p_dqs, disp0);
             let n_def = if deform.recompute_normals_fd {
-                // Meter-scale finite-difference tangent step (0.1 mm, tuned for anatomical
-                // finger/hand/limb meshes in SI meters).
-                const FD_EPS: f64 = 1.0e-4;
                 let ref_axis = if n_dqs[1].abs() < 0.9 {
                     [0.0, 1.0, 0.0]
                 } else {
@@ -1963,11 +2677,33 @@ pub fn skin_vertices_dqs_into(
                     let p2_base = d3_add(p_dqs, d3_scale(t2, FD_EPS));
                     let p1 = d3_add(
                         p1_base,
-                        eval_tier_a_displacement(p1_base, n_dqs, inf, deform)?,
+                        eval_tier_a_displacement_prepared(
+                            p1_base,
+                            n_dqs,
+                            inf,
+                            &prepared_creases,
+                            &active_creases,
+                            &prepared_pads,
+                            &active_pads,
+                            &prepared_muscles,
+                            &active_muscles,
+                            counter,
+                        )?,
                     );
                     let p2 = d3_add(
                         p2_base,
-                        eval_tier_a_displacement(p2_base, n_dqs, inf, deform)?,
+                        eval_tier_a_displacement_prepared(
+                            p2_base,
+                            n_dqs,
+                            inf,
+                            &prepared_creases,
+                            &active_creases,
+                            &prepared_pads,
+                            &active_pads,
+                            &prepared_muscles,
+                            &active_muscles,
+                            counter,
+                        )?,
                     );
                     let e1 = d3_sub(p1, p_def);
                     let e2 = d3_sub(p2, p_def);
@@ -1989,37 +2725,10 @@ pub fn skin_vertices_dqs_into(
             } else {
                 n_dqs
             };
-            (p_def, n_def)
-        } else {
-            (p_dqs, n_dqs)
-        };
-
-        let out_pos = [
-            c0(p_final[0] as f32),
-            c0(p_final[1] as f32),
-            c0(p_final[2] as f32),
-        ];
-        let out_nrm = [n_final[0] as f32, n_final[1] as f32, n_final[2] as f32];
-        let out_n_sq = norm_sq(out_nrm);
-        if !out_pos.iter().all(|c| c.is_finite())
-            || !out_nrm.iter().all(|c| c.is_finite())
-            || !out_n_sq.is_finite()
-            || out_n_sq <= 1e-12
-        {
-            return Err(render_err(format!(
-                "dqs vertex[{i}] produced non-finite position or degenerate normal"
-            )));
+            staged.push(finalize_dqs_vertex(i, v, p_def, n_def)?);
         }
-        let inv_n32 = 1.0 / out_n_sq.sqrt();
-        staged.push(Vertex::new(
-            out_pos,
-            [
-                c0(out_nrm[0] * inv_n32),
-                c0(out_nrm[1] * inv_n32),
-                c0(out_nrm[2] * inv_n32),
-            ],
-            [c0(v.uv[0]), c0(v.uv[1])],
-        ));
+
+        tile_start = tile_end;
     }
 
     out_vertices.copy_from_slice(&staged);
@@ -2419,5 +3128,1270 @@ mod prevalidated_tests {
             tel_mixed.cofactor_fallbacks, 1,
             "only v1 with tiny normal should trigger cofactor fallback"
         );
+    }
+}
+
+#[cfg(test)]
+mod dqs_culling_tests {
+    use super::*;
+    use scrim_core::glam::{Mat4, Vec3};
+    use scrim_math::spatial::quat_from_axis_angle;
+
+    /// Unculled reference evaluator calling `eval_tier_a_displacement_reference` verbatim on every
+    /// vertex and FD sample — serves as the exact bit-for-bit (`to_bits()`) oracle.
+    fn skin_vertices_dqs_reference(
+        bind_vertices: &[Vertex],
+        influences: &[SkinInfluence],
+        palette: &[[f32; 16]],
+        deform: &TierADeformParams<'_>,
+        out_vertices: &mut [Vertex],
+    ) -> Result<(), Error> {
+        if bind_vertices.len() != out_vertices.len() || bind_vertices.len() != influences.len() {
+            return Err(render_err("length mismatch".to_string()));
+        }
+        validate_skin_palette(palette)?;
+        validate_skin_influences(influences, palette.len())?;
+        validate_tier_a_deform(deform, palette.len())?;
+        let mut dq_bones = Vec::with_capacity(palette.len());
+        for (bi, mat) in palette.iter().enumerate() {
+            dq_bones.push(decompose_bone_dual_quat(mat, bi)?);
+        }
+        let has_deform = !deform.crease_pairs.is_empty()
+            || !deform.soft_pads.is_empty()
+            || !deform.muscles.is_empty();
+        let mut staged = Vec::with_capacity(bind_vertices.len());
+        for (i, (v, inf)) in bind_vertices.iter().zip(influences).enumerate() {
+            let (p_dqs, n_dqs) = eval_dqs_vertex_pose(i, v, inf, &dq_bones)?;
+            let (p_final, n_final) = if has_deform {
+                let disp0 = eval_tier_a_displacement_reference(p_dqs, n_dqs, inf, deform)?;
+                let p_def = d3_add(p_dqs, disp0);
+                let n_def = if deform.recompute_normals_fd {
+                    const FD_EPS: f64 = 1.0e-4;
+                    let ref_axis = if n_dqs[1].abs() < 0.9 {
+                        [0.0, 1.0, 0.0]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let t1_raw = d3_cross(ref_axis, n_dqs);
+                    let t1_len = d3_len(t1_raw);
+                    if t1_len > 1e-12 {
+                        let t1 = d3_scale(t1_raw, 1.0 / t1_len);
+                        let t2 = d3_cross(n_dqs, t1);
+                        let p1_base = d3_add(p_dqs, d3_scale(t1, FD_EPS));
+                        let p2_base = d3_add(p_dqs, d3_scale(t2, FD_EPS));
+                        let p1 = d3_add(
+                            p1_base,
+                            eval_tier_a_displacement_reference(p1_base, n_dqs, inf, deform)?,
+                        );
+                        let p2 = d3_add(
+                            p2_base,
+                            eval_tier_a_displacement_reference(p2_base, n_dqs, inf, deform)?,
+                        );
+                        let e1 = d3_sub(p1, p_def);
+                        let e2 = d3_sub(p2, p_def);
+                        let c = d3_cross(e1, e2);
+                        let cl = d3_len(c);
+                        if cl.is_finite() && cl > 1e-12 {
+                            let cand = d3_scale(c, 1.0 / cl);
+                            if d3_dot(cand, n_dqs) > 0.0 {
+                                cand
+                            } else {
+                                n_dqs
+                            }
+                        } else {
+                            n_dqs
+                        }
+                    } else {
+                        n_dqs
+                    }
+                } else {
+                    n_dqs
+                };
+                (p_def, n_def)
+            } else {
+                (p_dqs, n_dqs)
+            };
+            staged.push(finalize_dqs_vertex(i, v, p_final, n_final)?);
+        }
+        out_vertices.copy_from_slice(&staged);
+        Ok(())
+    }
+
+    fn assert_vertices_bit_exact(actual: &[Vertex], expected: &[Vertex], label: &str) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{label}: vertex count mismatch"
+        );
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            for k in 0..3 {
+                assert_eq!(
+                    a.position[k].to_bits(),
+                    e.position[k].to_bits(),
+                    "{label}: vertex[{i}].position[{k}] mismatch: actual={} expected={}",
+                    a.position[k],
+                    e.position[k]
+                );
+                assert_eq!(
+                    a.normal[k].to_bits(),
+                    e.normal[k].to_bits(),
+                    "{label}: vertex[{i}].normal[{k}] mismatch: actual={} expected={}",
+                    a.normal[k],
+                    e.normal[k]
+                );
+            }
+            for k in 0..2 {
+                assert_eq!(
+                    a.uv[k].to_bits(),
+                    e.uv[k].to_bits(),
+                    "{label}: vertex[{i}].uv[{k}] mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue_337_repro_work_counter_invariance_and_bit_exact_parity() {
+        let bind: Vec<Vertex> = (0..128)
+            .flat_map(|j| {
+                (0..256).map(move |i| {
+                    Vertex::new(
+                        [(i as f32 - 128.0) * 0.001, 0.0, (j as f32 - 64.0) * 0.001],
+                        [0.0, 1.0, 0.0],
+                        [i as f32 / 256.0, j as f32 / 128.0],
+                    )
+                })
+            })
+            .collect();
+        let weights = vec![SkinInfluence::rigid(0); bind.len()];
+        let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+        let local = MuscleBellyDeformSpec {
+            origin: Vec3::new(-0.13, 0.0, 0.0),
+            insertion: Vec3::new(0.13, 0.0, 0.0),
+            belly_radius: 0.03,
+            peak_displacement: 0.008,
+            bulge_ratio: 0.2,
+            tension_norm: 0.7,
+            bone_idx: Some(0),
+        };
+
+        // Reference unculled (1, 0) output
+        let mut ref_out = bind.clone();
+        let ref_muscles = [local];
+        skin_vertices_dqs_reference(
+            &bind,
+            &weights,
+            &pose,
+            &TierADeformParams {
+                muscles: &ref_muscles,
+                ..Default::default()
+            },
+            &mut ref_out,
+        )
+        .unwrap();
+
+        let mut base_stats: Option<DqsTierAWorkStats> = None;
+        for (count, extra_bone) in [(1usize, 0u16), (8, 0), (64, 0), (64, 1)] {
+            let mut muscles = vec![local];
+            for i in 1..count {
+                let dz = Vec3::Z * (0.5 + i as f32 * 0.08);
+                muscles.push(MuscleBellyDeformSpec {
+                    origin: local.origin + dz,
+                    insertion: local.insertion + dz,
+                    bone_idx: Some(extra_bone),
+                    ..local
+                });
+            }
+            let opts = TierADeformParams {
+                muscles: &muscles,
+                ..Default::default()
+            };
+            let mut out = bind.clone();
+            let mut stats = DqsTierAWorkStats::default();
+            skin_vertices_dqs_into_inner(&bind, &weights, &pose, &opts, &mut out, &mut stats)
+                .unwrap();
+
+            assert_vertices_bit_exact(&out, &ref_out, &format!("repro ({count}, {extra_bone})"));
+
+            // Verify non-vacuous deformation matches Issue #337's 15,360 modified vertices
+            // (rows strictly inside have position + normal changes; boundary rows have FD normal changes).
+            let changed = out
+                .iter()
+                .zip(&bind)
+                .filter(|(a, b)| a.position != b.position || a.normal != b.normal)
+                .count();
+            assert_eq!(changed, 15_360);
+
+            if let Some(ref base) = base_stats {
+                assert_eq!(
+                    stats.muscle_segment_queries, base.muscle_segment_queries,
+                    "({count}, {extra_bone}) must do zero extra segment queries for distant muscles"
+                );
+                assert_eq!(
+                    stats.muscle_bone_weight_checks, base.muscle_bone_weight_checks,
+                    "({count}, {extra_bone}) must do zero extra per-vertex weight checks for distant muscles"
+                );
+                assert_eq!(
+                    stats.tile_culled_muscles,
+                    base.tile_culled_muscles + ((count - 1) * 32) as u64,
+                    "every tile (32 tiles of 1024 vertices) must cull all {} distant extras on top of baseline local-muscle tile culls",
+                    count - 1
+                );
+            } else {
+                // Even for (1, 0), Layer A + Layer B must skip the out-of-range half of the grid.
+                let unculled_queries = (bind.len() as u64) * 3;
+                assert!(
+                    stats.muscle_segment_queries < unculled_queries * 2 / 3,
+                    "expected Layer A/B to cull distant rows even on (1, 0); got {} vs {unculled_queries}",
+                    stats.muscle_segment_queries
+                );
+                assert!(stats.muscle_segment_queries > 0);
+                assert!(
+                    stats.tile_culled_muscles >= 16,
+                    "expected out-of-range tiles of local muscle to be tile-culled too; got {}",
+                    stats.tile_culled_muscles
+                );
+                assert!(
+                    stats.sample_culled_muscles > 0,
+                    "expected Layer A per-sample AABB culling on boundary tiles"
+                );
+                base_stats = Some(stats);
+            }
+        }
+    }
+
+    #[test]
+    fn issue_337_boundary_push_in_weights_creases_pads_and_atomicity() {
+        let pose = [
+            Mat4::IDENTITY.to_cols_array(),
+            Mat4::from_rotation_translation(
+                quat_from_axis_angle(Vec3::Y, 2.9),
+                Vec3::new(0.25, -0.1, 0.15),
+            )
+            .to_cols_array(),
+            Mat4::from_translation(Vec3::new(500.0, -400.0, 300.0)).to_cols_array(),
+            // Bone 3 has rot_y(-2.9), whose real quaternion is antipodal to bone 1's rot_y(+2.9)
+            // (`d4_dot(q1, q3) ≈ -0.971 < 0`), genuinely exercising DQS hemisphere sign-flip!
+            Mat4::from_rotation_translation(
+                quat_from_axis_angle(Vec3::Y, -2.9),
+                Vec3::new(0.25, -0.1, 0.15),
+            )
+            .to_cols_array(),
+        ];
+        let dq1 = decompose_bone_dual_quat(&pose[1], 1).unwrap();
+        let dq3 = decompose_bone_dual_quat(&pose[3], 3).unwrap();
+        assert!(
+            d4_dot(dq1.qr, dq3.qr) < 0.0,
+            "bones 1 and 3 must have strictly negative quaternion dot product to exercise hemisphere flip"
+        );
+
+        // 1. Near-radius boundaries + FD tangent crossing (p_dqs strictly outside r_belly,
+        //    p_dqs + t1*FD_EPS strictly inside r_belly) with both FD on and FD off.
+        {
+            let r = 0.05_f32;
+            let mus = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.0),
+                insertion: Vec3::new(0.1, 0.0, 0.0),
+                belly_radius: r,
+                peak_displacement: 0.012,
+                bulge_ratio: 0.30,
+                tension_norm: 0.9,
+                bone_idx: Some(0),
+            };
+            // Include vertices spanning strict interior, boundary +/-1 ULP, and FD probe distance.
+            let bind = vec![
+                Vertex::new([0.0, 0.0, r - 1e-5], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new(
+                    [0.0, 0.0, f32::from_bits(r.to_bits() - 1)],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex::new([0.0, 0.0, r], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new(
+                    [0.0, 0.0, f32::from_bits(r.to_bits() + 1)],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex::new([0.0, 0.0, r + 5e-5], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new([0.0, 0.0, -(r + 5e-5)], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new([0.1 + r + 5e-5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            ];
+            let infs = vec![SkinInfluence::rigid(0); bind.len()];
+            for recompute_normals_fd in [false, true] {
+                let opts = TierADeformParams {
+                    muscles: &[mus],
+                    recompute_normals_fd,
+                    ..Default::default()
+                };
+                let mut actual = bind.clone();
+                let mut expected = bind.clone();
+                skin_vertices_dqs_into(&bind, &infs, &pose, &opts, &mut actual).unwrap();
+                skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+                assert_vertices_bit_exact(
+                    &actual,
+                    &expected,
+                    &format!("near-radius + FD crossing (fd={recompute_normals_fd})"),
+                );
+            }
+            // Isolated single vertex strictly outside `mus` (d = sqrt(0.03^2 + (-0.04001)^2) > 0.05)
+            // whose FD tangent sample along t1 = cross([1,0,0], [0,1,0]) = (0, 0, +1) reaches inside
+            // (z = -0.03991, d = 0.049928 < 0.05) with a +Y radial component tilting the normal.
+            let solo = [Vertex::new(
+                [0.0, 0.03, -(0.04 + 1e-5)],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0],
+            )];
+            let solo_inf = [SkinInfluence::rigid(0)];
+            let opts_fd = TierADeformParams {
+                muscles: &[mus],
+                recompute_normals_fd: true,
+                ..Default::default()
+            };
+            let mut solo_act = solo;
+            let mut solo_ref = solo;
+            skin_vertices_dqs_into(&solo, &solo_inf, &pose, &opts_fd, &mut solo_act).unwrap();
+            skin_vertices_dqs_reference(&solo, &solo_inf, &pose, &opts_fd, &mut solo_ref).unwrap();
+            assert_vertices_bit_exact(&solo_act, &solo_ref, "solo FD tangent crossing");
+            assert_ne!(
+                solo_act[0].normal,
+                [0.0, 1.0, 0.0],
+                "FD tangent sample must actually enter the muscle and tilt the normal"
+            );
+        }
+
+        // 2. Overlapping sequential modifiers pushing vertices INTO a later muscle's AABB:
+        //    (a) positive muscle -> second muscle, (b) negative bulge_ratio (-0.20) muscle -> second muscle,
+        //    (c) crease pair -> muscle, (d) soft pad (incl. semi-infinite h = -50.0) -> muscle,
+        //    (e) zero-weight crease (must NEVER be skipped!) + duplicate-lane `1.001` vertex weights.
+        {
+            let m_push_pos = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.0),
+                insertion: Vec3::new(0.1, 0.0, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.25,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            // Positioned at y = +0.095 so an undisturbed vertex at y = 0.0 is outside (dist 0.095 > 0.02),
+            // but `m_push_pos` displaces along +Y by ~0.0875 -> y ≈ 0.0875 (inside r=0.02 of y=0.095!).
+            let m_catch_pos = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.095, 0.0),
+                insertion: Vec3::new(0.1, 0.095, 0.0),
+                belly_radius: 0.02,
+                peak_displacement: 0.015,
+                bulge_ratio: 0.25,
+                tension_norm: 0.8,
+                bone_idx: Some(0),
+            };
+            // Negative bulge_ratio (-0.20) pulls vertex along -Y into `m_catch_neg` at y = -0.055!
+            let m_push_neg = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.2),
+                insertion: Vec3::new(0.1, 0.0, 0.2),
+                belly_radius: 0.05,
+                peak_displacement: 0.25,
+                bulge_ratio: -0.20,
+                tension_norm: 1.0,
+                bone_idx: None,
+            };
+            let m_catch_neg = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, -0.055, 0.2),
+                insertion: Vec3::new(0.1, -0.055, 0.2),
+                belly_radius: 0.02,
+                peak_displacement: 0.012,
+                bulge_ratio: 0.25,
+                tension_norm: 0.9,
+                bone_idx: None,
+            };
+            // Crease pair (with bone_a=0, bone_b=1 — tested with bone_2-only vertices so wa=wb=0!)
+            let crease_local = CapsuleCreasePair {
+                bone_a: 0,
+                bone_b: 1,
+                a_start: Vec3::new(0.0, 0.0, 0.5),
+                a_end: Vec3::new(0.0, 0.0, 0.6),
+                a_radius: 0.04,
+                b_start: Vec3::new(0.0, 0.0, 0.6),
+                b_end: Vec3::new(0.0, 0.05, 0.68),
+                b_radius: 0.04,
+                bend_angle_rad: 1.4,
+                bulge_height: 0.02,
+                crease_band: 0.4,
+                dorsal_dir: None,
+            };
+            // Statically disjoint crease pair + distant crease pair (both must be tile-culled).
+            let crease_disjoint = CapsuleCreasePair {
+                a_start: Vec3::new(0.0, 0.0, 0.0),
+                a_end: Vec3::new(0.0, 0.0, 0.1),
+                b_start: Vec3::new(10.0, 0.0, 0.0),
+                b_end: Vec3::new(10.0, 0.0, 0.1),
+                ..crease_local
+            };
+            let crease_distant = CapsuleCreasePair {
+                a_start: Vec3::new(0.0, 0.0, 5000.0),
+                a_end: Vec3::new(0.0, 0.0, 5000.1),
+                b_start: Vec3::new(0.0, 0.0, 5000.1),
+                b_end: Vec3::new(0.0, 0.05, 5000.18),
+                ..crease_local
+            };
+            // Soft pad with contact_center at y = 0.0, prop_normal = +Y: a vertex deep below at
+            // y = -50.0 (h = -50.0 < 0, r = 0 < a_patch) MUST still be lifted by indentation!
+            let pad_deep = SoftPadDeformSpec {
+                bone_idx: Some(0),
+                contact_center: Vec3::new(0.0, 0.0, -0.5),
+                prop_normal: Vec3::Y,
+                palmar_dir: Vec3::Y,
+                patch_radius: 0.08,
+                indentation: 0.05,
+                bulge_inner_radius: 0.08,
+                bulge_outer_radius: 0.14,
+                peak_radial_bulge: 0.015,
+                axial_flare: 0.3,
+            };
+            // Muscle placed right above the deep vertex after pad lift (`y = -49.95`)!
+            let m_after_pad = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, -49.95, -0.5),
+                insertion: Vec3::new(0.1, -49.95, -0.5),
+                belly_radius: 0.02,
+                peak_displacement: 0.01,
+                bulge_ratio: 0.3,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            // Statically inactive muscles (`peak_displacement == 0.0` and `bulge_ratio == 0.0`).
+            let m_zero_peak = MuscleBellyDeformSpec {
+                peak_displacement: 0.0,
+                ..m_push_pos
+            };
+            let m_zero_ratio = MuscleBellyDeformSpec {
+                bulge_ratio: 0.0,
+                ..m_push_pos
+            };
+
+            let bind = vec![
+                // Trigger positive sequential push-in with duplicate-lane weight summing to 1.001
+                Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                // Trigger negative bulge_ratio push-in
+                Vertex::new([0.0, 0.0, 0.2], [0.0, 1.0, 0.0], [0.1, 0.0]),
+                // Zero-weight crease vertex (weighted only to bone 2 -> lands at ~(0, 0, 0.6) inside crease_local)
+                Vertex::new([-500.0, 400.0, -299.4], [0.0, 1.0, 0.0], [0.2, 0.0]),
+                // Semi-infinite soft pad indentation vertex (h = -50.0) pushed into `m_after_pad`
+                Vertex::new([0.0, -50.0, -0.5], [0.0, 1.0, 0.0], [0.3, 0.0]),
+                // Antipodal hemisphere-flip blended vertex (bones 1 and 3: d4_dot(q1, q3) < 0)
+                Vertex::new([0.01, 0.02, 0.01], [0.3, 0.9, 0.2], [0.4, 0.0]),
+                // Far-from-origin vertex in empty active region testing exact FD normal rounding
+                Vertex::new([25.0, -30.0, 40.0], [0.5, 0.7, -0.5], [0.5, 0.0]),
+            ];
+            let infs = vec![
+                // Duplicate joint 0 across two lanes summing to 1.001 (allowed by validate_skin_influences)
+                SkinInfluence {
+                    joints: [0, 0, 1, 2],
+                    weights: [0.5, 0.501, 0.0, 0.0],
+                },
+                SkinInfluence::rigid(0),
+                // Zero weight on both crease bones (0 and 1), pure bone 2 -> lands at ~(0, 0, 0.6) inside crease_local!
+                SkinInfluence::rigid(2),
+                SkinInfluence::rigid(0),
+                // Antipodal bone 1 + bone 3 blend (`d4_dot < 0.0` verified above)
+                SkinInfluence {
+                    joints: [1, 3, 0, 0],
+                    weights: [0.5, 0.5, 0.0, 0.0],
+                },
+                SkinInfluence::rigid(2),
+            ];
+            // Measure exact vertex 2 displacement from `crease_local` alone so `m_after_crease`
+            // sits strictly outside rest `y = 0` yet catches vertex 2 after `crease_local` lifts it.
+            let mut only_crease = bind.clone();
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    crease_pairs: &[crease_local],
+                    recompute_normals_fd: true,
+                    ..Default::default()
+                },
+                &mut only_crease,
+            )
+            .unwrap();
+            let crease_lift = only_crease[2].position[1];
+            assert!(
+                crease_lift > 1e-4,
+                "zero-weight crease vertex 2 must lift positively, got {crease_lift}"
+            );
+            let m_after_crease = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, crease_lift + 0.01, 0.6),
+                insertion: Vec3::new(0.1, crease_lift + 0.01, 0.6),
+                belly_radius: 0.01 + 0.5 * crease_lift,
+                peak_displacement: 0.01,
+                bulge_ratio: 0.3,
+                tension_norm: 1.0,
+                bone_idx: Some(2),
+            };
+            // Verify `m_after_crease` alone does NOT reach vertex 2 before `crease_local` lifts it.
+            let mut only_m_after_crease = bind.clone();
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    muscles: &[m_after_crease],
+                    recompute_normals_fd: true,
+                    ..Default::default()
+                },
+                &mut only_m_after_crease,
+            )
+            .unwrap();
+            assert_eq!(
+                only_m_after_crease[2].position[1].to_bits(),
+                0.0_f32.to_bits(),
+                "vertex 2 must start strictly outside m_after_crease before crease_local lifts it"
+            );
+
+            let creases = [crease_local, crease_disjoint, crease_distant];
+            let pads = [pad_deep];
+            let muscles = [
+                m_push_pos,
+                m_catch_pos,
+                m_push_neg,
+                m_catch_neg,
+                m_after_pad,
+                m_after_crease,
+                m_zero_peak,
+                m_zero_ratio,
+            ];
+            let opts = TierADeformParams {
+                crease_pairs: &creases,
+                soft_pads: &pads,
+                muscles: &muscles,
+                recompute_normals_fd: true,
+            };
+            let mut actual = bind.clone();
+            let mut expected = bind.clone();
+            let mut stats = DqsTierAWorkStats::default();
+            skin_vertices_dqs_into_inner(&bind, &infs, &pose, &opts, &mut actual, &mut stats)
+                .unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "push-in/crease/pad/dup-weights");
+
+            // Confirm crease -> muscle push-in activated on zero-weight crease vertex 2.
+            assert_ne!(
+                actual[2].position[1].to_bits(),
+                only_crease[2].position[1].to_bits(),
+                "m_after_crease must activate after crease_local pushes vertex 2 into range"
+            );
+            // Confirm the semi-infinite soft-pad vertex (index 3) lifted AND caught `m_after_pad`!
+            assert!(
+                actual[3].position[1] > -49.95,
+                "vertex 3 must lift via soft pad (-49.95) and bulge further via m_after_pad, got {}",
+                actual[3].position[1]
+            );
+            // Confirm negative bulge_ratio vertex (index 1) moved down and then back up via m_catch_neg.
+            let mut only_neg_push = bind.clone();
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    muscles: &[m_push_neg],
+                    recompute_normals_fd: true,
+                    ..Default::default()
+                },
+                &mut only_neg_push,
+            )
+            .unwrap();
+            assert_ne!(
+                actual[1].position[1].to_bits(),
+                only_neg_push[1].position[1].to_bits(),
+                "m_catch_neg must activate after m_push_neg pulls vertex 1 into range"
+            );
+            // Confirm Layer B tile culling and Layer A per-sample culling both fired.
+            assert!(stats.tile_culled_creases >= 2);
+            assert!(stats.tile_culled_muscles >= 2);
+            assert!(
+                stats.sample_culled_creases > 0,
+                "expected Layer A per-sample crease culling on non-crease vertices in the same tile"
+            );
+            assert!(
+                stats.sample_culled_muscles > 0,
+                "expected Layer A per-sample muscle culling on non-muscle vertices in the same tile"
+            );
+        }
+
+        // 3. Empty-active-tile FD normal exactness at large coordinates (`p_dqs ≈ 500`):
+        //    even when all muscles are distant and culled, output must stay 0-ULP bit-exact.
+        {
+            let bind = vec![
+                Vertex::new([0.123, -0.456, 0.789], [0.3, 0.7, 0.648], [0.0, 0.0]),
+                Vertex::new([-1.25, 2.5, -3.75], [-0.4, 0.9, 0.173], [1.0, 1.0]),
+            ];
+            let infs = vec![SkinInfluence::rigid(2); bind.len()];
+            let far_muscle = MuscleBellyDeformSpec {
+                origin: Vec3::new(-10.0, 0.0, 0.0),
+                insertion: Vec3::new(-9.5, 0.0, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.01,
+                bulge_ratio: 0.2,
+                tension_norm: 0.5,
+                bone_idx: Some(2),
+            };
+            let opts = TierADeformParams {
+                muscles: &[far_muscle],
+                recompute_normals_fd: true,
+                ..Default::default()
+            };
+            let mut actual = bind.clone();
+            let mut expected = bind.clone();
+            let mut stats = DqsTierAWorkStats::default();
+            skin_vertices_dqs_into_inner(&bind, &infs, &pose, &opts, &mut actual, &mut stats)
+                .unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "empty-active-tile large-coord FD");
+            assert_eq!(stats.tile_culled_muscles, 1);
+            assert_eq!(stats.muscle_segment_queries, 0);
+            assert_eq!(stats.muscle_bone_weight_checks, 0);
+        }
+
+        // 4. Late invalid distant descriptor fails atomically with E-RENDER leaving `out` untouched.
+        {
+            let bind = [Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
+            let infs = [SkinInfluence::rigid(0)];
+            let sentinel = Vertex::new([42.0, -7.0, 99.0], [1.0, 0.0, 0.0], [0.25, 0.75]);
+            let valid_far = MuscleBellyDeformSpec {
+                origin: Vec3::new(0.0, 0.0, 100.0),
+                insertion: Vec3::new(0.2, 0.0, 100.0),
+                belly_radius: 0.03,
+                peak_displacement: 0.008,
+                bulge_ratio: 0.2,
+                tension_norm: 0.7,
+                bone_idx: Some(1),
+            };
+            let bad_cases = [
+                MuscleBellyDeformSpec {
+                    bone_idx: Some(99),
+                    ..valid_far
+                },
+                MuscleBellyDeformSpec {
+                    origin: Vec3::new(f32::NAN, 0.0, 100.0),
+                    ..valid_far
+                },
+                MuscleBellyDeformSpec {
+                    insertion: valid_far.origin,
+                    ..valid_far
+                },
+                MuscleBellyDeformSpec {
+                    bulge_ratio: 0.9,
+                    ..valid_far
+                },
+            ];
+            for (idx, bad) in bad_cases.into_iter().enumerate() {
+                let mut muscles = vec![valid_far; 63];
+                muscles.push(bad);
+                let mut out = [sentinel];
+                let err = skin_vertices_dqs_into(
+                    &bind,
+                    &infs,
+                    &pose,
+                    &TierADeformParams {
+                        muscles: &muscles,
+                        ..Default::default()
+                    },
+                    &mut out,
+                )
+                .expect_err(&format!("bad case {idx} must fail validation"));
+                assert_eq!(err.code, "E-RENDER");
+                assert_vertices_bit_exact(&out, &[sentinel], &format!("atomic untouched {idx}"));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_337_adversarial_p0_rounding_drift_multi_tile_and_late_descriptors() {
+        // 1. Adversarial P0 counterexample: cumulative outward `d3_add` rounding drift across
+        //    64 tilted soft pads + 63 pusher muscles at `x = 524_288.0` (`2^19`, `ulp = 2^-33`)
+        //    must NEVER falsely cull catcher `muscles[63]`.
+        {
+            let ulp = f64::EPSILON * 524_288.0;
+            let two_neg_28 = 1.0_f32 / ((1u32 << 28) as f32);
+            let contact_x = 524_245.0_f32 + 13.0 / 16.0;
+            let catcher_x = 524_288.0_f32 + 0.0625;
+            let bind = [Vertex::new(
+                [524_288.0, 0.0, 0.0],
+                [0.9999, 0.01414, 0.0],
+                [0.0, 0.0],
+            )];
+            let infs = [SkinInfluence::rigid(0)];
+            let pose =
+                [Mat4::from_translation(Vec3::new(3.0 * (ulp as f32), 0.0, 0.0)).to_cols_array()];
+            let pad = SoftPadDeformSpec {
+                bone_idx: Some(0),
+                contact_center: Vec3::new(contact_x, 90.673, 0.0),
+                prop_normal: Vec3::new(0.906_307_8, 0.422_618_3, 0.0),
+                palmar_dir: Vec3::X,
+                patch_radius: 100_000.0,
+                indentation: (0.554 * ulp) as f32,
+                bulge_inner_radius: 0.0,
+                bulge_outer_radius: 200.0,
+                peak_radial_bulge: (0.378 * ulp) as f32,
+                axial_flare: 1.0,
+            };
+            let pads = vec![pad; MAX_TIER_A_SOFT_PADS];
+            let pusher = MuscleBellyDeformSpec {
+                origin: Vec3::new(524_288.0, 0.0, -0.1),
+                insertion: Vec3::new(524_288.0, 0.0, 0.1),
+                belly_radius: 0.05,
+                peak_displacement: ((0.502 / 0.35) * ulp) as f32,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            let catcher = MuscleBellyDeformSpec {
+                origin: Vec3::new(catcher_x, 0.0, -0.1),
+                insertion: Vec3::new(catcher_x, 0.0, 0.1),
+                belly_radius: 0.0625_f32 - 6.0 * two_neg_28,
+                peak_displacement: 1_000_000.0,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            let mut muscles = vec![pusher; 63];
+            muscles.push(catcher);
+
+            let opts_all = TierADeformParams {
+                soft_pads: &pads,
+                muscles: &muscles,
+                recompute_normals_fd: false,
+                ..Default::default()
+            };
+            let mut actual = bind;
+            let mut expected = bind;
+            skin_vertices_dqs_into(&bind, &infs, &pose, &opts_all, &mut actual).unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts_all, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "P0 x=524288 cumulative d3_add drift");
+
+            let mut only_63 = bind;
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    soft_pads: &pads,
+                    muscles: &muscles[..63],
+                    recompute_normals_fd: false,
+                    ..Default::default()
+                },
+                &mut only_63,
+            )
+            .unwrap();
+            assert_ne!(
+                actual[0].position[1].to_bits(),
+                only_63[0].position[1].to_bits(),
+                "catcher muscles[63] must fire after 64 pads + 63 pushers drift pos[0] across boundary"
+            );
+        }
+
+        // 2. Active-modifier large-coordinate parity up to `MAX_TIER_A_COORD` (`9.9e5`) plus
+        //    extreme `1e20` vertex coordinates sharing a tile with an origin-local muscle.
+        {
+            let scale = 9.9e5_f32;
+            let bind = [
+                Vertex::new([scale, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new([scale, 0.0, 10.0], [0.0, 1.0, 0.0], [0.5, 0.5]),
+            ];
+            let infs = [SkinInfluence::rigid(0); 2];
+            let pose = [Mat4::IDENTITY.to_cols_array()];
+            let mus = MuscleBellyDeformSpec {
+                origin: Vec3::new(scale - 100.0, 0.0, 0.0),
+                insertion: Vec3::new(scale + 100.0, 0.0, 0.0),
+                belly_radius: 20.0,
+                peak_displacement: 1.0,
+                bulge_ratio: 0.3,
+                tension_norm: 0.8,
+                bone_idx: Some(0),
+            };
+            for recompute_normals_fd in [false, true] {
+                let opts = TierADeformParams {
+                    muscles: &[mus],
+                    recompute_normals_fd,
+                    ..Default::default()
+                };
+                let mut actual = bind;
+                let mut expected = bind;
+                skin_vertices_dqs_into(&bind, &infs, &pose, &opts, &mut actual).unwrap();
+                skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+                assert_vertices_bit_exact(
+                    &actual,
+                    &expected,
+                    &format!("large-coord active 9.9e5 fd={recompute_normals_fd}"),
+                );
+                assert_ne!(
+                    actual[0].position[1].to_bits(),
+                    bind[0].position[1].to_bits(),
+                    "9.9e5 active muscle must deform vertex 0 non-vacuously"
+                );
+            }
+
+            let extreme_bind = [
+                Vertex::new([0.0, 0.0, 0.01], [0.0, 1.0, 0.0], [0.0, 0.0]),
+                Vertex::new([1.0e20, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0]),
+            ];
+            let local_mus = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.0),
+                insertion: Vec3::new(0.1, 0.0, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.01,
+                bulge_ratio: 0.3,
+                tension_norm: 0.8,
+                bone_idx: Some(0),
+            };
+            for recompute_normals_fd in [false, true] {
+                let opts = TierADeformParams {
+                    muscles: &[local_mus],
+                    recompute_normals_fd,
+                    ..Default::default()
+                };
+                let mut actual = extreme_bind;
+                let mut expected = extreme_bind;
+                skin_vertices_dqs_into(&extreme_bind, &infs, &pose, &opts, &mut actual).unwrap();
+                skin_vertices_dqs_reference(&extreme_bind, &infs, &pose, &opts, &mut expected)
+                    .unwrap();
+                assert_vertices_bit_exact(
+                    &actual,
+                    &expected,
+                    &format!("extreme 1e20 tile scale fd={recompute_normals_fd}"),
+                );
+            }
+        }
+
+        // 3. Sequential `crease -> crease` push-in (crease 0 lifts vertex into crease 1's box).
+        {
+            let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+            let bind = [Vertex::new([0.0, 0.0, 0.6001], [0.0, 1.0, 0.0], [0.0, 0.0])];
+            let infs = [SkinInfluence::rigid(0)];
+            let c0 = CapsuleCreasePair {
+                bone_a: 0,
+                bone_b: 1,
+                a_start: Vec3::new(0.0, 0.0, 0.5),
+                a_end: Vec3::new(0.0, 0.0, 0.6),
+                a_radius: 0.04,
+                b_start: Vec3::new(0.0, 0.0, 0.6),
+                b_end: Vec3::new(0.0, 0.05, 0.68),
+                b_radius: 0.04,
+                bend_angle_rad: 1.5,
+                bulge_height: 0.025,
+                crease_band: 0.4,
+                dorsal_dir: None,
+            };
+            let mut only_c0 = bind;
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    crease_pairs: &[c0],
+                    ..Default::default()
+                },
+                &mut only_c0,
+            )
+            .unwrap();
+            let y1 = only_c0[0].position[1];
+            assert!(y1 > 1e-4, "crease 0 must lift vertex positively, got {y1}");
+            let r1 = 0.25 * y1;
+            let c1 = CapsuleCreasePair {
+                a_start: Vec3::new(0.0, y1, 0.5),
+                a_end: Vec3::new(0.0, y1, 0.6),
+                a_radius: r1,
+                b_start: Vec3::new(0.0, y1, 0.6),
+                b_end: Vec3::new(0.0, y1 + 0.05, 0.68),
+                b_radius: r1,
+                ..c0
+            };
+            // Verify c1 alone leaves vertex untouched at y = 0 (2*r1 = 0.5*y1 < y1).
+            let mut only_c1 = bind;
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    crease_pairs: &[c1],
+                    ..Default::default()
+                },
+                &mut only_c1,
+            )
+            .unwrap();
+            assert_eq!(only_c1[0].position[1].to_bits(), 0.0_f32.to_bits());
+
+            let mut actual = bind;
+            let mut expected = bind;
+            let opts = TierADeformParams {
+                crease_pairs: &[c0, c1],
+                recompute_normals_fd: true,
+                ..Default::default()
+            };
+            skin_vertices_dqs_into(&bind, &infs, &pose, &opts, &mut actual).unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "crease->crease sequential push-in");
+            assert_ne!(
+                actual[0].position[1].to_bits(),
+                only_c0[0].position[1].to_bits(),
+                "crease 1 must activate after crease 0 lifts vertex into its capsule support"
+            );
+        }
+
+        // 4. Multi-tile (`2,048` vertices across 2 tiles) heterogeneous bone weights +
+        //    non-vacuous tile-boundary push-in (`vertex 1023` pushed into `m_boundary_catch`,
+        //    `vertex 1024` untouched).
+        {
+            let n = DQS_DEFORM_TILE * 2;
+            let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+            let mut bind = vec![Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]); n];
+            let mut infs = Vec::with_capacity(n);
+            for (i, v) in bind.iter_mut().enumerate() {
+                // Tile 0 (except boundary vertex 1023) weighted strictly to bone 1;
+                // vertex 1023 weighted to bone 0 at y = 0.03 (pushed to 0.0328 into m_boundary_catch);
+                // Tile 1 weighted to bone 0, with vertex 1024 strictly outside all muscles.
+                if i < DQS_DEFORM_TILE - 1 {
+                    v.position = [0.0, 0.0, 5.0];
+                    infs.push(SkinInfluence::rigid(1));
+                } else if i == DQS_DEFORM_TILE - 1 {
+                    v.position = [0.0, 0.03, 0.0];
+                    infs.push(SkinInfluence::rigid(0));
+                } else if i == DQS_DEFORM_TILE {
+                    v.position = [0.0, 0.0, 0.5];
+                    infs.push(SkinInfluence::rigid(0));
+                } else {
+                    v.position = [0.0, 0.01, 0.0];
+                    infs.push(SkinInfluence::rigid(0));
+                }
+            }
+            let m_bone0_push = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.0),
+                insertion: Vec3::new(0.1, 0.0, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.05,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            // Lower boundary sits at `0.066 - 0.034 = 0.032`, strictly between vertex 1023's
+            // rest height (`0.03`) and its post-pusher height (`0.0328`).
+            let m_boundary_catch = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.066, 0.0),
+                insertion: Vec3::new(0.1, 0.066, 0.0),
+                belly_radius: 0.034,
+                peak_displacement: 0.02,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            let m_bone1_only = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 5.0),
+                insertion: Vec3::new(0.1, 0.0, 5.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.02,
+                bulge_ratio: 0.3,
+                tension_norm: 1.0,
+                bone_idx: Some(1),
+            };
+            let mut only_catch = bind.clone();
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    muscles: &[m_boundary_catch],
+                    recompute_normals_fd: true,
+                    ..Default::default()
+                },
+                &mut only_catch,
+            )
+            .unwrap();
+            assert_eq!(
+                only_catch[DQS_DEFORM_TILE - 1].position[1].to_bits(),
+                bind[DQS_DEFORM_TILE - 1].position[1].to_bits(),
+                "vertex 1023 must start strictly outside m_boundary_catch"
+            );
+            let mut only_push = bind.clone();
+            skin_vertices_dqs_reference(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    muscles: &[m_bone0_push],
+                    recompute_normals_fd: true,
+                    ..Default::default()
+                },
+                &mut only_push,
+            )
+            .unwrap();
+
+            let opts = TierADeformParams {
+                muscles: &[m_bone0_push, m_boundary_catch, m_bone1_only],
+                recompute_normals_fd: true,
+                ..Default::default()
+            };
+            let mut actual = bind.clone();
+            let mut expected = bind.clone();
+            let mut stats = DqsTierAWorkStats::default();
+            skin_vertices_dqs_into_inner(&bind, &infs, &pose, &opts, &mut actual, &mut stats)
+                .unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "multi-tile heterogeneous weights");
+            // Tile 1 has zero weight on bone 1, so `m_bone1_only` must be tile-culled on tile 1.
+            assert!(
+                stats.tile_culled_muscles >= 1,
+                "tile 1 must cull bone-1-only muscle via tile_max_w"
+            );
+            // Vertex 1024 sits strictly outside all muscles and must stay unchanged.
+            assert_eq!(
+                actual[DQS_DEFORM_TILE].position.map(f32::to_bits),
+                bind[DQS_DEFORM_TILE].position.map(f32::to_bits)
+            );
+            // Vertex 1023 must actually activate `m_boundary_catch` strictly past `only_push`.
+            assert_ne!(
+                actual[DQS_DEFORM_TILE - 1].position[1].to_bits(),
+                only_push[DQS_DEFORM_TILE - 1].position[1].to_bits(),
+                "m_boundary_catch must non-vacuously deform boundary vertex 1023 after m_bone0_push"
+            );
+            assert!(
+                actual[DQS_DEFORM_TILE - 1].position[1]
+                    > only_push[DQS_DEFORM_TILE - 1].position[1],
+                "m_boundary_catch must displace vertex 1023 further along +n_dqs above {}",
+                only_push[DQS_DEFORM_TILE - 1].position[1]
+            );
+        }
+
+        // 5. No-op `SoftPadDeformSpec` (`patch_radius <= 1e-12`, `peak == 0`), unbent
+        //    `CapsuleCreasePair` (`bend_angle_rad <= 0.35`, `ra_sup = ra` tightening + exact
+        //    threshold `0.35` vs `0.35 + 1 ULP`), and strict duplicate-lane `1.001` `tile_max_w`
+        //    reach isolation (catcher reachable ONLY when `w_max > 1.0`).
+        {
+            let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+            let bind = [Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
+            let infs = [SkinInfluence::rigid(0)];
+            let noop_pad = SoftPadDeformSpec {
+                bone_idx: Some(0),
+                contact_center: Vec3::ZERO,
+                prop_normal: Vec3::Y,
+                palmar_dir: Vec3::Y,
+                patch_radius: 1.0e-13,
+                indentation: 100.0,
+                bulge_inner_radius: 0.0,
+                bulge_outer_radius: 0.0,
+                peak_radial_bulge: 0.0,
+                axial_flare: 0.0,
+            };
+            let unbent_crease = CapsuleCreasePair {
+                bone_a: 0,
+                bone_b: 1,
+                a_start: Vec3::new(-0.1, 0.0, 0.0),
+                a_end: Vec3::new(0.1, 0.0, 0.0),
+                a_radius: 0.05,
+                b_start: Vec3::new(-0.1, 0.0, 0.0),
+                b_end: Vec3::new(0.1, 0.0, 0.0),
+                b_radius: 0.05,
+                bend_angle_rad: 0.35,
+                bulge_height: 1.0,
+                crease_band: 0.4,
+                dorsal_dir: None,
+            };
+            let distant_muscle = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.5, 0.0),
+                insertion: Vec3::new(0.1, 0.5, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.01,
+                bulge_ratio: 0.2,
+                tension_norm: 0.7,
+                bone_idx: Some(0),
+            };
+            let opts = TierADeformParams {
+                crease_pairs: &[unbent_crease],
+                soft_pads: &[noop_pad],
+                muscles: &[distant_muscle],
+                recompute_normals_fd: true,
+            };
+            let mut actual = bind;
+            let mut expected = bind;
+            let mut stats = DqsTierAWorkStats::default();
+            skin_vertices_dqs_into_inner(&bind, &infs, &pose, &opts, &mut actual, &mut stats)
+                .unwrap();
+            skin_vertices_dqs_reference(&bind, &infs, &pose, &opts, &mut expected).unwrap();
+            assert_vertices_bit_exact(&actual, &expected, "noop pad + unbent crease");
+            assert_eq!(
+                stats.tile_culled_muscles, 1,
+                "noop pad (delta=100, patch_radius=1e-13) and unbent crease (bulge_height=1, bend=0.35) must not prevent distant muscle at y=0.5 from being tile-culled"
+            );
+
+            // Directly exercise `ra_sup = ra` (0.05) vs `2*ra` (0.10) tightening at `y = 0.075`:
+            // `bend = 0.35` and `bulge_height = 0.0` must tile-cull, while `bend = 0.35 + 1 ULP`
+            // keeps `2*ra` and matches the reference bit-exact.
+            let rim_band_v = [Vertex::new([0.0, 0.075, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
+            for (label, cp, expect_culled) in [
+                ("unbent bend=0.35", unbent_crease, true),
+                (
+                    "zero bulge_height",
+                    CapsuleCreasePair {
+                        bend_angle_rad: 1.5,
+                        bulge_height: 0.0,
+                        ..unbent_crease
+                    },
+                    true,
+                ),
+                (
+                    "just-bent bend=0.35+1ULP",
+                    CapsuleCreasePair {
+                        bend_angle_rad: f32::from_bits(0.35_f32.to_bits() + 1),
+                        ..unbent_crease
+                    },
+                    false,
+                ),
+            ] {
+                let mut act = rim_band_v;
+                let mut exp = rim_band_v;
+                let mut st = DqsTierAWorkStats::default();
+                let o = TierADeformParams {
+                    crease_pairs: &[cp],
+                    recompute_normals_fd: false,
+                    ..Default::default()
+                };
+                skin_vertices_dqs_into_inner(&rim_band_v, &infs, &pose, &o, &mut act, &mut st)
+                    .unwrap();
+                skin_vertices_dqs_reference(&rim_band_v, &infs, &pose, &o, &mut exp).unwrap();
+                assert_vertices_bit_exact(&act, &exp, label);
+                assert_eq!(
+                    st.tile_culled_creases,
+                    u64::from(expect_culled),
+                    "{label}: unexpected tile_culled_creases"
+                );
+            }
+
+            // Duplicate-lane `1.001` `tile_max_w` isolation: `m_dup_push` lifts a vertex from
+            // `y = 0.0` to `0.0875` at `w = 1.0` and `0.0875875` at `w = 1.001`. Catcher lower
+            // edge sits at `0.10754 - 0.02 = 0.08754` (strictly in `(0.0875, 0.0875875)`), so
+            // clamping `tile_max_w` to `1.0` would falsely cull `m_dup_catch`.
+            let dup_inf = [SkinInfluence {
+                joints: [0, 0, 1, 1],
+                weights: [0.5, 0.501, 0.0, 0.0],
+            }];
+            let m_dup_push = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.0, 0.0),
+                insertion: Vec3::new(0.1, 0.0, 0.0),
+                belly_radius: 0.05,
+                peak_displacement: 0.25,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            let m_dup_catch = MuscleBellyDeformSpec {
+                origin: Vec3::new(-0.1, 0.107_54, 0.0),
+                insertion: Vec3::new(0.1, 0.107_54, 0.0),
+                belly_radius: 0.02,
+                peak_displacement: 0.02,
+                bulge_ratio: 0.35,
+                tension_norm: 1.0,
+                bone_idx: Some(0),
+            };
+            let mut dup_only_push = bind;
+            skin_vertices_dqs_reference(
+                &bind,
+                &dup_inf,
+                &pose,
+                &TierADeformParams {
+                    muscles: &[m_dup_push],
+                    recompute_normals_fd: false,
+                    ..Default::default()
+                },
+                &mut dup_only_push,
+            )
+            .unwrap();
+            let mut dup_act = bind;
+            let mut dup_exp = bind;
+            let dup_opts = TierADeformParams {
+                muscles: &[m_dup_push, m_dup_catch],
+                recompute_normals_fd: false,
+                ..Default::default()
+            };
+            skin_vertices_dqs_into(&bind, &dup_inf, &pose, &dup_opts, &mut dup_act).unwrap();
+            skin_vertices_dqs_reference(&bind, &dup_inf, &pose, &dup_opts, &mut dup_exp).unwrap();
+            assert_vertices_bit_exact(&dup_act, &dup_exp, "dup-lane 1.001 tile_max_w isolation");
+            assert_ne!(
+                dup_act[0].position[1].to_bits(),
+                dup_only_push[0].position[1].to_bits(),
+                "m_dup_catch must fire strictly because duplicate-lane weight sums to 1.001 > 1.0"
+            );
+        }
+
+        // 6. Late invalid `CapsuleCreasePair` and `SoftPadDeformSpec` atomicity (E-RENDER,
+        //    output slice untouched bit-for-bit).
+        {
+            let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+            let bind = [Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
+            let infs = [SkinInfluence::rigid(0)];
+            let sentinel = Vertex::new([13.0, -29.0, 47.0], [0.0, 0.0, 1.0], [0.1, 0.9]);
+            let valid_crease = CapsuleCreasePair {
+                bone_a: 0,
+                bone_b: 1,
+                a_start: Vec3::new(0.0, 0.0, 50.0),
+                a_end: Vec3::new(0.0, 0.0, 50.1),
+                a_radius: 0.04,
+                b_start: Vec3::new(0.0, 0.0, 50.1),
+                b_end: Vec3::new(0.0, 0.05, 50.2),
+                b_radius: 0.04,
+                bend_angle_rad: 1.0,
+                bulge_height: 0.01,
+                crease_band: 0.4,
+                dorsal_dir: None,
+            };
+            let mut creases = vec![valid_crease; MAX_TIER_A_CREASE_PAIRS - 1];
+            creases.push(CapsuleCreasePair {
+                a_radius: 0.0,
+                ..valid_crease
+            });
+            let mut out = [sentinel];
+            let err = skin_vertices_dqs_into(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    crease_pairs: &creases,
+                    ..Default::default()
+                },
+                &mut out,
+            )
+            .expect_err("late invalid crease pair must fail");
+            assert_eq!(err.code, "E-RENDER");
+            assert_vertices_bit_exact(&out, &[sentinel], "late invalid crease atomic");
+
+            let valid_pad = SoftPadDeformSpec {
+                bone_idx: Some(0),
+                contact_center: Vec3::new(0.0, 50.0, 0.0),
+                prop_normal: Vec3::Y,
+                palmar_dir: Vec3::Y,
+                patch_radius: 0.05,
+                indentation: 0.01,
+                bulge_inner_radius: 0.05,
+                bulge_outer_radius: 0.10,
+                peak_radial_bulge: 0.005,
+                axial_flare: 0.2,
+            };
+            let mut pads = vec![valid_pad; MAX_TIER_A_SOFT_PADS - 1];
+            pads.push(SoftPadDeformSpec {
+                prop_normal: Vec3::ZERO,
+                ..valid_pad
+            });
+            let mut out = [sentinel];
+            let err = skin_vertices_dqs_into(
+                &bind,
+                &infs,
+                &pose,
+                &TierADeformParams {
+                    soft_pads: &pads,
+                    ..Default::default()
+                },
+                &mut out,
+            )
+            .expect_err("late invalid soft pad must fail");
+            assert_eq!(err.code, "E-RENDER");
+            assert_vertices_bit_exact(&out, &[sentinel], "late invalid pad atomic");
+        }
     }
 }

@@ -1114,3 +1114,237 @@ fn adversarial_pass1_antipodality_voronoi_clamp_shear_neg_zero_and_full_8field_h
         );
     }
 }
+
+#[test]
+fn issue_337_dqs_distant_muscle_culling_matches_bit_exact_and_validates_atomically() {
+    let bind: Vec<Vertex> = (0..128)
+        .flat_map(|j| {
+            (0..256).map(move |i| {
+                Vertex::new(
+                    [(i as f32 - 128.0) * 0.001, 0.0, (j as f32 - 64.0) * 0.001],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0],
+                )
+            })
+        })
+        .collect();
+    let weights = vec![SkinInfluence::rigid(0); bind.len()];
+    let pose = [Mat4::IDENTITY.to_cols_array(); 2];
+    let local = MuscleBellyDeformSpec {
+        origin: Vec3::new(-0.13, 0.0, 0.0),
+        insertion: Vec3::new(0.13, 0.0, 0.0),
+        belly_radius: 0.03,
+        peak_displacement: 0.008,
+        bulge_ratio: 0.2,
+        tension_norm: 0.7,
+        bone_idx: Some(0),
+    };
+
+    let mut reference = bind.clone();
+    skin_vertices_dqs_into(
+        &bind,
+        &weights,
+        &pose,
+        &TierADeformParams {
+            muscles: &[local],
+            ..Default::default()
+        },
+        &mut reference,
+    )
+    .expect("reference 1-muscle DQS");
+
+    let changed = bind
+        .iter()
+        .zip(&reference)
+        .filter(|(b, r)| {
+            b.position.map(f32::to_bits) != r.position.map(f32::to_bits)
+                || b.normal.map(f32::to_bits) != r.normal.map(f32::to_bits)
+        })
+        .count();
+    assert_eq!(
+        changed, 15_360,
+        "Issue #337 synthetic grid should deform 15,360 / 32,768 vertices"
+    );
+
+    for (count, extra_bone) in [(8usize, 0u16), (64, 0), (64, 1)] {
+        let mut muscles = vec![local];
+        for i in 1..count {
+            let dz = Vec3::Z * (0.5 + i as f32 * 0.08);
+            muscles.push(MuscleBellyDeformSpec {
+                origin: local.origin + dz,
+                insertion: local.insertion + dz,
+                bone_idx: Some(extra_bone),
+                ..local
+            });
+        }
+        let mut out = bind.clone();
+        skin_vertices_dqs_into(
+            &bind,
+            &weights,
+            &pose,
+            &TierADeformParams {
+                muscles: &muscles,
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .expect("distant muscle DQS");
+        for (vi, (got, exp)) in out.iter().zip(&reference).enumerate() {
+            assert_eq!(
+                got.position.map(f32::to_bits),
+                exp.position.map(f32::to_bits),
+                "pos mismatch at vertex {vi} for ({count}, {extra_bone})"
+            );
+            assert_eq!(
+                got.normal.map(f32::to_bits),
+                exp.normal.map(f32::to_bits),
+                "normal mismatch at vertex {vi} for ({count}, {extra_bone})"
+            );
+            assert_eq!(
+                got.uv.map(f32::to_bits),
+                exp.uv.map(f32::to_bits),
+                "uv mismatch at vertex {vi} for ({count}, {extra_bone})"
+            );
+        }
+    }
+
+    // Sequential overlapping muscles: modifier 0 pushes a vertex from outside
+    // modifier 1's rest radius into modifier 1's active belly, plus a zero-weight
+    // bone muscle that must be a no-op.
+    let push_verts = vec![
+        Vertex::new([0.0, 0.05, 0.0], [0.0, 1.0, 0.0], [0.1, 0.2]),
+        Vertex::new([0.0, 0.089, 0.0], [0.0, 1.0, 0.0], [0.3, 0.4]),
+        Vertex::new([0.0, 0.091, 0.0], [0.0, 1.0, 0.0], [0.5, 0.6]),
+    ];
+    let push_infs = vec![SkinInfluence::rigid(0); push_verts.len()];
+    let pusher = MuscleBellyDeformSpec {
+        origin: Vec3::new(-0.2, 0.0, 0.0),
+        insertion: Vec3::new(0.2, 0.0, 0.0),
+        belly_radius: 0.10,
+        peak_displacement: 0.08,
+        bulge_ratio: 0.35,
+        tension_norm: 1.0,
+        bone_idx: Some(0),
+    };
+    let receiver = MuscleBellyDeformSpec {
+        origin: Vec3::new(-0.2, 0.088, 0.0),
+        insertion: Vec3::new(0.2, 0.088, 0.0),
+        belly_radius: 0.035,
+        peak_displacement: 0.025,
+        bulge_ratio: 0.35,
+        tension_norm: 1.0,
+        bone_idx: Some(0),
+    };
+    let zero_weight_bone = MuscleBellyDeformSpec {
+        bone_idx: Some(1),
+        ..receiver
+    };
+
+    let mut out_only_second = push_verts.clone();
+    skin_vertices_dqs_into(
+        &push_verts,
+        &push_infs,
+        &pose,
+        &TierADeformParams {
+            muscles: &[receiver],
+            ..Default::default()
+        },
+        &mut out_only_second,
+    )
+    .expect("second muscle only");
+    assert_eq!(
+        out_only_second[0].position[1].to_bits(),
+        push_verts[0].position[1].to_bits(),
+        "vertex 0 must start strictly outside receiver before pusher moves it"
+    );
+
+    let mut out_only_first = push_verts.clone();
+    skin_vertices_dqs_into(
+        &push_verts,
+        &push_infs,
+        &pose,
+        &TierADeformParams {
+            muscles: &[pusher],
+            ..Default::default()
+        },
+        &mut out_only_first,
+    )
+    .expect("first muscle only");
+    let mut out_pair = push_verts.clone();
+    skin_vertices_dqs_into(
+        &push_verts,
+        &push_infs,
+        &pose,
+        &TierADeformParams {
+            muscles: &[pusher, receiver],
+            ..Default::default()
+        },
+        &mut out_pair,
+    )
+    .expect("sequential overlapping pair");
+    let mut out_pair_plus_zero = push_verts.clone();
+    skin_vertices_dqs_into(
+        &push_verts,
+        &push_infs,
+        &pose,
+        &TierADeformParams {
+            muscles: &[pusher, receiver, zero_weight_bone],
+            ..Default::default()
+        },
+        &mut out_pair_plus_zero,
+    )
+    .expect("sequential pair plus zero-weight bone");
+
+    assert!(
+        out_pair[0].position[1] != out_only_first[0].position[1],
+        "first muscle must push vertex 0 into second muscle's active belly (got {:?} vs {:?})",
+        out_pair[0].position,
+        out_only_first[0].position
+    );
+    for (vi, (a, b)) in out_pair.iter().zip(&out_pair_plus_zero).enumerate() {
+        assert_eq!(
+            a.position.map(f32::to_bits),
+            b.position.map(f32::to_bits),
+            "v{vi}"
+        );
+        assert_eq!(
+            a.normal.map(f32::to_bits),
+            b.normal.map(f32::to_bits),
+            "v{vi}"
+        );
+    }
+
+    // Atomicity: an invalid 64th descriptor must fail validation before any vertex
+    // in `out` is overwritten, leaving sentinel contents bit-for-bit untouched.
+    let sentinel = vec![Vertex::new([9.0, -8.0, 7.0], [0.0, 0.0, 1.0], [0.25, 0.75]); bind.len()];
+    let mut muscles_bad = vec![local; MAX_TIER_A_MUSCLES];
+    muscles_bad[MAX_TIER_A_MUSCLES - 1] = MuscleBellyDeformSpec {
+        belly_radius: 0.0,
+        ..local
+    };
+    let mut out_untouched = sentinel.clone();
+    let err = skin_vertices_dqs_into(
+        &bind,
+        &weights,
+        &pose,
+        &TierADeformParams {
+            muscles: &muscles_bad,
+            ..Default::default()
+        },
+        &mut out_untouched,
+    )
+    .expect_err("invalid late muscle must fail");
+    assert_eq!(err.code, "E-RENDER");
+    for (vi, (got, exp)) in out_untouched.iter().zip(&sentinel).enumerate() {
+        assert_eq!(
+            got.position.map(f32::to_bits),
+            exp.position.map(f32::to_bits),
+            "out[{vi}] mutated on invalid late muscle"
+        );
+        assert_eq!(
+            got.normal.map(f32::to_bits),
+            exp.normal.map(f32::to_bits),
+            "out[{vi}] normal mutated on invalid late muscle"
+        );
+    }
+}
