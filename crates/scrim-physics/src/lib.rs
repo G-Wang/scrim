@@ -37,8 +37,9 @@
 //!   pairs, cancellation-safe analytic ray intersections ([`ray_cylinder`],
 //!   [`raycast_shape`]), and exact continuous moving-capsule-vs-sphere TOI
 //!   queries ([`sweep_capsule_sphere`]).
-//! - **Deterministic solver ([`solver`]):** Sorted X-axis Sweep-and-Prune
-//!   broadphase, substepped Projected Gauss–Seidel (Sequential Impulse) rigid
+//! - **Deterministic solver ([`solver`]):** Adaptive-axis Sweep-and-Prune
+//!   broadphase (with optional hash-invisible [`BroadphaseTrace`] comparison
+//!   diagnostics), substepped Projected Gauss–Seidel (Sequential Impulse) rigid
 //!   body solver with restitution and Coulomb friction, and a swept
 //!   [`CharacterController`] with collide-and-slide, slope limits, curb/stair
 //!   step-up, ceiling/overhang handling, and swept sensor detection.
@@ -209,9 +210,12 @@ pub use soft_tissue::{
     signed_svd_3x3, snh_energy_and_pk1, snh_hessian_eigensystem, solve_soft_tissue_quasistatic,
 };
 pub use trace::{
-    ContactImpulseSample, ContactImpulseTrace, MAX_CONTACT_TRACE_SAMPLES,
-    attach_contact_impulse_trace, attach_contact_impulse_trace_with_limit, contact_impulse_trace,
-    contact_impulse_trace_mut, detach_contact_impulse_trace,
+    BroadphaseAxis, BroadphasePassKind, BroadphaseSample, BroadphaseTotals, BroadphaseTrace,
+    ContactImpulseSample, ContactImpulseTrace, MAX_BROADPHASE_TRACE_SAMPLES,
+    MAX_CONTACT_TRACE_SAMPLES, attach_broadphase_trace, attach_broadphase_trace_with_limit,
+    attach_contact_impulse_trace, attach_contact_impulse_trace_with_limit, broadphase_trace,
+    broadphase_trace_mut, contact_impulse_trace, contact_impulse_trace_mut,
+    detach_broadphase_trace, detach_contact_impulse_trace,
 };
 pub use types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, MAX_INERTIA_MOMENT,

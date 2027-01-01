@@ -1,16 +1,20 @@
-//! Opt-in, hash-invisible per-substep contact impulse observer (`Issue #135`).
+//! Opt-in, hash-invisible tooling observers for `scrim-physics`:
+//! - [`ContactImpulseTrace`] (`Issue #135`): per-substep solved normal and world-space tangential
+//!   friction impulses alongside pre-Baumgarte contact geometry (`point`, `normal`, `depth`, and
+//!   lever arms `r_a`, `r_b`).
+//! - [`BroadphaseTrace`] (`Issue #339`): per-sweep adaptive Sweep-and-Prune diagnostics
+//!   (`sweep_axis`, `body_count`, `interval_checks`, `overlap_checks`, and `surviving_pairs`)
+//!   covering every substep sweep and the post-step residual penetration sweep.
 //!
-//! Attaching a [`ContactImpulseTrace`] to a [`Sim`] records every rigid-body substep contact's
-//! solved normal and world-space tangential friction impulses alongside exact pre-Baumgarte
-//! contact geometry (`point`, `normal`, `depth`, and lever arms `r_a`, `r_b`) without altering
-//! [`Sim::hash`], [`Sim::snapshot`], `PhysicsConfig`, or `ContactEvent` semantics.
+//! Neither observer alters [`Sim::hash`], [`Sim::snapshot`], `PhysicsConfig`, `PhysicsTelemetry`,
+//! or `ContactEvent` semantics.
 //!
-//! **Tooling-only vs. replay-safe gameplay:** `ContactImpulseTrace` is strictly for host-side
-//! diagnostics, QA, and verification harnesses — it is excluded from snapshots/hashes and is
-//! cleared on `Sim::restore()`. For replay-safe gameplay systems that branch on per-substep
-//! closing/sliding velocities or sensor impacts (breakage, damage, spark bursts, deterministic
-//! audio), opt into the reflected [`crate::SubstepContactEvent`] stream via
-//! [`crate::SUBSTEP_CONTACTS_PLUGIN`] instead.
+//! **Tooling-only vs. replay-safe gameplay:** `ContactImpulseTrace` and `BroadphaseTrace` are
+//! strictly for host-side diagnostics, QA, and verification harnesses — they are excluded from
+//! snapshots/hashes and are cleared automatically on `Sim::restore()`. For replay-safe gameplay
+//! systems that branch on per-substep closing/sliding velocities or sensor impacts (breakage,
+//! damage, spark bursts, deterministic audio), opt into the reflected
+//! [`crate::SubstepContactEvent`] stream via [`crate::SUBSTEP_CONTACTS_PLUGIN`] instead.
 //!
 //! # Scope & Sign Conventions
 //! Every [`ContactImpulseSample`] orders its entity pair canonically (`a < b` whenever `b` is
@@ -415,4 +419,339 @@ pub fn contact_impulse_trace(sim: &Sim) -> Option<Ref<'_, ContactImpulseTrace>> 
 /// e.g. to call [`ContactImpulseTrace::drain`] or [`ContactImpulseTrace::clear`].
 pub fn contact_impulse_trace_mut(sim: &Sim) -> Option<RefMut<'_, ContactImpulseTrace>> {
     sim.world.observer_mut::<ContactImpulseTrace>()
+}
+
+/// Default maximum number of buffered [`BroadphaseSample`] records retained by
+/// [`BroadphaseTrace`] before oldest entries are evicted.
+pub const MAX_BROADPHASE_TRACE_SAMPLES: usize = 4_096;
+
+/// World axis selected by the deterministic Sweep-and-Prune broadphase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BroadphaseAxis {
+    /// Sweep along world X (`±X`).
+    X,
+    /// Sweep along world Y (`±Y`).
+    Y,
+    /// Sweep along world Z (`±Z`).
+    Z,
+}
+
+impl BroadphaseAxis {
+    /// Stable numeric discriminant (`0 = X`, `1 = Y`, `2 = Z`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+            Self::Z => 2,
+        }
+    }
+
+    /// Hashes this axis deterministically into `h`.
+    #[inline]
+    pub fn hash_into(self, h: &mut Fnv1a64) {
+        h.write_u8(self.as_u8());
+    }
+}
+
+/// Which broadphase invocation inside `physics::step` produced a [`BroadphaseSample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BroadphasePassKind {
+    /// Per-substep rigid-body broadphase sweep (`0..PhysicsConfig::substeps`).
+    Substep(u32),
+    /// Post-step final-pose residual penetration broadphase sweep.
+    Residual,
+}
+
+impl BroadphasePassKind {
+    /// Hashes this pass kind deterministically into `h`.
+    #[inline]
+    pub fn hash_into(self, h: &mut Fnv1a64) {
+        match self {
+            Self::Substep(idx) => {
+                h.write_u8(0);
+                h.write_u32(idx);
+            }
+            Self::Residual => {
+                h.write_u8(1);
+            }
+        }
+    }
+}
+
+/// Per-sweep diagnostic counters recorded by the adaptive Sweep-and-Prune broadphase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadphaseSample {
+    /// Simulation tick (`ctx.tick()`) during which this sweep ran.
+    pub tick: u64,
+    /// Which pass inside `physics::step` ran this sweep.
+    pub pass: BroadphasePassKind,
+    /// Deterministic sweep axis chosen for this sweep (`X`, `Y`, or `Z`).
+    pub sweep_axis: BroadphaseAxis,
+    /// Number of AABB entries submitted to the sweep.
+    pub body_count: u32,
+    /// Sweep-axis interval comparisons (`b.min[axis] > a.max[axis]`), including the terminating
+    /// break comparison for each body with a successor. For `N` disjoint bodies along the chosen
+    /// axis, this equals `N - 1`.
+    pub interval_checks: u64,
+    /// Sweep-axis overlapping pairs that reached the two orthogonal-axis AABB overlap checks
+    /// (`0` for disjoint bodies along the chosen sweep axis).
+    pub overlap_checks: u64,
+    /// Canonical pairs overlapping on all three axes that survived the broadphase.
+    pub surviving_pairs: u32,
+}
+
+impl BroadphaseSample {
+    /// Hashes this sample deterministically into `h`.
+    pub fn hash_into(&self, h: &mut Fnv1a64) {
+        h.write_u64(self.tick);
+        self.pass.hash_into(h);
+        self.sweep_axis.hash_into(h);
+        h.write_u32(self.body_count);
+        h.write_u64(self.interval_checks);
+        h.write_u64(self.overlap_checks);
+        h.write_u32(self.surviving_pairs);
+    }
+}
+
+/// Aggregated broadphase comparison and pair totals over the retained sweeps of one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BroadphaseTotals {
+    /// Number of retained sweeps in the last tick (`substeps + 1` when unpaused and unclipped).
+    pub sweep_count: usize,
+    /// Sum of [`BroadphaseSample::interval_checks`] across retained last-tick sweeps.
+    pub interval_checks: u64,
+    /// Sum of [`BroadphaseSample::overlap_checks`] across retained last-tick sweeps.
+    pub overlap_checks: u64,
+    /// Sum of [`BroadphaseSample::surviving_pairs`] across retained last-tick sweeps.
+    pub surviving_pairs: u64,
+}
+
+/// Bounded, hash-invisible broadphase sweep observer attached to a [`Sim`].
+///
+/// Records every substep broadphase sweep and the post-step residual penetration sweep in
+/// `physics::step`, exposing the selected [`BroadphaseAxis`], `interval_checks`, `overlap_checks`,
+/// and `surviving_pairs` without altering [`Sim::hash`], [`Sim::snapshot`], `PhysicsTelemetry`, or
+/// reflected schemas. Automatically cleared on successful [`Sim::restore`](scrim_core::Sim::restore)
+/// and completely inert (zero allocation, zero closure execution) when detached.
+#[derive(Clone, Debug)]
+pub struct BroadphaseTrace {
+    samples: VecDeque<BroadphaseSample>,
+    staged: Vec<BroadphaseSample>,
+    staged_tick: Option<u64>,
+    staged_dropped: u64,
+    max_samples: usize,
+    last_tick: Option<u64>,
+    last_tick_count: usize,
+    dropped: u64,
+}
+
+impl PartialEq for BroadphaseTrace {
+    /// Compares committed observable trace state only, ignoring uncommitted per-tick scratch
+    /// staging buffers (`staged`, `staged_tick`, `staged_dropped`).
+    fn eq(&self, other: &Self) -> bool {
+        self.samples == other.samples
+            && self.max_samples == other.max_samples
+            && self.last_tick == other.last_tick
+            && self.last_tick_count == other.last_tick_count
+            && self.dropped == other.dropped
+    }
+}
+
+impl Eq for BroadphaseTrace {}
+
+impl Default for BroadphaseTrace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BroadphaseTrace {
+    /// Creates an empty trace bounded to [`MAX_BROADPHASE_TRACE_SAMPLES`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_samples(MAX_BROADPHASE_TRACE_SAMPLES)
+    }
+
+    /// Creates an empty trace bounded to at most `max_samples` buffered samples.
+    ///
+    /// When the buffer is full, pushing a new sample evicts the oldest entry and increments
+    /// [`Self::dropped`].
+    #[must_use]
+    pub fn with_max_samples(max_samples: usize) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            staged: Vec::new(),
+            staged_tick: None,
+            staged_dropped: 0,
+            max_samples,
+            last_tick: None,
+            last_tick_count: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Configured maximum buffered sample count.
+    #[inline]
+    #[must_use]
+    pub fn max_samples(&self) -> usize {
+        self.max_samples
+    }
+
+    /// All currently retained samples in deterministic chronological order (`Substep(0..substeps)`,
+    /// then `Residual` per tick).
+    #[inline]
+    #[must_use]
+    pub fn samples(&self) -> &VecDeque<BroadphaseSample> {
+        &self.samples
+    }
+
+    /// Tick index of the most recent committed `physics::step` invocation (`None` before stepping
+    /// or after [`Self::clear`] / `Sim::restore`).
+    #[inline]
+    #[must_use]
+    pub fn last_tick(&self) -> Option<u64> {
+        self.last_tick
+    }
+
+    /// Iterator over the retained samples recorded during the most recent `physics::step` tick.
+    ///
+    /// Empty when the last tick was paused (`dt == 0.0`). If a single tick emits more than
+    /// [`Self::max_samples`] sweeps, only the most recent `max_samples` sweeps are retained and
+    /// [`Self::dropped`] increments accordingly.
+    #[inline]
+    pub fn last_tick_samples(&self) -> std::collections::vec_deque::Iter<'_, BroadphaseSample> {
+        let start = self.samples.len().saturating_sub(self.last_tick_count);
+        self.samples.range(start..)
+    }
+
+    /// Sums broadphase comparison counters and surviving pairs across the **retained** samples of
+    /// the most recent tick. Check [`Self::dropped`] if `max_samples` may clip sweeps.
+    #[must_use]
+    pub fn last_tick_totals(&self) -> BroadphaseTotals {
+        let mut totals = BroadphaseTotals::default();
+        for s in self.last_tick_samples() {
+            totals.sweep_count += 1;
+            totals.interval_checks = totals.interval_checks.saturating_add(s.interval_checks);
+            totals.overlap_checks = totals.overlap_checks.saturating_add(s.overlap_checks);
+            totals.surviving_pairs = totals
+                .surviving_pairs
+                .saturating_add(u64::from(s.surviving_pairs));
+        }
+        totals
+    }
+
+    /// Number of oldest samples evicted due to [`Self::max_samples`] since creation or last
+    /// [`Self::clear`].
+    #[inline]
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Drains all currently buffered samples into a `Vec` and resets the last-tick slice count.
+    pub fn drain(&mut self) -> Vec<BroadphaseSample> {
+        self.last_tick_count = 0;
+        self.samples.drain(..).collect()
+    }
+
+    /// Clears all buffered samples, tick metadata, and the dropped counter.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.staged.clear();
+        self.staged_tick = None;
+        self.staged_dropped = 0;
+        self.last_tick = None;
+        self.last_tick_count = 0;
+        self.dropped = 0;
+    }
+
+    pub(crate) fn commit_empty_tick(&mut self, tick: u64) {
+        self.staged.clear();
+        self.staged_tick = None;
+        self.staged_dropped = 0;
+        self.last_tick = Some(tick);
+        self.last_tick_count = 0;
+    }
+
+    pub(crate) fn begin_staged(&mut self, tick: u64) {
+        self.staged.clear();
+        self.staged_tick = Some(tick);
+        self.staged_dropped = 0;
+    }
+
+    /// Stages one broadphase sweep sample without allocating when `max_samples == 0`.
+    pub(crate) fn stage_sample(&mut self, sample: BroadphaseSample) {
+        if self.max_samples == 0 {
+            self.staged_dropped = self.staged_dropped.saturating_add(1);
+            return;
+        }
+        self.staged.push(sample);
+    }
+
+    pub(crate) fn commit_staged(&mut self) {
+        let Some(tick) = self.staged_tick.take() else {
+            return;
+        };
+        self.last_tick = Some(tick);
+        self.last_tick_count = 0;
+        if self.staged_dropped > 0 {
+            self.dropped = self.dropped.saturating_add(self.staged_dropped);
+            self.staged_dropped = 0;
+        }
+        for sample in self.staged.drain(..) {
+            if self.max_samples == 0 {
+                self.dropped = self.dropped.saturating_add(1);
+                continue;
+            }
+            if self.samples.len() == self.max_samples {
+                if self.last_tick_count == self.samples.len() {
+                    self.last_tick_count = self.last_tick_count.saturating_sub(1);
+                }
+                self.samples.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.samples.push_back(sample);
+            self.last_tick_count = (self.last_tick_count + 1).min(self.samples.len());
+        }
+    }
+}
+
+/// Attaches a default-bounded ([`MAX_BROADPHASE_TRACE_SAMPLES`]) hash-invisible
+/// [`BroadphaseTrace`] observer to `sim`, returning any previously attached trace.
+///
+/// Enabling or disabling this observer never perturbs `sim.hash()`, `sim.snapshot()`,
+/// `schema_hash`, or `layout_id`, and successful `sim.restore()` calls automatically clear
+/// buffered samples.
+pub fn attach_broadphase_trace(sim: &mut Sim) -> Option<BroadphaseTrace> {
+    attach_broadphase_trace_with_limit(sim, MAX_BROADPHASE_TRACE_SAMPLES)
+}
+
+/// Attaches a hash-invisible [`BroadphaseTrace`] bounded to `max_samples` to `sim`, returning any
+/// previously attached trace.
+pub fn attach_broadphase_trace_with_limit(
+    sim: &mut Sim,
+    max_samples: usize,
+) -> Option<BroadphaseTrace> {
+    sim.world
+        .attach_observer(BroadphaseTrace::with_max_samples(max_samples), |trace| {
+            trace.clear();
+        })
+}
+
+/// Detaches and returns the [`BroadphaseTrace`] observer from `sim`, if attached.
+pub fn detach_broadphase_trace(sim: &mut Sim) -> Option<BroadphaseTrace> {
+    sim.world.detach_observer::<BroadphaseTrace>()
+}
+
+/// Borrows the attached [`BroadphaseTrace`] read-only from `sim` (`None` if not attached).
+pub fn broadphase_trace(sim: &Sim) -> Option<Ref<'_, BroadphaseTrace>> {
+    sim.world.observer::<BroadphaseTrace>()
+}
+
+/// Borrows the attached [`BroadphaseTrace`] mutably from `sim` (`None` if not attached), e.g. to
+/// call [`BroadphaseTrace::drain`] or [`BroadphaseTrace::clear`].
+pub fn broadphase_trace_mut(sim: &mut Sim) -> Option<RefMut<'_, BroadphaseTrace>> {
+    sim.world.observer_mut::<BroadphaseTrace>()
 }

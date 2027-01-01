@@ -21,7 +21,10 @@ use crate::geometry::{
     try_normalize_vec3, vec3_dot, vec3_len, vec3_len_sq,
 };
 use crate::physics_err;
-use crate::trace::{ContactImpulseSample, ContactImpulseTrace, canon_vec3_zero};
+use crate::trace::{
+    BroadphaseAxis, BroadphasePassKind, BroadphaseSample, BroadphaseTrace, ContactImpulseSample,
+    ContactImpulseTrace, canon_vec3_zero,
+};
 use crate::types::{
     AngularBody, BodyKind, CharacterController, Collider, ContactEvent, PhysicsConfig,
     PhysicsTelemetry, RigidBody, SubstepContactEvent, validate_transform,
@@ -31,36 +34,220 @@ use scrim_core::{Ctx, Entity, Error, Transform};
 use scrim_math::dmath;
 use std::collections::BTreeMap;
 
-/// Deterministic 1D X-axis sweep-and-prune broadphase returning canonical sorted
-/// unique index pairs `(i, j)` (`i < j` where entities are sorted canonically).
-pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)> {
+/// Comparison and pair counts produced by a single adaptive Sweep-and-Prune broadphase sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BroadphaseSweepCounts {
+    pub(crate) sweep_axis: BroadphaseAxis,
+    pub(crate) body_count: u32,
+    pub(crate) interval_checks: u64,
+    pub(crate) overlap_checks: u64,
+    pub(crate) surviving_pairs: u32,
+}
+
+#[inline(always)]
+fn axis_coord<const AXIS: usize>(v: Vec3) -> f32 {
+    match AXIS {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+/// Deterministically selects the sweep axis (`X`, `Y`, or `Z`) with the highest 5%-winsorized
+/// extent-normalized `f64` L1 center spread (`sum |c_w - mean_w| / max(sum_ext_w, 1e-9 * n)`),
+/// accumulated strictly in canonical `Entity` order with strict `>` tie-breaking (`X < Y < Z`).
+///
+/// When `n >= 20`, per-axis centers are winsorized to exact `[q05, q95]` order statistics and
+/// per-axis extents to `[0, q95]` before summing in canonical `Entity` order, giving a genuine 5%
+/// bounded breakdown point against distant outliers (all the way to `f32::MAX`) and giant trigger
+/// AABBs while also selecting the separation axis for stacked flat slabs.
+///
+/// Trade-off: as a global 1D spread heuristic, symmetric bimodal clusters (e.g. two widely separated
+/// parallel rows) can still favor the inter-cluster axis when cluster separation exceeds row length.
+///
+/// Precondition: `entries` carries finite, well-ordered (`min <= max`) AABBs with unique `Entity`
+/// keys (guaranteed by `step_physics_inner` validation). Non-finite inputs fall back safely to `X`.
+pub(crate) fn choose_sap_axis(entries: &[(Entity, Aabb3)]) -> BroadphaseAxis {
     let n = entries.len();
     if n < 2 {
-        return Vec::new();
+        return BroadphaseAxis::X;
     }
-    let mut order: Vec<usize> = (0..n).collect();
+
+    let is_sorted = entries.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted_idx: Vec<usize> = if is_sorted {
+        Vec::new()
+    } else {
+        let mut idx: Vec<usize> = (0..n).collect();
+        idx.sort_by_key(|&i| entries[i].0);
+        idx
+    };
+
+    let n_f64 = n as f64;
+    let min_ext = 1.0e-9 * n_f64;
+    let mut scores = [0.0_f64; 3];
+    let mut scratch: Vec<f64> = if n >= 20 {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+
+    for (axis_idx, score_slot) in scores.iter_mut().enumerate() {
+        let extract = |aabb: &Aabb3| -> (f64, f64) {
+            let (lo, hi) = match axis_idx {
+                0 => (f64::from(aabb.min.x), f64::from(aabb.max.x)),
+                1 => (f64::from(aabb.min.y), f64::from(aabb.max.y)),
+                _ => (f64::from(aabb.min.z), f64::from(aabb.max.z)),
+            };
+            (0.5 * (lo + hi), dmath::max_f64(hi - lo, 0.0))
+        };
+
+        // Determine exact order-statistic winsorization bounds `[c_lo, c_hi]` and `ext_hi` when
+        // `n >= 20`. Because `select_nth_unstable_by` returns the unique value at rank `k` under
+        // `f64::total_cmp`, the bounds are independent of unstable partitioning and input order.
+        let (c_lo, c_hi, ext_hi) = if n >= 20 {
+            let trim = n / 20;
+            let lo_rank = trim;
+            let hi_rank = n - 1 - trim;
+
+            scratch.clear();
+            if is_sorted {
+                for (_, aabb) in entries {
+                    let (c, _) = extract(aabb);
+                    if !c.is_finite() {
+                        return BroadphaseAxis::X;
+                    }
+                    scratch.push(c);
+                }
+            } else {
+                for &i in &sorted_idx {
+                    let (c, _) = extract(&entries[i].1);
+                    if !c.is_finite() {
+                        return BroadphaseAxis::X;
+                    }
+                    scratch.push(c);
+                }
+            }
+            let (_, hi_ref, _) = scratch.select_nth_unstable_by(hi_rank, f64::total_cmp);
+            let c_hi_val = *hi_ref;
+            let (_, lo_ref, _) =
+                scratch[..=hi_rank].select_nth_unstable_by(lo_rank, f64::total_cmp);
+            let c_lo_val = *lo_ref;
+
+            scratch.clear();
+            if is_sorted {
+                for (_, aabb) in entries {
+                    let (_, ext) = extract(aabb);
+                    if !ext.is_finite() {
+                        return BroadphaseAxis::X;
+                    }
+                    scratch.push(ext);
+                }
+            } else {
+                for &i in &sorted_idx {
+                    let (_, ext) = extract(&entries[i].1);
+                    if !ext.is_finite() {
+                        return BroadphaseAxis::X;
+                    }
+                    scratch.push(ext);
+                }
+            }
+            let (_, ext_hi_ref, _) = scratch.select_nth_unstable_by(hi_rank, f64::total_cmp);
+            let ext_hi_val = *ext_hi_ref;
+            (Some(c_lo_val), Some(c_hi_val), Some(ext_hi_val))
+        } else {
+            (None, None, None)
+        };
+
+        let clamp_c = |c: f64| match (c_lo, c_hi) {
+            (Some(lo), Some(hi)) => dmath::clamp_f64(c, lo, hi),
+            _ => c,
+        };
+        let clamp_ext = |ext: f64| match ext_hi {
+            Some(hi) => dmath::min_f64(ext, hi),
+            None => ext,
+        };
+
+        let mut sum_c = 0.0_f64;
+        let mut sum_ext = 0.0_f64;
+        if is_sorted {
+            for (_, aabb) in entries {
+                let (c, ext) = extract(aabb);
+                sum_c += clamp_c(c);
+                sum_ext += clamp_ext(ext);
+            }
+        } else {
+            for &i in &sorted_idx {
+                let (c, ext) = extract(&entries[i].1);
+                sum_c += clamp_c(c);
+                sum_ext += clamp_ext(ext);
+            }
+        }
+        let mean = sum_c / n_f64;
+        let mut sum_l1 = 0.0_f64;
+        if is_sorted {
+            for (_, aabb) in entries {
+                let (c, _) = extract(aabb);
+                sum_l1 += (clamp_c(c) - mean).abs();
+            }
+        } else {
+            for &i in &sorted_idx {
+                let (c, _) = extract(&entries[i].1);
+                sum_l1 += (clamp_c(c) - mean).abs();
+            }
+        }
+
+        let score = sum_l1 / dmath::max_f64(sum_ext, min_ext);
+        if !score.is_finite() {
+            return BroadphaseAxis::X;
+        }
+        *score_slot = score;
+    }
+
+    let mut best_axis = BroadphaseAxis::X;
+    let mut best_score = scores[0];
+    if scores[1] > best_score {
+        best_axis = BroadphaseAxis::Y;
+        best_score = scores[1];
+    }
+    if scores[2] > best_score {
+        best_axis = BroadphaseAxis::Z;
+    }
+    best_axis
+}
+
+fn sweep_sap_axis<const AXIS: usize, const O1: usize, const O2: usize>(
+    entries: &[(Entity, Aabb3)],
+    order: &mut [usize],
+) -> (Vec<(usize, usize)>, u64, u64) {
     order.sort_by(|&a, &b| {
-        entries[a]
-            .1
-            .min
-            .x
-            .total_cmp(&entries[b].1.min.x)
+        axis_coord::<AXIS>(entries[a].1.min)
+            .total_cmp(&axis_coord::<AXIS>(entries[b].1.min))
             .then_with(|| entries[a].0.cmp(&entries[b].0))
     });
 
+    let n = order.len();
     let mut pairs = Vec::new();
+    let mut interval_checks = 0u64;
+    let mut overlap_checks = 0u64;
     for pos_i in 0..n {
         let idx_a = order[pos_i];
         let aabb_a = entries[idx_a].1;
+        let a_max_s = axis_coord::<AXIS>(aabb_a.max);
+        let a_min_1 = axis_coord::<O1>(aabb_a.min);
+        let a_max_1 = axis_coord::<O1>(aabb_a.max);
+        let a_min_2 = axis_coord::<O2>(aabb_a.min);
+        let a_max_2 = axis_coord::<O2>(aabb_a.max);
         for &idx_b in &order[(pos_i + 1)..n] {
+            interval_checks += 1;
             let aabb_b = entries[idx_b].1;
-            if aabb_b.min.x > aabb_a.max.x {
+            if axis_coord::<AXIS>(aabb_b.min) > a_max_s {
                 break;
             }
-            if aabb_a.min.y <= aabb_b.max.y
-                && aabb_a.max.y >= aabb_b.min.y
-                && aabb_a.min.z <= aabb_b.max.z
-                && aabb_a.max.z >= aabb_b.min.z
+            overlap_checks += 1;
+            if a_min_1 <= axis_coord::<O1>(aabb_b.max)
+                && a_max_1 >= axis_coord::<O1>(aabb_b.min)
+                && a_min_2 <= axis_coord::<O2>(aabb_b.max)
+                && a_max_2 >= axis_coord::<O2>(aabb_b.min)
             {
                 let pair = if entries[idx_a].0 < entries[idx_b].0 {
                     (idx_a, idx_b)
@@ -78,7 +265,49 @@ pub(crate) fn broadphase_sap(entries: &[(Entity, Aabb3)]) -> Vec<(usize, usize)>
             .cmp(&entries[a2].0)
             .then_with(|| entries[b1].0.cmp(&entries[b2].0))
     });
-    pairs
+    (pairs, interval_checks, overlap_checks)
+}
+
+/// Deterministic adaptive-axis sweep-and-prune broadphase returning canonical sorted unique index
+/// pairs `(i, j)` (`entries[i].0 < entries[j].0`) alongside exact comparison counts.
+///
+/// Precondition: `entries` contains finite, valid (`min <= max`) AABBs with unique `Entity` keys.
+pub(crate) fn broadphase_sap_with_stats(
+    entries: &[(Entity, Aabb3)],
+) -> (Vec<(usize, usize)>, BroadphaseSweepCounts) {
+    let n = entries.len();
+    let body_count = n.min(u32::MAX as usize) as u32;
+    if n < 2 {
+        return (
+            Vec::new(),
+            BroadphaseSweepCounts {
+                sweep_axis: BroadphaseAxis::X,
+                body_count,
+                interval_checks: 0,
+                overlap_checks: 0,
+                surviving_pairs: 0,
+            },
+        );
+    }
+
+    let sweep_axis = choose_sap_axis(entries);
+    let mut order: Vec<usize> = (0..n).collect();
+    let (pairs, interval_checks, overlap_checks) = match sweep_axis {
+        BroadphaseAxis::X => sweep_sap_axis::<0, 1, 2>(entries, &mut order),
+        BroadphaseAxis::Y => sweep_sap_axis::<1, 0, 2>(entries, &mut order),
+        BroadphaseAxis::Z => sweep_sap_axis::<2, 0, 1>(entries, &mut order),
+    };
+    let surviving_pairs = pairs.len().min(u32::MAX as usize) as u32;
+    (
+        pairs,
+        BroadphaseSweepCounts {
+            sweep_axis,
+            body_count,
+            interval_checks,
+            overlap_checks,
+            surviving_pairs,
+        },
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -547,11 +776,13 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
         // Paused: entities validated, queued forces/impulses/torques/jumps preserved, world frozen cleanly.
         ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_empty_tick(tick))?;
         ctx.observe::<ConstraintTrace>(|trace| trace.commit_empty_tick(tick))?;
+        ctx.observe::<BroadphaseTrace>(|trace| trace.commit_empty_tick(tick))?;
         return Ok(());
     }
 
     ctx.observe::<ContactImpulseTrace>(|trace| trace.begin_staged(tick))?;
     ctx.observe::<ConstraintTrace>(|trace| trace.begin_staged(tick))?;
+    ctx.observe::<BroadphaseTrace>(|trace| trace.begin_staged(tick))?;
     let substeps = cfg.substeps.max(1);
     let sub_dt = dt / (substeps as f32);
     let dt_f64 = f64::from(dt);
@@ -644,8 +875,19 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
             }
         }
 
-        let pairs = broadphase_sap(&sap_entries);
-        last_broadphase_pairs = pairs.len().min(u32::MAX as usize) as u32;
+        let (pairs, bp_counts) = broadphase_sap_with_stats(&sap_entries);
+        last_broadphase_pairs = bp_counts.surviving_pairs;
+        ctx.observe::<BroadphaseTrace>(|trace| {
+            trace.stage_sample(BroadphaseSample {
+                tick,
+                pass: BroadphasePassKind::Substep(step_idx),
+                sweep_axis: bp_counts.sweep_axis,
+                body_count: bp_counts.body_count,
+                interval_checks: bp_counts.interval_checks,
+                overlap_checks: bp_counts.overlap_checks,
+                surviving_pairs: bp_counts.surviving_pairs,
+            });
+        })?;
 
         // 2c. Narrowphase pair contacts + analytic floor contacts.
         let mut contacts: Vec<SolverContact> = Vec::new();
@@ -1301,7 +1543,19 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
     }
 
     // 2f. Measure true post-correction residual penetration on final body poses.
-    let mut max_penetration = measure_body_residual_penetration(&bodies, cfg.floor_y);
+    let (mut max_penetration, residual_counts) =
+        measure_body_residual_penetration(&bodies, cfg.floor_y);
+    ctx.observe::<BroadphaseTrace>(|trace| {
+        trace.stage_sample(BroadphaseSample {
+            tick,
+            pass: BroadphasePassKind::Residual,
+            sweep_axis: residual_counts.sweep_axis,
+            body_count: residual_counts.body_count,
+            interval_checks: residual_counts.interval_checks,
+            overlap_checks: residual_counts.overlap_checks,
+            surviving_pairs: residual_counts.surviving_pairs,
+        });
+    })?;
 
     // 3. Step CharacterControllers against canonically ordered world obstacles (and other characters).
     if !chars.is_empty() {
@@ -1536,6 +1790,7 @@ fn step_physics_inner(ctx: &mut Ctx<'_>, angular_enabled: bool) -> Result<(), Er
 
     ctx.observe::<ContactImpulseTrace>(|trace| trace.commit_staged())?;
     ctx.observe::<ConstraintTrace>(|trace| trace.commit_staged())?;
+    ctx.observe::<BroadphaseTrace>(|trace| trace.commit_staged())?;
     Ok(())
 }
 
@@ -1653,8 +1908,12 @@ fn solve_contact_pgs_f64(
     }
 }
 
-/// Evaluates true post-step residual solid penetration on final rigid-body poses.
-fn measure_body_residual_penetration(bodies: &[BodyState], floor_y: Option<f32>) -> f32 {
+/// Evaluates true post-step residual solid penetration on final rigid-body poses alongside
+/// broadphase sweep diagnostics.
+fn measure_body_residual_penetration(
+    bodies: &[BodyState],
+    floor_y: Option<f32>,
+) -> (f32, BroadphaseSweepCounts) {
     let mut sap_entries: Vec<(Entity, Aabb3)> = Vec::new();
     let mut sap_to_body: Vec<usize> = Vec::new();
     let mut shapes: Vec<Option<WorldShape>> = Vec::with_capacity(bodies.len());
@@ -1669,8 +1928,9 @@ fn measure_body_residual_penetration(bodies: &[BodyState], floor_y: Option<f32>)
         }
     }
 
+    let (pairs, bp_counts) = broadphase_sap_with_stats(&sap_entries);
     let mut max_pen = 0.0_f32;
-    for (sa, sb) in broadphase_sap(&sap_entries) {
+    for (sa, sb) in pairs {
         let ia = sap_to_body[sa];
         let ib = sap_to_body[sb];
         let ba = &bodies[ia];
@@ -1706,7 +1966,7 @@ fn measure_body_residual_penetration(bodies: &[BodyState], floor_y: Option<f32>)
         }
     }
 
-    max_pen
+    (max_pen, bp_counts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2714,4 +2974,370 @@ fn try_step_up(
     }
 
     Some((settled_pos, lip_hit.0, walkable_top.1.normal))
+}
+
+#[cfg(test)]
+mod broadphase_tests {
+    use super::*;
+    use scrim_math::rng::Rng;
+
+    fn ent(idx: u32) -> Entity {
+        Entity {
+            index: idx,
+            generation: 1,
+        }
+    }
+
+    fn box_aabb(center: Vec3, half: Vec3) -> Aabb3 {
+        Aabb3 {
+            min: center - half,
+            max: center + half,
+        }
+    }
+
+    fn brute_force_entity_pairs(entries: &[(Entity, Aabb3)]) -> Vec<(Entity, Entity)> {
+        let mut out = Vec::new();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                if entries[i].1.overlaps(&entries[j].1) {
+                    let (ea, eb) = (entries[i].0, entries[j].0);
+                    out.push(if ea < eb { (ea, eb) } else { (eb, ea) });
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn to_entity_pairs(
+        entries: &[(Entity, Aabb3)],
+        pairs: &[(usize, usize)],
+    ) -> Vec<(Entity, Entity)> {
+        pairs
+            .iter()
+            .map(|&(a, b)| (entries[a].0, entries[b].0))
+            .collect()
+    }
+
+    #[test]
+    fn issue_339_broadphase_axis_selection_exact_touches_permutations_and_brute_force_parity() {
+        // 1. Small counts: n = 0, 1, 2
+        let (p0, c0) = broadphase_sap_with_stats(&[]);
+        assert!(p0.is_empty());
+        assert_eq!(c0.sweep_axis, BroadphaseAxis::X);
+        assert_eq!(
+            (
+                c0.body_count,
+                c0.interval_checks,
+                c0.overlap_checks,
+                c0.surviving_pairs
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let one = vec![(ent(0), box_aabb(Vec3::ZERO, Vec3::splat(0.5)))];
+        let (p1, c1) = broadphase_sap_with_stats(&one);
+        assert!(p1.is_empty());
+        assert_eq!(c1.sweep_axis, BroadphaseAxis::X);
+        assert_eq!(
+            (
+                c1.body_count,
+                c1.interval_checks,
+                c1.overlap_checks,
+                c1.surviving_pairs
+            ),
+            (1, 0, 0, 0)
+        );
+
+        let two_disjoint = vec![
+            (ent(0), box_aabb(Vec3::ZERO, Vec3::splat(0.5))),
+            (ent(1), box_aabb(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(0.5))),
+        ];
+        let (p2d, c2d) = broadphase_sap_with_stats(&two_disjoint);
+        assert!(p2d.is_empty());
+        assert_eq!(c2d.sweep_axis, BroadphaseAxis::Z);
+        assert_eq!(
+            (
+                c2d.body_count,
+                c2d.interval_checks,
+                c2d.overlap_checks,
+                c2d.surviving_pairs
+            ),
+            (2, 1, 0, 0)
+        );
+
+        let two_touching = vec![
+            (ent(0), box_aabb(Vec3::ZERO, Vec3::splat(0.5))),
+            (ent(1), box_aabb(Vec3::new(0.0, 1.0, 0.0), Vec3::splat(0.5))),
+        ];
+        let (p2t, c2t) = broadphase_sap_with_stats(&two_touching);
+        assert_eq!(to_entity_pairs(&two_touching, &p2t), vec![(ent(0), ent(1))]);
+        assert_eq!(c2t.sweep_axis, BroadphaseAxis::Y);
+        assert_eq!(
+            (
+                c2t.body_count,
+                c2t.interval_checks,
+                c2t.overlap_checks,
+                c2t.surviving_pairs
+            ),
+            (2, 1, 1, 1)
+        );
+
+        // 2. Exact boundary touches + signed zero (-0.0 / +0.0) + zero-volume point AABBs along all 3 axes.
+        for (dir, expected_axis) in [
+            (Vec3::X, BroadphaseAxis::X),
+            (Vec3::Y, BroadphaseAxis::Y),
+            (Vec3::Z, BroadphaseAxis::Z),
+        ] {
+            let entries = vec![
+                // Exact -0.0 / +0.0 zero-volume point touch at origin
+                (
+                    ent(0),
+                    Aabb3 {
+                        min: Vec3::new(-0.0, -0.0, -0.0),
+                        max: Vec3::new(-0.0, -0.0, -0.0),
+                    },
+                ),
+                (
+                    ent(1),
+                    Aabb3 {
+                        min: Vec3::new(0.0, 0.0, 0.0),
+                        max: Vec3::new(0.0, 0.0, 0.0),
+                    },
+                ),
+                // Exact touching intervals [1.0, 2.0] and [2.0, 3.0] along dir
+                (ent(2), box_aabb(dir * 1.5, Vec3::splat(0.5))),
+                (ent(3), box_aabb(dir * 2.5, Vec3::splat(0.5))),
+                // Overlapping pair around 6.0
+                (ent(4), box_aabb(dir * 6.0, Vec3::splat(0.4))),
+                (ent(5), box_aabb(dir * 6.3, Vec3::splat(0.4))),
+                // Distant disjoint anchor to dominate sweep axis
+                (ent(6), box_aabb(dir * 20.0, Vec3::splat(0.1))),
+            ];
+            let expected = brute_force_entity_pairs(&entries);
+            assert_eq!(
+                expected.len(),
+                3,
+                "expected 3 pairs (signed-zero, touch, overlap)"
+            );
+
+            let (pairs, counts) = broadphase_sap_with_stats(&entries);
+            assert_eq!(counts.sweep_axis, expected_axis);
+            assert_eq!(counts.surviving_pairs, 3);
+            assert_eq!(to_entity_pairs(&entries, &pairs), expected);
+
+            // Permutation invariance: reversed input order must pick identical axis, counts, and pairs.
+            let mut rev = entries.clone();
+            rev.reverse();
+            let (rev_pairs, rev_counts) = broadphase_sap_with_stats(&rev);
+            assert_eq!(rev_counts, counts);
+            assert_eq!(to_entity_pairs(&rev, &rev_pairs), expected);
+        }
+
+        // 3. 5%-bounded outlier resistance: 4,096 spheres along Z plus single outliers at
+        //    x = 1_000_000.0 and x = 1e20, plus 100 outliers at x = 1e30 AND a giant Z trigger box.
+        //    5%-winsorized extent-normalized L1 spread must still pick Z with bounded checks.
+        for outlier_x in [1_000_000.0_f32, 1.0e20_f32] {
+            let mut entries = Vec::with_capacity(4097);
+            for i in 0..4096u32 {
+                entries.push((
+                    ent(i),
+                    box_aabb(Vec3::new(0.0, 0.0, i as f32 * 0.125), Vec3::splat(0.05)),
+                ));
+            }
+            entries.push((
+                ent(4096),
+                box_aabb(Vec3::new(outlier_x, 0.0, 0.0), Vec3::splat(0.05)),
+            ));
+            let (pairs, counts) = broadphase_sap_with_stats(&entries);
+            assert!(pairs.is_empty());
+            assert_eq!(counts.sweep_axis, BroadphaseAxis::Z);
+            assert!(
+                counts.overlap_checks <= 1,
+                "single outlier at x={outlier_x} must not defeat Z sweep; got {} overlap checks",
+                counts.overlap_checks
+            );
+        }
+        {
+            let mut entries = Vec::with_capacity(4096 + 101);
+            for i in 0..4096u32 {
+                entries.push((
+                    ent(i),
+                    box_aabb(Vec3::new(0.0, 0.0, i as f32 * 0.125), Vec3::splat(0.05)),
+                ));
+            }
+            // 100 extreme X outliers (< 5% of 4,197 = 209) + 1 giant Z trigger box.
+            for k in 0..100u32 {
+                entries.push((
+                    ent(4096 + k),
+                    box_aabb(
+                        Vec3::new(1.0e30, 0.0, (k as f32 + 1.0) * 1000.0),
+                        Vec3::splat(0.05),
+                    ),
+                ));
+            }
+            entries.push((
+                ent(5000),
+                box_aabb(Vec3::new(50.0, 0.0, 256.0), Vec3::new(0.05, 0.05, 50_000.0)),
+            ));
+            let (pairs, counts) = broadphase_sap_with_stats(&entries);
+            assert!(pairs.is_empty());
+            assert_eq!(counts.sweep_axis, BroadphaseAxis::Z);
+            assert!(
+                counts.overlap_checks <= 4200,
+                "100 x=1e30 outliers + giant trigger must keep Z sweep; got {} overlap checks",
+                counts.overlap_checks
+            );
+        }
+
+        // 4. Stacked wide flat slabs (100 x 0.01 x 100) along Y with X stagger (±25):
+        //    extent normalization must pick Y (0 overlaps) instead of X (all overlapping).
+        {
+            let mut entries = Vec::with_capacity(512);
+            for i in 0..512u32 {
+                let stagger_x = if i % 2 == 0 { -25.0 } else { 25.0 };
+                entries.push((
+                    ent(i),
+                    box_aabb(
+                        Vec3::new(stagger_x, i as f32 * 0.02, 0.0),
+                        Vec3::new(50.0, 0.005, 50.0),
+                    ),
+                ));
+            }
+            let (pairs, counts) = broadphase_sap_with_stats(&entries);
+            assert!(pairs.is_empty());
+            assert_eq!(counts.sweep_axis, BroadphaseAxis::Y);
+            assert_eq!(counts.interval_checks, 511);
+            assert_eq!(counts.overlap_checks, 0);
+        }
+
+        // 5. Randomized 3D mixed-size clusters across all 3 axes + shuffled input order:
+        //    must match O(N^2) brute force identically in canonical (Entity, Entity) order.
+        let mut rng = Rng::from_seed(0x0339_5eed);
+        for (trial, scale) in [
+            (0usize, Vec3::new(40.0, 1.0, 1.0)),
+            (1, Vec3::new(1.0, 40.0, 1.0)),
+            (2, Vec3::new(1.0, 1.0, 40.0)),
+            (3, Vec3::new(5.0, 5.0, 5.0)),
+        ] {
+            let mut entries = Vec::with_capacity(120);
+            for i in 0..120u32 {
+                let cx = rng.range(-scale.x, scale.x);
+                let cy = rng.range(-scale.y, scale.y);
+                let cz = rng.range(-scale.z, scale.z);
+                let hx = rng.range(0.05, 0.6);
+                let hy = rng.range(0.05, 0.6);
+                let hz = rng.range(0.05, 0.6);
+                entries.push((
+                    ent(i),
+                    box_aabb(Vec3::new(cx, cy, cz), Vec3::new(hx, hy, hz)),
+                ));
+            }
+            let expected = brute_force_entity_pairs(&entries);
+            let (pairs, counts) = broadphase_sap_with_stats(&entries);
+            assert_eq!(
+                to_entity_pairs(&entries, &pairs),
+                expected,
+                "trial {trial} adaptive SAP must match brute force"
+            );
+            assert_eq!(counts.surviving_pairs as usize, expected.len());
+            assert!(counts.interval_checks >= counts.overlap_checks);
+            assert!(counts.overlap_checks >= u64::from(counts.surviving_pairs));
+
+            // Deterministic Fisher-Yates shuffle must yield identical axis, counts, and pairs.
+            let mut shuffled = entries.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = rng.below((i + 1) as u32) as usize;
+                shuffled.swap(i, j);
+            }
+            let (shuf_pairs, shuf_counts) = broadphase_sap_with_stats(&shuffled);
+            assert_eq!(
+                shuf_counts, counts,
+                "trial {trial} counts must be permutation-invariant"
+            );
+            assert_eq!(to_entity_pairs(&shuffled, &shuf_pairs), expected);
+        }
+
+        // 6. Non-finite AABB guard falls back cleanly to X without panicking (both n < 20 and n >= 20).
+        let non_finite_small = vec![
+            (ent(0), box_aabb(Vec3::ZERO, Vec3::splat(0.1))),
+            (
+                ent(1),
+                Aabb3 {
+                    min: Vec3::new(0.0, 0.0, f32::INFINITY),
+                    max: Vec3::new(1.0, 1.0, f32::INFINITY),
+                },
+            ),
+        ];
+        assert_eq!(choose_sap_axis(&non_finite_small), BroadphaseAxis::X);
+        let mut non_finite_large = Vec::with_capacity(25);
+        for i in 0..24u32 {
+            non_finite_large.push((
+                ent(i),
+                box_aabb(Vec3::new(0.0, 0.0, i as f32), Vec3::splat(0.1)),
+            ));
+        }
+        non_finite_large.push((
+            ent(24),
+            Aabb3 {
+                min: Vec3::new(0.0, f32::NAN, 0.0),
+                max: Vec3::new(1.0, f32::NAN, 1.0),
+            },
+        ));
+        assert_eq!(choose_sap_axis(&non_finite_large), BroadphaseAxis::X);
+
+        // 7. Aborted staging atomicity on BroadphaseTrace: `begin_staged` + `stage_sample`
+        //    without `commit_staged` leaves all public getters AND `PartialEq` unchanged.
+        let mut trace = BroadphaseTrace::with_max_samples(4);
+        let committed_sample = BroadphaseSample {
+            tick: 0,
+            pass: BroadphasePassKind::Substep(0),
+            sweep_axis: BroadphaseAxis::Z,
+            body_count: 8,
+            interval_checks: 7,
+            overlap_checks: 0,
+            surviving_pairs: 0,
+        };
+        trace.begin_staged(0);
+        trace.stage_sample(committed_sample);
+        trace.commit_staged();
+        let snapshot = trace.clone();
+
+        trace.begin_staged(1);
+        trace.stage_sample(BroadphaseSample {
+            tick: 1,
+            pass: BroadphasePassKind::Substep(0),
+            sweep_axis: BroadphaseAxis::Y,
+            body_count: 9,
+            interval_checks: 8,
+            overlap_checks: 1,
+            surviving_pairs: 1,
+        });
+        assert_eq!(trace, snapshot);
+        assert_eq!(trace.last_tick(), Some(0));
+        assert_eq!(trace.samples().len(), 1);
+        assert_eq!(trace.last_tick_samples().count(), 1);
+        assert_eq!(trace.dropped(), 0);
+        assert_eq!(trace.last_tick_totals(), snapshot.last_tick_totals());
+
+        // Subsequent committed tick overwrites abandoned staged scratch cleanly.
+        let tick2_sample = BroadphaseSample {
+            tick: 2,
+            pass: BroadphasePassKind::Residual,
+            sweep_axis: BroadphaseAxis::X,
+            body_count: 8,
+            interval_checks: 7,
+            overlap_checks: 0,
+            surviving_pairs: 0,
+        };
+        trace.begin_staged(2);
+        trace.stage_sample(tick2_sample);
+        trace.commit_staged();
+        assert_eq!(trace.last_tick(), Some(2));
+        assert_eq!(trace.samples().len(), 2);
+        assert_eq!(
+            trace.last_tick_samples().copied().collect::<Vec<_>>(),
+            vec![tick2_sample]
+        );
+    }
 }
