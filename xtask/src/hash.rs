@@ -677,6 +677,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_joint_angle_measurements_hash".to_string(),
         case_m8_anim_joint_angle_measurements_hash(),
     );
+    cases.insert(
+        "m8::nav_pinched_corner_clearance_hash".to_string(),
+        case_m8_nav_pinched_corner_clearance_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -12264,6 +12268,165 @@ fn case_m8_anim_joint_angle_measurements_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic M8 regression digest for `scrim-nav` walkable-LOS intermediate corner guarding
+/// and corridor-side clearance steering (#311): exercises the exact Issue #311 pinched dead-end
+/// spur repro (periodic + disabled replanning, rotated polygon winding, spur at polygon index 0,
+/// direct pinched-vertex spawn), asserts zero spur intrusion and `Arrived` completion, and
+/// verifies bit-exact mid-corner tick-85 `Sim::try_snapshot()` / `restore()` parity.
+fn case_m8_nav_pinched_corner_clearance_hash() -> u64 {
+    use scrim_nav::{NavAgent, NavAgentStatus, NavMesh, PolyInput};
+
+    let verts: Vec<Vec3> = [
+        (0.0, 0.0),
+        (0.0, 6.0),
+        (6.0, 6.0),
+        (6.0, 0.0),
+        (12.0, 6.0),
+        (12.0, 0.0),
+        (6.0, -6.0),
+        (12.0, -6.0),
+        (1.0, -5.0),
+        (5.0, -5.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .collect();
+
+    let from = Vec3::new(9.0, 0.0, 0.04);
+    let to = Vec3::new(4.5, 0.0, -4.0);
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_pinched_corner_clearance_hash");
+
+    let scenarios: [(&str, Vec<Vec<u32>>, Vec3, bool); 4] = [
+        (
+            "spur_periodic",
+            vec![
+                vec![0, 1, 2, 3],
+                vec![3, 2, 4, 5],
+                vec![8, 0, 3, 9],
+                vec![6, 3, 5, 7],
+            ],
+            from,
+            true,
+        ),
+        (
+            "spur_rotated_no_repath",
+            vec![
+                vec![0, 1, 2, 3],
+                vec![5, 3, 2, 4],
+                vec![8, 0, 3, 9],
+                vec![6, 3, 5, 7],
+            ],
+            from,
+            false,
+        ),
+        (
+            "spur_poly0_no_repath",
+            vec![
+                vec![6, 3, 5, 7],
+                vec![0, 1, 2, 3],
+                vec![5, 3, 2, 4],
+                vec![8, 0, 3, 9],
+            ],
+            from,
+            false,
+        ),
+        (
+            "spur_poly0_vertex_spawn",
+            vec![
+                vec![6, 3, 5, 7],
+                vec![0, 1, 2, 3],
+                vec![5, 3, 2, 4],
+                vec![8, 0, 3, 9],
+            ],
+            Vec3::new(6.0, 0.0, 0.0),
+            false,
+        ),
+    ];
+
+    for (label, cells, start, periodic) in scenarios {
+        let polys: Vec<PolyInput> = cells.into_iter().map(PolyInput::new).collect();
+        let mesh = NavMesh::from_polys(verts.clone(), &polys).expect(label);
+
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("sim");
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(start));
+        let mut a = NavAgent::new(0.32, 1.0).with_target(to);
+        if !periodic {
+            a.repath_interval = 0.0;
+        }
+        sim.world.insert(e, a);
+
+        let mut arrived_tick = None;
+        let mut snap_85: Option<Vec<u8>> = None;
+        for tick in 1..=320_u32 {
+            sim.step().unwrap();
+            let pos = sim
+                .world
+                .try_column::<Transform>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .translation;
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "{label} tick {tick}: leaked into dead-end spur at {pos:?}"
+            );
+            h.write_u64(sim.state_hash().unwrap());
+            if label == "spur_rotated_no_repath" && tick == 85 {
+                let ag_col = sim.world.try_column::<NavAgent>().unwrap();
+                let ag_mid = ag_col.get(e).unwrap();
+                let cdx = pos.x - 6.0;
+                let cdz = pos.z;
+                assert_eq!(ag_mid.status, NavAgentStatus::Moving);
+                assert_eq!(ag_mid.waypoint_index, 1);
+                assert!(
+                    (cdx * cdx + cdz * cdz).sqrt() <= 0.5,
+                    "tick 85 must be mid-corner near (6, 0), got {pos:?}"
+                );
+                snap_85 = Some(sim.try_snapshot().expect("tick 85 snapshot"));
+            }
+            if sim
+                .world
+                .try_column::<NavAgent>()
+                .unwrap()
+                .get(e)
+                .unwrap()
+                .status
+                == NavAgentStatus::Arrived
+            {
+                arrived_tick = Some(tick);
+                break;
+            }
+        }
+        let ticks = arrived_tick.expect("pinched-corner agent must arrive within 320 ticks");
+        h.write_u32(ticks);
+        let final_hash = sim.state_hash().unwrap();
+        h.write_u64(final_hash);
+
+        if label == "spur_rotated_no_repath" {
+            let snap = snap_85.expect("spur_rotated_no_repath must capture tick-85 snapshot");
+            let mut restored = app.build(&Config::default()).expect("restored sim");
+            restored.restore(&snap).expect("restore tick 85 snapshot");
+            restored.steps((ticks - 85) as u64).unwrap();
+            assert_eq!(
+                restored.state_hash().unwrap(),
+                final_hash,
+                "mid-corner tick-85 snapshot/restore diverged"
+            );
+        }
+    }
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -12501,8 +12664,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            // Updated for #279 non-coplanar / obstructed-corridor portal crossing refinement in Part 3 crowd sim (dev == release bit-identical).
-            Some(&0x94e8_108d_e4be_9eb0)
+            // Updated for #311 walkable-LOS corner guard & corridor-side clearance steering in Part 3 crowd sim (dev == release bit-identical).
+            Some(&0x7adc_7dd5_1ec7_ab1b)
         );
         assert_eq!(
             report
@@ -12683,7 +12846,8 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::nav_cylinder_tangent_repath_hash"),
-            Some(&0x6416_766c_c748_ff5e)
+            // Updated for #311 obstacle-aware intermediate corner guard around cylinder shoulders (back == 0.0, clearance & snapshot parity preserved; dev == release bit-identical).
+            Some(&0x7438_7e05_66be_9376)
         );
         assert_eq!(
             report.cases.get("m8::render_ir_custom_mesh_budget_hash"),
@@ -12699,7 +12863,11 @@ mod tests {
             report.cases.get("m8::anim_joint_angle_measurements_hash"),
             Some(&0xee53_7240_1aa2_2a69)
         );
-        assert_eq!(report.aggregate_hash, 0x693d_8d05_b21c_48e3);
+        assert_eq!(
+            report.cases.get("m8::nav_pinched_corner_clearance_hash"),
+            Some(&0xb160_847e_3572_70d7)
+        );
+        assert_eq!(report.aggregate_hash, 0x6594_ff3d_ca05_aaec);
     }
 
     #[test]

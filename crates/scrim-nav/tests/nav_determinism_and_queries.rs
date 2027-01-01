@@ -11777,3 +11777,1400 @@ fn issue_293_periodic_replan_around_cylinder_preserves_forward_progress() {
         );
     }
 }
+
+#[test]
+fn issue_311_pinched_corner_with_dead_end_spur_never_cuts_off_route() {
+    let verts = [
+        (0.0, 0.0),
+        (0.0, 6.0),
+        (6.0, 6.0),
+        (6.0, 0.0),
+        (12.0, 6.0),
+        (12.0, 0.0),
+        (6.0, -6.0),
+        (12.0, -6.0),
+        (1.0, -5.0),
+        (5.0, -5.0),
+    ]
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .to_vec();
+
+    // 1. Exact Issue #311 reproduction: spur/no-spur × periodic/disabled replanning,
+    //    plus rotated vertex winding on Poly 1 (`[5, 3, 2, 4]`, putting the spur edge
+    //    before the corridor portal) and spur placed at polygon index 0.
+    let configs: [(&str, Vec<Vec<u32>>, bool); 6] = [
+        (
+            "exact_spur_periodic",
+            vec![
+                vec![0, 1, 2, 3],
+                vec![3, 2, 4, 5],
+                vec![8, 0, 3, 9],
+                vec![6, 3, 5, 7],
+            ],
+            true,
+        ),
+        (
+            "exact_spur_no_repath",
+            vec![
+                vec![0, 1, 2, 3],
+                vec![3, 2, 4, 5],
+                vec![8, 0, 3, 9],
+                vec![6, 3, 5, 7],
+            ],
+            false,
+        ),
+        (
+            "no_spur_periodic",
+            vec![vec![0, 1, 2, 3], vec![3, 2, 4, 5], vec![8, 0, 3, 9]],
+            true,
+        ),
+        (
+            "rotated_poly1_spur_first_edge_no_repath",
+            vec![
+                vec![0, 1, 2, 3],
+                vec![5, 3, 2, 4],
+                vec![8, 0, 3, 9],
+                vec![6, 3, 5, 7],
+            ],
+            false,
+        ),
+        (
+            "spur_at_poly_index_0_periodic",
+            vec![
+                vec![6, 3, 5, 7],
+                vec![0, 1, 2, 3],
+                vec![3, 2, 4, 5],
+                vec![8, 0, 3, 9],
+            ],
+            true,
+        ),
+        (
+            "spur_at_poly_index_0_no_repath",
+            vec![
+                vec![6, 3, 5, 7],
+                vec![0, 1, 2, 3],
+                vec![3, 2, 4, 5],
+                vec![8, 0, 3, 9],
+            ],
+            false,
+        ),
+    ];
+
+    let from = Vec3::new(9.0, 0.0, 0.04);
+    let to = Vec3::new(4.5, 0.0, -4.0);
+    for (label, cells, periodic) in configs {
+        let polys: Vec<PolyInput> = cells.into_iter().map(PolyInput::new).collect();
+        let mesh = NavMesh::from_polys(verts.clone(), &polys).expect(label);
+        let path = find_path(
+            &mesh,
+            from,
+            to,
+            &PathQuery {
+                agent_radius: 0.32,
+                ..Default::default()
+            },
+        )
+        .expect(label);
+        assert_eq!(path.status, PathStatus::Complete, "{label}");
+        assert_eq!(path.waypoints.len(), 3, "{label}: {:?}", path.waypoints);
+
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(from));
+        let mut a = NavAgent::new(0.32, 1.0).with_target(to);
+        if !periodic {
+            a.repath_interval = 0.0;
+        }
+        sim.world.insert(e, a);
+
+        let mut arrived_tick = None;
+        for tick in 1..=360 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            // Must NEVER enter the lower-right dead-end spur (`x > 6.0 && z < 0.0`).
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "{label} tick {tick}: agent leaked into dead-end spur at {pos:?}"
+            );
+            let status = sim.world.column::<NavAgent>().get(e).unwrap().status;
+            if status == NavAgentStatus::Arrived {
+                arrived_tick = Some(tick);
+                break;
+            }
+        }
+        let tick = arrived_tick.unwrap_or_else(|| {
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let ag_col = sim.world.column::<NavAgent>();
+            let ag = ag_col.get(e).unwrap();
+            panic!(
+                "{label}: failed to arrive within 360 ticks (status={:?}, pos={pos:?}, wp={})",
+                ag.status, ag.waypoint_index
+            );
+        });
+        assert!(tick <= 360, "{label}: arrived too late at tick {tick}");
+        let final_pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        let dx = final_pos.x - to.x;
+        let dz = final_pos.z - to.z;
+        assert!(
+            (dx * dx + dz * dz).sqrt() <= 0.25,
+            "{label}: final pos {final_pos:?} far from goal {to:?}"
+        );
+    }
+
+    // 2. Mirrored geometry (opposite turn handedness), low-acceleration (`max_accel = 0.4`),
+    //    and high-speed (`max_speed = 12.0`, `step_len = 0.4 > pass_dist = 0.208`) variants.
+    let spur_mesh = NavMesh::from_polys(
+        verts.clone(),
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![5, 3, 2, 4]),
+            PolyInput::new(vec![8, 0, 3, 9]),
+            PolyInput::new(vec![6, 3, 5, 7]),
+        ],
+    )
+    .unwrap();
+    let mirrored_verts: Vec<Vec3> = verts.iter().map(|v| Vec3::new(-v.x, v.y, v.z)).collect();
+    let mirrored_mesh = NavMesh::from_polys(
+        mirrored_verts,
+        &[
+            PolyInput::new(vec![3, 2, 1, 0]),
+            PolyInput::new(vec![4, 2, 3, 5]),
+            PolyInput::new(vec![9, 3, 0, 8]),
+            PolyInput::new(vec![7, 5, 3, 6]),
+        ],
+    )
+    .unwrap();
+
+    for (label, mesh, start, goal, max_speed, max_accel, periodic, max_ticks, check_spur) in [
+        (
+            "mirrored_no_repath",
+            &mirrored_mesh,
+            Vec3::new(-9.0, 0.0, 0.04),
+            Vec3::new(-4.5, 0.0, -4.0),
+            1.0_f32,
+            8.0_f32,
+            false,
+            360_u32,
+            true,
+        ),
+        (
+            "low_accel_no_repath",
+            &spur_mesh,
+            from,
+            to,
+            1.0,
+            0.4,
+            false,
+            420,
+            false,
+        ),
+        (
+            "high_speed_no_repath",
+            &spur_mesh,
+            from,
+            to,
+            12.0,
+            24.0,
+            false,
+            180,
+            false,
+        ),
+        (
+            "high_speed_periodic",
+            &spur_mesh,
+            from,
+            to,
+            12.0,
+            24.0,
+            true,
+            180,
+            false,
+        ),
+        (
+            "reverse_direction_no_repath",
+            &spur_mesh,
+            to,
+            from,
+            1.0,
+            8.0,
+            false,
+            360,
+            false,
+        ),
+    ] {
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(mesh.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(start));
+        let mut a = NavAgent::new(0.32, max_speed).with_target(goal);
+        a.max_accel = max_accel;
+        if !periodic {
+            a.repath_interval = 0.0;
+        }
+        sim.world.insert(e, a);
+        let mut arrived = false;
+        for tick in 1..=max_ticks {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            if check_spur {
+                assert!(
+                    !(pos.x < -6.0 - 1e-4 && pos.z < -1e-4),
+                    "{label} tick {tick}: leaked into mirrored spur at {pos:?}"
+                );
+            } else {
+                assert!(
+                    !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                    "{label} tick {tick}: leaked into spur at {pos:?}"
+                );
+            }
+            if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(
+            arrived,
+            "{label}: failed to arrive within {max_ticks} ticks"
+        );
+    }
+
+    // 3. Narrow-slit (0.04 m wide) pinched corner + dead-end spur: offset ladder shrinks below
+    //    slit width cleanly and completes without trapping.
+    let slit_verts = [
+        (5.96, 0.0),  // 0
+        (5.96, 0.04), // 1
+        (6.0, 0.04),  // 2
+        (6.0, 0.0),   // 3 (pinched vertex)
+        (10.0, 0.04), // 4
+        (10.0, 0.0),  // 5
+        (6.0, -4.0),  // 6 (spur bottom-left)
+        (10.0, -4.0), // 7 (spur bottom-right)
+        (5.92, -4.0), // 8 (goal lane bottom-left)
+        (5.99, -4.0), // 9 (goal lane bottom-right, separated from spur x=6)
+    ]
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .to_vec();
+    let slit_mesh = NavMesh::from_polys(
+        slit_verts,
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![5, 3, 2, 4]),
+            PolyInput::new(vec![8, 0, 3, 9]),
+            PolyInput::new(vec![6, 3, 5, 7]),
+        ],
+    )
+    .unwrap();
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(slit_mesh);
+    let e = sim.world.spawn();
+    sim.world
+        .insert(e, Transform::from_translation(Vec3::new(8.0, 0.0, 0.02)));
+    let mut a = NavAgent::new(0.32, 1.0).with_target(Vec3::new(5.96, 0.0, -2.5));
+    a.repath_interval = 0.0;
+    sim.world.insert(e, a);
+    let mut slit_arrived = false;
+    for tick in 1..=360 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+            "slit tick {tick}: leaked into dead-end spur at {pos:?}"
+        );
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            slit_arrived = true;
+            break;
+        }
+    }
+    assert!(slit_arrived, "narrow-slit agent failed to arrive");
+
+    // 4. Tight hairpin reversal around a thin wall tip at `(6, 0)` separating upper lane
+    //    `z in [0, 2]` and lower lane `z in [-2, -0.05]`: agent must round `x < 6.0` cleanly
+    //    through the west turnaround room instead of pinning against the wall tip.
+    let hairpin_verts = [
+        (0.0, -2.0),   // 0
+        (0.0, 2.0),    // 1
+        (6.0, 2.0),    // 2
+        (6.0, 0.0),    // 3 (pinched tip)
+        (6.0, -2.0),   // 4
+        (10.0, 2.0),   // 5
+        (10.0, 0.0),   // 6 (upper lane bottom-right)
+        (10.0, -0.05), // 7 (lower lane top-right, disjoint from upper lane along z=0)
+        (10.0, -2.0),  // 8
+    ]
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .to_vec();
+    let hairpin_mesh = NavMesh::from_polys(
+        hairpin_verts,
+        &[
+            PolyInput::new(vec![0, 1, 2, 3, 4]), // west turnaround room
+            PolyInput::new(vec![3, 2, 5, 6]),    // upper east lane
+            PolyInput::new(vec![4, 3, 7, 8]), // lower east lane (shares only vertex 3 with upper)
+        ],
+    )
+    .unwrap();
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(hairpin_mesh);
+    let e = sim.world.spawn();
+    sim.world
+        .insert(e, Transform::from_translation(Vec3::new(9.0, 0.0, 0.12)));
+    let mut a = NavAgent::new(0.32, 2.0).with_target(Vec3::new(9.0, 0.0, -0.35));
+    a.repath_interval = 0.0;
+    sim.world.insert(e, a);
+    let mut hairpin_arrived = false;
+    let mut min_hairpin_x = f32::INFINITY;
+    for _ in 1..=360 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        if pos.x < min_hairpin_x {
+            min_hairpin_x = pos.x;
+        }
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            hairpin_arrived = true;
+            break;
+        }
+    }
+    assert!(hairpin_arrived, "hairpin agent failed to arrive");
+    assert!(
+        min_hairpin_x < 6.0,
+        "hairpin agent should round west of wall tip x=6.0, min_x={min_hairpin_x}"
+    );
+
+    // 5. Dynamic blocking obstacle sitting beside a pinched corner: agent must clear both the
+    //    obstacle (`>= 0.35 + 0.32 = 0.67 m`) and the dead-end spur and arrive cleanly.
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(spur_mesh.clone());
+    let obs_pos = Vec3::new(5.2, 0.0, -1.2);
+    let obs = sim.world.spawn();
+    sim.world.insert(obs, Transform::from_translation(obs_pos));
+    sim.world.insert(obs, NavObstacle::cylinder(0.35, 2.0));
+    let e = sim.world.spawn();
+    sim.world.insert(e, Transform::from_translation(from));
+    let a = NavAgent::new(0.32, 1.5).with_target(to);
+    sim.world.insert(e, a);
+    let mut obs_arrived = false;
+    for tick in 1..=360 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+            "dynamic-obs tick {tick}: leaked into dead-end spur at {pos:?}"
+        );
+        let odx = pos.x - obs_pos.x;
+        let odz = pos.z - obs_pos.z;
+        let obs_dist = (odx * odx + odz * odz).sqrt();
+        assert!(
+            obs_dist >= 0.67 - 1e-3,
+            "dynamic-obs tick {tick}: penetrated obstacle clearance ({obs_dist} < 0.67) at {pos:?}"
+        );
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            obs_arrived = true;
+            break;
+        }
+    }
+    assert!(
+        obs_arrived,
+        "dynamic-obstacle corner agent failed to arrive"
+    );
+
+    // 6. Agent starting directly on the shared pinched vertex `(6, 0)` when the dead-end spur
+    //    is polygon index 0 (lowest index returned by `nearest_point`).
+    let spur_first_mesh = NavMesh::from_polys(
+        verts.clone(),
+        &[
+            PolyInput::new(vec![6, 3, 5, 7]), // poly 0 = dead-end spur
+            PolyInput::new(vec![0, 1, 2, 3]), // poly 1 = corner box
+            PolyInput::new(vec![5, 3, 2, 4]), // poly 2 = incoming lane
+            PolyInput::new(vec![8, 0, 3, 9]), // poly 3 = goal lane
+        ],
+    )
+    .unwrap();
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(spur_first_mesh.clone());
+    let e = sim.world.spawn();
+    sim.world
+        .insert(e, Transform::from_translation(Vec3::new(6.0, 0.0, 0.0)));
+    let mut a = NavAgent::new(0.32, 1.0).with_target(to);
+    a.repath_interval = 0.0;
+    sim.world.insert(e, a);
+    let mut vertex_spawn_arrived = false;
+    for tick in 1..=360 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+            "vertex-spawn tick {tick}: leaked into dead-end spur at {pos:?}"
+        );
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            vertex_spawn_arrived = true;
+            break;
+        }
+    }
+    assert!(
+        vertex_spawn_arrived,
+        "agent starting directly on pinched vertex failed to arrive"
+    );
+
+    // 7. Multi-deck overpass end-to-end climb with large `max_vertical_snap = 3.0`: verifies
+    //    the agent climbs the west ramp to `y = 2.0` (direct `check_end_deck` rejection is
+    //    covered non-vacuously by `segment_walkable_deck_riser_and_corner_filter_unit_invariants`).
+    let deck_verts = vec![
+        Vec3::new(0.0, 0.0, 0.0), // 0
+        Vec3::new(0.0, 0.0, 2.0), // 1
+        Vec3::new(2.0, 0.0, 2.0), // 2
+        Vec3::new(6.0, 0.0, 2.0), // 3
+        Vec3::new(6.0, 0.0, 0.0), // 4
+        Vec3::new(0.0, 2.0, 6.0), // 5
+        Vec3::new(2.0, 2.0, 6.0), // 6
+        Vec3::new(0.0, 2.0, 8.0), // 7
+        Vec3::new(6.0, 2.0, 8.0), // 8
+        Vec3::new(6.0, 2.0, 6.0), // 9
+        Vec3::new(4.0, 2.0, 6.0), // 10
+        Vec3::new(6.0, 2.0, 0.0), // 11
+        Vec3::new(4.0, 2.0, 0.0), // 12
+    ];
+    let deck_mesh = NavMesh::from_polys(
+        deck_verts,
+        &[
+            PolyInput::new(vec![0, 1, 2, 3, 4]),     // lower deck y = 0
+            PolyInput::new(vec![1, 5, 6, 2]),        // ramp y: 0 -> 2
+            PolyInput::new(vec![5, 7, 8, 9, 10, 6]), // upper bridge y = 2
+            PolyInput::new(vec![12, 10, 9, 11]),     // upper east deck y = 2 above lower deck
+        ],
+    )
+    .unwrap();
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_resource_mut::<NavConfig>()
+        .unwrap()
+        .max_vertical_snap = 3.0;
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(deck_mesh);
+    let e = sim.world.spawn();
+    sim.world
+        .insert(e, Transform::from_translation(Vec3::new(5.0, 0.0, 1.0)));
+    let mut a = NavAgent::new(0.32, 3.0).with_target(Vec3::new(5.0, 2.0, 1.0));
+    a.repath_interval = 0.0;
+    sim.world.insert(e, a);
+    let mut deck_arrived = false;
+    let mut min_deck_x = f32::INFINITY;
+    for _ in 1..=360 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        if pos.x < min_deck_x {
+            min_deck_x = pos.x;
+        }
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            deck_arrived = true;
+            break;
+        }
+    }
+    assert!(deck_arrived, "multi-deck overpass agent failed to arrive");
+    assert!(
+        min_deck_x <= 2.1,
+        "multi-deck agent must traverse west ramp, min_x={min_deck_x}"
+    );
+    let deck_pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+    assert!(
+        (deck_pos.y - 2.0).abs() <= 0.1,
+        "multi-deck agent arrived on wrong deck: {deck_pos:?}"
+    );
+
+    // 8. S-bend with two consecutive pinched dead-end spurs (east spur 1 at `(6, 0)` and south
+    //    spur 2 at `(4, -6)`): agent must round both pinched corners cleanly without entering
+    //    either dead-end spur.
+    let sbend_verts = [
+        (0.0, 0.0),    // 0
+        (0.0, 4.0),    // 1
+        (6.0, 4.0),    // 2
+        (6.0, 0.0),    // 3 (pinch 1)
+        (10.0, 4.0),   // 4
+        (10.0, 0.0),   // 5
+        (6.0, -4.0),   // 6 (spur 1 bottom-left)
+        (10.0, -4.0),  // 7 (spur 1 bottom-right)
+        (0.0, -6.0),   // 8 (lane bottom-left)
+        (4.0, -6.0),   // 9 (pinch 2)
+        (5.5, -6.0),   // 10 (lane bottom-right, disjoint from spur 1)
+        (0.0, -10.0),  // 11 (spur 2 bottom-left)
+        (4.0, -10.0),  // 12 (spur 2 bottom-right)
+        (4.1, -10.0),  // 13 (exit bottom-left, disjoint from spur 2 along x=4)
+        (10.0, -10.0), // 14 (exit bottom-right)
+        (10.0, -6.0),  // 15 (exit top-right)
+    ]
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .to_vec();
+    let sbend_mesh = NavMesh::from_polys(
+        sbend_verts,
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),        // corner 1
+            PolyInput::new(vec![5, 3, 2, 4]),        // incoming east
+            PolyInput::new(vec![8, 0, 3, 10, 9]),    // middle south lane
+            PolyInput::new(vec![6, 3, 5, 7]),        // dead-end spur 1
+            PolyInput::new(vec![11, 8, 9, 12]),      // dead-end spur 2
+            PolyInput::new(vec![13, 9, 10, 15, 14]), // exit east lane
+        ],
+    )
+    .unwrap();
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(sbend_mesh);
+    let e = sim.world.spawn();
+    sim.world
+        .insert(e, Transform::from_translation(Vec3::new(9.0, 0.0, 0.05)));
+    let mut a = NavAgent::new(0.32, 2.0).with_target(Vec3::new(9.0, 0.0, -8.0));
+    a.repath_interval = 0.0;
+    sim.world.insert(e, a);
+    let mut sbend_arrived = false;
+    for tick in 1..=450 {
+        sim.step().unwrap();
+        let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4 && pos.z > -5.5),
+            "s-bend tick {tick}: leaked into spur 1 at {pos:?}"
+        );
+        assert!(
+            !(pos.x < 4.0 - 1e-4 && pos.z < -6.0 - 1e-4),
+            "s-bend tick {tick}: leaked into spur 2 at {pos:?}"
+        );
+        if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+            sbend_arrived = true;
+            break;
+        }
+    }
+    assert!(
+        sbend_arrived,
+        "s-bend double-pinched agent failed to arrive"
+    );
+
+    // 9. Mid-corner snapshot/restore parity at tick 85 (exact Issue #311 cut tick):
+    //    asserts the agent is genuinely mid-corner at tick 85 and proves zero hidden state.
+    let app = nav_app(30);
+    let mut full = default_sim(&app);
+    full.world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(spur_mesh.clone());
+    let ef = full.world.spawn();
+    full.world.insert(ef, Transform::from_translation(from));
+    let mut af = NavAgent::new(0.32, 1.0).with_target(to);
+    af.repath_interval = 0.0;
+    full.world.insert(ef, af);
+    full.steps(260).unwrap();
+    let full_hash = full.state_hash().unwrap();
+    assert_eq!(
+        full.world.column::<NavAgent>().get(ef).unwrap().status,
+        NavAgentStatus::Arrived
+    );
+
+    let mut split = default_sim(&app);
+    split
+        .world
+        .try_opaque_mut::<NavMesh>()
+        .unwrap()
+        .replace(spur_mesh.clone());
+    let es = split.world.spawn();
+    split.world.insert(es, Transform::from_translation(from));
+    let mut as_ = NavAgent::new(0.32, 1.0).with_target(to);
+    as_.repath_interval = 0.0;
+    split.world.insert(es, as_);
+    split.steps(85).unwrap();
+    {
+        let mid_pos = split
+            .world
+            .column::<Transform>()
+            .get(es)
+            .unwrap()
+            .translation;
+        let ag_col = split.world.column::<NavAgent>();
+        let mid_ag = ag_col.get(es).unwrap();
+        let cdx = mid_pos.x - 6.0;
+        let cdz = mid_pos.z;
+        assert_eq!(mid_ag.status, NavAgentStatus::Moving);
+        assert_eq!(mid_ag.waypoint_index, 1);
+        assert!(
+            (cdx * cdx + cdz * cdz).sqrt() <= 0.5,
+            "tick 85 must be mid-corner near (6, 0), got {mid_pos:?}"
+        );
+    }
+    let snap = split.try_snapshot().unwrap();
+    let mut restored = default_sim(&app);
+    restored.restore(&snap).unwrap();
+    restored.steps(175).unwrap();
+    assert_eq!(
+        restored.state_hash().unwrap(),
+        full_hash,
+        "mid-corner tick-85 snapshot/restore diverged from uninterrupted run"
+    );
+
+    // 10. Short 2-waypoint routes starting directly on pinched vertex `(6, 0)` where
+    //     `dist(from, target) <= pass_dist` (regression for P0-1): must depart cleanly via
+    //     the open corridor instead of sliding south into the dead-end spur.
+    for (label, radius, arr_tol, target, repath) in [
+        (
+            "short_pinched_r08_no_repath",
+            0.8_f32,
+            0.25_f32,
+            Vec3::new(5.7, 0.0, -0.35),
+            0.0_f32,
+        ),
+        (
+            "short_pinched_r08_periodic",
+            0.8_f32,
+            0.25_f32,
+            Vec3::new(5.7, 0.0, -0.35),
+            0.5_f32,
+        ),
+        (
+            "short_pinched_r04_no_repath",
+            0.4_f32,
+            0.05_f32,
+            Vec3::new(5.8, 0.0, -0.15),
+            0.0_f32,
+        ),
+        (
+            "short_pinched_r04_periodic",
+            0.4_f32,
+            0.05_f32,
+            Vec3::new(5.8, 0.0, -0.15),
+            0.5_f32,
+        ),
+    ] {
+        let start_v = Vec3::new(6.0, 0.0, 0.0);
+        let pass_dist = scrim_math::dmath::max(radius * 0.65, 0.15);
+        let dx_t = target.x - start_v.x;
+        let dz_t = target.z - start_v.z;
+        assert!(
+            (dx_t * dx_t + dz_t * dz_t).sqrt() <= pass_dist,
+            "{label}: target must lie within pass_dist={pass_dist}"
+        );
+        let pr = find_path(&spur_first_mesh, start_v, target, &PathQuery::default()).unwrap();
+        assert_eq!(pr.status, PathStatus::Complete);
+        assert_eq!(
+            pr.waypoints.len(),
+            2,
+            "{label}: expected 2-waypoint short pinched route, got {:?}",
+            pr.waypoints
+        );
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(spur_first_mesh.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(start_v));
+        let mut a = NavAgent::new(radius, 1.0)
+            .with_target(target)
+            .with_arrival_tolerance(arr_tol);
+        a.repath_interval = repath;
+        sim.world.insert(e, a);
+        let mut arrived = false;
+        for tick in 1..=240 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "{label} tick {tick}: leaked into dead-end spur at {pos:?}"
+            );
+            if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(arrived, "{label}: failed to arrive within 240 ticks");
+    }
+
+    // 11. Large-coordinate (`±MAX_NAV_COORD` / `100_000 m`) blocked corner with no clearance
+    //     target (`find_corner_clearance_target == None`, `max_accel = 0.1` & `1.0` at 60 Hz):
+    //     verifies `braking_approach_speed`'s ULP progress floor prevents permanent freeze.
+    let far_origin = Vec3::new(99_985.0, 0.0, 99_985.0);
+    let far_verts: Vec<Vec3> = verts.iter().map(|&v| v + far_origin).collect();
+    let far_mesh = NavMesh::from_polys(
+        far_verts,
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![5, 3, 2, 4]),
+            PolyInput::new(vec![8, 0, 3, 9]),
+            PolyInput::new(vec![6, 3, 5, 7]),
+        ],
+    )
+    .unwrap();
+    let far_wp = Vec3::new(6.0, 0.0, 0.0) + far_origin;
+    let far_goal = to + far_origin;
+    let two_ulps = 2.0 * (far_wp.x - far_wp.x.next_down());
+    // Both offsets lie strictly outside `fallback_r = far_wp.x * 2 * f32::EPSILON ≈ 0.02384 m`
+    // while per-axis `(brake / 60) * max(|dir.x|, |dir.z|) < 0.5 ULP` (`0.00390625 m`) so
+    // deleting `min_progress_speed` stalls.
+    for (accel, start_offset) in [
+        (0.1_f32, Vec3::new(4.0 * two_ulps, 0.0, 0.0)),
+        (1.0_f32, Vec3::new(2.0 * two_ulps, 0.0, 2.0 * two_ulps)),
+    ] {
+        let app = nav_app(60);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(far_mesh.clone());
+        // Place a blocking obstacle covering `far_goal` so `find_corner_clearance_target` returns
+        // `None` and the agent MUST brake onto `far_wp` and cross `fallback_r` to advance.
+        let obs = sim.world.spawn();
+        sim.world.insert(obs, Transform::from_translation(far_goal));
+        sim.world.insert(obs, NavObstacle::cylinder(0.4, 2.0));
+        let e = sim.world.spawn();
+        let start_p = far_wp + start_offset;
+        sim.world.insert(e, Transform::from_translation(start_p));
+        let mut a = NavAgent::new(0.32, 5.0).with_target(far_goal);
+        a.max_accel = accel;
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        // Step once so `e` records the current `cached_mesh_version` & `cached_obstacle_hash`,
+        // then inject the pre-routed 3-waypoint path so Step 3c exercises large-coord blocked
+        // braking directly with `find_corner_clearance_target == None`.
+        sim.step().unwrap();
+        {
+            let mut ag_col = sim.world.column_mut::<NavAgent>();
+            let mut ag = ag_col.get_mut(e).unwrap();
+            ag.path = vec![from + far_origin, far_wp, far_goal];
+            ag.waypoint_index = 1;
+            ag.status = NavAgentStatus::Moving;
+            ag.velocity = Vec3::ZERO;
+        }
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e)
+            .unwrap()
+            .translation = start_p;
+        let mut moved_before_advance = false;
+        let mut advanced = false;
+        for tick in 1..=350 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let wp_idx = sim
+                .world
+                .column::<NavAgent>()
+                .get(e)
+                .unwrap()
+                .waypoint_index;
+            if tick == 1 {
+                assert_eq!(
+                    wp_idx, 1,
+                    "accel={accel}: start_p must lie outside fallback_r (non-vacuity proof)"
+                );
+            }
+            if wp_idx >= 2 {
+                advanced = true;
+                break;
+            }
+            if pos != start_p {
+                moved_before_advance = true;
+            }
+        }
+        let end_pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        let ag_col = sim.world.column::<NavAgent>();
+        let end_ag = ag_col.get(e).unwrap();
+        assert!(
+            moved_before_advance,
+            "accel={accel}: agent must actually move under braking_approach_speed before advancing"
+        );
+        assert!(
+            advanced,
+            "large-coord blocked corner stalled for accel={accel} offset={start_offset:?}: pos={end_pos:?} vel={:?} status={:?} wp={} path={:?}",
+            end_ag.velocity, end_ag.status, end_ag.waypoint_index, end_ag.path
+        );
+    }
+
+    // 12. Mode & edge-case coverage: `dt == 0.0` pause, `snap_to_surface == false`,
+    //     `integrate_transforms == false` (steering-only with surface corner guard),
+    //     off-mesh frontier (`NavAgentStatus::Blocked`), true `PathStatus::Partial`
+    //     (`max_astar_expansions` cap) rounding a pinched corner, and duplicate waypoints.
+    {
+        // (a) `integrate_transforms == false` with `snap_to_surface == true`: near `(6.2, 0.02)`,
+        //     `step_nav` must compute velocity aimed into the open corridor (`z > 0`), NOT south
+        //     into the dead-end spur (`z < 0`).
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .integrate_transforms = false;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(spur_mesh.clone());
+        let e = sim.world.spawn();
+        let near_corner = Vec3::new(6.18, 0.0, 0.02);
+        sim.world
+            .insert(e, Transform::from_translation(near_corner));
+        let mut a = NavAgent::new(0.32, 1.0).with_target(to);
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        sim.step().unwrap();
+        let ag_col = sim.world.column::<NavAgent>();
+        let ag = ag_col.get(e).unwrap();
+        assert_eq!(
+            ag.waypoint_index, 1,
+            "steering-only with surface guard must hold corner waypoint before clearing spur"
+        );
+        assert!(
+            ag.velocity.z > 0.0 && ag.velocity.x < 0.0,
+            "steering-only corner guard should aim strictly northwest into open corridor, got {:?}",
+            ag.velocity
+        );
+        assert_eq!(
+            sim.world.column::<Transform>().get(e).unwrap().translation,
+            near_corner
+        );
+
+        // (b) `snap_to_surface == false`: preserves un-snapped `pass_dist` waypoint advancement.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .snap_to_surface = false;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(spur_mesh.clone());
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(near_corner));
+        let mut a = NavAgent::new(0.32, 1.0).with_target(to);
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(e)
+                .unwrap()
+                .waypoint_index,
+            2,
+            "snap_to_surface=false must preserve legacy pass_dist advancement"
+        );
+
+        // (c) Off-mesh frontier (`NavAgentStatus::Blocked`) rounding a pinched corner:
+        //     off-mesh goal south of poly 2 yields `Blocked` with a frontier on poly 2's south
+        //     boundary; agent still clears `(6, 0)` without entering the dead-end spur.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(spur_mesh.clone());
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(from));
+        let mut a = NavAgent::new(0.32, 1.5).with_target(Vec3::new(3.0, 0.0, -9.0));
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        for tick in 1..=300 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "off-mesh-blocked tick {tick}: leaked into dead-end spur at {pos:?}"
+            );
+        }
+        let end_pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Blocked
+        );
+        assert!(
+            end_pos.z < -4.5 && end_pos.x < 5.5,
+            "off-mesh-blocked agent should reach poly 2 south frontier, got {end_pos:?}"
+        );
+
+        // (d) Consecutive duplicate waypoints `[from, (6, 0), (6, 0), to]` & `dt == 0.0` pause:
+        //     pausing at `dt == 0` leaves state unchanged, and duplicate waypoints resolve cleanly.
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(spur_mesh);
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(from));
+        let mut a = NavAgent::new(0.32, 1.5).with_target(to);
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        sim.step().unwrap();
+        {
+            let mut ag_col = sim.world.column_mut::<NavAgent>();
+            let mut ag = ag_col.get_mut(e).unwrap();
+            ag.path = vec![from, Vec3::new(6.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0), to];
+            ag.waypoint_index = 1;
+            ag.status = NavAgentStatus::Moving;
+        }
+        sim.world.try_resource_mut::<Time>().unwrap().paused = true;
+        let xf_before = sim.world.column::<Transform>().get(e).unwrap().clone();
+        let ag_before = sim.world.column::<NavAgent>().get(e).unwrap().clone();
+        assert_eq!(ag_before.path.len(), 4);
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world.column::<Transform>().get(e).unwrap().clone(),
+            xf_before,
+            "dt == 0.0 pause must leave pinched-corner agent Transform untouched"
+        );
+        assert_eq!(
+            *sim.world.column::<NavAgent>().get(e).unwrap(),
+            ag_before,
+            "dt == 0.0 pause must leave pinched-corner NavAgent untouched"
+        );
+        sim.world.try_resource_mut::<Time>().unwrap().paused = false;
+        let mut dup_arrived = false;
+        for tick in 1..=320 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "dup-wp tick {tick}: leaked into dead-end spur at {pos:?}"
+            );
+            if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                dup_arrived = true;
+                break;
+            }
+        }
+        assert!(dup_arrived, "duplicate-waypoint agent failed to arrive");
+
+        // (e) True `PathStatus::Partial` via `max_astar_expansions` cap: extend a 20-tile
+        //     corridor south of poly 2 so `max_astar_expansions = 16` exhausts A* beyond poly 2,
+        //     producing a genuine `PathStatus::Partial` route with `NavAgentStatus::Blocked`
+        //     that still rounds pinched corner `(6, 0)` without entering the dead-end spur.
+        let mut ext_verts: Vec<Vec3> = verts.clone();
+        let mut ext_polys = vec![
+            PolyInput::new(vec![0, 1, 2, 3]), // 0: NW
+            PolyInput::new(vec![5, 3, 2, 4]), // 1: NE
+            PolyInput::new(vec![8, 0, 3, 9]), // 2: SW
+            PolyInput::new(vec![6, 3, 5, 7]), // 3: SE dead-end spur
+        ];
+        // Chain 20 quad tiles heading south from edge `8=(1, -5)` .. `9=(5, -5)`.
+        let mut prev_l = 8_u32;
+        let mut prev_r = 9_u32;
+        for step in 1..=20_u32 {
+            let z = -5.0 - step as f32 * 2.0;
+            let nl = ext_verts.len() as u32;
+            ext_verts.push(Vec3::new(1.0, 0.0, z));
+            let nr = ext_verts.len() as u32;
+            ext_verts.push(Vec3::new(5.0, 0.0, z));
+            ext_polys.push(PolyInput::new(vec![nl, prev_l, prev_r, nr]));
+            prev_l = nl;
+            prev_r = nr;
+        }
+        let partial_mesh = NavMesh::from_polys(ext_verts, &ext_polys).unwrap();
+        let far_south_goal = Vec3::new(3.0, 0.0, -44.0);
+        let partial_check = find_path(
+            &partial_mesh,
+            from,
+            far_south_goal,
+            &PathQuery {
+                max_expansions: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            partial_check.status,
+            PathStatus::Partial,
+            "expected genuine PathStatus::Partial under max_expansions=16"
+        );
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .max_astar_expansions = 16;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(partial_mesh);
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(from));
+        let mut a = NavAgent::new(0.32, 2.0).with_target(far_south_goal);
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        for tick in 1..=450 {
+            sim.step().unwrap();
+            let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+            assert!(
+                !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                "true-partial tick {tick}: leaked into dead-end spur at {pos:?}"
+            );
+        }
+        let p_pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Blocked
+        );
+        assert!(
+            p_pos.z < -10.0 && p_pos.x < 5.5,
+            "true-partial Blocked agent must clear (6, 0) and reach deep south frontier, got {p_pos:?}"
+        );
+    }
+
+    // 13. 3-waypoint Complete route starting directly on pinched shared vertex `(6, 0)` (with
+    //     dead-end spur at poly index 0) where intermediate corner `wp = (5.8, -0.2)` lies inside
+    //     `approach_dist` of `prev_wp = (6, 0)` (regression for `steer_wp == wp` departure guard):
+    //     when the `wp` corner guard sets `blocked_corner = true` with no clearance target around
+    //     `wp`, the `prev_wp` departure guard MUST still run and steer out through the open
+    //     corridor without leaking into the dead-end spur.
+    {
+        let pinched3_verts = vec![
+            Vec3::new(6.0, 0.0, -6.0),  // 0: spur SW
+            Vec3::new(6.0, 0.0, 0.0),   // 1: shared pinched vertex
+            Vec3::new(12.0, 0.0, 0.0),  // 2: spur NE / NE room SE
+            Vec3::new(12.0, 0.0, -6.0), // 3: spur SE
+            Vec3::new(0.0, 0.0, 0.0),   // 4: NW room SW
+            Vec3::new(0.0, 0.0, 6.0),   // 5: NW room NW
+            Vec3::new(6.0, 0.0, 6.0),   // 6: NW/NE top seam
+            Vec3::new(12.0, 0.0, 6.0),  // 7: NE room NE
+            Vec3::new(5.4, 0.0, -0.2),  // 8: SW trapezoid S-left
+            Vec3::new(5.8, 0.0, -0.2),  // 9: SW trapezoid S-right (reflex corner wp)
+            Vec3::new(5.4, 0.0, -4.0),  // 10: south lane SW
+            Vec3::new(5.95, 0.0, -0.2), // 11: south lane NE
+            Vec3::new(5.95, 0.0, -4.0), // 12: south lane SE
+        ];
+        let pinched3_mesh = NavMesh::from_polys(
+            pinched3_verts,
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // 0: dead-end spur (lowest index)
+                PolyInput::new(vec![4, 5, 6, 1]), // 1: NW room
+                PolyInput::new(vec![2, 1, 6, 7]), // 2: NE room
+                PolyInput::new(vec![8, 4, 1, 9]), // 3: SW trapezoid
+                PolyInput::new(vec![10, 8, 9, 11, 12]), // 4: south lane (disjoint from spur)
+            ],
+        )
+        .unwrap();
+        let start_v = Vec3::new(6.0, 0.0, 0.0);
+        let goal_v = Vec3::new(5.92, 0.0, -3.0);
+        let pr = find_path(&pinched3_mesh, start_v, goal_v, &PathQuery::default()).unwrap();
+        assert_eq!(pr.status, PathStatus::Complete);
+        assert_eq!(
+            pr.waypoints.len(),
+            3,
+            "expected 3-waypoint pinched-departure route, got {:?}",
+            pr.waypoints
+        );
+        for (label, repath) in [
+            ("pinched3_no_repath", 0.0_f32),
+            ("pinched3_periodic", 0.5_f32),
+        ] {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(pinched3_mesh.clone());
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(start_v));
+            let mut a = NavAgent::default().with_target(goal_v);
+            a.repath_interval = repath;
+            sim.world.insert(e, a);
+            let mut arrived = false;
+            for tick in 1..=240 {
+                sim.step().unwrap();
+                let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+                assert!(
+                    !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                    "{label} tick {tick}: leaked into dead-end spur at {pos:?}"
+                );
+                if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived
+                {
+                    arrived = true;
+                    break;
+                }
+            }
+            assert!(
+                arrived,
+                "{label}: 3-waypoint pinched-vertex departure failed to arrive"
+            );
+        }
+    }
+
+    // 14. Sub-1 cm pinched-vertex departure (`d(prev_wp, wp) = 9.055 mm < 1 cm`, 0.5 mm doorway)
+    //     AND deferred-replan stale path under `max_repaths_per_tick = 1` when an obstacle moves
+    //     onto `next_wp`: verifies the coordinate-scaled deadlock fallback + `prev_dep` /
+    //     `cached_prev_corner_target` / `wp_known_clear` guard never discards `prev_wp` or leaks
+    //     into dead-end spur `poly 0`.
+    {
+        // (a) Counterexample A: 9.055 mm pinched departure through a 0.5 mm stepped-down doorway.
+        let sub_cm_verts = vec![
+            Vec3::new(6.0, 0.0, -6.0),      // 0: spur SW
+            Vec3::new(6.0, 0.0, 0.0),       // 1: shared pinched vertex
+            Vec3::new(12.0, 0.0, 0.0),      // 2: spur NE
+            Vec3::new(12.0, 0.0, -6.0),     // 3: spur SE
+            Vec3::new(0.0, 0.0, 0.0),       // 4: NW SW
+            Vec3::new(0.0, 0.0, 6.0),       // 5: NW NW
+            Vec3::new(6.0, 0.0, 6.0),       // 6: NW/NE top seam
+            Vec3::new(12.0, 0.0, 6.0),      // 7: NE NE
+            Vec3::new(5.980, 0.0, 0.0),     // 8: NW south split
+            Vec3::new(5.999, 0.0, -0.009),  // 9: 0.5 mm doorway left (reflex corner wp)
+            Vec3::new(5.9995, 0.0, -0.009), // 10: 0.5 mm doorway right
+            Vec3::new(5.980, 0.0, -0.009),  // 11: poly 4 NW
+            Vec3::new(5.980, 0.0, -0.020),  // 12: poly 4 SW
+            Vec3::new(5.9995, 0.0, -0.020), // 13: poly 4 SE
+        ];
+        let sub_cm_mesh = NavMesh::from_polys(
+            sub_cm_verts,
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]), // 0: dead-end spur (lowest index)
+                PolyInput::new(vec![4, 5, 6, 1, 8]), // 1: NW room
+                PolyInput::new(vec![2, 1, 6, 7]), // 2: NE room
+                PolyInput::new(vec![9, 8, 1, 10]), // 3: tight 0.5 mm funnel throat
+                PolyInput::new(vec![12, 11, 9, 10, 13]), // 4: south pocket
+            ],
+        )
+        .unwrap();
+        let start_a = Vec3::new(6.0, 0.0, 0.0);
+        let goal_a = Vec3::new(5.981, 0.0, -0.015);
+        let pr_a = find_path(&sub_cm_mesh, start_a, goal_a, &PathQuery::default()).unwrap();
+        assert_eq!(pr_a.status, PathStatus::Complete);
+        assert_eq!(
+            pr_a.waypoints.len(),
+            3,
+            "expected 3-waypoint sub-1cm pinched route, got {:?}",
+            pr_a.waypoints
+        );
+        for (label, repath) in [("sub_cm_no_repath", 0.0_f32), ("sub_cm_periodic", 0.5_f32)] {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(sub_cm_mesh.clone());
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(start_a));
+            let mut a = NavAgent::default()
+                .with_target(goal_a)
+                .with_arrival_tolerance(0.01);
+            a.repath_interval = repath;
+            sim.world.insert(e, a);
+            let mut arrived = false;
+            for tick in 1..=240 {
+                sim.step().unwrap();
+                let pos = sim.world.column::<Transform>().get(e).unwrap().translation;
+                assert!(
+                    !(pos.x > 6.0 + 1e-4 && pos.z < -1e-4),
+                    "{label} tick {tick}: leaked into dead-end spur at {pos:?}"
+                );
+                if sim.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived
+                {
+                    arrived = true;
+                    break;
+                }
+            }
+            assert!(
+                arrived,
+                "{label}: sub-1cm pinched departure failed to arrive"
+            );
+        }
+
+        // (b) Counterexample B: stale path under `max_repaths_per_tick = 1` when an obstacle
+        //     moves onto `next_wp` while `d(prev_wp, wp) <= fallback_r` (at `~100_000 m` where
+        //     `fallback_r ≈ 2.38 cm` > `d(start_b, wp_b) = 2.21 cm`, using full-size `spur_first_mesh`
+        //     so all polygon edges stay well above ULP). The deferred agent MUST keep
+        //     `waypoint_index == 1` via `prev_dep` / `cached_prev_corner_target` and depart
+        //     cleanly without leaking into dead-end spur `poly 0`.
+        let far_b = Vec3::new(99_985.0, 0.0, 99_985.0);
+        let far_spur_verts: Vec<Vec3> = spur_first_mesh
+            .vertices()
+            .iter()
+            .map(|&v| v + far_b)
+            .collect();
+        let far_spur_mesh = NavMesh::from_polys(
+            far_spur_verts,
+            &[
+                PolyInput::new(vec![6, 3, 5, 7]), // 0: SE dead-end spur (lowest index)
+                PolyInput::new(vec![0, 1, 2, 3]), // 1: NW
+                PolyInput::new(vec![5, 3, 2, 4]), // 2: NE
+                PolyInput::new(vec![8, 0, 3, 9]), // 3: SW
+            ],
+        )
+        .unwrap();
+        let app = nav_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<NavConfig>()
+            .unwrap()
+            .max_repaths_per_tick = 1;
+        sim.world
+            .try_opaque_mut::<NavMesh>()
+            .unwrap()
+            .replace(far_spur_mesh);
+        // Spawn a lower-index decoy agent so it consumes the single repath slot on the obstacle
+        // change tick, deferring the pinched-departure agent `e`.
+        let decoy = sim.world.spawn();
+        sim.world.insert(
+            decoy,
+            Transform::from_translation(Vec3::new(2.0, 0.0, 4.0) + far_b),
+        );
+        let mut da = NavAgent::new(0.32, 1.0).with_target(Vec3::new(10.0, 0.0, 4.0) + far_b);
+        da.repath_interval = 0.0;
+        sim.world.insert(decoy, da);
+
+        let start_b = Vec3::new(6.0, 0.0, 0.0) + far_b;
+        let step_2ulp = 2.0 * (start_b.x - start_b.x.next_down()); // 0.015625 m -> diag 0.0221 m <= fallback_r 0.0238 m
+        let wp_b = Vec3::new(start_b.x - step_2ulp, 0.0, start_b.z - step_2ulp);
+        let goal_b = Vec3::new(4.5, 0.0, -4.0) + far_b;
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(start_b));
+        let mut a = NavAgent::default().with_target(goal_b);
+        a.repath_interval = 0.0;
+        sim.world.insert(e, a);
+        // Initial sync ticks so both agents have cached paths and repath_cursor returns to 0.
+        sim.step().unwrap();
+        sim.step().unwrap();
+        // Reset `e` onto the pinched vertex with its 3-waypoint path and spawn an obstacle right
+        // on `goal_b` so `decoy` takes the sole repath slot while `e` runs Step 3c on a stale path.
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(e)
+            .unwrap()
+            .translation = start_b;
+        {
+            let mut ag_col = sim.world.column_mut::<NavAgent>();
+            let mut ag = ag_col.get_mut(e).unwrap();
+            ag.path = vec![start_b, wp_b, goal_b];
+            ag.waypoint_index = 1;
+            ag.status = NavAgentStatus::Moving;
+            ag.velocity = Vec3::ZERO;
+        }
+        let obs = sim.world.spawn();
+        sim.world.insert(obs, Transform::from_translation(goal_b));
+        sim.world.insert(obs, NavObstacle::cylinder(0.4, 2.0));
+        // Step the deferred tick: `e` must keep its stale path (repath deferred by decoy), hold
+        // `waypoint_index == 1`, and depart northwest into `poly 1` without leaking into `poly 0`.
+        sim.step().unwrap();
+        let pos_b = sim.world.column::<Transform>().get(e).unwrap().translation;
+        let ag_col_b = sim.world.column::<NavAgent>();
+        let ag_b = ag_col_b.get(e).unwrap();
+        assert_eq!(
+            ag_b.path,
+            vec![start_b, wp_b, goal_b],
+            "decoy must have consumed max_repaths_per_tick=1 so e ran on stale path"
+        );
+        assert_eq!(
+            ag_b.waypoint_index, 1,
+            "cached_prev_corner_target must hold waypoint_index=1 on deferred-replan pinched departure"
+        );
+        assert!(
+            pos_b.x < start_b.x && pos_b.z > start_b.z,
+            "deferred-replan pinched departure must step northwest into poly 1, got {pos_b:?} (start={start_b:?})"
+        );
+        assert!(
+            !(pos_b.x > start_b.x + 1e-4 && pos_b.z < start_b.z - 1e-4),
+            "deferred-replan pinched departure leaked into dead-end spur at {pos_b:?} (start={start_b:?})"
+        );
+
+        // (c) & (d) Multi-advance post-fallback departure guard (`cached_prev_corner_target` AND
+        //     uncached `!wp_known_clear`): iteration 1 advances `waypoint_index` `1 -> 2` via
+        //     deadlock fallback (`wp_known_clear = false`), then:
+        //     - (c) `wp2 = pt(2.0, 1.0)` (`<= fallback_r`): iteration 2 populates
+        //       `cached_prev_corner_target = Some(dep_pt)` before breaking;
+        //     - (d) `wp2 = pt(4.0, 1.0)` (`> fallback_r`): iteration 2 breaks without populating
+        //       `cached_prev_corner_target`, so post-loop `else if !wp_known_clear` runs
+        //       `prev_dep([start_c, wp1, wp2])`.
+        //     In both cases, the ray through `dep_pt` ties at `f32` vertex 2 `(-2u, 0.8u)` and
+        //     picks portal `1-2` via `passable && !bpass`, driving northwest into `poly 1`.
+        let origin_c = Vec3::new(99_991.0, 0.0, 10.0);
+        let u = origin_c.x - origin_c.x.next_down(); // 0.0078125 m
+        let pt = |ux: f32, uz: f32| Vec3::new(origin_c.x + ux * u, 0.0, origin_c.z + uz * u);
+        let multi_adv_mesh = NavMesh::from_polys(
+            vec![
+                pt(-10.0, 0.2),  // 0: poly 0 SW
+                pt(-10.0, 0.8),  // 1: portal W
+                pt(-2.0, 0.8),   // 2: portal E (exact ULP)
+                pt(0.0, 0.8),    // 3: poly 0 NE (exact ULP wall split)
+                pt(0.0, 0.0),    // 4: poly 0 SE (`origin_c`)
+                pt(-10.0, 10.0), // 5: poly 1 NW
+                pt(60.0, 10.0),  // 6: poly 1 NE
+                pt(60.0, 0.8),   // 7: poly 1 SE
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3, 4]), // 0: south pocket with portal 1-2 & wall 2-3
+                PolyInput::new(vec![1, 5, 6, 7, 2]), // 1: north hall sharing portal 2-1
+            ],
+        )
+        .unwrap();
+        let wp0 = pt(-1.0, 128.0); // 1.0 m north of wp1 (> pass_dist)
+        let wp1 = pt(-1.0, 0.0);
+        let wp3 = pt(40.0, 1.0); // 0.3125 m east, well clear of wp2 (`>= 0.28 m >> r + obs_r`)
+        let start_c = pt(0.0, -1.0); // snaps to `origin_c` on poly 0
+        for (label, wp2) in [
+            ("14c_cached_prev_corner", pt(2.0, 1.0)),
+            ("14d_uncached_post_fallback", pt(4.0, 1.0)),
+        ] {
+            let app = nav_app(30);
+            let mut sim = default_sim(&app);
+            sim.world
+                .try_opaque_mut::<NavMesh>()
+                .unwrap()
+                .replace(multi_adv_mesh.clone());
+            let obs_c = sim.world.spawn();
+            sim.world.insert(obs_c, Transform::from_translation(wp3));
+            sim.world.insert(obs_c, NavObstacle::cylinder(0.05, 2.0));
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(start_c));
+            let mut a = NavAgent::new(0.05, 5.0).with_target(wp3);
+            a.repath_interval = 0.0;
+            sim.world.insert(e, a);
+            // Sync cached mesh version & obstacle hash first.
+            sim.step().unwrap();
+            sim.world
+                .column_mut::<Transform>()
+                .get_mut(e)
+                .unwrap()
+                .translation = start_c;
+            {
+                let mut ag_col = sim.world.column_mut::<NavAgent>();
+                let mut ag = ag_col.get_mut(e).unwrap();
+                ag.path = vec![wp0, wp1, wp2, wp3];
+                ag.waypoint_index = 1;
+                ag.status = NavAgentStatus::Moving;
+                ag.velocity = Vec3::ZERO;
+            }
+            sim.step().unwrap();
+            let pos_c = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let ag_col_c = sim.world.column::<NavAgent>();
+            let ag_c = ag_col_c.get(e).unwrap();
+            assert_eq!(
+                ag_c.waypoint_index, 2,
+                "{label}: iteration 1 must advance 1->2 and hold at 2"
+            );
+            assert!(
+                pos_c.x < origin_c.x && pos_c.z > origin_c.z,
+                "{label}: post-loop steering must depart northwest through portal, got {pos_c:?} (origin={origin_c:?})"
+            );
+        }
+    }
+}
