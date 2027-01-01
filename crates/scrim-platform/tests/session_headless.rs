@@ -982,7 +982,7 @@ fn presentation_alpha_and_extract_context_cover_six_rates_same_tick_pause_and_dr
     assert_eq!(stall_ticks, 6);
     let ctx_stall = live.extract_context(stall_ticks);
     assert!(ctx_stall.time_dropped());
-    assert!((0.0..=1.0).contains(&ctx_stall.alpha()));
+    assert!((ctx_stall.alpha() - 0.5).abs() < 1e-12);
 
     let normal_ticks = live.step_frame(1.0 / 120.0).unwrap();
     assert!(!live.extract_context(normal_ticks).time_dropped());
@@ -1120,5 +1120,658 @@ fn presentation_alpha_and_extract_context_cover_six_rates_same_tick_pause_and_dr
             baseline.record(),
             "{hz} Hz InputRecord diverged"
         );
+    }
+}
+
+#[test]
+fn issue_319_early_stop_matches_across_schedules_drops_remainder_and_preserves_pending_events() {
+    use std::ops::ControlFlow;
+
+    // 1) Exact #319 display-free 30 Hz empty-sim repro (`1/30 s` vs `100 ms`):
+    //    both schedules stop on tick 4 with identical observed ticks `[1, 2, 3, 4]` and
+    //    identical final hash (`f71dd114c61a2f00`), while only the 100 ms catch-up frame
+    //    reports `time_dropped() == true` for the 2 discarded unexecuted ticks.
+    let mut empty_app = App::new();
+    empty_app.tick_hz = 30;
+    let empty_cfg = PlatformConfig::default();
+    let mut empty_hashes = Vec::new();
+    for (dt, expect_drop) in [(1.0 / 30.0, false), (0.100, true)] {
+        let mut live = LiveSession::new(
+            empty_app.build(&Config::default()).unwrap(),
+            Bindings::default(),
+            &empty_cfg,
+        )
+        .unwrap();
+        let mut observed = Vec::new();
+        let mut last_committed = 0u32;
+        while live.sim().tick() < 4 {
+            last_committed = live
+                .step_frame_until(dt, |s| {
+                    observed.push(s.tick());
+                    if s.tick() == 4 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(observed, vec![1, 2, 3, 4]);
+        assert_eq!(live.sim().tick(), 4);
+        assert_eq!(last_committed, 1);
+        assert_eq!(live.clock().accumulator_s().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(live.clock().alpha(), 0.0);
+        let ctx = live.extract_context(last_committed);
+        assert_eq!(ctx.ticks_committed(), 1);
+        assert_eq!(ctx.alpha(), 0.0);
+        assert_eq!(ctx.time_dropped(), expect_drop);
+        let h = live.sim().hash().unwrap();
+        assert_eq!(h, "f71dd114c61a2f00");
+        empty_hashes.push(h);
+    }
+    assert_eq!(empty_hashes[0], empty_hashes[1]);
+
+    // 2) Held key (`KeyD` + rate-integrated `ArrowRight`) AND a timed event scheduled at tick 5
+    //    (`4.25 / 30.0`, plus a boundary event at exact `4.0 / 30.0`):
+    //    stop at tick 4 under BOTH `1/30 s` and `100 ms` schedules, prove identical tick,
+    //    InputRecord, Sim::hash, PlayerState, and queued tick-5 pending events at the stop,
+    //    then resume and prove bit-exact parity + lossless Sim::replay parity at tick 7.
+    let mut app30 = build_test_app();
+    app30.tick_hz = 30;
+    let cfg = PlatformConfig::default();
+
+    let run_stop_and_resume = |dt: f64, expect_drop_at_stop: bool| {
+        let mut live = LiveSession::new(new_sim(&app30, 319), build_test_bindings(), &cfg).unwrap();
+        let mut pending = vec![
+            (
+                0.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::KeyD,
+                    down: true,
+                },
+            ),
+            (
+                0.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::ArrowRight,
+                    down: true,
+                },
+            ),
+            // Exact tick-5 start boundary `[4/30, 5/30)` and mid-tick-5 event:
+            // both must stay queued when stopping at tick 4 and fire on tick 5 upon resume.
+            (
+                4.0 / 30.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::Space,
+                    down: true,
+                },
+            ),
+            (
+                4.25 / 30.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::Escape,
+                    down: true,
+                },
+            ),
+            (
+                5.5 / 30.0,
+                PlatformEvent::Key {
+                    key: PlatformKey::KeyD,
+                    down: false,
+                },
+            ),
+        ];
+
+        let mut observed_before = Vec::new();
+        let mut stop_committed = 0u32;
+        while live.sim().tick() < 4 {
+            stop_committed = live
+                .step_with_timed_events_until(dt, &mut pending, |s| {
+                    observed_before.push(s.tick());
+                    if s.tick() == 4 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap();
+        }
+
+        assert_eq!(observed_before, vec![1, 2, 3, 4]);
+        assert_eq!(stop_committed, 1);
+        assert_eq!(live.sim().tick(), 4);
+        assert_eq!(live.clock().accumulator_s(), 0.0);
+        assert_eq!(live.clock().alpha(), 0.0);
+        let ctx_stop = live.extract_context(stop_committed);
+        assert_eq!(ctx_stop.time_dropped(), expect_drop_at_stop);
+        assert_eq!(ctx_stop.alpha(), 0.0);
+        // All three tick-5/6 events must still be queued in `pending` untouched.
+        assert_eq!(pending.len(), 3);
+        let state_at_stop = read_state(live.sim());
+        assert_eq!(state_at_stop.jump_edges, 0);
+        assert_eq!(state_at_stop.pause_count, 0);
+        assert!(state_at_stop.x > 0.0 && state_at_stop.yaw > 0.0);
+        let record_at_stop = live.record();
+        let hash_at_stop = live.sim().hash().unwrap();
+        let pending_at_stop = pending.clone();
+
+        // Resume from tick 4 to tick 7 (3 more ticks: 3×(1/30 s) or 1×(100 ms)).
+        let mut observed_after = Vec::new();
+        while live.sim().tick() < 7 {
+            let committed = live
+                .step_with_timed_events_until(dt, &mut pending, |s| {
+                    observed_after.push(s.tick());
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert!(committed > 0);
+            // Next frame after resume must NOT inherit a sticky `time_dropped` from the stop.
+            assert!(
+                !live.extract_context(committed).time_dropped(),
+                "resumed frame (dt={dt}) must not inherit stale time_dropped from prior early stop"
+            );
+        }
+        assert_eq!(observed_after, vec![5, 6, 7]);
+        assert!(pending.is_empty());
+        let state_at_end = read_state(live.sim());
+        assert_eq!(state_at_end.jump_edges, 1);
+        assert_eq!(
+            state_at_end.jump_held_ticks, 3,
+            "Space at 4.0/30.0 must fire on tick 5 and stay held across ticks 5, 6, 7"
+        );
+        assert!(
+            (state_at_end.x - (5.0_f32 / 30.0)).abs() < 1e-6,
+            "KeyD held for ticks 1..=5 and released at 5.5/30.0 (tick 6) must integrate 5/30, got {}",
+            state_at_end.x
+        );
+        assert_eq!(state_at_end.pause_count, 1);
+        let record_at_end = live.record();
+        let hash_at_end = live.sim().hash().unwrap();
+        let replayed = Sim::replay(&app30, &record_at_end, Vec::new(), 7).unwrap();
+        assert_eq!(replayed.hash().unwrap(), hash_at_end);
+        assert_eq!(read_state(&replayed), state_at_end);
+
+        (
+            state_at_stop,
+            record_at_stop,
+            hash_at_stop,
+            pending_at_stop,
+            state_at_end,
+            record_at_end,
+            hash_at_end,
+        )
+    };
+
+    let run_30 = run_stop_and_resume(1.0 / 30.0, false);
+    let run_100 = run_stop_and_resume(0.100, true);
+    assert_eq!(run_30.0, run_100.0, "PlayerState at stop must match");
+    assert_eq!(run_30.1, run_100.1, "InputRecord at stop must match");
+    assert_eq!(run_30.2, run_100.2, "Sim::hash at stop must match");
+    assert_eq!(
+        run_30.3, run_100.3,
+        "queued pending events at stop must match"
+    );
+    assert_eq!(run_30.4, run_100.4, "PlayerState after resume must match");
+    assert_eq!(run_30.5, run_100.5, "InputRecord after resume must match");
+    assert_eq!(run_30.6, run_100.6, "Sim::hash after resume must match");
+
+    // 3) Fractional accumulator drop (`dt = 0.050 s` at 30 Hz = 1.5 ticks -> 1 committed tick +
+    //    0.5-tick fractional remainder): breaking on that single committed tick drops the
+    //    fractional remainder (`accumulator_s == 0.0`, `alpha == 0.0`, `time_dropped == true`)
+    //    and clears cleanly on the following frame.
+    let mut frac = LiveSession::new(new_sim(&app30, 320), build_test_bindings(), &cfg).unwrap();
+    let frac_ticks = frac
+        .step_frame_until(0.050, |_| ControlFlow::Break(()))
+        .unwrap();
+    assert_eq!(frac_ticks, 1);
+    assert_eq!(frac.sim().tick(), 1);
+    assert_eq!(frac.clock().accumulator_s(), 0.0);
+    assert_eq!(frac.clock().alpha(), 0.0);
+    assert!(frac.clock().last_time_dropped());
+    let ctx_frac = frac.extract_context(frac_ticks);
+    assert_eq!(ctx_frac.alpha(), 0.0);
+    assert!(ctx_frac.time_dropped());
+    // Tiny follow-up `0.020 s < 1/30 s` must NOT fire an extra tick from the discarded 0.5-tick remainder.
+    assert_eq!(
+        frac.step_frame_until(0.020, |_| ControlFlow::Break(()))
+            .unwrap(),
+        0
+    );
+    assert_eq!(frac.sim().tick(), 1);
+    assert!(!frac.extract_context(0).time_dropped());
+    assert!((frac.clock().alpha() - 0.6).abs() < 1e-12);
+
+    // 3b) Breaking on the final due tick of an exact multi-tick frame (`dt = 0.100 s` at 30 Hz =
+    //     3 ticks, leaving only `2^-56 ≈ 1.4e-17 s` IEEE-754 iterative-subtraction dust
+    //     `<= fixed_dt_s * 1e-9`) zeroes `accumulator_s` without falsely raising `time_dropped()`.
+    let mut exact_end =
+        LiveSession::new(new_sim(&app30, 321), build_test_bindings(), &cfg).unwrap();
+    let exact_ticks = exact_end
+        .step_frame_until(0.100, |s| {
+            if s.tick() == 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(exact_ticks, 3);
+    assert_eq!(exact_end.clock().accumulator_s(), 0.0);
+    assert!(!exact_end.clock().last_time_dropped());
+    assert!(!exact_end.extract_context(exact_ticks).time_dropped());
+
+    // 4) Zero-step frames (non-positive, non-finite, and sub-tick deltas) emit zero callbacks,
+    //    return `Ok(0)`, and preserve the fractional accumulator untouched.
+    let mut zero_sess =
+        LiveSession::new(new_sim(&app30, 322), build_test_bindings(), &cfg).unwrap();
+    let mut zero_calls = 0u32;
+    let mut zero_pending = vec![(0.0, PlatformEvent::Focused(true))];
+    assert_eq!(
+        zero_sess
+            .step_frame_until(0.010, |_| {
+                zero_calls += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap(),
+        0
+    );
+    let acc_before = zero_sess.clock().accumulator_s();
+    assert!((acc_before - 0.010).abs() < 1e-12);
+    for dt in [
+        0.0,
+        -0.0,
+        -0.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.005,
+    ] {
+        assert_eq!(
+            zero_sess
+                .step_with_timed_events_until(dt, &mut zero_pending, |_| {
+                    zero_calls += 1;
+                    ControlFlow::Break(())
+                })
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(zero_calls, 0);
+    assert_eq!(zero_sess.sim().tick(), 0);
+    assert_eq!(zero_pending.len(), 1);
+    assert!((zero_sess.clock().accumulator_s() - 0.015).abs() < 1e-12);
+
+    // 5) Stall at `max_substeps` limit (`max_frame_dt_s = 0.200`, `max_substeps = 4` at 30 Hz ->
+    //    6 ticks clamped/shed to 4): breaking early on tick 2 AND breaking right on tick 4 both
+    //    preserve `time_dropped() == true`, `alpha() == 0.0`, and leave later timed events queued.
+    let stall_cfg = PlatformConfig {
+        max_frame_dt_s: 0.200,
+        max_substeps: 4,
+        ..PlatformConfig::default()
+    };
+    let ev_space = (
+        2.5 / 30.0,
+        PlatformEvent::Key {
+            key: PlatformKey::Space,
+            down: true,
+        },
+    );
+    let ev_escape = (
+        4.5 / 30.0,
+        PlatformEvent::Key {
+            key: PlatformKey::Escape,
+            down: true,
+        },
+    );
+    for break_at in [2u64, 4u64] {
+        let mut stall =
+            LiveSession::new(new_sim(&app30, 323), build_test_bindings(), &stall_cfg).unwrap();
+        let mut stall_pending = vec![ev_space.clone(), ev_escape.clone()];
+        let mut stall_seen = Vec::new();
+        let committed = stall
+            .step_with_timed_events_until(10.0, &mut stall_pending, |s| {
+                stall_seen.push(s.tick());
+                if s.tick() == break_at {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!(committed, break_at as u32);
+        assert_eq!(stall_seen, (1..=break_at).collect::<Vec<_>>());
+        assert_eq!(stall.clock().accumulator_s(), 0.0);
+        assert_eq!(stall.clock().alpha(), 0.0);
+        assert!(stall.extract_context(committed).time_dropped());
+        if break_at == 2 {
+            assert_eq!(stall_pending, vec![ev_space.clone(), ev_escape.clone()]);
+            assert_eq!(read_state(stall.sim()).jump_edges, 0);
+        } else {
+            assert_eq!(stall_pending, vec![ev_escape.clone()]);
+            assert_eq!(read_state(stall.sim()).jump_edges, 1);
+        }
+        assert_eq!(read_state(stall.sim()).pause_count, 0);
+        // Subsequent tiny frame must not run leftover shed ticks and must clear `time_dropped`.
+        assert_eq!(
+            stall
+                .step_with_timed_events_until(0.001, &mut stall_pending, |_| {
+                    ControlFlow::Continue(())
+                })
+                .unwrap(),
+            0
+        );
+        assert!(!stall.extract_context(0).time_dropped());
+    }
+
+    // 6) Always-`Continue(())` agrees bit-identically with `step_frame_observing` and
+    //    `step_with_timed_events_observing` (committed count, observed ticks, `FixedStepClock`,
+    //    `InputRecord`, and `Sim::hash`).
+    let mut a_obs = LiveSession::new(new_sim(&app30, 324), build_test_bindings(), &cfg).unwrap();
+    let mut a_unt = LiveSession::new(new_sim(&app30, 324), build_test_bindings(), &cfg).unwrap();
+    let mut b_obs = LiveSession::new(new_sim(&app30, 325), build_test_bindings(), &cfg).unwrap();
+    let mut b_unt = LiveSession::new(new_sim(&app30, 325), build_test_bindings(), &cfg).unwrap();
+    let mut b_pend_obs = vec![
+        (
+            0.0,
+            PlatformEvent::Key {
+                key: PlatformKey::KeyW,
+                down: true,
+            },
+        ),
+        (
+            2.4 / 30.0,
+            PlatformEvent::Key {
+                key: PlatformKey::Space,
+                down: true,
+            },
+        ),
+    ];
+    let mut b_pend_unt = b_pend_obs.clone();
+    let mut obs_ticks = Vec::new();
+    let mut unt_ticks = Vec::new();
+    let mut b_obs_ticks = Vec::new();
+    let mut b_unt_ticks = Vec::new();
+    for dt in [0.020, 0.050, 0.100, 0.005, 0.045] {
+        let c1 = a_obs
+            .step_frame_observing(dt, |s| obs_ticks.push(s.tick()))
+            .unwrap();
+        let c2 = a_unt
+            .step_frame_until(dt, |s| {
+                unt_ticks.push(s.tick());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(c1, c2);
+        assert_eq!(a_obs.clock(), a_unt.clock());
+
+        let t1 = b_obs
+            .step_with_timed_events_observing(dt, &mut b_pend_obs, |s| {
+                b_obs_ticks.push(s.tick());
+            })
+            .unwrap();
+        let t2 = b_unt
+            .step_with_timed_events_until(dt, &mut b_pend_unt, |s| {
+                b_unt_ticks.push(s.tick());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(b_obs.clock(), b_unt.clock());
+        assert_eq!(b_pend_obs, b_pend_unt);
+    }
+    assert_eq!(obs_ticks, unt_ticks);
+    assert_eq!(b_obs_ticks, b_unt_ticks);
+    assert_eq!(a_obs.sim().hash().unwrap(), a_unt.sim().hash().unwrap());
+    assert_eq!(a_obs.record(), a_unt.record());
+    assert_eq!(b_obs.sim().hash().unwrap(), b_unt.sim().hash().unwrap());
+    assert_eq!(b_obs.record(), b_unt.record());
+
+    // 7) Error handling directly on `*_until`: failed `Sim::step` (both frame and timed paths),
+    //    `handle_event`, `Bindings::advance`, and invalid timed timestamps (`NaN`, `±inf`, `< 0`)
+    //    never invoke `on_tick` for the failed tick and return `Err`.
+    fn fail_tick_2(ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        if ctx.tick() == 1 {
+            return Err(Error::new("E-SYNTHETIC", "fail on tick 2"));
+        }
+        Ok(())
+    }
+    let mut err_app = App::new();
+    err_app.tick_hz = 30;
+    err_app.system("fail_2", fail_tick_2);
+    err_app.schedule("[[tick]]\nname = \"fail_2\"\n").unwrap();
+
+    // 7a) `step_frame_until` Sim::step failure.
+    let mut err_sess = LiveSession::new(
+        err_app.build(&Config::default()).unwrap(),
+        Bindings::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut err_seen = Vec::new();
+    let err = err_sess
+        .step_frame_until(0.100, |s| {
+            err_seen.push(s.tick());
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "E-SYNTHETIC");
+    assert_eq!(err_seen, vec![1]);
+    assert_eq!(err_sess.sim().tick(), 1);
+
+    // 7b) `step_with_timed_events_until` Sim::step failure.
+    let mut err_timed = LiveSession::new(
+        err_app.build(&Config::default()).unwrap(),
+        Bindings::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut err_timed_pend = vec![(0.5 / 30.0, PlatformEvent::Focused(true))];
+    let mut err_timed_seen = Vec::new();
+    let err = err_timed
+        .step_with_timed_events_until(0.100, &mut err_timed_pend, |s| {
+            err_timed_seen.push(s.tick());
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "E-SYNTHETIC");
+    assert_eq!(err_timed_seen, vec![1]);
+    assert_eq!(err_timed.sim().tick(), 1);
+
+    // 7c) `step_with_timed_events_until` mid-catchup `handle_event` failure.
+    let mut ev_fail = LiveSession::new(new_sim(&app30, 326), build_test_bindings(), &cfg).unwrap();
+    let mut ev_fail_pend = vec![(
+        1.25 / 30.0,
+        PlatformEvent::MouseMove {
+            pos: (f32::NAN, 0.0),
+            delta: (0.0, 0.0),
+        },
+    )];
+    let mut ev_fail_seen = Vec::new();
+    assert!(
+        ev_fail
+            .step_with_timed_events_until(0.100, &mut ev_fail_pend, |s| {
+                ev_fail_seen.push(s.tick());
+                ControlFlow::Continue(())
+            })
+            .is_err()
+    );
+    assert_eq!(ev_fail_seen, vec![1]);
+    assert_eq!(ev_fail.sim().tick(), 1);
+
+    // 7d) `step_frame_until` `Bindings::advance` failure.
+    let bad_bindings = Bindings::parse(
+        r#"
+[action.nonexistent_delta]
+positive = ["KeyD"]
+rate = 1.0
+"#,
+    )
+    .unwrap();
+    let mut adv_fail = LiveSession::new(new_sim(&app30, 327), bad_bindings, &cfg).unwrap();
+    adv_fail
+        .handle_event(PlatformEvent::Key {
+            key: PlatformKey::KeyD,
+            down: true,
+        })
+        .unwrap();
+    let mut adv_seen = Vec::new();
+    assert!(
+        adv_fail
+            .step_frame_until(0.100, |s| {
+                adv_seen.push(s.tick());
+                ControlFlow::Continue(())
+            })
+            .is_err()
+    );
+    assert!(adv_seen.is_empty());
+
+    // 7e) Bad timed event timestamps (`NaN`, `±inf`, negative) fail before advancing clock or calling `on_tick`.
+    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+        let mut bad_sess =
+            LiveSession::new(new_sim(&app30, 328), build_test_bindings(), &cfg).unwrap();
+        let mut bad_pend = vec![(bad_t, PlatformEvent::Focused(true))];
+        let mut bad_calls = 0u32;
+        assert_eq!(
+            bad_sess
+                .step_with_timed_events_until(0.100, &mut bad_pend, |_| {
+                    bad_calls += 1;
+                    ControlFlow::Break(())
+                })
+                .unwrap_err()
+                .code,
+            "E-PATH"
+        );
+        assert_eq!(bad_calls, 0);
+        assert_eq!(bad_sess.sim().tick(), 0);
+        assert_eq!(bad_sess.clock().accumulator_s(), 0.0);
+        assert!(!bad_sess.clock().last_time_dropped());
+        assert_eq!(bad_pend.len(), 1);
+    }
+
+    // 8) Additional edge contracts:
+    // 8a) `step_with_timed_events_until` fractional break drops remainder, preserves later events,
+    //     and clears `time_dropped` on a subsequent zero-dt redraw.
+    let mut timed_frac =
+        LiveSession::new(new_sim(&app30, 329), build_test_bindings(), &cfg).unwrap();
+    let mut tf_pending = vec![(
+        1.5 / 30.0,
+        PlatformEvent::Key {
+            key: PlatformKey::Space,
+            down: true,
+        },
+    )];
+    assert_eq!(
+        timed_frac
+            .step_with_timed_events_until(0.050, &mut tf_pending, |_| ControlFlow::Break(()))
+            .unwrap(),
+        1
+    );
+    assert_eq!(timed_frac.clock().accumulator_s(), 0.0);
+    assert!(timed_frac.extract_context(1).time_dropped());
+    assert_eq!(tf_pending.len(), 1);
+    assert_eq!(
+        timed_frac
+            .step_with_timed_events_until(0.0, &mut tf_pending, |_| ControlFlow::Continue(()))
+            .unwrap(),
+        0
+    );
+    assert!(!timed_frac.extract_context(0).time_dropped());
+
+    // 8b) `Time::paused == true` on an early stop pins `ExtractContext::alpha()` to `1.0` while
+    //     `FixedStepClock::alpha()` is `0.0`, so pose caches present the identical stopped pose
+    //     across both `1/30 s` and `100 ms` schedules.
+    for (dt, expect_drop) in [(1.0 / 30.0, false), (0.100, true)] {
+        let mut paused_live =
+            LiveSession::new(new_sim(&app30, 330), build_test_bindings(), &cfg).unwrap();
+        paused_live
+            .sim_mut()
+            .world
+            .try_resource_mut::<scrim_core::Time>()
+            .unwrap()
+            .paused = true;
+        let committed = paused_live
+            .step_frame_until(dt, |_| ControlFlow::Break(()))
+            .unwrap();
+        assert_eq!(committed, 1);
+        assert_eq!(paused_live.clock().alpha(), 0.0);
+        let ctx = paused_live.extract_context(committed);
+        assert!(ctx.paused());
+        assert_eq!(ctx.alpha(), 1.0);
+        assert_eq!(ctx.time_dropped(), expect_drop);
+    }
+
+    // 8c) `reset_accumulator()` before `step_frame_until` breaking cleanly on tick 1 retains
+    //     `time_dropped() == true` for that frame and clears cleanly on the next frame.
+    let mut reset_live =
+        LiveSession::new(new_sim(&app30, 331), build_test_bindings(), &cfg).unwrap();
+    reset_live.clock_mut().reset_accumulator();
+    assert_eq!(
+        reset_live
+            .step_frame_until(1.0 / 30.0, |_| ControlFlow::Break(()))
+            .unwrap(),
+        1
+    );
+    assert!(reset_live.extract_context(1).time_dropped());
+    assert_eq!(
+        reset_live
+            .step_frame_until(1.0 / 30.0, |_| ControlFlow::Continue(()))
+            .unwrap(),
+        1
+    );
+    assert!(!reset_live.extract_context(1).time_dropped());
+
+    // 8d) Tiny sub-eps accumulator (`<= fixed_dt_s * 1e-9`) carried from a prior frame into an
+    //     exact single-tick break clears to `0.0` without raising `time_dropped()`.
+    let mut dust_live =
+        LiveSession::new(new_sim(&app30, 332), build_test_bindings(), &cfg).unwrap();
+    assert_eq!(
+        dust_live
+            .step_frame_until(1e-12, |_| ControlFlow::Continue(()))
+            .unwrap(),
+        0
+    );
+    assert!(dust_live.clock().accumulator_s() > 0.0);
+    assert_eq!(
+        dust_live
+            .step_frame_until(1.0 / 30.0, |_| ControlFlow::Break(()))
+            .unwrap(),
+        1
+    );
+    assert_eq!(dust_live.clock().accumulator_s(), 0.0);
+    assert!(!dust_live.extract_context(1).time_dropped());
+
+    // 8e) `-0.0` and `+0.0` timestamps compare equal symmetrically during stable sort, preserving
+    //     input order (`[(+0.0, down), (-0.0, up)]` and `[(-0.0, down), (+0.0, up)]` both record
+    //     a same-tick tap with zero held level).
+    for (t_first, t_second) in [(0.0_f64, -0.0_f64), (-0.0_f64, 0.0_f64)] {
+        let mut sign_live =
+            LiveSession::new(new_sim(&app30, 333), build_test_bindings(), &cfg).unwrap();
+        let mut sign_pend = vec![
+            (
+                t_first,
+                PlatformEvent::Key {
+                    key: PlatformKey::Space,
+                    down: true,
+                },
+            ),
+            (
+                t_second,
+                PlatformEvent::Key {
+                    key: PlatformKey::Space,
+                    down: false,
+                },
+            ),
+        ];
+        assert_eq!(
+            sign_live
+                .step_with_timed_events_until(1.0 / 30.0, &mut sign_pend, |_| {
+                    ControlFlow::Break(())
+                })
+                .unwrap(),
+            1
+        );
+        let sign_state = read_state(sign_live.sim());
+        assert_eq!(sign_state.jump_edges, 1);
+        assert_eq!(sign_state.jump_held_ticks, 0);
     }
 }

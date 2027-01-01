@@ -13,6 +13,8 @@
 //!   ([`FixedStepClock::alpha`] / [`LiveSession::presentation_alpha`]), minimized
 //!   `0x0` resize and occlusion guards, focus-loss input release via
 //!   [`scrim_core::Bindings::release_all`], fixed-tick [`scrim_core::Bindings::advance`],
+//!   opt-in early-stop catch-up stepping via [`LiveSession::step_frame_until`] and
+//!   [`LiveSession::step_with_timed_events_until`] (`FnMut(&Sim) -> std::ops::ControlFlow<()>`),
 //!   and lossless [`scrim_core::InputRecord`] capture that feeds straight back
 //!   into `scrim replay`, `scrim inspect`, and `scrim clip`.
 //! - **Opt-in desktop window (`window` feature):** `run_desktop` drives a
