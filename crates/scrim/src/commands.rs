@@ -22,15 +22,17 @@ use crate::metrics::cmd_metrics;
 use crate::perf::cmd_perf;
 use crate::plot::{PlotOpts, run_plot};
 use crate::scenario::{
-    LoadedScenario, RunOpts, build_app_and_config, execute_scenario, load_scenario, print_paths,
+    FuzzDomain, LoadedScenario, RunOpts, build_app_and_config, execute_scenario, load_scenario,
+    print_paths,
 };
 use scrim_core::monkey::{
-    self, Event as MonkeyEvent, Params as MonkeyParams, Target as MonkeyTarget,
+    self, Act as MonkeyAct, Event as MonkeyEvent, Params as MonkeyParams, Target as MonkeyTarget,
 };
 use scrim_core::{
     App, Checking, Config, Error, INVARIANT_KINDS, InputRecord, Invariant, Overrides,
     ResolvedScene, Value, Watching, describe_scene_json, load_scene, validate_scene,
 };
+use scrim_math::dmath;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -79,8 +81,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "fuzz",
-        "scrim fuzz <scenario.toml> [--seeds N] [--start-seed N] [--ticks N] [--rate F] [--burst F] [--set path=val]... [--invariant SPEC]... [--no-shrink] [--shrink-budget N] [--out-repro path.toml]",
-        "Run seeded deterministic monkey fuzzing over all actions/commands and auto-shrink failures via ddmin + hold shortening",
+        "scrim fuzz <scenario.toml> [--seeds N] [--start-seed N] [--ticks N] [--rate F] [--burst F] [--domain action=int|float:min..max]... [--set path=val]... [--invariant SPEC]... [--no-shrink] [--shrink-budget N] [--out-repro path.toml]",
+        "Run seeded deterministic monkey fuzzing over all actions/commands (with optional per-delta sampling domains and action coverage summary) and auto-shrink failures via ddmin + hold shortening",
     ),
     (
         "plot",
@@ -311,6 +313,7 @@ fn is_known_value_flag(flag: &str) -> bool {
             | "--expect-hash"
             | "--rate"
             | "--burst"
+            | "--domain"
             | "--shrink-budget"
             | "--params"
             | "--param"
@@ -2296,7 +2299,177 @@ fn cmd_diff(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     Ok(Value::Object(out))
 }
 
-fn targets_from_description(desc: &Value) -> Vec<MonkeyTarget> {
+fn parse_fuzz_domain_arg(raw: &str) -> Result<(String, FuzzDomain), Error> {
+    let Some((action, spec)) = raw.split_once('=') else {
+        return Err(usage(format!(
+            "invalid `--domain {raw}` (expected `<action>=int:<min>..<max>` or `<action>=float:<min>..<max>`)"
+        )));
+    };
+    if action.trim().is_empty() || action != action.trim() {
+        return Err(usage(format!(
+            "invalid `--domain {raw}`: action name must be non-empty without surrounding whitespace"
+        )));
+    }
+    let Some((kind, range)) = spec.split_once(':') else {
+        return Err(usage(format!(
+            "invalid `--domain {raw}`: missing `:` between kind (`int` or `float`) and `<min>..<max>`"
+        )));
+    };
+    if range.contains("...") {
+        return Err(usage(format!(
+            "invalid `--domain {raw}`: expected `..` range separator, got `...`"
+        )));
+    }
+    let Some((lo_s, hi_s)) = range.split_once("..") else {
+        return Err(usage(format!(
+            "invalid `--domain {raw}`: expected `<min>..<max>` range after `{kind}:`"
+        )));
+    };
+    if lo_s.is_empty()
+        || hi_s.is_empty()
+        || hi_s.contains("..")
+        || lo_s != lo_s.trim()
+        || hi_s != hi_s.trim()
+    {
+        return Err(usage(format!(
+            "invalid `--domain {raw}`: expected `<min>..<max>` with two bounds separated by a single `..`"
+        )));
+    }
+    let parsed = match kind {
+        "int" => {
+            let min = lo_s.parse::<i64>().map_err(|_| {
+                usage(format!(
+                    "invalid `--domain {raw}`: expected signed integer min, got `{lo_s}`"
+                ))
+            })?;
+            let max = hi_s.parse::<i64>().map_err(|_| {
+                usage(format!(
+                    "invalid `--domain {raw}`: expected signed integer max, got `{hi_s}`"
+                ))
+            })?;
+            FuzzDomain::Int { min, max }
+        }
+        "float" => {
+            let parse_float_bound = |tok: &str, label: &str| -> Result<f64, Error> {
+                let (neg, digits) = if let Some(d) = tok.strip_prefix('-') {
+                    (true, d)
+                } else if let Some(d) = tok.strip_prefix('+') {
+                    (false, d)
+                } else {
+                    (false, tok)
+                };
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    let mag = digits.parse::<u128>().map_err(|_| {
+                        usage(format!(
+                            "invalid `--domain {raw}`: integer {label} `{tok}` cannot be represented losslessly as f64; use a float literal or an exact dyadic integer representable in f64 (e.g. within [-2^53, 2^53])"
+                        ))
+                    })?;
+                    let exact =
+                        mag == 0 || (128 - mag.leading_zeros() - mag.trailing_zeros()) <= 53;
+                    if !exact {
+                        return Err(usage(format!(
+                            "invalid `--domain {raw}`: integer {label} `{tok}` cannot be represented losslessly as f64; use a float literal or an exact dyadic integer representable in f64 (e.g. within [-2^53, 2^53])"
+                        )));
+                    }
+                    let f = if mag == 0 {
+                        0.0
+                    } else if neg {
+                        -(mag as f64)
+                    } else {
+                        mag as f64
+                    };
+                    return Ok(f);
+                }
+                tok.parse::<f64>().map_err(|_| {
+                    usage(format!(
+                        "invalid `--domain {raw}`: expected finite float {label}, got `{tok}`"
+                    ))
+                })
+            };
+            let min = parse_float_bound(lo_s, "min")?;
+            let max = parse_float_bound(hi_s, "max")?;
+            FuzzDomain::Float { min, max }
+        }
+        other => {
+            return Err(usage(format!(
+                "invalid `--domain {raw}`: unknown domain kind `{other}` (expected `int` or `float`)"
+            )));
+        }
+    };
+    let domain = parsed
+        .validated()
+        .map_err(|msg| usage(format!("invalid `--domain {raw}`: {msg}")))?;
+    Ok((action.to_string(), domain))
+}
+
+fn validate_fuzz_domains(
+    desc: &Value,
+    scenario_path: &Path,
+    scenario_domains: Option<&BTreeMap<String, FuzzDomain>>,
+    cli_domains: &BTreeMap<String, FuzzDomain>,
+) -> Result<BTreeMap<String, FuzzDomain>, Error> {
+    let mut action_kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut delta_names: Vec<&str> = Vec::new();
+    if let Some(actions) = desc["actions"].as_array() {
+        for act in actions {
+            if let (Some(name), Some(kind)) = (act["name"].as_str(), act["kind"].as_str()) {
+                action_kinds.insert(name, kind);
+                if kind == "delta" {
+                    delta_names.push(name);
+                }
+            }
+        }
+    }
+    delta_names.sort_unstable();
+    let delta_list = if delta_names.is_empty() {
+        "none".to_string()
+    } else {
+        format!("{delta_names:?}")
+    };
+    let mut command_names: BTreeSet<&str> = BTreeSet::new();
+    if let Some(cmds) = desc["commands"].as_array() {
+        for cmd in cmds {
+            if let Some(name) = cmd["name"].as_str() {
+                command_names.insert(name);
+            }
+        }
+    }
+
+    let check_name = |name: &str, origin: &str, mk_err: fn(String) -> Error| -> Result<(), Error> {
+        match action_kinds.get(name).copied() {
+            Some("delta") => Ok(()),
+            Some(kind) => Err(mk_err(format!(
+                "{origin}: action `{name}` has kind `{kind}`; fuzz domains only apply to `delta` actions (registered delta actions: {delta_list})"
+            ))),
+            None if command_names.contains(name) => Err(mk_err(format!(
+                "{origin}: `{name}` is a registered command (typed commands already use reflected field ranges), not a `delta` action (registered delta actions: {delta_list})"
+            ))),
+            None => Err(mk_err(format!(
+                "{origin}: unknown action `{name}` (registered delta actions: {delta_list})"
+            ))),
+        }
+    };
+
+    let mut merged = BTreeMap::new();
+    if let Some(sc_map) = scenario_domains {
+        for (name, domain) in sc_map {
+            let origin = format!("{}: [sim.fuzz.domain.{name}]", scenario_path.display());
+            check_name(name, &origin, scenario_err)?;
+            merged.insert(name.clone(), domain.clone());
+        }
+    }
+    for (name, domain) in cli_domains {
+        let origin = format!("`--domain {name}=...`");
+        check_name(name, &origin, usage)?;
+        merged.insert(name.clone(), domain.clone());
+    }
+    Ok(merged)
+}
+
+fn targets_from_description(
+    desc: &Value,
+    domains: &BTreeMap<String, FuzzDomain>,
+) -> Vec<MonkeyTarget> {
     let mut targets = Vec::new();
     if let Some(actions) = desc["actions"].as_array() {
         for act in actions {
@@ -2304,11 +2477,29 @@ fn targets_from_description(desc: &Value) -> Vec<MonkeyTarget> {
                 continue;
             };
             if act["kind"].as_str() == Some("delta") {
-                targets.push(MonkeyTarget::Delta {
-                    action: name.to_string(),
-                    lo: -1.0,
-                    hi: 1.0,
-                });
+                match domains.get(name) {
+                    Some(FuzzDomain::Int { min, max }) => {
+                        targets.push(MonkeyTarget::DeltaInt {
+                            action: name.to_string(),
+                            lo: *min as i32,
+                            hi: *max as i32,
+                        });
+                    }
+                    Some(FuzzDomain::Float { min, max }) => {
+                        targets.push(MonkeyTarget::DeltaExact {
+                            action: name.to_string(),
+                            lo: *min as f32,
+                            hi: *max as f32,
+                        });
+                    }
+                    None => {
+                        targets.push(MonkeyTarget::Delta {
+                            action: name.to_string(),
+                            lo: -1.0,
+                            hi: 1.0,
+                        });
+                    }
+                }
             } else {
                 targets.push(MonkeyTarget::Button(name.to_string()));
                 targets.push(MonkeyTarget::Axis {
@@ -2323,6 +2514,93 @@ fn targets_from_description(desc: &Value) -> Vec<MonkeyTarget> {
         targets.extend(monkey::targets_from_commands(cmds, &BTreeSet::new()));
     }
     targets
+}
+
+struct ActionCoverage {
+    kind: String,
+    domain: Option<FuzzDomain>,
+    count: u64,
+    min: Option<f32>,
+    max: Option<f32>,
+}
+
+fn init_action_coverage(
+    desc: &Value,
+    domains: &BTreeMap<String, FuzzDomain>,
+) -> BTreeMap<String, ActionCoverage> {
+    let mut map = BTreeMap::new();
+    if let Some(actions) = desc["actions"].as_array() {
+        for act in actions {
+            let Some(name) = act["name"].as_str() else {
+                continue;
+            };
+            let kind = act["kind"].as_str().unwrap_or("level").to_string();
+            let domain = if kind == "delta" {
+                domains.get(name).cloned()
+            } else {
+                None
+            };
+            map.insert(
+                name.to_string(),
+                ActionCoverage {
+                    kind,
+                    domain,
+                    count: 0,
+                    min: None,
+                    max: None,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn record_action_coverage(coverage: &mut BTreeMap<String, ActionCoverage>, events: &[MonkeyEvent]) {
+    for ev in events {
+        let (action, raw_val) = match &ev.act {
+            MonkeyAct::Press { action, .. } => (action.as_str(), 1.0_f32),
+            MonkeyAct::Set { action, value, .. } => (action.as_str(), *value),
+            MonkeyAct::Command { .. } => continue,
+        };
+        if let Some(entry) = coverage.get_mut(action) {
+            let v = if raw_val == 0.0 { 0.0 } else { raw_val };
+            entry.count = entry.count.saturating_add(1);
+            entry.min = Some(entry.min.map_or(v, |cur| dmath::min(cur, v)));
+            entry.max = Some(entry.max.map_or(v, |cur| dmath::max(cur, v)));
+        }
+    }
+}
+
+fn action_summary_json(coverage: &BTreeMap<String, ActionCoverage>) -> Value {
+    let mut out = Map::new();
+    for (name, entry) in coverage {
+        let mut obj = Map::new();
+        obj.insert("kind".into(), json!(entry.kind));
+        if entry.kind == "delta" {
+            let dom_val = match &entry.domain {
+                Some(d) => d.to_json(),
+                None => json!({ "kind": "default", "min": -1.0, "max": 1.0 }),
+            };
+            obj.insert("domain".into(), dom_val);
+        }
+        obj.insert("count".into(), json!(entry.count));
+        obj.insert(
+            "min".into(),
+            entry
+                .min
+                .map(|v| json!(if v == 0.0 { 0.0 } else { f64::from(v) }))
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "max".into(),
+            entry
+                .max
+                .map(|v| json!(if v == 0.0 { 0.0 } else { f64::from(v) }))
+                .unwrap_or(Value::Null),
+        );
+        out.insert(name.clone(), Value::Object(obj));
+    }
+    Value::Object(out)
 }
 
 struct FuzzEnv<'a> {
@@ -2745,6 +3023,7 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
     let mut ticks_override: Option<u64> = None;
     let mut rate: f32 = 8.0;
     let mut burst: f32 = 0.15;
+    let mut cli_domains: BTreeMap<String, FuzzDomain> = BTreeMap::new();
     let mut extra_sets: Vec<(String, Value)> = Vec::new();
     let mut extra_invariants: Vec<Invariant> = Vec::new();
     let mut do_shrink = true;
@@ -2785,6 +3064,12 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
                     )));
                 }
             }
+            "--domain" => {
+                let (action, domain) = parse_fuzz_domain_arg(next_val(args, &mut i, "--domain")?)?;
+                if cli_domains.insert(action.clone(), domain).is_some() {
+                    return Err(usage(format!("duplicate `--domain` for action `{action}`")));
+                }
+            }
             "--set" => {
                 extra_sets.push(parse_set_arg(next_val(args, &mut i, "--set")?, "--set")?);
             }
@@ -2804,7 +3089,7 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             }
             flag if flag.starts_with('-') => {
                 return Err(usage(format!(
-                    "unknown flag `{flag}` for `fuzz` (expected `--seeds`, `--start-seed`, `--ticks`, `--rate`, `--burst`, `--set`, `--invariant`, `--no-shrink`, `--shrink-budget`, `--out-repro`)"
+                    "unknown flag `{flag}` for `fuzz` (expected `--seeds`, `--start-seed`, `--ticks`, `--rate`, `--burst`, `--domain`, `--set`, `--invariant`, `--no-shrink`, `--shrink-budget`, `--out-repro`)"
                 )));
             }
             pos => {
@@ -2840,7 +3125,13 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
 
     let app = host.app(&sc.plugins, sc.tick_hz)?;
     let desc = app.describe(&sc.schedule)?;
-    let targets = targets_from_description(&desc);
+    let effective_domains = validate_fuzz_domains(
+        &desc,
+        &sc.path,
+        sc.fuzz.as_ref().map(|f| &f.domain),
+        &cli_domains,
+    )?;
+    let targets = targets_from_description(&desc, &effective_domains);
     if targets.is_empty() {
         return Err(scenario_err(format!(
             "{}: `fuzz` found 0 registered actions and 0 commands to fuzz (register at least one action or command)",
@@ -2888,10 +3179,12 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         rate,
         burst,
     };
+    let mut coverage = init_action_coverage(&desc, &effective_domains);
 
     for offset in 0..seeds {
         let seed = start_seed.wrapping_add(offset);
         let events = monkey::generate(&targets, seed, &params);
+        record_action_coverage(&mut coverage, &events);
         if let Some(failure) = eval_fuzz_run(&env, seed, &events, true)? {
             let orig_len = events.len();
             let is_vacuous = matches!(
@@ -2945,6 +3238,7 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
             out.insert("failing_seed".into(), json!(seed));
             out.insert("ticks".into(), json!(ticks));
             out.insert("targets".into(), json!(targets.len()));
+            out.insert("action_summary".into(), action_summary_json(&coverage));
             out.insert("original_events".into(), json!(orig_len));
             out.insert("shrunk_events".into(), json!(final_events.len()));
             if !shrunk_reproduced {
@@ -2997,6 +3291,7 @@ fn cmd_fuzz(host: &mut Host<'_>, args: &[String]) -> CmdResult {
         "ticks": ticks,
         "tick_hz": tick_hz,
         "targets": targets.len(),
+        "action_summary": action_summary_json(&coverage),
     }))
 }
 
@@ -3007,5 +3302,111 @@ mod value_flag_tests {
     #[test]
     fn img_diff_max_contiguous_pixels_is_known_value_flag() {
         assert!(is_known_value_flag("--max-contiguous-pixels"));
+    }
+
+    #[test]
+    fn fuzz_domain_is_known_value_flag_and_parser_rejects_malformed_specs() {
+        assert!(is_known_value_flag("--domain"));
+        assert_eq!(
+            parse_fuzz_domain_arg("pick=int:1..8").unwrap(),
+            ("pick".into(), FuzzDomain::Int { min: 1, max: 8 })
+        );
+        assert_eq!(
+            parse_fuzz_domain_arg("panel::pick=int:1..8").unwrap(),
+            ("panel::pick".into(), FuzzDomain::Int { min: 1, max: 8 })
+        );
+        assert_eq!(
+            parse_fuzz_domain_arg("scroll=float:-120.5..120.5").unwrap(),
+            (
+                "scroll".into(),
+                FuzzDomain::Float {
+                    min: -120.5,
+                    max: 120.5
+                }
+            )
+        );
+        assert_eq!(
+            parse_fuzz_domain_arg("fine=float:1e-4..2e-4").unwrap(),
+            (
+                "fine".into(),
+                FuzzDomain::Float {
+                    min: f64::from(1.0e-4_f32),
+                    max: f64::from(2.0e-4_f32),
+                }
+            )
+        );
+        assert_eq!(
+            parse_fuzz_domain_arg("zero=float:-0.0..-0.0").unwrap(),
+            ("zero".into(), FuzzDomain::Float { min: 0.0, max: 0.0 })
+        );
+        // 1-ULP adjacent f32 bounds are valid because Target::DeltaExact splits them 50/50.
+        assert_eq!(
+            parse_fuzz_domain_arg("edge=float:1.0..1.0000001192092896").unwrap(),
+            (
+                "edge".into(),
+                FuzzDomain::Float {
+                    min: 1.0,
+                    max: f64::from(f32::from_bits(1.0_f32.to_bits() + 1)),
+                }
+            )
+        );
+        // Exact dyadic powers of two up to 2^127 (and exact -0 / +0 integers) are lossless in f64.
+        assert_eq!(
+            parse_fuzz_domain_arg(
+                "pow=float:-170141183460469231731687303715884105728..170141183460469231731687303715884105728"
+            )
+            .unwrap(),
+            (
+                "pow".into(),
+                FuzzDomain::Float {
+                    min: -((1u128 << 127) as f64),
+                    max: (1u128 << 127) as f64,
+                }
+            )
+        );
+        assert_eq!(
+            parse_fuzz_domain_arg("zero_int=float:-0..+0").unwrap(),
+            ("zero_int".into(), FuzzDomain::Float { min: 0.0, max: 0.0 })
+        );
+        for bad in [
+            "pick",
+            "=int:1..8",
+            " =int:1..8",
+            "pick=int",
+            "pick=int:1",
+            "pick=int:..8",
+            "pick=int:1..",
+            "pick=int:1...8",
+            "pick=int:1..2..3",
+            "pick=int:8..1",
+            "pick=int:1.0..8.0",
+            "pick=int:-16777217..0",
+            "pick=int:0..16777217",
+            "pick=float:0...1",
+            "pick=float:NaN..1",
+            "pick=float:-inf..1",
+            "pick=float:0..inf",
+            "pick=float:1e40..2e40",
+            "pick=float:1.0..1.0000000001",
+            "pick=float:9007199254740993..9007199254740992",
+            "pick=float:9007199254740992..9007199254740993",
+            "pick=float:0..170141183460469231731687303715884105727",
+            "pick=float:0..170141183460469231731687303715884105729",
+            "pick=float:0..300000000000000000000000000000000000000",
+            "pick=float:-300000000000000000000000000000000000000..0",
+            "pick=float:170141183460469231731687303715884105729..170141183460469231731687303715884105728",
+            "pick=float:170141183460469231731687303715884105727..170141183460469231731687303715884105728",
+            "pick=float:0..1000000000000000000000000000000000000000",
+            "pick=float:+..1",
+            "pick=float:-..1",
+            "pick=bool:0..1",
+            "pick=int: 1..8",
+            "pick=int:1..8 ",
+            "pick=int:1 ..8",
+            "pick=int:1.. 8",
+        ] {
+            let err = parse_fuzz_domain_arg(bad).expect_err(bad);
+            assert_eq!(err.code, "E-USAGE", "bad spec `{bad}`");
+        }
     }
 }

@@ -2794,3 +2794,612 @@ min = -5.0
     assert_eq!(run_repro["ok"], false, "{run_repro}");
     assert_eq!(run_repro["code"], "E-INVARIANT");
 }
+
+#[test]
+fn issue_344_cli_fuzz_delta_domains_and_action_summary() {
+    reflect! {
+        pub struct PickerSeen {
+            pub row: u32 = 0,
+            pub wheel: f32 = 0.0,
+            pub fine: f32 = 0.0,
+        }
+    }
+    reflect! {
+        pub struct PickerCmd {
+            pub slot: u32 [1..=8] = 1,
+        }
+    }
+    fn build_picker(app: &mut App) {
+        app.resource(PickerSeen::default())
+            .action_delta("pick", "Select row 1..8")
+            .action_delta("wheel", "Physical scroll delta")
+            .action_delta("fine", "Sub-millimeter fine delta")
+            .action("hold_btn", "Level button for non-delta rejection check")
+            .command::<PickerCmd>("Typed command for non-delta rejection check");
+        app.system("panel::click", |ctx: &mut Ctx<'_>| -> Result<(), Error> {
+            let pick = ctx.action("pick");
+            let wheel = ctx.action("wheel");
+            let fine = ctx.action("fine");
+            let mut seen = ctx.res_mut::<PickerSeen>()?;
+            seen.row = dmath::max(pick, 0.0) as u32;
+            seen.wheel = wheel;
+            seen.fine = fine;
+            Ok(())
+        })
+        .writes::<PickerSeen>();
+        app.schedule("[[tick]]\nname = \"panel::click\"").unwrap();
+    }
+    static PICKER_PLUGIN: Plugin = Plugin {
+        name: "panel",
+        doc: "Discrete delta input check (Issue #344)",
+        build: build_picker,
+        methods: &[],
+        assertions: &[],
+    };
+    static PICKER_GAME: Game = Game {
+        name: "picker",
+        doc: "Row selection",
+        plugins: &[&PICKER_PLUGIN],
+        verbs: &[],
+        root: ".",
+    };
+
+    // Single-action game matching Issue #344's exact minimal reproduction (`pick` only).
+    fn build_picker_solo(app: &mut App) {
+        app.resource(PickerSeen::default())
+            .action_delta("pick", "Select row 1..8");
+        app.system("panel::click", |ctx: &mut Ctx<'_>| -> Result<(), Error> {
+            let row = ctx.action("pick") as u32;
+            ctx.res_mut::<PickerSeen>()?.row = row;
+            Ok(())
+        })
+        .writes::<PickerSeen>();
+        app.schedule("[[tick]]\nname = \"panel::click\"").unwrap();
+    }
+    static SOLO_PLUGIN: Plugin = Plugin {
+        name: "panel",
+        doc: "Exact Issue #344 solo delta repro",
+        build: build_picker_solo,
+        methods: &[],
+        assertions: &[],
+    };
+    static SOLO_GAME: Game = Game {
+        name: "picker-solo",
+        doc: "Solo row selection",
+        plugins: &[&SOLO_PLUGIN],
+        verbs: &[],
+        root: ".",
+    };
+
+    let dir = TempDir::new("issue_344");
+    fs::write(
+        dir.0.join("game.toml"),
+        "name = \"picker-solo\"\nplugins = [\"panel\"]\ntick_hz = 30\n",
+    )
+    .unwrap();
+    let pick_sc = dir.0.join("pick.toml");
+    fs::write(
+        &pick_sc,
+        r#"
+name = "pick"
+[sim]
+game = "game.toml"
+ticks = 2000
+[[sim.invariant]]
+kind = "in_bounds"
+path = "picker_seen.row"
+max = 1
+"#,
+    )
+    .unwrap();
+
+    // 1. Default behavior preserved: 32 seeds x 2,000 ticks pass in [-1, 1], and `action_summary`
+    //    immediately exposes the default [-1, 1] sampling domain and observed min/max/count!
+    let base_pass = exec(
+        &SOLO_GAME,
+        &s(&[
+            "fuzz",
+            pick_sc.to_str().unwrap(),
+            "--start-seed",
+            "42",
+            "--seeds",
+            "32",
+            "--rate",
+            "30",
+            "--burst",
+            "0.3",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(base_pass["ok"], true, "{base_pass}");
+    assert_eq!(base_pass["targets"], 1);
+    let pick_sum = &base_pass["action_summary"]["pick"];
+    assert_eq!(pick_sum["kind"], "delta");
+    assert_eq!(pick_sum["domain"]["kind"], "default");
+    assert_eq!(pick_sum["domain"]["min"], -1.0);
+    assert_eq!(pick_sum["domain"]["max"], 1.0);
+    assert!(pick_sum["count"].as_u64().unwrap() > 1000);
+    assert!(pick_sum["min"].as_f64().unwrap() >= -1.0);
+    assert!(pick_sum["max"].as_f64().unwrap() <= 1.0);
+
+    // 2. CLI `--domain pick=int:1..8` catches row > 1, shrinks to 1 exact integer event,
+    //    emits `action_summary` on failure, and writes a runnable repro scenario that fails identically.
+    let cli_repro = dir.0.join("pick_cli_repro.toml");
+    let cli_fail = exec(
+        &SOLO_GAME,
+        &s(&[
+            "fuzz",
+            pick_sc.to_str().unwrap(),
+            "--start-seed",
+            "42",
+            "--seeds",
+            "32",
+            "--rate",
+            "30",
+            "--burst",
+            "0.3",
+            "--domain",
+            "pick=int:1..8",
+            "--out-repro",
+            cli_repro.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(cli_fail["ok"], false, "{cli_fail}");
+    assert_eq!(cli_fail["code"], "E-INVARIANT");
+    assert_eq!(cli_fail["shrunk_events"], 1);
+    assert_eq!(cli_fail["action_summary"]["pick"]["domain"]["kind"], "int");
+    assert_eq!(cli_fail["action_summary"]["pick"]["domain"]["min"], 1);
+    assert_eq!(cli_fail["action_summary"]["pick"]["domain"]["max"], 8);
+    assert!(
+        cli_fail["action_summary"]["pick"]["count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(cli_fail["action_summary"]["pick"]["min"].as_f64().unwrap() >= 1.0);
+    assert!(cli_fail["action_summary"]["pick"]["max"].as_f64().unwrap() <= 8.0);
+    let repro_text = fs::read_to_string(&cli_repro).unwrap();
+    assert!(
+        !repro_text.contains("[sim.fuzz"),
+        "repro scenario should use concrete inputs, not [sim.fuzz]:\n{repro_text}"
+    );
+    let repro_loaded = scrim::load_scenario(&cli_repro).unwrap();
+    assert_eq!(repro_loaded.input.inputs.len(), 1);
+    let shrunk_val = repro_loaded.input.inputs[0].value;
+    assert_eq!(
+        shrunk_val.fract(),
+        0.0,
+        "shrunk row must stay exact integer"
+    );
+    assert!((2.0..=8.0).contains(&shrunk_val), "got {shrunk_val}");
+    let repro_run = exec(&SOLO_GAME, &s(&["test", cli_repro.to_str().unwrap()])).unwrap();
+    assert_eq!(repro_run["ok"], false, "{repro_run}");
+    assert_eq!(repro_run["failed"], 1);
+
+    // 3. Scenario `[sim.fuzz.domain]` catches the same bug without CLI flags, and CLI `--domain`
+    //    overrides scenario `[sim.fuzz.domain]` per action.
+    let sc_int = dir.0.join("pick_domain.toml");
+    fs::write(
+        &sc_int,
+        r#"
+name = "pick_domain"
+[sim]
+game = "game.toml"
+ticks = 2000
+[sim.fuzz.domain]
+pick = { kind = "int", min = 1, max = 8 }
+[[sim.invariant]]
+kind = "in_bounds"
+path = "picker_seen.row"
+max = 1
+"#,
+    )
+    .unwrap();
+    let sc_fail = exec(
+        &SOLO_GAME,
+        &s(&[
+            "fuzz",
+            sc_int.to_str().unwrap(),
+            "--start-seed",
+            "42",
+            "--seeds",
+            "32",
+            "--rate",
+            "30",
+            "--burst",
+            "0.3",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(sc_fail["ok"], false, "{sc_fail}");
+    assert_eq!(sc_fail["failing_seed"], cli_fail["failing_seed"]);
+    assert_eq!(sc_fail["shrunk_events"], 1);
+    assert_eq!(sc_fail["repro_input_toml"], cli_fail["repro_input_toml"]);
+
+    // Scenario restricts `pick` to `1..=1` (passes), CLI overrides to `1..=8` (fails).
+    let sc_pinned = dir.0.join("pick_pinned.toml");
+    fs::write(
+        &sc_pinned,
+        r#"
+name = "pick_pinned"
+[sim]
+game = "game.toml"
+ticks = 200
+[sim.fuzz.domain]
+pick = { kind = "int", min = 1, max = 1 }
+[[sim.invariant]]
+kind = "in_bounds"
+path = "picker_seen.row"
+max = 1
+"#,
+    )
+    .unwrap();
+    let pinned_pass = exec(
+        &SOLO_GAME,
+        &s(&["fuzz", sc_pinned.to_str().unwrap(), "--seeds", "4"]),
+    )
+    .unwrap();
+    assert_eq!(pinned_pass["ok"], true, "{pinned_pass}");
+    assert_eq!(pinned_pass["action_summary"]["pick"]["min"], 1.0);
+    assert_eq!(pinned_pass["action_summary"]["pick"]["max"], 1.0);
+
+    let override_fail = exec(
+        &SOLO_GAME,
+        &s(&[
+            "fuzz",
+            sc_pinned.to_str().unwrap(),
+            "--seeds",
+            "4",
+            "--domain",
+            "pick=int:1..8",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(override_fail["ok"], false, "{override_fail}");
+    assert_eq!(override_fail["action_summary"]["pick"]["domain"]["max"], 8);
+
+    // 4. Multi-action float & sub-round3 domains + integer literals in TOML float domain +
+    //    exact shrinking & repro + zero-hit action coverage reporting.
+    let multi_sc = dir.0.join("multi_float.toml");
+    fs::write(
+        &multi_sc,
+        r#"
+name = "multi_float"
+[sim]
+plugins = ["panel"]
+ticks = 400
+tick_hz = 30
+[sim.fuzz.domain]
+wheel = { kind = "float", min = -120, max = 120 }
+fine = { kind = "float", min = 0.0001, max = 0.0002 }
+[[sim.invariant]]
+kind = "in_bounds"
+path = "picker_seen.fine"
+max = 0.00015
+"#,
+    )
+    .unwrap();
+    let fine_repro = dir.0.join("fine_repro.toml");
+    let fine_fail = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            multi_sc.to_str().unwrap(),
+            "--seeds",
+            "8",
+            "--rate",
+            "30",
+            "--out-repro",
+            fine_repro.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(fine_fail["ok"], false, "{fine_fail}");
+    assert_eq!(fine_fail["shrunk_events"], 1);
+    let fine_sum = &fine_fail["action_summary"]["fine"];
+    assert_eq!(fine_sum["domain"]["kind"], "float");
+    assert!(fine_sum["min"].as_f64().unwrap() >= fine_sum["domain"]["min"].as_f64().unwrap());
+    assert!(fine_sum["max"].as_f64().unwrap() <= fine_sum["domain"]["max"].as_f64().unwrap());
+    assert!(fine_sum["max"].as_f64().unwrap() > 0.00015);
+    let wheel_sum = &fine_fail["action_summary"]["wheel"];
+    assert_eq!(wheel_sum["domain"]["kind"], "float");
+    assert_eq!(wheel_sum["domain"]["min"], -120.0);
+    assert_eq!(wheel_sum["domain"]["max"], 120.0);
+    assert!(
+        wheel_sum["max"].as_f64().unwrap().abs() > 1.0
+            || wheel_sum["min"].as_f64().unwrap().abs() > 1.0,
+        "physical float wheel domain must exceed [-1, 1]: {wheel_sum}"
+    );
+    let fine_repro_text = fs::read_to_string(&fine_repro).unwrap();
+    assert!(
+        !fine_repro_text.contains("[sim.fuzz"),
+        "float repro scenario should omit [sim.fuzz]:\n{fine_repro_text}"
+    );
+    let fine_repro_loaded = scrim::load_scenario(&fine_repro).unwrap();
+    assert_eq!(fine_repro_loaded.input.inputs.len(), 1);
+    let fine_val = fine_repro_loaded.input.inputs[0].value;
+    assert!(
+        f64::from(fine_val) > 0.00015 && fine_val <= 0.0002_f32,
+        "sub-round3 exact float must survive shrink + repro TOML, got {fine_val}"
+    );
+    let fine_repro_test = exec(&PICKER_GAME, &s(&["test", fine_repro.to_str().unwrap()])).unwrap();
+    assert_eq!(fine_repro_test["ok"], false, "{fine_repro_test}");
+
+    // Normal `run` and `test` on a scenario containing `[sim.fuzz.domain]` succeed cleanly.
+    let run_with_fuzz_spec = exec(&PICKER_GAME, &s(&["run", multi_sc.to_str().unwrap()])).unwrap();
+    assert_eq!(run_with_fuzz_spec["ok"], true, "{run_with_fuzz_spec}");
+    let test_with_fuzz_spec =
+        exec(&PICKER_GAME, &s(&["test", multi_sc.to_str().unwrap()])).unwrap();
+    assert_eq!(test_with_fuzz_spec["ok"], true, "{test_with_fuzz_spec}");
+
+    // Partial multi-delta CLI override: scenario sets both `wheel` and `fine`; CLI overrides ONLY
+    // `wheel` -> `fine` retains its scenario domain while `wheel` adopts the CLI domain.
+    let partial_override = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            multi_sc.to_str().unwrap(),
+            "--seeds",
+            "8",
+            "--rate",
+            "30",
+            "--domain",
+            "wheel=float:-5.0..5.0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(partial_override["ok"], false, "{partial_override}");
+    assert_eq!(
+        partial_override["action_summary"]["wheel"]["domain"]["min"],
+        -5.0
+    );
+    assert_eq!(
+        partial_override["action_summary"]["wheel"]["domain"]["max"],
+        5.0
+    );
+    assert_eq!(
+        partial_override["action_summary"]["fine"]["domain"]["kind"],
+        "float"
+    );
+    assert_eq!(
+        partial_override["action_summary"]["fine"]["domain"]["min"]
+            .as_f64()
+            .unwrap(),
+        f64::from(0.0001_f32)
+    );
+    assert_eq!(
+        partial_override["action_summary"]["fine"]["domain"]["max"]
+            .as_f64()
+            .unwrap(),
+        f64::from(0.0002_f32)
+    );
+
+    // Zero-hit action coverage: 1 tick with very low rate hits 0 or 1 action -> remaining
+    // registered actions still appear with `count: 0, min: null, max: null`.
+    let zero_hit_sc = dir.0.join("zero_hit.toml");
+    fs::write(
+        &zero_hit_sc,
+        "[sim]\nplugins = [\"panel\"]\nticks = 1\ntick_hz = 30\n",
+    )
+    .unwrap();
+    let sparse_pass = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            zero_hit_sc.to_str().unwrap(),
+            "--seeds",
+            "1",
+            "--rate",
+            "0.1",
+            "--burst",
+            "0.0",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(sparse_pass["ok"], true, "{sparse_pass}");
+    let sum_map = sparse_pass["action_summary"].as_object().unwrap();
+    assert_eq!(sum_map.len(), 4);
+    assert!(
+        sum_map
+            .values()
+            .any(|v| v["count"] == 0 && v["min"].is_null() && v["max"].is_null()),
+        "zero-hit actions must appear with count=0, min=null, max=null: {sparse_pass}"
+    );
+    assert!(
+        sum_map["hold_btn"].get("domain").is_none(),
+        "level actions omit delta domain metadata"
+    );
+
+    // 5. Negative schema & CLI validation checks.
+    // Unknown action via CLI -> E-USAGE; via scenario -> E-SCENARIO (including 0-target PASSIVE_GAME).
+    let err_cli_unknown = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            zero_hit_sc.to_str().unwrap(),
+            "--domain",
+            "no_such=int:1..4",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(err_cli_unknown.code, "E-USAGE");
+    assert!(err_cli_unknown.message.contains("unknown action"));
+
+    // Level action via CLI -> E-USAGE; command name via CLI -> E-USAGE with command hint.
+    let err_cli_level = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            zero_hit_sc.to_str().unwrap(),
+            "--domain",
+            "hold_btn=int:0..1",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(err_cli_level.code, "E-USAGE");
+    assert!(err_cli_level.message.contains("delta"));
+
+    let err_cli_cmd = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            zero_hit_sc.to_str().unwrap(),
+            "--domain",
+            "picker_cmd=int:1..8",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(err_cli_cmd.code, "E-USAGE");
+    assert!(err_cli_cmd.message.contains("command"));
+
+    // Duplicate CLI `--domain` for same action -> E-USAGE.
+    let err_cli_dup = exec(
+        &PICKER_GAME,
+        &s(&[
+            "fuzz",
+            zero_hit_sc.to_str().unwrap(),
+            "--domain",
+            "pick=int:1..4",
+            "--domain",
+            "pick=int:1..8",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(err_cli_dup.code, "E-USAGE");
+    assert!(err_cli_dup.message.contains("duplicate"));
+
+    // Scenario unknown action, level action, command name, and 0-target unknown action -> E-SCENARIO.
+    let bad_sc_unknown = dir.0.join("bad_sc_unknown.toml");
+    fs::write(
+        &bad_sc_unknown,
+        "[sim]\nplugins = [\"panel\"]\nticks = 10\n[sim.fuzz.domain]\nghost = { kind = \"int\", min = 1, max = 4 }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(
+            &PICKER_GAME,
+            &s(&["fuzz", bad_sc_unknown.to_str().unwrap()])
+        )
+        .unwrap_err()
+        .code,
+        "E-SCENARIO"
+    );
+
+    let bad_sc_level = dir.0.join("bad_sc_level.toml");
+    fs::write(
+        &bad_sc_level,
+        "[sim]\nplugins = [\"panel\"]\nticks = 10\n[sim.fuzz.domain]\nhold_btn = { kind = \"int\", min = 0, max = 1 }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(&PICKER_GAME, &s(&["fuzz", bad_sc_level.to_str().unwrap()]))
+            .unwrap_err()
+            .code,
+        "E-SCENARIO"
+    );
+
+    let bad_sc_cmd = dir.0.join("bad_sc_cmd.toml");
+    fs::write(
+        &bad_sc_cmd,
+        "[sim]\nplugins = [\"panel\"]\nticks = 10\n[sim.fuzz.domain]\npicker_cmd = { kind = \"int\", min = 1, max = 8 }\n",
+    )
+    .unwrap();
+    let err_sc_cmd = exec(&PICKER_GAME, &s(&["fuzz", bad_sc_cmd.to_str().unwrap()])).unwrap_err();
+    assert_eq!(err_sc_cmd.code, "E-SCENARIO");
+    assert!(err_sc_cmd.message.contains("command"));
+
+    let bad_sc_passive = dir.0.join("bad_sc_passive.toml");
+    fs::write(
+        &bad_sc_passive,
+        "[sim]\nplugins = [\"passive\"]\nticks = 10\n[sim.fuzz.domain]\nghost = { kind = \"int\", min = 1, max = 4 }\n",
+    )
+    .unwrap();
+    let err_passive = exec(
+        &PASSIVE_GAME,
+        &s(&["fuzz", bad_sc_passive.to_str().unwrap()]),
+    )
+    .unwrap_err();
+    assert_eq!(err_passive.code, "E-SCENARIO");
+    assert!(
+        err_passive.message.contains("unknown action"),
+        "domain validation must run before empty-target check: {}",
+        err_passive.message
+    );
+
+    let ok_sc_passive = dir.0.join("ok_sc_passive.toml");
+    fs::write(
+        &ok_sc_passive,
+        "[sim]\nplugins = [\"passive\"]\nticks = 10\n",
+    )
+    .unwrap();
+    let err_cli_passive = exec(
+        &PASSIVE_GAME,
+        &s(&[
+            "fuzz",
+            ok_sc_passive.to_str().unwrap(),
+            "--domain",
+            "ghost=int:1..4",
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(err_cli_passive.code, "E-USAGE");
+    assert!(err_cli_passive.message.contains("unknown action"));
+
+    // Exact power-of-two integers above 2^24 (including i64::MIN) in TOML float domains load cleanly.
+    let exact_pow2 = dir.0.join("exact_pow2_float.toml");
+    fs::write(
+        &exact_pow2,
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = -9223372036854775808, max = 2147483648 }\n",
+    )
+    .unwrap();
+    let loaded_pow2 = scrim::load_scenario(&exact_pow2).unwrap();
+    assert_eq!(
+        loaded_pow2.fuzz.unwrap().domain["wheel"],
+        scrim::FuzzDomain::Float {
+            min: f64::from(i64::MIN as f32),
+            max: 2_147_483_648.0,
+        }
+    );
+
+    // Malformed scenario `[sim.fuzz]` bounds rejected in `load_scenario` with E-SCENARIO.
+    for (idx, body) in [
+        "[sim]\n[sim.fuzz.domain]\npick = { kind = \"int\", min = 8, max = 1 }\n",
+        "[sim]\n[sim.fuzz.domain]\npick = { kind = \"int\", min = 0, max = 16777217 }\n",
+        "[sim]\n[sim.fuzz.domain]\npick = { kind = \"int\", min = 1.5, max = 8 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = nan, max = 1.0 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 0.0, max = inf }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 1e40, max = 2e40 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 1.0, max = 1.0000000001 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 9007199254740993, max = 9007199254740992 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 9007199254740992, max = 9007199254740993 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = 9223372036854775807, max = 9223372036854775806 }\n",
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = -9223372036854775807, max = 0 }\n",
+        "[sim]\n[sim.fuzz]\nextra = 1\n",
+        "[sim]\n[sim.fuzz.domain]\n\"\" = { kind = \"int\", min = 1, max = 2 }\n",
+        "[sim]\n[sim.fuzz.domain]\n\" pick\" = { kind = \"int\", min = 1, max = 2 }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = dir.0.join(format!("bad_fuzz_toml_{idx}.toml"));
+        fs::write(&p, body).unwrap();
+        let err = scrim::load_scenario(&p).expect_err(&format!("case {idx} must fail"));
+        assert_eq!(err.code, "E-SCENARIO", "case {idx}: {}", err.message);
+    }
+
+    // `-0` canonicalization in distinct-bound collapse error message.
+    let neg_zero_collapse = dir.0.join("neg_zero_collapse.toml");
+    fs::write(
+        &neg_zero_collapse,
+        "[sim]\n[sim.fuzz.domain]\nwheel = { kind = \"float\", min = -1e-50, max = 0.0 }\n",
+    )
+    .unwrap();
+    let err_nz = scrim::load_scenario(&neg_zero_collapse).unwrap_err();
+    assert_eq!(err_nz.code, "E-SCENARIO");
+    assert!(
+        err_nz.message.ends_with("value 0"),
+        "collapse error should print canonical `value 0`, got: {}",
+        err_nz.message
+    );
+}

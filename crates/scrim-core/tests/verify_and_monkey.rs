@@ -1777,3 +1777,380 @@ fn regression_p1_7_p1_8_p1_9_custom_limits_replay_precheck_and_cross_timeline_lo
     dst.step().unwrap();
     assert_eq!(dst.world.resource::<ReceivedDepth>().total, 70);
 }
+
+#[test]
+fn issue_344_monkey_delta_int_and_delta_exact_sampling_and_repro_exactness() {
+    let params = Params {
+        ticks: 600,
+        tick_hz: 30,
+        rate: 30.0,
+        burst: 0.3,
+    };
+
+    let assert_toml_roundtrip = |events: &[monkey::Event]| {
+        let toml_rows = monkey::to_toml(events).unwrap();
+        let mut tbl = toml::Table::new();
+        tbl.insert("input".into(), toml::Value::Array(toml_rows));
+        let doc = toml::to_string(&tbl).unwrap();
+        #[derive(serde::Deserialize)]
+        struct Wrap {
+            input: Script,
+        }
+        let parsed: Wrap = toml::from_str(&doc).unwrap();
+        let expanded = monkey::expand(events);
+        assert_eq!(parsed.input.inputs.len(), expanded.inputs.len());
+        for (got, exp) in parsed.input.inputs.iter().zip(&expanded.inputs) {
+            assert_eq!(got.tick, exp.tick);
+            assert_eq!(got.action, exp.action);
+            assert_eq!(got.value.to_bits(), exp.value.to_bits());
+        }
+    };
+
+    // 1. Target::DeltaInt samples uniform inclusive integers in [1, 8], hitting every value
+    //    exact in f32 and preserving exact values through `expand` + `to_toml`.
+    let targets_int = [Target::DeltaInt {
+        action: "pick".into(),
+        lo: 1,
+        hi: 8,
+    }];
+    let evs = monkey::generate(&targets_int, 42, &params);
+    assert!(evs.len() > 200, "expected dense samples, got {}", evs.len());
+    let mut seen_rows = BTreeSet::new();
+    for e in &evs {
+        match &e.act {
+            Act::Set {
+                action,
+                value,
+                hold,
+            } => {
+                assert_eq!(action, "pick");
+                assert_eq!(*hold, None);
+                assert_eq!(value.fract(), 0.0, "non-integer value {value}");
+                let row = *value as i32;
+                assert!((1..=8).contains(&row), "out of bounds row {row}");
+                seen_rows.insert(row);
+            }
+            other => panic!("unexpected act {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen_rows,
+        (1..=8).collect::<BTreeSet<_>>(),
+        "uniform inclusive DeltaInt[1, 8] must hit every integer 1..=8"
+    );
+    assert_toml_roundtrip(&evs);
+
+    // 2. Single-value DeltaInt (lo == hi) emits exact value without advancing RNG, and
+    //    extreme exact f32 bounds (-2^24..=2^24) stay lossless and finite.
+    let single_int = [Target::DeltaInt {
+        action: "pin".into(),
+        lo: 0,
+        hi: 0,
+    }];
+    let evs_zero = monkey::generate(&single_int, 7, &params);
+    assert!(!evs_zero.is_empty());
+    for e in &evs_zero {
+        if let Act::Set { value, .. } = e.act {
+            assert_eq!(value.to_bits(), 0.0_f32.to_bits());
+        }
+    }
+    let lim = monkey::EXACT_F32_INT_LIMIT;
+    let extreme_int = [Target::DeltaInt {
+        action: "wide".into(),
+        lo: -lim,
+        hi: lim,
+    }];
+    let evs_wide = monkey::generate(&extreme_int, 99, &params);
+    assert!(!evs_wide.is_empty());
+    for e in &evs_wide {
+        if let Act::Set { value, .. } = e.act {
+            assert!(value.is_finite());
+            assert_eq!(value.fract(), 0.0);
+            let iv = value as i32;
+            assert!((-lim..=lim).contains(&iv));
+            assert_eq!(iv as f32, value);
+        }
+    }
+
+    // Invalid DeltaInt bounds fall back safely to exact integers in [-1, 1].
+    for (lo, hi) in [(5, 1), (-lim - 1, 0), (0, lim + 1), (i32::MIN, i32::MAX)] {
+        let fallback = [Target::DeltaInt {
+            action: "fb".into(),
+            lo,
+            hi,
+        }];
+        let out = monkey::generate(&fallback, 11, &params);
+        assert!(!out.is_empty());
+        for e in &out {
+            if let Act::Set { value, .. } = e.act {
+                assert_eq!(
+                    value.fract(),
+                    0.0,
+                    "fallback must be exact integer: {value}"
+                );
+                assert!(matches!(value as i32, -1..=1));
+            }
+        }
+    }
+
+    // 3. Target::DeltaExact preserves full f32 precision on sub-round3 intervals [0.0001, 0.0002]
+    //    and survives `to_toml` -> `Script` roundtrip bit-identically, plus handles [-f32::MAX, f32::MAX]
+    //    and degenerate lo == hi (-0.0 -> +0.0) without NaN/Inf.
+    let fine_lo = 0.0001_f32;
+    let fine_hi = 0.0002_f32;
+    let fine_targets = [Target::DeltaExact {
+        action: "fine".into(),
+        lo: fine_lo,
+        hi: fine_hi,
+    }];
+    let fine_evs = monkey::generate(&fine_targets, 123, &params);
+    let mut distinct_fine = BTreeSet::new();
+    for e in &fine_evs {
+        if let Act::Set { value, hold, .. } = e.act {
+            assert_eq!(hold, None);
+            assert!(value >= fine_lo && value <= fine_hi, "out of range {value}");
+            distinct_fine.insert(value.to_bits());
+        }
+    }
+    assert!(
+        distinct_fine.len() > 50,
+        "DeltaExact must preserve full f32 precision without round3 collapse (got {} distinct values)",
+        distinct_fine.len()
+    );
+    assert_toml_roundtrip(&fine_evs);
+
+    // Extreme [-f32::MAX, f32::MAX] and single-point -0.0 stay finite, canonical, and TOML-roundtrip bit-identical.
+    let max_targets = [Target::DeltaExact {
+        action: "max".into(),
+        lo: -f32::MAX,
+        hi: f32::MAX,
+    }];
+    let max_evs = monkey::generate(&max_targets, 55, &params);
+    assert!(!max_evs.is_empty());
+    for e in &max_evs {
+        if let Act::Set { value, .. } = e.act {
+            assert!(value.is_finite());
+        }
+    }
+    assert_toml_roundtrip(&max_evs);
+    let neg_zero_exact = [Target::DeltaExact {
+        action: "nz".into(),
+        lo: -0.0,
+        hi: -0.0,
+    }];
+    let nz_evs = monkey::generate(&neg_zero_exact, 55, &params);
+    assert!(!nz_evs.is_empty());
+    for e in &nz_evs {
+        if let Act::Set { value, .. } = e.act {
+            assert_eq!(value.to_bits(), 0.0_f32.to_bits());
+        }
+    }
+
+    // 4. Closed inclusive 1-ULP adjacent `f32` pairs split cleanly without collapsing to `lo`
+    //    and preserve exact bits through `to_toml` -> `Script`!
+    for (label, lo, hi) in [
+        (
+            "1.0..1.0+1ULP",
+            1.0_f32,
+            f32::from_bits(1.0_f32.to_bits() + 1),
+        ),
+        ("0.0..min_subnormal", 0.0_f32, f32::from_bits(1)),
+        ("-min_subnormal..0.0", -f32::from_bits(1), 0.0_f32),
+    ] {
+        let adj = [Target::DeltaExact {
+            action: "adj".into(),
+            lo,
+            hi,
+        }];
+        let evs_adj = monkey::generate(&adj, 77, &params);
+        let mut saw_lo = false;
+        let mut saw_hi = false;
+        for e in &evs_adj {
+            if let Act::Set { value, .. } = e.act {
+                assert!(
+                    value == lo || value == hi,
+                    "{label}: unexpected value {value}"
+                );
+                if value.to_bits() == lo.to_bits() {
+                    saw_lo = true;
+                }
+                if value.to_bits() == hi.to_bits() {
+                    saw_hi = true;
+                }
+            }
+        }
+        assert!(
+            saw_lo && saw_hi,
+            "{label}: closed inclusive DeltaExact must hit BOTH lo and hi (saw_lo={saw_lo}, saw_hi={saw_hi})"
+        );
+        assert_toml_roundtrip(&evs_adj);
+    }
+
+    // 5. `lo == hi` must consume ZERO RNG draws for both `DeltaInt` and `DeltaExact`.
+    //    Comparing against a zero-draw `Target::Command` baseline catches any unconditional
+    //    RNG draw (which comparing two `lo == hi` deltas against each other could not).
+    let int_pinned = monkey::generate(
+        &[
+            Target::DeltaInt {
+                action: "pin".into(),
+                lo: 5,
+                hi: 5,
+            },
+            Target::DeltaInt {
+                action: "other".into(),
+                lo: 1,
+                hi: 100,
+            },
+        ],
+        2027,
+        &params,
+    );
+    let int_baseline = monkey::generate(
+        &[
+            Target::Command {
+                name: "pin".into(),
+                data: serde_json::json!({}),
+            },
+            Target::DeltaInt {
+                action: "other".into(),
+                lo: 1,
+                hi: 100,
+            },
+        ],
+        2027,
+        &params,
+    );
+    assert_eq!(int_pinned.len(), int_baseline.len());
+    let mut saw_pin = false;
+    let mut saw_other = false;
+    for (ep, eb) in int_pinned.iter().zip(&int_baseline) {
+        assert_eq!(ep.tick, eb.tick);
+        match (&ep.act, &eb.act) {
+            (
+                Act::Set {
+                    action: ap,
+                    value: vp,
+                    ..
+                },
+                Act::Command { name: nb, .. },
+            ) => {
+                assert_eq!(ap, "pin");
+                assert_eq!(nb, "pin");
+                assert_eq!(*vp, 5.0);
+                saw_pin = true;
+            }
+            (
+                Act::Set {
+                    action: ap,
+                    value: vp,
+                    ..
+                },
+                Act::Set {
+                    action: ab,
+                    value: vb,
+                    ..
+                },
+            ) => {
+                assert_eq!(ap, "other");
+                assert_eq!(ab, "other");
+                assert_eq!(vp.to_bits(), vb.to_bits());
+                saw_other = true;
+            }
+            other => panic!("unexpected act pair {other:?}"),
+        }
+    }
+    assert!(saw_pin && saw_other);
+
+    let ex_pinned = monkey::generate(
+        &[
+            Target::DeltaExact {
+                action: "pin".into(),
+                lo: 1.5,
+                hi: 1.5,
+            },
+            Target::DeltaExact {
+                action: "other".into(),
+                lo: -10.0,
+                hi: 10.0,
+            },
+        ],
+        2028,
+        &params,
+    );
+    let ex_baseline = monkey::generate(
+        &[
+            Target::Command {
+                name: "pin".into(),
+                data: serde_json::json!({}),
+            },
+            Target::DeltaExact {
+                action: "other".into(),
+                lo: -10.0,
+                hi: 10.0,
+            },
+        ],
+        2028,
+        &params,
+    );
+    assert_eq!(ex_pinned.len(), ex_baseline.len());
+    let mut saw_ex_pin = false;
+    let mut saw_ex_other = false;
+    for (ep, eb) in ex_pinned.iter().zip(&ex_baseline) {
+        assert_eq!(ep.tick, eb.tick);
+        match (&ep.act, &eb.act) {
+            (
+                Act::Set {
+                    action: ap,
+                    value: vp,
+                    ..
+                },
+                Act::Command { name: nb, .. },
+            ) => {
+                assert_eq!(ap, "pin");
+                assert_eq!(nb, "pin");
+                assert_eq!(*vp, 1.5);
+                saw_ex_pin = true;
+            }
+            (
+                Act::Set {
+                    action: ap,
+                    value: vp,
+                    ..
+                },
+                Act::Set {
+                    action: ab,
+                    value: vb,
+                    ..
+                },
+            ) => {
+                assert_eq!(ap, "other");
+                assert_eq!(ab, "other");
+                assert_eq!(vp.to_bits(), vb.to_bits());
+                saw_ex_other = true;
+            }
+            other => panic!("unexpected act pair {other:?}"),
+        }
+    }
+    assert!(saw_ex_pin && saw_ex_other);
+
+    // 6. Invalid `DeltaExact` bounds fall back safely to `[-1.0, 1.0]` without panicking.
+    for (lo, hi) in [
+        (1.0_f32, -1.0_f32),
+        (f32::NAN, 1.0),
+        (0.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 0.0),
+    ] {
+        let fb = [Target::DeltaExact {
+            action: "fb_exact".into(),
+            lo,
+            hi,
+        }];
+        let out = monkey::generate(&fb, 13, &params);
+        assert!(!out.is_empty());
+        for e in &out {
+            if let Act::Set { value, .. } = e.act {
+                assert!(value.is_finite() && (-1.0..=1.0).contains(&value));
+            }
+        }
+    }
+}
