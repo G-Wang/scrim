@@ -8,6 +8,7 @@
 
 use scrim_core::{Bindings, Error, InputRecord, Sim};
 use scrim_math::dmath;
+use std::ops::ControlFlow;
 
 /// Maximum swapchain width or height passed to `scrim-render` (`Renderer::render_to_view`).
 pub const MAX_SURFACE_DIMENSION: u32 = 4096;
@@ -415,8 +416,10 @@ impl FixedStepClock {
 
     /// Unconsumed sub-tick remainder as a normalized fraction clamped to `[0.0, 1.0]`.
     ///
-    /// Returns `0.0` at startup, right after [`Self::reset_accumulator`], or after
-    /// anti-spiral shedding discards excess remainder. Never affects simulation stepping.
+    /// Returns `0.0` at startup, right after [`Self::reset_accumulator`], after
+    /// anti-spiral shedding discards excess remainder, or after an intentional early stop via
+    /// [`LiveSession::step_frame_until`] / [`LiveSession::step_with_timed_events_until`].
+    /// Never affects simulation stepping.
     #[inline]
     pub fn alpha(&self) -> f64 {
         let clamped = dmath::clamp_f64(self.accumulator_s / self.fixed_dt_s, 0.0, 1.0);
@@ -425,8 +428,11 @@ impl FixedStepClock {
 
     /// Returns `true` when the most recent [`Self::advance`] clamped a finite stall delta
     /// (`raw_dt_s.is_finite() && raw_dt_s > max_frame_dt_s`), shed anti-spiral excess
-    /// remainder at `max_substeps`, or followed a [`Self::reset_accumulator`] call (also
-    /// `true` immediately after `reset_accumulator` before the next `advance`).
+    /// remainder at `max_substeps`, followed a [`Self::reset_accumulator`] call (also
+    /// `true` immediately after `reset_accumulator` before the next `advance`), or when an
+    /// intentional early stop via [`LiveSession::step_frame_until`] /
+    /// [`LiveSession::step_with_timed_events_until`] discarded unexecuted ticks or a
+    /// buffered sub-tick remainder (`> fixed_dt_s * 1e-9`).
     ///
     /// Non-finite (`NaN`, `±inf`) or non-positive (`<= 0.0`) deltas are ignored by
     /// `advance` (returning `0` ticks) and clear `last_time_dropped` unless a
@@ -443,6 +449,20 @@ impl FixedStepClock {
         self.accumulator_s = 0.0;
         self.last_time_dropped = true;
         self.reset_since_advance = true;
+    }
+
+    /// Discards any unexecuted fixed ticks and buffered sub-tick remainder after an
+    /// intentional early stop (`ControlFlow::Break(())`), without arming
+    /// `reset_since_advance` for the following frame.
+    #[inline]
+    fn drop_frame_remainder(&mut self, unexecuted_ticks: u32) {
+        let eps = self.fixed_dt_s * STEP_EPS_RATIO;
+        let dropped_remainder = unexecuted_ticks > 0 || self.accumulator_s > eps;
+        self.accumulator_s = 0.0;
+        if dropped_remainder {
+            self.last_time_dropped = true;
+        }
+        self.reset_since_advance = false;
     }
 
     /// Feeds one display frame delta (`raw_dt_s`) and returns the number of fixed
@@ -496,9 +516,22 @@ impl FixedStepClock {
 /// - **Paused (`scrim_core::Time::paused == true`):** `paused() == true` and
 ///   `alpha() == 1.0` so a paused frame holds the latest committed pose cleanly instead
 ///   of oscillating as the host accumulator ticks over no-op paused steps.
-/// - **Stall clamp, anti-spiral drop, or minimize/occlusion resume:** `time_dropped() == true`
-///   on the affected redraw (`alpha() == 0.0` after shed or reset) so callers can snap
-///   their presentation cache cleanly across time discontinuities.
+/// - **Stall clamp, anti-spiral drop, minimize/occlusion resume, or early stop with
+///   discarded remainder:** `time_dropped() == true` on the affected redraw
+///   (`alpha() == 1.0` while paused, and `0.0` when unpaused immediately after shed,
+///   reset, or early stop via [`LiveSession::step_frame_until`] /
+///   [`LiveSession::step_with_timed_events_until`]; stall clamps without shedding and
+///   resumes followed by a positive sub-tick `dt` retain their sub-tick `alpha()` in
+///   `[0.0, 1.0)`; [`FixedStepClock::alpha`] is always `0.0` immediately after shed,
+///   reset, or early stop) so callers can snap their presentation cache cleanly across
+///   time discontinuities. Note that an unpaused exact early stop (without a stall clamp,
+///   anti-spiral shed, or `reset_accumulator` on that frame, and with zero unexecuted
+///   ticks and no sub-tick remainder `> fixed_dt_s * 1e-9`) leaves
+///   `time_dropped() == false` and `alpha() == 0.0`, which makes the `PoseCache` example
+///   below display `prev_x` (tick `N - 1`) unless the caller sets
+///   `scrim_core::Time::paused = true` (`paused() == true`, `alpha() == 1.0`) or passes
+///   `cut_or_impact = true` to `PoseCache::on_tick` on the stop tick so all frame
+///   schedules present the exact same stopped pose `N`.
 /// - **Read-only contract:** Must not mutate reflected `Sim::world` state; interpolation,
 ///   previous/current pose storage, and impact/cut snapping remain caller-owned.
 ///
@@ -588,8 +621,8 @@ impl<'a> ExtractContext<'a> {
         self.paused
     }
 
-    /// Whether stall clamping, anti-spiral shedding, or a minimize/occlusion resume
-    /// discarded wall time on this redraw.
+    /// Whether stall clamping, anti-spiral shedding, a minimize/occlusion resume, or an
+    /// early stop with discarded remainder dropped wall time on this redraw.
     #[inline]
     pub fn time_dropped(&self) -> bool {
         self.time_dropped
@@ -702,14 +735,68 @@ impl LiveSession {
         raw_dt_s: f64,
         mut on_tick: impl FnMut(&Sim),
     ) -> Result<u32, Error> {
+        self.step_frame_until(raw_dt_s, |sim| {
+            on_tick(sim);
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Advances the fixed-timestep accumulator by `raw_dt_s`, executes due
+    /// simulation ticks, and invokes `on_tick` once immediately after each
+    /// successfully committed fixed tick — stopping the frame immediately when
+    /// `on_tick` returns [`ControlFlow::Break`].
+    ///
+    /// Returns the actual number of committed ticks (`0..=max_substeps`).
+    ///
+    /// # Remainder-Drop & Extraction Contract
+    /// - When `on_tick` returns [`ControlFlow::Break`], remaining unexecuted
+    ///   due ticks from this frame are skipped and [`FixedStepClock::accumulator_s`]
+    ///   is cleared to `0.0` ([`FixedStepClock::alpha`] is `0.0`;
+    ///   [`ExtractContext::alpha`] is `0.0` when unpaused and `1.0` while paused).
+    /// - [`FixedStepClock::last_time_dropped`] (and therefore
+    ///   [`ExtractContext::time_dropped`] for this frame) is raised to `true`
+    ///   whenever unexecuted ticks or a buffered sub-tick remainder
+    ///   (`> fixed_dt_s * 1e-9`) were discarded — preserving any drop already
+    ///   recorded by stall clamping, anti-spiral shedding, or
+    ///   [`FixedStepClock::reset_accumulator`], without arming a sticky reset on
+    ///   the following frame after resume.
+    /// - When freezing presentation on an early-stop tick `N` with a previous/current
+    ///   pose interpolator (see [`ExtractContext`]), an unpaused exact stop
+    ///   (`time_dropped() == false`, `alpha() == 0.0`) still interpolates at `prev_pose`
+    ///   (tick `N - 1`) whereas a discarded-remainder stop (`time_dropped() == true`)
+    ///   snaps to `curr_pose` (tick `N`). To present identical pose `N` across all frame
+    ///   schedules, either set `scrim_core::Time::paused = true` (`paused() == true`,
+    ///   `alpha() == 1.0`) or snap the presentation cache explicitly on the stop tick.
+    /// - When `on_tick` always returns [`ControlFlow::Continue`], behavior is
+    ///   bit-identical to [`Self::step_frame_observing`].
+    /// - Non-finite/non-positive deltas emit zero callbacks and leave the accumulator
+    ///   untouched; positive sub-tick deltas that do not cross a tick boundary
+    ///   (zero-step frames) emit zero callbacks and accumulate normally without
+    ///   discarding remainder. Excess time shed by `max_frame_dt_s` / `max_substeps`
+    ///   emits zero callbacks.
+    /// - If [`Bindings::advance`] or [`Sim::step`] returns `Err`, the failed
+    ///   tick is never reported to `on_tick`.
+    /// - Read-only contract: `on_tick` receives `&Sim` and must not mutate
+    ///   reflected `Sim::world` state (draining hash-invisible `World` host
+    ///   observers via `observer_mut` is safe).
+    pub fn step_frame_until(
+        &mut self,
+        raw_dt_s: f64,
+        mut on_tick: impl FnMut(&Sim) -> ControlFlow<()>,
+    ) -> Result<u32, Error> {
         let ticks = self.clock.advance(raw_dt_s);
         let fixed_dt_s = self.clock.fixed_dt_s();
-        for _ in 0..ticks {
+        let mut committed = 0u32;
+        while committed < ticks {
             self.bindings.advance(&mut self.sim, fixed_dt_s)?;
             self.sim.step()?;
-            on_tick(&self.sim);
+            committed += 1;
+            if on_tick(&self.sim).is_break() {
+                self.clock.drop_frame_remainder(ticks - committed);
+                return Ok(committed);
+            }
         }
-        Ok(ticks)
+        Ok(committed)
     }
 
     /// Advances by `raw_dt_s` while dispatching timed [`PlatformEvent`]s onto
@@ -744,6 +831,33 @@ impl LiveSession {
         pending: &mut Vec<(f64, PlatformEvent)>,
         mut on_tick: impl FnMut(&Sim),
     ) -> Result<u32, Error> {
+        self.step_with_timed_events_until(raw_dt_s, pending, |sim| {
+            on_tick(sim);
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Advances by `raw_dt_s` while dispatching timed [`PlatformEvent`]s onto
+    /// their exact fixed-tick intervals and invoking `on_tick` once immediately
+    /// after each successfully committed fixed tick — stopping the frame
+    /// immediately when `on_tick` returns [`ControlFlow::Break`].
+    ///
+    /// Returns the actual number of committed ticks (`0..=max_substeps`).
+    ///
+    /// - Timed events with timestamps after the last executed tick's interval
+    ///   remain untouched in `pending` so resuming after the stop dispatches
+    ///   them on their exact scheduled ticks.
+    /// - Remainder-drop, [`FixedStepClock::last_time_dropped`] /
+    ///   [`ExtractContext::time_dropped`] reporting, zero-step, error, and
+    ///   read-only contracts match [`Self::step_frame_until`].
+    /// - When `on_tick` always returns [`ControlFlow::Continue`], behavior is
+    ///   bit-identical to [`Self::step_with_timed_events_observing`].
+    pub fn step_with_timed_events_until(
+        &mut self,
+        raw_dt_s: f64,
+        pending: &mut Vec<(f64, PlatformEvent)>,
+        mut on_tick: impl FnMut(&Sim) -> ControlFlow<()>,
+    ) -> Result<u32, Error> {
         for (t, _) in pending.iter() {
             if !t.is_finite() || *t < 0.0 {
                 return Err(Error::path(format!(
@@ -754,8 +868,10 @@ impl LiveSession {
         let ticks = self.clock.advance(raw_dt_s);
         let fixed_dt_s = self.clock.fixed_dt_s();
         let eps = fixed_dt_s * STEP_EPS_RATIO;
+        let canon_t = |t: f64| if t == 0.0 { 0.0 } else { t };
+        let mut committed = 0u32;
 
-        for _ in 0..ticks {
+        while committed < ticks {
             let next_tick_end_s = (self.sim.tick().saturating_add(1) as f64) * fixed_dt_s - eps;
             let mut due = Vec::new();
             let mut later = Vec::with_capacity(pending.len());
@@ -767,15 +883,19 @@ impl LiveSession {
                 }
             }
             *pending = later;
-            due.sort_by(|a, b| a.0.total_cmp(&b.0));
+            due.sort_by(|a, b| canon_t(a.0).total_cmp(&canon_t(b.0)));
             for (_, event) in due {
                 self.handle_event(event)?;
             }
             self.bindings.advance(&mut self.sim, fixed_dt_s)?;
             self.sim.step()?;
-            on_tick(&self.sim);
+            committed += 1;
+            if on_tick(&self.sim).is_break() {
+                self.clock.drop_frame_remainder(ticks - committed);
+                return Ok(committed);
+            }
         }
-        Ok(ticks)
+        Ok(committed)
     }
 
     /// Returns `true` when the surface has non-zero dimensions and is not occluded.
