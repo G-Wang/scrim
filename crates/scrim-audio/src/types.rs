@@ -567,6 +567,13 @@ impl AudioListener {
 
 reflect! {
     /// Spatial audio emitter component (paired with `Transform`).
+    ///
+    /// Initial starts and `clip_id` switches use normal `AudioState::play` governance (including
+    /// drop telemetry when capped/culled). Once bound, a looping emitter whose voice is
+    /// priority-stolen or externally stopped automatically resumes without repeated drop spam as
+    /// soon as a free slot or strictly lower-priority victim is available within cull/cooldown/
+    /// start budgets; non-looping emitters and non-loopable PCM clips stay silent after ending
+    /// until `playing` cycles or `clip_id` changes.
     pub struct AudioEmitter {
         pub clip_id: u32 = 0,
         pub bus: AudioBus = AudioBus::Sfx,

@@ -149,6 +149,11 @@ pub fn step_stream(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         return Ok(());
     }
 
+    // Verify full-tick generation headroom before mutating `store.streamer.config`.
+    ctx.opaque::<StreamStore>()?
+        .streamer()
+        .validate_update_headroom(&cfg)?;
+
     // Apply config & step in-place (ChunkStreamer::update validates all inputs before mutating).
     let stats = {
         let mut store = ctx.opaque_mut::<StreamStore>()?;

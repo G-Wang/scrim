@@ -909,6 +909,20 @@ struct DeclickTail {
     total: u16,
 }
 
+/// Non-`AudioBank` rollback snapshot for `step_audio`'s slow-path dry-run near `u64::MAX`.
+pub(crate) struct AudioSyncRollback {
+    config: AudioConfig,
+    listener: Listener,
+    stats: AudioStats,
+    next_generation: u64,
+    starts_this_block: u32,
+    voices: [VoiceSlot; MAX_VOICES],
+    tails: [DeclickTail; MAX_DECLICK_TAILS],
+    cooldowns: BTreeMap<u32, u64>,
+    emitter_voices: BTreeMap<(u32, u32), EmitterBinding>,
+    pending_events: Vec<AudioEvent>,
+}
+
 /// Complete deterministic audio simulation state persisted inside opaque `"audio::state"`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioState {
@@ -1010,14 +1024,139 @@ impl AudioState {
         });
     }
 
+    pub(crate) fn has_generation_headroom(&self, count: u64) -> bool {
+        self.next_generation.checked_add(count).is_some()
+    }
+
+    /// Snapshots all non-`AudioBank` mutable fields touched by `step_audio`'s emitter-sync pass
+    /// so near-`u64::MAX` dry-run atomicity checks never clone PCM clip buffers.
+    pub(crate) fn save_sync_rollback(&self) -> AudioSyncRollback {
+        AudioSyncRollback {
+            config: self.config.clone(),
+            listener: self.listener,
+            stats: self.stats,
+            next_generation: self.next_generation,
+            starts_this_block: self.starts_this_block,
+            voices: self.voices,
+            tails: self.tails,
+            cooldowns: self.cooldowns.clone(),
+            emitter_voices: self.emitter_voices.clone(),
+            pending_events: self.pending_events.clone(),
+        }
+    }
+
+    /// Restores the non-`AudioBank` snapshot captured by [`Self::save_sync_rollback`] while
+    /// preserving `pending_events`'s preallocated capacity for zero-alloc `mix_block`.
+    pub(crate) fn restore_sync_rollback(&mut self, saved: AudioSyncRollback) {
+        self.config = saved.config;
+        self.listener = saved.listener;
+        self.stats = saved.stats;
+        self.next_generation = saved.next_generation;
+        self.starts_this_block = saved.starts_this_block;
+        self.voices = saved.voices;
+        self.tails = saved.tails;
+        self.cooldowns = saved.cooldowns;
+        self.emitter_voices = saved.emitter_voices;
+        self.pending_events.clear();
+        self.pending_events.extend(saved.pending_events);
+    }
+
+    /// Returns `true` iff `cue` can currently be started to resume a stolen/stopped looping
+    /// emitter without recording a drop or stealing an equal-or-higher-priority voice.
+    ///
+    /// Intentionally does *not* check `next_generation` exhaustion so `step_audio` still invokes
+    /// [`Self::play`] and fails loudly with `E-AUDIO` at `u64::MAX` rather than silently skipping.
+    pub(crate) fn can_resume_cue_with(
+        &self,
+        cue: &Cue,
+        cfg: &AudioConfig,
+        listener: &Listener,
+    ) -> bool {
+        let Ok(cue) = cue.finite() else {
+            return false;
+        };
+        let Some(clip) = self.bank.get(ClipId(cue.clip_id)) else {
+            return false;
+        };
+        let bus = cue.bus.unwrap_or(clip.meta.bus);
+
+        // 1. Spatial range cull
+        if cue.spatial && clip.meta.cull_range_m > 0.0 {
+            let delta = cue.position - listener.position;
+            let dist_sq = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+            let cull = dmath::min(clip.meta.cull_range_m, cue.max_dist_m);
+            if dist_sq >= cull * cull {
+                return false;
+            }
+        }
+
+        // 2. Per-clip cooldown
+        let cd_samples = clip.meta.cooldown_samples();
+        if cd_samples > 0
+            && let Some(&last_sample) = self.cooldowns.get(&cue.clip_id)
+            && self.stats.sample_clock.saturating_sub(last_sample) < cd_samples
+        {
+            return false;
+        }
+
+        // 3. Per-block start budget
+        if self.starts_this_block >= cfg.max_starts_per_block {
+            return false;
+        }
+
+        // 4. Clip / bus / global caps: require a free slot or a strictly lower-priority victim
+        //    (`v.priority < cue.priority`) so equal-priority loops never thrash each other.
+        let clip_active = self
+            .voices
+            .iter()
+            .filter(|v| v.active && v.clip_id == cue.clip_id)
+            .count() as u32;
+        let bus_cap = cfg.bus_caps()[bus.index()];
+        let bus_active = self
+            .voices
+            .iter()
+            .filter(|v| v.active && v.bus == bus)
+            .count() as u32;
+        let global_active = self.voices.iter().filter(|v| v.active).count() as u32;
+
+        if bus_active > bus_cap
+            || global_active > cfg.max_voices
+            || clip_active > clip.meta.max_instances
+        {
+            return false;
+        }
+
+        let clip_full = clip_active == clip.meta.max_instances;
+        let bus_full = bus_active == bus_cap;
+        let global_full = global_active == cfg.max_voices;
+
+        if clip_full || bus_full || global_full {
+            let bus_filter = if bus_full { Some(bus) } else { None };
+            let clip_filter = if clip_full { Some(cue.clip_id) } else { None };
+            self.voices.iter().any(|v| {
+                v.active
+                    && v.priority < cue.priority
+                    && bus_filter.is_none_or(|b| v.bus == b)
+                    && clip_filter.is_none_or(|cid| v.clip_id == cid)
+            })
+        } else {
+            self.voices.iter().any(|v| !v.active)
+        }
+    }
+
     /// Triggers a cue under full deterministic governance (finiteness, clip lookup,
     /// distance cull, cooldown, per-block start budget, per-clip cap, bus/global cap,
     /// priority-ranked voice stealing with 5 ms declick tail).
     ///
     /// Returns `Ok(Some(VoiceHandle))` when played, or `Ok(None)` when governed/dropped
     /// (with the explicit reason counted in `stats.drops_by_reason` and emitted as an
-    /// `AudioEventKind::Dropped` event).
+    /// `AudioEventKind::Dropped` event). Returns `Err(E-AUDIO)` without mutating state if
+    /// the 64-bit voice generation counter is exhausted.
     pub fn play(&mut self, cue: &Cue) -> Result<Option<VoiceHandle>, Error> {
+        let Some(next_gen) = self.next_generation.checked_add(1) else {
+            return Err(audio_err("AudioState generation counter exhausted"));
+        };
+
         let cue = match cue.finite() {
             Ok(c) => c,
             Err(e) => {
@@ -1161,7 +1300,7 @@ impl AudioState {
         };
 
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.saturating_add(1);
+        self.next_generation = next_gen;
         let rng = Rng::keyed(self.seed, &[u64::from(cue.clip_id), generation]);
         let fade_in_total = (f64::from(cue.fade_in_s) * f64::from(SAMPLE_RATE_HZ)).round() as u32;
         let fade_out_total = (f64::from(cue.fade_out_s) * f64::from(SAMPLE_RATE_HZ)).round() as u32;
@@ -3397,6 +3536,83 @@ mod tests {
         unsorted_bank[1208..1212].copy_from_slice(&5u32.to_le_bytes());
         assert_eq!(
             AudioState::from_bytes(&unsorted_bank).unwrap_err().code,
+            "E-SNAPSHOT"
+        );
+    }
+
+    #[test]
+    fn play_generation_exhaustion_fails_atomically_before_stealing_and_preserves_round_trip() {
+        let mut st = AudioState::new(77);
+        st.set_config(AudioConfig {
+            max_voices: 1,
+            sfx_max_voices: 1,
+            ..AudioConfig::default()
+        })
+        .unwrap();
+        st.bank
+            .register_procedural(
+                ClipId(1),
+                "ambience",
+                Waveform::Sine,
+                220.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        st.bank
+            .register_procedural(
+                ClipId(2),
+                "impact",
+                Waveform::Square,
+                440.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+
+        // 1. At u64::MAX - 1, one final play succeeds with generation == u64::MAX - 1,
+        //    advances next_generation to u64::MAX, and round-trips through SAUD cleanly.
+        st.next_generation = u64::MAX - 1;
+        let mut low = Cue::new(1);
+        low.priority = 50;
+        low.looping = Some(true);
+        let vh = st.play(&low).unwrap().expect("final generation plays");
+        assert_eq!(vh.generation, u64::MAX - 1);
+        assert_eq!(st.next_generation, u64::MAX);
+        assert!(st.is_voice_active(vh));
+        let mut scratch = MixScratch::new();
+        st.mix_block(&mut scratch, &mut NullSink);
+        assert_eq!(AudioState::from_bytes(&st.to_bytes()).unwrap(), st);
+
+        // 2. At u64::MAX, a higher-priority cue that WOULD steal slot 0 fails with E-AUDIO
+        //    BEFORE stealing the victim or mutating any stats, tails, or events.
+        let before = st.clone();
+        let mut high = Cue::new(2);
+        high.priority = 250;
+        let err = st.play(&high).unwrap_err();
+        assert_eq!(err.code, "E-AUDIO");
+        assert!(err.message.contains("generation counter exhausted"));
+        assert_eq!(st, before);
+        assert!(st.is_voice_active(vh));
+        assert_eq!(st.stats.stolen, 0);
+        assert_eq!(st.stats.dropped, 0);
+
+        // 3. Invalid/non-finite cue also fails atomically without recording a drop.
+        let mut nan_cue = Cue::new(2);
+        nan_cue.gain = f32::NAN;
+        assert_eq!(st.play(&nan_cue).unwrap_err().code, "E-AUDIO");
+        assert_eq!(st, before);
+
+        // 4. Forged snapshot with active voice generation == next_generation == u64::MAX fails.
+        let mut forged = st.clone();
+        forged.voices[vh.slot as usize].generation = u64::MAX;
+        assert_eq!(
+            AudioState::from_bytes(&forged.to_bytes()).unwrap_err().code,
             "E-SNAPSHOT"
         );
     }
