@@ -1,11 +1,11 @@
 //! Comprehensive unit, integration, and adversarial test suite for `scrim-audio`.
 
 use scrim_audio::{
-    AdsrEnv, AudioBank, AudioBus, AudioCursor, AudioEmitter, AudioEvent, AudioEventKind,
-    AudioListener, AudioQaBudgets, AudioQaRecorder, AudioSink, AudioState, AudioStore,
-    AudioTelemetry, BLOCK_SAMPLES, ClipId, ClipMeta, Cue, DropReason, MAX_BANK_CLIPS, MixScratch,
-    NullSink, PLUGIN, SAMPLE_RATE_HZ, SAUD_MAGIC, VecSink, WavBufSink, Waveform, analyze_pcm,
-    bench_mixer, decode_wav_pcm16_le, encode_wav_pcm16_le, spectrogram_json,
+    AdsrEnv, AudioBank, AudioBus, AudioConfig, AudioCursor, AudioEmitter, AudioEvent,
+    AudioEventKind, AudioListener, AudioQaBudgets, AudioQaRecorder, AudioSink, AudioState,
+    AudioStore, AudioTelemetry, BLOCK_SAMPLES, ClipId, ClipMeta, Cue, DropReason, MAX_BANK_CLIPS,
+    MixScratch, NullSink, PLUGIN, SAMPLE_RATE_HZ, SAUD_MAGIC, VecSink, VoiceHandle, WavBufSink,
+    Waveform, analyze_pcm, bench_mixer, decode_wav_pcm16_le, encode_wav_pcm16_le, spectrogram_json,
 };
 use scrim_core::glam::{Quat, Vec3};
 use scrim_core::{App, Config, Sim, Transform};
@@ -1869,4 +1869,1592 @@ fn ecs_emitter_lifecycle_cursor_wrap_and_all_assertion_faults() {
         (app_s.assertion("audio::audible").unwrap().f)(&sim_s, &json!({})).unwrap()["pass"],
         json!(false)
     );
+}
+
+fn patch_saud_next_gen_and_seed(store: &mut AudioStore, next_gen: u64, seed: Option<u64>) {
+    let mut bytes = store.to_bytes();
+    if let Some(s) = seed {
+        bytes[8..16].copy_from_slice(&s.to_le_bytes());
+    }
+    bytes[24..32].copy_from_slice(&next_gen.to_le_bytes());
+    *store = AudioStore::from_bytes(&bytes).unwrap();
+}
+
+/// Proves that a failed `sim.step()` did NOT advance `audio::step`'s `ctx.rng()` stream,
+/// even when `AudioStore.state.seed` was already non-zero: compare a fresh `AudioStore`
+/// (`seed = 0, played = 0, blocks_mixed = 0`) stepped on `sim_after_fail` vs `sim_untouched`
+/// and verify both derive the exact same `derived_seed` from `ctx.rng()`.
+fn assert_audio_rng_unchanged_after_fail(sim_after_fail: &Sim, sim_untouched: &Sim) {
+    let snap_fail = sim_after_fail.snapshot();
+    let snap_clean = sim_untouched.snapshot();
+    let (_, mut probe_fail) = build_audio_sim(1);
+    let (_, mut probe_clean) = build_audio_sim(1);
+    probe_fail.restore(&snap_fail).unwrap();
+    probe_clean.restore(&snap_clean).unwrap();
+    // Reset both probes to an empty AudioStore (seed == 0, played == 0, blocks_mixed == 0)
+    // and remove all AudioEmitters so the next step only derives `seed = ctx.rng().next_u64() | 1`.
+    for p in [&mut probe_fail, &mut probe_clean] {
+        *p.world.opaque_mut::<AudioStore>() = AudioStore::new(0);
+        let ents: Vec<_> = p
+            .world
+            .column::<AudioEmitter>()
+            .iter()
+            .map(|(e, _)| e)
+            .collect();
+        for e in ents {
+            p.world.despawn(e);
+        }
+        p.step().unwrap();
+    }
+    let seed_fail = probe_fail.world.opaque::<AudioStore>().state().seed;
+    let seed_clean = probe_clean.world.opaque::<AudioStore>().state().seed;
+    assert_ne!(seed_fail, 0);
+    assert_eq!(
+        seed_fail, seed_clean,
+        "failed audio::step must not advance ctx.rng()"
+    );
+}
+
+fn drain_audio_events(sim: &Sim, cursor: &mut u64) -> Vec<AudioEvent> {
+    sim.world.events::<AudioEvent>().read_from(cursor)
+}
+
+fn drain_cursor_rms(cursor: &mut AudioCursor, sim: &Sim) -> (usize, f32) {
+    let mut sink = VecSink::default();
+    cursor.drain_sim(sim, &mut sink).unwrap();
+    let n = sink.samples.len();
+    if n == 0 {
+        return (0, 0.0);
+    }
+    let sum_sq: f64 = sink
+        .samples
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    (sink.frames(), (sum_sq / (n as f64)).sqrt() as f32)
+}
+
+#[test]
+fn stolen_looping_emitter_resumes_without_thrash_or_drop_spam_and_matches_snapshot() {
+    // 1. Looping Procedural emitter (priority 50) stolen by a short priority-200 one-shot
+    //    under max_voices = 1: zero spurious drops while blocked, exact AudioEvent sequence,
+    //    non-vacuous post-resume AudioCursor PCM energy, and bit-exact snapshot/restore parity.
+    let (_app, mut sim) = build_audio_sim(901);
+    sim.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "amb_loop",
+                Waveform::Sine,
+                220.0,
+                0.05,
+                AdsrEnv {
+                    attack_s: 0.002,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "burst_oneshot",
+                Waveform::Square,
+                880.0,
+                0.04,
+                AdsrEnv {
+                    attack_s: 0.001,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+    }
+
+    let listener = sim.world.spawn();
+    sim.world.insert(listener, Transform::default());
+    sim.world.insert(listener, AudioListener::default());
+
+    let amb = sim.world.spawn();
+    sim.world.insert(amb, Transform::default());
+    sim.world.insert(
+        amb,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            gain: 0.5,
+            ..AudioEmitter::default()
+        },
+    );
+
+    let mut cur = AudioCursor::new();
+    let mut ev_cur = 0u64;
+    sim.step().unwrap();
+    assert!(
+        drain_audio_events(&sim, &mut ev_cur)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+    );
+    sim.steps(4).unwrap();
+    let _ = drain_audio_events(&sim, &mut ev_cur);
+    cur.sync_to_ring(sim.world.opaque::<AudioStore>().tap_ring());
+    assert_eq!(sim.world.opaque::<AudioStore>().state().stats.played, 1);
+
+    // Spawn higher-priority one-shot emitter that steals the looping ambience.
+    let burst = sim.world.spawn();
+    sim.world.insert(burst, Transform::default());
+    sim.world.insert(
+        burst,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: false,
+            priority: 200,
+            gain: 0.4,
+            ..AudioEmitter::default()
+        },
+    );
+    sim.step().unwrap();
+    {
+        let evs = drain_audio_events(&sim, &mut ev_cur);
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == AudioEventKind::Stolen && e.clip_id == 1)
+        );
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 2)
+        );
+        let store = sim.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.stolen, 1);
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.stats.played, 2);
+    }
+
+    // Take a snapshot mid-steal while the higher-priority one-shot is still active.
+    let mid_snap = sim.snapshot();
+    let (_, mut restored) = build_audio_sim(9999);
+    restored.restore(&mid_snap).unwrap();
+
+    // Advance enough ticks for the 45 ms one-shot to finish and for ambience (clip 1) to auto-resume.
+    let mut saw_burst_stopped = false;
+    let mut saw_amb_resumed = false;
+    for _ in 0..10 {
+        sim.step().unwrap();
+        restored.step().unwrap();
+        for ev in drain_audio_events(&sim, &mut ev_cur) {
+            if ev.kind == AudioEventKind::Stopped && ev.clip_id == 2 {
+                saw_burst_stopped = true;
+            }
+            if ev.kind == AudioEventKind::Started && ev.clip_id == 1 {
+                saw_amb_resumed = true;
+            }
+            assert_ne!(
+                ev.kind,
+                AudioEventKind::Dropped,
+                "no spurious Dropped event while waiting to resume"
+            );
+        }
+    }
+    assert!(saw_burst_stopped, "burst one-shot must finish");
+    assert!(
+        saw_amb_resumed,
+        "clip 1 ambience must emit Started on auto-resume"
+    );
+    assert_eq!(sim.hash().unwrap(), restored.hash().unwrap());
+    {
+        let store = sim.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.stats.played, 3);
+        assert_eq!(st.active_voice_count(), 1);
+        assert_eq!(st.stats.stolen, 1);
+    }
+
+    // Non-vacuous post-resume PCM energy check: sync cursor AFTER resume, step 10 ticks,
+    // and assert live post-resume audio output is actively non-silent!
+    cur.sync_to_ring(sim.world.opaque::<AudioStore>().tap_ring());
+    let pre_blocks_played = sim.world.opaque::<AudioStore>().state().stats.played;
+    sim.steps(10).unwrap();
+    let (post_frames, post_rms) = drain_cursor_rms(&mut cur, &sim);
+    assert!(post_frames > 0, "must have mixed post-resume audio blocks");
+    assert!(
+        post_rms > 0.05,
+        "resumed ambience must emit audible post-resume PCM (rms={post_rms})"
+    );
+    let store = sim.world.opaque::<AudioStore>();
+    let st = store.state();
+    assert_eq!(st.stats.played, pre_blocks_played);
+    assert_eq!(st.active_voice_count(), 1);
+
+    // 2. Loopable PCM auto-resumes; non-loopable PCM (0..0 AND non-zero 64..64) and
+    //    em.looping == false on ClipMeta { looping: true } play ONCE and do NOT re-trigger.
+    let (_app2, mut sim2) = build_audio_sim(902);
+    sim2.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim2.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim2.world.opaque_mut::<AudioStore>();
+        let pcm: Vec<f32> = (0..512)
+            .map(|i| if i % 32 < 16 { 0.4 } else { -0.4 })
+            .collect();
+        store
+            .register_pcm(
+                ClipId(10),
+                "pcm_loop",
+                SAMPLE_RATE_HZ,
+                pcm.clone(),
+                0,
+                512,
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_pcm(
+                ClipId(11),
+                "pcm_noloop_zero",
+                SAMPLE_RATE_HZ,
+                pcm.clone(),
+                0,
+                0,
+                ClipMeta::default(),
+            )
+            .unwrap();
+        store
+            .register_pcm(
+                ClipId(13),
+                "pcm_noloop_nonzero",
+                SAMPLE_RATE_HZ,
+                pcm,
+                64,
+                64,
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(12),
+                "stealer",
+                Waveform::Sine,
+                660.0,
+                0.03,
+                AdsrEnv {
+                    attack_s: 0.001,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(14),
+                "meta_loop_oneshot",
+                Waveform::Sine,
+                330.0,
+                0.02,
+                AdsrEnv {
+                    attack_s: 0.001,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e_pcm_loop = sim2.world.spawn();
+    sim2.world.insert(e_pcm_loop, Transform::default());
+    sim2.world.insert(
+        e_pcm_loop,
+        AudioEmitter {
+            clip_id: 10,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim2.steps(3).unwrap();
+    assert_eq!(sim2.world.opaque::<AudioStore>().state().stats.played, 1);
+
+    let e_steal = sim2.world.spawn();
+    sim2.world.insert(e_steal, Transform::default());
+    sim2.world.insert(
+        e_steal,
+        AudioEmitter {
+            clip_id: 12,
+            playing: true,
+            spatial: false,
+            looping: false,
+            priority: 200,
+            ..AudioEmitter::default()
+        },
+    );
+    let mut ev_cur2 = 0u64;
+    let _ = drain_audio_events(&sim2, &mut ev_cur2);
+    let mut pcm_resumed = false;
+    for _ in 0..10 {
+        sim2.step().unwrap();
+        if drain_audio_events(&sim2, &mut ev_cur2)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 10)
+        {
+            pcm_resumed = true;
+        }
+    }
+    assert!(
+        pcm_resumed,
+        "loopable PCM clip 10 must emit Started on resume"
+    );
+    let mut cur2 = AudioCursor::new();
+    cur2.sync_to_ring(sim2.world.opaque::<AudioStore>().tap_ring());
+    sim2.steps(5).unwrap();
+    let (pcm_frames, pcm_rms) = drain_cursor_rms(&mut cur2, &sim2);
+    assert!(pcm_frames > 0 && pcm_rms > 0.05);
+    {
+        let store = sim2.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.stolen, 1);
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.stats.played, 3);
+        assert_eq!(st.active_voice_count(), 1);
+    }
+
+    // Non-loopable PCM (loop_start == loop_end == 0) with em.looping = true -> plays once.
+    sim2.world.despawn(e_steal);
+    sim2.world.insert(
+        e_pcm_loop,
+        AudioEmitter {
+            clip_id: 11,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim2.steps(10).unwrap();
+    assert_eq!(sim2.world.opaque::<AudioStore>().state().stats.played, 4);
+    assert_eq!(
+        sim2.world
+            .opaque::<AudioStore>()
+            .state()
+            .active_voice_count(),
+        0
+    );
+
+    // Non-loopable PCM (loop_start == loop_end == 64 > 0) with em.looping = true -> plays once.
+    sim2.world.insert(
+        e_pcm_loop,
+        AudioEmitter {
+            clip_id: 13,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim2.steps(10).unwrap();
+    assert_eq!(sim2.world.opaque::<AudioStore>().state().stats.played, 5);
+    assert_eq!(
+        sim2.world
+            .opaque::<AudioStore>()
+            .state()
+            .active_voice_count(),
+        0
+    );
+
+    // em.looping == false overrides ClipMeta { looping: true } -> plays once and stays silent.
+    sim2.world.insert(
+        e_pcm_loop,
+        AudioEmitter {
+            clip_id: 14,
+            playing: true,
+            spatial: false,
+            looping: false,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim2.steps(10).unwrap();
+    assert_eq!(sim2.world.opaque::<AudioStore>().state().stats.played, 6);
+    assert_eq!(
+        sim2.world
+            .opaque::<AudioStore>()
+            .state()
+            .active_voice_count(),
+        0
+    );
+
+    // 3. Two equal-priority looping emitters under max_voices = 1 NEVER thrash; once the winner
+    //    stops, the waiting emitter immediately resumes (verified by exact clip_id Started event).
+    let (_app3, mut sim3) = build_audio_sim(903);
+    sim3.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim3.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim3.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "loop_a",
+                Waveform::Sine,
+                220.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "loop_b",
+                Waveform::Triangle,
+                330.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let ea = sim3.world.spawn();
+    sim3.world.insert(ea, Transform::default());
+    sim3.world.insert(
+        ea,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    let eb = sim3.world.spawn();
+    sim3.world.insert(eb, Transform::default());
+    sim3.world.insert(
+        eb,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim3.steps(20).unwrap();
+    {
+        let store = sim3.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.played, 2);
+        assert_eq!(st.stats.stolen, 1);
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.active_voice_count(), 1);
+    }
+    sim3.world.insert(
+        eb,
+        AudioEmitter {
+            clip_id: 2,
+            playing: false,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    let mut ev_cur3 = 0u64;
+    let _ = drain_audio_events(&sim3, &mut ev_cur3);
+    let mut ea_resumed = false;
+    for _ in 0..5 {
+        sim3.step().unwrap();
+        if drain_audio_events(&sim3, &mut ev_cur3)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        {
+            ea_resumed = true;
+        }
+    }
+    assert!(
+        ea_resumed,
+        "waiting emitter A (clip 1) must resume after B stops"
+    );
+    {
+        let store = sim3.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.played, 3);
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.active_voice_count(), 1);
+    }
+
+    // 4. Stolen looping emitter resumes by stealing a strictly lower-priority voice (100 > 50),
+    //    exact spatial cull boundary (`dist_sq == cull * cull`) suppresses resume without drop spam,
+    //    and moving inside (`9.99 < 10.0`) steals clip 2 and emits audible clip 1 output.
+    let (_app4, mut sim4) = build_audio_sim(904);
+    sim4.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim4.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim4.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "mid_loop",
+                Waveform::Sine,
+                220.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    cull_range_m: 10.0,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "low_loop",
+                Waveform::Triangle,
+                180.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    cull_range_m: 0.0,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(3),
+                "high_burst",
+                Waveform::Square,
+                660.0,
+                0.02,
+                AdsrEnv {
+                    attack_s: 0.001,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.005,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+    }
+    let l4 = sim4.world.spawn();
+    sim4.world.insert(l4, Transform::default());
+    sim4.world.insert(l4, AudioListener::default());
+
+    let em_mid = sim4.world.spawn();
+    sim4.world.insert(em_mid, Transform::default());
+    sim4.world.insert(
+        em_mid,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: true,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim4.steps(2).unwrap();
+    // Place em_mid at exact cull boundary (`dist == 10.0`, `dist_sq == cull * cull`) and steal it.
+    sim4.world.insert(
+        em_mid,
+        Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+    );
+    {
+        let mut store = sim4.world.opaque_mut::<AudioStore>();
+        let mut burst = Cue::new(3);
+        burst.priority = 200;
+        store.play(&burst).unwrap().unwrap();
+    }
+    sim4.steps(5).unwrap();
+    assert_eq!(
+        sim4.world
+            .opaque::<AudioStore>()
+            .state()
+            .active_voice_count(),
+        0
+    );
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.dropped, 0);
+
+    // Spawn lower-priority (50) looping emitter while em_mid sits at exact cull boundary 10.0 m.
+    let em_low = sim4.world.spawn();
+    sim4.world.insert(em_low, Transform::default());
+    sim4.world.insert(
+        em_low,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim4.steps(5).unwrap();
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.dropped, 0);
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.played, 3);
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.stolen, 1);
+
+    // Move em_mid just inside cull_range_m (9.99 m < 10.0 m) -> clip 1 steals clip 2!
+    let mut ev_cur4 = 0u64;
+    let _ = drain_audio_events(&sim4, &mut ev_cur4);
+    sim4.world.insert(
+        em_mid,
+        Transform::from_translation(Vec3::new(9.99, 0.0, 0.0)),
+    );
+    sim4.step().unwrap();
+    {
+        let evs = drain_audio_events(&sim4, &mut ev_cur4);
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == AudioEventKind::Stolen && e.clip_id == 2)
+        );
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        );
+    }
+    let mut cur4 = AudioCursor::new();
+    cur4.sync_to_ring(sim4.world.opaque::<AudioStore>().tap_ring());
+    sim4.steps(5).unwrap();
+    let (frames4, rms4) = drain_cursor_rms(&mut cur4, &sim4);
+    assert!(frames4 > 0 && rms4 > 0.01);
+    {
+        let store = sim4.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(st.stats.played, 4);
+        assert_eq!(st.stats.stolen, 2);
+        assert_eq!(st.stats.dropped, 0);
+        assert_eq!(st.active_voice_count(), 1);
+    }
+}
+
+#[test]
+fn looping_emitter_resume_handles_external_stop_cooldown_start_budget_and_disjoint_caps() {
+    // 1. External `AudioState::stop(vh)` on a looping emitter fades out and auto-resumes cleanly.
+    let (_app1, mut sim1) = build_audio_sim(911);
+    {
+        let mut store = sim1.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "ext_stop_loop",
+                Waveform::Sine,
+                260.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e1 = sim1.world.spawn();
+    sim1.world.insert(e1, Transform::default());
+    sim1.world.insert(
+        e1,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    let mut ev_cur1 = 0u64;
+    sim1.step().unwrap();
+    let initial_gen = drain_audio_events(&sim1, &mut ev_cur1)
+        .iter()
+        .find(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        .expect("initial Started")
+        .voice_gen;
+    assert!(
+        sim1.world
+            .opaque_mut::<AudioStore>()
+            .state_mut()
+            .stop(VoiceHandle {
+                slot: 0,
+                generation: initial_gen,
+            }),
+        "external stop must target live voice"
+    );
+    let mut resumed_gen = None;
+    for _ in 0..8 {
+        sim1.step().unwrap();
+        for ev in drain_audio_events(&sim1, &mut ev_cur1) {
+            assert_ne!(ev.kind, AudioEventKind::Dropped);
+            if ev.kind == AudioEventKind::Started && ev.clip_id == 1 && ev.voice_gen > initial_gen {
+                resumed_gen = Some(ev.voice_gen);
+            }
+        }
+    }
+    assert!(resumed_gen.is_some(), "externally stopped loop must resume");
+    let mut cur1 = AudioCursor::new();
+    cur1.sync_to_ring(sim1.world.opaque::<AudioStore>().tap_ring());
+    sim1.steps(4).unwrap();
+    let (f1, r1) = drain_cursor_rms(&mut cur1, &sim1);
+    assert!(f1 > 0 && r1 > 0.05);
+
+    // 2. Cooldown suppresses resume with zero drops until cooldown expires, then resumes clip 1.
+    let (_app2, mut sim2) = build_audio_sim(912);
+    sim2.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim2.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim2.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "cd_loop",
+                Waveform::Sine,
+                220.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    cooldown_s: 0.15,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "short_steal",
+                Waveform::Square,
+                440.0,
+                0.015,
+                AdsrEnv {
+                    attack_s: 0.001,
+                    decay_s: 0.0,
+                    sustain: 1.0,
+                    release_s: 0.002,
+                },
+                ClipMeta::default(),
+            )
+            .unwrap();
+    }
+    let e_cd = sim2.world.spawn();
+    sim2.world.insert(e_cd, Transform::default());
+    sim2.world.insert(
+        e_cd,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim2.step().unwrap();
+    // Immediately steal clip 1 with a 17 ms burst; burst ends ~tick 3 while 150 ms cooldown lasts ~tick 10.
+    {
+        let mut store = sim2.world.opaque_mut::<AudioStore>();
+        let mut c = Cue::new(2);
+        c.priority = 200;
+        store.play(&c).unwrap().unwrap();
+    }
+    sim2.steps(4).unwrap();
+    {
+        let store = sim2.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(
+            st.active_voice_count(),
+            0,
+            "still in cooldown after burst ended"
+        );
+        assert_eq!(st.stats.dropped, 0, "no Cooldown drop spam while waiting");
+        assert_eq!(st.stats.played, 2);
+    }
+    // At default 120 Hz (8.33 ms/tick), 5 ticks = 41.7 ms < 150 ms cooldown.
+    // Stepping 20 more ticks (+166.7 ms -> 208 ms > 150 ms) expires cooldown and resumes clip 1!
+    let mut ev_cur_cd = 0u64;
+    let _ = drain_audio_events(&sim2, &mut ev_cur_cd);
+    let mut cd_resumed = false;
+    for _ in 0..20 {
+        sim2.step().unwrap();
+        if drain_audio_events(&sim2, &mut ev_cur_cd)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        {
+            cd_resumed = true;
+        }
+    }
+    assert!(cd_resumed, "clip 1 must resume after cooldown expires");
+    assert_eq!(sim2.world.opaque::<AudioStore>().state().stats.dropped, 0);
+
+    // 3. `max_starts_per_block = 1` suppresses resume without drop spam while `starts_this_block == 1`
+    //    (with `mix_in_step = false`), then resumes as soon as one block is mixed.
+    let (_app3, mut sim3) = build_audio_sim(913);
+    sim3.world.resource_mut::<AudioConfig>().mix_in_step = false;
+    sim3.world
+        .resource_mut::<AudioConfig>()
+        .max_starts_per_block = 1;
+    {
+        let mut store = sim3.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "sb_loop",
+                Waveform::Sine,
+                220.0,
+                0.2,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e_sb = sim3.world.spawn();
+    sim3.world.insert(e_sb, Transform::default());
+    sim3.world.insert(
+        e_sb,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    let mut ev_cur_sb = 0u64;
+    sim3.step().unwrap();
+    let g3 = drain_audio_events(&sim3, &mut ev_cur_sb)
+        .iter()
+        .find(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        .unwrap()
+        .voice_gen;
+    // Stop voice and mix enough blocks so it finishes, then consume the block's single start budget.
+    {
+        let mut store = sim3.world.opaque_mut::<AudioStore>();
+        assert!(store.state_mut().stop(VoiceHandle {
+            slot: 0,
+            generation: g3,
+        }));
+        let mut scratch = MixScratch::new();
+        for _ in 0..10 {
+            store.state_mut().mix_block(&mut scratch, &mut NullSink);
+        }
+        assert_eq!(store.state().active_voice_count(), 0);
+        // Consume the sole start budget for this unmixed block.
+        let mut filler = Cue::new(1);
+        filler.looping = Some(false);
+        let vh_fill = store.play(&filler).unwrap().unwrap();
+        assert!(store.state_mut().is_voice_active(vh_fill));
+    }
+    // Step twice with mix_in_step == false: start budget is exhausted, so e_sb waits with zero drops!
+    sim3.steps(2).unwrap();
+    let _ = drain_audio_events(&sim3, &mut ev_cur_sb);
+    assert_eq!(sim3.world.opaque::<AudioStore>().state().stats.dropped, 0);
+    assert_eq!(sim3.world.opaque::<AudioStore>().state().stats.played, 2);
+    // Mix one block (resets starts_this_block to 0) -> e_sb resumes cleanly on next step!
+    {
+        let mut store = sim3.world.opaque_mut::<AudioStore>();
+        let mut scratch = MixScratch::new();
+        store.state_mut().mix_block(&mut scratch, &mut NullSink);
+    }
+    sim3.step().unwrap();
+    assert!(
+        drain_audio_events(&sim3, &mut ev_cur_sb)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+    );
+    assert_eq!(sim3.world.opaque::<AudioStore>().state().stats.dropped, 0);
+    assert_eq!(sim3.world.opaque::<AudioStore>().state().stats.played, 3);
+
+    // 4. `clip_full`, `bus_full` (distinct from `global_full`), and `clip_full && bus_full` with
+    //    DISJOINT lower-priority victims (Voice A matches bus, Voice B matches clip, neither matches both).
+    let (_app4, mut sim4) = build_audio_sim(914);
+    sim4.world.resource_mut::<AudioConfig>().max_voices = 4;
+    sim4.world.resource_mut::<AudioConfig>().sfx_max_voices = 4;
+    sim4.world.resource_mut::<AudioConfig>().music_max_voices = 1;
+    {
+        let mut store = sim4.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "shared_clip",
+                Waveform::Sine,
+                220.0,
+                0.5,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    max_instances: 1,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "other_music",
+                Waveform::Triangle,
+                330.0,
+                0.5,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    max_instances: 4,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    // Start e_wait (clip 1, Music bus, priority 100), then steal it with a Music-bus prio-200 voice.
+    let e_wait = sim4.world.spawn();
+    sim4.world.insert(e_wait, Transform::default());
+    sim4.world.insert(
+        e_wait,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Music,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim4.step().unwrap();
+    // Steal via bus_full (Music cap = 1, global cap = 4 has free slots!) using clip 2 prio 200.
+    let vh_hi = {
+        let mut store = sim4.world.opaque_mut::<AudioStore>();
+        let mut c = Cue::new(2);
+        c.bus = Some(AudioBus::Music);
+        c.priority = 200;
+        c.looping = Some(true);
+        store.play(&c).unwrap().unwrap()
+    };
+    sim4.steps(2).unwrap();
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.dropped, 0);
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.played, 2);
+
+    // Stop vh_hi, let it finish, then place TWO DISJOINT lower-priority victims (prio 50 < 100):
+    //   - Voice A: clip 2 on AudioBus::Music (fills music_max_voices == 1)
+    //   - Voice B: clip 1 on AudioBus::Sfx   (fills clip 1 max_instances == 1)
+    // Neither voice satisfies BOTH bus_filter (Music) and clip_filter (1)!
+    let (vh_a, vh_b) = {
+        let mut store = sim4.world.opaque_mut::<AudioStore>();
+        assert!(store.state_mut().stop(vh_hi));
+        let mut scratch = MixScratch::new();
+        for _ in 0..10 {
+            store.state_mut().mix_block(&mut scratch, &mut NullSink);
+        }
+        let mut ca = Cue::new(2);
+        ca.bus = Some(AudioBus::Music);
+        ca.priority = 50;
+        ca.looping = Some(true);
+        let a = store.play(&ca).unwrap().unwrap();
+        let mut cb = Cue::new(1);
+        cb.bus = Some(AudioBus::Sfx);
+        cb.priority = 50;
+        cb.looping = Some(true);
+        let b = store.play(&cb).unwrap().unwrap();
+        (a, b)
+    };
+    // Because no single victim matches BOTH Music AND clip 1, e_wait must NOT attempt play() or record drops!
+    sim4.steps(5).unwrap();
+    {
+        let store = sim4.world.opaque::<AudioStore>();
+        let st = store.state();
+        assert_eq!(
+            st.stats.dropped, 0,
+            "disjoint clip+bus cap must not spam drops"
+        );
+        assert!(st.is_voice_active(vh_a));
+        assert!(st.is_voice_active(vh_b));
+        assert_eq!(st.stats.played, 4);
+    }
+
+    // Stop Voice B (clip 1 on Sfx): now ONLY bus_full holds (Voice A is Music prio 50 < 100),
+    // so e_wait cleanly resumes by stealing Voice A!
+    sim4.world.opaque_mut::<AudioStore>().state_mut().stop(vh_b);
+    let mut ev_cur_dj = 0u64;
+    let _ = drain_audio_events(&sim4, &mut ev_cur_dj);
+    let mut resumed_disjoint = false;
+    for _ in 0..8 {
+        sim4.step().unwrap();
+        if drain_audio_events(&sim4, &mut ev_cur_dj)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started && e.clip_id == 1)
+        {
+            resumed_disjoint = true;
+        }
+    }
+    assert!(resumed_disjoint, "e_wait must resume once clip_full clears");
+    assert_eq!(sim4.world.opaque::<AudioStore>().state().stats.dropped, 0);
+}
+
+#[test]
+fn step_audio_generation_exhaustion_is_atomic_including_dynamic_resumes_and_rng() {
+    // 1. Basic exhaustion atomicity + RNG non-advance proof on BOTH seed == 0 and seed != 0.
+    let (_app, mut sim) = build_audio_sim(905);
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "tone",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        patch_saud_next_gen_and_seed(&mut store, u64::MAX - 1, None);
+    }
+
+    let e1 = sim.world.spawn();
+    sim.world.insert(e1, Transform::default());
+    sim.world.insert(
+        e1,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    let e2 = sim.world.spawn();
+    sim.world.insert(e2, Transform::default());
+    sim.world.insert(
+        e2,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+
+    let clean_before_1 = {
+        let s = sim.snapshot();
+        let (_, mut c) = build_audio_sim(905);
+        c.restore(&s).unwrap();
+        c
+    };
+    let pre_store = sim.world.opaque::<AudioStore>().to_bytes();
+    let pre_tel = sim.world.resource::<AudioTelemetry>().clone();
+    let err = sim.step().unwrap_err();
+    assert_eq!(err.code, "E-AUDIO");
+    assert!(err.message.contains("generation counter exhausted"));
+    assert_eq!(sim.world.opaque::<AudioStore>().to_bytes(), pre_store);
+    assert_eq!(*sim.world.resource::<AudioTelemetry>(), pre_tel);
+    assert_eq!(sim.world.opaque::<AudioStore>().state().seed, 0);
+    assert_audio_rng_unchanged_after_fail(&sim, &clean_before_1);
+
+    // Disable e2 so only 1 play candidate remains -> succeeds using final generation u64::MAX - 1!
+    sim.world.insert(
+        e2,
+        AudioEmitter {
+            clip_id: 1,
+            playing: false,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    sim.step().unwrap();
+    assert_eq!(sim.world.opaque::<AudioStore>().state().stats.played, 1);
+    assert_ne!(sim.world.opaque::<AudioStore>().state().seed, 0);
+    let snap = sim.snapshot();
+    sim.restore(&snap).unwrap();
+
+    // Existing active emitter continues mixing cleanly with zero new play candidates.
+    sim.steps(3).unwrap();
+    assert!(sim.world.opaque::<AudioStore>().state().stats.blocks_mixed > 0);
+
+    // Re-enabling e2 at next_generation == u64::MAX (with seed != 0!) fails atomically with
+    // zero AudioStore, AudioTelemetry, AND ctx.rng() mutation.
+    sim.world.insert(
+        e2,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    let clean_before_2 = {
+        let s = sim.snapshot();
+        let (_, mut c) = build_audio_sim(905);
+        c.restore(&s).unwrap();
+        c
+    };
+    let pre_exhaust_store = sim.world.opaque::<AudioStore>().to_bytes();
+    let pre_exhaust_tel = sim.world.resource::<AudioTelemetry>().clone();
+    assert_eq!(sim.step().unwrap_err().code, "E-AUDIO");
+    assert_eq!(
+        sim.world.opaque::<AudioStore>().to_bytes(),
+        pre_exhaust_store
+    );
+    assert_eq!(*sim.world.resource::<AudioTelemetry>(), pre_exhaust_tel);
+    assert_audio_rng_unchanged_after_fail(&sim, &clean_before_2);
+
+    // 2. Dynamic same-tick resume Counterexample 1A (cross-bus max_instances freed mid-loop):
+    //    `ea` steals `ed`, freeing clip 3 so `ec` becomes resumable mid-loop and hits u64::MAX ->
+    //    rollback dry-run MUST reject BEFORE advancing ctx.rng() or mutating AudioStore!
+    let (_app_a, mut sim_a) = build_audio_sim(921);
+    {
+        let mut cfg = sim_a.world.resource_mut::<AudioConfig>();
+        cfg.max_voices = 2;
+        cfg.sfx_max_voices = 1;
+        cfg.ambience_max_voices = 1;
+    }
+    {
+        let mut store = sim_a.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "sfx_burst",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    max_instances: 1,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(3),
+                "shared_loop",
+                Waveform::Triangle,
+                220.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    max_instances: 1,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let ea = sim_a.world.spawn();
+    let ec = sim_a.world.spawn();
+    let ed = sim_a.world.spawn();
+    for e in [ea, ec, ed] {
+        sim_a.world.insert(e, Transform::default());
+    }
+    sim_a.world.insert(
+        ea,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Sfx,
+            playing: false,
+            spatial: false,
+            looping: false,
+            priority: 150,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_a.world.insert(
+        ec,
+        AudioEmitter {
+            clip_id: 3,
+            bus: AudioBus::Ambience,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_a.world.insert(
+        ed,
+        AudioEmitter {
+            clip_id: 3,
+            bus: AudioBus::Sfx,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_a.step().unwrap();
+    patch_saud_next_gen_and_seed(
+        &mut sim_a.world.opaque_mut::<AudioStore>(),
+        u64::MAX - 1,
+        None,
+    );
+    sim_a.world.insert(
+        ea,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Sfx,
+            playing: true,
+            spatial: false,
+            looping: false,
+            priority: 150,
+            ..AudioEmitter::default()
+        },
+    );
+    let clean_a = {
+        let s = sim_a.snapshot();
+        let (_, mut c) = build_audio_sim(921);
+        c.restore(&s).unwrap();
+        c
+    };
+    let pre_a = sim_a.world.opaque::<AudioStore>().to_bytes();
+    let tel_a = sim_a.world.resource::<AudioTelemetry>().clone();
+    assert_eq!(sim_a.step().unwrap_err().code, "E-AUDIO");
+    assert_eq!(sim_a.world.opaque::<AudioStore>().to_bytes(), pre_a);
+    assert_eq!(*sim_a.world.resource::<AudioTelemetry>(), tel_a);
+    assert_audio_rng_unchanged_after_fail(&sim_a, &clean_a);
+
+    // 3. Dynamic same-tick resume Counterexample 1B (live emitter priority raised before steal):
+    let (_app_b, mut sim_b) = build_audio_sim(922);
+    sim_b.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim_b.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim_b.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "clip_a",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "clip_b",
+                Waveform::Triangle,
+                220.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e_b0 = sim_b.world.spawn();
+    let e_b1 = sim_b.world.spawn();
+    for e in [e_b0, e_b1] {
+        sim_b.world.insert(e, Transform::default());
+    }
+    sim_b.world.insert(
+        e_b0,
+        AudioEmitter {
+            clip_id: 1,
+            playing: false,
+            spatial: false,
+            priority: 200,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_b.world.insert(
+        e_b1,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_b.step().unwrap();
+    patch_saud_next_gen_and_seed(
+        &mut sim_b.world.opaque_mut::<AudioStore>(),
+        u64::MAX - 1,
+        None,
+    );
+    sim_b.world.insert(
+        e_b0,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            priority: 200,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_b.world.insert(
+        e_b1,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 250,
+            ..AudioEmitter::default()
+        },
+    );
+    let clean_b = {
+        let s = sim_b.snapshot();
+        let (_, mut c) = build_audio_sim(922);
+        c.restore(&s).unwrap();
+        c
+    };
+    let pre_b = sim_b.world.opaque::<AudioStore>().to_bytes();
+    let tel_b = sim_b.world.resource::<AudioTelemetry>().clone();
+    assert_eq!(sim_b.step().unwrap_err().code, "E-AUDIO");
+    assert_eq!(sim_b.world.opaque::<AudioStore>().to_bytes(), pre_b);
+    assert_eq!(*sim_b.world.resource::<AudioTelemetry>(), tel_b);
+    assert_audio_rng_unchanged_after_fail(&sim_b, &clean_b);
+
+    // 4. Dynamic same-tick resume Counterexample 1C (live emitter bus switched before steal):
+    let (_app_c, mut sim_c) = build_audio_sim(923);
+    {
+        let mut cfg = sim_c.world.resource_mut::<AudioConfig>();
+        cfg.max_voices = 2;
+        cfg.sfx_max_voices = 1;
+        cfg.music_max_voices = 1;
+    }
+    {
+        let mut store = sim_c.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "clip_a",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "clip_b",
+                Waveform::Triangle,
+                220.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e_c0 = sim_c.world.spawn();
+    let e_c1 = sim_c.world.spawn();
+    for e in [e_c0, e_c1] {
+        sim_c.world.insert(e, Transform::default());
+    }
+    sim_c.world.insert(
+        e_c0,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Sfx,
+            playing: false,
+            spatial: false,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_c.world.insert(
+        e_c1,
+        AudioEmitter {
+            clip_id: 2,
+            bus: AudioBus::Sfx,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_c.step().unwrap();
+    patch_saud_next_gen_and_seed(
+        &mut sim_c.world.opaque_mut::<AudioStore>(),
+        u64::MAX - 1,
+        None,
+    );
+    sim_c.world.insert(
+        e_c0,
+        AudioEmitter {
+            clip_id: 1,
+            bus: AudioBus::Sfx,
+            playing: true,
+            spatial: false,
+            priority: 100,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_c.world.insert(
+        e_c1,
+        AudioEmitter {
+            clip_id: 2,
+            bus: AudioBus::Music,
+            playing: true,
+            spatial: false,
+            looping: true,
+            priority: 50,
+            ..AudioEmitter::default()
+        },
+    );
+    let clean_c = {
+        let s = sim_c.snapshot();
+        let (_, mut c) = build_audio_sim(923);
+        c.restore(&s).unwrap();
+        c
+    };
+    let pre_c = sim_c.world.opaque::<AudioStore>().to_bytes();
+    let tel_c = sim_c.world.resource::<AudioTelemetry>().clone();
+    assert_eq!(sim_c.step().unwrap_err().code, "E-AUDIO");
+    assert_eq!(sim_c.world.opaque::<AudioStore>().to_bytes(), pre_c);
+    assert_eq!(*sim_c.world.resource::<AudioTelemetry>(), tel_c);
+    assert_audio_rng_unchanged_after_fail(&sim_c, &clean_c);
+
+    // 5. Mutually-exclusive candidates at u64::MAX - 1 (max_starts_per_block = 1):
+    //    `ea` consumes the sole start budget (`u64::MAX - 1`), so dead looping `eb` does NOT
+    //    invoke `play()` -> exact dry-run succeeds without false rejection!
+    let (_app_d, mut sim_d) = build_audio_sim(924);
+    sim_d
+        .world
+        .resource_mut::<AudioConfig>()
+        .max_starts_per_block = 1;
+    {
+        let mut store = sim_d.world.opaque_mut::<AudioStore>();
+        store
+            .register_procedural(
+                ClipId(1),
+                "clip_a",
+                Waveform::Sine,
+                440.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta::default(),
+            )
+            .unwrap();
+        store
+            .register_procedural(
+                ClipId(2),
+                "clip_b",
+                Waveform::Triangle,
+                220.0,
+                1.0,
+                AdsrEnv::default(),
+                ClipMeta {
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+    }
+    let e_d0 = sim_d.world.spawn();
+    let e_d1 = sim_d.world.spawn();
+    for e in [e_d0, e_d1] {
+        sim_d.world.insert(e, Transform::default());
+    }
+    sim_d.world.insert(
+        e_d0,
+        AudioEmitter {
+            clip_id: 1,
+            playing: false,
+            spatial: false,
+            ..AudioEmitter::default()
+        },
+    );
+    sim_d.world.insert(
+        e_d1,
+        AudioEmitter {
+            clip_id: 2,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    let mut ev_cur_d = 0u64;
+    sim_d.step().unwrap();
+    let gd1 = drain_audio_events(&sim_d, &mut ev_cur_d)
+        .iter()
+        .find(|e| e.kind == AudioEventKind::Started && e.clip_id == 2)
+        .unwrap()
+        .voice_gen;
+    {
+        let mut store = sim_d.world.opaque_mut::<AudioStore>();
+        assert!(store.state_mut().stop(VoiceHandle {
+            slot: 0,
+            generation: gd1,
+        }));
+        let mut scratch = MixScratch::new();
+        for _ in 0..10 {
+            store.state_mut().mix_block(&mut scratch, &mut NullSink);
+        }
+        assert_eq!(store.state().active_voice_count(), 0);
+        patch_saud_next_gen_and_seed(&mut store, u64::MAX - 1, None);
+    }
+    sim_d.world.insert(
+        e_d0,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            ..AudioEmitter::default()
+        },
+    );
+    let _ = drain_audio_events(&sim_d, &mut ev_cur_d);
+    sim_d.step().unwrap();
+    assert!(
+        drain_audio_events(&sim_d, &mut ev_cur_d)
+            .iter()
+            .any(|e| e.kind == AudioEventKind::Started
+                && e.clip_id == 1
+                && e.voice_gen == u64::MAX - 1)
+    );
+    assert_eq!(sim_d.world.opaque::<AudioStore>().state().stats.dropped, 0);
 }

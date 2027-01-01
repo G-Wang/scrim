@@ -247,13 +247,14 @@ impl ChunkStreamer {
 
     /// Validates whether `config` can be applied to the current streamer state without mutating it.
     ///
-    /// Changing `cell_size_m` while resident/loading cells, queued loads, or thrash history exist
-    /// is rejected with `E-STREAM` (call [`ChunkStreamer::drain_all`] first).
+    /// Requires `next_generation + config.max_inflight <= u64::MAX` (matching the `from_bytes`
+    /// snapshot invariant). Changing `cell_size_m` while resident/loading cells, queued loads, or
+    /// thrash history exist is rejected with `E-STREAM` (call [`ChunkStreamer::drain_all`] first).
     pub fn validate_config_transition(&self, config: &StreamConfig) -> Result<(), Error> {
         config.validate()?;
         if self
             .next_generation
-            .checked_add(config.max_inflight as u64)
+            .checked_add(u64::from(config.max_inflight))
             .is_none()
         {
             return Err(stream_err("ChunkStreamer generation counter exhausted"));
@@ -267,6 +268,17 @@ impl ChunkStreamer {
             return Err(stream_err(
                 "cannot change StreamConfig.cell_size_m while cells, queued loads, or thrash history exist; call drain_all() first",
             ));
+        }
+        Ok(())
+    }
+
+    /// Verifies that one full `update()` tick issuing up to `config.max_inflight` requests will
+    /// still preserve the `from_bytes` / `validate_config_transition` invariant
+    /// `next_generation + max_inflight <= u64::MAX`.
+    pub(crate) fn validate_update_headroom(&self, config: &StreamConfig) -> Result<(), Error> {
+        let required = u64::from(config.max_inflight).saturating_mul(2);
+        if self.next_generation.checked_add(required).is_none() {
+            return Err(stream_err("ChunkStreamer generation counter exhausted"));
         }
         Ok(())
     }
@@ -426,6 +438,10 @@ impl ChunkStreamer {
 
     /// Advances one deterministic streaming tick around `anchors`, enforcing predictive prefetch,
     /// hysteresis cancellation/eviction, per-tick commit budgets, and LRU memory budgets.
+    ///
+    /// Requires `next_generation + 2 * config.max_inflight <= u64::MAX` upfront so issuing up to
+    /// `config.max_inflight` new loads still preserves the `from_bytes` / `validate_config_transition`
+    /// invariant `next_generation + config.max_inflight <= u64::MAX`.
     pub fn update(
         &mut self,
         anchors: &[AnchorSample],
@@ -441,13 +457,7 @@ impl ChunkStreamer {
             )));
         }
         self.config.validate()?;
-        if self
-            .next_generation
-            .checked_add(self.config.max_inflight as u64)
-            .is_none()
-        {
-            return Err(stream_err("ChunkStreamer generation counter exhausted"));
-        }
+        self.validate_update_headroom(&self.config)?;
 
         let cs = self.config.cell_size_m;
         let cs_f64 = cs as f64;
@@ -1046,10 +1056,12 @@ impl ChunkStreamer {
 
         let tick = take_u64(&mut cur)?;
         let next_generation = take_u64(&mut cur)?;
-        if next_generation == 0 {
-            return Err(Error::snapshot(
-                "ChunkStreamer snapshot next_generation must be >= 1",
-            ));
+        let max_allowed = u64::MAX - u64::from(config.max_inflight);
+        if next_generation == 0 || next_generation > max_allowed {
+            return Err(Error::snapshot(format!(
+                "ChunkStreamer snapshot next_generation {next_generation} outside allowed range 1..={max_allowed} for max_inflight={}",
+                config.max_inflight
+            )));
         }
         let stored_resident_bytes = take_u64(&mut cur)?;
 

@@ -1203,5 +1203,146 @@ fn adversarial_pass1_regressions() {
             ChunkStreamer::from_bytes(&unsorted).unwrap_err().code,
             "E-SNAPSHOT"
         );
+        // (h) next_generation exhaustion boundary in from_bytes (offset 64..72):
+        //     default max_inflight = 16 -> u64::MAX and u64::MAX - 15 rejected with E-SNAPSHOT.
+        let max_inflight = u64::from(StreamConfig::default().max_inflight);
+        for bad_next_gen in [u64::MAX, u64::MAX - max_inflight + 1] {
+            let mut m = base_empty.clone();
+            m[64..72].copy_from_slice(&bad_next_gen.to_le_bytes());
+            assert_eq!(
+                ChunkStreamer::from_bytes(&m).unwrap_err().code,
+                "E-SNAPSHOT"
+            );
+        }
+
+        // (i) At next_generation == u64::MAX - max_inflight (terminal snapshot-valid state):
+        //     from_bytes + validate_config_transition + paused step_stream(dt==0) succeed,
+        //     while update() and active step_stream(dt>0) fail atomically without mutating state.
+        let mut term_bytes = base_empty.clone();
+        term_bytes[64..72].copy_from_slice(&(u64::MAX - max_inflight).to_le_bytes());
+        let mut term = ChunkStreamer::from_bytes(&term_bytes).unwrap();
+        assert!(term.validate_config_transition(term.config()).is_ok());
+        let before_term = term.clone();
+        let err = term.update(&[a0], 1.0 / 60.0, 0.0).unwrap_err();
+        assert_eq!(err.code, "E-STREAM");
+        assert!(err.message.contains("generation counter exhausted"));
+        assert_eq!(term, before_term);
+
+        // Verify step_stream preserves config atomicity at terminal next_generation:
+        let mut sim_term = default_sim(&app);
+        *sim_term.world.opaque_mut::<StreamStore>() = StreamStore::from_bytes(&term_bytes).unwrap();
+        let e_term = sim_term.world.spawn();
+        sim_term.world.insert(e_term, Transform::default());
+        sim_term.world.insert(e_term, StreamAnchor::new());
+        // Changing an unrelated config field (visible_radius_m) passes paused dt == 0.0
+        // without mutating streamer.config, and fails atomically at dt > 0.0 without
+        // mutating streamer.config!
+        sim_term
+            .world
+            .resource_mut::<StreamConfig>()
+            .visible_radius_m = 96.0;
+        sim_term.world.resource_mut::<Time>().paused = true;
+        sim_term.step().unwrap();
+        assert_eq!(
+            sim_term
+                .world
+                .opaque::<StreamStore>()
+                .streamer()
+                .config()
+                .visible_radius_m,
+            StreamConfig::default().visible_radius_m
+        );
+        sim_term.world.resource_mut::<Time>().paused = false;
+        let pre_store = sim_term.world.opaque::<StreamStore>().to_bytes();
+        let pre_tel = sim_term.world.resource::<StreamTelemetry>().clone();
+        let err_step = sim_term.step().unwrap_err();
+        assert_eq!(err_step.code, "E-STREAM");
+        assert_eq!(sim_term.world.opaque::<StreamStore>().to_bytes(), pre_store);
+        assert_eq!(*sim_term.world.resource::<StreamTelemetry>(), pre_tel);
+        assert_eq!(
+            sim_term
+                .world
+                .opaque::<StreamStore>()
+                .streamer()
+                .config()
+                .visible_radius_m,
+            StreamConfig::default().visible_radius_m
+        );
+
+        // (j) At next_generation == u64::MAX - 2 * max_inflight, one full update issuing all
+        //     max_inflight requests succeeds, reaches u64::MAX - max_inflight, round-trips
+        //     cleanly through to_bytes() -> from_bytes(), and then fails cleanly on the next tick.
+        let mut cfg_small = StreamConfig {
+            cell_size_m: 16.0,
+            visible_radius_m: 32.0,
+            prefetch_radius_m: 64.0,
+            evict_radius_m: 96.0,
+            velocity_lookahead_s: 0.0,
+            max_inflight: 4,
+            ..StreamConfig::default()
+        };
+        let mut near_bytes = ChunkStreamer::new(cfg_small.clone()).unwrap().to_bytes();
+        let start_gen = u64::MAX - 2 * u64::from(cfg_small.max_inflight);
+        near_bytes[64..72].copy_from_slice(&start_gen.to_le_bytes());
+        let mut near = ChunkStreamer::from_bytes(&near_bytes).unwrap();
+        let st1 = near.update(&[a0], 1.0 / 60.0, 0.0).unwrap();
+        assert_eq!(st1.requested_cells.len(), 4);
+        assert_eq!(
+            st1.requested_cells.last().unwrap().generation,
+            start_gen + 3
+        );
+        let roundtrip = ChunkStreamer::from_bytes(&near.to_bytes()).unwrap();
+        assert_eq!(roundtrip, near);
+        // Increasing max_inflight beyond remaining headroom is rejected cleanly.
+        cfg_small.max_inflight = 5;
+        assert_eq!(
+            near.validate_config_transition(&cfg_small)
+                .unwrap_err()
+                .code,
+            "E-STREAM"
+        );
+        // Next update at u64::MAX - 4 fails atomically with zero mutation.
+        let before_next = near.clone();
+        assert_eq!(
+            near.update(&[a0], 1.0 / 60.0, 0.0).unwrap_err().code,
+            "E-STREAM"
+        );
+        assert_eq!(near, before_next);
+
+        // (k) Extreme max_inflight bounds (1 and 4096): exact from_bytes & update headroom boundaries.
+        for extreme_inflight in [1u32, 4096u32] {
+            let cfg_ext = StreamConfig {
+                cell_size_m: 32.0,
+                visible_radius_m: 16.0,
+                prefetch_radius_m: 32.0,
+                evict_radius_m: 64.0,
+                velocity_lookahead_s: 0.0,
+                max_inflight: extreme_inflight,
+                ..StreamConfig::default()
+            };
+            let base_ext = ChunkStreamer::new(cfg_ext).unwrap().to_bytes();
+            let mi = u64::from(extreme_inflight);
+            // u64::MAX - mi + 1 rejected by from_bytes with E-SNAPSHOT
+            let mut bad_ext = base_ext.clone();
+            bad_ext[64..72].copy_from_slice(&(u64::MAX - mi + 1).to_le_bytes());
+            let err_ext = ChunkStreamer::from_bytes(&bad_ext).unwrap_err();
+            assert_eq!(err_ext.code, "E-SNAPSHOT");
+            assert!(err_ext.message.contains(&format!("1..={}", u64::MAX - mi)));
+            // u64::MAX - mi accepted by from_bytes, rejected by update()
+            let mut term_ext = base_ext.clone();
+            term_ext[64..72].copy_from_slice(&(u64::MAX - mi).to_le_bytes());
+            let mut s_term = ChunkStreamer::from_bytes(&term_ext).unwrap();
+            assert_eq!(
+                s_term.update(&[a0], 1.0 / 60.0, 0.0).unwrap_err().code,
+                "E-STREAM"
+            );
+            // u64::MAX - 2 * mi accepted by from_bytes and succeeds one update(), then round-trips!
+            let mut step_ext = base_ext;
+            step_ext[64..72].copy_from_slice(&(u64::MAX - 2 * mi).to_le_bytes());
+            let mut s_ok = ChunkStreamer::from_bytes(&step_ext).unwrap();
+            let st_ok = s_ok.update(&[a0], 1.0 / 60.0, 0.0).unwrap();
+            assert!(!st_ok.requested_cells.is_empty());
+            assert_eq!(ChunkStreamer::from_bytes(&s_ok.to_bytes()).unwrap(), s_ok);
+        }
     }
 }

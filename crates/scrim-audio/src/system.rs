@@ -167,6 +167,118 @@ impl AudioStore {
     }
 }
 
+#[inline]
+fn emitter_clip_can_loop(bank: &crate::bank::AudioBank, em: &AudioEmitter) -> bool {
+    em.looping
+        && bank
+            .get(ClipId(em.clip_id))
+            .is_some_and(|clip| match &clip.source {
+                ClipSource::Procedural { .. } => true,
+                ClipSource::Pcm {
+                    samples,
+                    loop_start,
+                    loop_end,
+                } => *loop_end > *loop_start && (*loop_end as usize) <= samples.len(),
+            })
+}
+
+#[inline]
+fn build_emitter_cue(em: &AudioEmitter, pos: scrim_core::glam::Vec3) -> Cue {
+    Cue {
+        clip_id: em.clip_id,
+        bus: Some(em.bus),
+        gain: em.gain,
+        pitch: em.pitch,
+        pan: em.pan,
+        spatial: em.spatial,
+        position: pos,
+        min_dist_m: em.min_dist_m,
+        max_dist_m: em.max_dist_m,
+        occlusion: em.occlusion,
+        priority: em.priority,
+        looping: Some(em.looping),
+        ..Cue::default()
+    }
+}
+
+fn sync_emitters_pass(
+    state: &mut AudioState,
+    cfg: &AudioConfig,
+    listener: Listener,
+    validated_emitters: &[(Entity, AudioEmitter, scrim_core::glam::Vec3)],
+) -> Result<(), Error> {
+    state.set_config(cfg.clone())?;
+    state.set_listener(listener)?;
+
+    // Reconcile orphaned emitter bindings (despawned entities or removed AudioEmitter components).
+    let live_keys: BTreeSet<(u32, u32)> = validated_emitters
+        .iter()
+        .map(|(e, _, _)| (e.index, e.generation))
+        .collect();
+    let existing_keys = state.emitter_keys();
+    for (idx, ent_gen) in existing_keys {
+        if !live_keys.contains(&(idx, ent_gen)) {
+            let ent = Entity {
+                index: idx,
+                generation: ent_gen,
+            };
+            if let Some(binding) = state.remove_emitter_voice(ent) {
+                state.stop(binding.handle);
+            }
+        }
+    }
+
+    // Sync live AudioEmitter components in canonical Entity order.
+    for (ent, em, pos) in validated_emitters {
+        let ent = *ent;
+        let pos = *pos;
+        if !em.enabled || !em.playing {
+            if let Some(binding) = state.remove_emitter_voice(ent) {
+                state.stop(binding.handle);
+            }
+            continue;
+        }
+
+        let cue = build_emitter_cue(em, pos);
+
+        if let Some(binding) = state.emitter_voice(ent) {
+            if binding.clip_id == em.clip_id {
+                if state.is_voice_active(binding.handle) {
+                    state.update_voice_params(
+                        binding.handle,
+                        pos,
+                        em.gain,
+                        em.pitch,
+                        em.pan,
+                        em.min_dist_m,
+                        em.max_dist_m,
+                        em.occlusion,
+                        em.spatial,
+                    )?;
+                    continue;
+                }
+                if !emitter_clip_can_loop(&state.bank, em)
+                    || !state.can_resume_cue_with(&cue, cfg, &listener)
+                {
+                    // Either the voice finished naturally on a non-looping (or non-loopable
+                    // PCM) emitter, or a looping emitter's voice was stolen and capacity/cull/
+                    // cooldown does not yet allow a non-thrashing resume.
+                    continue;
+                }
+                // Looping emitter lost its voice and can cleanly re-acquire one now.
+            } else {
+                state.stop(binding.handle);
+                state.remove_emitter_voice(ent);
+            }
+        }
+
+        if let Some(vh) = state.play(&cue)? {
+            state.set_emitter_voice(ent, vh, em.clip_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Deterministic fixed-timestep audio system scheduled as `audio::step`.
 pub fn step_audio(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let dt = ctx.dt();
@@ -249,6 +361,32 @@ pub fn step_audio(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         return Ok(());
     }
 
+    let listener = active_listener.unwrap_or_default();
+
+    // Fast path: if `next_generation` has headroom for every enabled+playing emitter in this tick,
+    // `sync_emitters_pass` can never hit generation exhaustion (zero extra work or cloning).
+    // Slow path (within `max_possible_plays` of `u64::MAX`): run an exact non-bank-cloning dry-run
+    // with rollback BEFORE advancing `ctx.rng()` or committing any mutation to `AudioStore`.
+    let max_possible_plays = validated_emitters
+        .iter()
+        .filter(|(_, em, _)| em.enabled && em.playing)
+        .count() as u64;
+    let needs_dry_run = max_possible_plays > 0
+        && !ctx
+            .opaque::<AudioStore>()?
+            .state
+            .has_generation_headroom(max_possible_plays);
+    if needs_dry_run {
+        let dry_res = {
+            let mut store = ctx.opaque_mut::<AudioStore>()?;
+            let saved = store.state.save_sync_rollback();
+            let res = sync_emitters_pass(&mut store.state, &cfg, listener, &validated_emitters);
+            store.state.restore_sync_rollback(saved);
+            res
+        };
+        dry_res?;
+    }
+
     let derived_seed = ctx.rng().next_u64() | 1;
     let events = {
         let mut store = ctx.opaque_mut::<AudioStore>()?;
@@ -258,81 +396,7 @@ pub fn step_audio(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         {
             store.state.seed = derived_seed;
         }
-        store.state.set_config(cfg.clone())?;
-        store
-            .state
-            .set_listener(active_listener.unwrap_or_default())?;
-
-        // Reconcile orphaned emitter bindings (despawned entities or removed AudioEmitter components).
-        let live_keys: BTreeSet<(u32, u32)> = validated_emitters
-            .iter()
-            .map(|(e, _, _)| (e.index, e.generation))
-            .collect();
-        let existing_keys = store.state.emitter_keys();
-        for (idx, ent_gen) in existing_keys {
-            if !live_keys.contains(&(idx, ent_gen)) {
-                let ent = Entity {
-                    index: idx,
-                    generation: ent_gen,
-                };
-                if let Some(binding) = store.state.remove_emitter_voice(ent) {
-                    store.state.stop(binding.handle);
-                }
-            }
-        }
-
-        // Sync live AudioEmitter components in canonical Entity order.
-        for (ent, em, pos) in validated_emitters {
-            if !em.enabled || !em.playing {
-                if let Some(binding) = store.state.remove_emitter_voice(ent) {
-                    store.state.stop(binding.handle);
-                }
-                continue;
-            }
-
-            if let Some(binding) = store.state.emitter_voice(ent) {
-                if binding.clip_id == em.clip_id {
-                    if store.state.is_voice_active(binding.handle) {
-                        store.state.update_voice_params(
-                            binding.handle,
-                            pos,
-                            em.gain,
-                            em.pitch,
-                            em.pan,
-                            em.min_dist_m,
-                            em.max_dist_m,
-                            em.occlusion,
-                            em.spatial,
-                        )?;
-                    }
-                    // If voice already finished naturally on a non-looping emitter, keep binding
-                    // so we do not re-trigger every tick until `playing` flips false or `clip_id` changes.
-                    continue;
-                } else {
-                    store.state.stop(binding.handle);
-                    store.state.remove_emitter_voice(ent);
-                }
-            }
-
-            let cue = Cue {
-                clip_id: em.clip_id,
-                bus: Some(em.bus),
-                gain: em.gain,
-                pitch: em.pitch,
-                pan: em.pan,
-                spatial: em.spatial,
-                position: pos,
-                min_dist_m: em.min_dist_m,
-                max_dist_m: em.max_dist_m,
-                occlusion: em.occlusion,
-                priority: em.priority,
-                looping: Some(em.looping),
-                ..Cue::default()
-            };
-            if let Some(vh) = store.state.play(&cue)? {
-                store.state.set_emitter_voice(ent, vh, em.clip_id)?;
-            }
-        }
+        sync_emitters_pass(&mut store.state, &cfg, listener, &validated_emitters)?;
 
         // Accumulate 48 kHz frames and mix full 256-sample blocks ONLY when `mix_in_step` is enabled.
         // When `mix_in_step == false`, the host drives blocks directly via `AudioCursor::mix_block`
