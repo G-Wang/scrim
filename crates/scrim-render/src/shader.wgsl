@@ -1414,7 +1414,31 @@ fn sample_refraction(
         if (bitcast<u32>(cand_uv.x) & 0x7F800000u) != 0x7F800000u
             && (bitcast<u32>(cand_uv.y) & 0x7F800000u) != 0x7F800000u
         {
-            refr_uv = clamp(cand_uv, half_tex, vec2<f32>(1.0) - half_tex);
+            // Smoothly shorten screen-space displacement along each axis as a refracted
+            // sample approaches the viewport edge in its travel direction: C^1 border strip
+            // over headroom in [0, 3 * |delta|] (0.5x linear ramp on [0, |delta|], quadratic
+            // knee on [|delta|, 3 * |delta|]) keeps interior refraction bit-exact for
+            // headroom >= 3 * |delta| while maintaining >= 0.5x screen-space sampling slope
+            // at the border for fixed delta so edge rows never flatten into a stretched band.
+            let delta = clamp(cand_uv, vec2<f32>(-1e4), vec2<f32>(1e4)) - base_uv;
+            let disp_abs = abs(delta);
+            let headroom = max(
+                select(
+                    base_uv - half_tex,
+                    (vec2<f32>(1.0) - half_tex) - base_uv,
+                    delta >= vec2<f32>(0.0),
+                ),
+                vec2<f32>(0.0),
+            );
+            let x = headroom / max(2.0 * disp_abs, vec2<f32>(1e-7));
+            let knee = max(vec2<f32>(0.5) - abs(x - vec2<f32>(1.0)), vec2<f32>(0.0));
+            let edge_scale = select(
+                vec2<f32>(0.0),
+                clamp(min(x, vec2<f32>(1.0)) - 0.5 * knee * knee, vec2<f32>(0.0), vec2<f32>(1.0)),
+                disp_abs > vec2<f32>(1e-7),
+            );
+            let adj_uv = select(base_uv + delta * edge_scale, cand_uv, headroom >= 3.0 * disp_abs);
+            refr_uv = clamp(adj_uv, half_tex, vec2<f32>(1.0) - half_tex);
         }
     }
 
