@@ -25,10 +25,12 @@
 //!
 //! # Pass Scope
 //!
-//! `eval_surface` runs in the main and planar-reflection color passes. Directional/point
-//! shadow maps and occluded-highlight depth silhouettes evaluate `alpha_cutoff` solely from
-//! base `albedo[3] * base_color_texture.a` (set `cast_shadow = false` for procedural
-//! dissolve effects or author shadow holes in `base_color_texture`).
+//! `eval_surface` runs in the main color pass, planar-reflection pass,
+//! `Renderer::bake_reflection_probe`, and `Renderer::pick_visible_instance*` (`fs_pick`,
+//! opaque/alpha-cutout only). Directional/point shadow maps and occluded-highlight depth
+//! silhouettes evaluate `alpha_cutoff` solely from base `albedo[3] * base_color_texture.a` (set
+//! `cast_shadow = false` for procedural dissolve effects or author shadow holes in
+//! `base_color_texture`).
 
 use crate::ir::render_err;
 use scrim_core::Error;
@@ -61,6 +63,21 @@ pub const MAX_REGISTERED_SURFACE_SHADER_BYTES: usize = 512 * 1024;
 pub const MAX_FRAME_SURFACE_SHADERS: usize = 16;
 
 /// Maximum UTF-8 byte length of a single [`SurfaceShaderData`] WGSL snippet (`16 KiB`).
+///
+/// Enforced directly during `serde` deserialization and CPU preflight scanning so retained
+/// Render IR stays allocation-bounded, snippets spliced into Scrim's `shader.wgsl` template
+/// (1 module per snippet hash, separate pipelines per variant) compile rapidly through Naga and
+/// GPU/Lavapipe drivers within `scrim-render`'s LRU cache, and `eval_surface` remains a focused
+/// material hook rather than a monolithic uber-shader. Split unrelated materials across distinct
+/// keys (up to [`MAX_FRAME_SURFACE_SHADERS`] active per frame), share parameterized variants via
+/// `Material::surface_params` (`[[f32; 4]; 4]`), bake static surface detail into PBR textures /
+/// `micro_detail_texture`, drive dynamic world-space grids with `SurfaceFieldConfig`, and enable
+/// `scrim-kit`'s opt-in `surface-authoring` Cargo feature to keep annotated multi-fragment WGSL
+/// editable offline (`build_surface_shader*` compacts comments and whitespace to fit `<= 16 KiB`,
+/// enriches line-level preflight errors with `[origin frag:line]`, and returns a `SurfaceSourceMap` whose
+/// `remap_error_message` maps `scrim-render` Naga compile errors back to exact
+/// `(fragment, line, col)` locations, while `compact_surface_fragments` reports per-fragment byte
+/// budgets even when oversized).
 pub const MAX_SURFACE_SHADER_BYTES: usize = 16 * 1024;
 
 /// Read-only CPU budget summary of registered vs. referenced [`SurfaceShaderData`]
@@ -191,8 +208,10 @@ pub fn parse_surface_diagnostic_spans(error_message: &str) -> Vec<SurfaceDiagnos
 /// rejecting forbidden declarations and internal symbol references, and computes a canonical
 /// 128-bit dual-prime FNV-1a content hash.
 ///
-/// `eval_surface` executes in main and planar-reflection color passes; shadow-map and
-/// occluded-highlight cutouts follow base `albedo[3] * base_color_texture.a`.
+/// `eval_surface` executes in the main color pass, planar-reflection pass,
+/// `Renderer::bake_reflection_probe`, and `Renderer::pick_visible_instance*` (`fs_pick`,
+/// opaque/alpha-cutout only); directional/point shadow maps and occluded-highlight silhouettes
+/// evaluate `alpha_cutoff` from base `albedo[3] * base_color_texture.a`.
 ///
 /// **Platform note (Apple Silicon Metal):** When densely overlapping thin primitives evaluate
 /// screen-space quad derivatives (`fwidth` / `dpdx` / `dpdy`), Metal can vary a handful of

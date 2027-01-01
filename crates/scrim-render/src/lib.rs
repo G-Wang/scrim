@@ -151,13 +151,14 @@
 //! derivatives (`fwidth`, `dpdx`, `dpdy`) work cleanly under strict WGSL uniformity.
 //! Outputs are sanitized (`albedo`, `roughness`, `metallic`, `emissive`, `normal_offset`,
 //! `alpha`) and fed back into Scrim's full PBR lighting, shadows, LTC area lights, planar
-//! reflections, skinning, billboards, and HDR post-FX pipeline. `eval_surface` runs in main
-//! and planar-reflection color passes; directional/point shadow maps and occluded-highlight
-//! silhouettes test `alpha_cutoff` against base `albedo[3] * base_color_texture.a` (set
-//! `cast_shadow = false` for procedural dissolve effects). Unreferenced registered entries
-//! incur zero WGSL compilation or pipeline overhead; call `Renderer::warm_passes`
-//! (or `warm_passes_for_size` / `*_prepared`) before frame 0 to pre-build built-in
-//! HDR/post-FX, refraction, planar-reflection, shadow-atlas, skinning, SDR
+//! reflections, skinning, billboards, and HDR post-FX pipeline. `eval_surface` runs in the
+//! main color pass, planar-reflection pass, `Renderer::bake_reflection_probe`, and
+//! `Renderer::pick_visible_instance*` (`fs_pick`, opaque/alpha-cutout only); directional/point
+//! shadow maps and occluded-highlight silhouettes test `alpha_cutoff` against base
+//! `albedo[3] * base_color_texture.a` (set `cast_shadow = false` for procedural dissolve
+//! effects). Unreferenced registered entries incur zero WGSL compilation or pipeline overhead;
+//! call `Renderer::warm_passes` (or `warm_passes_for_size` / `*_prepared`) before frame 0 to
+//! pre-build built-in HDR/post-FX, refraction, planar-reflection, shadow-atlas, skinning, SDR
 //! `transparent_background`, and `occluded_highlight` pipelines/targets, and pair
 //! with `Renderer::warm_surface_shaders` (or `warm_surface_shaders_prepared`) to
 //! pre-compile custom `SurfaceShader` variants. Inspect live per-frame setup and
