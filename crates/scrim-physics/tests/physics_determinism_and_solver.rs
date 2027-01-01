@@ -2551,3 +2551,552 @@ fn regression_pass2_broadphase_ramps_crests_and_clamp_edge_cases() {
         );
     }
 }
+
+#[test]
+fn issue_339_adaptive_broadphase_axis_bounds_comparisons_and_matches_brute_force() {
+    use scrim_math::hash::Fnv1a64;
+    use scrim_physics::{
+        BroadphaseAxis, BroadphasePassKind, BroadphaseSample, BroadphaseTotals,
+        attach_broadphase_trace, attach_broadphase_trace_with_limit, broadphase_trace,
+        broadphase_trace_mut, detach_broadphase_trace,
+    };
+
+    // 1. Exact #339 repro: 4,096 disjoint stationary spheres along X, Y, and Z (spacing 0.125, r 0.05).
+    //    Every axis must select its long axis across ALL substeps AND the residual sweep, achieving
+    //    exactly N - 1 = 4,095 interval checks, 0 orthogonal overlap checks, and 0 surviving pairs.
+    for (dir, expected_axis) in [
+        (Vec3::X, BroadphaseAxis::X),
+        (Vec3::Y, BroadphaseAxis::Y),
+        (Vec3::Z, BroadphaseAxis::Z),
+    ] {
+        let app = physics_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<PhysicsConfig>()
+            .unwrap()
+            .gravity = Vec3::ZERO;
+        let substeps = sim.world.try_resource::<PhysicsConfig>().unwrap().substeps;
+        attach_broadphase_trace(&mut sim);
+
+        let n = 4096usize;
+        for i in 0..n {
+            let e = sim.world.spawn();
+            sim.world
+                .insert(e, Transform::from_translation(dir * (i as f32 * 0.125)));
+            sim.world.insert(e, RigidBody::dynamic(1.0));
+            sim.world.insert(e, Collider::sphere(0.05));
+        }
+
+        sim.step().unwrap();
+        let tel = sim.world.try_resource::<PhysicsTelemetry>().unwrap();
+        assert_eq!(
+            (tel.active_bodies, tel.broadphase_pairs, tel.contact_count),
+            (n as u32, 0, 0),
+            "4,096 disjoint bodies along {dir:?} must report zero pairs/contacts"
+        );
+        drop(tel);
+
+        let trace = broadphase_trace(&sim).expect("broadphase trace attached");
+        assert_eq!(trace.last_tick(), Some(0));
+        let last: Vec<BroadphaseSample> = trace.last_tick_samples().copied().collect();
+        assert_eq!(
+            last.len(),
+            substeps as usize + 1,
+            "expected {substeps} substeps + 1 residual sweep"
+        );
+        for (idx, s) in last.iter().enumerate() {
+            let expected_pass = if idx < substeps as usize {
+                BroadphasePassKind::Substep(idx as u32)
+            } else {
+                BroadphasePassKind::Residual
+            };
+            assert_eq!(s.tick, 0);
+            assert_eq!(s.pass, expected_pass);
+            assert_eq!(
+                s.sweep_axis, expected_axis,
+                "row along {dir:?} must choose {expected_axis:?} on {expected_pass:?}"
+            );
+            assert_eq!(s.body_count, n as u32);
+            assert_eq!(
+                s.interval_checks,
+                (n - 1) as u64,
+                "disjoint 4,096-body row along {dir:?} must break immediately on every neighbor"
+            );
+            assert_eq!(
+                s.overlap_checks, 0,
+                "disjoint 4,096-body row along {dir:?} must do zero orthogonal overlap checks"
+            );
+            assert_eq!(s.surviving_pairs, 0);
+        }
+        assert_eq!(
+            trace.last_tick_totals(),
+            BroadphaseTotals {
+                sweep_count: substeps as usize + 1,
+                interval_checks: ((n - 1) * (substeps as usize + 1)) as u64,
+                overlap_checks: 0,
+                surviving_pairs: 0,
+            }
+        );
+    }
+
+    // 2. Narrow strip: 8 columns along X × 512 rows along Z (4,096 disjoint spheres).
+    //    Adaptive SAP picks Z; exact orthogonal overlap checks per sweep = 512 * (8 * 7 / 2) = 14,336
+    //    (>70x below X-axis sweep's >1,046,000 overlap checks).
+    {
+        let app = physics_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<PhysicsConfig>()
+            .unwrap()
+            .gravity = Vec3::ZERO;
+        attach_broadphase_trace(&mut sim);
+        for row in 0..512usize {
+            for col in 0..8usize {
+                let e = sim.world.spawn();
+                sim.world.insert(
+                    e,
+                    Transform::from_translation(Vec3::new(
+                        col as f32 * 0.125,
+                        0.0,
+                        row as f32 * 0.125,
+                    )),
+                );
+                sim.world.insert(e, RigidBody::dynamic(1.0));
+                sim.world.insert(e, Collider::sphere(0.05));
+            }
+        }
+        sim.step().unwrap();
+        let trace = broadphase_trace(&sim).unwrap();
+        for s in trace.last_tick_samples() {
+            assert_eq!(s.sweep_axis, BroadphaseAxis::Z);
+            assert_eq!(s.surviving_pairs, 0);
+            assert_eq!(s.overlap_checks, 512 * (8 * 7 / 2));
+            assert!(
+                s.interval_checks <= 20_000,
+                "8x512 Z strip interval checks too high: {}",
+                s.interval_checks
+            );
+        }
+    }
+
+    // 3. Square 64×64 XZ grid (4,096 disjoint spheres): deterministic X tie-break & exact check count.
+    {
+        let app = physics_app(30);
+        let mut sim = default_sim(&app);
+        sim.world
+            .try_resource_mut::<PhysicsConfig>()
+            .unwrap()
+            .gravity = Vec3::ZERO;
+        attach_broadphase_trace(&mut sim);
+        for row in 0..64usize {
+            for col in 0..64usize {
+                let e = sim.world.spawn();
+                sim.world.insert(
+                    e,
+                    Transform::from_translation(Vec3::new(
+                        col as f32 * 0.125,
+                        0.0,
+                        row as f32 * 0.125,
+                    )),
+                );
+                sim.world.insert(e, RigidBody::dynamic(1.0));
+                sim.world.insert(e, Collider::sphere(0.05));
+            }
+        }
+        sim.step().unwrap();
+        let trace = broadphase_trace(&sim).unwrap();
+        for s in trace.last_tick_samples() {
+            assert_eq!(s.sweep_axis, BroadphaseAxis::X);
+            assert_eq!(s.surviving_pairs, 0);
+            assert_eq!(s.overlap_checks, 64 * (64 * 63 / 2));
+            assert!(
+                s.interval_checks <= 135_000,
+                "64x64 grid interval_checks too high: {}",
+                s.interval_checks
+            );
+        }
+    }
+
+    // 4. Exact boundary touches + overlapping mixed shapes (spheres, rotated cuboids, capsules,
+    //    cylinders) elongated along Z: surviving broadphase pair count and ContactEvents must match
+    //    independent O(N^2) brute-force AABB + narrowphase verification identically.
+    {
+        let app = physics_app(60);
+        let mut sim = default_sim(&app);
+        {
+            let mut cfg = sim.world.try_resource_mut::<PhysicsConfig>().unwrap();
+            cfg.gravity = Vec3::ZERO;
+            cfg.substeps = 1;
+        }
+        attach_broadphase_trace(&mut sim);
+
+        let specs: Vec<(Vec3, Quat, Collider)> = vec![
+            // Exact touching spheres along Z (dist = 0.2 == r1 + r2)
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                Collider::sphere(0.1),
+            ),
+            (
+                Vec3::new(0.0, 0.0, 0.2),
+                Quat::IDENTITY,
+                Collider::sphere(0.1),
+            ),
+            // Overlapping rotated cuboid + sphere
+            (
+                Vec3::new(0.0, 0.0, 2.0),
+                quat_from_rotation_y(0.6),
+                Collider::cuboid(0.25, 0.15, 0.20),
+            ),
+            (
+                Vec3::new(0.1, 0.0, 2.2),
+                Quat::IDENTITY,
+                Collider::sphere(0.18),
+            ),
+            // Overlapping capsule + cylinder
+            (
+                Vec3::new(0.0, 0.0, 5.0),
+                quat_from_rotation_x(0.4),
+                Collider::capsule(0.12, 0.25),
+            ),
+            (
+                Vec3::new(0.05, 0.0, 5.12),
+                quat_from_rotation_z(0.25),
+                Collider::cylinder(0.15, 0.20),
+            ),
+            // Exact X-axis touching cuboids at z = 10.0
+            (
+                Vec3::new(-0.25, 0.0, 10.0),
+                Quat::IDENTITY,
+                Collider::cuboid(0.25, 0.25, 0.25),
+            ),
+            (
+                Vec3::new(0.25, 0.0, 10.0),
+                Quat::IDENTITY,
+                Collider::cuboid(0.25, 0.25, 0.25),
+            ),
+            // Isolated distant anchors along Z so Z is unambiguously the chosen sweep axis
+            (
+                Vec3::new(0.0, 0.0, 25.0),
+                Quat::IDENTITY,
+                Collider::sphere(0.1),
+            ),
+            (
+                Vec3::new(0.0, 0.0, 40.0),
+                Quat::IDENTITY,
+                Collider::sphere(0.1),
+            ),
+        ];
+
+        let mut init_aabbs = Vec::with_capacity(specs.len());
+        let mut init_shapes = Vec::with_capacity(specs.len());
+        for (pos, rot, col) in &specs {
+            let e = sim.world.spawn();
+            sim.world.insert(
+                e,
+                Transform {
+                    translation: *pos,
+                    rotation: *rot,
+                    scale: Vec3::ONE,
+                },
+            );
+            sim.world.insert(e, RigidBody::dynamic(1.0));
+            sim.world.insert(e, col.clone());
+            let ws = WorldShape::from_pose(*pos, *rot, col);
+            init_aabbs.push((e, ws.aabb()));
+            init_shapes.push((e, ws));
+        }
+
+        // Brute-force AABB pairs & narrowphase contacts on initial static-velocity poses (substep 0).
+        let mut brute_pairs = 0u32;
+        let mut brute_contacts = Vec::new();
+        for i in 0..init_aabbs.len() {
+            for j in (i + 1)..init_aabbs.len() {
+                if init_aabbs[i].1.overlaps(&init_aabbs[j].1) {
+                    brute_pairs += 1;
+                    if collide_shapes(init_shapes[i].1, init_shapes[j].1).is_some() {
+                        brute_contacts.push((init_shapes[i].0, Some(init_shapes[j].0)));
+                    }
+                }
+            }
+        }
+        assert!(
+            brute_pairs >= 4,
+            "expected exact touches + overlapping pairs"
+        );
+
+        sim.step().unwrap();
+        let trace = broadphase_trace(&sim).unwrap();
+        let last: Vec<BroadphaseSample> = trace.last_tick_samples().copied().collect();
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[0].pass, BroadphasePassKind::Substep(0));
+        assert_eq!(last[0].sweep_axis, BroadphaseAxis::Z);
+        assert_eq!(
+            last[0].surviving_pairs, brute_pairs,
+            "Z-axis broadphase surviving pairs must match O(N^2) brute-force AABB count"
+        );
+        assert_eq!(last[1].pass, BroadphasePassKind::Residual);
+        assert_eq!(last[1].sweep_axis, BroadphaseAxis::Z);
+        assert_eq!(last[1].body_count, specs.len() as u32);
+        drop(trace);
+
+        let tel = sim.world.try_resource::<PhysicsTelemetry>().unwrap();
+        assert_eq!(tel.broadphase_pairs, brute_pairs);
+        drop(tel);
+
+        let events: Vec<(scrim_core::Entity, Option<scrim_core::Entity>)> = sim
+            .world
+            .events::<ContactEvent>()
+            .iter_window()
+            .map(|ev| (ev.a, ev.b))
+            .collect();
+        assert_eq!(
+            events, brute_contacts,
+            "canonical ContactEvent entity pairs under Z-axis sweep must match brute force"
+        );
+    }
+
+    // 5. Hash/snapshot/schema/layout invisibility (both PLUGIN and ANGULAR_PLUGIN), pause,
+    //    live mid-tick E-PHYSICS rollback atomicity, Sim::restore() auto-clear, multi-tick ring
+    //    eviction (`max_samples = 2` & `0`) with clipped `last_tick_totals()`, drain, clear,
+    //    detach, and exhaustive `BroadphaseSample::hash_into` field coverage.
+    {
+        for use_angular in [false, true] {
+            let mut app = App::new();
+            app.tick_hz = 60;
+            if use_angular {
+                app.plugin(&scrim_physics::ANGULAR_PLUGIN);
+            } else {
+                app.plugin(&scrim_physics::PLUGIN);
+            }
+            let build_world = || {
+                let mut s = default_sim(&app);
+                s.world.try_resource_mut::<PhysicsConfig>().unwrap().floor_y = Some(0.0);
+                for i in 0..8 {
+                    let e = s.world.spawn();
+                    s.world.insert(
+                        e,
+                        Transform::from_translation(Vec3::new(0.0, 0.5, i as f32 * 0.4)),
+                    );
+                    s.world.insert(e, RigidBody::dynamic(1.0));
+                    s.world.insert(e, Collider::sphere(0.15));
+                    if use_angular {
+                        s.world
+                            .insert(e, scrim_physics::AngularBody::solid_sphere(1.0, 0.15));
+                    }
+                }
+                s
+            };
+
+            let mut untraced = build_world();
+            let mut traced = build_world();
+            assert!(broadphase_trace(&traced).is_none());
+            assert!(attach_broadphase_trace(&mut traced).is_none());
+
+            assert_eq!(traced.schema_hash(), untraced.schema_hash());
+            assert_eq!(traced.layout_id(), untraced.layout_id());
+
+            for _ in 0..3 {
+                untraced.step().unwrap();
+                traced.step().unwrap();
+                assert_eq!(traced.hash().unwrap(), untraced.hash().unwrap());
+                assert_eq!(traced.snapshot(), untraced.snapshot());
+            }
+            if use_angular {
+                continue;
+            }
+
+            let snap_tick3 = traced.snapshot();
+            let before_pause_len = broadphase_trace(&traced).unwrap().samples().len();
+            assert_eq!(before_pause_len, 3 * 3); // default substeps=2 => 3 sweeps/tick
+
+            // Pause (`dt == 0.0`): commits empty tick, preserves existing samples.
+            traced.world.try_resource_mut::<Time>().unwrap().paused = true;
+            traced.step().unwrap();
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert_eq!(t.last_tick(), Some(3));
+                assert_eq!(t.last_tick_samples().count(), 0);
+                assert_eq!(t.last_tick_totals(), BroadphaseTotals::default());
+                assert_eq!(t.samples().len(), before_pause_len);
+            }
+            traced.world.try_resource_mut::<Time>().unwrap().paused = false;
+
+            // Live mid-tick E-PHYSICS rollback AFTER `begin_staged` and `stage_sample` execute:
+            // finite `-f32::MAX` Y with `mass = 1_000_000.0` (`inv_mass = 1e-6`) passes step 1
+            // validation, runs substep broadphase staging, then overflows
+            // `corr_mag = f32::MAX * baumgarte / inv_mass = +inf` during Baumgarte so step 4
+            // fails with `produced non-finite physics state` before `commit_staged()`.
+            let before_err_trace = broadphase_trace(&traced).unwrap().clone();
+            let overflow_body = traced.world.spawn();
+            traced.world.insert(
+                overflow_body,
+                Transform::from_translation(Vec3::new(0.0, -f32::MAX, 0.0)),
+            );
+            traced
+                .world
+                .insert(overflow_body, RigidBody::dynamic(1_000_000.0));
+            traced.world.insert(overflow_body, Collider::sphere(0.15));
+            let mid_err = traced
+                .step()
+                .expect_err("mid-tick non-finite overflow must fail E-PHYSICS");
+            assert_eq!(mid_err.code, "E-PHYSICS");
+            assert!(
+                mid_err
+                    .message
+                    .contains("produced non-finite physics state"),
+                "expected mid-tick non-finite failure after staging, got: {mid_err:?}"
+            );
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert_eq!(*t, before_err_trace);
+                assert_eq!(t.samples().len(), before_pause_len);
+                assert_eq!(t.last_tick(), Some(3));
+                assert_eq!(t.last_tick_samples().count(), 0);
+                assert_eq!(t.dropped(), 0);
+            }
+
+            // `Sim::restore()` auto-clears buffered samples cleanly.
+            traced.restore(&snap_tick3).unwrap();
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert!(t.samples().is_empty());
+                assert_eq!(t.last_tick(), None);
+                assert_eq!(t.dropped(), 0);
+            }
+
+            // Multi-tick ring eviction with `max_samples = 2` (each tick emits 3 sweeps):
+            // tick A retains last 2 (drops 1); tick B evicts all of tick A + its own Substep(0)
+            // (total dropped = 4), and `last_tick_totals()` sums only tick B's 2 retained sweeps.
+            let prev = attach_broadphase_trace_with_limit(&mut traced, 2);
+            assert!(prev.is_some());
+            traced.step().unwrap();
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert_eq!(t.max_samples(), 2);
+                assert_eq!(t.samples().len(), 2);
+                assert_eq!(t.last_tick_samples().count(), 2);
+                assert_eq!(t.dropped(), 1);
+                let retained: Vec<BroadphasePassKind> =
+                    t.last_tick_samples().map(|s| s.pass).collect();
+                assert_eq!(
+                    retained,
+                    vec![BroadphasePassKind::Substep(1), BroadphasePassKind::Residual]
+                );
+            }
+            let tick_after_first = broadphase_trace(&traced).unwrap().last_tick().unwrap();
+            traced.step().unwrap();
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert_eq!(t.last_tick(), Some(tick_after_first + 1));
+                assert_eq!(t.samples().len(), 2);
+                assert_eq!(t.last_tick_samples().count(), 2);
+                assert_eq!(t.dropped(), 4);
+                let retained: Vec<BroadphaseSample> = t.last_tick_samples().copied().collect();
+                assert_eq!(retained.len(), 2);
+                assert_eq!(retained[0].tick, tick_after_first + 1);
+                assert_eq!(retained[0].pass, BroadphasePassKind::Substep(1));
+                assert_eq!(retained[1].tick, tick_after_first + 1);
+                assert_eq!(retained[1].pass, BroadphasePassKind::Residual);
+                assert_eq!(
+                    t.last_tick_totals(),
+                    BroadphaseTotals {
+                        sweep_count: 2,
+                        interval_checks: retained[0].interval_checks + retained[1].interval_checks,
+                        overlap_checks: retained[0].overlap_checks + retained[1].overlap_checks,
+                        surviving_pairs: u64::from(retained[0].surviving_pairs)
+                            + u64::from(retained[1].surviving_pairs),
+                    }
+                );
+            }
+
+            let drained = broadphase_trace_mut(&mut traced).unwrap().drain();
+            assert_eq!(drained.len(), 2);
+            assert_eq!(
+                broadphase_trace(&traced)
+                    .unwrap()
+                    .last_tick_samples()
+                    .count(),
+                0
+            );
+            broadphase_trace_mut(&mut traced).unwrap().clear();
+            assert_eq!(broadphase_trace(&traced).unwrap().last_tick(), None);
+
+            // `max_samples = 0`: counts drops without storing samples.
+            attach_broadphase_trace_with_limit(&mut traced, 0);
+            traced.step().unwrap();
+            {
+                let t = broadphase_trace(&traced).unwrap();
+                assert!(t.samples().is_empty());
+                assert_eq!(t.dropped(), 3);
+                assert_eq!(t.last_tick_totals(), BroadphaseTotals::default());
+            }
+
+            // Detach returns observer and leaves simulation detached.
+            let detached = detach_broadphase_trace(&mut traced);
+            assert!(detached.is_some());
+            assert!(broadphase_trace(&traced).is_none());
+        }
+
+        // `BroadphaseSample::hash_into` distinguishes every single field and enum variant.
+        let hash_of = |s: BroadphaseSample| {
+            let mut h = Fnv1a64::new();
+            s.hash_into(&mut h);
+            h.finish()
+        };
+        let base = BroadphaseSample {
+            tick: 1,
+            pass: BroadphasePassKind::Substep(0),
+            sweep_axis: BroadphaseAxis::X,
+            body_count: 10,
+            interval_checks: 9,
+            overlap_checks: 0,
+            surviving_pairs: 0,
+        };
+        let variants = [
+            BroadphaseSample { tick: 2, ..base },
+            BroadphaseSample {
+                pass: BroadphasePassKind::Substep(1),
+                ..base
+            },
+            BroadphaseSample {
+                pass: BroadphasePassKind::Residual,
+                ..base
+            },
+            BroadphaseSample {
+                sweep_axis: BroadphaseAxis::Y,
+                ..base
+            },
+            BroadphaseSample {
+                sweep_axis: BroadphaseAxis::Z,
+                ..base
+            },
+            BroadphaseSample {
+                body_count: 11,
+                ..base
+            },
+            BroadphaseSample {
+                interval_checks: 10,
+                ..base
+            },
+            BroadphaseSample {
+                overlap_checks: 1,
+                ..base
+            },
+            BroadphaseSample {
+                surviving_pairs: 1,
+                ..base
+            },
+        ];
+        let base_h = hash_of(base);
+        for (idx, v) in variants.iter().enumerate() {
+            assert_ne!(
+                base_h,
+                hash_of(*v),
+                "hash_into variant {idx} collided with base"
+            );
+        }
+        assert_ne!(hash_of(variants[1]), hash_of(variants[2]));
+        assert_ne!(hash_of(variants[3]), hash_of(variants[4]));
+    }
+}
