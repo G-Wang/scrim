@@ -166,6 +166,12 @@ rest transforms, joint indices and bind pose before tuning a solver.
 
 - For a point target, start with `solve_two_bone_ik`.
   For an offset grip, specify the socket relative to the effector.
+  When the preferred orientation is reachable but bends the end link past an
+  authored cone relative to the incoming segment, use
+  [`solve_two_bone_socket_swing_ik`](../crates/scrim-anim/tests/socket_swing_ik.rs)
+  with a caller-supplied `EndSwingLimit` (`axis_local`, `max_angle_rad`) and
+  inspect `swing_angle_rad`, `swing_limited`, `socket.twist_limited`,
+  `socket.reach_limited`, and `socket.position_error`.
   For two grips on a shared handle, see
   [`solve_two_bone_paired_socket_ik`](../crates/scrim-anim/tests/paired_socket_ik.rs).
   Check the two socket residuals, including a deliberately unreachable target.
