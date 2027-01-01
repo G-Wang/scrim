@@ -1152,3 +1152,914 @@ fn loader_rejects_extends_cycles_depth_caps_and_symlinks() {
     .unwrap();
     assert_eq!(validate_scene(&sc, &world).unwrap_err().code, "E-SCENE");
 }
+
+mod diamond_dag_fixture {
+    use scrim_core::{Entity, reflect};
+
+    reflect! {
+        pub struct D0 {
+            pub target: Option<Entity> = None,
+            pub code: u32 = 0,
+        }
+    }
+
+    macro_rules! def_diamond_level {
+        ($name:ident, $child:ident) => {
+            reflect! {
+                pub struct $name {
+                    pub left: Vec<$child> = Vec::new(),
+                    pub right: Vec<$child> = Vec::new(),
+                }
+            }
+        };
+    }
+
+    def_diamond_level!(D1, D0);
+    def_diamond_level!(D2, D1);
+    def_diamond_level!(D3, D2);
+    def_diamond_level!(D4, D3);
+    def_diamond_level!(D5, D4);
+    def_diamond_level!(D6, D5);
+    def_diamond_level!(D7, D6);
+    def_diamond_level!(D8, D7);
+    def_diamond_level!(D9, D8);
+    def_diamond_level!(D10, D9);
+    def_diamond_level!(D11, D10);
+    def_diamond_level!(D12, D11);
+    def_diamond_level!(D13, D12);
+    def_diamond_level!(D14, D13);
+    def_diamond_level!(D15, D14);
+    def_diamond_level!(D16, D15);
+    def_diamond_level!(D17, D16);
+    def_diamond_level!(D18, D17);
+    def_diamond_level!(D19, D18);
+    def_diamond_level!(D20, D19);
+    def_diamond_level!(D21, D20);
+    def_diamond_level!(D22, D21);
+    def_diamond_level!(D23, D22);
+    def_diamond_level!(D24, D23);
+
+    reflect! {
+        pub struct DiamondRoot {
+            pub top: Option<D24> = None,
+            pub direct: Option<D4> = None,
+        }
+    }
+}
+
+mod rec_and_collision_fixture {
+    use scrim_core::scrim_math::spatial::Xform as MathXform;
+    use scrim_core::{Entity, reflect};
+
+    reflect! {
+        pub struct RecNode {
+            pub label: String = String::new(),
+            pub target: Option<Entity> = None,
+            pub next: Vec<RecNode> = Vec::new(),
+        }
+    }
+
+    reflect! {
+        pub struct MutA {
+            pub link: Option<Entity> = None,
+            pub bs: Vec<MutB> = Vec::new(),
+        }
+    }
+
+    reflect! {
+        pub struct MutB {
+            pub peer: Option<Entity> = None,
+            pub as_: Vec<MutA> = Vec::new(),
+        }
+    }
+
+    pub mod alpha {
+        use scrim_core::{Entity, reflect};
+        reflect! {
+            pub struct Payload {
+                pub target: Option<Entity> = None,
+            }
+        }
+    }
+
+    pub mod beta {
+        use scrim_core::reflect;
+        reflect! {
+            pub struct Payload {
+                pub target: u32 = 0,
+            }
+        }
+    }
+
+    pub mod shadow {
+        use scrim_core::{Entity, reflect};
+        reflect! {
+            pub struct Xform {
+                pub target: Option<Entity> = None,
+            }
+        }
+    }
+
+    #[allow(non_camel_case_types)]
+    pub mod empty_shadow {
+        use scrim_core::reflect;
+        reflect! {
+            pub struct entity {}
+        }
+        reflect! {
+            pub struct Xform {}
+        }
+    }
+
+    pub mod bad_parent_opt {
+        use scrim_core::{Entity, reflect};
+        reflect! {
+            pub struct Parent {
+                pub entity: Option<Entity> = None,
+            }
+        }
+    }
+
+    pub mod bad_parent_empty {
+        use super::empty_shadow;
+        use scrim_core::reflect;
+        reflect! {
+            pub struct Parent {
+                pub entity: empty_shadow::entity = empty_shadow::entity {},
+            }
+        }
+    }
+
+    reflect! {
+        pub struct EmptyBox {}
+    }
+
+    reflect! {
+        pub struct CollisionHolder {
+            pub a: alpha::Payload = alpha::Payload::default(),
+            pub b: beta::Payload = beta::Payload::default(),
+            pub real_xf: MathXform = MathXform::IDENTITY,
+            pub user_xf: shadow::Xform = shadow::Xform::default(),
+            pub empty: EmptyBox = EmptyBox::default(),
+            pub empty_entity: empty_shadow::entity = empty_shadow::entity {},
+            pub opt_empty_entity: Option<empty_shadow::entity> = None,
+            pub vec_empty_entity: Vec<empty_shadow::entity> = Vec::new(),
+            pub arr_empty_entity: [empty_shadow::entity; 1] = [empty_shadow::entity {}],
+            pub empty_xf: empty_shadow::Xform = empty_shadow::Xform {},
+            pub arr_empty_xf: [empty_shadow::Xform; 1] = [empty_shadow::Xform {}],
+            pub vec_real_xf: Vec<MathXform> = Vec::new(),
+            pub arr_real_entity: [Entity; 1] = [Entity { index: 0, generation: 0 }],
+            pub deep_rec: Option<Vec<[RecNode; 1]>> = None,
+        }
+    }
+}
+
+#[test]
+fn lazy_field_schema_handles_diamond_dag_recursive_types_and_same_named_structs() {
+    use diamond_dag_fixture::DiamondRoot;
+    use rec_and_collision_fixture::{
+        CollisionHolder, MutA, RecNode, bad_parent_empty, bad_parent_opt,
+    };
+
+    let mut app = App::new();
+    app.tick_hz = 60;
+    app.component::<DiamondRoot>()
+        .component::<RecNode>()
+        .component::<MutA>()
+        .component::<CollisionHolder>();
+
+    // 1. 24-level diamond DAG (2^24 leaves if eagerly expanded!) validates & spawns instantaneously.
+    {
+        let mut world = app.world().unwrap();
+        let sc = parse_scene_str(
+            "diamond.toml",
+            r#"
+[[entity]]
+name = "anchor"
+
+[[entity]]
+name = "holder"
+[entity.components.diamond_root]
+top = { left = [{ right = [] }] }
+direct = { left = [{ right = [{ left = [{ right = [{ target = { ref = "anchor" }, code = 7 }] }] }] }] }
+"#,
+        )
+        .unwrap();
+        let spawned = spawn_scene(&sc, &mut world).unwrap();
+        let anchor = spawned.by_name["anchor"];
+        let holder = spawned.by_name["holder"];
+        let root_col = world.column::<DiamondRoot>();
+        let root = root_col.get(holder).unwrap();
+        assert_eq!(root.top.as_ref().unwrap().left.len(), 1);
+        let leaf = &root.direct.as_ref().unwrap().left[0].right[0].left[0].right[0];
+        assert_eq!(leaf.target, Some(anchor));
+        assert_eq!(leaf.code, 7);
+        drop(root_col);
+
+        // Negative: `{ ref = "anchor" }` on non-entity field `code: u32` inside diamond DAG rejected.
+        let bad = parse_scene_str(
+            "diamond_bad.toml",
+            r#"
+[[entity]]
+name = "anchor"
+
+[[entity]]
+name = "holder"
+[entity.components.diamond_root]
+direct = { left = [{ right = [{ left = [{ right = [{ code = { ref = "anchor" } }] }] }] }] }
+"#,
+        )
+        .unwrap();
+        let err = validate_scene(&bad, &world).unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(err.message.contains("got `u32`"), "unexpected: {err}");
+    }
+
+    // 2. Self-recursive `RecNode` resolves `{ ref = "..." }` at arbitrary depth & rejects non-entity fields.
+    {
+        let mut world = app.world().unwrap();
+        let sc = parse_scene_str(
+            "recursive.toml",
+            r#"
+[[entity]]
+name = "a"
+
+[[entity]]
+name = "b"
+
+[[entity]]
+name = "tree"
+[entity.components.rec_node]
+label = "root"
+target = { ref = "a" }
+next = [
+  { label = "d1", target = { ref = "b" }, next = [
+    { label = "d2", target = { ref = "a" }, next = [
+      { label = "d3", target = { ref = "b" } }
+    ] }
+  ] }
+]
+"#,
+        )
+        .unwrap();
+        let spawned = spawn_scene(&sc, &mut world).unwrap();
+        let a = spawned.by_name["a"];
+        let b = spawned.by_name["b"];
+        {
+            let col = world.column::<RecNode>();
+            let tree = col.get(spawned.by_name["tree"]).unwrap();
+            assert_eq!(tree.target, Some(a));
+            assert_eq!(tree.next[0].target, Some(b));
+            assert_eq!(tree.next[0].next[0].target, Some(a));
+            assert_eq!(tree.next[0].next[0].next[0].target, Some(b));
+        }
+
+        // Negative: `{ ref }` on `label: String` at depth 3 rejected with zero world mutations.
+        let before = world.live_entities();
+        let before_hash = world.canonical_hash();
+        let bad = parse_scene_str(
+            "recursive_bad.toml",
+            r#"
+[[entity]]
+name = "a"
+
+[[entity]]
+name = "tree"
+[entity.components.rec_node]
+next = [{ next = [{ next = [{ label = { ref = "a" } }] }] }]
+"#,
+        )
+        .unwrap();
+        let err = spawn_scene(&bad, &mut world).unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(err.message.contains("got `string`"), "unexpected: {err}");
+        assert_eq!(world.live_entities(), before);
+        assert_eq!(world.canonical_hash(), before_hash);
+
+        // Negative: JSON exceeding `MAX_JSON_DEPTH` rejected cleanly in `probe_and_validate_refs`.
+        let mut deep_val = json!({ "label": "leaf" });
+        for _ in 0..=MAX_JSON_DEPTH {
+            deep_val = json!({ "next": [deep_val] });
+        }
+        let mut comps = BTreeMap::new();
+        comps.insert("rec_node".to_owned(), deep_val);
+        let deep_scene = ResolvedScene {
+            name: "deep_json".into(),
+            doc: String::new(),
+            sources: vec!["deep_json.toml".into()],
+            prefabs: BTreeMap::new(),
+            resources: BTreeMap::new(),
+            entities: vec![ResolvedEntity {
+                slot: 0,
+                name: Some("tree".into()),
+                prefab: None,
+                parent_slot: None,
+                components: comps,
+            }],
+            by_name: BTreeMap::from([("tree".to_owned(), 0)]),
+            scene_hash: 0,
+        };
+        let err = validate_scene(&deep_scene, &world).unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(
+            err.message.contains("maximum nesting depth"),
+            "unexpected: {err}"
+        );
+    }
+
+    // 3. Mutually-recursive `MutA <-> MutB` resolves nested refs and rejects struct-level refs.
+    {
+        let mut world = app.world().unwrap();
+        let sc = parse_scene_str(
+            "mutual.toml",
+            r#"
+[[entity]]
+name = "a"
+
+[[entity]]
+name = "b"
+
+[[entity]]
+name = "mut_holder"
+[entity.components.mut_a]
+link = { ref = "a" }
+bs = [{ peer = { ref = "b" }, as_ = [{ link = { ref = "a" }, bs = [{ peer = { ref = "b" } }] }] }]
+"#,
+        )
+        .unwrap();
+        let spawned = spawn_scene(&sc, &mut world).unwrap();
+        let a = spawned.by_name["a"];
+        let b = spawned.by_name["b"];
+        {
+            let col = world.column::<MutA>();
+            let ma = col.get(spawned.by_name["mut_holder"]).unwrap();
+            assert_eq!(ma.link, Some(a));
+            assert_eq!(ma.bs[0].peer, Some(b));
+            assert_eq!(ma.bs[0].as_[0].link, Some(a));
+            assert_eq!(ma.bs[0].as_[0].bs[0].peer, Some(b));
+        }
+
+        let bad = parse_scene_str(
+            "mutual_bad.toml",
+            r#"
+[[entity]]
+name = "a"
+
+[[entity]]
+name = "mut_holder"
+[entity.components.mut_a]
+bs = [{ as_ = [{ ref = "a" }] }]
+"#,
+        )
+        .unwrap();
+        let err = validate_scene(&bad, &world).unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(err.message.contains("not a struct"), "unexpected: {err}");
+    }
+
+    // 4. Same-named structs in distinct modules (`alpha::Payload` vs `beta::Payload`),
+    //    shadowed `shadow::Xform` vs `scrim_math::Xform`, empty `entity`/`Xform`/`EmptyBox`
+    //    (bare and wrapped in `Option`/`Vec`/`[; 1]`), and `Option<Vec<[RecNode; 1]>>` never collide.
+    {
+        let mut world = app.world().unwrap();
+        let sc = parse_scene_str(
+            "collisions.toml",
+            r#"
+[[entity]]
+name = "anchor"
+
+[[entity]]
+name = "holder"
+[entity.components.collision_holder]
+a = { target = { ref = "anchor" } }
+b = { target = 42 }
+user_xf = { target = { ref = "anchor" } }
+empty = {}
+empty_entity = {}
+empty_xf = {}
+arr_real_entity = [{ ref = "anchor" }]
+deep_rec = [[{ label = "nested", target = { ref = "anchor" } }]]
+"#,
+        )
+        .unwrap();
+        let spawned = spawn_scene(&sc, &mut world).unwrap();
+        let anchor = spawned.by_name["anchor"];
+        {
+            let col = world.column::<CollisionHolder>();
+            let holder = col.get(spawned.by_name["holder"]).unwrap();
+            assert_eq!(holder.a.target, Some(anchor));
+            assert_eq!(holder.b.target, 42);
+            assert_eq!(holder.user_xf.target, Some(anchor));
+            assert_eq!(holder.arr_real_entity, [anchor]);
+            assert_eq!(holder.deep_rec.as_ref().unwrap()[0][0].target, Some(anchor));
+        }
+
+        for (label, snippet, expected_substr) in [
+            (
+                "beta::Payload.target is u32",
+                "b = { target = { ref = \"anchor\" } }",
+                "got `u32`",
+            ),
+            (
+                "real scrim_math::Xform direct ref",
+                "real_xf = { ref = \"anchor\" }",
+                "not a struct",
+            ),
+            (
+                "real scrim_math::Xform.origin ref",
+                "real_xf = { origin = { ref = \"anchor\" } }",
+                "got `Vec3`",
+            ),
+            (
+                "Vec<real scrim_math::Xform>.origin ref",
+                "vec_real_xf = [{ origin = { ref = \"anchor\" } }]",
+                "got `Vec3`",
+            ),
+            (
+                "empty reflect! struct direct ref",
+                "empty = { ref = \"anchor\" }",
+                "got `EmptyBox`",
+            ),
+            (
+                "empty reflect! struct unknown subfield ref",
+                "empty = { ghost = { ref = \"anchor\" } }",
+                "unknown or non-entity field",
+            ),
+            (
+                "empty reflect! struct named `entity` direct ref",
+                "empty_entity = { ref = \"anchor\" }",
+                "got `entity`",
+            ),
+            (
+                "Option<empty reflect! struct named `entity`> ref",
+                "opt_empty_entity = { ref = \"anchor\" }",
+                "got `entity`",
+            ),
+            (
+                "Vec<empty reflect! struct named `entity`> ref",
+                "vec_empty_entity = [{ ref = \"anchor\" }]",
+                "got `entity`",
+            ),
+            (
+                "[empty reflect! struct named `entity`; 1] ref",
+                "arr_empty_entity = [{ ref = \"anchor\" }]",
+                "got `entity`",
+            ),
+            (
+                "empty reflect! struct named `Xform` direct ref",
+                "empty_xf = { ref = \"anchor\" }",
+                "got `Xform`",
+            ),
+            (
+                "empty reflect! struct named `Xform` origin subfield ref",
+                "empty_xf = { origin = { ref = \"anchor\" } }",
+                "unknown or non-entity field",
+            ),
+            (
+                "[empty reflect! struct named `Xform`; 1] origin subfield ref",
+                "arr_empty_xf = [{ origin = { ref = \"anchor\" } }]",
+                "unknown or non-entity field",
+            ),
+        ] {
+            let bad = parse_scene_str(
+                "collision_bad.toml",
+                &format!(
+                    "[[entity]]\nname = \"anchor\"\n[[entity]]\nname = \"holder\"\n[entity.components.collision_holder]\n{snippet}\n"
+                ),
+            )
+            .unwrap();
+            let err = validate_scene(&bad, &world).unwrap_err();
+            assert_eq!(err.code, "E-SCENE", "{label}: {err}");
+            assert!(
+                err.message.contains(expected_substr),
+                "{label}: expected `{expected_substr}`, got `{err}`"
+            );
+        }
+    }
+
+    // 5. `validate_parent_store_schema` rejects custom `parent` stores whose `entity` field
+    //    is `Option<Entity>` or an empty `reflect! { pub struct entity {} }`.
+    {
+        let child_scene = parse_scene_str(
+            "child_parent.toml",
+            "[[entity]]\nname = \"root\"\n[[entity.children]]\nname = \"leaf\"\n",
+        )
+        .unwrap();
+
+        let mut w_opt = World::new();
+        w_opt
+            .register_component::<bad_parent_opt::Parent>()
+            .unwrap();
+        let err_opt = validate_scene(&child_scene, &w_opt).unwrap_err();
+        assert_eq!(err_opt.code, "E-SCENE");
+        assert!(
+            err_opt
+                .message
+                .contains("does not expose field `entity: Entity`"),
+            "unexpected: {err_opt}"
+        );
+
+        let mut w_empty = World::new();
+        w_empty
+            .register_component::<bad_parent_empty::Parent>()
+            .unwrap();
+        let err_empty = validate_scene(&child_scene, &w_empty).unwrap_err();
+        assert_eq!(err_empty.code, "E-SCENE");
+        assert!(
+            err_empty
+                .message
+                .contains("does not expose field `entity: Entity`"),
+            "unexpected: {err_empty}"
+        );
+    }
+}
+
+#[test]
+fn prefab_named_child_overrides_allow_finite_self_nesting_and_still_reject_cycles() {
+    let app = make_app();
+
+    // 1. Valid: caller instantiates `box` and overrides named child `slot` to also use `prefab = "box"`.
+    {
+        let sc = parse_scene_str(
+            "nested_box.toml",
+            r#"
+[prefab.box]
+[prefab.box.components.health]
+hp = 50.0
+tag = "box"
+[[prefab.box.children]]
+name = "slot"
+[prefab.box.children.components.health]
+hp = 20.0
+tag = "slot"
+
+[[entity]]
+name = "outer"
+prefab = "box"
+[[entity.children]]
+name = "slot"
+prefab = "box"
+[entity.children.components.health]
+hp = 75.0
+"#,
+        )
+        .unwrap();
+        let mut world = app.world().unwrap();
+        let spawned = spawn_scene(&sc, &mut world).unwrap();
+        assert_eq!(sc.entities.len(), 3);
+        let outer = spawned.by_name["outer"];
+        let slot = spawned.by_name["outer/slot"];
+        let inner_slot = spawned.by_name["outer/slot/slot"];
+        let parents = world.column::<Parent>();
+        assert_eq!(parents.get(slot).unwrap().entity, outer);
+        assert_eq!(parents.get(inner_slot).unwrap().entity, slot);
+        let healths = world.column::<Health>();
+        assert_eq!(healths.get(outer).unwrap().hp, 50.0);
+        assert_eq!(healths.get(slot).unwrap().hp, 75.0);
+        assert_eq!(healths.get(slot).unwrap().tag, "slot");
+        assert_eq!(healths.get(inner_slot).unwrap().hp, 20.0);
+    }
+
+    // 2. Valid: 3-level matryoshka (`outer(box) -> slot(box) -> slot(box)`),
+    //    plus unnamed outer instance with self-nesting override and mixed extra child order.
+    {
+        let sc = parse_scene_str(
+            "matryoshka.toml",
+            r#"
+[prefab.box]
+[[prefab.box.children]]
+name = "slot"
+
+[[entity]]
+name = "outer"
+prefab = "box"
+[[entity.children]]
+name = "slot"
+prefab = "box"
+[[entity.children.children]]
+name = "slot"
+prefab = "box"
+[[entity.children]]
+name = "extra_after"
+
+[[entity]]
+prefab = "box"
+[[entity.children]]
+name = "slot"
+prefab = "box"
+"#,
+        )
+        .unwrap();
+        let names: Vec<Option<&str>> = sc.entities.iter().map(|e| e.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("outer"),
+                Some("outer/slot"),
+                Some("outer/slot/slot"),
+                Some("outer/slot/slot/slot"),
+                Some("extra_after"),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    // 3. Valid: 2-level caller override through intermediate prefab (`outer_p -> mid(mid_p) -> slot(outer_p)`).
+    {
+        let sc = parse_scene_str(
+            "two_level_override.toml",
+            r#"
+[prefab.outer_p]
+[[prefab.outer_p.children]]
+name = "mid"
+prefab = "mid_p"
+
+[prefab.mid_p]
+[[prefab.mid_p.children]]
+name = "slot"
+
+[[entity]]
+name = "root"
+prefab = "outer_p"
+[[entity.children]]
+name = "mid"
+[[entity.children.children]]
+name = "slot"
+prefab = "outer_p"
+"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = sc
+            .entities
+            .iter()
+            .map(|e| e.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "root",
+                "root/mid",
+                "root/mid/slot",
+                "root/mid/slot/mid",
+                "root/mid/slot/mid/slot",
+            ]
+        );
+    }
+
+    // 4. Valid: another prefab `wrapper` uses `box` and overrides `box`'s `slot` to `box`.
+    {
+        let sc = parse_scene_str(
+            "wrapper_box.toml",
+            r#"
+[prefab.box]
+[[prefab.box.children]]
+name = "slot"
+
+[prefab.wrapper]
+[[prefab.wrapper.children]]
+name = "b1"
+prefab = "box"
+[[prefab.wrapper.children.children]]
+name = "slot"
+prefab = "box"
+
+[[entity]]
+name = "root"
+prefab = "wrapper"
+"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = sc
+            .entities
+            .iter()
+            .map(|e| e.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["root", "root/b1", "root/b1/slot", "root/b1/slot/slot"]
+        );
+    }
+
+    // 5. Valid: caller replaces a cyclic child's `prefab` with a finite leaf prefab.
+    {
+        let sc = parse_scene_str(
+            "caller_breaks_cycle.toml",
+            r#"
+[prefab.leaf]
+[prefab.leaf.components.health]
+hp = 99.0
+
+[prefab.cyclic_slot]
+[[prefab.cyclic_slot.children]]
+name = "slot"
+prefab = "cyclic_slot"
+
+[[entity]]
+name = "root"
+prefab = "cyclic_slot"
+[[entity.children]]
+name = "slot"
+prefab = "leaf"
+"#,
+        )
+        .unwrap();
+        assert_eq!(sc.entities.len(), 2);
+        assert_eq!(sc.entities[1].prefab.as_deref(), Some("leaf"));
+    }
+
+    // 6. Negative: genuine prefab cycles MUST still fail immediately with cycle errors,
+    //    even when the caller attaches component-only, children-only, or self-prefab overrides,
+    //    or when a prefab defines an indirect override cycle or inherits a cycle via `extends`.
+    let cycle_cases = [
+        (
+            "direct body cycle with component-only caller override",
+            r#"
+[prefab.self_loop]
+[[prefab.self_loop.children]]
+name = "slot"
+prefab = "self_loop"
+
+[[entity]]
+name = "root"
+prefab = "self_loop"
+[[entity.children]]
+name = "slot"
+[entity.children.components.health]
+hp = 10.0
+"#,
+            "self_loop",
+        ),
+        (
+            "direct body cycle with children-only caller override",
+            r#"
+[prefab.self_loop]
+[[prefab.self_loop.children]]
+name = "slot"
+prefab = "self_loop"
+
+[[entity]]
+name = "root"
+prefab = "self_loop"
+[[entity.children]]
+name = "slot"
+[[entity.children.children]]
+name = "innocent"
+"#,
+            "self_loop",
+        ),
+        (
+            "direct body cycle with caller re-specifying same cyclic prefab",
+            r#"
+[prefab.self_loop]
+[[prefab.self_loop.children]]
+name = "slot"
+prefab = "self_loop"
+
+[[entity]]
+name = "root"
+prefab = "self_loop"
+[[entity.children]]
+name = "slot"
+prefab = "self_loop"
+"#,
+            "self_loop",
+        ),
+        (
+            "mutual body cycle with children-only caller override",
+            r#"
+[prefab.cyc_a]
+[[prefab.cyc_a.children]]
+name = "mid"
+prefab = "cyc_b"
+
+[prefab.cyc_b]
+[[prefab.cyc_b.children]]
+name = "boom"
+prefab = "cyc_a"
+
+[[entity]]
+name = "root"
+prefab = "cyc_a"
+[[entity.children]]
+name = "mid"
+[[entity.children.children]]
+name = "extra"
+"#,
+            "cyc_a",
+        ),
+        (
+            "indirect prefab-defined override cycle (bad_outer -> box -> slot = bad_outer)",
+            r#"
+[prefab.box]
+[[prefab.box.children]]
+name = "slot"
+
+[prefab.bad_outer]
+[[prefab.bad_outer.children]]
+name = "holder"
+prefab = "box"
+[[prefab.bad_outer.children.children]]
+name = "slot"
+prefab = "bad_outer"
+
+[[entity]]
+name = "root"
+prefab = "bad_outer"
+"#,
+            "bad_outer",
+        ),
+        (
+            "cycle inherited via prefab extends",
+            r#"
+[prefab.ext_base]
+[[prefab.ext_base.children]]
+name = "loop"
+prefab = "ext_child"
+
+[prefab.ext_child]
+extends = "ext_base"
+
+[[entity]]
+name = "root"
+prefab = "ext_child"
+"#,
+            "ext_child",
+        ),
+    ];
+
+    for (label, toml_src, expected_prefab) in cycle_cases {
+        let err = parse_scene_str("cycle.toml", toml_src).unwrap_err();
+        assert_eq!(err.code, "E-SCENE", "{label}: {err}");
+        assert!(
+            err.message.contains("recursive prefab instantiation cycle")
+                && err.message.contains(expected_prefab),
+            "{label}: expected cycle mentioning `{expected_prefab}`, got `{err}`"
+        );
+    }
+
+    // 7. DoS guard: 16-level binary prefab tree with 50 KiB prefab names (< 3 MiB TOML) must fail
+    //    fast against `MAX_SCENE_EXPANDED_BYTES` without churning memory in `PrefabScope` or `drafts`.
+    {
+        let mut toml = String::new();
+        let names: Vec<String> = (0..16)
+            .map(|i| format!("p{i:02}_{}", "x".repeat(50_000)))
+            .collect();
+        for i in 0..16 {
+            toml.push_str(&format!("[prefab.{}]\n", names[i]));
+            if i + 1 < 16 {
+                toml.push_str(&format!(
+                    "children = [{{ prefab = \"{}\" }}, {{ prefab = \"{}\" }}]\n",
+                    names[i + 1],
+                    names[i + 1]
+                ));
+            }
+        }
+        toml.push_str(&format!("[[entity]]\nprefab = \"{}\"\n", names[0]));
+        assert!(
+            toml.len() < 3 * 1024 * 1024,
+            "fixture TOML unexpectedly large: {}",
+            toml.len()
+        );
+        let err = parse_scene_str("large_prefab_names.toml", &toml).unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(
+            err.message.contains("MAX_SCENE_EXPANDED_BYTES"),
+            "expected expanded-bytes cap, got: {err}"
+        );
+    }
+
+    // 8. Ordering: a recursive prefab with `approx_bytes > 16 MiB` must still report a cycle
+    //    error rather than failing first on `MAX_SCENE_EXPANDED_BYTES`.
+    {
+        let blob = "a".repeat(4_500_000);
+        let f0 = format!("[prefab.big.components.c0]\nv = \"{blob}\"\n");
+        let f1 = format!("extends = \"b0.toml\"\n[prefab.big.components.c1]\nv = \"{blob}\"\n");
+        let f2 = format!("extends = \"b1.toml\"\n[prefab.big.components.c2]\nv = \"{blob}\"\n");
+        let f3 = format!(
+            "extends = \"b2.toml\"\n[prefab.big.components.c3]\nv = \"{blob}\"\n[[prefab.big.children]]\nname = \"slot\"\nprefab = \"big\"\n[[entity]]\nname = \"root\"\nprefab = \"big\"\n"
+        );
+        let err = load_scene_with(
+            "b3.toml",
+            |_, rel| Ok(rel.to_owned()),
+            |p| match p {
+                "b0.toml" => Ok(f0.clone()),
+                "b1.toml" => Ok(f1.clone()),
+                "b2.toml" => Ok(f2.clone()),
+                "b3.toml" => Ok(f3.clone()),
+                other => Err(scrim_core::Error::new(
+                    "E-SCENE",
+                    format!("missing {other}"),
+                )),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E-SCENE");
+        assert!(
+            err.message.contains("recursive prefab instantiation cycle")
+                && err.message.contains("big"),
+            "expected cycle error before byte cap, got: {err}"
+        );
+    }
+}

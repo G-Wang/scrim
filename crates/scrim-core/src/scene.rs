@@ -13,7 +13,7 @@
 //!   single resource, guaranteeing zero partial [`World`] mutations on error.
 
 use crate::error::Error;
-use crate::reflect::MAX_JSON_DEPTH;
+use crate::reflect::{FieldInfo, MAX_JSON_DEPTH};
 use crate::world::{Entity, Kind, StoreInfo, World};
 use scrim_math::hash::Fnv1a64;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 /// Maximum `extends` inheritance hops across scene files (root + up to 16 parents).
 pub const MAX_SCENE_DEPTH: usize = 16;
@@ -1199,17 +1200,16 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
     // Flatten all entities & nested prefab children in deterministic pre-order.
     let mut drafts: Vec<FlatEntityDraft> = Vec::new();
     let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
-    let mut active_prefabs: BTreeSet<String> = BTreeSet::new();
+    let root_scope: Rc<PrefabScope<'_>> = Rc::new(PrefabScope::Empty);
 
     for ent in &merged_entities {
         flatten_entity(
-            ent,
+            ScopedEntity::from_spec(ent, Rc::clone(&root_scope)),
             None,
             false,
             None,
             0,
             &prefab_cache,
-            &mut active_prefabs,
             &mut drafts,
             &mut by_name,
             &mut expanded_bytes,
@@ -1277,15 +1277,168 @@ fn resolve_scene_chain(chain: Vec<(String, SceneSpec)>) -> Result<ResolvedScene,
     })
 }
 
+/// Persistent O(1)-push borrowed linked list of enclosing prefab names (depth bounded by
+/// `MAX_CHILD_DEPTH = 32`, zero `String` or set cloning during prefab instantiation).
+enum PrefabScope<'a> {
+    Empty,
+    Push {
+        name: &'a str,
+        parent: Rc<PrefabScope<'a>>,
+    },
+}
+
+impl<'a> PrefabScope<'a> {
+    #[inline]
+    fn contains(&self, target: &str) -> bool {
+        let mut cur = self;
+        while let Self::Push { name, parent } = cur {
+            if *name == target {
+                return true;
+            }
+            cur = parent.as_ref();
+        }
+        false
+    }
+}
+
+/// Child list carrying each child's lexical active-prefab scope so caller-supplied
+/// named-child overrides retain the caller's scope (allowing finite self-nesting
+/// overrides like `outer(box) -> slot(box)`) while prefab-body definitions retain
+/// the enclosing prefab's scope (catching genuine prefab definition cycles immediately).
+enum ScopedChildren<'a> {
+    Raw(&'a [EntitySpec], Rc<PrefabScope<'a>>),
+    Merged(Vec<ScopedEntity<'a>>),
+}
+
+impl<'a> ScopedChildren<'a> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Raw(slice, _) => slice.is_empty(),
+            Self::Merged(vec) => vec.is_empty(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<ScopedEntity<'a>> {
+        match self {
+            Self::Raw(slice, scope) => slice
+                .iter()
+                .map(|s| ScopedEntity::from_spec(s, Rc::clone(&scope)))
+                .collect(),
+            Self::Merged(vec) => vec,
+        }
+    }
+}
+
+struct ScopedEntity<'a> {
+    name: Option<&'a str>,
+    /// `(prefab_name, lexical_active_prefabs)` of the AST node that specified `prefab`.
+    prefab: Option<(&'a str, Rc<PrefabScope<'a>>)>,
+    parent: Option<&'a str>,
+    components: std::borrow::Cow<'a, BTreeMap<String, toml::Table>>,
+    children: ScopedChildren<'a>,
+}
+
+impl<'a> ScopedEntity<'a> {
+    #[inline]
+    fn from_spec(spec: &'a EntitySpec, scope: Rc<PrefabScope<'a>>) -> Self {
+        let prefab = spec.prefab.as_deref().map(|p| (p, Rc::clone(&scope)));
+        Self {
+            name: spec.name.as_deref(),
+            prefab,
+            parent: spec.parent.as_deref(),
+            components: std::borrow::Cow::Borrowed(&spec.components),
+            children: ScopedChildren::Raw(spec.children.as_slice(), scope),
+        }
+    }
+}
+
+fn merge_scoped_entity<'a>(
+    mut base: ScopedEntity<'a>,
+    overlay: ScopedEntity<'a>,
+    depth: usize,
+) -> Result<ScopedEntity<'a>, Error> {
+    if depth > MAX_CHILD_DEPTH {
+        return Err(scene_err(format!(
+            "merged entity `children` depth exceeds MAX_CHILD_DEPTH ({MAX_CHILD_DEPTH})"
+        )));
+    }
+    if overlay.prefab.is_some() {
+        base.prefab = overlay.prefab;
+    }
+    if overlay.parent.is_some() {
+        base.parent = overlay.parent;
+    }
+    if !overlay.components.is_empty() {
+        if base.components.is_empty() {
+            base.components = overlay.components;
+        } else {
+            let merged =
+                merge_component_tables(base.components.as_ref(), overlay.components.as_ref())?;
+            base.components = std::borrow::Cow::Owned(merged);
+        }
+    }
+    base.children = merge_scoped_children(base.children, overlay.children, depth + 1)?;
+    Ok(base)
+}
+
+fn merge_scoped_children<'a>(
+    base: ScopedChildren<'a>,
+    overlay: ScopedChildren<'a>,
+    depth: usize,
+) -> Result<ScopedChildren<'a>, Error> {
+    if overlay.is_empty() {
+        return Ok(base);
+    }
+    if base.is_empty() {
+        return Ok(overlay);
+    }
+    let mut out = base.into_vec();
+    let mut idx_by_name: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for (idx, ent) in out.iter().enumerate() {
+        if let Some(name) = ent.name {
+            idx_by_name.insert(name, idx);
+        }
+    }
+    for ent in overlay.into_vec() {
+        if let Some(name) = ent.name
+            && let Some(&existing_idx) = idx_by_name.get(name)
+        {
+            let prev = std::mem::replace(
+                &mut out[existing_idx],
+                ScopedEntity {
+                    name: None,
+                    prefab: None,
+                    parent: None,
+                    components: std::borrow::Cow::Owned(BTreeMap::new()),
+                    children: ScopedChildren::Merged(Vec::new()),
+                },
+            );
+            out[existing_idx] = merge_scoped_entity(prev, ent, depth)?;
+            continue;
+        }
+        if out.len() >= MAX_SCENE_ENTITIES {
+            return Err(scene_err(format!(
+                "merged scene entity count exceeds MAX_SCENE_ENTITIES ({MAX_SCENE_ENTITIES})"
+            )));
+        }
+        let new_idx = out.len();
+        if let Some(name) = ent.name {
+            idx_by_name.insert(name, new_idx);
+        }
+        out.push(ent);
+    }
+    Ok(ScopedChildren::Merged(out))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn flatten_entity(
-    spec: &EntitySpec,
+fn flatten_entity<'a>(
+    spec: ScopedEntity<'a>,
     structural_parent: Option<usize>,
     in_prefab: bool,
     prefab_name_prefix: Option<&str>,
     depth: usize,
-    prefabs: &BTreeMap<String, ResolvedPrefab>,
-    active_prefabs: &mut BTreeSet<String>,
+    prefabs: &'a BTreeMap<String, ResolvedPrefab>,
     drafts: &mut Vec<FlatEntityDraft>,
     by_name: &mut BTreeMap<String, usize>,
     expanded_bytes: &mut usize,
@@ -1301,27 +1454,43 @@ fn flatten_entity(
         )));
     }
 
+    // Compute symbolic name length and charge identifier bytes *before* allocating
+    // `<prefix>/<child>` so oversized names cannot cause a transient uncharged allocation.
+    let slot = drafts.len();
+    let sym_len = if in_prefab {
+        match (prefab_name_prefix, spec.name) {
+            (Some(prefix), Some(child)) => {
+                prefix.len().saturating_add(1).saturating_add(child.len())
+            }
+            _ => 0,
+        }
+    } else {
+        spec.name.map_or(0, str::len)
+    };
+    let ident_bytes = sym_len
+        .saturating_add(spec.prefab.as_ref().map_or(0, |(p, _)| p.len()))
+        .saturating_add(spec.parent.map_or(0, str::len));
+    charge_expanded_bytes(
+        expanded_bytes,
+        64usize.saturating_add(ident_bytes),
+        &format!("entity #{slot}"),
+    )?;
+
     // Compute symbolic name:
     // - Inside a prefab body (`in_prefab == true`), qualify with `<prefix>/<child>` when a
     //   named enclosing prefix exists, or drop to `None` recursively when unnamed so repeated
     //   unnamed (or unnamed-intermediate) prefab instances never collide.
     // - Outside a prefab body (`in_prefab == false`), keep explicit names bare.
     let symbolic_name: Option<String> = if in_prefab {
-        match (prefab_name_prefix, &spec.name) {
+        match (prefab_name_prefix, spec.name) {
             (Some(prefix), Some(child)) => Some(format!("{prefix}/{child}")),
             _ => None,
         }
     } else {
-        spec.name.clone()
+        spec.name.map(str::to_owned)
     };
 
-    let slot = drafts.len();
     let elabel = entity_label(slot, symbolic_name.as_deref());
-    charge_expanded_bytes(
-        expanded_bytes,
-        64usize.saturating_add(symbolic_name.as_ref().map_or(0, String::len)),
-        &format!("entity {elabel}"),
-    )?;
 
     if let Some(ref sym) = symbolic_name
         && by_name.insert(sym.clone(), slot).is_some()
@@ -1332,83 +1501,64 @@ fn flatten_entity(
     }
 
     // Merge prefab components underneath entity's own component overrides without cloning `pf.children`.
-    let (merged_components_toml, prefab_ref) = if let Some(ref pname) = spec.prefab {
+    let (merged_components_toml, prefab_ref) = if let Some((pname, prefab_scope)) = spec.prefab {
         let Some(pf) = prefabs.get(pname) else {
             let valid: Vec<&str> = prefabs.keys().map(String::as_str).collect();
             return Err(scene_err(format!(
                 "entity {elabel}: references unknown prefab `{pname}` (defined prefabs: {valid:?})"
             )));
         };
+        if prefab_scope.contains(pname) {
+            return Err(scene_err(format!(
+                "recursive prefab instantiation cycle detected involving `{pname}`"
+            )));
+        }
         // Pre-check cumulative expanded budget before allocating a merged table clone.
         if expanded_bytes.saturating_add(pf.approx_bytes) > MAX_SCENE_EXPANDED_BYTES {
             return Err(scene_err(format!(
                 "entity {elabel}: instantiating prefab `{pname}` exceeds MAX_SCENE_EXPANDED_BYTES ({MAX_SCENE_EXPANDED_BYTES})"
             )));
         }
-        if !active_prefabs.insert(pname.clone()) {
-            return Err(scene_err(format!(
-                "recursive prefab instantiation cycle detected involving `{pname}`"
-            )));
-        }
-        let merged = match merge_component_tables(&pf.components, &spec.components) {
-            Ok(m) => m,
-            Err(e) => {
-                active_prefabs.remove(pname);
-                return Err(e);
-            }
-        };
-        (merged, Some((pname.as_str(), pf.children.as_slice())))
+        let body_scope = Rc::new(PrefabScope::Push {
+            name: pname,
+            parent: prefab_scope,
+        });
+        let merged = merge_component_tables(&pf.components, spec.components.as_ref())?;
+        (
+            std::borrow::Cow::Owned(merged),
+            Some((pname, pf.children.as_slice(), body_scope)),
+        )
     } else {
-        (spec.components.clone(), None)
+        (spec.components, None)
     };
 
     if structural_parent.is_some() && merged_components_toml.contains_key("parent") {
-        if let Some((pname, _)) = prefab_ref {
-            active_prefabs.remove(pname);
-        }
         return Err(scene_err(format!(
             "nested child entity {elabel} cannot specify `[components.parent]`"
         )));
     }
     if spec.parent.is_some() && merged_components_toml.contains_key("parent") {
-        if let Some((pname, _)) = prefab_ref {
-            active_prefabs.remove(pname);
-        }
         return Err(scene_err(format!(
             "entity {elabel} specifies both `parent` shorthand and `[components.parent]`"
         )));
     }
 
     let mut comp_json: BTreeMap<String, Value> = BTreeMap::new();
-    for (cname, ctbl) in &merged_components_toml {
+    for (cname, ctbl) in merged_components_toml.as_ref() {
         let path = format!("entity {elabel}.components.{cname}");
-        if let Err(e) =
-            charge_expanded_bytes(expanded_bytes, 24usize.saturating_add(cname.len()), &path)
-        {
-            if let Some((pname, _)) = prefab_ref {
-                active_prefabs.remove(pname);
-            }
-            return Err(e);
-        }
-        match toml_table_to_json(ctbl, &path, expanded_bytes) {
-            Ok(v) => {
-                comp_json.insert(cname.clone(), v);
-            }
-            Err(e) => {
-                if let Some((pname, _)) = prefab_ref {
-                    active_prefabs.remove(pname);
-                }
-                return Err(e);
-            }
-        }
+        charge_expanded_bytes(expanded_bytes, 24usize.saturating_add(cname.len()), &path)?;
+        comp_json.insert(
+            cname.clone(),
+            toml_table_to_json(ctbl, &path, expanded_bytes)?,
+        );
     }
 
     drafts.push(FlatEntityDraft {
         slot,
         name: symbolic_name.clone(),
-        prefab: spec.prefab.clone(),
+        prefab: prefab_ref.as_ref().map(|(p, _, _)| (*p).to_owned()),
         structural_parent,
-        named_parent: spec.parent.clone(),
+        named_parent: spec.parent.map(str::to_owned),
         components: comp_json,
     });
 
@@ -1420,51 +1570,36 @@ fn flatten_entity(
 
     // Expand prefab children first (merging matching-named overrides from `spec.children`),
     // then append any extra children declared directly on `spec`.
-    if let Some((pname, pf_children)) = prefab_ref {
-        let mut consumed_override: Vec<bool> = vec![false; spec.children.len()];
+    if let Some((_pname, pf_children, body_scope)) = prefab_ref {
+        let mut spec_children: Vec<Option<ScopedEntity<'a>>> =
+            spec.children.into_vec().into_iter().map(Some).collect();
         let child_prefix = symbolic_name.as_deref();
         for pf_ch in pf_children {
-            let effective: std::borrow::Cow<'_, EntitySpec> = if let Some(ch_name) = &pf_ch.name
-                && let Some((oi, ov)) = spec
-                    .children
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.name.as_deref() == Some(ch_name.as_str()))
+            let pf_scoped = ScopedEntity::from_spec(pf_ch, Rc::clone(&body_scope));
+            let effective = if let Some(ch_name) = pf_scoped.name
+                && let Some(slot_opt) = spec_children
+                    .iter_mut()
+                    .find(|c| c.as_ref().and_then(|e| e.name) == Some(ch_name))
+                && let Some(ov) = slot_opt.take()
             {
-                consumed_override[oi] = true;
-                match merge_entity_spec(pf_ch, ov, depth + 1) {
-                    Ok(m) => std::borrow::Cow::Owned(m),
-                    Err(e) => {
-                        active_prefabs.remove(pname);
-                        return Err(e);
-                    }
-                }
+                merge_scoped_entity(pf_scoped, ov, depth + 1)?
             } else {
-                std::borrow::Cow::Borrowed(pf_ch)
+                pf_scoped
             };
-            let res = flatten_entity(
-                effective.as_ref(),
+            flatten_entity(
+                effective,
                 Some(slot),
                 true,
                 child_prefix,
                 depth + 1,
                 prefabs,
-                active_prefabs,
                 drafts,
                 by_name,
                 expanded_bytes,
-            );
-            if res.is_err() {
-                active_prefabs.remove(pname);
-                return res;
-            }
+            )?;
         }
-        active_prefabs.remove(pname);
 
-        for (oi, extra) in spec.children.iter().enumerate() {
-            if consumed_override[oi] {
-                continue;
-            }
+        for extra in spec_children.into_iter().flatten() {
             flatten_entity(
                 extra,
                 Some(slot),
@@ -1472,29 +1607,45 @@ fn flatten_entity(
                 extra_child_prefix,
                 depth + 1,
                 prefabs,
-                active_prefabs,
                 drafts,
                 by_name,
                 expanded_bytes,
             )?;
         }
     } else {
-        for ch in &spec.children {
-            flatten_entity(
-                ch,
-                Some(slot),
-                in_prefab,
-                extra_child_prefix,
-                depth + 1,
-                prefabs,
-                active_prefabs,
-                drafts,
-                by_name,
-                expanded_bytes,
-            )?;
+        match spec.children {
+            ScopedChildren::Raw(slice, scope) => {
+                for ch in slice {
+                    flatten_entity(
+                        ScopedEntity::from_spec(ch, Rc::clone(&scope)),
+                        Some(slot),
+                        in_prefab,
+                        extra_child_prefix,
+                        depth + 1,
+                        prefabs,
+                        drafts,
+                        by_name,
+                        expanded_bytes,
+                    )?;
+                }
+            }
+            ScopedChildren::Merged(children) => {
+                for ch in children {
+                    flatten_entity(
+                        ch,
+                        Some(slot),
+                        in_prefab,
+                        extra_child_prefix,
+                        depth + 1,
+                        prefabs,
+                        drafts,
+                        by_name,
+                        expanded_bytes,
+                    )?;
+                }
+            }
         }
     }
-
     Ok(())
 }
 
@@ -1649,66 +1800,117 @@ fn contains_any_ref(v: &Value, ctx: &str, depth: usize) -> Result<bool, Error> {
     }
 }
 
-/// Lightweight parser over `Field::schema()` strings so symbolic `{ ref = "..." }` objects are
-/// strictly restricted to `entity` (including inside `Option<entity>`, `Vec<entity>`, `[entity; N]`,
-/// and nested `reflect!` structs) and rejected on every non-entity type (scalars, vectors,
-/// matrices, quaternions, `Xform`, enums, and custom capitalized `Field` types).
+/// Lazy, `FieldInfo`-backed view of a reflected field's type so symbolic `{ ref = "..." }`
+/// objects are strictly restricted to `entity` (including inside `Option<entity>`,
+/// `Vec<entity>`, `[entity; N]`, and arbitrarily deep or recursive `reflect!` structs)
+/// and rejected on every non-entity type (scalars, vectors, matrices, quaternions,
+/// `Xform`, enums, empty structs, and custom opaque `Field` types).
+///
+/// Unlike eagerly expanding `Field::schema()`, inspecting `FieldInfo::{ty, subfields}` on
+/// demand avoids exponential blowup on diamond-DAG `reflect!` graphs, resolves `{ ref = "..." }`
+/// inside self- and mutually-recursive `reflect!` types to any depth allowed by `MAX_JSON_DEPTH`,
+/// and binds each field to its exact `&'static [FieldInfo]` slice with zero bare-name collisions.
 #[derive(Clone, Debug)]
-enum SchemaNode {
+enum FieldSchema<'a> {
     Entity,
-    Option(Box<SchemaNode>),
-    Seq(Box<SchemaNode>),
-    Struct(BTreeMap<String, SchemaNode>),
-    /// Known non-entity scalar, vector, matrix, quaternion, enum, or custom opaque type.
+    Xform,
+    Option(Box<FieldSchema<'a>>),
+    Seq(Box<FieldSchema<'a>>),
+    Struct(&'a [FieldInfo]),
+    /// Known non-entity scalar, vector, matrix, quaternion, enum, empty struct, or custom opaque type.
     NonEntity(String),
 }
 
-fn parse_field_schema(s: &str) -> SchemaNode {
-    let s = s.trim();
-    if s == "entity" {
-        return SchemaNode::Entity;
+fn parse_field_info(f: &FieldInfo) -> FieldSchema<'static> {
+    let ty = (f.ty)();
+    let subfields = (f.subfields)();
+    let mut expected_h = Fnv1a64::new();
+    parse_field_type(&ty, subfields, f.hash_schema, &mut expected_h, true)
+}
+
+fn parse_field_type(
+    ty: &str,
+    subfields: &'static [FieldInfo],
+    hash_schema: crate::reflect::SchemaHashFn,
+    expected_h: &mut Fnv1a64,
+    hash_valid: bool,
+) -> FieldSchema<'static> {
+    let s = ty.trim();
+    if let Some(inner) = strip_wrapped(s, "Option<", '<', '>') {
+        expected_h.write_u8(6);
+        return FieldSchema::Option(Box::new(parse_field_type(
+            inner,
+            subfields,
+            hash_schema,
+            expected_h,
+            hash_valid,
+        )));
     }
-    if s == "Xform" {
-        let mut fields = BTreeMap::new();
-        fields.insert("basis".to_owned(), SchemaNode::NonEntity("Mat3".to_owned()));
-        fields.insert(
-            "origin".to_owned(),
-            SchemaNode::NonEntity("Vec3".to_owned()),
-        );
-        return SchemaNode::Struct(fields);
+    if let Some(inner) = strip_wrapped(s, "Vec<", '<', '>') {
+        expected_h.write_u8(5);
+        return FieldSchema::Seq(Box::new(parse_field_type(
+            inner,
+            subfields,
+            hash_schema,
+            expected_h,
+            hash_valid,
+        )));
     }
-    if let Some(inner) = s.strip_prefix("Option<").and_then(|x| x.strip_suffix('>')) {
-        return SchemaNode::Option(Box::new(parse_field_schema(inner)));
-    }
-    if let Some(inner) = s.strip_prefix("Vec<").and_then(|x| x.strip_suffix('>')) {
-        return SchemaNode::Seq(Box::new(parse_field_schema(inner)));
-    }
-    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
-        // Split at top-level `;` (respecting nested `[]`, `<>`, `{}`).
-        if let Some(semi) = find_top_level_char(inner, ';') {
-            return SchemaNode::Seq(Box::new(parse_field_schema(&inner[..semi])));
-        }
-    }
-    if let Some(brace) = s.find('{')
-        && s.ends_with('}')
-        && !s.starts_with("enum ")
+    if let Some(inner) = strip_wrapped(s, "[", '[', ']')
+        && let Some(semi) = find_top_level_char(inner, ';')
     {
-        let body = &s[brace + 1..s.len() - 1];
-        let mut fields = BTreeMap::new();
-        for part in split_top_level_commas(body) {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
+        let next_valid = match inner[semi + 1..].trim().parse::<u64>() {
+            Ok(len) => {
+                expected_h.write_u8(4);
+                expected_h.write_u64(len);
+                hash_valid
             }
-            if let Some(colon) = find_top_level_char(part, ':') {
-                let fname = part[..colon].trim();
-                let fschema = part[colon + 1..].trim();
-                fields.insert(fname.to_owned(), parse_field_schema(fschema));
-            }
-        }
-        return SchemaNode::Struct(fields);
+            Err(_) => false,
+        };
+        return FieldSchema::Seq(Box::new(parse_field_type(
+            &inner[..semi],
+            subfields,
+            hash_schema,
+            expected_h,
+            next_valid,
+        )));
     }
-    SchemaNode::NonEntity(s.to_owned())
+    if !subfields.is_empty() {
+        return FieldSchema::Struct(subfields);
+    }
+    if hash_valid && matches!(s, "entity" | "Xform") {
+        // Distinguish true built-in `Entity` / `Xform` (leaf tag `0` in `Field::hash_schema_with`)
+        // from empty `reflect!` structs named `entity` / `Xform` (struct tag `1`) or enums (`3`).
+        expected_h.write_u8(0);
+        expected_h.write_str(s);
+        let mut actual_h = Fnv1a64::new();
+        let mut visited = BTreeMap::new();
+        hash_schema(&mut actual_h, &mut visited);
+        if actual_h.finish() == expected_h.finish() {
+            return if s == "entity" {
+                FieldSchema::Entity
+            } else {
+                FieldSchema::Xform
+            };
+        }
+    }
+    FieldSchema::NonEntity(s.to_owned())
+}
+
+fn strip_wrapped<'a>(s: &'a str, prefix: &str, open: char, close: char) -> Option<&'a str> {
+    let inner = s.strip_prefix(prefix)?.strip_suffix(close)?;
+    let mut depth = 0usize;
+    for ch in inner.chars() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+        }
+    }
+    (depth == 0).then_some(inner)
 }
 
 fn find_top_level_char(s: &str, needle: char) -> Option<usize> {
@@ -1724,40 +1926,11 @@ fn find_top_level_char(s: &str, needle: char) -> Option<usize> {
     None
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '<' | '[' | '{' | '(' => depth += 1,
-            '>' | ']' | '}' | ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
-fn store_schema_node(info: &StoreInfo) -> SchemaNode {
-    let mut map = BTreeMap::new();
-    for f in info.fields {
-        map.insert(f.name.to_owned(), parse_field_schema(&(f.schema)()));
-    }
-    SchemaNode::Struct(map)
-}
-
 /// Validates all symbolic `{ ref = "..." }` nodes inside `v` against `by_name` and `schema`,
 /// returning a probe JSON value with every valid `{ ref = "..." }` replaced by `[0, 0]`.
 fn probe_and_validate_refs(
     v: &Value,
-    schema: Option<&SchemaNode>,
+    schema: Option<&FieldSchema<'_>>,
     by_name: &BTreeMap<String, usize>,
     ctx: &str,
     depth: usize,
@@ -1769,7 +1942,7 @@ fn probe_and_validate_refs(
     }
     // Unwrap arbitrarily nested Option<...<T>...> layers transparently for ref type checking.
     let mut eff_schema = schema;
-    while let Some(SchemaNode::Option(inner)) = eff_schema {
+    while let Some(FieldSchema::Option(inner)) = eff_schema {
         eff_schema = Some(inner.as_ref());
     }
 
@@ -1781,17 +1954,17 @@ fn probe_and_validate_refs(
             )));
         }
         return match eff_schema {
-            Some(SchemaNode::Entity) => Ok(json!([0u32, 0u32])),
-            Some(SchemaNode::NonEntity(ty)) => Err(scene_err(format!(
+            Some(FieldSchema::Entity) => Ok(json!([0u32, 0u32])),
+            Some(FieldSchema::NonEntity(ty)) => Err(scene_err(format!(
                 "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, got `{ty}`"
             ))),
-            Some(SchemaNode::Seq(_)) => Err(scene_err(format!(
+            Some(FieldSchema::Seq(_)) => Err(scene_err(format!(
                 "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not an array/Vec"
             ))),
-            Some(SchemaNode::Struct(_)) => Err(scene_err(format!(
+            Some(FieldSchema::Struct(_) | FieldSchema::Xform) => Err(scene_err(format!(
                 "{ctx}: symbolic `ref = \"{target}\"` can only target an `entity` field, not a struct"
             ))),
-            Some(SchemaNode::Option(_)) => Err(scene_err(format!(
+            Some(FieldSchema::Option(_)) => Err(scene_err(format!(
                 "{ctx}: symbolic `ref = \"{target}\"` could not resolve nested Option schema"
             ))),
             None => Err(scene_err(format!(
@@ -1803,7 +1976,7 @@ fn probe_and_validate_refs(
     match v {
         Value::Array(arr) => {
             let elem_schema = match eff_schema {
-                Some(SchemaNode::Seq(inner)) => Some(inner.as_ref()),
+                Some(FieldSchema::Seq(inner)) => Some(inner.as_ref()),
                 _ => None,
             };
             let mut out = Vec::with_capacity(arr.len());
@@ -1819,18 +1992,25 @@ fn probe_and_validate_refs(
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
-            let field_map = match eff_schema {
-                Some(SchemaNode::Struct(m)) => Some(m),
-                _ => None,
-            };
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                let child_schema = field_map.and_then(|m| m.get(k));
+                let child_schema = match eff_schema {
+                    Some(FieldSchema::Struct(fields)) => fields
+                        .iter()
+                        .find(|f| f.name == k.as_str())
+                        .map(parse_field_info),
+                    Some(FieldSchema::Xform) => match k.as_str() {
+                        "basis" => Some(FieldSchema::NonEntity("Mat3".to_owned())),
+                        "origin" => Some(FieldSchema::NonEntity("Vec3".to_owned())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 out.insert(
                     k.clone(),
                     probe_and_validate_refs(
                         val,
-                        child_schema,
+                        child_schema.as_ref(),
                         by_name,
                         &format!("{ctx}.{k}"),
                         depth - 1,
@@ -1883,11 +2063,10 @@ fn rewrite_refs(
 
 fn validate_parent_store_schema(world: &World, pidx: usize, ctx: &str) -> Result<(), Error> {
     let info = &world.info()[pidx];
-    let schema = store_schema_node(info);
-    let has_entity_field = matches!(
-        schema,
-        SchemaNode::Struct(ref fields) if matches!(fields.get("entity"), Some(SchemaNode::Entity))
-    );
+    let has_entity_field = info
+        .fields
+        .iter()
+        .any(|f| f.name == "entity" && matches!(parse_field_info(f), FieldSchema::Entity));
     if !has_entity_field {
         return Err(scene_err(format!(
             "{ctx}: registered `parent` component store does not expose field `entity: Entity`"
@@ -2059,7 +2238,7 @@ pub fn validate_scene(scene: &ResolvedScene, world: &World) -> Result<ValidatedS
                     "{ctx}: component value must be a table/object"
                 )));
             }
-            let schema = store_schema_node(info);
+            let schema = FieldSchema::Struct(info.fields);
             let probe =
                 probe_and_validate_refs(cval, Some(&schema), &scene.by_name, &ctx, MAX_JSON_DEPTH)?;
             world
