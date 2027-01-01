@@ -662,7 +662,17 @@ impl LiveSession {
     /// - Input events (`Key`, `MouseButton`, `MouseMove`, `Wheel`) are ignored
     ///   while unfocused so background windows never inject ghost inputs.
     /// - `Focused(false)` calls [`Bindings::release_all`] so held keys, buttons,
-    ///   and axes never stick across focus loss.
+    ///   and axes never stick across focus loss. It does not retract edges,
+    ///   deltas, or bound commands already written to [`Sim`] by earlier
+    ///   [`Self::handle_event`] calls before the next fixed tick; hosts that
+    ///   need to cancel uncommitted sub-tick gameplay input on focus loss or
+    ///   modal open should stage gameplay events only while [`Self::focused`]
+    ///   is `true`, stamped with
+    ///   `self.sim().tick() as f64 * self.clock().fixed_dt_s()`, clear the
+    ///   staged buffer on interruption, and consume it via
+    ///   [`Self::step_with_timed_events`] or
+    ///   [`Self::step_with_timed_events_until`] (see
+    ///   `docs/GAME_GUIDE.md#route-input`).
     /// - `Resized { width: 0, height: 0 }` is accepted cleanly and suppresses
     ///   rendering via [`Self::should_render`].
     pub fn handle_event(&mut self, event: PlatformEvent) -> Result<(), Error> {
