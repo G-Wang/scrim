@@ -21,21 +21,25 @@
 //!   custom area/cost volumes), erodes by `agent_radius`, and merges into
 //!   T-junction-free convex polygons (`<= 16` vertices).
 //! - **Deterministic queries & pathfinding ([`query`]):** [`nearest_point`],
-//!   [`raycast_nav`], [`move_along_surface`], and [`find_path`] (deterministic A*
-//!   with total-order tie-breaking + exact `O(N)` Lee–Preparata deque funnel
-//!   string-pulling when obstacle-free, and bounded portal-keyed obstacle-aware A*
-//!   retaining up to `8` widest clipped portal gaps (`>= max(1e-3 m, 1e-6 * portal_len)`
-//!   when obstacles clip a shared edge—including stepped multi-level risers) with
+//!   [`raycast_nav`], [`move_along_surface`], [`find_path`], and
+//!   [`find_path_with_diagnostics`] (deterministic A* with total-order
+//!   tie-breaking + exact `O(N)` Lee–Preparata deque funnel string-pulling when
+//!   obstacle-free, bounded portal-keyed obstacle-aware A* retaining up to `8`
+//!   widest clipped portal gaps (`>= max(1e-3 m, 1e-6 * portal_len)` when
+//!   obstacles clip a shared edge—including stepped multi-level risers) with
 //!   `48`-candidate intra-polygon detour legs (using exact `f64` zero-trig
-//!   tangent-arc corners around direct-blocking cylinders), fan-surface checks on
-//!   non-planar polygons, wall-sealing across multi-polygon floors, and
-//!   coplanar/surface-verified shortcutting when active blocking obstacles overlap
-//!   the mesh).
-//! - **Steering & local avoidance ([`steering`]):** Budgeted per-tick replanning,
-//!   smooth arrival braking, controlled mid-route braking
-//!   ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]), reciprocal
-//!   predictive peer avoidance with right-hand symmetry breaking, dynamic
-//!   obstacle avoidance, and optional surface clamping.
+//!   tangent-arc corners around direct-blocking cylinders), fan-surface checks
+//!   on non-planar polygons, wall-sealing across multi-polygon floors,
+//!   coplanar/surface-verified shortcutting when active blocking obstacles
+//!   overlap the mesh, and exact [`UnreachableReason`] diagnostics).
+//! - **Steering, local avoidance & opt-in unreachable tracing ([`steering`], [`trace`]):**
+//!   Budgeted per-tick replanning, smooth arrival braking, controlled mid-route
+//!   braking ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]),
+//!   reciprocal predictive peer avoidance with right-hand symmetry breaking,
+//!   dynamic obstacle avoidance, optional surface clamping, and opt-in
+//!   hash-invisible [`NavUnreachableTrace`] (`attach_nav_unreachable_trace`)
+//!   recording steering-time [`UnreachableReason`]s and blocking obstacle
+//!   entities without affecting `Sim::hash()` / `Sim::snapshot()`.
 //!   Navigation entities must keep unit `Transform::scale == Vec3::ONE` (size
 //!   footprints via `NavAgent::radius` / `NavObstacle::half_extents`; non-unit
 //!   scales fail loudly with `E-NAV`).
@@ -46,6 +50,7 @@ pub mod builder;
 pub mod mesh;
 pub mod query;
 pub mod steering;
+pub mod trace;
 pub mod types;
 
 pub use builder::{NavBuildConfig, NavMeshBuilder};
@@ -54,8 +59,13 @@ pub use mesh::{
     NavPoint, NavPoly, PolyInput,
 };
 pub use query::{
-    NavPath, NavRaycastHit, ObstacleFootprint, PathQuery, PathStatus, find_path,
-    move_along_surface, nearest_point, raycast_nav,
+    NavPath, NavRaycastHit, ObstacleFootprint, PathQuery, PathStatus, UnreachableReason, find_path,
+    find_path_with_diagnostics, move_along_surface, nearest_point, raycast_nav,
+};
+pub use trace::{
+    MAX_NAV_UNREACHABLE_TRACE_SAMPLES, NavUnreachableSample, NavUnreachableTrace,
+    attach_nav_unreachable_trace, attach_nav_unreachable_trace_with_limit,
+    detach_nav_unreachable_trace, nav_unreachable_trace, nav_unreachable_trace_mut,
 };
 pub use types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,

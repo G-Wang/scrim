@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use scrim_core::Error;
 use scrim_math::dmath;
 use scrim_math::glam::{Quat, Vec3};
+use scrim_math::hash::Fnv1a64;
 use scrim_math::spatial::quat_rotate_vec3;
 
 use crate::mesh::{
@@ -2297,16 +2298,26 @@ fn portal_clear_gaps_into(
 }
 
 #[inline]
+fn first_blocking_obs_index(
+    obstacles: &[ObstacleFootprint],
+    obs_indices: &[usize],
+    point: Vec3,
+    agent_radius: f32,
+) -> Option<usize> {
+    obs_indices.iter().copied().find(|&oi| {
+        let obs = &obstacles[oi];
+        obs.blocks_path && obs.push_out_xz(point, agent_radius).is_some()
+    })
+}
+
+#[inline]
 fn point_blocked_by_obs_indices(
     obstacles: &[ObstacleFootprint],
     obs_indices: &[usize],
     point: Vec3,
     agent_radius: f32,
 ) -> bool {
-    obs_indices.iter().any(|&oi| {
-        let obs = &obstacles[oi];
-        obs.blocks_path && obs.push_out_xz(point, agent_radius).is_some()
-    })
+    first_blocking_obs_index(obstacles, obs_indices, point, agent_radius).is_some()
 }
 
 #[inline]
@@ -2408,6 +2419,169 @@ pub struct NavPath {
     pub poly_corridor: Vec<u32>,
     /// Number of A* polygon nodes expanded during the query.
     pub expansions: u32,
+}
+
+/// Diagnostic reason identifying which failure branch caused [`find_path_with_diagnostics`]
+/// (or `nav::step` via [`NavUnreachableTrace`](crate::NavUnreachableTrace)) to return
+/// [`PathStatus::Unreachable`].
+///
+/// Returned as `Some(reason)` if and only if `path.status == PathStatus::Unreachable`
+/// (`None` for [`PathStatus::Complete`] and [`PathStatus::Partial`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnreachableReason {
+    /// The navigation mesh contains zero polygons (`mesh.is_empty()`).
+    EmptyMesh,
+    /// `query.area_mask` was `0`, so no polygon can match `(poly.area_mask & area_mask) != 0`.
+    EmptyAreaMask,
+    /// [`nearest_point`] found no walkable polygon matching `query.area_mask` within
+    /// `query.max_vertical_snap` of `start`.
+    StartSnapFailed,
+    /// `start` snapped to `start_point`, but [`nearest_point`] found no walkable polygon
+    /// matching `query.area_mask` within `query.max_vertical_snap` of `goal`.
+    GoalSnapFailed {
+        /// Snapped walkable start point on `mesh`.
+        start_point: NavPoint,
+    },
+    /// Both endpoints snapped onto `mesh`, but `start_point.pos` lies strictly inside active
+    /// path-blocking obstacle `query.obstacles[obstacle_index]` (lowest canonical index when
+    /// multiple blocking obstacles cover `start_point.pos`).
+    StartObstructed {
+        /// Snapped walkable start point on `mesh`.
+        start_point: NavPoint,
+        /// Snapped walkable goal point on `mesh`.
+        goal_point: NavPoint,
+        /// Stable index into [`PathQuery::obstacles`] (`blocks_path == true`) of the first
+        /// canonical obstacle covering `start_point.pos`.
+        obstacle_index: usize,
+    },
+    /// Both endpoints snapped onto `mesh` and `start_point.pos` is clear, but `goal_point.pos`
+    /// lies strictly inside active path-blocking obstacle `query.obstacles[obstacle_index]`
+    /// (lowest canonical index when multiple blocking obstacles cover `goal_point.pos`).
+    GoalObstructed {
+        /// Snapped walkable start point on `mesh`.
+        start_point: NavPoint,
+        /// Snapped walkable goal point on `mesh`.
+        goal_point: NavPoint,
+        /// Stable index into [`PathQuery::obstacles`] (`blocks_path == true`) of the first
+        /// canonical obstacle covering `goal_point.pos`.
+        obstacle_index: usize,
+    },
+    /// Both endpoints snapped onto `mesh` and were unobstructed, but A* exhausted its open set
+    /// without reaching `goal_point` (disconnected mesh components, area-mask barrier, or
+    /// dynamic obstacles sealing all candidate corridors).
+    NoRoute {
+        /// Snapped walkable start point on `mesh`.
+        start_point: NavPoint,
+        /// Snapped walkable goal point on `mesh`.
+        goal_point: NavPoint,
+        /// Polygon index of the closest reached A* frontier node (`start_point.poly` if no
+        /// neighbor transition was passable).
+        best_frontier_poly: u32,
+        /// Surface entry position on `best_frontier_poly` of the closest reached A* frontier node.
+        best_frontier_pos: Vec3,
+        /// Number of active path-blocking obstacles whose conservative bounds overlapped the mesh
+        /// (`0` when the obstacle-free A* fast path ran).
+        active_obstacle_count: usize,
+    },
+}
+
+impl UnreachableReason {
+    /// Returns the snapped start point when `start` successfully snapped onto `mesh`.
+    #[inline]
+    #[must_use]
+    pub fn start_point(&self) -> Option<NavPoint> {
+        match *self {
+            Self::EmptyMesh | Self::EmptyAreaMask | Self::StartSnapFailed => None,
+            Self::GoalSnapFailed { start_point }
+            | Self::StartObstructed { start_point, .. }
+            | Self::GoalObstructed { start_point, .. }
+            | Self::NoRoute { start_point, .. } => Some(start_point),
+        }
+    }
+
+    /// Returns the snapped goal point when both `start` and `goal` snapped onto `mesh`.
+    #[inline]
+    #[must_use]
+    pub fn goal_point(&self) -> Option<NavPoint> {
+        match *self {
+            Self::EmptyMesh
+            | Self::EmptyAreaMask
+            | Self::StartSnapFailed
+            | Self::GoalSnapFailed { .. } => None,
+            Self::StartObstructed { goal_point, .. }
+            | Self::GoalObstructed { goal_point, .. }
+            | Self::NoRoute { goal_point, .. } => Some(goal_point),
+        }
+    }
+
+    /// Returns the stable [`PathQuery::obstacles`] index when an endpoint was directly
+    /// obstructed (`StartObstructed` or `GoalObstructed`).
+    #[inline]
+    #[must_use]
+    pub fn obstacle_index(&self) -> Option<usize> {
+        match *self {
+            Self::StartObstructed { obstacle_index, .. }
+            | Self::GoalObstructed { obstacle_index, .. } => Some(obstacle_index),
+            Self::EmptyMesh
+            | Self::EmptyAreaMask
+            | Self::StartSnapFailed
+            | Self::GoalSnapFailed { .. }
+            | Self::NoRoute { .. } => None,
+        }
+    }
+
+    /// Hashes this reason deterministically into `h` (cross-arch identical across
+    /// `wasm32 == x86_64 == arm64`, canonicalizing `-0.0` and `NaN` via `Fnv1a64`).
+    pub fn hash_into(&self, h: &mut Fnv1a64) {
+        let hash_np = |h: &mut Fnv1a64, np: NavPoint| {
+            h.write_vec3(np.pos);
+            h.write_u32(np.poly);
+            h.write_f32(np.dist_sq);
+        };
+        match *self {
+            Self::EmptyMesh => h.write_u8(0),
+            Self::EmptyAreaMask => h.write_u8(1),
+            Self::StartSnapFailed => h.write_u8(2),
+            Self::GoalSnapFailed { start_point } => {
+                h.write_u8(3);
+                hash_np(h, start_point);
+            }
+            Self::StartObstructed {
+                start_point,
+                goal_point,
+                obstacle_index,
+            } => {
+                h.write_u8(4);
+                hash_np(h, start_point);
+                hash_np(h, goal_point);
+                h.write_u64(obstacle_index as u64);
+            }
+            Self::GoalObstructed {
+                start_point,
+                goal_point,
+                obstacle_index,
+            } => {
+                h.write_u8(5);
+                hash_np(h, start_point);
+                hash_np(h, goal_point);
+                h.write_u64(obstacle_index as u64);
+            }
+            Self::NoRoute {
+                start_point,
+                goal_point,
+                best_frontier_poly,
+                best_frontier_pos,
+                active_obstacle_count,
+            } => {
+                h.write_u8(6);
+                hash_np(h, start_point);
+                hash_np(h, goal_point);
+                h.write_u32(best_frontier_poly);
+                h.write_vec3(best_frontier_pos);
+                h.write_u64(active_obstacle_count as u64);
+            }
+        }
+    }
 }
 
 /// Finds the exact nearest walkable [`NavPoint`] on `mesh` within `max_vertical_snap`
@@ -4679,12 +4853,40 @@ fn poly_local_obs<'a>(
 /// Computes a deterministic optimal path on `mesh` from `start` to `goal` using
 /// A* over the polygon adjacency graph followed by exact `O(N)` deque funnel string-pulling
 /// (with portal-keyed intra-polygon obstacle routing when dynamic blocking obstacles overlap the mesh).
+///
+/// For diagnostic attribution when [`NavPath::status`] is [`PathStatus::Unreachable`], call
+/// [`find_path_with_diagnostics`].
 pub fn find_path(
     mesh: &NavMesh,
     start: Vec3,
     goal: Vec3,
     query: &PathQuery<'_>,
 ) -> Result<NavPath, Error> {
+    Ok(find_path_inner(mesh, start, goal, query)?.0)
+}
+
+/// Computes the exact same deterministic [`NavPath`] as [`find_path`] alongside an optional
+/// [`UnreachableReason`] identifying which failure branch caused [`PathStatus::Unreachable`].
+///
+/// Returns `(path, Some(reason))` if and only if `path.status == PathStatus::Unreachable`, and
+/// `(path, None)` for [`PathStatus::Complete`] and [`PathStatus::Partial`]. Input validation and
+/// the returned [`NavPath`] (`status`, `waypoints`, `poly_corridor`, `expansions`) are bit-for-bit
+/// identical to [`find_path`].
+pub fn find_path_with_diagnostics(
+    mesh: &NavMesh,
+    start: Vec3,
+    goal: Vec3,
+    query: &PathQuery<'_>,
+) -> Result<(NavPath, Option<UnreachableReason>), Error> {
+    find_path_inner(mesh, start, goal, query)
+}
+
+fn find_path_inner(
+    mesh: &NavMesh,
+    start: Vec3,
+    goal: Vec3,
+    query: &PathQuery<'_>,
+) -> Result<(NavPath, Option<UnreachableReason>), Error> {
     if !vec3_in_range(start, -MAX_NAV_COORD, MAX_NAV_COORD)
         || !vec3_in_range(goal, -MAX_NAV_COORD, MAX_NAV_COORD)
     {
@@ -4708,31 +4910,53 @@ pub fn find_path(
         return Err(nav_err("find_path: max_expansions must be >= 1"));
     }
 
-    if mesh.is_empty() || query.area_mask == 0 {
-        return Ok(NavPath {
-            status: PathStatus::Unreachable,
-            waypoints: Vec::new(),
-            poly_corridor: Vec::new(),
-            expansions: 0,
-        });
+    if mesh.is_empty() {
+        return Ok((
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions: 0,
+            },
+            Some(UnreachableReason::EmptyMesh),
+        ));
+    }
+    if query.area_mask == 0 {
+        return Ok((
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions: 0,
+            },
+            Some(UnreachableReason::EmptyAreaMask),
+        ));
     }
 
     let Some(start_pt) = nearest_point(mesh, start, query.max_vertical_snap, query.area_mask)?
     else {
-        return Ok(NavPath {
-            status: PathStatus::Unreachable,
-            waypoints: Vec::new(),
-            poly_corridor: Vec::new(),
-            expansions: 0,
-        });
+        return Ok((
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions: 0,
+            },
+            Some(UnreachableReason::StartSnapFailed),
+        ));
     };
     let Some(goal_pt) = nearest_point(mesh, goal, query.max_vertical_snap, query.area_mask)? else {
-        return Ok(NavPath {
-            status: PathStatus::Unreachable,
-            waypoints: Vec::new(),
-            poly_corridor: Vec::new(),
-            expansions: 0,
-        });
+        return Ok((
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions: 0,
+            },
+            Some(UnreachableReason::GoalSnapFailed {
+                start_point: start_pt,
+            }),
+        ));
     };
 
     let (mesh_min, mesh_max) = mesh.bounds();
@@ -4755,12 +4979,15 @@ pub fn find_path(
         if vec3_len_sq(goal_pt.pos - start_pt.pos) > 1e-8 {
             waypoints.push(goal_pt.pos);
         }
-        return Ok(NavPath {
-            status: PathStatus::Complete,
-            waypoints,
-            poly_corridor: vec![start_pt.poly],
-            expansions: 1,
-        });
+        return Ok((
+            NavPath {
+                status: PathStatus::Complete,
+                waypoints,
+                poly_corridor: vec![start_pt.poly],
+                expansions: 1,
+            },
+            None,
+        ));
     }
 
     let polys = mesh.polys();
@@ -4863,12 +5090,21 @@ pub fn find_path(
         };
         (PathStatus::Partial, best_frontier, pos)
     } else {
-        return Ok(NavPath {
-            status: PathStatus::Unreachable,
-            waypoints: Vec::new(),
-            poly_corridor: Vec::new(),
-            expansions,
-        });
+        return Ok((
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions,
+            },
+            Some(UnreachableReason::NoRoute {
+                start_point: start_pt,
+                goal_point: goal_pt,
+                best_frontier_poly: best_frontier,
+                best_frontier_pos: entry_pos[best_frontier as usize],
+                active_obstacle_count: 0,
+            }),
+        ));
     };
 
     // Reconstruct polygon corridor from `start_pt.poly` to `end_poly`.
@@ -4893,12 +5129,15 @@ pub fn find_path(
         }
     }
     let waypoints = funnel_string_pull_with_portals(start_pt.pos, end_pos, &portals);
-    Ok(NavPath {
-        status,
-        waypoints,
-        poly_corridor: corridor,
-        expansions,
-    })
+    Ok((
+        NavPath {
+            status,
+            waypoints,
+            poly_corridor: corridor,
+            expansions,
+        },
+        None,
+    ))
 }
 
 /// Portal-keyed obstacle-aware A* over `(poly, entry_edge, gap_idx)` with intra-polygon detour
@@ -4909,7 +5148,7 @@ fn find_path_with_obstacles(
     goal_pt: NavPoint,
     query: &PathQuery<'_>,
     active_obs: &[ActiveObstacle],
-) -> NavPath {
+) -> (NavPath, Option<UnreachableReason>) {
     let polys = mesh.polys();
     let verts = mesh.vertices();
     let min_cost = mesh.min_cost_mul();
@@ -4919,33 +5158,44 @@ fn find_path_with_obstacles(
     // Early reject if start or goal itself lies strictly inside an active blocking obstacle.
     {
         let start_obs = poly_local_obs(mesh, active_obs, &mut local_obs_cache, start_pt.poly);
-        if point_blocked_by_obs_indices(
-            query.obstacles,
-            start_obs,
-            start_pt.pos,
-            query.agent_radius,
-        ) {
-            return NavPath {
-                status: PathStatus::Unreachable,
-                waypoints: Vec::new(),
-                poly_corridor: Vec::new(),
-                expansions: 0,
-            };
+        if let Some(obstacle_index) =
+            first_blocking_obs_index(query.obstacles, start_obs, start_pt.pos, query.agent_radius)
+        {
+            return (
+                NavPath {
+                    status: PathStatus::Unreachable,
+                    waypoints: Vec::new(),
+                    poly_corridor: Vec::new(),
+                    expansions: 0,
+                },
+                Some(UnreachableReason::StartObstructed {
+                    start_point: start_pt,
+                    goal_point: goal_pt,
+                    obstacle_index,
+                }),
+            );
         }
         // Fast direct same-polygon path when `[start_pt.pos, goal_pt.pos]` is completely clear.
         if start_pt.poly == goal_pt.poly {
-            if point_blocked_by_obs_indices(
+            if let Some(obstacle_index) = first_blocking_obs_index(
                 query.obstacles,
                 start_obs,
                 goal_pt.pos,
                 query.agent_radius,
             ) {
-                return NavPath {
-                    status: PathStatus::Unreachable,
-                    waypoints: Vec::new(),
-                    poly_corridor: Vec::new(),
-                    expansions: 0,
-                };
+                return (
+                    NavPath {
+                        status: PathStatus::Unreachable,
+                        waypoints: Vec::new(),
+                        poly_corridor: Vec::new(),
+                        expansions: 0,
+                    },
+                    Some(UnreachableReason::GoalObstructed {
+                        start_point: start_pt,
+                        goal_point: goal_pt,
+                        obstacle_index,
+                    }),
+                );
             }
             let start_planar = poly_is_planar(verts, &polys[start_pt.poly as usize]);
             let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
@@ -4980,27 +5230,34 @@ fn find_path_with_obstacles(
                 } else {
                     waypoints.extend_from_slice(&pts[..m]);
                 }
-                return NavPath {
-                    status: PathStatus::Complete,
-                    waypoints,
-                    poly_corridor: vec![start_pt.poly],
-                    expansions: 1,
-                };
+                return (
+                    NavPath {
+                        status: PathStatus::Complete,
+                        waypoints,
+                        poly_corridor: vec![start_pt.poly],
+                        expansions: 1,
+                    },
+                    None,
+                );
             }
         } else {
             let goal_obs = poly_local_obs(mesh, active_obs, &mut local_obs_cache, goal_pt.poly);
-            if point_blocked_by_obs_indices(
-                query.obstacles,
-                goal_obs,
-                goal_pt.pos,
-                query.agent_radius,
-            ) {
-                return NavPath {
-                    status: PathStatus::Unreachable,
-                    waypoints: Vec::new(),
-                    poly_corridor: Vec::new(),
-                    expansions: 0,
-                };
+            if let Some(obstacle_index) =
+                first_blocking_obs_index(query.obstacles, goal_obs, goal_pt.pos, query.agent_radius)
+            {
+                return (
+                    NavPath {
+                        status: PathStatus::Unreachable,
+                        waypoints: Vec::new(),
+                        poly_corridor: Vec::new(),
+                        expansions: 0,
+                    },
+                    Some(UnreachableReason::GoalObstructed {
+                        start_point: start_pt,
+                        goal_point: goal_pt,
+                        obstacle_index,
+                    }),
+                );
             }
         }
     }
@@ -5342,12 +5599,22 @@ fn find_path_with_obstacles(
     } else if expansions >= query.max_expansions {
         (PathStatus::Partial, best_frontier_state)
     } else {
-        return NavPath {
-            status: PathStatus::Unreachable,
-            waypoints: Vec::new(),
-            poly_corridor: Vec::new(),
-            expansions,
-        };
+        let best_st = &states[best_frontier_state];
+        return (
+            NavPath {
+                status: PathStatus::Unreachable,
+                waypoints: Vec::new(),
+                poly_corridor: Vec::new(),
+                expansions,
+            },
+            Some(UnreachableReason::NoRoute {
+                start_point: start_pt,
+                goal_point: goal_pt,
+                best_frontier_poly: best_st.poly,
+                best_frontier_pos: best_st.entry_pos,
+                active_obstacle_count: active_obs.len(),
+            }),
+        );
     };
 
     // Reconstruct state chain from start (`0`) to `end_state_idx`.
@@ -5526,12 +5793,15 @@ fn find_path_with_obstacles(
         shortcut_safe_chain(mesh, &safe_chain, active_obs, query)
     };
 
-    NavPath {
-        status,
-        waypoints,
-        poly_corridor: corridor,
-        expansions,
-    }
+    (
+        NavPath {
+            status,
+            waypoints,
+            poly_corridor: corridor,
+            expansions,
+        },
+        None,
+    )
 }
 
 fn build_safe_chain(

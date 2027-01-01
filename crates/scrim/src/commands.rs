@@ -170,7 +170,7 @@ pub const API: &[(&str, &str)] = &[
         "Clean-room deterministic 3D rigid-body physics, swept character controller, exact Sphere/Box/Capsule narrowphase, and spatial queries",
     ),
     (
-        "scrim_nav::{PLUGIN, NavMesh, NavMeshBuilder, NavBuildConfig, NavAgent, NavObstacle, NavConfig, NavTelemetry, NavEvent, find_path, nearest_point, raycast_nav, move_along_surface}",
+        "scrim_nav::{PLUGIN, NavMesh, NavMeshBuilder, NavBuildConfig, NavAgent, NavObstacle, NavConfig, NavTelemetry, NavEvent, UnreachableReason, NavUnreachableTrace, find_path, find_path_with_diagnostics, nearest_point, raycast_nav, move_along_surface, attach_nav_unreachable_trace}",
         "Clean-room deterministic 3D voxel heightfield navmesh, admissible A* + funnel pathfinding, dynamic obstacles, and reciprocal local avoidance",
     ),
     (
