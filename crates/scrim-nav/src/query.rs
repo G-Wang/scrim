@@ -2686,9 +2686,11 @@ pub fn raycast_nav(
     Ok(hit)
 }
 
-/// Same polygon-to-polygon XZ walk as [`raycast_nav`], additionally testing each polygon surface
-/// leg `(cur_p -> exit_cur)` and each stepped-portal vertical riser `(exit_cur -> enter_nb)` with
-/// `segment_blocked`. Returns `(hit, blocked_by_segment)`.
+/// Same polygon-to-polygon XZ walk as [`raycast_nav`], additionally testing every piecewise-linear
+/// surface sub-segment inside each traversed polygon (splitting non-planar `>= 4`-vertex polygons
+/// along crossed internal fan diagonals via `poly_surface_segment_points`, including the final
+/// segment up to `hit.point` when hitting a wall) and every stepped-portal vertical riser
+/// `(exit_cur -> enter_nb)` with `segment_blocked`. Returns `(hit, blocked_by_segment)`.
 pub(crate) fn raycast_nav_checked<F>(
     mesh: &NavMesh,
     start: NavPoint,
@@ -2764,6 +2766,26 @@ where
     }
 
     let verts = mesh.vertices();
+    let check_poly_leg = |poly_idx: u32, a: Vec3, b: Vec3, cb: &mut F| -> bool {
+        if !CHECK_SEGMENTS {
+            return false;
+        }
+        let poly = &polys[poly_idx as usize];
+        if poly_is_planar(verts, poly) {
+            return cb(a, b);
+        }
+        let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
+        let count = poly_surface_segment_points(mesh, poly_idx, false, a, b, &mut pts);
+        if count <= 1 {
+            return cb(a, b);
+        }
+        for w in pts[..count].windows(2) {
+            if cb(w[0], w[1]) {
+                return true;
+            }
+        }
+        false
+    };
     let mut cur_poly = start.poly;
     let mut prev_poly: Option<u32> = None;
     let mut t_cur = 0.0_f32;
@@ -2839,7 +2861,7 @@ where
             // Segment remains inside `cur_poly` all the way to `end`.
             let y = mesh.poly_surface_y(cur_poly, end.x, end.z);
             let point = Vec3::new(end.x, y, end.z);
-            let blocked = CHECK_SEGMENTS && segment_blocked(cur_p, point);
+            let blocked = check_poly_leg(cur_poly, cur_p, point, &mut segment_blocked);
             return Ok((
                 NavRaycastHit {
                     hit_wall: false,
@@ -2855,7 +2877,7 @@ where
         if t_exit >= 1.0 - 1e-6 {
             let y = mesh.poly_surface_y(cur_poly, end.x, end.z);
             let point = Vec3::new(end.x, y, end.z);
-            let blocked = CHECK_SEGMENTS && segment_blocked(cur_p, point);
+            let blocked = check_poly_leg(cur_poly, cur_p, point, &mut segment_blocked);
             return Ok((
                 NavRaycastHit {
                     hit_wall: false,
@@ -2879,7 +2901,7 @@ where
                 let ez = start.pos.z + dz * t_step;
                 let ey_cur = mesh.poly_surface_y(cur_poly, ex, ez);
                 let exit_cur = Vec3::new(ex, ey_cur, ez);
-                if segment_blocked(cur_p, exit_cur) {
+                if check_poly_leg(cur_poly, cur_p, exit_cur, &mut segment_blocked) {
                     return Ok((
                         NavRaycastHit {
                             hit_wall: false,
@@ -2917,15 +2939,17 @@ where
         let hx = start.pos.x + dx * toi;
         let hz = start.pos.z + dz * toi;
         let hy = mesh.poly_surface_y(cur_poly, hx, hz);
+        let point = Vec3::new(hx, hy, hz);
+        let blocked = check_poly_leg(cur_poly, cur_p, point, &mut segment_blocked);
         return Ok((
             NavRaycastHit {
                 hit_wall: true,
                 toi,
-                point: Vec3::new(hx, hy, hz),
+                point,
                 normal: wall_n,
                 poly: cur_poly,
             },
-            false,
+            blocked,
         ));
     }
 
@@ -2933,15 +2957,17 @@ where
     let hx = start.pos.x + dx * toi;
     let hz = start.pos.z + dz * toi;
     let hy = mesh.poly_surface_y(cur_poly, hx, hz);
+    let point = Vec3::new(hx, hy, hz);
+    let blocked = check_poly_leg(cur_poly, cur_p, point, &mut segment_blocked);
     Ok((
         NavRaycastHit {
             hit_wall: true,
             toi,
-            point: Vec3::new(hx, hy, hz),
+            point,
             normal: Vec3::ZERO,
             poly: cur_poly,
         },
-        false,
+        blocked,
     ))
 }
 
