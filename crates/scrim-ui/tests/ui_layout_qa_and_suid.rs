@@ -1607,3 +1607,659 @@ fn wrap_cache_arena_overflow_preserves_all_spans_and_snapshot_determinism() {
     restored.step().unwrap();
     assert_eq!(restored.hash().unwrap(), sim.hash().unwrap());
 }
+
+#[test]
+fn issue_373_fractional_scroll_restore_matches_paint_only_layout_hit_and_raster() {
+    let assert_rect_bits_eq = |a: scrim_ui::UiRect, b: scrim_ui::UiRect, label: &str| {
+        assert_eq!(
+            (a.x.to_bits(), a.y.to_bits(), a.w.to_bits(), a.h.to_bits()),
+            (b.x.to_bits(), b.y.to_bits(), b.w.to_bits(), b.h.to_bits()),
+            "{label}: {a:?} vs {b:?}"
+        );
+    };
+    let assert_quads_bits_eq = |a: &[scrim_ui::UiQuad], b: &[scrim_ui::UiQuad], label: &str| {
+        assert_eq!(a.len(), b.len(), "{label}: quad count mismatch");
+        for (qi, (qa, qb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(qa.kind, qb.kind, "{label} quad[{qi}].kind");
+            assert_eq!(qa.node, qb.node, "{label} quad[{qi}].node");
+            assert_eq!(qa.fill, qb.fill, "{label} quad[{qi}].fill");
+            assert_eq!(qa.border, qb.border, "{label} quad[{qi}].border");
+            assert_rect_bits_eq(qa.rect, qb.rect, &format!("{label} quad[{qi}].rect"));
+            assert_eq!(
+                qa.uv.map(f32::to_bits),
+                qb.uv.map(f32::to_bits),
+                "{label} quad[{qi}].uv"
+            );
+            assert_eq!(
+                (
+                    qa.border_width.to_bits(),
+                    qa.corner_radius.to_bits(),
+                    qa.param0.to_bits(),
+                    qa.param1.to_bits(),
+                    qa.param2.to_bits(),
+                ),
+                (
+                    qb.border_width.to_bits(),
+                    qb.corner_radius.to_bits(),
+                    qb.param0.to_bits(),
+                    qb.param1.to_bits(),
+                    qb.param2.to_bits(),
+                ),
+                "{label} quad[{qi}] float params"
+            );
+        }
+    };
+
+    // 1. Exact Issue #373 reproduction: fractional scroll + SUID round-trip must produce
+    //    bit-identical rects, hit testing, and RGBA raster output.
+    {
+        let mut ui = UiEngine::new(100.0, 40.0, UiTheme::default()).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        let mut btns = Vec::new();
+        for _ in 0..4 {
+            let mut n = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Button {
+                    label: "abc".into(),
+                    scale: 1,
+                },
+            );
+            n.height = SizeSpec::Fixed(17.1);
+            n.width = SizeSpec::Grow(1.0);
+            btns.push(ui.add_node(Some(root), n).unwrap());
+        }
+        ui.update().unwrap();
+        let applied = ui.set_scroll_offset(root, 0.0, 12.8).unwrap();
+        assert_eq!(applied, (0.0, 12.8));
+        ui.update().unwrap();
+        assert_eq!(ui.stats().layout_passes, 1);
+        assert_eq!(ui.stats().paint_passes, 2);
+
+        let bytes = encode_suid(&ui).unwrap();
+        let mut restored = decode_suid(&bytes).unwrap();
+        restored.update().unwrap();
+        assert_eq!(bytes, encode_suid(&restored).unwrap());
+
+        assert_eq!(
+            ui.rect_of(btns[3]).unwrap().y.to_bits(),
+            38.500004_f32.to_bits(),
+            "fourth button y must equal exact canonical content-minus-scroll value"
+        );
+        for &b in &btns {
+            assert_rect_bits_eq(
+                ui.rect_of(b).unwrap(),
+                restored.rect_of(b).unwrap(),
+                "repro rect",
+            );
+            assert_rect_bits_eq(
+                ui.clip_rect_of(b).unwrap(),
+                restored.clip_rect_of(b).unwrap(),
+                "repro clip",
+            );
+        }
+        assert_quads_bits_eq(
+            &ui.display_list().quads,
+            &restored.display_list().quads,
+            "repro",
+        );
+        assert_eq!(hit_test(&ui, 50.0, 38.5, true), None);
+        assert_eq!(
+            hit_test(&ui, 50.0, 38.5, true),
+            hit_test(&restored, 50.0, 38.5, true)
+        );
+        let rgba_live = ui.render_image(100, 40, [0; 4]).unwrap().rgba;
+        let rgba_restored = restored.render_image(100, 40, [0; 4]).unwrap().rgba;
+        assert_eq!(
+            rgba_live, rgba_restored,
+            "raster output must have 0 changed pixels"
+        );
+
+        // Scrolling back to 0.0 must also stay bit-identical after another restore.
+        let zeroed = ui.set_scroll_offset(root, 0.0, 0.0).unwrap();
+        assert_eq!(zeroed, (0.0, 0.0));
+        ui.update().unwrap();
+        let mut restored_zero = decode_suid(&encode_suid(&ui).unwrap()).unwrap();
+        restored_zero.update().unwrap();
+        for &b in &btns {
+            assert_rect_bits_eq(
+                ui.rect_of(b).unwrap(),
+                restored_zero.rect_of(b).unwrap(),
+                "repro zero rect",
+            );
+        }
+        assert_quads_bits_eq(
+            &ui.display_list().quads,
+            &restored_zero.display_list().quads,
+            "repro zero",
+        );
+        assert_eq!(
+            ui.render_image(100, 40, [0; 4]).unwrap().rgba,
+            restored_zero.render_image(100, 40, [0; 4]).unwrap().rgba
+        );
+    }
+
+    // 2. Non-vacuous parity across ALL four layout modes (`Column` w/ align & active justify,
+    //    `Row`, `Stack`, `Grid`) between paint-only scroll, forced fresh relayout (`set_padding`),
+    //    and `SUID` restore. Every requested non-zero offset is verified unclamped.
+    {
+        let assert_tree_parity = |ui: &UiEngine, other: &UiEngine, label: &str| {
+            assert_eq!(ui.tree.len(), other.tree.len(), "{label}");
+            for i in 0..ui.tree.len() {
+                let id = NodeId(i as u32);
+                assert_rect_bits_eq(
+                    ui.rect_of(id).unwrap(),
+                    other.rect_of(id).unwrap(),
+                    &format!("{label} node {id:?} rect"),
+                );
+                assert_rect_bits_eq(
+                    ui.clip_rect_of(id).unwrap(),
+                    other.clip_rect_of(id).unwrap(),
+                    &format!("{label} node {id:?} clip"),
+                );
+            }
+            assert_quads_bits_eq(&ui.display_list().quads, &other.display_list().quads, label);
+            let w = ui.viewport_w as u32;
+            let h = ui.viewport_h as u32;
+            assert_eq!(
+                ui.render_image(w, h, [0; 4]).unwrap().rgba,
+                other.render_image(w, h, [0; 4]).unwrap().rgba,
+                "{label} raster"
+            );
+        };
+
+        // Viewport 96x48 with padding [1.5, 2.5, 1.5, 2.5] => inner 91x45, gap = 3.3.
+        // Child counts and sizes are chosen so every non-zero (ox, oy) is strictly inside
+        // (0, max_scroll) and justify_center/space_between have rem_h > 0.
+        #[allow(clippy::type_complexity)]
+        let modes: &[(&str, Layout, Align, Justify, usize, f32, f32, f32, f32)] = &[
+            (
+                "column_end_dual",
+                Layout::Column,
+                Align::End,
+                Justify::Start,
+                6,
+                120.3,
+                17.1,
+                7.3,
+                12.8,
+            ),
+            (
+                "column_justify_center",
+                Layout::Column,
+                Align::Center,
+                Justify::Center,
+                2,
+                120.3,
+                12.3,
+                5.7,
+                0.0,
+            ),
+            (
+                "column_space_between",
+                Layout::Column,
+                Align::Start,
+                Justify::SpaceBetween,
+                3,
+                120.3,
+                8.3,
+                9.3,
+                0.0,
+            ),
+            (
+                "row_dual",
+                Layout::Row,
+                Align::Center,
+                Justify::Start,
+                6,
+                52.3,
+                61.7,
+                14.3,
+                6.7,
+            ),
+            (
+                "stack_dual",
+                Layout::Stack,
+                Align::Center,
+                Justify::Start,
+                4,
+                120.3,
+                67.1,
+                9.1,
+                8.9,
+            ),
+            (
+                "grid_2col_dual",
+                Layout::Grid { columns: 2 },
+                Align::Center,
+                Justify::Start,
+                6,
+                52.3,
+                17.1,
+                6.3,
+                10.7,
+            ),
+        ];
+
+        for &(name, layout, align, justify, count, cw, ch, ox, oy) in modes {
+            let mut ui = UiEngine::new(96.0, 48.0, UiTheme::default()).unwrap();
+            let mut scroll = UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: true,
+                },
+            );
+            scroll.layout = layout;
+            scroll.align = align;
+            scroll.justify = justify;
+            scroll.gap = 3.3;
+            scroll.padding = [1.5, 2.5, 1.5, 2.5];
+            scroll.width = SizeSpec::Grow(1.0);
+            scroll.height = SizeSpec::Grow(1.0);
+            let root = ui.add_node(None, scroll).unwrap();
+            let mut first_child = None;
+            for i in 0..count {
+                let mut n = UiNode::new(
+                    NodeId(0),
+                    Some(root),
+                    WidgetKind::Button {
+                        label: format!("B{i}"),
+                        scale: 1,
+                    },
+                );
+                n.width = SizeSpec::Fixed(cw);
+                n.height = SizeSpec::Fixed(ch);
+                let cid = ui.add_node(Some(root), n).unwrap();
+                if first_child.is_none() {
+                    first_child = Some(cid);
+                }
+            }
+            ui.update().unwrap();
+            if name == "column_justify_center" {
+                // Verify Justify::Center actually shifted the first child downward (rem_h > 0).
+                let r0 = ui.rect_of(first_child.unwrap()).unwrap();
+                assert!(
+                    r0.y > 1.5 + 1.0,
+                    "column_justify_center must exercise non-zero rem_h, got y={}",
+                    r0.y
+                );
+            }
+            let (ax, ay) = ui.set_scroll_offset(root, ox, oy).unwrap();
+            assert_eq!(
+                (ax.to_bits(), ay.to_bits()),
+                (ox.to_bits(), oy.to_bits()),
+                "{name}: requested scroll offsets must not silently clamp"
+            );
+            if ox > 0.0 {
+                assert_ne!(ax.fract(), 0.0, "{name}: ox must remain fractional");
+            }
+            if oy > 0.0 {
+                assert_ne!(ay.fract(), 0.0, "{name}: oy must remain fractional");
+            }
+            ui.update().unwrap();
+
+            // SUID restore triggers fresh layout + paint.
+            let bytes = encode_suid(&ui).unwrap();
+            let mut restored = decode_suid(&bytes).unwrap();
+            restored.update().unwrap();
+            assert_eq!(bytes, encode_suid(&restored).unwrap(), "{name} suid");
+            assert_tree_parity(&ui, &restored, name);
+
+            // Forced fresh relayout (dirtying layout then restoring original padding) matches too.
+            let mut relayout = ui.clone();
+            relayout.set_padding(root, [2.0, 2.5, 1.5, 2.5]).unwrap();
+            relayout.set_padding(root, [1.5, 2.5, 1.5, 2.5]).unwrap();
+            relayout.update().unwrap();
+            assert_eq!(
+                relayout.stats().layout_passes,
+                ui.stats().layout_passes + 1,
+                "{name}: forced relayout must execute a fresh layout pass"
+            );
+            assert_tree_parity(&ui, &relayout, &format!("{name}_relayout"));
+        }
+    }
+
+    // 3. Nested `Scroll` inside `Scroll` with genuinely unclamped fractional offsets on BOTH
+    //    axes of BOTH containers.
+    {
+        let mut ui = UiEngine::new(120.0, 64.0, UiTheme::default()).unwrap();
+        let mut outer = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        outer.width = SizeSpec::Grow(1.0);
+        outer.height = SizeSpec::Grow(1.0);
+        let outer_id = ui.add_node(None, outer).unwrap();
+
+        let mut header = UiNode::new(
+            NodeId(0),
+            Some(outer_id),
+            WidgetKind::Button {
+                label: "Hdr".into(),
+                scale: 1,
+            },
+        );
+        header.width = SizeSpec::Fixed(180.3);
+        header.height = SizeSpec::Fixed(19.7);
+        ui.add_node(Some(outer_id), header).unwrap();
+
+        // Total outer content height = 19.7 + 60.6 = 80.3 > 64.0 => max_y = 16.3 > 14.7.
+        let mut inner = UiNode::new(
+            NodeId(0),
+            Some(outer_id),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        inner.width = SizeSpec::Fixed(140.5);
+        inner.height = SizeSpec::Fixed(60.6);
+        let inner_id = ui.add_node(Some(outer_id), inner).unwrap();
+
+        let mut leaves = Vec::new();
+        for i in 0..6 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(inner_id),
+                WidgetKind::Button {
+                    label: format!("I{i}"),
+                    scale: 1,
+                },
+            );
+            b.width = SizeSpec::Fixed(160.7);
+            b.height = SizeSpec::Fixed(17.1);
+            leaves.push(ui.add_node(Some(inner_id), b).unwrap());
+        }
+
+        ui.update().unwrap();
+        let (ox, oy) = ui.set_scroll_offset(outer_id, 11.3, 14.7).unwrap();
+        assert_eq!(
+            (ox.to_bits(), oy.to_bits()),
+            (11.3_f32.to_bits(), 14.7_f32.to_bits())
+        );
+        assert_ne!(ox.fract(), 0.0);
+        assert_ne!(oy.fract(), 0.0);
+        ui.update().unwrap();
+        let (ix, iy) = ui.set_scroll_offset(inner_id, 7.9, 18.4).unwrap();
+        assert_eq!(
+            (ix.to_bits(), iy.to_bits()),
+            (7.9_f32.to_bits(), 18.4_f32.to_bits())
+        );
+        assert_ne!(ix.fract(), 0.0);
+        assert_ne!(iy.fract(), 0.0);
+        ui.update().unwrap();
+
+        let bytes = encode_suid(&ui).unwrap();
+        let mut restored = decode_suid(&bytes).unwrap();
+        restored.update().unwrap();
+        assert_eq!(bytes, encode_suid(&restored).unwrap());
+
+        for &id in &[
+            outer_id, inner_id, leaves[0], leaves[1], leaves[2], leaves[3], leaves[4], leaves[5],
+        ] {
+            assert_rect_bits_eq(
+                ui.rect_of(id).unwrap(),
+                restored.rect_of(id).unwrap(),
+                &format!("nested scroll rect {id:?}"),
+            );
+            assert_rect_bits_eq(
+                ui.clip_rect_of(id).unwrap(),
+                restored.clip_rect_of(id).unwrap(),
+                &format!("nested scroll clip {id:?}"),
+            );
+        }
+        assert_quads_bits_eq(
+            &ui.display_list().quads,
+            &restored.display_list().quads,
+            "nested scroll",
+        );
+        assert_eq!(
+            ui.render_image(120, 64, [0; 4]).unwrap().rgba,
+            restored.render_image(120, 64, [0; 4]).unwrap().rgba
+        );
+        // Probe hit_test right along every leaf's top boundary and confirm visible leaves hit.
+        let mut visible_hits = 0usize;
+        for &leaf in &leaves {
+            let r = ui.rect_of(leaf).unwrap();
+            let h_live = hit_test(&ui, 40.0, r.y, true);
+            let h_restored = hit_test(&restored, 40.0, r.y, true);
+            assert_eq!(h_live, h_restored);
+            if h_live == Some(leaf) {
+                visible_hits += 1;
+            }
+        }
+        assert!(
+            visible_hits >= 3,
+            "expected at least 3 non-vacuous visible leaf hits in nested scroll, got {visible_hits}"
+        );
+    }
+
+    // 4. Childless `Scroll` with explicit `content_w`/`content_h` and asymmetric non-dyadic
+    //    fractional padding max-scroll clamping parity between `set_scroll_offset` and `place_node`.
+    {
+        let mut ui = UiEngine::new(100.0, 40.0, UiTheme::default()).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 150.0,
+                content_h: 120.0,
+                offset_x: 999.0,
+                offset_y: 999.0,
+                show_bar: true,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        ui.update().unwrap();
+        let WidgetKind::Scroll {
+            offset_x, offset_y, ..
+        } = ui.tree.get(root).unwrap().kind
+        else {
+            panic!("expected Scroll");
+        };
+        assert_eq!((offset_x, offset_y), (50.0, 80.0));
+        let bytes = encode_suid(&ui).unwrap();
+        let mut restored = decode_suid(&bytes).unwrap();
+        restored.update().unwrap();
+        assert_eq!(bytes, encode_suid(&restored).unwrap());
+
+        // Childless Scroll with asymmetric non-dyadic fractional padding scrolled to max extent.
+        let mut childless_pad = UiEngine::new(97.3, 41.7, UiTheme::default()).unwrap();
+        let mut cp_scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 200.0,
+                content_h: 200.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        cp_scroll.width = SizeSpec::Grow(1.0);
+        cp_scroll.height = SizeSpec::Grow(1.0);
+        cp_scroll.padding = [1.3, 1.7, 2.1, 0.9];
+        let cp_root = childless_pad.add_node(None, cp_scroll).unwrap();
+        childless_pad.update().unwrap();
+        let cp_applied = childless_pad
+            .set_scroll_offset(cp_root, 9999.0, 9999.0)
+            .unwrap();
+        let expected_cp_x = 200.0_f32 - (97.3_f32 - 1.7_f32 - 0.9_f32);
+        let expected_cp_y = 200.0_f32 - (41.7_f32 - 1.3_f32 - 2.1_f32);
+        assert_eq!(
+            (cp_applied.0.to_bits(), cp_applied.1.to_bits()),
+            (expected_cp_x.to_bits(), expected_cp_y.to_bits())
+        );
+        childless_pad.update().unwrap();
+        let cp_bytes = encode_suid(&childless_pad).unwrap();
+        let mut cp_restored = decode_suid(&cp_bytes).unwrap();
+        cp_restored.update().unwrap();
+        assert_eq!(cp_bytes, encode_suid(&cp_restored).unwrap());
+        assert_quads_bits_eq(
+            &childless_pad.display_list().quads,
+            &cp_restored.display_list().quads,
+            "childless_pad",
+        );
+
+        // Child-bearing Scroll with asymmetric non-dyadic fractional padding scrolled to max extent
+        // (exercises exact 1-ULP difference between `h - p0 - p2` vs `h - (p0 + p2)`).
+        let mut pad_ui = UiEngine::new(97.3, 41.7, UiTheme::default()).unwrap();
+        let mut pad_scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 200.0,
+                content_h: 200.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        pad_scroll.width = SizeSpec::Grow(1.0);
+        pad_scroll.height = SizeSpec::Grow(1.0);
+        pad_scroll.padding = [1.3, 1.7, 2.1, 0.9];
+        let pad_root = pad_ui.add_node(None, pad_scroll).unwrap();
+        for i in 0..4 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(pad_root),
+                WidgetKind::Button {
+                    label: format!("P{i}"),
+                    scale: 1,
+                },
+            );
+            b.width = SizeSpec::Fixed(140.3);
+            b.height = SizeSpec::Fixed(23.7);
+            pad_ui.add_node(Some(pad_root), b).unwrap();
+        }
+        pad_ui.update().unwrap();
+        let pad_applied = pad_ui.set_scroll_offset(pad_root, 9999.0, 9999.0).unwrap();
+        assert!(pad_applied.0 > 40.0 && pad_applied.1 > 50.0);
+        pad_ui.update().unwrap();
+        let pad_bytes = encode_suid(&pad_ui).unwrap();
+        let mut pad_restored = decode_suid(&pad_bytes).unwrap();
+        pad_restored.update().unwrap();
+        assert_eq!(pad_bytes, encode_suid(&pad_restored).unwrap());
+        assert_quads_bits_eq(
+            &pad_ui.display_list().quads,
+            &pad_restored.display_list().quads,
+            "pad_ui",
+        );
+        assert_eq!(
+            pad_ui.render_image(97, 42, [0; 4]).unwrap().rgba,
+            pad_restored.render_image(97, 42, [0; 4]).unwrap().rgba
+        );
+    }
+
+    // 5. Full ECS `Sim::snapshot()` / `Sim::restore()` parity with fractional scroll inside `UiStore`.
+    {
+        let mut app = App::new();
+        app.plugin(&scrim_ui::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        {
+            let mut cfg = sim.world.try_resource_mut::<UiConfig>().unwrap();
+            cfg.viewport_w = 100.0;
+            cfg.viewport_h = 64.0;
+        }
+        let (root, fourth_btn) = {
+            let mut store = sim.world.try_opaque_mut::<UiStore>().unwrap();
+            let eng = store.engine_mut();
+            eng.set_viewport(100.0, 64.0).unwrap();
+            let mut scroll = UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: false,
+                },
+            );
+            scroll.width = SizeSpec::Grow(1.0);
+            scroll.height = SizeSpec::Fixed(40.0);
+            let root = eng.add_node(None, scroll).unwrap();
+            let mut fourth = NodeId(0);
+            for _ in 0..4 {
+                let mut n = UiNode::new(
+                    NodeId(0),
+                    Some(root),
+                    WidgetKind::Button {
+                        label: "abc".into(),
+                        scale: 1,
+                    },
+                );
+                n.height = SizeSpec::Fixed(17.1);
+                n.width = SizeSpec::Grow(1.0);
+                fourth = eng.add_node(Some(root), n).unwrap();
+            }
+            (root, fourth)
+        };
+        sim.step().unwrap();
+        {
+            let mut store = sim.world.try_opaque_mut::<UiStore>().unwrap();
+            let applied = store
+                .engine_mut()
+                .set_scroll_offset(root, 0.0, 12.8)
+                .unwrap();
+            assert_eq!(applied, (0.0, 12.8));
+        }
+        sim.step().unwrap();
+        let hash_live = sim.hash().unwrap();
+        let snap = sim.snapshot();
+        let mut restored = app.build(&Config::default()).unwrap();
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.hash().unwrap(), hash_live);
+        let (y_live, hit_live, rgba_live) = {
+            let store = sim.world.try_opaque::<UiStore>().unwrap();
+            (
+                store.engine().rect_of(fourth_btn).unwrap().y,
+                hit_test(store.engine(), 50.0, 38.5, true),
+                store.engine().render_image(100, 64, [0; 4]).unwrap().rgba,
+            )
+        };
+        let (y_res, hit_res, rgba_res) = {
+            let store = restored.world.try_opaque::<UiStore>().unwrap();
+            (
+                store.engine().rect_of(fourth_btn).unwrap().y,
+                hit_test(store.engine(), 50.0, 38.5, true),
+                store.engine().render_image(100, 64, [0; 4]).unwrap().rgba,
+            )
+        };
+        assert_eq!(y_live.to_bits(), 38.500004_f32.to_bits());
+        assert_eq!(y_live.to_bits(), y_res.to_bits());
+        assert_eq!(hit_live, None);
+        assert_eq!(hit_live, hit_res);
+        assert_eq!(rgba_live, rgba_res);
+    }
+}
