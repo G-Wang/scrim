@@ -58,7 +58,18 @@ impl Block {
 
 pub(super) struct Obstacles<'a> {
     items: &'a [ObstacleFootprint],
+    filters: Option<&'a [(u32, u32)]>,
+    union_obs_layer: u32,
+    union_obs_mask: u32,
     index: Vec<Block>,
+}
+
+/// Zero-allocation per-agent filtered view over [`Obstacles`].
+#[derive(Clone, Copy)]
+pub(super) struct ObstacleView<'a> {
+    inner: &'a Obstacles<'a>,
+    agent_layer: u32,
+    agent_mask: u32,
 }
 
 impl<'a> Obstacles<'a> {
@@ -86,10 +97,52 @@ impl<'a> Obstacles<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn new(
         items: &'a [ObstacleFootprint],
         radii: impl IntoIterator<Item = f32>,
     ) -> Self {
+        Self::build(items, None, radii)
+    }
+
+    pub(super) fn new_filtered(
+        items: &'a [ObstacleFootprint],
+        filters: &'a [(u32, u32)],
+        radii: impl IntoIterator<Item = f32>,
+    ) -> Self {
+        assert_eq!(
+            items.len(),
+            filters.len(),
+            "obstacle filter slice length must match obstacle footprint count"
+        );
+        Self::build(items, Some(filters), radii)
+    }
+
+    fn build(
+        items: &'a [ObstacleFootprint],
+        filters: Option<&'a [(u32, u32)]>,
+        radii: impl IntoIterator<Item = f32>,
+    ) -> Self {
+        let (union_obs_layer, union_obs_mask) = match filters {
+            Some(f) => {
+                let mut ul = 0u32;
+                let mut um = 0u32;
+                for &(ol, om) in f {
+                    if ol != 0 && om != 0 {
+                        ul |= ol;
+                        um |= om;
+                    }
+                }
+                (ul, um)
+            }
+            None => {
+                if items.is_empty() {
+                    (0, 0)
+                } else {
+                    (1, u32::MAX)
+                }
+            }
+        };
         let index = if items.len() >= WIDTH
             && radii
                 .into_iter()
@@ -102,10 +155,45 @@ impl<'a> Obstacles<'a> {
         } else {
             Vec::new()
         };
-        Self { items, index }
+        Self {
+            items,
+            filters,
+            union_obs_layer,
+            union_obs_mask,
+            index,
+        }
     }
 
     #[inline]
+    pub(super) fn union_filter(&self) -> (u32, u32) {
+        (self.union_obs_layer, self.union_obs_mask)
+    }
+
+    #[inline]
+    pub(super) fn for_agent(&self, agent_layer: u32, agent_mask: u32) -> ObstacleView<'_> {
+        ObstacleView {
+            inner: self,
+            agent_layer,
+            agent_mask,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn unfiltered(&self) -> ObstacleView<'_> {
+        self.for_agent(u32::MAX, u32::MAX)
+    }
+
+    #[inline]
+    fn matches(&self, idx: usize, agent_layer: u32, agent_mask: u32) -> bool {
+        let (ol, om) = match self.filters {
+            Some(filters) => filters[idx],
+            None => (1, u32::MAX),
+        };
+        crate::types::obstacle_filter_matches(agent_layer, agent_mask, ol, om)
+    }
+
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -115,45 +203,25 @@ impl<'a> Obstacles<'a> {
         !self.index.is_empty()
     }
 
-    /// Visits every obstacle whose inflated footprint (up to `radius`) could intersect
-    /// the horizontal segment `[start, end]`, in original obstacle order.
-    ///
-    /// Unlike [`Self::visit`] (which only covers neighborhoods around `point` and `prediction`
-    /// within the Suffix Sweep reach), this method unions every 8 m stripe overlapping the
-    /// `[min - 8.0, max + 8.0]` padded segment AABB on both X and Z axes so long or diagonal
-    /// steps on indexed obstacle sets never skip intermediate posts.
+    #[cfg(test)]
     #[inline]
     pub(super) fn visit_segment(
         &self,
         start: Vec3,
         end: Vec3,
         radius: f32,
-        mut apply: impl FnMut(&ObstacleFootprint),
+        apply: impl FnMut(&ObstacleFootprint),
     ) {
-        const SAFE_INDEX_COORD: f32 = 1_000_000.0;
-        if self.index.is_empty()
-            || !radius.is_finite()
-            || radius > MAX_RADIUS
-            || !start.is_finite()
-            || !end.is_finite()
-            || start.x.abs() > SAFE_INDEX_COORD
-            || start.z.abs() > SAFE_INDEX_COORD
-            || end.x.abs() > SAFE_INDEX_COORD
-            || end.z.abs() > SAFE_INDEX_COORD
-        {
-            for obs in self.items {
-                apply(obs);
-            }
-            return;
-        }
-        self.visit_segment_indexed(start, end, apply);
+        self.unfiltered().visit_segment(start, end, radius, apply);
     }
 
     #[inline(never)]
-    fn visit_segment_indexed(
+    fn visit_segment_indexed_filtered(
         &self,
         start: Vec3,
         end: Vec3,
+        agent_layer: u32,
+        agent_mask: u32,
         mut apply: impl FnMut(&ObstacleFootprint),
     ) {
         // Every indexed obstacle is a cylinder with `half_extents.x <= 4.0`, and `radius <= 2.0`,
@@ -189,16 +257,117 @@ impl<'a> Obstacles<'a> {
             mask
         }
 
-        for (block, items) in self.index.iter().zip(self.items.chunks(WIDTH)) {
+        for (block_idx, (block, items)) in
+            self.index.iter().zip(self.items.chunks(WIDTH)).enumerate()
+        {
+            let base = block_idx * WIDTH;
             let mut pending = block.always
                 | (axis_range_mask(&block.x, lo_x, hi_x, block.all)
                     & axis_range_mask(&block.z, lo_z, hi_z, block.all));
             while pending != 0 {
                 let i = pending.trailing_zeros();
-                apply(&items[i as usize]);
+                if self.matches(base + i as usize, agent_layer, agent_mask) {
+                    apply(&items[i as usize]);
+                }
                 pending &= (u64::MAX << i) << 1;
             }
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn visit(
+        &self,
+        point: Vec3,
+        prediction: Option<Vec3>,
+        radius: f32,
+        apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
+    ) -> Result<(), Error> {
+        self.unfiltered().visit(point, prediction, radius, apply)
+    }
+
+    #[inline(never)]
+    fn visit_indexed_filtered(
+        &self,
+        mut point: Vec3,
+        prediction: Option<Vec3>,
+        agent_layer: u32,
+        agent_mask: u32,
+        mut apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
+    ) -> Result<(), Error> {
+        for (block_idx, (block, items)) in
+            self.index.iter().zip(self.items.chunks(WIDTH)).enumerate()
+        {
+            let base = block_idx * WIDTH;
+            let other = prediction.map_or(0, |p| block.near(p));
+            let mut pending = block.near(point) | other;
+            while pending != 0 {
+                let i = pending.trailing_zeros();
+                if self.matches(base + i as usize, agent_layer, agent_mask)
+                    && let Some(next) = apply(&items[i as usize])?
+                {
+                    // The surface constraint may land us in another cell.
+                    // Reconsider everything after this contact, never its prefix.
+                    point = next;
+                    pending = block.near(next) | other;
+                }
+                // Two shifts also work at bit 63.
+                pending &= (u64::MAX << i) << 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> ObstacleView<'a> {
+    /// Returns `true` when no obstacle in this view can possibly match `(agent_layer, agent_mask)`.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner.items.is_empty()
+            || self.agent_layer == 0
+            || self.agent_mask == 0
+            || (self.agent_layer & self.inner.union_obs_mask) == 0
+            || (self.inner.union_obs_layer & self.agent_mask) == 0
+    }
+
+    /// Visits every matching obstacle whose inflated footprint (up to `radius`) could intersect
+    /// the horizontal segment `[start, end]`, in original obstacle order.
+    #[inline]
+    pub(super) fn visit_segment(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        radius: f32,
+        mut apply: impl FnMut(&ObstacleFootprint),
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        const SAFE_INDEX_COORD: f32 = 1_000_000.0;
+        if self.inner.index.is_empty()
+            || !radius.is_finite()
+            || radius > MAX_RADIUS
+            || !start.is_finite()
+            || !end.is_finite()
+            || start.x.abs() > SAFE_INDEX_COORD
+            || start.z.abs() > SAFE_INDEX_COORD
+            || end.x.abs() > SAFE_INDEX_COORD
+            || end.z.abs() > SAFE_INDEX_COORD
+        {
+            for (idx, obs) in self.inner.items.iter().enumerate() {
+                if self.inner.matches(idx, self.agent_layer, self.agent_mask) {
+                    apply(obs);
+                }
+            }
+            return;
+        }
+        self.inner.visit_segment_indexed_filtered(
+            start,
+            end,
+            self.agent_layer,
+            self.agent_mask,
+            apply,
+        );
     }
 
     // Within seven and a half metres, truncation can move the signed
@@ -214,38 +383,24 @@ impl<'a> Obstacles<'a> {
         radius: f32,
         mut apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
     ) -> Result<(), Error> {
-        if self.index.is_empty() || radius > MAX_RADIUS {
-            for obs in self.items {
-                apply(obs)?;
+        if self.is_empty() {
+            return Ok(());
+        }
+        if self.inner.index.is_empty() || radius > MAX_RADIUS {
+            for (idx, obs) in self.inner.items.iter().enumerate() {
+                if self.inner.matches(idx, self.agent_layer, self.agent_mask) {
+                    apply(obs)?;
+                }
             }
             return Ok(());
         }
-        self.visit_indexed(point, prediction, apply)
-    }
-
-    #[inline(never)]
-    fn visit_indexed(
-        &self,
-        mut point: Vec3,
-        prediction: Option<Vec3>,
-        mut apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
-    ) -> Result<(), Error> {
-        for (block, items) in self.index.iter().zip(self.items.chunks(WIDTH)) {
-            let other = prediction.map_or(0, |p| block.near(p));
-            let mut pending = block.near(point) | other;
-            while pending != 0 {
-                let i = pending.trailing_zeros();
-                if let Some(next) = apply(&items[i as usize])? {
-                    // The surface constraint may land us in another cell.
-                    // Reconsider everything after this contact, never its prefix.
-                    point = next;
-                    pending = block.near(next) | other;
-                }
-                // Two shifts also work at bit 63.
-                pending &= (u64::MAX << i) << 1;
-            }
-        }
-        Ok(())
+        self.inner.visit_indexed_filtered(
+            point,
+            prediction,
+            self.agent_layer,
+            self.agent_mask,
+            apply,
+        )
     }
 }
 
@@ -946,5 +1101,176 @@ mod tests {
             neg_v15.contains(&116.0),
             "negative-wrap lo=-1, hi=14 (diff 15) must saturate to block.all: neg_v15={neg_v15:?}"
         );
+    }
+
+    #[test]
+    fn filtered_obstacles_match_linear_scan_across_direct_and_indexed_paths() {
+        let mut items = fillers::<66>();
+        let mut filters = [(1u32, u32::MAX); 66];
+        // Place distinct test obstacles in both block 0 and block 1 (`idx = 0, 1, 2, 63, 64, 65`)
+        // spanning matching, excluded, dead (`0`), and cross-term masks.
+        items[0] = cylinder(4.0, 0.0, 1.0);
+        filters[0] = (1, 1); // matches agent layer 1 only
+        items[1] = cylinder(5.0, 0.0, 1.0);
+        filters[1] = (1, 2); // matches agent layer 2 only
+        items[2] = cylinder(6.0, 0.0, 1.0);
+        filters[2] = (4, 3); // matches agent_mask bit 4 and agent_layer 1|2
+        items[63] = cylinder(7.0, 0.0, 1.0);
+        filters[63] = (0, u32::MAX); // dead obstacle (obs_layer == 0)
+        items[64] = cylinder(8.0, 0.0, 1.0);
+        filters[64] = (2, 2); // block 1, matches (layer 2, mask 2)
+        items[65] = cylinder(9.0, 0.0, 1.0);
+        filters[65] = (1, 0); // dead obstacle (obs_mask == 0)
+
+        let direct = Obstacles::new_filtered(&items, &filters, [1.0]);
+        let indexed = Obstacles::new_filtered(&items, &filters, [1.0; 4]);
+        assert!(!direct.is_indexed());
+        assert!(indexed.is_indexed());
+
+        let queries: &[(u32, u32)] = &[
+            (1, u32::MAX),
+            (2, u32::MAX),
+            (1, 1),
+            (2, 2),
+            (2, 4),
+            (8, u32::MAX),
+            (0, u32::MAX),
+            (1, 0),
+        ];
+        for &(al, am) in queries {
+            let dv = direct.for_agent(al, am);
+            let iv = indexed.for_agent(al, am);
+            assert_eq!(dv.is_empty(), iv.is_empty());
+
+            let pt = Vec3::new(6.0, 0.0, 0.0);
+            let pred = Some(Vec3::new(8.0, 0.0, 0.0));
+            let mut d_vis = Vec::new();
+            let mut i_vis = Vec::new();
+            dv.visit(pt, pred, 2.0, |o| {
+                if o.push_out_xz(pt, 2.0).is_some() {
+                    d_vis.push(o.center.x);
+                }
+                Ok(None)
+            })
+            .unwrap();
+            iv.visit(pt, pred, 2.0, |o| {
+                if o.push_out_xz(pt, 2.0).is_some() {
+                    i_vis.push(o.center.x);
+                }
+                Ok(None)
+            })
+            .unwrap();
+            assert_eq!(
+                i_vis, d_vis,
+                "filtered visit must match linear scan for filter=({al:#x}, {am:#x})"
+            );
+
+            let mut d_seg = Vec::new();
+            let mut i_seg = Vec::new();
+            let seg_a = Vec3::new(2.0, 0.0, 0.0);
+            let seg_b = Vec3::new(11.0, 0.0, 0.0);
+            dv.visit_segment(seg_a, seg_b, 1.0, |o| {
+                if o.blocked_interval_on_segment(seg_a, seg_b, 1.0).is_some() {
+                    d_seg.push(o.center.x);
+                }
+            });
+            iv.visit_segment(seg_a, seg_b, 1.0, |o| {
+                if o.blocked_interval_on_segment(seg_a, seg_b, 1.0).is_some() {
+                    i_seg.push(o.center.x);
+                }
+            });
+            assert_eq!(
+                i_seg, d_seg,
+                "filtered visit_segment must match linear scan for filter=({al:#x}, {am:#x})"
+            );
+        }
+
+        // Dead-only obstacle set and non-zero disjoint union filters must report `is_empty() == true` in O(1).
+        let dead_items = [cylinder(0.0, 0.0, 1.0), cylinder(2.0, 0.0, 1.0)];
+        let dead_filters = [(0, u32::MAX), (u32::MAX, 0)];
+        let dead_obs = Obstacles::new_filtered(&dead_items, &dead_filters, [1.0]);
+        assert!(dead_obs.for_agent(u32::MAX, u32::MAX).is_empty());
+        let non_def_fillers = fillers::<66>();
+        let non_def_filters = [(2u32, 4u32); 66];
+        let non_def_idx = Obstacles::new_filtered(&non_def_fillers, &non_def_filters, [1.0; 4]);
+        assert!(non_def_idx.is_indexed());
+        assert_eq!(non_def_idx.union_filter(), (2, 4));
+        assert!(non_def_idx.for_agent(1, 2).is_empty()); // (al & union_mask) == 0
+        assert!(non_def_idx.for_agent(4, 1).is_empty()); // (union_layer & am) == 0
+        assert!(!non_def_idx.for_agent(4, 2).is_empty());
+
+        // Cross-term union edge case on BOTH direct and indexed (`>= 64`) paths:
+        // `obs` uses only `(1, 2)` and `(4, 8)`, so agent `(8, 1)` has non-zero union
+        // intersections yet matches zero individual obstacles.
+        let mut cross_items = fillers::<66>();
+        cross_items[0] = cylinder(0.0, 0.0, 1.0);
+        cross_items[64] = cylinder(0.5, 0.0, 1.0);
+        let mut cross_filters = [(1u32, 2u32); 66];
+        for (idx, slot) in cross_filters.iter_mut().enumerate() {
+            if idx % 2 == 1 {
+                *slot = (4, 8);
+            }
+        }
+        cross_filters[0] = (1, 2);
+        cross_filters[64] = (4, 8);
+        for (label, obs) in [
+            (
+                "direct",
+                Obstacles::new_filtered(&cross_items[..2], &cross_filters[..2], [1.0]),
+            ),
+            (
+                "indexed",
+                Obstacles::new_filtered(&cross_items, &cross_filters, [1.0; 4]),
+            ),
+        ] {
+            if label == "indexed" {
+                assert!(obs.is_indexed());
+            }
+            let cross_v = obs.for_agent(8, 1);
+            assert!(!cross_v.is_empty());
+            let mut cross_hits = 0usize;
+            cross_v
+                .visit(Vec3::ZERO, None, 1.0, |_| {
+                    cross_hits += 1;
+                    Ok(None)
+                })
+                .unwrap();
+            cross_v.visit_segment(
+                Vec3::new(-2.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                1.0,
+                |_| {
+                    cross_hits += 1;
+                },
+            );
+            assert_eq!(cross_hits, 0, "{label} cross-term union must yield 0 hits");
+        }
+
+        // Word-boundary suffix reopen with an excluded obstacle sandwiched at the boundary:
+        // excluded obstacle must NOT advance `point`, while matching obstacles reopen the suffix.
+        let from = Vec3::new(7.75, 0.0, 0.0);
+        for i in [62usize, 63] {
+            let mut s_items = fillers::<66>();
+            let mut s_filters = [(1u32, 1u32); 66];
+            s_items[i] = cylinder(7.5, 0.0, 4.0);
+            s_filters[i] = (1, 2); // matches layer 2
+            s_items[i + 1] = cylinder(7.5, 0.0, 4.0);
+            s_filters[i + 1] = (1, 1); // EXCLUDED for layer 2 (must not perturb push!)
+            s_items[i + 2] = cylinder(16.25, 0.0, 4.0);
+            s_filters[i + 2] = (1, 2); // matches layer 2, reopened by item i's push
+            let obs = Obstacles::new_filtered(&s_items, &s_filters, [2.0; 4]);
+            assert!(obs.is_indexed());
+            let mut p = from;
+            let mut trace = Vec::new();
+            obs.for_agent(2, u32::MAX)
+                .visit(from, None, 2.0, |o| {
+                    let (n, pen) = o.push_out_xz(p, 2.0).unwrap();
+                    p += n * pen;
+                    trace.push(p.x);
+                    Ok(Some(p))
+                })
+                .unwrap();
+            assert_eq!(trace, [13.5, 10.25]);
+        }
     }
 }

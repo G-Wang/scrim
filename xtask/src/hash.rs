@@ -693,6 +693,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::nav_nearest_clear_point_hash".to_string(),
         case_m8_nav_nearest_clear_point_hash(),
     );
+    cases.insert(
+        "m8::nav_obstacle_filter_hash".to_string(),
+        case_m8_nav_obstacle_filter_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -13125,6 +13129,185 @@ fn case_m8_nav_nearest_clear_point_hash() -> u64 {
     h.finish()
 }
 
+/// Exercises Issue #358 per-agent `NavObstacle` layer/mask filtering:
+/// 1. Exact 2-lane reproduction (area-3 polygon, walkable masks 1 & 2, `blocks_path = false` gate
+///    affecting lane 1 vs swapped lane 2 vs dual-direction `agent_layer = 4` / `obstacle_mask = !4`),
+///    verifying bit-exact parity against disabled/enabled baselines and `peak_agent_overlap == 0.0`.
+/// 2. Mid-run `Sim::snapshot()` / `Sim::restore()` while the excluded agent sits strictly inside
+///    the obstacle footprint, asserting bit-exact `Sim::state_hash()` continuation + `Sim::layout_id()`.
+/// 3. `blocks_path = true` runtime filter-toggle priority replanning with `NavUnreachableTrace`
+///    `obstacle_entity` index remapping.
+fn case_m8_nav_obstacle_filter_hash() -> u64 {
+    use scrim_core::glam::{Quat, Vec3};
+    use scrim_core::{App, Config, Transform};
+    use scrim_nav::{
+        NavAgent, NavAgentStatus, NavMesh, NavObstacle, NavTelemetry, ObstacleFootprint,
+        ObstacleShape, PolyInput, UnreachableReason, attach_nav_unreachable_trace,
+        nav_unreachable_trace,
+    };
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let make_arena = || {
+        NavMesh::from_polys(
+            vec![p(-8.0, -8.0), p(-8.0, 8.0), p(8.0, 8.0), p(8.0, -8.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3]).with_area(3, 1.0)],
+        )
+        .expect("arena")
+    };
+
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_obstacle_filter_hash");
+
+    // 1. Two-lane selective filter, swap, and mid-footprint snapshot/restore parity.
+    let run_lanes = |obs_layer: u32,
+                     obs_mask: u32,
+                     a1_lm: (u32, u32),
+                     a2_lm: (u32, u32),
+                     check_mid_snapshot: bool|
+     -> (u64, String, Vec3, Vec3) {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).expect("build");
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut barrier =
+            NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(obs_layer, obs_mask);
+        barrier.blocks_path = false;
+        sim.world.insert(gate, barrier);
+        let barrier_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.25, 1.0, 4.0),
+            false,
+        );
+
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(p(-4.0, -2.0)));
+        sim.world.insert(
+            e1,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(1)
+                .with_obstacle_layer_mask(a1_lm.0, a1_lm.1)
+                .with_target(p(4.0, -2.0)),
+        );
+        let e2 = sim.world.spawn();
+        sim.world
+            .insert(e2, Transform::from_translation(p(-4.0, 2.0)));
+        sim.world.insert(
+            e2,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(2)
+                .with_obstacle_layer_mask(a2_lm.0, a2_lm.1)
+                .with_target(p(4.0, 2.0)),
+        );
+
+        let mut snap = None;
+        let mut snap_tick = 0usize;
+        for step_idx in 0..90 {
+            sim.step().expect("step");
+            assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+            if check_mid_snapshot && snap.is_none() {
+                let q2 = sim.world.column::<Transform>().get(e2).unwrap().translation;
+                if q2.x.abs() < 0.10 && barrier_fp.push_out_xz(q2, 0.34).is_some() {
+                    snap = Some(sim.snapshot());
+                    snap_tick = step_idx + 1;
+                }
+            }
+        }
+        let end_hash = sim.state_hash().expect("hash");
+        let layout = sim.layout_id();
+        let q1 = sim.world.column::<Transform>().get(e1).unwrap().translation;
+        let q2 = sim.world.column::<Transform>().get(e2).unwrap().translation;
+        assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+        if check_mid_snapshot {
+            let snap = snap.expect("excluded lane-2 agent must enter barrier footprint");
+            sim.restore(&snap).expect("restore");
+            sim.steps((90 - snap_tick) as u64).expect("resume");
+            assert_eq!(sim.state_hash().expect("restored hash"), end_hash);
+            assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+        }
+        (end_hash, layout, q1, q2)
+    };
+
+    let (h_l1, lay_l1, q1_l1, q2_l1) = run_lanes(1, 1, (1, u32::MAX), (2, u32::MAX), true);
+    let (h_l2, lay_l2, q1_l2, q2_l2) = run_lanes(1, 2, (1, u32::MAX), (2, u32::MAX), false);
+    let (h_dl, _, q1_dl, q2_dl) = run_lanes(4, u32::MAX, (1, u32::MAX), (1, !4), false);
+    assert_eq!(lay_l1, lay_l2);
+    assert!((q1_l1.x - (-0.62)).abs() < 0.05 && (q2_l1.x - 1.95).abs() < 0.05);
+    assert!((q1_l2.x - 1.95).abs() < 0.05 && (q2_l2.x - (-0.62)).abs() < 0.05);
+    assert_eq!(q1_dl, q1_l1);
+    assert_eq!(q2_dl, q2_l1);
+    h.write_str(&lay_l1);
+    h.write_u64(h_l1);
+    h.write_u64(h_l2);
+    h.write_u64(h_dl);
+
+    // 2. `blocks_path = true` + `NavUnreachableTrace` remapping + runtime filter-toggle wake.
+    let mut app = App::new();
+    app.tick_hz = 30;
+    app.plugin(&scrim_nav::PLUGIN);
+    let mut sim = app.build(&Config::default()).expect("build");
+    sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+    assert!(attach_nav_unreachable_trace(&mut sim).is_none());
+    let obs_0 = sim.world.spawn();
+    sim.world
+        .insert(obs_0, Transform::from_translation(p(4.0, 2.0)));
+    sim.world.insert(
+        obs_0,
+        NavObstacle::cylinder(1.0, 1.0).with_agent_layer_mask(1, 1),
+    );
+    let obs_1 = sim.world.spawn();
+    sim.world
+        .insert(obs_1, Transform::from_translation(p(4.0, 2.0)));
+    sim.world.insert(
+        obs_1,
+        NavObstacle::cylinder(1.0, 1.0).with_agent_layer_mask(1, 2),
+    );
+    let a = sim.world.spawn();
+    sim.world
+        .insert(a, Transform::from_translation(p(-3.0, 2.0)));
+    let mut ag = NavAgent::new(0.35, 3.0)
+        .with_obstacle_layer_mask(2, u32::MAX)
+        .with_target(p(4.0, 2.0));
+    ag.repath_interval = 0.0;
+    sim.world.insert(a, ag);
+    sim.step().expect("tick 1");
+    assert_eq!(
+        sim.world.column::<NavAgent>().get(a).unwrap().status,
+        NavAgentStatus::Unreachable
+    );
+    {
+        let trace = nav_unreachable_trace(&sim).expect("trace");
+        let s = trace.samples().front().expect("sample");
+        assert!(matches!(
+            s.reason,
+            UnreachableReason::GoalObstructed {
+                obstacle_index: 0,
+                ..
+            }
+        ));
+        assert_eq!(s.obstacle_entity, Some(obs_1));
+        s.hash_into(&mut h);
+    }
+    sim.world
+        .column_mut::<NavObstacle>()
+        .get_mut(obs_1)
+        .unwrap()
+        .agent_mask = 1;
+    sim.steps(120).expect("arrive after filter toggle");
+    assert_eq!(
+        sim.world.column::<NavAgent>().get(a).unwrap().status,
+        NavAgentStatus::Arrived
+    );
+    h.write_u64(sim.state_hash().expect("final hash"));
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -13363,8 +13546,8 @@ mod tests {
             report
                 .cases
                 .get("m5::nav_mesh_pathfinding_crowd_and_snapshot"),
-            // Updated for #320 representable surface-confined obstacle push-out around Part 3 rotated cuboid (dev == release bit-identical).
-            Some(&0x8ebc_f1a6_47b0_c1c4)
+            // Updated for #358 reflected NavAgent::{obstacle_layer, obstacle_mask} & NavObstacle::{agent_layer, agent_mask} SCRSNAP2 schema fields (dev == release bit-identical).
+            Some(&0x5e0b_50a3_af73_92fd)
         );
         assert_eq!(
             report
@@ -13525,7 +13708,8 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::core_plugin_order_edge_hash"),
-            Some(&0xe5f1_4857_5fe8_a820)
+            // Updated for #358 reflected NavAgent/NavObstacle schema fields (case registers &scrim_nav::PLUGIN; dev == release bit-identical).
+            Some(&0x8eea_a31c_8124_cf4e)
         );
         assert_eq!(
             report.cases.get("m8::render_ir_texture_mips_hash"),
@@ -13541,12 +13725,13 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::nav_graceful_stop_hash"),
-            Some(&0xea6d_e851_4a86_b1be)
+            // Updated for #358 reflected NavAgent/NavObstacle schema fields (dev == release bit-identical).
+            Some(&0xbad7_4f2c_f1ce_b8be)
         );
         assert_eq!(
             report.cases.get("m8::nav_cylinder_tangent_repath_hash"),
-            // Updated for #311 obstacle-aware intermediate corner guard around cylinder shoulders (back == 0.0, clearance & snapshot parity preserved; dev == release bit-identical).
-            Some(&0x7438_7e05_66be_9376)
+            // Updated for #358 reflected NavAgent/NavObstacle schema fields (dev == release bit-identical).
+            Some(&0x3f7d_5579_0002_86a1)
         );
         assert_eq!(
             report.cases.get("m8::render_ir_custom_mesh_budget_hash"),
@@ -13564,7 +13749,8 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::nav_pinched_corner_clearance_hash"),
-            Some(&0xb160_847e_3572_70d7)
+            // Updated for #358 reflected NavAgent/NavObstacle schema fields (dev == release bit-identical).
+            Some(&0xdb0f_dfcc_ebc4_c1a0)
         );
         assert_eq!(
             report.cases.get("m8::kit_surface_authoring_hash"),
@@ -13578,7 +13764,11 @@ mod tests {
             report.cases.get("m8::nav_nearest_clear_point_hash"),
             Some(&0x479a_a7b1_4365_a578)
         );
-        assert_eq!(report.aggregate_hash, 0xea98_0329_75a6_6881);
+        assert_eq!(
+            report.cases.get("m8::nav_obstacle_filter_hash"),
+            Some(&0x4089_a551_aff4_d8b0)
+        );
+        assert_eq!(report.aggregate_hash, 0xb8ed_a15e_d8aa_0628);
     }
 
     #[test]

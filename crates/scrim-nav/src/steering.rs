@@ -3,7 +3,7 @@
 //! integration, and true post-step overlap telemetry.
 
 mod lanes;
-use lanes::Obstacles;
+use lanes::{ObstacleView, Obstacles};
 
 use std::collections::BTreeSet;
 
@@ -22,7 +22,8 @@ use crate::query::{
 use crate::trace::{NavUnreachableSample, NavUnreachableTrace};
 use crate::types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,
-    NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform, vec3_in_range,
+    NavObstacle, NavTelemetry, ObstacleShape, obstacle_filter_matches, validate_nav_transform,
+    vec3_in_range,
 };
 
 struct AgentWork {
@@ -1472,7 +1473,7 @@ struct MultiEscapeCtx<'a> {
     cur_pos: Vec3,
     radius: f32,
     area_mask: u32,
-    candidates: &'a Obstacles<'a>,
+    candidates: ObstacleView<'a>,
     snap_to_surface: bool,
 }
 
@@ -3247,7 +3248,7 @@ fn clamp_surface_legs_by_obstacles(
         moved_pos,
         moved_np,
         radius,
-        candidates,
+        candidates.unfiltered(),
         snap_to_surface,
     );
     (pos, np)
@@ -3264,7 +3265,7 @@ fn clamp_surface_legs_by_obstacles_with_pinch(
     moved_pos: Vec3,
     moved_np: Option<NavPoint>,
     radius: f32,
-    candidates: &Obstacles<'_>,
+    candidates: ObstacleView<'_>,
     snap_to_surface: bool,
 ) -> (Vec3, Option<NavPoint>, bool) {
     if legs.is_empty() || candidates.is_empty() {
@@ -3982,7 +3983,7 @@ fn clamp_vel_by_obstacle_pinch(
     vel: Vec3,
     dt: f32,
     radius: f32,
-    candidates: &Obstacles<'_>,
+    candidates: ObstacleView<'_>,
     speed_cap: f32,
     back_cap: Option<(Vec3, f32)>,
 ) -> Vec3 {
@@ -4113,7 +4114,7 @@ fn push_out_obstacles_on_surface(
         pos,
         radius,
         area_mask,
-        candidates,
+        candidates.unfiltered(),
         snap_to_surface,
         None,
     )?;
@@ -4133,7 +4134,7 @@ fn push_out_obstacles_on_surface_with_revert(
     pos: Vec3,
     radius: f32,
     area_mask: u32,
-    candidates: &Obstacles<'_>,
+    candidates: ObstacleView<'_>,
     snap_to_surface: bool,
     revert_clear: Option<(Vec3, Option<NavPoint>)>,
 ) -> Result<(Vec3, Option<NavPoint>, bool), Error> {
@@ -6048,7 +6049,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let mesh = ctx.opaque::<NavMesh>()?;
 
     // 1. Validate and collect active dynamic obstacles in canonical `Entity` order.
-    let mut obstacles: Vec<(Entity, ObstacleFootprint)> = Vec::new();
+    let mut obstacles: Vec<(Entity, ObstacleFootprint, u32, u32)> = Vec::new();
     {
         let obs_col = ctx.read::<NavObstacle>()?;
         let xf_col = ctx.read::<Transform>()?;
@@ -6071,14 +6072,17 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         obs.half_extents,
                         obs.blocks_path,
                     ),
+                    obs.agent_layer,
+                    obs.agent_mask,
                 ));
             }
         }
     }
-    obstacles.sort_unstable_by_key(|(e, _)| *e);
+    obstacles.sort_unstable_by_key(|(e, _, _, _)| *e);
 
-    let blocking_obs_hash = hash_blocking_obstacles(&obstacles);
-    let obs_footprints: Vec<ObstacleFootprint> = obstacles.iter().map(|(_, f)| *f).collect();
+    let obs_footprints: Vec<ObstacleFootprint> = obstacles.iter().map(|(_, f, _, _)| *f).collect();
+    let obs_filters: Vec<(u32, u32)> = obstacles.iter().map(|(_, _, l, m)| (*l, *m)).collect();
+    let obs_all_default = obs_filters.iter().all(|&(l, m)| l == 1 && m == u32::MAX);
 
     // 2. Validate and collect all `NavAgent` entities in canonical `Entity` order.
     let mut agents: Vec<AgentWork> = Vec::new();
@@ -6124,7 +6128,25 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let mesh_ver = mesh.version();
     let n_agents = agents.len();
 
-    let candidates = Obstacles::new(&obs_footprints, agents.iter().map(|a| a.agent.radius));
+    let candidates = Obstacles::new_filtered(
+        &obs_footprints,
+        &obs_filters,
+        agents.iter().map(|a| a.agent.radius),
+    );
+    let (union_obs_layer, union_obs_mask) = candidates.union_filter();
+    let mut obs_hash_cache: std::collections::BTreeMap<(u32, u32), u64> =
+        std::collections::BTreeMap::new();
+    let agent_obs_hashes: Vec<u64> = agents
+        .iter()
+        .map(|a| {
+            let key = (a.agent.obstacle_layer, a.agent.obstacle_mask);
+            *obs_hash_cache
+                .entry(key)
+                .or_insert_with(|| hash_blocking_obstacles_for_agent(&obstacles, key.0, key.1))
+        })
+        .collect();
+    let mut agent_obs_buf: Vec<ObstacleFootprint> = Vec::new();
+    let mut agent_obs_orig_indices: Vec<usize> = Vec::new();
 
     // 3a. Lifecycle transitions, arrival / arrival-hysteresis checks, and repath eligibility.
     #[derive(Clone, Copy)]
@@ -6159,9 +6181,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             aw.agent.repath_timer = dmath::max(0.0, aw.agent.repath_timer - dt);
         }
 
+        let agent_obs_hash = agent_obs_hashes[i];
         let target_changed = aw.agent.cached_target != Some(target);
         let mesh_changed = aw.agent.cached_mesh_version != mesh_ver;
-        let obs_changed = aw.agent.cached_obstacle_hash != blocking_obs_hash;
+        let obs_changed = aw.agent.cached_obstacle_hash != agent_obs_hash;
 
         // Check immediate arrival before running A*, with tight vertical tolerance.
         let horiz_dist_goal = dist_sq_xz(aw.pos, target).sqrt();
@@ -6172,7 +6195,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             aw.agent.status = NavAgentStatus::Arrived;
             aw.agent.cached_target = Some(target);
             aw.agent.cached_mesh_version = mesh_ver;
-            aw.agent.cached_obstacle_hash = blocking_obs_hash;
+            aw.agent.cached_obstacle_hash = agent_obs_hash;
             aw.agent.path.clear();
             aw.agent.waypoint_index = 0;
             aw.agent.velocity = Vec3::ZERO;
@@ -6198,7 +6221,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             && vert_dist_goal <= vert_tol * 1.25
         {
             aw.agent.cached_mesh_version = mesh_ver;
-            aw.agent.cached_obstacle_hash = blocking_obs_hash;
+            aw.agent.cached_obstacle_hash = agent_obs_hash;
             aw.agent.velocity = Vec3::ZERO;
             aw.pref_vel = Vec3::ZERO;
             aw.steered_vel = Vec3::ZERO;
@@ -6262,12 +6285,23 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 last_repathed = Some(idx);
 
                 let aw = &mut agents[idx];
+                let (agent_obs, is_identity_obs) = filter_agent_obstacles(
+                    &obstacles,
+                    &obs_footprints,
+                    obs_all_default,
+                    union_obs_layer,
+                    union_obs_mask,
+                    aw.agent.obstacle_layer,
+                    aw.agent.obstacle_mask,
+                    &mut agent_obs_buf,
+                    Some(&mut agent_obs_orig_indices),
+                );
                 let pq = PathQuery {
                     area_mask: aw.agent.mask,
                     max_vertical_snap: cfg.max_vertical_snap,
                     max_expansions: cfg.max_astar_expansions,
                     agent_radius: aw.agent.radius,
-                    obstacles: &obs_footprints,
+                    obstacles: agent_obs,
                 };
                 let (mut res, unreachable_reason) =
                     find_path_with_diagnostics(&mesh, aw.pos, need.target, &pq)?;
@@ -6281,7 +6315,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 let prev_status = aw.agent.status;
                 aw.agent.cached_target = Some(need.target);
                 aw.agent.cached_mesh_version = mesh_ver;
-                aw.agent.cached_obstacle_hash = blocking_obs_hash;
+                aw.agent.cached_obstacle_hash = agent_obs_hashes[idx];
                 aw.agent.repath_timer = aw.agent.repath_interval;
                 let state_invalidated =
                     need.target_changed || need.mesh_changed || need.obs_changed;
@@ -6350,7 +6384,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                 && ((aw.pos.y - last_wp.y).abs() <= vert_tol
                                     || (vertical_locked && dist_last <= steer_eps));
                             let occluded_rim = occluded_by_same_obstacle(
-                                &obs_footprints,
+                                agent_obs,
                                 last_wp,
                                 aw.pos,
                                 aw.agent.radius,
@@ -6448,9 +6482,14 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         }
                         if let Some(reason) = unreachable_reason {
                             ctx.observe::<NavUnreachableTrace>(|trace| {
-                                let obstacle_entity = reason
-                                    .obstacle_index()
-                                    .and_then(|oi| obstacles.get(oi).map(|(e, _)| *e));
+                                let obstacle_entity = reason.obstacle_index().and_then(|oi| {
+                                    let orig_idx = if is_identity_obs {
+                                        oi
+                                    } else {
+                                        *agent_obs_orig_indices.get(oi)?
+                                    };
+                                    obstacles.get(orig_idx).map(|(e, _, _, _)| *e)
+                                });
                                 trace.stage_sample(NavUnreachableSample {
                                     tick,
                                     agent: aw.entity,
@@ -6487,6 +6526,17 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             NavAgentStatus::Moving | NavAgentStatus::Blocked
         ) && !aw.agent.path.is_empty()
         {
+            let (agent_obs, _) = filter_agent_obstacles(
+                &obstacles,
+                &obs_footprints,
+                obs_all_default,
+                union_obs_layer,
+                union_obs_mask,
+                aw.agent.obstacle_layer,
+                aw.agent.obstacle_mask,
+                &mut agent_obs_buf,
+                None,
+            );
             let use_surface_corner_guard = cfg.snap_to_surface && !mesh.is_empty();
             let pass_dist = dmath::max(aw.agent.radius * 0.65, 0.15);
             let step_len = dmath::min(
@@ -6550,13 +6600,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 };
                 let next_wp = aw.agent.path[idx + 1];
                 let clear = segment_is_walkable_and_clear(
-                    &mesh,
-                    &obs_footprints,
-                    np,
-                    next_wp,
-                    true,
-                    &aw.agent,
-                    &cfg,
+                    &mesh, agent_obs, np, next_wp, true, &aw.agent, &cfg,
                 )?
                 .is_some();
                 if clear {
@@ -6584,7 +6628,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 if d2_wp <= fallback_r * fallback_r {
                     let corner = find_corner_clearance_target(
                         &mesh,
-                        &obs_footprints,
+                        agent_obs,
                         &mut local_obs,
                         np,
                         [prev_wp, wp, next_wp],
@@ -6598,19 +6642,13 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                             && dist_sq_xz(aw.pos, wp) > STEER_EPS * STEER_EPS
                             && (aw.pos.y - prev_wp.y).abs() <= cfg.max_vertical_snap
                             && segment_is_walkable_and_clear(
-                                &mesh,
-                                &obs_footprints,
-                                np,
-                                wp,
-                                true,
-                                &aw.agent,
-                                &cfg,
+                                &mesh, agent_obs, np, wp, true, &aw.agent, &cfg,
                             )?
                             .is_none()
                         {
                             find_corner_clearance_target(
                                 &mesh,
-                                &obs_footprints,
+                                agent_obs,
                                 &mut local_obs,
                                 np,
                                 [aw.pos, prev_wp, wp],
@@ -6660,13 +6698,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         let blocked = match next_shortcut_clear {
                             Some(clear) => !clear,
                             None => segment_is_walkable_and_clear(
-                                &mesh,
-                                &obs_footprints,
-                                np,
-                                next_wp,
-                                true,
-                                &aw.agent,
-                                &cfg,
+                                &mesh, agent_obs, np, next_wp, true, &aw.agent, &cfg,
                             )?
                             .is_none(),
                         };
@@ -6682,7 +6714,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                     };
                                     find_corner_clearance_target(
                                         &mesh,
-                                        &obs_footprints,
+                                        agent_obs,
                                         &mut local_obs,
                                         np,
                                         [prev_wp, wp, next_wp],
@@ -6718,18 +6750,12 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         };
                         if let Some(np) = cur_np
                             && segment_is_walkable_and_clear(
-                                &mesh,
-                                &obs_footprints,
-                                np,
-                                wp,
-                                true,
-                                &aw.agent,
-                                &cfg,
+                                &mesh, agent_obs, np, wp, true, &aw.agent, &cfg,
                             )?
                             .is_none()
                             && let Some(corner_pt) = find_corner_clearance_target(
                                 &mesh,
-                                &obs_footprints,
+                                agent_obs,
                                 &mut local_obs,
                                 np,
                                 [aw.pos, prev_wp, wp],
@@ -6759,7 +6785,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 };
             let at_occluded_rim = aw.agent.status == NavAgentStatus::Blocked
                 && is_last
-                && occluded_by_same_obstacle(&obs_footprints, wp, aw.pos, aw.agent.radius);
+                && occluded_by_same_obstacle(agent_obs, wp, aw.pos, aw.agent.radius);
             if (aw.agent.status == NavAgentStatus::Blocked
                 && steering_to_final
                 && dist_wp <= hold_tol
@@ -6820,12 +6846,23 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             barrier_bypasses.reserve(n_agents);
             for (i, vel_slot) in vel_work.iter_mut().enumerate() {
                 let bypass = if is_moving_barrier_avoider(&agents[i]) {
+                    let (agent_obs, _) = filter_agent_obstacles(
+                        &obstacles,
+                        &obs_footprints,
+                        obs_all_default,
+                        union_obs_layer,
+                        union_obs_mask,
+                        agents[i].agent.obstacle_layer,
+                        agents[i].agent.obstacle_mask,
+                        &mut agent_obs_buf,
+                        None,
+                    );
                     compute_stationary_barrier_bypass(
                         i,
                         &agents,
                         &stationary_flags,
                         &mesh,
-                        &obs_footprints,
+                        agent_obs,
                         &cfg,
                         dt,
                     )?
@@ -6856,6 +6893,9 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     next_vel[i] = ai.pref_vel;
                     continue;
                 }
+
+                let agent_cands =
+                    candidates.for_agent(ai.agent.obstacle_layer, ai.agent.obstacle_mask);
 
                 let (start_speed, brake_speed_cap) = if is_stopping {
                     let (start_speed, cap) = stopping_brake_cap(ai, dt);
@@ -7076,7 +7116,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         }
                     }
                     let mut obs_hard_steer = Vec3::ZERO;
-                    candidates.visit(ai.pos, None, ai.agent.radius, |obs| {
+                    agent_cands.visit(ai.pos, None, ai.agent.radius, |obs| {
                         if obs.push_out_xz(ai.pos, ai.agent.radius).is_some() {
                             has_hard_overlap = true;
                             if let Some((n, pen)) = obs.push_out_xz(ai.pos, ai.agent.radius + 0.08)
@@ -7136,7 +7176,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 let mut any_soft_hard = false;
                 soft_obs_terms.clear();
                 lookahead_obs_terms.clear();
-                candidates.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
+                agent_cands.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
                     let broad_r = obs.bound_radius_xz + ai.agent.radius + 1.5;
                     if dist_sq_xz(ai.pos, obs.center) > broad_r * broad_r
                         && dist_sq_xz(pred_pos, obs.center) > broad_r * broad_r
@@ -7298,14 +7338,16 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         }
                     }
                     let mut v_out = clamp_xz_length(raw_vel, speed_cap);
-                    if pass + 1 == avoidance_passes && !candidates.is_empty() && v_out != Vec3::ZERO
+                    if pass + 1 == avoidance_passes
+                        && !agent_cands.is_empty()
+                        && v_out != Vec3::ZERO
                     {
                         v_out = clamp_vel_by_obstacle_pinch(
                             ai.pos,
                             v_out,
                             dt,
                             ai.agent.radius,
-                            &candidates,
+                            agent_cands,
                             speed_cap,
                             back_cap,
                         );
@@ -7378,7 +7420,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     exact_micro_snap = Some((last_wp, target, v_tol));
                 }
             }
-            let trace_obs = !candidates.is_empty();
+            let agent_cands = candidates.for_agent(aw.agent.obstacle_layer, aw.agent.obstacle_mask);
+            let trace_obs = !agent_cands.is_empty();
             surface_legs.clear();
             let (moved_pos, moved_np, revert_clear) = if cfg.snap_to_surface && !mesh.is_empty() {
                 if let Some(start_np) =
@@ -7480,7 +7523,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     moved_pos,
                     moved_np,
                     aw.agent.radius,
-                    &candidates,
+                    agent_cands,
                     cfg.snap_to_surface,
                 )
             } else {
@@ -7495,7 +7538,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 moved_pos,
                 aw.agent.radius,
                 aw.agent.mask,
-                &candidates,
+                agent_cands,
                 cfg.snap_to_surface,
                 revert_clear,
             )?;
@@ -7544,11 +7587,13 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             if !any_overlap {
                 break;
             }
-            let trace_obs = !candidates.is_empty();
             for (i, aw) in agents.iter_mut().enumerate() {
                 if corr[i].x == 0.0 && corr[i].z == 0.0 {
                     continue;
                 }
+                let agent_cands =
+                    candidates.for_agent(aw.agent.obstacle_layer, aw.agent.obstacle_mask);
+                let trace_obs = !agent_cands.is_empty();
                 let target_p = clamp_nav_pos(aw.pos + corr[i]);
                 surface_legs.clear();
                 let (next_p, next_np, revert_clear) = if cfg.snap_to_surface && !mesh.is_empty() {
@@ -7598,7 +7643,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         next_p,
                         next_np,
                         aw.agent.radius,
-                        &candidates,
+                        agent_cands,
                         cfg.snap_to_surface,
                     )
                 } else {
@@ -7610,7 +7655,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     next_p,
                     aw.agent.radius,
                     aw.agent.mask,
-                    &candidates,
+                    agent_cands,
                     cfg.snap_to_surface,
                     revert_clear,
                 )?;
@@ -7694,8 +7739,21 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     && aw.agent.velocity != Vec3::ZERO
                     && dist_last >= old_dist_last - step_len * 0.25;
                 let occluded_at_rim = on_last_wp
-                    && occluded_by_same_obstacle(&obs_footprints, last_wp, aw.pos, aw.agent.radius)
-                    && dist_sq_xz(aw.pos, last_wp) >= dist_sq_xz(aw.old_pos, last_wp) - 1e-4;
+                    && dist_sq_xz(aw.pos, last_wp) >= dist_sq_xz(aw.old_pos, last_wp) - 1e-4
+                    && {
+                        let (agent_obs, _) = filter_agent_obstacles(
+                            &obstacles,
+                            &obs_footprints,
+                            obs_all_default,
+                            union_obs_layer,
+                            union_obs_mask,
+                            aw.agent.obstacle_layer,
+                            aw.agent.obstacle_mask,
+                            &mut agent_obs_buf,
+                            None,
+                        );
+                        occluded_by_same_obstacle(agent_obs, last_wp, aw.pos, aw.agent.radius)
+                    };
                 if aw.agent.status == NavAgentStatus::Moving
                     && (reached_snapped_boundary || stalled_at_boundary_wall || occluded_at_rim)
                 {
@@ -7727,7 +7785,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         }
     }
 
-    // Measure true post-step horizontal overlap across all peer pairs and active obstacles.
+    // Measure true post-step horizontal overlap across all peer pairs and matching active obstacles.
     let mut max_overlap = 0.0_f32;
     for i in 0..agents.len() {
         for j in (i + 1)..agents.len() {
@@ -7740,7 +7798,11 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 max_overlap = dmath::max(max_overlap, sep - d);
             }
         }
-        candidates.visit(agents[i].pos, None, agents[i].agent.radius, |obs| {
+        let agent_cands = candidates.for_agent(
+            agents[i].agent.obstacle_layer,
+            agents[i].agent.obstacle_mask,
+        );
+        agent_cands.visit(agents[i].pos, None, agents[i].agent.radius, |obs| {
             if let Some((_, pen)) = obs.push_out_xz(agents[i].pos, agents[i].agent.radius) {
                 max_overlap = dmath::max(max_overlap, pen);
             }
@@ -7813,27 +7875,85 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Computes a canonical FNV-1a hash of all active path-blocking obstacles so any
-/// obstacle spawn, despawn, toggle, or movement triggers deterministic replanning.
-fn hash_blocking_obstacles(obstacles: &[(Entity, ObstacleFootprint)]) -> u64 {
+/// Returns the canonical slice of active obstacle footprints matching `(agent_layer, agent_mask)`,
+/// along with `is_identity == true` when the returned slice borrows `obs_footprints` directly
+/// without copying (so `orig_indices` is unused and `oi -> oi`). When `is_identity == false` and
+/// `orig_indices` is `Some`, populates `orig_indices` with the matching indices into `obstacles`.
+#[allow(clippy::too_many_arguments)]
+fn filter_agent_obstacles<'a>(
+    obstacles: &[(Entity, ObstacleFootprint, u32, u32)],
+    obs_footprints: &'a [ObstacleFootprint],
+    obs_all_default: bool,
+    union_obs_layer: u32,
+    union_obs_mask: u32,
+    agent_layer: u32,
+    agent_mask: u32,
+    buf: &'a mut Vec<ObstacleFootprint>,
+    orig_indices: Option<&mut Vec<usize>>,
+) -> (&'a [ObstacleFootprint], bool) {
+    if obs_footprints.is_empty()
+        || agent_layer == 0
+        || agent_mask == 0
+        || (agent_layer & union_obs_mask) == 0
+        || (union_obs_layer & agent_mask) == 0
+    {
+        if let Some(idx_buf) = orig_indices {
+            idx_buf.clear();
+        }
+        return (&[], false);
+    }
+    if obs_all_default && (agent_mask & 1) != 0 {
+        return (obs_footprints, true);
+    }
+    buf.clear();
+    if let Some(idx_buf) = orig_indices {
+        idx_buf.clear();
+        for (k, &(_, fp, ol, om)) in obstacles.iter().enumerate() {
+            if obstacle_filter_matches(agent_layer, agent_mask, ol, om) {
+                buf.push(fp);
+                idx_buf.push(k);
+            }
+        }
+    } else {
+        for &(_, fp, ol, om) in obstacles {
+            if obstacle_filter_matches(agent_layer, agent_mask, ol, om) {
+                buf.push(fp);
+            }
+        }
+    }
+    (buf.as_slice(), false)
+}
+
+/// Computes a canonical FNV-1a hash of all active path-blocking obstacles matching
+/// `(agent_layer, agent_mask)` so any relevant obstacle spawn, despawn, filter change, toggle, or
+/// movement triggers deterministic replanning without perturbing unaffected agents.
+fn hash_blocking_obstacles_for_agent(
+    obstacles: &[(Entity, ObstacleFootprint, u32, u32)],
+    agent_layer: u32,
+    agent_mask: u32,
+) -> u64 {
     let mut h = Fnv1a64::new();
     let mut count = 0u64;
-    for (ent, obs) in obstacles {
-        if !obs.blocks_path {
-            continue;
+    if agent_layer != 0 && agent_mask != 0 {
+        for &(ent, obs, obs_layer, obs_mask) in obstacles {
+            if !obs.blocks_path
+                || !obstacle_filter_matches(agent_layer, agent_mask, obs_layer, obs_mask)
+            {
+                continue;
+            }
+            count += 1;
+            h.write_u32(ent.index);
+            h.write_u32(ent.generation);
+            h.write_u8(obs.kind as u8);
+            h.write_f32(obs.center.x);
+            h.write_f32(obs.center.y);
+            h.write_f32(obs.center.z);
+            h.write_f32(obs.half_extents.x);
+            h.write_f32(obs.half_extents.y);
+            h.write_f32(obs.half_extents.z);
+            h.write_f32(obs.axis_x.x);
+            h.write_f32(obs.axis_x.z);
         }
-        count += 1;
-        h.write_u32(ent.index);
-        h.write_u32(ent.generation);
-        h.write_u8(obs.kind as u8);
-        h.write_f32(obs.center.x);
-        h.write_f32(obs.center.y);
-        h.write_f32(obs.center.z);
-        h.write_f32(obs.half_extents.x);
-        h.write_f32(obs.half_extents.y);
-        h.write_f32(obs.half_extents.z);
-        h.write_f32(obs.axis_x.x);
-        h.write_f32(obs.axis_x.z);
     }
     h.write_u64(count);
     h.finish()
@@ -9847,7 +9967,7 @@ mod tests {
                 cur_pos: seed,
                 radius: 0.30,
                 area_mask: 1,
-                candidates: &cands,
+                candidates: cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (direct_out, _) = super::try_multi_obstacle_escape(&ctx, &pair, dmath::max(p0, p1))
@@ -9925,7 +10045,7 @@ mod tests {
             cur_pos: trap_seed,
             radius: 0.30,
             area_mask: 1,
-            candidates: &trap_cands,
+            candidates: trap_cands.unfiltered(),
             snap_to_surface: true,
         };
         assert!(
@@ -9969,7 +10089,7 @@ mod tests {
             cur_pos: trap_out,
             radius: 0.30,
             area_mask: 1,
-            candidates: &trap_cands,
+            candidates: trap_cands.unfiltered(),
             snap_to_surface: true,
         };
         assert!(
@@ -10065,7 +10185,7 @@ mod tests {
                 cur_pos,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &cands_p0,
+                candidates: cands_p0.unfiltered(),
                 snap_to_surface: true,
             };
             // Direct check: `(-0.0499, 0.0, 0.9000)` is strictly clear of all 3 obstacles yet
@@ -10147,7 +10267,7 @@ mod tests {
                 cur_pos,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &t_cands,
+                candidates: t_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (escaped, _) = super::try_multi_obstacle_escape(&t_ctx, &t_obs, 0.85)
@@ -10219,7 +10339,7 @@ mod tests {
                 cur_pos: r_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &r_cands,
+                candidates: r_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (r_esc, r_np) = super::try_multi_obstacle_escape(&r_ctx, &r_obs, 0.15)
@@ -10273,7 +10393,7 @@ mod tests {
                 cur_pos: d_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &d_cands,
+                candidates: d_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (d_esc, _) = super::try_multi_obstacle_escape(&d_ctx, &d_obs, 0.6)
@@ -10468,7 +10588,7 @@ mod tests {
                 cur_pos: Vec3::ZERO,
                 radius: 0.30,
                 area_mask: 1,
-                candidates: &conc_cands,
+                candidates: conc_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (conc_esc, _) = super::try_multi_obstacle_escape(&conc_ctx, &conc_obs, 0.80)
@@ -10548,7 +10668,7 @@ mod tests {
                 cur_pos: mm_seed,
                 radius: 0.30,
                 area_mask: 1,
-                candidates: &mm_cands,
+                candidates: mm_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let mut mm_blk = None;
@@ -10623,7 +10743,7 @@ mod tests {
                 cur_pos: Vec3::ZERO,
                 radius: 0.30,
                 area_mask: 1,
-                candidates: &end_cands,
+                candidates: end_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let mut blk = None;
@@ -10734,7 +10854,7 @@ mod tests {
                     cur_pos: start_p,
                     radius: 2.0,
                     area_mask: 1,
-                    candidates: cands,
+                    candidates: cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 super::try_multi_obstacle_escape(&ctx, &[sc0, sc1], 0.98)
@@ -10827,7 +10947,7 @@ mod tests {
                 cur_pos: sf_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &sf_cands,
+                candidates: sf_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (sf_esc, sf_np) = super::try_multi_obstacle_escape(&sf_ctx, &[sf_c0, sf_c1], 0.8)
@@ -10886,7 +11006,7 @@ mod tests {
                 cur_pos: sf_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &cr_cands,
+                candidates: cr_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (cr_esc, cr_np) = super::try_multi_obstacle_escape(&cr_ctx, &cr_obs, 1.4)
@@ -10946,7 +11066,7 @@ mod tests {
                 cur_pos: sf_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &re_cands,
+                candidates: re_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (re_esc, re_np) = super::try_multi_obstacle_escape(&re_ctx, &re_obs, 0.7)
@@ -11012,7 +11132,7 @@ mod tests {
                 cur_pos: h_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &h_cands,
+                candidates: h_cands.unfiltered(),
                 snap_to_surface: true,
             };
             match h_ctx.validate_candidate(h_target, &[], &[], None).unwrap() {
@@ -11080,7 +11200,7 @@ mod tests {
                 cur_pos: Vec3::ZERO,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &p2_cands,
+                candidates: p2_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (esc_a, _) = super::try_multi_obstacle_escape(&p2_ctx, &p2_obs, 0.2)
@@ -11140,7 +11260,7 @@ mod tests {
                     cur_pos: Vec3::ZERO,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &p2b_cands,
+                    candidates: p2b_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_b, _) = super::try_multi_obstacle_escape(&p2b_ctx, &[p2_c0, p2_c1], 0.2)
@@ -11198,7 +11318,7 @@ mod tests {
                 cur_pos: Vec3::ZERO,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &deep_cands,
+                candidates: deep_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (esc_c, _) = super::try_multi_obstacle_escape(&deep_ctx, &deep_obs, 1.5)
@@ -11270,7 +11390,7 @@ mod tests {
                 cur_pos: w_pos,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &w_cands,
+                candidates: w_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let (w_esc, _) = super::try_multi_obstacle_escape(&w_ctx, &w_obs, max_w_pen)
@@ -11339,7 +11459,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &cands,
+                    candidates: cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 // Both when `mc2` is discovered in Round 0 (`&[mc0, mc1]`) AND when `mc2` is
@@ -11424,7 +11544,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &opp_cands,
+                    candidates: opp_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_opp, _) = super::try_multi_obstacle_escape(&opp_ctx, &opp_obs, 0.2)
@@ -11485,7 +11605,7 @@ mod tests {
                     cur_pos: Vec3::ZERO,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &orig_cands,
+                    candidates: orig_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_orig, _) = super::try_multi_obstacle_escape(&orig_ctx, &orig_obs, 0.2)
@@ -11537,7 +11657,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &sc_cands,
+                    candidates: sc_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_sc, _) = super::try_multi_obstacle_escape(&sc_ctx, &sc_obs, 0.4)
@@ -11601,7 +11721,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &w_cands,
+                    candidates: w_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_w, _) = super::try_multi_obstacle_escape(&w_ctx, &w_obs, wb_p)
@@ -11661,7 +11781,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &t_cands,
+                    candidates: t_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 for (mode, init) in [("discovered", &[tc0, tc1][..]), ("initial", &t_obs[..])] {
@@ -11718,7 +11838,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &r_cands,
+                    candidates: r_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_r, _) = super::try_multi_obstacle_escape(&r_ctx, &[rc0, rc1], 0.2)
@@ -11793,7 +11913,7 @@ mod tests {
                     cur_pos,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &fx_cands,
+                    candidates: fx_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 let (esc_fx, _) = super::try_multi_obstacle_escape(&fx_ctx, &[fx0, fx1], 1.68)
@@ -11887,7 +12007,7 @@ mod tests {
                     cur_pos: start,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &r_cands,
+                    candidates: r_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 match ctx.validate_candidate(target, &[], &[], None).unwrap() {
@@ -12004,7 +12124,7 @@ mod tests {
                 cur_pos: b_start,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &b_cands,
+                candidates: b_cands.unfiltered(),
                 snap_to_surface: true,
             };
             assert!(
@@ -12097,7 +12217,7 @@ mod tests {
                     cur_pos: c3_start,
                     radius: 0.3,
                     area_mask: 1,
-                    candidates: &c3_cands,
+                    candidates: c3_cands.unfiltered(),
                     snap_to_surface: true,
                 };
                 assert!(
@@ -12143,7 +12263,7 @@ mod tests {
                 cur_pos: Vec3::ZERO,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &s2_cands,
+                candidates: s2_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let mut rec2 = None;
@@ -12212,7 +12332,7 @@ mod tests {
                 cur_pos: w_cur,
                 radius: 0.3,
                 area_mask: 1,
-                candidates: &s3_cands,
+                candidates: s3_cands.unfiltered(),
                 snap_to_surface: true,
             };
             let mut rec3 = None;
@@ -17761,10 +17881,24 @@ mod tests {
             assert!(cyl_a.push_out_xz(cusp_pos, r).is_none());
             assert!(cyl_b.push_out_xz(cusp_pos, r).is_none());
             let fwd_v = Vec3::new(5.32, 0.0, -0.60);
-            let clamped_ab =
-                super::clamp_vel_by_obstacle_pinch(cusp_pos, fwd_v, dt, r, &cands_ab, 10.0, None);
-            let clamped_ba =
-                super::clamp_vel_by_obstacle_pinch(cusp_pos, fwd_v, dt, r, &cands_ba, 10.0, None);
+            let clamped_ab = super::clamp_vel_by_obstacle_pinch(
+                cusp_pos,
+                fwd_v,
+                dt,
+                r,
+                cands_ab.unfiltered(),
+                10.0,
+                None,
+            );
+            let clamped_ba = super::clamp_vel_by_obstacle_pinch(
+                cusp_pos,
+                fwd_v,
+                dt,
+                r,
+                cands_ba.unfiltered(),
+                10.0,
+                None,
+            );
             assert_eq!(clamped_ab, Vec3::ZERO);
             assert_eq!(clamped_ba, Vec3::ZERO);
 
@@ -18174,7 +18308,7 @@ mod tests {
                     fwd_v,
                     dt,
                     r,
-                    &tri_h_cands,
+                    tri_h_cands.unfiltered(),
                     10.0,
                     None,
                 );
@@ -18197,7 +18331,7 @@ mod tests {
                     esc_vel,
                     dt,
                     r,
-                    &tri_e_cands,
+                    tri_e_cands.unfiltered(),
                     10.0,
                     None,
                 );
@@ -18257,12 +18391,19 @@ mod tests {
                 rim_vel,
                 dt,
                 r,
-                &solo_b_cands,
+                solo_b_cands.unfiltered(),
                 10.0,
                 None,
             );
-            let slid_pair =
-                super::clamp_vel_by_obstacle_pinch(rim_pos, rim_vel, dt, r, &cands_ab, 10.0, None);
+            let slid_pair = super::clamp_vel_by_obstacle_pinch(
+                rim_pos,
+                rim_vel,
+                dt,
+                r,
+                cands_ab.unfiltered(),
+                10.0,
+                None,
+            );
             assert_eq!(
                 slid_pair, slid_solo,
                 "disjoint cyl_a ahead must not distort cyl_b's immediate rim-graze slide"
@@ -18302,14 +18443,30 @@ mod tests {
                 "66-obstacle + 4-agent layout must activate indexed broadphase"
             );
             assert_eq!(
-                super::clamp_vel_by_obstacle_pinch(cusp_pos, fwd_v, dt, r, &cands_idx, 10.0, None),
+                super::clamp_vel_by_obstacle_pinch(
+                    cusp_pos,
+                    fwd_v,
+                    dt,
+                    r,
+                    cands_idx.unfiltered(),
+                    10.0,
+                    None
+                ),
                 clamped_ab
             );
 
             // Departure velocity away from cusp is completely untouched.
             let back_v = Vec3::new(-5.0, 0.0, 0.0);
             assert_eq!(
-                super::clamp_vel_by_obstacle_pinch(cusp_pos, back_v, dt, r, &cands_ab, 10.0, None),
+                super::clamp_vel_by_obstacle_pinch(
+                    cusp_pos,
+                    back_v,
+                    dt,
+                    r,
+                    cands_ab.unfiltered(),
+                    10.0,
+                    None
+                ),
                 back_v
             );
 
@@ -18327,7 +18484,7 @@ mod tests {
                     pass_v,
                     dt,
                     r_kiss,
-                    &cands_kiss,
+                    cands_kiss.unfiltered(),
                     10.0,
                     None
                 ),
@@ -18377,7 +18534,7 @@ mod tests {
                     kiss_diag_v,
                     dt,
                     r_dk,
-                    &cands_dk,
+                    cands_dk.unfiltered(),
                     10.0,
                     None
                 ),
@@ -18391,7 +18548,15 @@ mod tests {
             assert!(cyl_a.push_out_xz(dup_pos, r).is_none());
             let dup_v = Vec3::new(5.0, 0.0, 1.0);
             assert_eq!(
-                super::clamp_vel_by_obstacle_pinch(dup_pos, dup_v, dt, r, &dup_cands, 10.0, None),
+                super::clamp_vel_by_obstacle_pinch(
+                    dup_pos,
+                    dup_v,
+                    dt,
+                    r,
+                    dup_cands.unfiltered(),
+                    10.0,
+                    None
+                ),
                 dup_v,
                 "duplicate identical cylinders must behave identically to a single cylinder"
             );
@@ -18418,7 +18583,7 @@ mod tests {
                     w_slide_v,
                     dt,
                     r,
-                    &dup_wall_cands,
+                    dup_wall_cands.unfiltered(),
                     10.0,
                     None
                 ),
@@ -18436,7 +18601,7 @@ mod tests {
                     Vec3::new(3.0, 0.0, 1.5),
                     dt,
                     r,
-                    &flush_cands,
+                    flush_cands.unfiltered(),
                     10.0,
                     None
                 ),
@@ -18449,7 +18614,7 @@ mod tests {
                     Vec3::new(5.0, 0.0, 0.2),
                     dt,
                     r,
-                    &flush_cands,
+                    flush_cands.unfiltered(),
                     10.0,
                     None
                 ),
@@ -18462,7 +18627,15 @@ mod tests {
             assert!(cyl_a.push_out_xz(inside_pos, r).is_some());
             assert!(cyl_b.push_out_xz(inside_pos, r).is_some());
             assert_eq!(
-                super::clamp_vel_by_obstacle_pinch(inside_pos, fwd_v, dt, r, &cands_ab, 10.0, None),
+                super::clamp_vel_by_obstacle_pinch(
+                    inside_pos,
+                    fwd_v,
+                    dt,
+                    r,
+                    cands_ab.unfiltered(),
+                    10.0,
+                    None
+                ),
                 fwd_v
             );
 
@@ -18473,7 +18646,15 @@ mod tests {
             let obs_y = [cyl_a, cyl_b_high];
             let cands_y = super::lanes::Obstacles::new(&obs_y, [r]);
             assert_eq!(
-                super::clamp_vel_by_obstacle_pinch(cusp_pos, fwd_v, dt, r, &cands_y, 10.0, None),
+                super::clamp_vel_by_obstacle_pinch(
+                    cusp_pos,
+                    fwd_v,
+                    dt,
+                    r,
+                    cands_y.unfiltered(),
+                    10.0,
+                    None
+                ),
                 fwd_v
             );
 
@@ -18522,8 +18703,15 @@ mod tests {
             let ang_vel = Vec3::new(0.1, 0.0, -4.0);
             assert!(b1.push_out_xz(ang_pos, r).is_none());
             assert!(b2.push_out_xz(ang_pos, r).is_none());
-            let uncapped =
-                super::clamp_vel_by_obstacle_pinch(ang_pos, ang_vel, dt, r, &ang_cands, 10.0, None);
+            let uncapped = super::clamp_vel_by_obstacle_pinch(
+                ang_pos,
+                ang_vel,
+                dt,
+                r,
+                ang_cands.unfiltered(),
+                10.0,
+                None,
+            );
             assert!(
                 uncapped.x < -1.0,
                 "uncapped angled pinch should project backward along feasible tangent: {uncapped:?}"
@@ -18533,7 +18721,7 @@ mod tests {
                 ang_vel,
                 dt,
                 r,
-                &ang_cands,
+                ang_cands.unfiltered(),
                 10.0,
                 Some((Vec3::X, 0.0)),
             );
@@ -18546,7 +18734,7 @@ mod tests {
                 ang_vel,
                 dt,
                 r,
-                &ang_cands,
+                ang_cands.unfiltered(),
                 0.6,
                 Some((Vec3::X, 0.5)),
             );
@@ -18598,7 +18786,7 @@ mod tests {
                 lat_vel,
                 dt,
                 r,
-                &near_cands,
+                near_cands.unfiltered(),
                 10.0,
                 Some((Vec3::X, 0.0)),
             );
@@ -18653,7 +18841,7 @@ mod tests {
                 into_wedge,
                 None,
                 r,
-                &pinch_cands,
+                pinch_cands.unfiltered(),
                 false,
             );
             assert!(cyl_a.push_out_xz(out, r).is_none());
@@ -18672,7 +18860,7 @@ mod tests {
                 into_wedge,
                 None,
                 r,
-                &pinch_cands,
+                pinch_cands.unfiltered(),
                 false,
             );
             assert_eq!(out2, out);
@@ -18708,7 +18896,7 @@ mod tests {
                 solo_across,
                 None,
                 r,
-                &solo_thin_cands,
+                solo_thin_cands.unfiltered(),
                 false,
             );
             assert_eq!(solo_out, solo_start);
@@ -18748,7 +18936,7 @@ mod tests {
                 Vec3::new(into_wedge.x, 1.0, into_wedge.z),
                 None,
                 r,
-                &hi_cands,
+                hi_cands.unfiltered(),
                 false,
             );
             assert_eq!(r_out, riser_top);
@@ -18788,7 +18976,7 @@ mod tests {
                 p(1.6, 0.0),
                 None,
                 r,
-                &mix_cands,
+                mix_cands.unfiltered(),
                 false,
             );
             assert!(near_shallow.push_out_xz(mix_out, r).is_none());
@@ -18837,7 +19025,7 @@ mod tests {
                 c_end,
                 None,
                 r,
-                &corner_cands,
+                corner_cands.unfiltered(),
                 false,
             );
             assert!(wall_l.push_out_xz(c_out, r).is_none());
@@ -18870,7 +19058,7 @@ mod tests {
                     w_end,
                     None,
                     r,
-                    &wall_cands,
+                    wall_cands.unfiltered(),
                     false,
                 );
                 assert_eq!(
@@ -18926,7 +19114,7 @@ mod tests {
                 stuck_pos,
                 r,
                 u32::MAX,
-                &pinch_cands,
+                pinch_cands.unfiltered(),
                 true,
                 Some((clear_rev, clear_np)),
             )
@@ -18941,7 +19129,7 @@ mod tests {
                 stuck_pos,
                 r,
                 u32::MAX,
-                &pinch_cands,
+                pinch_cands.unfiltered(),
                 true,
                 Some((stuck_pos, stuck_np)),
             )
@@ -18965,7 +19153,7 @@ mod tests {
                 one_in,
                 r,
                 u32::MAX,
-                &one_cands,
+                one_cands.unfiltered(),
                 true,
                 Some((
                     one_rev,
@@ -19031,7 +19219,7 @@ mod tests {
                 chain_start,
                 r,
                 u32::MAX,
-                &chain_cands,
+                chain_cands.unfiltered(),
                 true,
                 Some((
                     chain_rev,
@@ -19085,7 +19273,7 @@ mod tests {
                 strip_stuck,
                 r,
                 u32::MAX,
-                &wall_pinch_cands,
+                wall_pinch_cands.unfiltered(),
                 true,
                 Some((
                     strip_rev,
@@ -19120,7 +19308,7 @@ mod tests {
                 stuck_pos,
                 r,
                 u32::MAX,
-                &three_cands,
+                three_cands.unfiltered(),
                 true,
                 Some((clear_rev, clear_np)),
             )
@@ -19165,7 +19353,7 @@ mod tests {
                 stuck_pos,
                 r,
                 u32::MAX,
-                &pinch_cands,
+                pinch_cands.unfiltered(),
                 true,
                 Some((clear_rev, Some(rev_poly0))),
             )
@@ -19174,5 +19362,326 @@ mod tests {
             assert_eq!(out_g, clear_rev);
             assert_eq!(out_g_np.map(|np| np.poly), Some(0));
         }
+    }
+
+    #[test]
+    fn issue_358_obstacle_filter_unit_invariants() {
+        use crate::mesh::NavMesh;
+        use crate::query::{ObstacleFootprint, SurfaceLeg};
+        use crate::types::{NavObstacle, ObstacleShape};
+        use scrim_math::glam::Quat;
+
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+
+        // 1. Builder defaults, symmetry, disabled guard, and zero-bitmask behavior.
+        let a_def = NavAgent::new(0.34, 2.0);
+        let o_def = NavObstacle::cuboid(0.25, 1.0, 4.0);
+        assert_eq!((a_def.obstacle_layer, a_def.obstacle_mask), (1, u32::MAX));
+        assert_eq!((o_def.agent_layer, o_def.agent_mask), (1, u32::MAX));
+        assert!(a_def.interacts_with_obstacle(&o_def));
+        assert!(o_def.affects_agent(&a_def));
+
+        let a_l1 = NavAgent::new(0.34, 2.0).with_obstacle_layer_mask(1, u32::MAX);
+        let a_l2 = NavAgent::new(0.34, 2.0).with_obstacle_layer_mask(2, u32::MAX);
+        let o_only_l1 = NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(1, 1);
+        assert!(a_l1.interacts_with_obstacle(&o_only_l1));
+        assert!(!a_l2.interacts_with_obstacle(&o_only_l1));
+
+        let mut o_off = o_only_l1.clone();
+        o_off.enabled = false;
+        assert!(!a_l1.interacts_with_obstacle(&o_off));
+        assert!(!o_off.affects_agent(&a_l1));
+
+        let a_no_layer4 = NavAgent::new(0.34, 2.0).with_obstacle_layer_mask(1, !4);
+        let o_layer4 = NavObstacle::cylinder(0.5, 1.0).with_agent_layer_mask(4, u32::MAX);
+        assert!(!a_no_layer4.interacts_with_obstacle(&o_layer4));
+        assert!(a_no_layer4.interacts_with_obstacle(&o_def));
+        assert!(a_def.interacts_with_obstacle(&o_layer4));
+
+        // 2. `hash_blocking_obstacles_for_agent` ignores non-matching and `blocks_path = false`
+        //    obstacles, and changes immediately when a matching blocking obstacle toggles or moves.
+        let e0 = Entity {
+            index: 1,
+            generation: 0,
+        };
+        let e1 = Entity {
+            index: 2,
+            generation: 0,
+        };
+        let fp_blk_a = ObstacleFootprint::from_pose(
+            p(0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            true,
+        );
+        let fp_blk_b = ObstacleFootprint::from_pose(
+            p(3.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            true,
+        );
+        let fp_local = ObstacleFootprint::from_pose(
+            p(1.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            false,
+        );
+        let h_empty = super::hash_blocking_obstacles_for_agent(&[], 2, u32::MAX);
+        let obs_l1_only = [(e0, fp_blk_a, 1u32, 1u32), (e1, fp_local, 1u32, 2u32)];
+        assert_eq!(
+            super::hash_blocking_obstacles_for_agent(&obs_l1_only, 2, u32::MAX),
+            h_empty,
+            "non-matching blocking obstacle and matching local-only obstacle must keep layer-2 hash equal to empty"
+        );
+        let obs_both = [(e0, fp_blk_a, 1u32, 1u32), (e1, fp_blk_b, 1u32, 2u32)];
+        let h_l2_with_b = super::hash_blocking_obstacles_for_agent(&obs_both, 2, u32::MAX);
+        assert_ne!(h_l2_with_b, h_empty);
+        assert_eq!(
+            super::hash_blocking_obstacles_for_agent(&obs_both, 1, u32::MAX),
+            super::hash_blocking_obstacles_for_agent(&[(e0, fp_blk_a, 1, 1)], 1, u32::MAX),
+            "layer-1 hash must be completely unaffected by layer-2 blocking obstacle"
+        );
+
+        // 3. `filter_agent_obstacles` fast paths and exact `orig_indices` remapping.
+        let fps = [fp_blk_a, fp_blk_b];
+        let mut buf = Vec::new();
+        let mut orig = Vec::new();
+        let (sl_empty, id_empty) = super::filter_agent_obstacles(
+            &obs_both,
+            &fps,
+            false,
+            1,
+            3,
+            4,
+            u32::MAX,
+            &mut buf,
+            Some(&mut orig),
+        );
+        assert!(sl_empty.is_empty() && !id_empty && orig.is_empty());
+
+        let (sl_l2, id_l2) = super::filter_agent_obstacles(
+            &obs_both,
+            &fps,
+            false,
+            1,
+            3,
+            2,
+            u32::MAX,
+            &mut buf,
+            Some(&mut orig),
+        );
+        assert!(!id_l2);
+        assert_eq!(sl_l2.len(), 1);
+        assert_eq!(sl_l2[0].center, fp_blk_b.center);
+        assert_eq!(orig, vec![1]);
+
+        let obs_def = [
+            (e0, fp_blk_a, 1u32, u32::MAX),
+            (e1, fp_blk_b, 1u32, u32::MAX),
+        ];
+        let (sl_id, id_def) = super::filter_agent_obstacles(
+            &obs_def,
+            &fps,
+            true,
+            1,
+            u32::MAX,
+            1,
+            u32::MAX,
+            &mut buf,
+            Some(&mut orig),
+        );
+        assert!(id_def);
+        assert_eq!(sl_id.len(), 2);
+        // Non-matching agents against `obs_all_default == true` must return `(&[], false)` with cleared `orig`.
+        for (al, am) in [(0u32, u32::MAX), (1, 0), (1, 2), (2, 2)] {
+            orig.push(99);
+            let (sl_none, id_none) = super::filter_agent_obstacles(
+                &obs_def,
+                &fps,
+                true,
+                1,
+                u32::MAX,
+                al,
+                am,
+                &mut buf,
+                Some(&mut orig),
+            );
+            assert!(
+                !id_none,
+                "obs_all_default must not match ({al:#x}, {am:#x})"
+            );
+            assert!(sl_none.is_empty());
+            assert!(orig.is_empty());
+        }
+        // Any non-zero `al` paired with `(am & 1) != 0` matches `obs_all_default == true` via zero-copy identity.
+        let (sl_hi, id_hi) = super::filter_agent_obstacles(
+            &obs_def,
+            &fps,
+            true,
+            1,
+            u32::MAX,
+            1 << 31,
+            1 | (1 << 30),
+            &mut buf,
+            Some(&mut orig),
+        );
+        assert!(id_hi);
+        assert_eq!(sl_hi.len(), 2);
+        assert!(orig.is_empty());
+        // Empty obstacle set with `obs_all_default == true` returns `(&[], false)`.
+        let (sl_empty, id_empty) = super::filter_agent_obstacles(
+            &[],
+            &[],
+            true,
+            0,
+            0,
+            1,
+            u32::MAX,
+            &mut buf,
+            Some(&mut orig),
+        );
+        assert!(!id_empty);
+        assert!(sl_empty.is_empty());
+        assert!(orig.is_empty());
+
+        // 4. Direct filtered `clamp_vel_by_obstacle_pinch`, `clamp_surface_legs_by_obstacles_with_pinch`,
+        //    and `push_out_obstacles_on_surface_with_revert`: excluded agent ignores pinch completely,
+        //    while matching agent halts/reverts identically to unfiltered behavior.
+        let r = 0.38_f32;
+        let dt = 1.0_f32 / 30.0;
+        let cyl_a = ObstacleFootprint::from_pose(
+            p(0.0, -1.30),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.92, 1.0, 0.92),
+            false,
+        );
+        let cyl_b = ObstacleFootprint::from_pose(
+            p(0.0, 1.70),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(1.38, 1.0, 1.38),
+            false,
+        );
+        let pinch_obs = [cyl_a, cyl_b];
+        let pinch_filters = [(1u32, 1u32), (1u32, 1u32)];
+        let cands = super::lanes::Obstacles::new_filtered(&pinch_obs, &pinch_filters, [r]);
+        let cusp = p(-0.305, -0.035);
+        let fwd_v = Vec3::new(5.32, 0.0, -0.60);
+        assert_eq!(
+            super::clamp_vel_by_obstacle_pinch(
+                cusp,
+                fwd_v,
+                dt,
+                r,
+                cands.for_agent(2, u32::MAX),
+                10.0,
+                None
+            ),
+            fwd_v,
+            "excluded agent must bypass pinch velocity projection"
+        );
+        assert_eq!(
+            super::clamp_vel_by_obstacle_pinch(
+                cusp,
+                fwd_v,
+                dt,
+                r,
+                cands.for_agent(1, u32::MAX),
+                10.0,
+                None
+            ),
+            Vec3::ZERO,
+            "matching agent must halt on pinch velocity projection"
+        );
+
+        let deep = p(-0.18, -0.03);
+        let legs = [SurfaceLeg {
+            poly: None,
+            a: cusp,
+            b: deep,
+            is_riser: false,
+        }];
+        let (ex_pos, _, ex_halt) = super::clamp_surface_legs_by_obstacles_with_pinch(
+            &NavMesh::empty(),
+            &legs,
+            deep,
+            None,
+            r,
+            cands.for_agent(2, u32::MAX),
+            false,
+        );
+        assert_eq!(ex_pos, deep);
+        assert!(!ex_halt);
+
+        let (m_pos, _, _) = super::clamp_surface_legs_by_obstacles_with_pinch(
+            &NavMesh::empty(),
+            &legs,
+            deep,
+            None,
+            r,
+            cands.for_agent(1, u32::MAX),
+            false,
+        );
+        let (unflt_pos, _, _) = super::clamp_surface_legs_by_obstacles_with_pinch(
+            &NavMesh::empty(),
+            &legs,
+            deep,
+            None,
+            r,
+            cands.unfiltered(),
+            false,
+        );
+        assert_eq!(m_pos, unflt_pos);
+        assert!(cyl_a.push_out_xz(m_pos, r).is_none());
+        assert!(cyl_b.push_out_xz(m_pos, r).is_none());
+        let halt_legs = [SurfaceLeg {
+            poly: None,
+            a: m_pos,
+            b: deep,
+            is_riser: false,
+        }];
+        let (m_pos2, _, m_halt2) = super::clamp_surface_legs_by_obstacles_with_pinch(
+            &NavMesh::empty(),
+            &halt_legs,
+            deep,
+            None,
+            r,
+            cands.for_agent(1, u32::MAX),
+            false,
+        );
+        assert_eq!(m_pos2, m_pos);
+        assert!(m_halt2);
+
+        let (ex_po, _, ex_rev) = super::push_out_obstacles_on_surface_with_revert(
+            &NavMesh::empty(),
+            None,
+            deep,
+            r,
+            u32::MAX,
+            cands.for_agent(2, u32::MAX),
+            false,
+            Some((cusp, None)),
+        )
+        .unwrap();
+        assert_eq!(ex_po, deep);
+        assert!(!ex_rev);
+
+        let (m_po, _, m_rev) = super::push_out_obstacles_on_surface_with_revert(
+            &NavMesh::empty(),
+            None,
+            deep,
+            r,
+            u32::MAX,
+            cands.for_agent(1, u32::MAX),
+            false,
+            Some((cusp, None)),
+        )
+        .unwrap();
+        assert_eq!(m_po, cusp);
+        assert!(m_rev);
     }
 }
