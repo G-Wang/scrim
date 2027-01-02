@@ -25,6 +25,33 @@ On Ubuntu 20.04 with Mesa 21.2.6 Lavapipe, the positive X normal in `pbr_materia
    cargo test --locked -p scrim-render --lib pbr_materials_on_hardware -- --ignored --nocapture)
   ```
 
+### A single headless test aborts while loading a debug label
+
+If a development build prints `Unable to load cmd_begin_debug_utils_label_ext`
+and exits with `SIGABRT`, check the Vulkan loader as well as the driver.
+The ICD variables above select drivers. The process loads the Vulkan loader
+itself from `libvulkan.so.1`.
+
+Keep the ICD fixed and rerun the failing test with a directory containing
+only a trusted, newer `libvulkan.so.1`. Scope the change to one invocation.
+
+```sh
+icd=/path/to/lavapipe-icd.json
+loader_dir=/path/to/loader-directory
+VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" \
+LD_LIBRARY_PATH="$loader_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  cargo test --locked -p scrim-kit --features surface-authoring \
+  --test surface_authoring_gpu -- \
+  issue_312_tricky_wgsl_operators_compile_on_gpu_and_source_map_bounds_hold \
+  --exact --test-threads=1
+```
+
+In [#369](https://github.com/G-Wang/scrim/issues/369), with Mesa 21.2.6
+Lavapipe fixed, the same test binary passed with loader 1.3.301, aborted with
+1.2.131 and passed again with 1.3.301. The minimum compatible loader version
+is unknown. The SwiftShader alternative above also passed this test
+with 1.2.131. Use the supported CI environment for the full suite.
+
 ### Hardware adapter vanishes after several captures
 
 If the first few renders work and a later `Renderer::new` in the **same process** reports `No suitable graphics adapter found`, repeat the failing command with `VK_LOADER_DEBUG=error`. Keep the same driver selection and test flags. For Cargo tests, add `--nocapture` after `--` to see diagnostics from passing tests too.
