@@ -8,7 +8,6 @@ use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::canon_f32;
-use crate::display::QuadKind;
 use crate::font5x7::GLYPH_H;
 use crate::input::{FocusDir, hit_test};
 use crate::layout::UiEngine;
@@ -457,30 +456,18 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
         }
     }
 
-    // Audit emitted authored-glyph ink boxes so negative bearings or ascender/descender overhang
-    // outside a node's em-box, non-Scroll parent/scissor clip, or viewport cannot clip silently.
+    // Audit unculled authored-glyph ink boxes recorded during `run_paint` so negative bearings,
+    // ascender/descender overhang, or completely clipped glyphs outside a node's em-box,
+    // non-Scroll parent/scissor clip, or viewport cannot clip silently even after quad culling.
     if engine.glyph_atlas().is_some() {
-        let mut ink_bounds: Vec<Option<(f32, f32, f32, f32)>> = vec![None; engine.tree.nodes.len()];
-        for q in &engine.display_list().quads {
-            if q.kind != QuadKind::Glyph || q.rect.is_empty() {
-                continue;
-            }
-            let idx = q.node.index();
-            if idx >= ink_bounds.len() {
-                continue;
-            }
-            let (ql, qt, qr, qb) = (q.rect.x, q.rect.y, q.rect.right(), q.rect.bottom());
-            ink_bounds[idx] = Some(match ink_bounds[idx] {
-                None => (ql, qt, qr, qb),
-                Some((l, t, r, b)) => (
-                    dmath::min(l, ql),
-                    dmath::min(t, qt),
-                    dmath::max(r, qr),
-                    dmath::max(b, qb),
-                ),
-            });
-        }
-        for (idx, bounds) in ink_bounds.into_iter().enumerate() {
+        let node_count = engine.tree.nodes.len();
+        for (idx, &bounds) in engine
+            .scratch
+            .glyph_ink_bounds
+            .iter()
+            .take(node_count)
+            .enumerate()
+        {
             let Some((ink_l, ink_t, ink_r, ink_b)) = bounds else {
                 continue;
             };

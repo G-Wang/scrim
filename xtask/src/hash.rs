@@ -13572,7 +13572,9 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m6::ui_layout_focus_raster_and_snapshot"),
-            Some(&0x708e_e719_d58b_5a06)
+            // Updated for #374 scissor-envelope quad culling (culls 8 fully-clipped non-space
+            // Row 0 / Row 3 glyphs outside scroll clip; RGBA pixels, pixels_shaded, SUID, and QA remain bit-identical).
+            Some(&0x8978_35d5_5934_7189)
         );
         assert_eq!(
             report.cases.get("m7::pbr_material_ir_hash"),
@@ -13676,7 +13678,9 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m8::ui_glyph_atlas_hash"),
-            Some(&0xe385_bf3d_4ddc_41ed)
+            // Updated for #374 scissor-envelope quad culling (culls 2 fully-clipped 'W' glyphs in
+            // clip_box; RGBA pixels, pixels_shaded, and SUID bytes remain bit-identical).
+            Some(&0xbcb0_7280_ea53_99fa)
         );
         assert_eq!(
             report.cases.get("m8::render_ir_sun_light_filter_hash"),
@@ -13768,7 +13772,7 @@ mod tests {
             report.cases.get("m8::nav_obstacle_filter_hash"),
             Some(&0x4089_a551_aff4_d8b0)
         );
-        assert_eq!(report.aggregate_hash, 0xb8ed_a15e_d8aa_0628);
+        assert_eq!(report.aggregate_hash, 0x0bce_83af_0533_5dc5);
     }
 
     #[test]

@@ -1595,18 +1595,150 @@ fn glyph_atlas_wrap_cache_overflow_preserves_spans_and_suid_v2_determinism() {
     eng.mark_dirty(DIRTY_ALL);
     eng.update().unwrap();
 
-    // Verify exact non-truncated height of n0 (`MAX_TEXT_BYTES + 1` lines at `scale = 1`).
+    // Verify exact non-truncated heights of all four labels (`n0..n3`) after wrap_cache overflow.
+    let pitch = atlas.line_height_px() + eng.theme.typography.line_gap_px;
     let expected_n0_h = (MAX_TEXT_BYTES as f32 + 1.0) * atlas.line_height_px()
         + (MAX_TEXT_BYTES as f32) * eng.theme.typography.line_gap_px;
+    let expected_half_h = ((MAX_TEXT_BYTES / 2) as f32 + 1.0) * atlas.line_height_px()
+        + ((MAX_TEXT_BYTES / 2) as f32) * eng.theme.typography.line_gap_px;
+    let expected_n3_h = 120.0 * atlas.line_height_px() + 119.0 * eng.theme.typography.line_gap_px;
     assert_eq!(eng.rect_of(n0).unwrap().h, expected_n0_h);
+    assert_eq!(eng.rect_of(n1).unwrap().h, expected_half_h);
+    assert_eq!(eng.rect_of(n2).unwrap().h, expected_half_h);
+    assert_eq!(eng.rect_of(n3).unwrap().h, expected_n3_h);
+
+    // Viewport 320x200 culls off-screen lines below y=200: 12 lines (`0..=11`, y=0..=187) per
+    // non-empty label (`n1`, `n2`, `n3`) => 36 visible glyph quads.
+    let visible_lines = ((200.0_f32 / pitch).ceil() as usize).min(120);
+    assert_eq!(visible_lines, 12);
 
     let encoded = encode_suid(&eng).unwrap();
     let decoded = decode_suid_with_font(&encoded, Some(&atlas)).unwrap();
     assert_eq!(decoded.display_list().batches, eng.display_list().batches);
     assert_eq!(decoded.display_list().quads, eng.display_list().quads);
-    assert_eq!(decoded.display_list().quads.len(), MAX_TEXT_BYTES + 120);
+    assert_eq!(decoded.display_list().quads.len(), visible_lines * 3);
     assert_eq!(decoded.rect_of(n0), eng.rect_of(n0));
     assert_eq!(decoded.rect_of(n1), eng.rect_of(n1));
     assert_eq!(decoded.rect_of(n2), eng.rect_of(n2));
     assert_eq!(decoded.rect_of(n3), eng.rect_of(n3));
+
+    // Also prove the tail lines of `sn1` ('i' line 8191) and `sn3` ('É' line 119) paint cleanly
+    // when scrolled into view after genuinely overflowing `MAX_WRAP_SPANS` (32,891 > 32,768).
+    let mut scroll_eng = UiEngine::new(320.0, 200.0, UiTheme::default()).unwrap();
+    scroll_eng.set_glyph_atlas(Some(atlas.clone()));
+    let mut sc = UiNode::new(
+        NodeId(0),
+        None,
+        WidgetKind::Scroll {
+            content_w: 0.0,
+            content_h: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            show_bar: false,
+        },
+    );
+    sc.width = SizeSpec::Grow(1.0);
+    sc.height = SizeSpec::Grow(1.0);
+    let sc_id = scroll_eng.add_node(None, sc).unwrap();
+    let mut sn0 = UiNode::new(
+        NodeId(0),
+        Some(sc_id),
+        WidgetKind::Label {
+            text: "\n".repeat(MAX_TEXT_BYTES),
+            scale: 1,
+            wrap: false,
+        },
+    );
+    sn0.width = SizeSpec::Fixed(8.0);
+    let sn0_id = scroll_eng.add_node(Some(sc_id), sn0).unwrap();
+    let sn1 = scroll_eng
+        .add_node(
+            Some(sc_id),
+            UiNode::new(
+                NodeId(0),
+                Some(sc_id),
+                WidgetKind::Label {
+                    text: "i\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let _sn2 = scroll_eng
+        .add_node(
+            Some(sc_id),
+            UiNode::new(
+                NodeId(0),
+                Some(sc_id),
+                WidgetKind::Label {
+                    text: "W\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let mut sn3_node = UiNode::new(
+        NodeId(0),
+        Some(sc_id),
+        WidgetKind::Label {
+            text: "É".repeat(120),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    sn3_node.width = SizeSpec::Fixed(8.0);
+    let sn3 = scroll_eng.add_node(Some(sc_id), sn3_node).unwrap();
+    scroll_eng.update().unwrap();
+
+    // Scroll to the tail of `sn1` (past sn0 + sn1 - 200 px) and verify final 'i' lines paint.
+    let sn1_tail_off =
+        scroll_eng.rect_of(sn0_id).unwrap().h + scroll_eng.rect_of(sn1).unwrap().h - 200.0;
+    scroll_eng
+        .set_scroll_offset(sc_id, 0.0, sn1_tail_off)
+        .unwrap();
+    scroll_eng.update().unwrap();
+    let i_slot = atlas.glyph_slot('i') as f32;
+    let sn1_tail: Vec<_> = scroll_eng
+        .display_list()
+        .quads
+        .iter()
+        .filter(|q| q.node == sn1 && q.kind == QuadKind::Glyph && q.param0 == i_slot)
+        .collect();
+    assert!(
+        sn1_tail.len() >= 10,
+        "scrolling to sn1 tail after MAX_WRAP_SPANS overflow must paint tail 'i' lines, got {}",
+        sn1_tail.len()
+    );
+    assert!(
+        sn1_tail
+            .iter()
+            .any(|q| q.rect.y >= 165.0 && q.rect.y < 200.0),
+        "sn1's final 'i' line must reach the bottom of the 200px scroll viewport"
+    );
+
+    // Scroll to the very bottom and verify `sn3`'s final wrapped 'É' tail lines paint.
+    scroll_eng
+        .set_scroll_offset(sc_id, 0.0, 1_000_000.0)
+        .unwrap();
+    scroll_eng.update().unwrap();
+    let e_slot = atlas.glyph_slot('É') as f32;
+    let sn3_tail: Vec<_> = scroll_eng
+        .display_list()
+        .quads
+        .iter()
+        .filter(|q| q.node == sn3 && q.kind == QuadKind::Glyph && q.param0 == e_slot)
+        .collect();
+    assert!(
+        sn3_tail.len() >= 10,
+        "scrolling to bottom after MAX_WRAP_SPANS overflow must paint tail 'É' lines of sn3, got {}",
+        sn3_tail.len()
+    );
+    assert!(
+        sn3_tail
+            .iter()
+            .any(|q| q.rect.y >= 175.0 && q.rect.y < 200.0),
+        "sn3's final 'É' line must reach the bottom of the 200px scroll viewport"
+    );
 }
