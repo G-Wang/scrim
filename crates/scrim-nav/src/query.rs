@@ -2980,6 +2980,20 @@ pub fn move_along_surface(
     target: Vec3,
     area_mask: u32,
 ) -> Result<NavPoint, Error> {
+    move_along_surface_traced(mesh, start, target, area_mask, |_, _| {})
+}
+
+pub(crate) const MAX_SURFACE_LEGS: usize = 4;
+
+/// Report each actual movement leg, including slides. A chord between the
+/// endpoints alone can cut across a wall or miss a turn.
+pub(crate) fn move_along_surface_traced(
+    mesh: &NavMesh,
+    start: NavPoint,
+    target: Vec3,
+    area_mask: u32,
+    mut trace: impl FnMut(NavPoint, NavPoint),
+) -> Result<NavPoint, Error> {
     let polys = mesh.polys();
     if (start.poly as usize) >= polys.len() {
         return Err(nav_err(format!(
@@ -3008,7 +3022,7 @@ pub fn move_along_surface(
     let mut cur = start;
     let mut rem = Vec3::new(target.x - start.pos.x, 0.0, target.z - start.pos.z);
 
-    for _ in 0..4 {
+    for _ in 0..MAX_SURFACE_LEGS {
         if rem.x * rem.x + rem.z * rem.z <= 1e-10 {
             break;
         }
@@ -3019,11 +3033,13 @@ pub fn move_along_surface(
         );
         let hit = raycast_nav(mesh, cur, dest, area_mask)?;
         let moved = Vec3::new(hit.point.x - cur.pos.x, 0.0, hit.point.z - cur.pos.z);
-        cur = NavPoint {
+        let next = NavPoint {
             pos: hit.point,
             poly: hit.poly,
             dist_sq: 0.0,
         };
+        trace(cur, next);
+        cur = next;
         if !hit.hit_wall {
             break;
         }

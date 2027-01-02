@@ -25,6 +25,8 @@ use crate::types::{
     NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform, vec3_in_range,
 };
 
+mod sweep;
+
 struct AgentWork {
     entity: Entity,
     old_pos: Vec3,
@@ -6064,18 +6066,31 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                             };
                             (np.pos, Some(np))
                         } else {
-                            let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                            let np = sweep::on_surface(
+                                &mesh,
+                                start_np,
+                                proposed,
+                                &aw.agent,
+                                &candidates,
+                            )?;
                             (np.pos, Some(np))
                         }
                     } else {
-                        let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                        let np =
+                            sweep::on_surface(&mesh, start_np, proposed, &aw.agent, &candidates)?;
                         (np.pos, Some(np))
                     }
                 } else {
-                    (proposed, None)
+                    (
+                        sweep::flat(aw.pos, proposed, aw.agent.radius, &candidates)?,
+                        None,
+                    )
                 }
             } else {
-                (proposed, None)
+                (
+                    sweep::flat(aw.pos, proposed, aw.agent.radius, &candidates)?,
+                    None,
+                )
             };
 
             // Enforce dynamic-obstacle clearance strictly along the connected surface

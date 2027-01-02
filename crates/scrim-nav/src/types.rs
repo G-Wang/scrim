@@ -349,6 +349,10 @@ reflect! {
     /// Global deterministic navigation solver configuration resource.
     pub struct NavConfig {
         /// When `true`, `nav::step` integrates `NavAgent::velocity` into `Transform::translation`.
+        /// A step through the actual footprint of a local-only obstacle with
+        /// two clear endpoints can stop at its radius-expanded boundary. Velocity
+        /// remains acceleration-limited and can differ from realized travel.
+        /// The check uses obstacle poses at this tick, without relative motion.
         pub integrate_transforms: bool = true,
         /// When `true` and a non-empty `NavMesh` is present, activates Step 3c's walkable-LOS
         /// intermediate corner guard (even when `integrate_transforms == false`) and, when

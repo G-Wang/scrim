@@ -59,6 +59,7 @@ impl Block {
 pub(super) struct Obstacles<'a> {
     items: &'a [ObstacleFootprint],
     index: Vec<Block>,
+    pub(super) has_local: bool,
 }
 
 impl<'a> Obstacles<'a> {
@@ -102,12 +103,40 @@ impl<'a> Obstacles<'a> {
         } else {
             Vec::new()
         };
-        Self { items, index }
+        Self {
+            items,
+            index,
+            has_local: items.iter().any(|o| !o.blocks_path),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_indexed(&self) -> bool {
         !self.index.is_empty()
+    }
+
+    /// For a short leg any contact lies within 1.5 m on each axis of
+    /// one endpoint. With indexed radii bounded by 4 + 2, the existing
+    /// 7.5 m proof applies. Longer legs must include interior cells.
+    pub(super) fn visit_leg(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+        mut check: impl FnMut(&ObstacleFootprint) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if (f64::from(a.x) - f64::from(b.x)).abs() > 3.
+            || (f64::from(a.z) - f64::from(b.z)).abs() > 3.
+        {
+            for obs in self.items {
+                check(obs)?;
+            }
+            return Ok(());
+        }
+        self.visit(a, Some(b), radius, |obs| {
+            check(obs)?;
+            Ok(None)
+        })
     }
 
     // Within seven and a half metres, truncation can move the signed
