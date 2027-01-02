@@ -13572,9 +13572,12 @@ mod tests {
         );
         assert_eq!(
             report.cases.get("m6::ui_layout_focus_raster_and_snapshot"),
-            // Updated for #374 scissor-envelope quad culling (culls 8 fully-clipped non-space
-            // Row 0 / Row 3 glyphs outside scroll clip; RGBA pixels, pixels_shaded, SUID, and QA remain bit-identical).
-            Some(&0x8978_35d5_5934_7189)
+            // Updated for #378 scrollbar thumb overlay (paints after descendants clipped to
+            // `clip.intersect(rect)`; with `padding == 0`, `thumb_clip == child_clip` and `Row 3`'s
+            // glyphs at y=174.5 are culled below y=170 by #374, so the thumb coalesces into `Row 3`'s
+            // `TextureRef::None` batch for 1 fewer batch (`19 -> 18`); `quads_drawn`, `pixels_shaded`,
+            // RGBA pixels, SUID, and QA remain bit-identical).
+            Some(&0x3390_f5aa_36c1_e102)
         );
         assert_eq!(
             report.cases.get("m7::pbr_material_ir_hash"),
@@ -13772,7 +13775,7 @@ mod tests {
             report.cases.get("m8::nav_obstacle_filter_hash"),
             Some(&0x4089_a551_aff4_d8b0)
         );
-        assert_eq!(report.aggregate_hash, 0x0bce_83af_0533_5dc5);
+        assert_eq!(report.aggregate_hash, 0xd11e_ae1a_aab5_ea1b);
     }
 
     #[test]
