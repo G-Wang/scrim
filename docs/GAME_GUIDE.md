@@ -207,6 +207,21 @@ twist and swing samples for measurable frame and limit pairs. Use valid ranges
 even for measurement. They don't clamp the returned angles. Examine the outliers
 before turning a rig-specific range into a test.
 
+**Can a pose pass the elbow check and still miss the intended arm position?**
+Run the [two-link example](../crates/scrim-anim/tests/joint_coverage.rs).
+Both poses have the same wrist position, link lengths and −90° elbow flexion.
+The wrist orientation changes. With these axes, shoulder flexion relative to
+the torso changes from 0° to 90° and twist from 0° to +180°. Choose which
+measurements matter for the action.
+
+```sh
+cargo test --locked -p scrim-anim --test joint_coverage -- --nocapture
+```
+
+Check coverage by `(frame_index, limit_index)`. A frame can have one measurable
+joint and one ambiguous joint even when `skipped_frames == 0`. Look up missing
+pairs in `report.ambiguous` before deciding whether a pose passed.
+
 Review the full move at playback speed and inspect the worst interval from
 a second angle. A solver can hit both targets while the weight shift still looks wrong.
 
