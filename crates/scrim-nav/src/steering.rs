@@ -3590,6 +3590,21 @@ struct StationaryBarrierBypass {
     vel: Vec3,
     /// Sorted agent indices in the bypassed stationary peer barrier component.
     members: Vec<usize>,
+    /// Optional discrete-Euler stopping or turn-braking speed bound; enforced across Step 4
+    /// post-avoidance velocity clamping whenever the agent has no genuine physical overlap so
+    /// non-overlapping soft halos never overshoot `p_back`/`p_diag` or starve backward braking.
+    max_leg_speed: Option<f32>,
+    /// Optional `(fwd, max_back)` backward-component cap set whenever the Step 6 turn-braking
+    /// blend `w(α)` fires, preventing non-overlapping moving-peer `-fwd` soft halos from turning
+    /// an elevated `w_spd` cap into backward acceleration.
+    retreat_back_cap: Option<(Vec3, f32)>,
+    /// True only on validated negative-`side_long` / perpendicular retreat legs where every
+    /// stationary peer and obstacle along the leg was verified clear by `barrier_segment_probe`.
+    /// When no moving peer deflects the agent off `vel`, Step 4a/4b suppresses non-overlapping
+    /// stationary-peer and obstacle soft halos/lookahead on that validated retreat leg.
+    suppress_retreat_halos: bool,
+    #[cfg(test)]
+    chosen_side: f32,
 }
 
 enum BarrierLegProbe {
@@ -3891,9 +3906,54 @@ fn compute_stationary_barrier_bypass(
         side_long: f32,
         shoulder_long: f32,
         use_diag: bool,
+        retreat_perp: bool,
     }
 
-    let nose_to_nose = min_front_edge.is_finite() && min_front_edge < ai.agent.radius + 0.04;
+    let seg_clear = |a: Vec3, b: Vec3, allow_receding: bool| -> bool {
+        let obs_hit = obs_footprints.iter().any(|obs| {
+            obs.blocked_interval_on_segment(a, b, ai.agent.radius)
+                .is_some()
+        });
+        !obs_hit
+            && !segment_stationary_peer_blocked(
+                idx,
+                agents,
+                stationary_flags,
+                a,
+                b,
+                ai.agent.radius,
+                allow_receding.then_some(ai.pos),
+            )
+    };
+
+    // Cancellation-free Citardauq discrete-Euler stopping speed `v >= 0` satisfying
+    // `v^2 / (2a) + v * dt <= dist` (rounded down in `f32`), guaranteeing `v * dt <= dist`
+    // and zero multi-tick overshoot past a validated clearance/leg length `dist`.
+    let discrete_euler_brake_speed = |dist: f32| -> f32 {
+        if dist <= 0.0 || ai.agent.max_accel <= 0.0 {
+            return 0.0;
+        }
+        let a = f64::from(ai.agent.max_accel);
+        let d = f64::from(dist);
+        let dt64 = f64::from(dt);
+        let dv = a * dt64;
+        let denom = (dv * dv + 2.0 * a * d).sqrt() + dv;
+        let brake_v64 = if denom > 0.0 {
+            (2.0 * a * d) / denom
+        } else {
+            0.0
+        };
+        let mut brake_v = brake_v64 as f32;
+        while brake_v > 0.0 {
+            let v = f64::from(brake_v) * (1.0 + 4.0 * f64::from(f32::EPSILON));
+            if v * v / (2.0 * a) + v * dt64 <= d {
+                break;
+            }
+            brake_v = dmath::max(0.0, brake_v.next_down());
+        }
+        dmath::max(0.0, brake_v)
+    };
+
     let check_side = |side: f32| -> Result<Option<SideOption>, Error> {
         let (end_u, end_extent, long_end) = if side > 0.0 {
             (pos_end, pos_extent, pos_end_long)
@@ -3911,11 +3971,6 @@ fn compute_stationary_barrier_bypass(
             min_pass,
         );
         let pass_long = dmath::clamp(desired_pass, min_pass, seg_len);
-        let side_longs: &[f32] = if nose_to_nose {
-            &[0.0, -(ai.agent.radius + 0.55)]
-        } else {
-            &[0.0]
-        };
 
         for (pad, pad_penalty) in [
             (0.18_f32, 0.0_f32),
@@ -3934,97 +3989,91 @@ fn compute_stationary_barrier_bypass(
             } else {
                 dmath::min(0.0, raw_lat)
             };
+            let p_side = ai.pos + right * lat_target;
             let p_shoulder = ai.pos + fwd * shoulder_long + right * lat_target;
             let p_pass = ai.pos + fwd * pass_long + right * lat_target;
-            if !vec3_in_range(p_shoulder, -MAX_NAV_COORD, MAX_NAV_COORD)
+            if !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD)
+                || !vec3_in_range(p_shoulder, -MAX_NAV_COORD, MAX_NAV_COORD)
                 || !vec3_in_range(p_pass, -MAX_NAV_COORD, MAX_NAV_COORD)
             {
                 continue;
             }
 
-            let mut l_ok_long: Option<f32> = None;
+            let mut l_ok = false;
             let mut diag_ok = false;
 
             if let Some(snp) = start_np {
-                for &side_long in side_longs {
-                    let p_side = ai.pos + fwd * side_long + right * lat_target;
-                    if !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD) {
-                        continue;
-                    }
-                    let p_side_y = Vec3::new(p_side.x, snp.pos.y, p_side.z);
-                    match barrier_segment_probe(
-                        mesh,
-                        obs_footprints,
-                        snp,
-                        p_side_y,
-                        idx,
-                        agents,
-                        stationary_flags,
-                        true,
-                    )? {
-                        BarrierLegProbe::Clear(side_np) => {
-                            let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
-                            if matches!(
-                                barrier_segment_probe(
-                                    mesh,
-                                    obs_footprints,
-                                    side_np,
-                                    p_pass_y,
-                                    idx,
-                                    agents,
-                                    stationary_flags,
-                                    false,
-                                )?,
-                                BarrierLegProbe::Clear(_)
-                            ) {
-                                l_ok_long = Some(side_long);
-                                break;
-                            }
+                let p_side_y = Vec3::new(p_side.x, snp.pos.y, p_side.z);
+                match barrier_segment_probe(
+                    mesh,
+                    obs_footprints,
+                    snp,
+                    p_side_y,
+                    idx,
+                    agents,
+                    stationary_flags,
+                    true,
+                )? {
+                    BarrierLegProbe::Clear(side_np) => {
+                        let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
+                        if matches!(
+                            barrier_segment_probe(
+                                mesh,
+                                obs_footprints,
+                                side_np,
+                                p_pass_y,
+                                idx,
+                                agents,
+                                stationary_flags,
+                                false,
+                            )?,
+                            BarrierLegProbe::Clear(_)
+                        ) {
+                            l_ok = true;
                         }
-                        BarrierLegProbe::WallHit(wall_np) if side_long == 0.0 => {
-                            // When `fwd` tilts slightly away from an open wall, `p_side` can poke
-                            // past the wall even though hugging the wall
-                            // (`snp -> wall_np -> p_shoulder -> p_pass`) fits strictly inside and
-                            // clears all obstacles and stationary peers on every surface sub-segment.
-                            let lat_prog = ((wall_np.pos.x - snp.pos.x) * right.x
-                                + (wall_np.pos.z - snp.pos.z) * right.z)
-                                * side;
-                            if lat_prog > 1e-3 {
-                                let p_sh_y = Vec3::new(p_shoulder.x, wall_np.pos.y, p_shoulder.z);
-                                if let BarrierLegProbe::Clear(sh_np) = barrier_segment_probe(
-                                    mesh,
-                                    obs_footprints,
-                                    wall_np,
-                                    p_sh_y,
-                                    idx,
-                                    agents,
-                                    stationary_flags,
-                                    false,
-                                )? {
-                                    let p_pass_y = Vec3::new(p_pass.x, sh_np.pos.y, p_pass.z);
-                                    if matches!(
-                                        barrier_segment_probe(
-                                            mesh,
-                                            obs_footprints,
-                                            sh_np,
-                                            p_pass_y,
-                                            idx,
-                                            agents,
-                                            stationary_flags,
-                                            false,
-                                        )?,
-                                        BarrierLegProbe::Clear(_)
-                                    ) {
-                                        l_ok_long = Some(0.0);
-                                        break;
-                                    }
+                    }
+                    BarrierLegProbe::WallHit(wall_np) => {
+                        // When `fwd` tilts slightly away from an open wall, `p_side` can poke
+                        // past the wall even though hugging the wall
+                        // (`snp -> wall_np -> p_shoulder -> p_pass`) fits strictly inside and
+                        // clears all obstacles and stationary peers on every surface sub-segment.
+                        let lat_prog = ((wall_np.pos.x - snp.pos.x) * right.x
+                            + (wall_np.pos.z - snp.pos.z) * right.z)
+                            * side;
+                        if lat_prog > 1e-3 {
+                            let p_sh_y = Vec3::new(p_shoulder.x, wall_np.pos.y, p_shoulder.z);
+                            if let BarrierLegProbe::Clear(sh_np) = barrier_segment_probe(
+                                mesh,
+                                obs_footprints,
+                                wall_np,
+                                p_sh_y,
+                                idx,
+                                agents,
+                                stationary_flags,
+                                false,
+                            )? {
+                                let p_pass_y = Vec3::new(p_pass.x, sh_np.pos.y, p_pass.z);
+                                if matches!(
+                                    barrier_segment_probe(
+                                        mesh,
+                                        obs_footprints,
+                                        sh_np,
+                                        p_pass_y,
+                                        idx,
+                                        agents,
+                                        stationary_flags,
+                                        false,
+                                    )?,
+                                    BarrierLegProbe::Clear(_)
+                                ) {
+                                    l_ok = true;
                                 }
                             }
                         }
-                        BarrierLegProbe::WallHit(_) | BarrierLegProbe::Blocked => {}
                     }
+                    BarrierLegProbe::Blocked => {}
                 }
-                if l_ok_long.is_none() {
+                if !l_ok {
                     let p_sh_y = Vec3::new(p_shoulder.x, snp.pos.y, p_shoulder.z);
                     if let BarrierLegProbe::Clear(sh_np) = barrier_segment_probe(
                         mesh,
@@ -4055,33 +4104,10 @@ fn compute_stationary_barrier_bypass(
                     }
                 }
             } else {
-                let seg_clear = |a: Vec3, b: Vec3, allow_receding: bool| -> bool {
-                    let obs_hit = obs_footprints.iter().any(|obs| {
-                        obs.blocked_interval_on_segment(a, b, ai.agent.radius)
-                            .is_some()
-                    });
-                    !obs_hit
-                        && !segment_stationary_peer_blocked(
-                            idx,
-                            agents,
-                            stationary_flags,
-                            a,
-                            b,
-                            ai.agent.radius,
-                            allow_receding.then_some(ai.pos),
-                        )
-                };
-                for &side_long in side_longs {
-                    let p_side = ai.pos + fwd * side_long + right * lat_target;
-                    if !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD) {
-                        continue;
-                    }
-                    if seg_clear(ai.pos, p_side, true) && seg_clear(p_side, p_pass, false) {
-                        l_ok_long = Some(side_long);
-                        break;
-                    }
+                if seg_clear(ai.pos, p_side, true) && seg_clear(p_side, p_pass, false) {
+                    l_ok = true;
                 }
-                if l_ok_long.is_none()
+                if !l_ok
                     && seg_clear(ai.pos, p_shoulder, true)
                     && seg_clear(p_shoulder, p_pass, false)
                 {
@@ -4089,14 +4115,15 @@ fn compute_stationary_barrier_bypass(
                 }
             }
 
-            if let Some(side_long) = l_ok_long {
+            if l_ok {
                 return Ok(Some(SideOption {
                     side,
                     lat_target,
                     cost: lat_target.abs() + pad_penalty,
-                    side_long,
+                    side_long: 0.0,
                     shoulder_long,
                     use_diag: false,
+                    retreat_perp: false,
                 }));
             }
             if diag_ok {
@@ -4107,7 +4134,456 @@ fn compute_stationary_barrier_bypass(
                     side_long: 0.0,
                     shoulder_long,
                     use_diag: true,
+                    retreat_perp: false,
                 }));
+            }
+        }
+
+        // Fallback: retreat-assisted lane (`start -> p_diag -> p_pass` direct tangent diagonal or
+        // 3-leg perpendicular retreat `start -> p_back -> p_side -> p_pass`) when the primary
+        // lateral/diagonal chord is clipped by inner or tilted-outward barrier members (e.g.
+        // starting close to a wide 4+ peer row, or curving laterally around a finite row where
+        // `+right` tilts slightly toward the outer peer). Only runs after the primary loop finds
+        // no lane on this side, preserving all direct-lane paths bit-for-bit.
+        for (pad, pad_penalty) in [
+            (0.18_f32, 0.0_f32),
+            (0.06_f32, 0.25_f32),
+            (0.01_f32, 0.45_f32),
+        ] {
+            let raw_lat = if side > 0.0 {
+                end_extent + ai.agent.radius + pad
+            } else {
+                end_extent - ai.agent.radius - pad
+            };
+            let lat_target = if side > 0.0 {
+                dmath::max(0.0, raw_lat)
+            } else {
+                dmath::min(0.0, raw_lat)
+            };
+            if lat_target.abs() <= 1e-4 {
+                continue;
+            }
+            let p_pass = ai.pos + fwd * pass_long + right * lat_target;
+            if !vec3_in_range(p_pass, -MAX_NAV_COORD, MAX_NAV_COORD) {
+                continue;
+            }
+            let margin = dmath::min_f64(
+                dmath::min_f64(f64::from(pad), 0.04),
+                dmath::max_f64(1e-3, 0.5 * f64::from(ai.agent.radius)),
+            );
+            let lat_t64 = f64::from(lat_target);
+            let side_f64 = if side > 0.0 { 1.0_f64 } else { -1.0_f64 };
+            let lat_t_abs = lat_t64 * side_f64;
+
+            // 1. Bounded fixed-point `f64` 2D ray-circle tangent longitudinal offset `diag_l < 0`
+            //    so the direct 2-leg chord `start -> (diag_l, lat_target)` clears every colliding
+            //    exit-side barrier member by `req` (commutative `min` over `members`, ignores
+            //    trailing members already behind the chord, and works even right against a back
+            //    wall where a perpendicular `p_back` corner would step outside the navmesh).
+            //    Scan `overlapping_exit_peer` in a dedicated pass first so an early `ty_s <= 1e-6`
+            //    exit can never mask an overlapping member later in `members` (spawn-order invariant).
+            let overlapping_exit_peer = members.iter().any(|&u| {
+                let au = &agents[u];
+                let rel_x = f64::from(au.pos.x) - f64::from(ai.pos.x);
+                let rel_z = f64::from(au.pos.z) - f64::from(ai.pos.z);
+                let long_u = rel_x * fwd_x64 + rel_z * fwd_z64;
+                let lat_abs = (rel_x * right_x64 + rel_z * right_z64) * side_f64;
+                if lat_abs <= 0.0 {
+                    return false;
+                }
+                let r_sum = f64::from(ai.agent.radius) + f64::from(au.agent.radius);
+                long_u * long_u + lat_abs * lat_abs <= r_sum * r_sum
+            });
+            let mut diag_l = 0.0_f64;
+            let mut diag_possible = !overlapping_exit_peer;
+            if diag_possible {
+                for _ in 0..members.len() {
+                    let mut next_d = diag_l;
+                    let s2 = diag_l * diag_l + lat_t_abs * lat_t_abs;
+                    for &u in &members {
+                        let au = &agents[u];
+                        let rel_x = f64::from(au.pos.x) - f64::from(ai.pos.x);
+                        let rel_z = f64::from(au.pos.z) - f64::from(ai.pos.z);
+                        let long_u = rel_x * fwd_x64 + rel_z * fwd_z64;
+                        let lat_abs = (rel_x * right_x64 + rel_z * right_z64) * side_f64;
+                        if lat_abs <= 0.0 {
+                            continue;
+                        }
+                        let r_sum = f64::from(ai.agent.radius) + f64::from(au.agent.radius);
+                        let d2 = long_u * long_u + lat_abs * lat_abs;
+                        let req = dmath::min_f64(r_sum + margin, 0.5 * (r_sum + d2.sqrt()));
+                        let t = dmath::clamp_f64(
+                            (long_u * diag_l + lat_abs * lat_t_abs) / s2,
+                            0.0,
+                            1.0,
+                        );
+                        let dx = long_u - t * diag_l;
+                        let dy = lat_abs - t * lat_t_abs;
+                        if dx * dx + dy * dy >= req * req {
+                            continue;
+                        }
+                        let h = dmath::max_f64(0.0, d2 - req * req).sqrt();
+                        let tx = h * long_u - req * lat_abs;
+                        let ty_s = h * lat_abs + req * long_u;
+                        if ty_s <= 1e-6 {
+                            diag_possible = false;
+                            break;
+                        }
+                        let cand_s = lat_t_abs * (tx / ty_s);
+                        if cand_s < next_d {
+                            next_d = cand_s;
+                        }
+                    }
+                    if !diag_possible || next_d >= diag_l - 1e-6 {
+                        break;
+                    }
+                    diag_l = next_d;
+                }
+            }
+
+            // 2. Fixed-point backward clearance `back_l < 0` in `f64` for 3-leg perpendicular
+            //    retreat (`start -> p_back -> p_side -> p_pass`, strictly commutative `min` over
+            //    sorted `members`, guaranteed to converge in `<= members.len()` passes).
+            let mut back_l = 0.0_f64;
+            for _ in 0..members.len() {
+                let mut next_b = back_l;
+                for &u in &members {
+                    let au = &agents[u];
+                    let rel_x = f64::from(au.pos.x) - f64::from(ai.pos.x);
+                    let rel_z = f64::from(au.pos.z) - f64::from(ai.pos.z);
+                    let long_u = rel_x * fwd_x64 + rel_z * fwd_z64;
+                    let lat_u = rel_x * right_x64 + rel_z * right_z64;
+                    let req = f64::from(ai.agent.radius) + f64::from(au.agent.radius) + margin;
+                    let clamped_lat = if lat_t64 > 0.0 {
+                        dmath::clamp_f64(lat_u, 0.0, lat_t64)
+                    } else {
+                        dmath::clamp_f64(lat_u, lat_t64, 0.0)
+                    };
+                    let dl = long_u - back_l;
+                    let dw = lat_u - clamped_lat;
+                    if dl * dl + dw * dw < req * req {
+                        let clearance = dmath::max_f64(0.0, req * req - dw * dw).sqrt();
+                        let cand = long_u - clearance;
+                        if cand < next_b {
+                            next_b = cand;
+                        }
+                    }
+                }
+                if next_b >= back_l - 1e-6 {
+                    break;
+                }
+                back_l = next_b;
+            }
+
+            let diag_cand = if diag_possible && diag_l.is_finite() && diag_l < -1e-4 {
+                let s_long = diag_l as f32;
+                let cost = dmath::hypot(s_long, lat_target) + (-s_long) + pad_penalty;
+                (s_long.is_finite() && s_long < -1e-4 && cost.is_finite()).then_some((s_long, cost))
+            } else {
+                None
+            };
+            let perp_cand = if back_l.is_finite() && back_l < -1e-4 {
+                let side_long = back_l as f32;
+                let cost = lat_target.abs() + pad_penalty + 2.0 * (-side_long);
+                (side_long.is_finite() && side_long < -1e-4 && cost.is_finite())
+                    .then_some((side_long, cost))
+            } else {
+                None
+            };
+
+            let probe_diag = |s_long: f32, cost: f32| -> Result<Option<SideOption>, Error> {
+                let p_diag = ai.pos + fwd * s_long + right * lat_target;
+                if !vec3_in_range(p_diag, -MAX_NAV_COORD, MAX_NAV_COORD) {
+                    return Ok(None);
+                }
+                if let Some(snp) = start_np {
+                    let p_diag_y = Vec3::new(p_diag.x, snp.pos.y, p_diag.z);
+                    match barrier_segment_probe(
+                        mesh,
+                        obs_footprints,
+                        snp,
+                        p_diag_y,
+                        idx,
+                        agents,
+                        stationary_flags,
+                        true,
+                    )? {
+                        BarrierLegProbe::Clear(side_np) => {
+                            let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
+                            if matches!(
+                                barrier_segment_probe(
+                                    mesh,
+                                    obs_footprints,
+                                    side_np,
+                                    p_pass_y,
+                                    idx,
+                                    agents,
+                                    stationary_flags,
+                                    false,
+                                )?,
+                                BarrierLegProbe::Clear(_)
+                            ) {
+                                return Ok(Some(SideOption {
+                                    side,
+                                    lat_target,
+                                    cost,
+                                    side_long: s_long,
+                                    shoulder_long,
+                                    use_diag: false,
+                                    retreat_perp: false,
+                                }));
+                            }
+                        }
+                        BarrierLegProbe::WallHit(wall_np) => {
+                            // Tight back-wall glide: when the tangent chord hits a back wall,
+                            // snap `p_diag` onto the mesh wall and validate `snp -> wall_np ->
+                            // clamped_np -> p_pass` across every surface sub-segment. Always probe
+                            // the direct chord `snp -> clamped_np` before preferring it so wall
+                            // pullbacks (`<= 1 mm` from `snp`) glide cleanly at full speed without
+                            // ever bypassing obstacles, peers, or concave chasms along the chord.
+                            if let Some(clamped_np) =
+                                nearest_point(mesh, p_diag_y, cfg.max_vertical_snap, ai.agent.mask)?
+                            {
+                                let wall_dx = wall_np.pos.x - snp.pos.x;
+                                let wall_dz = wall_np.pos.z - snp.pos.z;
+                                let wall_lat_prog = (wall_dx * right.x + wall_dz * right.z) * side;
+                                let clamp_dx = clamped_np.pos.x - snp.pos.x;
+                                let clamp_dz = clamped_np.pos.z - snp.pos.z;
+                                let clamp_lat_prog =
+                                    (clamp_dx * right.x + clamp_dz * right.z) * side;
+                                if clamp_lat_prog > 1e-3 && clamp_lat_prog + 1e-4 >= wall_lat_prog {
+                                    let allow_receding_wall = dist_sq_xz(wall_np.pos, snp.pos)
+                                        <= 1e-6
+                                        && (wall_np.pos.y - snp.pos.y).abs() <= 1e-2;
+                                    if let BarrierLegProbe::Clear(side_np) = barrier_segment_probe(
+                                        mesh,
+                                        obs_footprints,
+                                        wall_np,
+                                        clamped_np.pos,
+                                        idx,
+                                        agents,
+                                        stationary_flags,
+                                        allow_receding_wall,
+                                    )? {
+                                        let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
+                                        if matches!(
+                                            barrier_segment_probe(
+                                                mesh,
+                                                obs_footprints,
+                                                side_np,
+                                                p_pass_y,
+                                                idx,
+                                                agents,
+                                                stationary_flags,
+                                                false,
+                                            )?,
+                                            BarrierLegProbe::Clear(_)
+                                        ) {
+                                            let use_direct_clamp = matches!(
+                                                barrier_segment_probe(
+                                                    mesh,
+                                                    obs_footprints,
+                                                    snp,
+                                                    clamped_np.pos,
+                                                    idx,
+                                                    agents,
+                                                    stationary_flags,
+                                                    true,
+                                                )?,
+                                                BarrierLegProbe::Clear(direct_np)
+                                                    if direct_np.poly == side_np.poly
+                                                        && (direct_np.pos.y - side_np.pos.y).abs()
+                                                            <= 1e-3
+                                            );
+                                            let (leg_dx, leg_dz, path_len) = if use_direct_clamp {
+                                                (
+                                                    clamp_dx,
+                                                    clamp_dz,
+                                                    dmath::hypot(clamp_dx, clamp_dz),
+                                                )
+                                            } else {
+                                                let seg1 = dmath::hypot(wall_dx, wall_dz);
+                                                let seg2 = dmath::hypot(
+                                                    clamped_np.pos.x - wall_np.pos.x,
+                                                    clamped_np.pos.z - wall_np.pos.z,
+                                                );
+                                                (wall_dx, wall_dz, seg1 + seg2)
+                                            };
+                                            let leg_len = dmath::hypot(leg_dx, leg_dz);
+                                            let leg_s_long = leg_dx * fwd.x + leg_dz * fwd.z;
+                                            let leg_lat = leg_dx * right.x + leg_dz * right.z;
+                                            let clamp_s_long = clamp_dx * fwd.x + clamp_dz * fwd.z;
+                                            let wall_cost = path_len
+                                                + dmath::max(0.0, -clamp_s_long)
+                                                + pad_penalty;
+                                            if wall_cost.is_finite() && leg_len > 1e-3 {
+                                                if leg_s_long < 0.0 {
+                                                    return Ok(Some(SideOption {
+                                                        side,
+                                                        lat_target: leg_lat,
+                                                        cost: wall_cost,
+                                                        side_long: leg_s_long,
+                                                        shoulder_long,
+                                                        use_diag: false,
+                                                        retreat_perp: false,
+                                                    }));
+                                                } else if leg_lat.abs() > 1e-4 {
+                                                    return Ok(Some(SideOption {
+                                                        side,
+                                                        lat_target: leg_lat,
+                                                        cost: wall_cost,
+                                                        side_long: 0.0,
+                                                        shoulder_long: leg_s_long,
+                                                        use_diag: true,
+                                                        retreat_perp: false,
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        BarrierLegProbe::Blocked => {}
+                    }
+                    Ok(None)
+                } else if seg_clear(ai.pos, p_diag, true) && seg_clear(p_diag, p_pass, false) {
+                    Ok(Some(SideOption {
+                        side,
+                        lat_target,
+                        cost,
+                        side_long: s_long,
+                        shoulder_long,
+                        use_diag: false,
+                        retreat_perp: false,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            };
+
+            let probe_perp = |side_long: f32, cost: f32| -> Result<Option<SideOption>, Error> {
+                let p_back = ai.pos + fwd * side_long;
+                let p_side = p_back + right * lat_target;
+                if !vec3_in_range(p_back, -MAX_NAV_COORD, MAX_NAV_COORD)
+                    || !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD)
+                {
+                    return Ok(None);
+                }
+                let ok = if let Some(snp) = start_np {
+                    let p_back_y = Vec3::new(p_back.x, snp.pos.y, p_back.z);
+                    if let BarrierLegProbe::Clear(back_np) = barrier_segment_probe(
+                        mesh,
+                        obs_footprints,
+                        snp,
+                        p_back_y,
+                        idx,
+                        agents,
+                        stationary_flags,
+                        true,
+                    )? {
+                        let p_side_y = Vec3::new(p_side.x, back_np.pos.y, p_side.z);
+                        if let BarrierLegProbe::Clear(side_np) = barrier_segment_probe(
+                            mesh,
+                            obs_footprints,
+                            back_np,
+                            p_side_y,
+                            idx,
+                            agents,
+                            stationary_flags,
+                            false,
+                        )? {
+                            let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
+                            matches!(
+                                barrier_segment_probe(
+                                    mesh,
+                                    obs_footprints,
+                                    side_np,
+                                    p_pass_y,
+                                    idx,
+                                    agents,
+                                    stationary_flags,
+                                    false,
+                                )?,
+                                BarrierLegProbe::Clear(_)
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    seg_clear(ai.pos, p_back, true)
+                        && seg_clear(p_back, p_side, false)
+                        && seg_clear(p_side, p_pass, false)
+                };
+                Ok(ok.then_some(SideOption {
+                    side,
+                    lat_target,
+                    cost,
+                    side_long,
+                    shoulder_long,
+                    use_diag: false,
+                    retreat_perp: true,
+                }))
+            };
+
+            // Probe the lower-cost option first so valid cheaper retreats skip unnecessary probes
+            // (including extreme-angle `diag_l` raycasts when a short `perp` retreat is cheaper).
+            // Probe `deep_s = -(r_i + 0.55)` before 3-leg `perp_cand` only when already
+            // overlapping an exit-side barrier peer (preserving #347's 2-leg receding diagonal);
+            // otherwise treat `deep_s` strictly as a backup when tighter candidates are blocked.
+            let deep_s = -(ai.agent.radius + 0.55);
+            let deep_cost = dmath::hypot(deep_s, lat_target) + (-deep_s) + pad_penalty;
+            if overlapping_exit_peer {
+                if let Some(opt) = probe_diag(deep_s, deep_cost)? {
+                    return Ok(Some(opt));
+                }
+                if let Some((sl, c)) = perp_cand
+                    && let Some(opt) = probe_perp(sl, c)?
+                {
+                    return Ok(Some(opt));
+                }
+            } else if let Some((dc_s, dc_c)) = diag_cand {
+                let perp_first = perp_cand.is_some_and(|(_, pc)| pc < dc_c);
+                if perp_first {
+                    if let Some((sl, c)) = perp_cand
+                        && let Some(opt) = probe_perp(sl, c)?
+                    {
+                        return Ok(Some(opt));
+                    }
+                    if let Some(opt) = probe_diag(dc_s, dc_c)? {
+                        return Ok(Some(opt));
+                    }
+                } else {
+                    if let Some(d_opt) = probe_diag(dc_s, dc_c)? {
+                        if let Some((sl, pc)) = perp_cand
+                            && pc < d_opt.cost
+                            && let Some(p_opt) = probe_perp(sl, pc)?
+                        {
+                            return Ok(Some(p_opt));
+                        }
+                        return Ok(Some(d_opt));
+                    }
+                    if let Some((sl, c)) = perp_cand
+                        && let Some(opt) = probe_perp(sl, c)?
+                    {
+                        return Ok(Some(opt));
+                    }
+                }
+                if let Some(opt) = probe_diag(deep_s, deep_cost)? {
+                    return Ok(Some(opt));
+                }
+            } else {
+                if let Some((sl, c)) = perp_cand
+                    && let Some(opt) = probe_perp(sl, c)?
+                {
+                    return Ok(Some(opt));
+                }
+                if let Some(opt) = probe_diag(deep_s, deep_cost)? {
+                    return Ok(Some(opt));
+                }
             }
         }
         Ok(None)
@@ -4121,45 +4597,30 @@ fn compute_stationary_barrier_bypass(
                 return Ok(None);
             }
             // Both sides of the barrier are blocked (e.g., a wall-to-wall sealed corridor or a
-            // doorway not yet exited). Approach smoothly along `fwd` using the cancellation-free
-            // Citardauq discrete-Euler stopping envelope `v^2 / (2a) + v * dt <= front_clear`
-            // (rounded down in `f32`), guaranteeing `v * dt <= front_clear` and zero overshoot
-            // past the `0.08 m` standoff whenever the agent enters `cfg.neighbor_dist` within its
-            // stopping envelope (`v_entry <= brake_v(front_clear_entry)`).
+            // doorway not yet exited). Approach smoothly along `fwd` using the discrete-Euler
+            // stopping envelope `v^2 / (2a) + v * dt <= front_clear`, guaranteeing `v * dt <=
+            // front_clear` and zero overshoot past the `0.08 m` standoff whenever the agent enters
+            // `cfg.neighbor_dist` within its stopping envelope (`v_entry <= brake_v(front_clear_entry)`).
             let front_clear = min_front_edge - (ai.agent.radius + 0.08);
-            let vel = if front_clear > 0.0 {
-                let a = f64::from(ai.agent.max_accel);
-                let d = f64::from(front_clear);
-                let dt64 = f64::from(dt);
-                let dv = a * dt64;
-                let denom = (dv * dv + 2.0 * a * d).sqrt() + dv;
-                let brake_v64 = if denom > 0.0 {
-                    (2.0 * a * d) / denom
-                } else {
-                    0.0
-                };
-                let mut brake_v = brake_v64 as f32;
-                while brake_v > 0.0 {
-                    let v = f64::from(brake_v);
-                    if v * v / (2.0 * a) + v * dt64 <= d {
-                        break;
-                    }
-                    brake_v = dmath::max(0.0, brake_v.next_down());
-                }
-                let approach_speed = dmath::min(pref_speed, dmath::max(0.0, brake_v));
-                if approach_speed > 0.0 {
-                    Vec3::new(
-                        canon_zero_f32(fwd.x * approach_speed),
-                        0.0,
-                        canon_zero_f32(fwd.z * approach_speed),
-                    )
-                } else {
-                    Vec3::ZERO
-                }
+            let approach_speed = dmath::min(pref_speed, discrete_euler_brake_speed(front_clear));
+            let vel = if approach_speed > 0.0 {
+                Vec3::new(
+                    canon_zero_f32(fwd.x * approach_speed),
+                    0.0,
+                    canon_zero_f32(fwd.z * approach_speed),
+                )
             } else {
                 Vec3::ZERO
             };
-            return Ok(Some(StationaryBarrierBypass { vel, members }));
+            return Ok(Some(StationaryBarrierBypass {
+                vel,
+                members,
+                max_leg_speed: None,
+                retreat_back_cap: None,
+                suppress_retreat_halos: false,
+                #[cfg(test)]
+                chosen_side: 0.0,
+            }));
         }
         (Some(p), None) => p,
         (None, Some(n)) => n,
@@ -4174,12 +4635,29 @@ fn compute_stationary_barrier_bypass(
 
     // 6. Compute smooth tangent/diagonal bypass velocity without cutting across unvalidated
     //    corners, obstacles, or flanking barrier members.
-    let aim = if chosen.lat_target.abs() <= 1e-4 {
+    let mut out_speed = pref_speed;
+    let mut max_leg_speed: Option<f32> = None;
+    let mut retreat_back_cap: Option<(Vec3, f32)> = None;
+    let mut suppress_retreat_halos = false;
+    let aim = if chosen.retreat_perp {
+        // 3-leg perpendicular retreat: `start -> p_back -> p_side -> p_pass` is validated while
+        // the direct diagonal `start -> p_side` is clipped or more expensive; back out along `-fwd`
+        // bounded by the discrete-Euler stopping envelope over `-chosen.side_long` so the agent
+        // never overshoots past `p_back` into behind peers or obstacles.
+        out_speed = dmath::min(out_speed, discrete_euler_brake_speed(-chosen.side_long));
+        max_leg_speed = Some(out_speed);
+        suppress_retreat_halos = true;
+        -fwd
+    } else if chosen.side_long < 0.0 {
+        let leg_len = dmath::hypot(chosen.side_long, chosen.lat_target);
+        out_speed = dmath::min(out_speed, discrete_euler_brake_speed(leg_len));
+        max_leg_speed = Some(out_speed);
+        suppress_retreat_halos = true;
+        fwd * chosen.side_long + right * chosen.lat_target
+    } else if chosen.lat_target.abs() <= 1e-4 {
         fwd
     } else if chosen.use_diag {
         fwd * chosen.shoulder_long + right * chosen.lat_target
-    } else if chosen.side_long < 0.0 {
-        fwd * chosen.side_long + right * chosen.lat_target
     } else {
         let mut fwd_step = if min_front_edge.is_finite() {
             let front_clear = min_front_edge - (ai.agent.radius + 0.18);
@@ -4211,20 +4689,7 @@ fn compute_stationary_barrier_bypass(
                     BarrierLegProbe::Clear(_)
                 )
             } else {
-                let obs_hit = obs_footprints.iter().any(|obs| {
-                    obs.blocked_interval_on_segment(ai.pos, p_aim, ai.agent.radius)
-                        .is_some()
-                });
-                !obs_hit
-                    && !segment_stationary_peer_blocked(
-                        idx,
-                        agents,
-                        stationary_flags,
-                        ai.pos,
-                        p_aim,
-                        ai.agent.radius,
-                        Some(ai.pos),
-                    )
+                seg_clear(ai.pos, p_aim, true)
             };
             if !shortcut_clear {
                 fwd_step = 0.0;
@@ -4233,13 +4698,89 @@ fn compute_stationary_barrier_bypass(
         fwd * fwd_step + right * chosen.lat_target
     };
     let dir = try_normalize_xz(aim).unwrap_or(right * chosen.side);
-    let vel = Vec3::new(
-        canon_zero_f32(dir.x * pref_speed),
+    let mut vel = Vec3::new(
+        canon_zero_f32(dir.x * out_speed),
         0.0,
-        canon_zero_f32(dir.z * pref_speed),
+        canon_zero_f32(dir.z * out_speed),
     );
 
-    Ok(Some(StationaryBarrierBypass { vel, members }))
+    // When exiting a retreat onto a lateral, forward, or shallower diagonal bypass while still
+    // carrying excess backward velocity (`v_back > max(0, -vel · fwd)`), isotropic `step_velocity`
+    // (`||Δv|| <= max_accel * dt`) would split the acceleration budget into lateral change and
+    // bleed `-fwd` velocity past `p_back` into behind peers/obstacles. Whenever `||vel - v|| >
+    // safe_dv`, solve the cancellation-free convex blend `w(α) = b_vel + α * (vel - b_vel)` with
+    // `||w - v|| == safe_dv` (or pure `+fwd` braking `b_vel` when `||b_vel - v|| >= safe_dv`) and
+    // set `max_leg_speed = Some(w_spd)` alongside `retreat_back_cap = Some((fwd, want_b))` so
+    // Step 4 passes undeflected `w` through unclamped while preventing non-overlapping `-fwd`
+    // soft halos from turning an elevated `w_spd` into backward acceleration (resuming `out_speed`
+    // capping on the next tick once `v_back <= want_back`). Skip when `chosen.retreat_perp` is
+    // active: a diagonal-to-`retreat_perp` transition intentionally cancels lateral slide along
+    // pure `-fwd`.
+    if !chosen.retreat_perp && ai.agent.max_accel > 0.0 && dt > 0.0 {
+        let vx = f64::from(ai.steered_vel.x);
+        let vz = f64::from(ai.steered_vel.z);
+        let tx = f64::from(vel.x);
+        let tz = f64::from(vel.z);
+        let v_back = -(vx * fwd_x64 + vz * fwd_z64);
+        let target_back = -(tx * fwd_x64 + tz * fwd_z64);
+        let want_back = dmath::max_f64(0.0, target_back);
+        let excess_back = v_back - want_back;
+        if v_back > 1e-4 && excess_back > 1e-4 {
+            let max_spd = f64::from(ai.agent.max_speed);
+            let max_dv = f64::from(ai.agent.max_accel) * f64::from(dt);
+            let eps = f64::from(f32::EPSILON);
+            let safe_dv = dmath::max_f64(0.0, max_dv * (1.0 - 8.0 * eps) - 2.0 * max_spd * eps);
+            let dv_full_sq = (tx - vx) * (tx - vx) + (tz - vz) * (tz - vz);
+            let r2 = safe_dv * safe_dv;
+            if dv_full_sq > r2 {
+                let want_b = dmath::min_f64(want_back, max_spd);
+                let lat_max = dmath::max_f64(0.0, max_spd * max_spd - want_b * want_b).sqrt();
+                let v_lat = vx * right_x64 + vz * right_z64;
+                let v_lat_keep = dmath::clamp_f64(v_lat, -lat_max, lat_max);
+                let bx = -want_b * fwd_x64 + v_lat_keep * right_x64;
+                let bz = -want_b * fwd_z64 + v_lat_keep * right_z64;
+                let d0x = bx - vx;
+                let d0z = bz - vz;
+                let d0_sq = d0x * d0x + d0z * d0z;
+                let (wx, wz) = if d0_sq >= r2 {
+                    (bx, bz)
+                } else {
+                    let dux = tx - bx;
+                    let duz = tz - bz;
+                    let du_sq = dux * dux + duz * duz;
+                    if du_sq > 0.0 {
+                        let b_half = d0x * dux + d0z * duz;
+                        let c = d0_sq - r2;
+                        let disc = dmath::max_f64(0.0, b_half * b_half - du_sq * c);
+                        let alpha = if b_half >= 0.0 {
+                            let denom = b_half + disc.sqrt();
+                            if denom > 0.0 { (-c) / denom } else { 0.0 }
+                        } else {
+                            (-b_half + disc.sqrt()) / du_sq
+                        };
+                        let a = dmath::clamp_f64(alpha, 0.0, 1.0);
+                        (bx + a * dux, bz + a * duz)
+                    } else {
+                        (bx, bz)
+                    }
+                };
+                vel = Vec3::new(canon_zero_f32(wx as f32), 0.0, canon_zero_f32(wz as f32));
+                let w_spd = dmath::hypot(vel.x, vel.z);
+                max_leg_speed = Some(w_spd);
+                retreat_back_cap = Some((fwd, want_b as f32));
+            }
+        }
+    }
+
+    Ok(Some(StationaryBarrierBypass {
+        vel,
+        members,
+        max_leg_speed,
+        retreat_back_cap,
+        suppress_retreat_halos,
+        #[cfg(test)]
+        chosen_side: chosen.side,
+    }))
 }
 
 /// Deterministic fixed-timestep navigation system scheduled as `nav::step`.
@@ -5079,8 +5620,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 let bypass_ref = barrier_bypasses.get(i).and_then(|o| o.as_ref());
                 let base_vel = bypass_ref.map_or(ai.pref_vel, |b| b.vel);
                 let bypass_members = bypass_ref.map(|b| b.members.as_slice());
+                let suppress_retreat_halos = bypass_ref.is_some_and(|b| b.suppress_retreat_halos);
 
                 let mut steer = Vec3::ZERO;
+                let mut has_hard_overlap = false;
                 let cur_v = if is_stopping {
                     braking_step_vel(ai, vel_work[i], dt)
                 } else {
@@ -5090,120 +5633,236 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 let weight = ai.agent.avoidance_weight;
 
                 // 4a. Reciprocal peer avoidance (predictive CPA + right-hand tie-breaking).
-                for j in 0..n_agents {
-                    if i == j {
-                        continue;
-                    }
-                    let aj = &agents[j];
-                    if (ai.pos.y - aj.pos.y).abs() > 1.5 {
-                        continue;
-                    }
-                    let rel_p = Vec3::new(aj.pos.x - ai.pos.x, 0.0, aj.pos.z - ai.pos.z);
-                    let d2 = rel_p.x * rel_p.x + rel_p.z * rel_p.z;
-                    if d2 > neighbor_dist_sq {
-                        continue;
-                    }
-                    let dist = d2.sqrt();
-                    let min_sep = ai.agent.radius + aj.agent.radius;
+                let process_peer =
+                    |j: usize,
+                     use_cur_v: Vec3,
+                     suppress_stationary: bool,
+                     steer: &mut Vec3,
+                     has_hard_overlap: &mut bool| {
+                        if i == j {
+                            return;
+                        }
+                        let aj = &agents[j];
+                        if (ai.pos.y - aj.pos.y).abs() > 1.5 {
+                            return;
+                        }
+                        let rel_p = Vec3::new(aj.pos.x - ai.pos.x, 0.0, aj.pos.z - ai.pos.z);
+                        let d2 = rel_p.x * rel_p.x + rel_p.z * rel_p.z;
+                        if d2 > neighbor_dist_sq {
+                            return;
+                        }
+                        let dist = d2.sqrt();
+                        let min_sep = ai.agent.radius + aj.agent.radius;
 
-                    // Direct overlap push-out.
-                    if dist < min_sep + 0.05 {
-                        let away = if dist > 1e-5 {
-                            Vec3::new(-rel_p.x / dist, 0.0, -rel_p.z / dist)
-                        } else if ai.entity < aj.entity {
-                            Vec3::X
+                        let is_bypass_member =
+                            bypass_members.is_some_and(|m| m.binary_search(&j).is_ok());
+
+                        // Direct overlap push-out (suppress the non-overlapping `+0.05 m` soft halo
+                        // symmetrically for stationary peers only on undeflected validated retreat
+                        // legs; preserve full push-out on every genuine overlap `dist < min_sep`,
+                        // on primary lateral lanes, and whenever a moving peer deflects `steer`).
+                        if dist < min_sep + 0.05 {
+                            if dist < min_sep {
+                                *has_hard_overlap = true;
+                            }
+                            if dist < min_sep || !suppress_stationary {
+                                let away = if dist > 1e-5 {
+                                    Vec3::new(-rel_p.x / dist, 0.0, -rel_p.z / dist)
+                                } else if ai.entity < aj.entity {
+                                    Vec3::X
+                                } else {
+                                    Vec3::NEG_X
+                                };
+                                let pen = (min_sep + 0.05) - dist;
+                                *steer += away * (pen / dmath::max(dt, 0.05) * weight * 1.5);
+                            }
+                        }
+
+                        // When routing around a connected stationary-peer barrier (or executing an
+                        // undeflected braking-capped retreat leg validated against all stationary
+                        // peers), skip conflicting per-peer predictive CPA pushes from those
+                        // stationary peers; moving peers and moving-deflected non-members stay active.
+                        if is_bypass_member || suppress_stationary {
+                            return;
+                        }
+
+                        // Predictive time-to-closest-approach avoidance.
+                        let peer_v = if aj.agent.status == NavAgentStatus::Stopping {
+                            braking_step_vel(aj, vel_work[j], dt)
                         } else {
-                            Vec3::NEG_X
+                            vel_work[j]
                         };
-                        let pen = (min_sep + 0.05) - dist;
-                        steer += away * (pen / dmath::max(dt, 0.05) * weight * 1.5);
-                    }
-
-                    // When routing around a connected stationary-peer barrier, skip conflicting
-                    // per-peer predictive CPA pushes from members of that barrier so the tangent
-                    // bypass velocity does not stall or oscillate against barrier interiors.
-                    if bypass_members.is_some_and(|m| m.binary_search(&j).is_ok()) {
-                        continue;
-                    }
-
-                    // Predictive time-to-closest-approach avoidance.
-                    let peer_v = if aj.agent.status == NavAgentStatus::Stopping {
-                        braking_step_vel(aj, vel_work[j], dt)
-                    } else {
-                        vel_work[j]
-                    };
-                    let rel_v = Vec3::new(cur_v.x - peer_v.x, 0.0, cur_v.z - peer_v.z);
-                    let rv2 = rel_v.x * rel_v.x + rel_v.z * rel_v.z;
-                    if rv2 > 1e-6 {
-                        let closing = rel_p.x * rel_v.x + rel_p.z * rel_v.z;
-                        if closing > 0.0 {
-                            // Against stationary or simultaneously-braking peers, cap a braking
-                            // agent's horizon to its kinematic stopping window (`0.5` for
-                            // stationary or head-on/crossing braking peers so extrapolated travel
-                            // matches `v^2 / (2a)`; `1.0` when overtaking a faster-braking peer
-                            // moving in the same direction) so distant peers past stopping
-                            // distance cause zero spurious sideways swerve.
-                            let peer_horizon = if is_stopping {
-                                if peer_v == Vec3::ZERO {
-                                    dmath::min(horizon, 0.5 * start_speed / ai.agent.max_accel)
-                                } else if aj.agent.status == NavAgentStatus::Stopping {
-                                    let peer_start = stopping_brake_cap(aj, dt).0;
-                                    let factor = if cur_v.x * peer_v.x + cur_v.z * peer_v.z <= 0.0 {
-                                        0.5
+                        let rel_v = Vec3::new(use_cur_v.x - peer_v.x, 0.0, use_cur_v.z - peer_v.z);
+                        let rv2 = rel_v.x * rel_v.x + rel_v.z * rel_v.z;
+                        if rv2 > 1e-6 {
+                            let closing = rel_p.x * rel_v.x + rel_p.z * rel_v.z;
+                            if closing > 0.0 {
+                                // Against stationary or simultaneously-braking peers, cap a braking
+                                // agent's horizon to its kinematic stopping window (`0.5` for
+                                // stationary or head-on/crossing braking peers so extrapolated travel
+                                // matches `v^2 / (2a)`; `1.0` when overtaking a faster-braking peer
+                                // moving in the same direction) so distant peers past stopping
+                                // distance cause zero spurious sideways swerve.
+                                let peer_horizon = if is_stopping {
+                                    if peer_v == Vec3::ZERO {
+                                        dmath::min(horizon, 0.5 * start_speed / ai.agent.max_accel)
+                                    } else if aj.agent.status == NavAgentStatus::Stopping {
+                                        let peer_start = stopping_brake_cap(aj, dt).0;
+                                        let factor = if use_cur_v.x * peer_v.x
+                                            + use_cur_v.z * peer_v.z
+                                            <= 0.0
+                                        {
+                                            0.5
+                                        } else {
+                                            1.0
+                                        };
+                                        dmath::min(
+                                            horizon,
+                                            dmath::max(
+                                                factor * start_speed / ai.agent.max_accel,
+                                                factor * peer_start / aj.agent.max_accel,
+                                            ),
+                                        )
+                                    } else {
+                                        horizon
+                                    }
+                                } else {
+                                    horizon
+                                };
+                                let tau = dmath::clamp(closing / rv2, 0.0, peer_horizon);
+                                let fut = Vec3::new(
+                                    rel_p.x - rel_v.x * tau,
+                                    0.0,
+                                    rel_p.z - rel_v.z * tau,
+                                );
+                                let fut_d = (fut.x * fut.x + fut.z * fut.z).sqrt();
+                                let safe_sep = min_sep + 0.15;
+                                if fut_d < safe_sep {
+                                    // Determine lateral evasion direction, breaking exact head-on
+                                    // symmetry consistently to the right (`dir × +Y = (-dz, 0, dx)`).
+                                    let forward_dir = try_normalize_xz(rel_p).unwrap_or(Vec3::X);
+                                    let right_dir = Vec3::new(-forward_dir.z, 0.0, forward_dir.x);
+                                    let avoid_dir = if fut_d > 0.05 {
+                                        // Combine future separation normal with right-hand preference.
+                                        let sep_n = Vec3::new(-fut.x / fut_d, 0.0, -fut.z / fut_d);
+                                        try_normalize_xz(sep_n + right_dir * 0.35)
+                                            .unwrap_or(right_dir)
+                                    } else {
+                                        right_dir
+                                    };
+                                    let urgency = (safe_sep - fut_d) / (tau + 0.25);
+                                    let share = if matches!(
+                                        aj.agent.status,
+                                        NavAgentStatus::Moving | NavAgentStatus::Blocked
+                                    ) || (aj.agent.status
+                                        == NavAgentStatus::Stopping
+                                        && aj.agent.max_speed > 0.0
+                                        && aj.agent.avoidance_weight > 0.0
+                                        && peer_v != Vec3::ZERO
+                                        && stopping_brake_cap(aj, dt).1 > 0.0
+                                        && dmath::max(
+                                            aj.steered_vel.x.abs(),
+                                            aj.steered_vel.z.abs(),
+                                        ) > 1e-12)
+                                    {
+                                        0.65
                                     } else {
                                         1.0
                                     };
-                                    dmath::min(
-                                        horizon,
-                                        dmath::max(
-                                            factor * start_speed / ai.agent.max_accel,
-                                            factor * peer_start / aj.agent.max_accel,
-                                        ),
-                                    )
-                                } else {
-                                    horizon
+                                    *steer += avoid_dir * (urgency * weight * share);
                                 }
-                            } else {
-                                horizon
-                            };
-                            let tau = dmath::clamp(closing / rv2, 0.0, peer_horizon);
-                            let fut =
-                                Vec3::new(rel_p.x - rel_v.x * tau, 0.0, rel_p.z - rel_v.z * tau);
-                            let fut_d = (fut.x * fut.x + fut.z * fut.z).sqrt();
-                            let safe_sep = min_sep + 0.15;
-                            if fut_d < safe_sep {
-                                // Determine lateral evasion direction, breaking exact head-on
-                                // symmetry consistently to the right (`dir × +Y = (-dz, 0, dx)`).
-                                let forward_dir = try_normalize_xz(rel_p).unwrap_or(Vec3::X);
-                                let right_dir = Vec3::new(-forward_dir.z, 0.0, forward_dir.x);
-                                let avoid_dir = if fut_d > 0.05 {
-                                    // Combine future separation normal with right-hand preference.
-                                    let sep_n = Vec3::new(-fut.x / fut_d, 0.0, -fut.z / fut_d);
-                                    try_normalize_xz(sep_n + right_dir * 0.35).unwrap_or(right_dir)
-                                } else {
-                                    right_dir
-                                };
-                                let urgency = (safe_sep - fut_d) / (tau + 0.25);
-                                let share = if matches!(
-                                    aj.agent.status,
-                                    NavAgentStatus::Moving | NavAgentStatus::Blocked
-                                ) || (aj.agent.status == NavAgentStatus::Stopping
-                                    && aj.agent.max_speed > 0.0
-                                    && aj.agent.avoidance_weight > 0.0
-                                    && peer_v != Vec3::ZERO
-                                    && stopping_brake_cap(aj, dt).1 > 0.0
-                                    && dmath::max(aj.steered_vel.x.abs(), aj.steered_vel.z.abs())
-                                        > 1e-12)
-                                {
-                                    0.65
-                                } else {
-                                    1.0
-                                };
-                                steer += avoid_dir * (urgency * weight * share);
                             }
                         }
+                    };
+
+                let (obs_cur_v, suppress_obs_halos) = if suppress_retreat_halos {
+                    let is_peer_hard_overlap = |j: usize| -> bool {
+                        if i == j {
+                            return false;
+                        }
+                        let aj = &agents[j];
+                        if (ai.pos.y - aj.pos.y).abs() > 1.5 {
+                            return false;
+                        }
+                        let rel_p = Vec3::new(aj.pos.x - ai.pos.x, 0.0, aj.pos.z - ai.pos.z);
+                        let d2 = rel_p.x * rel_p.x + rel_p.z * rel_p.z;
+                        if d2 > neighbor_dist_sq {
+                            return false;
+                        }
+                        d2.sqrt() < ai.agent.radius + aj.agent.radius
+                    };
+
+                    // 1. Moving peers first (using tick-start stationarity via
+                    //    `is_stationary_barrier_peer`, matching #347's classification contract) so
+                    //    any moving-peer deflection immediately unsuppresses stationary-peer and
+                    //    obstacle soft halos/CPA/lookahead.
+                    for (j, aj) in agents.iter().enumerate() {
+                        if !is_stationary_barrier_peer(aj) {
+                            process_peer(j, cur_v, false, &mut steer, &mut has_hard_overlap);
+                        }
                     }
-                }
+                    let eff_cur_v_moving = if steer != Vec3::ZERO {
+                        clamp_xz_length(base_vel + steer, ai.agent.max_speed)
+                    } else {
+                        cur_v
+                    };
+
+                    // 2. Hard-overlapping stationary peers and hard-overlapping obstacles before
+                    //    non-overlapping stationary peers so lifting `max_leg_speed` to `max_speed`
+                    //    is 100% peer-order invariant and always re-enables downstream stationary
+                    //    and obstacle soft halos/CPA/lookahead.
+                    for (j, aj) in agents.iter().enumerate() {
+                        if is_stationary_barrier_peer(aj) && is_peer_hard_overlap(j) {
+                            process_peer(
+                                j,
+                                eff_cur_v_moving,
+                                false,
+                                &mut steer,
+                                &mut has_hard_overlap,
+                            );
+                        }
+                    }
+                    let mut obs_hard_steer = Vec3::ZERO;
+                    candidates.visit(ai.pos, None, ai.agent.radius, |obs| {
+                        if obs.push_out_xz(ai.pos, ai.agent.radius).is_some() {
+                            has_hard_overlap = true;
+                            if let Some((n, pen)) = obs.push_out_xz(ai.pos, ai.agent.radius + 0.08)
+                            {
+                                obs_hard_steer += n * (pen / dmath::max(dt, 0.05) * weight * 2.0);
+                            }
+                        }
+                        Ok(None)
+                    })?;
+
+                    let unsuppress = steer != Vec3::ZERO || has_hard_overlap;
+                    let eff_cur_v = if unsuppress {
+                        clamp_xz_length(base_vel + steer + obs_hard_steer, ai.agent.max_speed)
+                    } else {
+                        cur_v
+                    };
+                    for (j, aj) in agents.iter().enumerate() {
+                        if is_stationary_barrier_peer(aj) && !is_peer_hard_overlap(j) {
+                            process_peer(
+                                j,
+                                eff_cur_v,
+                                !unsuppress,
+                                &mut steer,
+                                &mut has_hard_overlap,
+                            );
+                        }
+                    }
+                    let obs_cur_v = if unsuppress {
+                        clamp_xz_length(base_vel + steer + obs_hard_steer, ai.agent.max_speed)
+                    } else {
+                        cur_v
+                    };
+                    (obs_cur_v, !unsuppress)
+                } else {
+                    for j in 0..n_agents {
+                        process_peer(j, cur_v, false, &mut steer, &mut has_hard_overlap);
+                    }
+                    (cur_v, false)
+                };
 
                 // 4b. Dynamic obstacle avoidance (direct clearance + lookahead deflection).
                 let lookahead = dmath::min(horizon * 0.4, 0.6);
@@ -5216,8 +5875,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     let dir = try_normalize_xz(cur_v).unwrap_or(Vec3::ZERO);
                     (t_obs, ai.pos + dir * dist_obs)
                 } else {
-                    (lookahead, ai.pos + cur_v * lookahead)
+                    (lookahead, ai.pos + obs_cur_v * lookahead)
                 };
+                let track_hard_obs =
+                    suppress_obs_halos || bypass_ref.is_some_and(|b| b.max_leg_speed.is_some());
                 candidates.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
                     let broad_r = obs.bound_radius_xz + ai.agent.radius + 1.5;
                     if dist_sq_xz(ai.pos, obs.center) > broad_r * broad_r
@@ -5226,12 +5887,29 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         return Ok(None);
                     }
                     if let Some((n, pen)) = obs.push_out_xz(ai.pos, ai.agent.radius + 0.08) {
-                        steer += n * (pen / dmath::max(dt, 0.05) * weight * 2.0);
-                    } else if let Some((n, pen)) = obs.push_out_xz(pred_pos, ai.agent.radius + 0.12)
+                        let hard_hit = if track_hard_obs {
+                            obs.push_out_xz(ai.pos, ai.agent.radius).is_some()
+                        } else {
+                            false
+                        };
+                        if hard_hit {
+                            has_hard_overlap = true;
+                        }
+                        if hard_hit || !suppress_obs_halos {
+                            steer += n * (pen / dmath::max(dt, 0.05) * weight * 2.0);
+                        }
+                    } else if !suppress_obs_halos
+                        && let Some((n, pen)) = obs.push_out_xz(pred_pos, ai.agent.radius + 0.12)
                     {
                         // Tangential deflection around obstacle in the direction of preferred
                         // (or current braking / barrier-bypass) motion.
-                        let dir_ref = if is_stopping { cur_v } else { base_vel };
+                        let dir_ref = if is_stopping {
+                            cur_v
+                        } else if suppress_retreat_halos {
+                            obs_cur_v
+                        } else {
+                            base_vel
+                        };
                         let t1 = Vec3::new(-n.z, 0.0, n.x);
                         let t_dir = if t1.x * dir_ref.x + t1.z * dir_ref.z >= 0.0 {
                             t1
@@ -5252,7 +5930,40 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     // termination to `Idle` even under huge obstacle pushes or wall pinning.
                     next_vel[i] = project_stopping_steer(ai.steered_vel, steer, brake_speed_cap);
                 } else {
-                    next_vel[i] = clamp_xz_length(base_vel + steer, ai.agent.max_speed);
+                    let speed_cap = if has_hard_overlap {
+                        ai.agent.max_speed
+                    } else {
+                        bypass_ref
+                            .and_then(|b| b.max_leg_speed)
+                            .map_or(ai.agent.max_speed, |cap| {
+                                dmath::min(ai.agent.max_speed, cap)
+                            })
+                    };
+                    let mut raw_vel = base_vel + steer;
+                    if !has_hard_overlap
+                        && let Some((fwd, max_back)) = bypass_ref.and_then(|b| b.retreat_back_cap)
+                    {
+                        let back = -(f64::from(raw_vel.x) * f64::from(fwd.x)
+                            + f64::from(raw_vel.z) * f64::from(fwd.z));
+                        let cap_b = f64::from(max_back);
+                        if back > cap_b {
+                            let f2 = f64::from(fwd.x) * f64::from(fwd.x)
+                                + f64::from(fwd.z) * f64::from(fwd.z);
+                            if f2 > 0.0 {
+                                let excess = (back - cap_b) / f2;
+                                raw_vel = Vec3::new(
+                                    canon_zero_f32(
+                                        (f64::from(raw_vel.x) + f64::from(fwd.x) * excess) as f32,
+                                    ),
+                                    0.0,
+                                    canon_zero_f32(
+                                        (f64::from(raw_vel.z) + f64::from(fwd.z) * excess) as f32,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    next_vel[i] = clamp_xz_length(raw_vel, speed_cap);
                 }
             }
             vel_work.copy_from_slice(&next_vel);
@@ -11768,6 +12479,1535 @@ mod tests {
                 .unwrap(),
                 super::BarrierLegProbe::WallHit(_)
             ));
+        }
+    }
+
+    #[test]
+    fn issue_360_stationary_barrier_retreat_unit_invariants() {
+        use crate::{NavConfig, NavMesh, PolyInput};
+
+        let dt = 1.0_f32 / 30.0;
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let open_quad = NavMesh::from_polys(
+            vec![
+                p(-10.0, -10.0),
+                p(-10.0, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let cfg = NavConfig::default();
+
+        let make_work = |id: u32, pos: Vec3, radius: f32, pref_vel: Vec3, target: Option<Vec3>| {
+            let mut ag = NavAgent::new(radius, 2.0);
+            if let Some(t) = target {
+                ag = ag.with_target(t);
+                ag.status = NavAgentStatus::Moving;
+                ag.path = vec![t];
+                ag.waypoint_index = 0;
+            }
+            let old_agent = ag.clone();
+            super::AgentWork {
+                entity: Entity::new(id, 0),
+                pos,
+                old_pos: pos,
+                nav_point: None,
+                agent: ag,
+                old_agent,
+                steered_vel: pref_vel,
+                pref_vel,
+                unperturbed_vel: false,
+            }
+        };
+
+        let four_row = [p(0.0, -1.8), p(0.0, -0.6), p(0.0, 0.6), p(0.0, 1.8)];
+
+        // 1. Close start `x = -0.5` behind 4-peer row takes 3-leg perpendicular retreat (`-X`).
+        {
+            let mut agents = vec![make_work(
+                1,
+                p(-0.5, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("close 4-peer start must emit perpendicular retreat bypass");
+            assert!(
+                b.vel.x < -1.9 && b.vel.z.abs() < 1e-4,
+                "expected pure -X retreat from (-0.5, 0), got {:?}",
+                b.vel
+            );
+        }
+
+        // 2. Curved position `(-0.744, +0.461)` (the exact #360 -0.6 limit-cycle corner) retains
+        //    `+right` (`vel.z > 0.0`) instead of flipping 180 degrees to `-right`.
+        {
+            let start = p(-0.744, 0.461);
+            let to_goal = p(4.0, 0.0) - start;
+            let pref = to_goal.normalize() * 2.0;
+            let mut agents = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("curved position must keep bypassing");
+            let fwd_dir = to_goal.normalize();
+            let vel_fwd = b.vel.x * fwd_dir.x + b.vel.z * fwd_dir.z;
+            assert!(
+                b.chosen_side > 0.0 && vel_fwd < -0.05 && b.vel.z > 1.9,
+                "curved (-0.744, +0.461) must stay on +right via tangent diagonal instead of flipping to -right, got chosen_side={} vel_fwd={} vel={:?}",
+                b.chosen_side,
+                vel_fwd,
+                b.vel
+            );
+
+            // On a 6-peer row from `(-0.85, +0.46)`, primary `side_long = 0` grazes the outer
+            // peer `(0, 3.0)` (`long_u = 0.606 < 0.68`) while `lat_abs / lat_target = 0.75`, so
+            // the 2-leg tangent diagonal (`diag_cost ≈ 3.624`) beats 3-leg perpendicular retreat
+            // (`perp_cost ≈ 3.696`) on geometric detour length and emits strong `+Z` motion.
+            let six_row = [
+                p(0.0, -3.0),
+                p(0.0, -1.8),
+                p(0.0, -0.6),
+                p(0.0, 0.6),
+                p(0.0, 1.8),
+                p(0.0, 3.0),
+            ];
+            let diag_start = p(-0.85, 0.46);
+            let diag_pref = (p(4.0, 0.0) - diag_start).normalize() * 2.0;
+            let mut diag_agents =
+                vec![make_work(1, diag_start, 0.34, diag_pref, Some(p(4.0, 0.0)))];
+            for (k, &pos) in six_row.iter().enumerate() {
+                diag_agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let diag_flags: Vec<bool> = diag_agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_diag = super::compute_stationary_barrier_bypass(
+                0,
+                &diag_agents,
+                &diag_flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("2-leg tangent diagonal must win on 6-peer row at (-0.85, +0.46)");
+            assert!(
+                b_diag.vel.z > 1.5,
+                "expected smooth +Z 2-leg tangent diagonal on 6-peer row, got {:?}",
+                b_diag.vel
+            );
+        }
+
+        // 3. Against tight back wall `x = -0.70`, `(-0.70, +0.46)` uses the exact 2-leg tangent
+        //    diagonal (moving along `+Z` parallel to the wall without stepping outside `x = -0.70`).
+        {
+            let tight_quad = NavMesh::from_polys(
+                vec![
+                    p(-0.70, -10.0),
+                    p(-0.70, 10.0),
+                    p(10.0, 10.0),
+                    p(10.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start = p(-0.70, 0.46);
+            let pref = (p(4.0, 0.0) - start).normalize() * 2.0;
+            let mut agents = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &tight_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("tight back wall (-0.70, +0.46) must find 2-leg tangent diagonal");
+            assert!(
+                b.vel.z > 1.5 && b.vel.x >= -0.2,
+                "expected smooth wall-parallel +Z tangent diagonal, got {:?}",
+                b.vel
+            );
+        }
+
+        // 4. Distant trailing member at `(-5.0, +1.0)` chained into `members` around the `-Z` side
+        //    (with `-Z` wall-sealed at `z = -2.2` so only `+right` can pass) must NOT poison
+        //    `+right`'s `diag_l` fixed-point (must still pick the 2-leg tangent diagonal `vel.z > 1.5`).
+        {
+            let south_sealed = NavMesh::from_polys(
+                vec![p(-10.0, -2.2), p(-10.0, 10.0), p(10.0, 10.0), p(10.0, -2.2)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start = p(-0.85, 0.46);
+            let pref = (p(4.0, 0.0) - start).normalize() * 2.0;
+            let mut agents = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+            let tail_peers = [
+                p(0.0, -1.8),
+                p(0.0, -0.6),
+                p(0.0, 0.6),
+                p(0.0, 1.8),
+                p(0.0, 3.0),
+                p(-1.1, -1.8),
+                p(-2.2, -1.8),
+                p(-3.3, -1.8),
+                p(-4.4, -1.8),
+                p(-5.0, -1.0),
+                p(-5.0, 0.0),
+                p(-5.0, 1.0),
+            ];
+            for (k, &pos) in tail_peers.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let tail_tip_idx = agents.len() - 1;
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &south_sealed,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("trailing barrier tail must still produce +right 2-leg tangent diagonal");
+            assert!(
+                b.members.contains(&tail_tip_idx),
+                "trailing tip (-5.0, +1.0) must be a connected BFS barrier member"
+            );
+            assert!(
+                b.chosen_side > 0.0 && b.vel.z > 1.5,
+                "trailing tip (-5.0, +1.0) must not poison +right diag_l, got side={} vel={:?}",
+                b.chosen_side,
+                b.vel
+            );
+        }
+
+        // 5. Zero-radius walker (`r = 0.0`) close behind 4 stationary peers (`r = 0.34`) retreats
+        //    cleanly along `-X`.
+        {
+            let mut agents = vec![make_work(
+                1,
+                p(-0.20, 0.0),
+                0.0,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            for (k, &pos) in [p(0.0, -0.9), p(0.0, -0.3), p(0.0, 0.3), p(0.0, 0.9)]
+                .iter()
+                .enumerate()
+            {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("zero-radius close start must retreat");
+            let speed_r0 = -b.vel.x;
+            let a_r0 = agents[0].agent.max_accel;
+            assert!(
+                speed_r0 > 1.5 && speed_r0 < 2.0 && b.vel.z.abs() < 1e-4,
+                "expected brake-capped -X retreat for r=0.0 walker (leg_len=0.141 m), got {:?}",
+                b.vel
+            );
+            assert!(
+                speed_r0 * speed_r0 / (2.0 * a_r0) + speed_r0 * dt <= 0.141 + 1e-5,
+                "r=0.0 retreat must stay within discrete-Euler stopping envelope for 0.141 m leg, speed={speed_r0}"
+            );
+        }
+
+        // 6. Trapped back wall (`x = -0.60`, < 0.68 m clearance) and boxed-in behind peer walls
+        //    emit exact `+0.0` standoff, while a single behind peer at `(-1.25, 0.0)` still allows
+        //    an oblique 2-leg diagonal escape around it.
+        {
+            let trapped = NavMesh::from_polys(
+                vec![
+                    p(-0.60, -10.0),
+                    p(-0.60, 10.0),
+                    p(10.0, 10.0),
+                    p(10.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mut agents = vec![make_work(
+                1,
+                p(-0.5, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &trapped,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("trapped back wall must emit safe standoff");
+            assert_eq!(b.vel.to_array().map(f32::to_bits), [0u32, 0u32, 0u32]);
+
+            // Single behind non-member peer at `(-1.25, 0.0)` blocks straight `-X` retreat, so
+            // the 2-leg tangent diagonal escapes obliquely around it rather than colliding.
+            agents.push(make_work(6, p(-1.25, 0.0), 0.34, Vec3::ZERO, None));
+            let flags_b: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_peer = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags_b,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("single behind peer still allows oblique 2-leg diagonal escape");
+            assert!(
+                b_peer.vel.x < -0.3 && b_peer.vel.z > 1.0,
+                "expected oblique diagonal escape around single behind peer, got {:?}",
+                b_peer.vel
+            );
+
+            // Adding flanking behind peers seals both diagonal and perpendicular retreat -> exact
+            // `+0.0` standoff halt.
+            for (k, &pos) in [p(-1.25, -0.8), p(-1.25, 0.8), p(-1.25, -1.6), p(-1.25, 1.6)]
+                .iter()
+                .enumerate()
+            {
+                agents.push(make_work(7 + k as u32, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags_box: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_box = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags_box,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("boxed-in peer walls must emit safe zero standoff");
+            assert_eq!(b_box.vel.to_array().map(f32::to_bits), [0u32, 0u32, 0u32]);
+        }
+
+        // 7. Steering-only mode (`snap_to_surface = false` / empty mesh) exercises both 3-leg
+        //    retreat (`x = -0.5`) and 2-leg tangent diagonal (`(-0.85, +0.46)` on 6-peer row).
+        let six_row = [
+            p(0.0, -3.0),
+            p(0.0, -1.8),
+            p(0.0, -0.6),
+            p(0.0, 0.6),
+            p(0.0, 1.8),
+            p(0.0, 3.0),
+        ];
+        {
+            let empty_mesh = NavMesh::empty();
+            let mut no_surf_cfg = cfg.clone();
+            no_surf_cfg.snap_to_surface = false;
+            let mut agents_back = vec![make_work(
+                1,
+                p(-0.5, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents_back.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents_back
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_back = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_back,
+                &flags,
+                &empty_mesh,
+                &[],
+                &no_surf_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("steering-only close start must retreat");
+            assert!(b_back.vel.x < -1.9 && b_back.vel.z.abs() < 1e-4);
+
+            let start = p(-0.85, 0.46);
+            let pref = (p(4.0, 0.0) - start).normalize() * 2.0;
+            let mut agents_diag = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+            for (k, &pos) in six_row.iter().enumerate() {
+                agents_diag.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags_diag: Vec<bool> = agents_diag
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_diag = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_diag,
+                &flags_diag,
+                &empty_mesh,
+                &[],
+                &no_surf_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("steering-only curved start must take 2-leg tangent diagonal");
+            assert!(b_diag.vel.z > 1.5, "got {:?}", b_diag.vel);
+        }
+
+        // 8. Spawn-order permutation invariance across all `4! = 24` permutations of the peers
+        //    on all three branches (`retreat`, `curved-retreat`, and 6-peer `diag`), asserting
+        //    both bit-exact velocity parity and non-vacuous branch direction.
+        {
+            let mut perm = [0usize, 1, 2, 3];
+            let mut all_perms = Vec::with_capacity(24);
+            fn gen_perms(k: usize, arr: &mut [usize; 4], out: &mut Vec<[usize; 4]>) {
+                if k == 4 {
+                    out.push(*arr);
+                    return;
+                }
+                for i in k..4 {
+                    arr.swap(k, i);
+                    gen_perms(k + 1, arr, out);
+                    arr.swap(k, i);
+                }
+            }
+            gen_perms(0, &mut perm, &mut all_perms);
+            assert_eq!(all_perms.len(), 24);
+
+            for (start, label) in [
+                (p(-0.5, 0.0), "retreat"),
+                (p(-0.744, 0.461), "curved-retreat"),
+            ] {
+                let pref = (p(4.0, 0.0) - start).normalize() * 2.0;
+                let mut ref_bits: Option<[u32; 3]> = None;
+                for prm in &all_perms {
+                    let mut agents = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+                    for (slot, &idx_p) in prm.iter().enumerate() {
+                        agents.push(make_work(
+                            slot as u32 + 2,
+                            four_row[idx_p],
+                            0.34,
+                            Vec3::ZERO,
+                            None,
+                        ));
+                    }
+                    let flags: Vec<bool> = agents
+                        .iter()
+                        .map(super::is_stationary_barrier_peer)
+                        .collect();
+                    let b = super::compute_stationary_barrier_bypass(
+                        0,
+                        &agents,
+                        &flags,
+                        &open_quad,
+                        &[],
+                        &cfg,
+                        dt,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    if label == "retreat" {
+                        assert!(b.vel.x < -1.9 && b.vel.z.abs() < 1e-4, "got {:?}", b.vel);
+                    } else {
+                        let fwd_dir = pref.normalize();
+                        let vel_fwd = b.vel.x * fwd_dir.x + b.vel.z * fwd_dir.z;
+                        assert!(
+                            b.chosen_side > 0.0 && vel_fwd < -0.05 && b.vel.z > 1.9,
+                            "got chosen_side={} vel_fwd={} vel={:?}",
+                            b.chosen_side,
+                            vel_fwd,
+                            b.vel
+                        );
+                    }
+                    let bits = b.vel.to_array().map(f32::to_bits);
+                    match ref_bits {
+                        None => ref_bits = Some(bits),
+                        Some(expected) => assert_eq!(
+                            bits, expected,
+                            "permutation {prm:?} diverged on {label} case"
+                        ),
+                    }
+                }
+            }
+
+            // 24 permutations of the 4 inner peers in the 6-peer row at `(-0.85, +0.46)` (`diag`).
+            let diag_start = p(-0.85, 0.46);
+            let diag_pref = (p(4.0, 0.0) - diag_start).normalize() * 2.0;
+            let mut diag_ref_bits: Option<[u32; 3]> = None;
+            for prm in &all_perms {
+                let mut agents = vec![make_work(1, diag_start, 0.34, diag_pref, Some(p(4.0, 0.0)))];
+                agents.push(make_work(2, six_row[0], 0.34, Vec3::ZERO, None));
+                for (slot, &idx_p) in prm.iter().enumerate() {
+                    agents.push(make_work(
+                        slot as u32 + 3,
+                        six_row[idx_p + 1],
+                        0.34,
+                        Vec3::ZERO,
+                        None,
+                    ));
+                }
+                agents.push(make_work(7, six_row[5], 0.34, Vec3::ZERO, None));
+                let flags: Vec<bool> = agents
+                    .iter()
+                    .map(super::is_stationary_barrier_peer)
+                    .collect();
+                let b = super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents,
+                    &flags,
+                    &open_quad,
+                    &[],
+                    &cfg,
+                    dt,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(b.vel.z > 1.5, "6-peer diag must emit +Z, got {:?}", b.vel);
+                let bits = b.vel.to_array().map(f32::to_bits);
+                match diag_ref_bits {
+                    None => diag_ref_bits = Some(bits),
+                    Some(expected) => assert_eq!(
+                        bits, expected,
+                        "permutation {prm:?} diverged on 6-peer diag case"
+                    ),
+                }
+            }
+        }
+
+        // 9. Short-retreat discrete-Euler braking cap: with only `0.02 m` validated behind `ai`
+        //    at `(-0.67, 0.0)` before a non-member peer at `(-1.38, 0.0)` and non-overlapping
+        //    `blocks_path=false` flanking cylinders at `(-1.38, ±0.70)`, speed is capped to
+        //    `v^2/(2a) + v*dt <= 0.02` even when `max_speed = 10.0`.
+        {
+            use crate::query::ObstacleFootprint;
+            use crate::types::ObstacleShape;
+            use scrim_core::glam::Quat;
+
+            let obs = [
+                ObstacleFootprint::from_pose(
+                    p(-1.38, 0.70),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.34, 1.0, 0.34),
+                    false,
+                ),
+                ObstacleFootprint::from_pose(
+                    p(-1.38, -0.70),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.34, 1.0, 0.34),
+                    false,
+                ),
+            ];
+            let mut fast = make_work(
+                1,
+                p(-0.67, 0.0),
+                0.34,
+                Vec3::new(10.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            );
+            fast.agent.max_speed = 10.0;
+            let mut agents = vec![fast];
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            agents.push(make_work(6, p(-1.38, 0.0), 0.34, Vec3::ZERO, None));
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0, &agents, &flags, &open_quad, &obs, &cfg, dt,
+            )
+            .unwrap()
+            .expect("0.02 m retreat via pad=0.01 must succeed");
+            assert!(
+                b.vel.x < 0.0 && b.vel.z.abs() < 1e-4,
+                "expected pure -X capped retreat, got {:?}",
+                b.vel
+            );
+            let speed = -b.vel.x;
+            let a = agents[0].agent.max_accel;
+            assert!(
+                speed * dt <= 0.02 + 1e-6 && speed * speed / (2.0 * a) + speed * dt <= 0.02 + 1e-5,
+                "short retreat must satisfy discrete-Euler stopping envelope <= 0.02 m, speed={speed}"
+            );
+        }
+
+        // 10. Consistent negative-`side_long` detour cost across primary (`nose_to_nose = true`)
+        //     and fallback (`nose_to_nose = false`): asymmetric 6-peer barrier stays on shorter
+        //     `+right` on BOTH sides of `min_front_edge == r_i + 0.04` with zero 180-degree flip.
+        {
+            let asym_peers = [
+                p(0.71, 0.0),
+                p(0.71, 1.0),
+                p(0.05, 1.5),
+                p(0.67, -1.0),
+                p(0.67, -2.0),
+                p(0.67, -2.9),
+            ];
+            for (start, label) in [
+                (p(0.0, 0.0), "nose_to_nose_true"),
+                (p(-0.015, -0.065), "nose_to_nose_false"),
+            ] {
+                let pref = (p(4.0, 0.0) - start).normalize() * 2.0;
+                let mut agents = vec![make_work(1, start, 0.34, pref, Some(p(4.0, 0.0)))];
+                for (k, &pos) in asym_peers.iter().enumerate() {
+                    agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+                }
+                let flags: Vec<bool> = agents
+                    .iter()
+                    .map(super::is_stationary_barrier_peer)
+                    .collect();
+                let b = super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents,
+                    &flags,
+                    &open_quad,
+                    &[],
+                    &cfg,
+                    dt,
+                )
+                .unwrap()
+                .expect("asymmetric barrier must find shorter +right retreat");
+                assert!(
+                    b.chosen_side > 0.0 && b.vel.x < -1.5 && b.vel.z >= -0.1,
+                    "{label} must pick +right retreat instead of flipping to -right, got side={} vel={:?}",
+                    b.chosen_side,
+                    b.vel
+                );
+            }
+        }
+
+        // 11. Sloped ramp retreat & multi-deck overpass isolation (a hovering upper-deck peer
+        //     directly behind at `y = +4.0` must NOT block lower-deck retreat at `y = 0.0`).
+        {
+            let slope_y = |x: f32| 0.25 * x;
+            let ramp = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-10.0, slope_y(-10.0), -10.0),
+                    Vec3::new(-10.0, slope_y(-10.0), 10.0),
+                    Vec3::new(10.0, slope_y(10.0), 10.0),
+                    Vec3::new(10.0, slope_y(10.0), -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mut agents = vec![make_work(
+                1,
+                Vec3::new(-0.5, slope_y(-0.5), 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(Vec3::new(4.0, slope_y(4.0), 0.0)),
+            )];
+            for (k, &z) in [-1.8_f32, -0.6, 0.6, 1.8].iter().enumerate() {
+                agents.push(make_work(
+                    k as u32 + 2,
+                    Vec3::new(0.0, 0.0, z),
+                    0.34,
+                    Vec3::ZERO,
+                    None,
+                ));
+            }
+            // Hovering upper-deck peer directly behind at `(-0.85, 4.0, 0.0)`: outside `|dy| <= 1.5`.
+            agents.push(make_work(
+                6,
+                Vec3::new(-0.85, 4.0, 0.0),
+                0.34,
+                Vec3::ZERO,
+                None,
+            ));
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b =
+                super::compute_stationary_barrier_bypass(0, &agents, &flags, &ramp, &[], &cfg, dt)
+                    .unwrap()
+                    .expect("sloped ramp retreat with hovering upper-deck peer must succeed");
+            assert!(
+                b.vel.x < -1.9 && b.vel.z.abs() < 1e-4,
+                "expected pure -X retreat on sloped ramp, got {:?}",
+                b.vel
+            );
+        }
+
+        // 12. Extreme coordinates near `±MAX_NAV_COORD`: valid retreat inside bounds succeeds
+        //     without NaN/Inf, while a retreat pushing `p_back` past `-MAX_NAV_COORD` is rejected
+        //     safely into zero-velocity standoff.
+        {
+            use crate::MAX_NAV_COORD;
+
+            let base_x = MAX_NAV_COORD - 50.0;
+            let far_quad = NavMesh::from_polys(
+                vec![
+                    p(base_x - 10.0, -10.0),
+                    p(base_x - 10.0, 10.0),
+                    p(base_x + 10.0, 10.0),
+                    p(base_x + 10.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mut far_agents = vec![make_work(
+                1,
+                p(base_x - 0.5, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(base_x + 4.0, 0.0)),
+            )];
+            for (k, &z) in [-1.8_f32, -0.6, 0.6, 1.8].iter().enumerate() {
+                far_agents.push(make_work(
+                    k as u32 + 2,
+                    p(base_x, z),
+                    0.34,
+                    Vec3::ZERO,
+                    None,
+                ));
+            }
+            let far_flags: Vec<bool> = far_agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_far = super::compute_stationary_barrier_bypass(
+                0,
+                &far_agents,
+                &far_flags,
+                &far_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("far-coordinate close retreat must succeed");
+            assert!(
+                b_far.vel.x < -1.9 && b_far.vel.z.abs() < 1e-4,
+                "far-coordinate retreat got {:?}",
+                b_far.vel
+            );
+
+            // At `-MAX_NAV_COORD + 0.05`, `p_back` falls below `-MAX_NAV_COORD` -> safe halt.
+            let edge_x = -MAX_NAV_COORD;
+            let edge_quad = NavMesh::from_polys(
+                vec![
+                    p(edge_x, -10.0),
+                    p(edge_x, 10.0),
+                    p(edge_x + 10.0, 10.0),
+                    p(edge_x + 10.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mut edge_agents = vec![make_work(
+                1,
+                p(edge_x + 0.05, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(edge_x + 4.5, 0.0)),
+            )];
+            for (k, &z) in [-1.8_f32, -0.6, 0.6, 1.8].iter().enumerate() {
+                edge_agents.push(make_work(
+                    k as u32 + 2,
+                    p(edge_x + 0.55, z),
+                    0.34,
+                    Vec3::ZERO,
+                    None,
+                ));
+            }
+            let edge_flags: Vec<bool> = edge_agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_edge = super::compute_stationary_barrier_bypass(
+                0,
+                &edge_agents,
+                &edge_flags,
+                &edge_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("boundary-clamped retreat must halt cleanly");
+            assert_eq!(b_edge.vel.to_array().map(f32::to_bits), [0u32, 0u32, 0u32]);
+        }
+
+        // 13. `probe_diag` `WallHit` with `move_along_surface`'s `1e-4 m` wall pullback
+        //     (`x = -0.6999` next to `x = -0.70` wall, `r = 0.80` peers at `(0.445, ±2.0), (0.445, 0)`):
+        //     validates direct `snp -> clamped_np` so wall-parallel speed stays at `max_speed`
+        //     (avoiding millimeter-leg crawl) across both `leg_s_long < 0.0` (`(-0.6999, 0.20)` ->
+        //     `(4, 0)`) and `leg_s_long >= 0.0` (`use_diag: true`, `(-0.6999, 0.5)` -> `(4.0, 0.9)`).
+        {
+            let tight_quad = NavMesh::from_polys(
+                vec![
+                    p(-0.70, -10.0),
+                    p(-0.70, 10.0),
+                    p(10.0, 10.0),
+                    p(10.0, -10.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let big_peers = [p(0.445, -2.0), p(0.445, 0.0), p(0.445, 2.0)];
+
+            // 13a. Curved `(-0.6999, 0.20)` -> `(4, 0)`: primary tilts `+X` into `(0.445, 2.0)`,
+            //      `probe_diag` hits `x = -0.70` (`wall_lat_prog > 1e-3`, `leg_s_long < 0.0`), and
+            //      direct `snp -> clamped_np` glides at full speed instead of crawling.
+            let start_a = p(-0.6999, 0.20);
+            let pref_a = (p(4.0, 0.0) - start_a).normalize() * 2.0;
+            let mut agents_a = vec![make_work(1, start_a, 0.34, pref_a, Some(p(4.0, 0.0)))];
+            agents_a[0].agent.max_accel = 25.0;
+            for (k, &pos) in big_peers.iter().enumerate() {
+                agents_a.push(make_work(k as u32 + 2, pos, 0.80, Vec3::ZERO, None));
+            }
+            let flags_a: Vec<bool> = agents_a
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_a = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_a,
+                &flags_a,
+                &tight_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("x=-0.6999 pullback wall glide must succeed");
+            assert!(
+                b_a.vel.z > 1.9 && b_a.vel.x.abs() < 0.05,
+                "x=-0.6999 wall pullback must glide at full speed instead of crawling, got {:?}",
+                b_a.vel
+            );
+
+            // 13b. Gentle tilted goal `(4, 0.9)` from `(-0.6999, +0.5)` with south wall `z = -0.5`:
+            //      `fwd.z > 0` makes `WallHit`'s direct `snp -> clamped_np` chord have
+            //      `leg_s_long > 0` (`use_diag: true`), emitting full-speed `+Z` with
+            //      `suppress_retreat_halos == false`.
+            let south_wall_quad = NavMesh::from_polys(
+                vec![p(-0.70, -0.5), p(-0.70, 10.0), p(10.0, 10.0), p(10.0, -0.5)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start_b = p(-0.6999, 0.5);
+            let pref_b = (p(4.0, 0.9) - start_b).normalize() * 2.0;
+            let mut agents_b = vec![make_work(1, start_b, 0.34, pref_b, Some(p(4.0, 0.9)))];
+            agents_b[0].agent.max_accel = 25.0;
+            for (k, &pos) in [p(0.445, 0.0), p(0.445, 1.8)].iter().enumerate() {
+                agents_b.push(make_work(k as u32 + 2, pos, 0.80, Vec3::ZERO, None));
+            }
+            let flags_b: Vec<bool> = agents_b
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_b,
+                &flags_b,
+                &south_wall_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("tilted x=-0.6999 wall glide must succeed");
+            assert!(
+                b_b.vel.z > 1.9 && b_b.vel.x.abs() < 0.05 && !b_b.suppress_retreat_halos,
+                "tilted wall glide must emit full-speed use_diag without suppressing halos, got vel={:?} suppress={}",
+                b_b.vel,
+                b_b.suppress_retreat_halos
+            );
+        }
+
+        // 14. Generalized retreat-to-lateral / retreat-to-diagonal turn braking guard: verifies
+        //     `step_velocity` cancels excess backward speed within `max_accel * dt` across:
+        //     (a) `retreat_perp` residual -> shallow `side_long < 0.0` diagonal (`(-0.744, +0.461)`),
+        //     (b) diagonal retreat `(-1.0, +1.01)` (`v_back <= |v_lat|`, `v_back >= safe_dv`) -> `side_long = 0`,
+        //     (c) `v_back = 1.2 >= safe_dv` pure `+fwd` brake -> `side_long = 0`,
+        //     (d) side-flip `(-0.30, -0.49)` (`v_back < safe_dv`) -> `side_long = 0`.
+        {
+            // 14a. Residual `-fwd` velocity transitioning onto shallow `side_long < 0.0` diagonal.
+            let start_a = p(-0.744, 0.461);
+            let fwd_a = (p(4.0, 0.0) - start_a).normalize();
+            let pref_a = fwd_a * 2.0;
+            let mut agents_a = vec![make_work(1, start_a, 0.34, pref_a, Some(p(4.0, 0.0)))];
+            agents_a[0].agent.max_accel = 25.0;
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents_a.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags_a: Vec<bool> = agents_a
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let baseline_a = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_a,
+                &flags_a,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            let want_back_a = dmath::max(
+                0.0,
+                -(baseline_a.vel.x * fwd_a.x + baseline_a.vel.z * fwd_a.z),
+            );
+            agents_a[0].steered_vel = -fwd_a * 0.60;
+            let b_a = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_a,
+                &flags_a,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            let stepped_a = super::step_velocity(&agents_a[0], b_a.vel, dt).0;
+            let stepped_back_a = -(stepped_a.x * fwd_a.x + stepped_a.z * fwd_a.z);
+            assert!(
+                stepped_back_a <= want_back_a + 1e-4 && stepped_a.z > 0.3,
+                "14a shallow diagonal turn brake leaked backward velocity: stepped={stepped_a:?} back={stepped_back_a} want={want_back_a}"
+            );
+
+            // 14b/14c/14d. Transition onto `side_long == 0.0` at `(-0.72, 0.0)` (`fwd = +X`, `max_dv = 25/30 = 0.8333`).
+            let make_lat_agents = |steered: Vec3| {
+                let mut a = vec![make_work(
+                    1,
+                    p(-0.72, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, 0.0)),
+                )];
+                a[0].agent.max_accel = 25.0;
+                a[0].steered_vel = steered;
+                for (k, &pos) in four_row.iter().enumerate() {
+                    a.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+                }
+                a
+            };
+
+            // 14b. `v = (-1.0, +1.01)` (`v_back <= |v_lat|`, `v_back >= safe_dv`): full `max_dv` along `+X`.
+            let agents_b = make_lat_agents(Vec3::new(-1.0, 0.0, 1.01));
+            let flags_b: Vec<bool> = agents_b
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_b,
+                &flags_b,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!b_b.suppress_retreat_halos);
+            let stepped_b = super::step_velocity(&agents_b[0], b_b.vel, dt).0;
+            assert!(
+                stepped_b.x >= -1.0 + 25.0 * dt - 1e-4 && (stepped_b.z - 1.01).abs() < 1e-4,
+                "14b v_back <= |v_lat| must spend full max_dv canceling -X: stepped={stepped_b:?}"
+            );
+
+            // 14c. `v = (-1.2, 0.0)` (`v_back >= safe_dv`): pure `+X` brake toward `Vec3::ZERO`.
+            let agents_c = make_lat_agents(Vec3::new(-1.2, 0.0, 0.0));
+            let b_c = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_c,
+                &flags_b,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(b_c.vel, Vec3::ZERO);
+            let stepped_c = super::step_velocity(&agents_c[0], b_c.vel, dt).0;
+            assert!(
+                stepped_c.x >= -1.2 + 25.0 * dt - 1e-4 && stepped_c.z.abs() < 1e-5,
+                "14c v_back >= safe_dv must brake purely along +X: stepped={stepped_c:?}"
+            );
+
+            // 14d. Side-flip `v = (-0.30, -0.49)` (`v_back < safe_dv`): cancels `-X` in 1 tick while turning `+Z`.
+            let agents_d = make_lat_agents(Vec3::new(-0.30, 0.0, -0.49));
+            let b_d = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_d,
+                &flags_b,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            let stepped_d = super::step_velocity(&agents_d[0], b_d.vel, dt).0;
+            assert!(
+                stepped_d.x >= -1e-5 && stepped_d.z > 0.25,
+                "14d side-flip turn brake must zero -X in 1 tick while advancing +Z: stepped={stepped_d:?}"
+            );
+
+            // 14e. High-speed, low-accel coord-scale rounding (`max_speed = 100.0, max_accel = 0.1,
+            //      dt = 1/60`, `v = (-0.001, 0, 99.99)`): `2 * max_speed * eps` slack prevents `f32`
+            //      rounding of `w(α)` from overshooting `max_dv` and leaking backward velocity.
+            let dt60 = 1.0_f32 / 60.0_f32;
+            let mut agents_e = make_lat_agents(Vec3::new(-0.001, 0.0, 99.99));
+            agents_e[0].agent.max_speed = 100.0;
+            agents_e[0].agent.max_accel = 0.1;
+            agents_e[0].pref_vel = Vec3::new(100.0, 0.0, 0.0);
+            let b_e = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_e,
+                &flags_b,
+                &open_quad,
+                &[],
+                &cfg,
+                dt60,
+            )
+            .unwrap()
+            .unwrap();
+            let stepped_e = super::step_velocity(&agents_e[0], b_e.vel, dt60).0;
+            assert!(
+                stepped_e.x >= 0.0,
+                "14e high-speed/low-accel safe_dv slack must eliminate -X completely in 1 tick: stepped={stepped_e:?}"
+            );
+
+            // 14f. `chosen.side_long < 0.0` with `out_speed < w_spd` (`max_speed = 10.0,
+            //      max_accel = 15.0`, `max_dv = 0.50`, `steered_vel = -0.60 * fwd + 8.5 * right`):
+            //      setting `max_leg_speed = Some(w_spd)` lets `w(α)` pass through Step 4's speed
+            //      cap unclamped so `step_velocity` eliminates backward excess in 1 tick.
+            let right_a = Vec3::new(-fwd_a.z, 0.0, fwd_a.x);
+            let mut agents_f = vec![make_work(1, start_a, 0.34, fwd_a * 10.0, Some(p(4.0, 0.0)))];
+            agents_f[0].agent.max_speed = 10.0;
+            agents_f[0].agent.max_accel = 15.0;
+            for (k, &pos) in four_row.iter().enumerate() {
+                agents_f.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let baseline_f = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_f,
+                &flags_a,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            let out_speed_f = baseline_f
+                .max_leg_speed
+                .expect("diagonal must be speed-capped");
+            let want_back_f = dmath::max(
+                0.0,
+                -(baseline_f.vel.x * fwd_a.x + baseline_f.vel.z * fwd_a.z),
+            );
+            assert!(
+                out_speed_f < 8.0,
+                "14f precondition: baseline out_speed ({out_speed_f}) must lie below lateral speed 8.5"
+            );
+            agents_f[0].steered_vel = -fwd_a * (want_back_f + 0.25) + right_a * 8.5;
+            let b_f = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_f,
+                &flags_a,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .unwrap();
+            let w_spd_f = super::dmath::hypot(b_f.vel.x, b_f.vel.z);
+            assert!(
+                w_spd_f > out_speed_f + 0.1,
+                "14f precondition: w_spd ({w_spd_f}) must exceed out_speed ({out_speed_f})"
+            );
+            let step4_capped =
+                super::clamp_xz_length(b_f.vel, b_f.max_leg_speed.expect("w_spd cap"));
+            let stepped_f = super::step_velocity(&agents_f[0], step4_capped, dt).0;
+            let stepped_back_f = -(stepped_f.x * fwd_a.x + stepped_f.z * fwd_a.z);
+            assert!(
+                stepped_back_f <= want_back_f + 1e-4,
+                "14f out_speed < w_spd must not clobber w(α) turn brake: stepped_back={stepped_back_f} want={want_back_f} cap={:?} w_spd={w_spd_f} out_speed={out_speed_f}",
+                b_f.max_leg_speed
+            );
+        }
+
+        // 15. Non-overlapping `diag_cand == None` (`diag_l == 0.0`, `overlapping_exit_peer == false`)
+        //     must probe cheaper `perp_cand` BEFORE `deep_s = -(r_i + 0.55)`: peers at `(0.70, 0.0)`
+        //     and `(0.70, -0.68)` (none with `lat_abs > 0` on `+right`, so `diag_l == 0.0`), while
+        //     a non-member cylinder at `(0.53, 0.30)` (`r = 0.20`, `r_sum = 0.54`) blocks primary
+        //     `side_long == 0.0` (`0.53 < 0.54`) and `p_shoulder` on `+right` while clearing both
+        //     `perp_cand` (`x = -0.02 -> 0.55 > 0.54`, `z = 0.86 -> 0.56 > 0.54`) and `deep_s`,
+        //     and a south wall at `z = -0.35` seals `-right`. Short `perp_cand` (`back_l = -0.02`)
+        //     must win with pure `-X` retreat instead of backing diagonally by `-0.89`.
+        {
+            let south_sealed = NavMesh::from_polys(
+                vec![
+                    p(-10.0, -0.35),
+                    p(-10.0, 10.0),
+                    p(10.0, 10.0),
+                    p(10.0, -0.35),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let agents = vec![
+                make_work(
+                    1,
+                    p(0.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, 0.0)),
+                ),
+                make_work(2, p(0.70, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.70, -0.68), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let obs = vec![crate::query::ObstacleFootprint::from_pose(
+                p(0.53, 0.30),
+                scrim_core::glam::Quat::IDENTITY,
+                crate::types::ObstacleShape::Cylinder,
+                Vec3::new(0.20, 1.0, 0.20),
+                false,
+            )];
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &south_sealed,
+                &obs,
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("non-overlapping diag_l==0 fallback must pick short perp_cand");
+            assert!(
+                b.vel.x < -0.3 && b.vel.z.abs() < 1e-4,
+                "non-overlapping diag_l==0 must prefer short perp_cand (-X) over deep_s diagonal, got {:?}",
+                b.vel
+            );
+        }
+
+        // 16. `probe_diag` `WallHit` must ALWAYS probe `snp -> clamped_np` (even when a steep
+        //     back-wall ray hits far behind `snp` with `wall_lat_prog <= 1e-3`): verifies
+        //     (16a) an obstacle `O_perp` blocking `snp -> clamped_np` and `perp_cand`,
+        //     (16b) a concave chasm hole blocking `snp -> clamped_np`, and
+        //     (16c) a multi-deck split-portal `(poly, y)` mismatch on `direct_np` all fall back
+        //     to the validated `snp -> wall_np` leg rather than emitting an unvalidated direct chord.
+        {
+            let steep_peers = [p(0.0, -0.6), p(0.0, 0.6), p(-1.20, 0.7202)];
+            let make_steep_agents = || {
+                let mut a = vec![make_work(
+                    1,
+                    p(-0.5, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, 0.0)),
+                )];
+                for (k, &pos) in steep_peers.iter().enumerate() {
+                    a.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+                }
+                a
+            };
+            let agents_16 = make_steep_agents();
+            let flags_16: Vec<bool> = agents_16
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+
+            // 16a. Obstacle `O_perp` at `(-1.92, 0.80)` blocks both `perp_cand` and the direct
+            //      chord `snp (-0.5, 0) -> clamped_np (-3.5, 1.58)` while leaving `snp -> wall_np
+            //      (-3.5, ~0.00086) -> clamped_np -> p_pass` clear.
+            let back_wall_quad = NavMesh::from_polys(
+                vec![p(-3.5, -0.35), p(-3.5, 10.0), p(10.0, 10.0), p(10.0, -0.35)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let obs_16a = vec![crate::query::ObstacleFootprint::from_pose(
+                p(-1.92, 0.80),
+                scrim_core::glam::Quat::IDENTITY,
+                crate::types::ObstacleShape::Cylinder,
+                Vec3::new(0.34, 1.0, 0.34),
+                false,
+            )];
+            let b_16a = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_16,
+                &flags_16,
+                &back_wall_quad,
+                &obs_16a,
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("16a steep WallHit must emit validated snp -> wall_np leg");
+            assert!(
+                b_16a.vel.x < -1.95 && b_16a.vel.z.abs() < 0.05,
+                "16a must follow validated snp -> wall_np (-X), not blocked snp -> clamped_np diagonal, got {:?}",
+                b_16a.vel
+            );
+
+            // 16b. Concave C-shaped navmesh with an unwalkable chasm at `x ∈ (-2.5, -1.3) ×
+            //      z ∈ (0.45, 1.30)`: `snp -> wall_np (-3.5, ~0.00086) -> clamped_np -> p_pass`
+            //      stays on walkable polygons while `snp -> clamped_np` crosses the chasm.
+            let chasm_mesh = NavMesh::from_polys(
+                vec![
+                    // Left vertical bridge `x ∈ [-3.5, -2.5], z ∈ [-0.35, 10.0]`
+                    p(-3.5, -0.35), // 0
+                    p(-3.5, 10.0),  // 1
+                    p(-2.5, 10.0),  // 2
+                    p(-2.5, 1.30),  // 3
+                    p(-2.5, 0.45),  // 4
+                    p(-2.5, -0.35), // 5
+                    // Right upper/lower corridors around chasm `(-2.5, -1.3) × (0.45, 1.30)`
+                    p(-1.3, 1.30),  // 6
+                    p(-1.3, 0.45),  // 7
+                    p(-1.3, -0.35), // 8
+                    p(-1.3, 10.0),  // 9
+                    p(10.0, 10.0),  // 10
+                    p(10.0, -0.35), // 11
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3, 4, 5]),   // left corridor
+                    PolyInput::new(vec![5, 4, 7, 8]),         // bottom corridor below chasm
+                    PolyInput::new(vec![3, 2, 9, 6]),         // top corridor above chasm
+                    PolyInput::new(vec![8, 7, 6, 9, 10, 11]), // right arena
+                ],
+            )
+            .unwrap();
+            let b_16b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_16,
+                &flags_16,
+                &chasm_mesh,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("16b steep WallHit around concave chasm must succeed");
+            assert!(
+                b_16b.vel.x < -1.95 && b_16b.vel.z.abs() < 0.05,
+                "16b must retreat along validated snp -> wall_np (-X) rather than crossing chasm, got {:?}",
+                b_16b.vel
+            );
+
+            // 16c. Multi-deck split-portal mesh where `wall_np (-1.95, 0, 2.037) -> clamped_np
+            //      (-1.945, +0.05, 2.21) -> p_pass` traverses the upper deck (`poly_high` at
+            //      y=+0.05) while direct `snp (-0.5, 0, 0) -> clamped_np` clears all peers and
+            //      obstacles and crosses the `x > -1.90` portal onto the unvalidated lower deck
+            //      (`poly_low` at y=-1.5): `use_direct_clamp` must reject the `(poly, y)` deck
+            //      mismatch and emit `snp -> wall_np` (`vel.x / vel.z ≈ -0.712 < -0.69`, not
+            //      `snp -> clamped_np`'s `-0.654`).
+            let multi_deck_mesh = NavMesh::from_polys(
+                vec![
+                    // poly_0a (x ∈ [-1.95, -1.90], z ∈ [-0.35, 2.05], y = 0.0)
+                    // & poly_0b (x ∈ [-1.90, 10.0], z ∈ [-0.35, 2.05], y = 0.0)
+                    Vec3::new(-1.95, 0.0, -0.35), // 0
+                    Vec3::new(-1.95, 0.0, 2.05),  // 1
+                    Vec3::new(-1.90, 0.0, 2.05),  // 2
+                    Vec3::new(-1.90, 0.0, -0.35), // 3
+                    Vec3::new(10.0, 0.0, 2.05),   // 4
+                    Vec3::new(10.0, 0.0, -0.35),  // 5
+                    // upper ramp & deck (y = +0.05 for z ∈ [2.09, 2.60], west wall tilts +X inward)
+                    Vec3::new(-1.95, 0.05, 2.09), // 6
+                    Vec3::new(-1.90, 0.05, 2.09), // 7
+                    Vec3::new(-1.93, 0.05, 2.60), // 8
+                    Vec3::new(-1.90, 0.05, 2.60), // 9
+                    Vec3::new(10.0, 0.05, 2.60),  // 10
+                    Vec3::new(10.0, 0.05, 2.09),  // 11
+                    // lower ramp & deck (y = -1.5 for z ∈ [2.09, 2.60])
+                    Vec3::new(-1.95, -1.5, 2.09), // 12
+                    Vec3::new(10.0, -1.5, 2.09),  // 13
+                    Vec3::new(-1.95, -1.5, 2.60), // 14
+                    Vec3::new(10.0, -1.5, 2.60),  // 15
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),     // poly_0a
+                    PolyInput::new(vec![3, 2, 4, 5]),     // poly_0b
+                    PolyInput::new(vec![1, 6, 7, 2]),     // poly_high_ramp
+                    PolyInput::new(vec![6, 8, 9, 7]),     // poly_high_a
+                    PolyInput::new(vec![7, 9, 10, 11]),   // poly_high_b
+                    PolyInput::new(vec![2, 12, 13, 4]),   // poly_low_ramp
+                    PolyInput::new(vec![12, 14, 15, 13]), // poly_low
+                ],
+            )
+            .unwrap();
+            let deck_peers = [p(0.0, -0.6), p(0.0, 0.6), p(-0.15, 0.75), p(0.0, 1.35)];
+            let mut agents_16c = vec![make_work(
+                1,
+                p(-0.5, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            for (k, &pos) in deck_peers.iter().enumerate() {
+                agents_16c.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags_16c: Vec<bool> = agents_16c
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            // Low cylinder on `poly_0b` (`y ∈ [0, 0.2]`) blocks `perp_cand` (`x = -0.87`) while
+            // leaving `snp -> wall_np`, `wall_np -> clamped_np -> p_pass`, and `snp -> clamped_np`
+            // strictly clear so ONLY the `(direct_np.poly, direct_np.pos.y)` deck check rejects it.
+            let obs_16c = vec![crate::query::ObstacleFootprint::from_pose(
+                p(-0.87, 1.65),
+                scrim_core::glam::Quat::IDENTITY,
+                crate::types::ObstacleShape::Cylinder,
+                Vec3::new(0.05, 0.20, 0.05),
+                false,
+            )];
+            let snp_16c =
+                crate::nearest_point(&multi_deck_mesh, p(-0.5, 0.0), cfg.max_vertical_snap, 1)
+                    .unwrap()
+                    .unwrap();
+            let clamped_16c =
+                crate::nearest_point(&multi_deck_mesh, p(-2.073, 2.21), cfg.max_vertical_snap, 1)
+                    .unwrap()
+                    .unwrap();
+            assert!((clamped_16c.pos.y - 0.05).abs() < 1e-4);
+            let direct_16c = super::barrier_segment_probe(
+                &multi_deck_mesh,
+                &obs_16c,
+                snp_16c,
+                clamped_16c.pos,
+                0,
+                &agents_16c,
+                &flags_16c,
+                true,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    direct_16c,
+                    super::BarrierLegProbe::Clear(dnp)
+                        if dnp.poly != clamped_16c.poly && (dnp.pos.y - (-1.5)).abs() < 1e-3
+                ),
+                "16c precondition: direct chord snp -> clamped_np must return Clear on poly_low (y=-1.5)"
+            );
+            let b_16c = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_16c,
+                &flags_16c,
+                &multi_deck_mesh,
+                &obs_16c,
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("16c multi-deck WallHit must fall back to snp -> wall_np");
+            assert!(
+                b_16c.vel.z > 1.5 && (b_16c.vel.x / b_16c.vel.z) < -0.69,
+                "16c must reject lower-deck direct chord (-0.654) and emit snp -> wall_np (-0.712), got vel={:?} ratio={}",
+                b_16c.vel,
+                b_16c.vel.x / b_16c.vel.z
+            );
+        }
+
+        // 17. Spawn-order invariance when one barrier member hits `ty_s <= 1e-6` (`u_A = (-0.71, 0.69)`)
+        //     and another overlaps on the exit side (`u_B = (0.49, 0.01)`), connected to a `+Z` wall
+        //     `u_C` at `(0.85, 1.0..=21.0)` so `deep_s` clears `u_A` and emits a `+Z` receding
+        //     diagonal (`vel.z > 1.9`) whereas `perp_cand` would emit pure `-X`: dedicated pre-scan
+        //     for `overlapping_exit_peer` guarantees both `(u_A, u_B)` and `(u_B, u_A)` spawn orders
+        //     pick the exact same `deep_s` receding diagonal bit-for-bit.
+        {
+            let south_sealed = NavMesh::from_polys(
+                vec![
+                    p(-10.0, -0.35),
+                    p(-10.0, 30.0),
+                    p(10.0, 30.0),
+                    p(10.0, -0.35),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let u_a = p(-0.71, 0.69);
+            let u_b = p(0.49, 0.01);
+            let mut ref_bits: Option<[u32; 3]> = None;
+            for order in [[u_a, u_b], [u_b, u_a]] {
+                let mut agents = vec![
+                    make_work(
+                        1,
+                        p(0.0, 0.0),
+                        0.34,
+                        Vec3::new(2.0, 0.0, 0.0),
+                        Some(p(4.0, 0.0)),
+                    ),
+                    make_work(2, order[0], 0.34, Vec3::ZERO, None),
+                    make_work(3, order[1], 0.34, Vec3::ZERO, None),
+                ];
+                for k in 0..=20 {
+                    agents.push(make_work(
+                        k as u32 + 4,
+                        p(0.85, (k + 1) as f32),
+                        0.34,
+                        Vec3::ZERO,
+                        None,
+                    ));
+                }
+                let flags: Vec<bool> = agents
+                    .iter()
+                    .map(super::is_stationary_barrier_peer)
+                    .collect();
+                let b = super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents,
+                    &flags,
+                    &south_sealed,
+                    &[],
+                    &cfg,
+                    dt,
+                )
+                .unwrap()
+                .expect("overlapping_exit_peer + ty_s <= 1e-6 must find receding diagonal");
+                assert!(
+                    b.vel.x < -0.05 && b.vel.z > 1.9,
+                    "expected deep_s receding diagonal regardless of spawn order, got {:?}",
+                    b.vel
+                );
+                let bits = b.vel.to_array().map(f32::to_bits);
+                match ref_bits {
+                    None => ref_bits = Some(bits),
+                    Some(expected) => assert_eq!(
+                        bits, expected,
+                        "overlapping_exit_peer choice depended on member spawn order"
+                    ),
+                }
+            }
+        }
+
+        // 18. Non-vacuousness check for integration test `11c`'s exact hard-overlap soft-halo
+        //     geometry (`ai = (-0.66, 0)`, `steered_vel = ZERO`, front peers `(0.01, 0),
+        //     (0.01, ±0.68)`, behind soft-halo peer `(-1.362, 0)`): confirms
+        //     `compute_stationary_barrier_bypass` emits a validated `diag_cand` retreat with
+        //     `suppress_retreat_halos == true` so Step 4a executes the Group 2/3 hard-overlap path.
+        {
+            let mut agents = vec![make_work(
+                1,
+                p(-0.66, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            )];
+            agents[0].agent.max_accel = 100.0;
+            agents[0].steered_vel = Vec3::ZERO;
+            for (k, &pos) in [p(0.01, 0.0), p(0.01, -0.68), p(0.01, 0.68), p(-1.362, 0.0)]
+                .iter()
+                .enumerate()
+            {
+                agents.push(make_work(k as u32 + 2, pos, 0.34, Vec3::ZERO, None));
+            }
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("11c geometry must return a validated retreat bypass");
+            assert!(
+                b.suppress_retreat_halos && b.vel.x < -0.02 && b.vel.z > 1.0,
+                "11c geometry must enter suppress_retreat_halos=true diag_cand retreat, got suppress={} vel={:?}",
+                b.suppress_retreat_halos,
+                b.vel
+            );
         }
     }
 }

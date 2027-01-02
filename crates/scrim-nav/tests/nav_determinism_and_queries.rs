@@ -18472,3 +18472,1031 @@ fn issue_349_nearest_clear_point_end_to_end() {
     let (mp, mwhy) = find_path_with_diagnostics(&mesh, p(0.0, 4.0), m1.pos, &q_mix1).unwrap();
     assert_eq!(mp.status, PathStatus::Complete, "why={mwhy:?}");
 }
+
+#[test]
+fn issue_360_close_start_four_peer_row_retreat_and_controls() {
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let open_quad = || {
+        NavMesh::from_polys(
+            vec![
+                p(-10.0, -10.0),
+                p(-10.0, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap()
+    };
+    let app = nav_app(30);
+
+    // 1. Exact Issue #360 matrix + close-start sweep (`back` from 0.35 m out to 5.0 m) and
+    //    slightly off-center starts (`z = 0.15, 0.10, -0.15`): every non-overlapping start
+    //    arrives cleanly well before tick 900 with <= 1e-4 peak overlap and zero post-arrival
+    //    cycling.
+    let matrix: &[(usize, f32, f32, f32)] = &[
+        (2, 0.8, 5.0, 0.0),
+        (4, 1.2, 5.0, 0.0),
+        (4, 1.2, 0.5, 0.0),
+        (4, 1.2, 0.6, 0.0),
+        (4, 1.2, 0.35, 0.0),
+        (4, 1.2, 0.65, 0.0),
+        (4, 1.2, 0.69, 0.0),
+        (4, 1.2, 0.70, 0.0),
+        (4, 1.2, 0.75, 0.0),
+        (4, 1.2, 0.85, 0.0),
+        (4, 1.2, 1.0, 0.0),
+        (4, 1.2, 1.5, 0.0),
+        (4, 1.2, 0.69, 0.15),
+        (4, 1.2, 0.60, 0.10),
+        (4, 1.2, 0.60, -0.15),
+        (6, 1.2, 0.5, 0.0),
+        (6, 1.2, 0.6, 0.0),
+    ];
+    for &(peers, spacing, back, start_z) in matrix {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        let mut prev = p(-back, start_z);
+        s.world.insert(e, Transform::from_translation(prev));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::with_capacity(peers);
+        for i in 0..peers {
+            let a = s.world.spawn();
+            let z = spacing * (i as f32 - (peers - 1) as f32 * 0.5);
+            let pos = p(0.0, z);
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+
+        let mut arrival = None;
+        let mut moving_after_900 = 0u32;
+        let mut travel_after_900 = 0.0_f32;
+        for tick in 1..=1200 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            let status = s.world.column::<NavAgent>().get(e).unwrap().status;
+            if status == NavAgentStatus::Arrived {
+                arrival.get_or_insert(tick);
+            }
+            if tick > 900 {
+                moving_after_900 += u32::from(status == NavAgentStatus::Moving);
+                travel_after_900 += pos.distance(prev);
+            }
+            prev = pos;
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            arrival.is_some_and(|t| t <= 450),
+            "case ({peers}, {spacing}, {back}, z={start_z}) failed to arrive promptly: arrival={arrival:?} end={prev:?} moving_after_900={moving_after_900} travel_after_900={travel_after_900:.4} overlap={}",
+            nav.peak_agent_overlap
+        );
+        assert_eq!(moving_after_900, 0);
+        assert!(travel_after_900 <= 1e-4);
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "case ({peers}, {spacing}, {back}, z={start_z}) overlapped peers: peak={}",
+            nav.peak_agent_overlap
+        );
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "case ({peers}, {spacing}, {back}, z={start_z}) displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 2. Diagonal 4-peer row from a close start (`start = (-0.5, 0.0)` facing `(4.0, 0.0)`):
+    //    walker backs out and routes around cleanly without peer overlap or displacement.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for (x, z) in [(0.15, -1.65), (0.05, -0.55), (-0.05, 0.55), (-0.15, 1.65)] {
+            let a = s.world.spawn();
+            let pos = p(x, z);
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        let mut arrived = None;
+        for tick in 1..=500 {
+            s.step().unwrap();
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived.get_or_insert(tick);
+                break;
+            }
+        }
+        assert!(
+            arrived.is_some(),
+            "diagonal 4-peer close start must arrive cleanly"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "diagonal 4-peer row displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 3. Tight back wall at `x = -0.70` (passable only via `pad = 0.01`, `p_back.x = -0.69`):
+    //    walker still retreats and clears the 4-peer row cleanly with zero overlap or displacement.
+    {
+        let tight_quad = NavMesh::from_polys(
+            vec![
+                p(-0.70, -10.0),
+                p(-0.70, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(tight_quad);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for z in [-1.8, -0.6, 0.6, 1.8] {
+            let a = s.world.spawn();
+            let pos = p(0.0, z);
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        let mut arrived = None;
+        for tick in 1..=600 {
+            s.step().unwrap();
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived.get_or_insert(tick);
+                break;
+            }
+        }
+        assert!(
+            arrived.is_some(),
+            "tight passable back wall (x = -0.70) must retreat via pad = 0.01 and arrive"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "tight back wall displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 4. Truly trapped back wall (`x = -0.60`, < 0.68 m clearance to peers at `x = 0`):
+    //    cannot clip peers or walls, holds stationary (`velocity == ZERO`) with zero overlap or
+    //    peer displacement.
+    {
+        let trapped_quad = NavMesh::from_polys(
+            vec![
+                p(-0.60, -10.0),
+                p(-0.60, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(trapped_quad);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for z in [-1.8, -0.6, 0.6, 1.8] {
+            let a = s.world.spawn();
+            let pos = p(0.0, z);
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        for _ in 0..180 {
+            s.step().unwrap();
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "trapped back wall must not push through peers: overlap={}",
+            nav.peak_agent_overlap
+        );
+        let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+        let ag = s.world.column::<NavAgent>().get(e).unwrap().clone();
+        assert!(
+            pos.distance(p(-0.5, 0.0)) <= 1e-4,
+            "trapped walker must remain stationary at (-0.5, 0), got {pos:?}"
+        );
+        assert_eq!(ag.velocity, Vec3::ZERO);
+        assert_eq!(ag.status, NavAgentStatus::Moving);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "trapped back wall displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 5a. Single non-member stationary peer behind at `(-1.25, 0.0)`: walker takes an oblique
+    //     2-leg diagonal escape around it and arrives cleanly with <= 1e-4 overlap and <= 5 mm
+    //     displacement on all 5 stationary peers.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for pos in [
+            p(0.0, -1.8),
+            p(0.0, -0.6),
+            p(0.0, 0.6),
+            p(0.0, 1.8),
+            p(-1.25, 0.0),
+        ] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        let mut arrived = None;
+        for tick in 1..=500 {
+            s.step().unwrap();
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived.get_or_insert(tick);
+                break;
+            }
+        }
+        assert!(
+            arrived.is_some(),
+            "single behind non-member peer must allow oblique diagonal escape to arrival"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "single behind peer case displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 5b. Boxed-in behind peer wall (`x = -1.25, z = -1.6..=1.6`, 0.8 m non-overlapping spacing)
+    //     seals both perpendicular and diagonal retreats: holds stationary (`velocity == ZERO`)
+    //     with <= 1e-4 overlap and zero displacement on all 9 stationary peers.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for pos in [
+            p(0.0, -1.8),
+            p(0.0, -0.6),
+            p(0.0, 0.6),
+            p(0.0, 1.8),
+            p(-1.25, -1.6),
+            p(-1.25, -0.8),
+            p(-1.25, 0.0),
+            p(-1.25, 0.8),
+            p(-1.25, 1.6),
+        ] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        for _ in 0..180 {
+            s.step().unwrap();
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "boxed-in behind peer wall must not collide: overlap={}",
+            nav.peak_agent_overlap
+        );
+        let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+        let ag = s.world.column::<NavAgent>().get(e).unwrap().clone();
+        assert!(
+            pos.distance(p(-0.5, 0.0)) <= 1e-4,
+            "boxed-in walker must hold at (-0.5, 0), got {pos:?}"
+        );
+        assert_eq!(ag.velocity, Vec3::ZERO);
+        assert_eq!(ag.status, NavAgentStatus::Moving);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "boxed-in behind peer wall displaced stationary peer by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 6. Mid-retreat `Sim::snapshot()` / `restore()` bit-exact parity for `back = 0.5`.
+    {
+        let build_close = || {
+            let mut s = default_sim(&app);
+            s.world.opaque_mut::<NavMesh>().replace(open_quad());
+            let e = s.world.spawn();
+            s.world.insert(e, Transform::from_translation(p(-0.5, 0.0)));
+            s.world
+                .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+            for z in [-1.8, -0.6, 0.6, 1.8] {
+                let a = s.world.spawn();
+                s.world.insert(a, Transform::from_translation(p(0.0, z)));
+                s.world.insert(a, NavAgent::new(0.34, 2.0));
+            }
+            (s, e)
+        };
+        let (mut s_cont, e_cont) = build_close();
+        let (mut s_snap, e_snap) = build_close();
+        for _ in 0..8 {
+            s_cont.step().unwrap();
+            s_snap.step().unwrap();
+        }
+        let bytes = s_snap.snapshot();
+        s_snap.restore(&bytes).unwrap();
+        for _ in 8..300 {
+            s_cont.step().unwrap();
+            s_snap.step().unwrap();
+        }
+        assert_eq!(s_cont.state_hash(), s_snap.state_hash());
+        assert_eq!(
+            s_cont
+                .world
+                .column::<NavAgent>()
+                .get(e_cont)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(
+            s_snap
+                .world
+                .column::<NavAgent>()
+                .get(e_snap)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+    }
+
+    // 7a. Short-retreat (`0.02 m` validated leg) braking-envelope safety under both low avoidance
+    //     weight (`max_speed = 2.0, avoidance_weight = 0.2`) and high speed (`max_speed = 10.0,
+    //     avoidance_weight = 1.0`): never overshoots `x = -0.69` into behind peer `(-1.38, 0.0)`.
+    for (max_speed, avoidance_weight) in [(2.0_f32, 0.2_f32), (10.0_f32, 1.0_f32)] {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.67, 0.0)));
+        let mut ag = NavAgent::new(0.34, max_speed).with_target(p(4.0, 0.0));
+        ag.avoidance_weight = avoidance_weight;
+        s.world.insert(e, ag);
+        let mut peer_ids = Vec::new();
+        for pos in [
+            p(0.0, -1.8),
+            p(0.0, -0.6),
+            p(0.0, 0.6),
+            p(0.0, 1.8),
+            p(-1.38, 0.0),
+        ] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        for z in [-0.70_f32, 0.70] {
+            let o = s.world.spawn();
+            s.world.insert(o, Transform::from_translation(p(-1.38, z)));
+            let mut obs = NavObstacle::cylinder(0.34, 1.0);
+            obs.blocks_path = false;
+            s.world.insert(o, obs);
+        }
+        for tick in 1..=60 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            if tick == 1 {
+                assert!(
+                    pos.x >= -0.6901,
+                    "short-retreat (v={max_speed}, w={avoidance_weight}) overshot p_back (-0.69): pos={pos:?}"
+                );
+            }
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "short-retreat (v={max_speed}, w={avoidance_weight}) overlapped behind peer: peak={}",
+            nav.peak_agent_overlap
+        );
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            let tol = if init.x < 0.0 { 1e-4 } else { 0.005 };
+            assert!(
+                cur.distance(init) <= tol,
+                "short-retreat (v={max_speed}, w={avoidance_weight}) displaced stationary peer {init:?} by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 7b. Step 4b non-overlapping soft-halo obstacle push-out (`blocks_path = false` cylinder
+    //     `r = 0.32` at `(0, 0)`, `0.67 m > 0.66 m` from walker) must NOT override `max_leg_speed`
+    //     and shove a default walker at `(-0.67, 0)` past `p_back = -0.69` into `(-1.372, 0)`.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.67, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peer_ids = Vec::new();
+        for pos in [
+            p(0.0, -1.87),
+            p(0.0, -0.67),
+            p(0.0, 0.67),
+            p(0.0, 1.87),
+            p(-1.372, 0.0),
+        ] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        let o = s.world.spawn();
+        s.world.insert(o, Transform::from_translation(p(0.0, 0.0)));
+        let mut obs = NavObstacle::cylinder(0.32, 1.0);
+        obs.blocks_path = false;
+        s.world.insert(o, obs);
+
+        for tick in 1..=60 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            if tick == 1 {
+                assert!(
+                    pos.x >= -0.6901,
+                    "7b tick 1 front-obstacle soft halo overshot p_back (-0.69): pos={pos:?}"
+                );
+                for &(pid, init) in &peer_ids {
+                    let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+                    assert!(
+                        cur.distance(init) <= 1e-4,
+                        "7b tick 1 retreat displaced stationary peer by {}",
+                        cur.distance(init)
+                    );
+                }
+            }
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "7b front-obstacle soft halo overlapped behind peer: peak={}",
+            nav.peak_agent_overlap
+        );
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            let tol = if init.x < 0.0 { 1e-4 } else { 0.005 };
+            assert!(
+                cur.distance(init) <= tol,
+                "7b 60-tick run displaced stationary peer {init:?} by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 7c. Step 4a non-overlapping soft-halo peer push-out (zero obstacles; barrier peers at
+    //     `(0, ±0.34), (0, ±1.02)` within `[0.68, 0.73)` of walker at `(-0.63, 0)` with
+    //     `avoidance_weight = 5`): covers (i) `(-1.372, 0)` (BFS-connected U-barrier member) and
+    //     (ii) `(-1.40, 0)` alone (non-member), both taking `pad = 0.18`'s 2-leg receding diagonal
+    //     on tick 1 (`pos.x < -0.63 && pos.z > 0.25`, since `pad = 0.18`'s `p_back = -0.72` is
+    //     blocked by the behind peer before the loop reaches `pad = 0.01`), (iii) `(-1.40, 0)`
+    //     flanked by `(-1.45, ±0.72)` at extreme `(v=10, a=500, w=5)` forcing exact `0.06 m`
+    //     `retreat_perp` on tick 1 (zero behind/flanking peer displacement across all 60 ticks;
+    //     post-retreat `side_long = 0.0` ticks move `0.33 m/tick` through a `0.04 m` slot so front
+    //     peers are only bounded on tick 1 here), and (iv) the same flanked peer-only
+    //     `retreat_perp` at `(v=2, a=12, w=5)` with `<= 1e-4` displacement across every front and
+    //     behind peer for all 60 ticks.
+    for (label, max_speed, max_accel, extra_peers, expect_perp, check_front_after_60) in [
+        (
+            "u-barrier-diag",
+            10.0_f32,
+            500.0_f32,
+            vec![p(-1.372, 0.0)],
+            false,
+            true,
+        ),
+        (
+            "non-member-diag",
+            10.0_f32,
+            500.0_f32,
+            vec![p(-1.40, 0.0)],
+            false,
+            true,
+        ),
+        (
+            "non-member-retreat-perp-flanked-extreme",
+            10.0_f32,
+            500.0_f32,
+            vec![p(-1.40, 0.0), p(-1.45, -0.72), p(-1.45, 0.72)],
+            true,
+            false,
+        ),
+        (
+            "non-member-retreat-perp-flanked-default-accel",
+            2.0_f32,
+            12.0_f32,
+            vec![p(-1.40, 0.0), p(-1.45, -0.72), p(-1.45, 0.72)],
+            true,
+            true,
+        ),
+    ] {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.63, 0.0)));
+        let mut ag = NavAgent::new(0.34, max_speed).with_target(p(4.0, 0.0));
+        ag.max_accel = max_accel;
+        ag.avoidance_weight = 5.0;
+        s.world.insert(e, ag);
+        let mut peer_ids = Vec::new();
+        for pos in [p(0.0, -1.02), p(0.0, -0.34), p(0.0, 0.34), p(0.0, 1.02)]
+            .into_iter()
+            .chain(extra_peers)
+        {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+            peer_ids.push((a, pos));
+        }
+        for tick in 1..=60 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            if tick == 1 {
+                if expect_perp {
+                    assert!(
+                        pos.x >= -0.6901 && pos.x < -0.63,
+                        "7c ({label}) tick 1 retreat_perp must retreat within [-0.69, -0.63): pos={pos:?}"
+                    );
+                    assert!(
+                        pos.z.abs() <= 1e-4,
+                        "7c ({label}) tick 1 retreat_perp must move purely along -X: pos={pos:?}"
+                    );
+                } else {
+                    assert!(
+                        pos.x < -0.63 && pos.z > 0.25,
+                        "7c ({label}) tick 1 2-leg diagonal must step backward and +Z: pos={pos:?}"
+                    );
+                }
+                for &(pid, init) in &peer_ids {
+                    let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+                    assert!(
+                        cur.distance(init) <= 1e-4,
+                        "7c ({label}) tick 1 displaced stationary peer {init:?} by {}",
+                        cur.distance(init)
+                    );
+                }
+            }
+        }
+        let nav = s.world.resource::<NavTelemetry>();
+        assert!(
+            nav.peak_agent_overlap <= 1e-4,
+            "7c ({label}) peer-only soft halo overlapped behind peer: peak={}",
+            nav.peak_agent_overlap
+        );
+        for (pid, init) in peer_ids {
+            if !check_front_after_60 && init.x >= 0.0 {
+                continue;
+            }
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 1e-4,
+                "7c ({label}) displaced stationary peer {init:?} by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 8. End-to-end asymmetric 6-peer barrier starting at `(-0.015, -0.065)`: retreats and routes
+    //    consistently around the shorter `+Z` end (`max_z > 1.5 && min_z > -0.5`) to `Arrived`
+    //    with `<= 1e-4` peak overlap.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.015, -0.065)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        for pos in [
+            p(0.71, 0.0),
+            p(0.71, 1.0),
+            p(0.05, 1.5),
+            p(0.67, -1.0),
+            p(0.67, -2.0),
+            p(0.67, -2.9),
+        ] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+        }
+        let mut max_z = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut arrived = None;
+        for tick in 1..=500 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            if pos.z > max_z {
+                max_z = pos.z;
+            }
+            if pos.z < min_z {
+                min_z = pos.z;
+            }
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived.get_or_insert(tick);
+                break;
+            }
+        }
+        assert!(arrived.is_some(), "asymmetric 6-peer barrier must arrive");
+        assert!(
+            max_z > 1.5 && min_z > -0.5,
+            "asymmetric barrier must route consistently around shorter +Z end: min_z={min_z} max_z={max_z}"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+    }
+
+    // 9. Moving-peer deflection during a validated diagonal retreat (`A` at `(-0.67, 0.20)` ->
+    //    `(4.0, 0.20)`, `M` at `(-0.67, 1.40)` moving `(0, -2.0)`, non-member stationary peer `S`
+    //    or non-blocking cylinder at `(-1.34, 0.05)`): Step 4a/4b re-enables stationary-peer and
+    //    obstacle soft halos/CPA whenever a moving peer deflects `steer`, keeping tick-1
+    //    pre-push-out clearance `>= 0.68 - 1e-4` for both cases, `peak_agent_overlap <= 1e-4`,
+    //    and `S` displacement `<= 0.005`.
+    for use_obstacle in [false, true] {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.67, 0.20)));
+        let mut ag = NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.20));
+        ag.max_accel = 25.0;
+        ag.velocity = Vec3::new(-0.355, 0.0, 1.968);
+        s.world.insert(e, ag);
+        let m = s.world.spawn();
+        s.world
+            .insert(m, Transform::from_translation(p(-0.67, 1.40)));
+        let mut mag = NavAgent::new(0.34, 2.0).with_target(p(-0.67, -6.0));
+        mag.max_accel = 25.0;
+        mag.velocity = Vec3::new(0.0, 0.0, -2.0);
+        s.world.insert(m, mag);
+        for z in [-1.8_f32, -0.6, 0.6, 1.8] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(p(0.0, z)));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+        }
+        let s_pos = p(-1.34, 0.05);
+        let s_peer = if use_obstacle {
+            let o = s.world.spawn();
+            s.world.insert(o, Transform::from_translation(s_pos));
+            let mut obs = NavObstacle::cylinder(0.34, 1.0);
+            obs.blocks_path = false;
+            s.world.insert(o, obs);
+            None
+        } else {
+            let sp = s.world.spawn();
+            s.world.insert(sp, Transform::from_translation(s_pos));
+            s.world.insert(sp, NavAgent::new(0.34, 2.0));
+            Some(sp)
+        };
+        let dt = 1.0_f32 / 30.0_f32;
+        for tick in 1..=60 {
+            let prev_pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+            let pre_push = prev_pos + vel * dt;
+            if tick == 1 {
+                assert!(
+                    pre_push.distance(s_pos) >= 0.68 - 1e-4,
+                    "9 (obs={use_obstacle}) tick 1 pre-push-out step entered S (soft halo did not engage): pre_push={pre_push:?} dist={} vel={vel:?}",
+                    pre_push.distance(s_pos)
+                );
+                assert!(
+                    pos.distance(pre_push) <= 1e-4,
+                    "9 (obs={use_obstacle}) tick 1 relied on Step 5/6 push_out rescue: pos={pos:?} pre_push={pre_push:?}"
+                );
+            }
+            if use_obstacle {
+                assert!(
+                    pos.distance(s_pos) >= 0.68 - 1e-4,
+                    "9 (obstacle) moving-peer deflection pushed walker into cylinder: dist={}",
+                    pos.distance(s_pos)
+                );
+            }
+        }
+        assert!(
+            s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4,
+            "9 (obs={use_obstacle}) moving-peer deflection overlapped peers: peak={}",
+            s.world.resource::<NavTelemetry>().peak_agent_overlap
+        );
+        if let Some(sp) = s_peer {
+            let cur = s.world.column::<Transform>().get(sp).unwrap().translation;
+            assert!(
+                cur.distance(s_pos) <= 0.005,
+                "9 moving-peer deflection displaced non-member peer S by {}",
+                cur.distance(s_pos)
+            );
+        }
+    }
+
+    // 10. Tight back wall `x = -0.70` with `move_along_surface` `1e-4 m` pullback (`x = -0.6999`),
+    //     `r = 0.80` peers at `(0.445, -2.0), (0.445, 0.0), (0.445, 2.0)`, starting at `(-0.6999, -0.5)`
+    //     toward `(4.0, 1.0)`: glides along the back wall at full speed and arrives promptly
+    //     (`<= 300` ticks) without millimeter-leg crawl or peer overlap.
+    {
+        let tight_quad = NavMesh::from_polys(
+            vec![
+                p(-0.70, -10.0),
+                p(-0.70, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(tight_quad);
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.6999, -0.5)));
+        let mut ag = NavAgent::new(0.34, 2.0).with_target(p(4.0, 1.0));
+        ag.max_accel = 25.0;
+        s.world.insert(e, ag);
+        let mut peer_ids = Vec::new();
+        for pos in [p(0.445, -2.0), p(0.445, 0.0), p(0.445, 2.0)] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(pos));
+            s.world.insert(a, NavAgent::new(0.80, 2.0));
+            peer_ids.push((a, pos));
+        }
+        let mut arrived = None;
+        for tick in 1..=300 {
+            s.step().unwrap();
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                arrived.get_or_insert(tick);
+                break;
+            }
+        }
+        assert!(
+            arrived.is_some(),
+            "10 x=-0.6999 pullback wall glide must arrive promptly (<= 300 ticks)"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (pid, init) in peer_ids {
+            let cur = s.world.column::<Transform>().get(pid).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "10 pullback wall glide displaced peer {init:?} by {}",
+                cur.distance(init)
+            );
+        }
+    }
+
+    // 11. Stationary-peer hard overlap during a validated retreat (`ai = (-0.66, 0.0)` overlapping
+    //     front peer `F` with `U1/U2` flanking it, flanking cylinders `(-1.371, ±0.70)`, and behind
+    //     obstacle `O_back` or behind stationary peer `P_back` in both spawn orders): lifting
+    //     `max_leg_speed` to `max_speed` must immediately re-enable Step 4b obstacle and Step 4a
+    //     non-member stationary-peer soft halos/CPA/lookahead in peer-order-invariant fashion so
+    //     tick 1's pre-push-out step never accelerates blindly into `O_back`/`P_back`.
+    {
+        let dt = 1.0_f32 / 30.0_f32;
+        let back_pos = p(-1.38, 0.0);
+
+        // 11a. Behind non-blocking obstacle `O_back = (-1.38, 0.0)`: Step 4b soft halo counters
+        //      `F`'s hard push-out before Step 5 `push_out_obstacles_on_surface`.
+        {
+            let mut s = default_sim(&app);
+            s.world.opaque_mut::<NavMesh>().replace(open_quad());
+            let e = s.world.spawn();
+            let prev_pos = p(-0.66, 0.0);
+            s.world.insert(e, Transform::from_translation(prev_pos));
+            let mut ag = NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0));
+            ag.max_accel = 25.0;
+            ag.velocity = Vec3::new(-0.64, 0.0, 0.0);
+            s.world.insert(e, ag);
+            for pos in [p(0.0, 0.0), p(0.0, -0.68), p(0.0, 0.68)] {
+                let a = s.world.spawn();
+                s.world.insert(a, Transform::from_translation(pos));
+                s.world.insert(a, NavAgent::new(0.34, 2.0));
+            }
+            for pos in [back_pos, p(-1.371, -0.70), p(-1.371, 0.70)] {
+                let o = s.world.spawn();
+                s.world.insert(o, Transform::from_translation(pos));
+                let mut obs = NavObstacle::cylinder(0.34, 1.0);
+                obs.blocks_path = false;
+                s.world.insert(o, obs);
+            }
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+            let pre_push = prev_pos + vel * dt;
+            assert!(
+                pre_push.distance(back_pos) >= 0.68 - 1e-4,
+                "11a hard overlap must unsuppress Step 4b soft halo before Step 5 push_out: pre_push={pre_push:?} dist={} vel={vel:?}",
+                pre_push.distance(back_pos)
+            );
+            assert!(
+                pos.distance(pre_push) <= 1e-4,
+                "11a relied on Step 5 push_out rescue: pos={pos:?} pre_push={pre_push:?}"
+            );
+        }
+
+        // 11b. Behind non-member stationary peer `P_back = (-1.45, 0.0)` (`1.45 > 1.44` from `F`,
+        //      so outside BFS `members`, outside `+0.05 m` soft halo, inside CPA) spawned before
+        //      vs. after `F`: unsuppressed CPA against post-overlap `eff_cur_v` must actively
+        //      deflect laterally (`|vel.z| > 0.15`), stay clear, and match bit-for-bit in both orders.
+        {
+            let non_member_back = p(-1.45, 0.0);
+            let mut peer_vel_bits: Option<[u32; 3]> = None;
+            for back_first in [true, false] {
+                let mut s = default_sim(&app);
+                s.world.opaque_mut::<NavMesh>().replace(open_quad());
+                let e = s.world.spawn();
+                let prev_pos = p(-0.66, 0.0);
+                s.world.insert(e, Transform::from_translation(prev_pos));
+                let mut ag = NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0));
+                ag.max_accel = 25.0;
+                ag.velocity = Vec3::new(-0.64, 0.0, 0.0);
+                s.world.insert(e, ag);
+                let mut p_back_id = None;
+                let peer_order: [Vec3; 4] = if back_first {
+                    [non_member_back, p(0.0, 0.0), p(0.0, -0.68), p(0.0, 0.68)]
+                } else {
+                    [p(0.0, 0.0), p(0.0, -0.68), p(0.0, 0.68), non_member_back]
+                };
+                for pos in peer_order {
+                    let a = s.world.spawn();
+                    s.world.insert(a, Transform::from_translation(pos));
+                    s.world.insert(a, NavAgent::new(0.34, 2.0));
+                    if pos == non_member_back {
+                        p_back_id = Some(a);
+                    }
+                }
+                for pos in [p(-1.371, -0.70), p(-1.371, 0.70)] {
+                    let o = s.world.spawn();
+                    s.world.insert(o, Transform::from_translation(pos));
+                    let mut obs = NavObstacle::cylinder(0.34, 1.0);
+                    obs.blocks_path = false;
+                    s.world.insert(o, obs);
+                }
+                s.step().unwrap();
+                let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+                let pre_push = prev_pos + vel * dt;
+                assert!(
+                    vel.z.abs() > 0.15,
+                    "11b (back_first={back_first}) hard overlap must unsuppress non-member CPA lateral deflection: vel={vel:?}"
+                );
+                assert!(
+                    pre_push.distance(non_member_back) >= 0.68 - 1e-4,
+                    "11b (back_first={back_first}) pre-push-out step entered P_back: pre_push={pre_push:?} dist={}",
+                    pre_push.distance(non_member_back)
+                );
+                let p_back_cur = s
+                    .world
+                    .column::<Transform>()
+                    .get(p_back_id.unwrap())
+                    .unwrap()
+                    .translation;
+                assert!(
+                    p_back_cur.distance(non_member_back) <= 1e-4,
+                    "11b (back_first={back_first}) displaced P_back by {}",
+                    p_back_cur.distance(non_member_back)
+                );
+                let bits = vel.to_array().map(f32::to_bits);
+                match peer_vel_bits {
+                    None => peer_vel_bits = Some(bits),
+                    Some(expected) => assert_eq!(
+                        bits, expected,
+                        "11b hard-overlap CPA unsuppression depended on peer spawn order"
+                    ),
+                }
+            }
+        }
+
+        // 11c. Behind BFS-member stationary peer inside `+0.05 m` soft halo (`(-1.362, 0.0)`,
+        //      `dist = 0.702`, `1.372 < 1.44` from `F`), with front peers at `(0.01, 0),
+        //      (0.01, ±0.68)` so `diag_cand` emits a validated receding diagonal
+        //      (`suppress_retreat_halos == true`, verified in unit test 18) and `max_accel = 100.0`
+        //      reaches `next_vel` in 1 tick: unsuppressed soft halo (`+0.84`) opposes `F`'s `-1.80`
+        //      push (`vel.x ≈ -0.97 > -1.25` vs. `-1.40` if suppressed) and matches bit-for-bit
+        //      across both spawn orders.
+        {
+            let halo_back = p(-1.362, 0.0);
+            let mut halo_vel_bits: Option<[u32; 3]> = None;
+            for back_first in [true, false] {
+                let mut s = default_sim(&app);
+                s.world.opaque_mut::<NavMesh>().replace(open_quad());
+                let e = s.world.spawn();
+                let prev_pos = p(-0.66, 0.0);
+                s.world.insert(e, Transform::from_translation(prev_pos));
+                let mut ag = NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0));
+                ag.max_accel = 100.0;
+                s.world.insert(e, ag);
+                let peer_order: [Vec3; 4] = if back_first {
+                    [halo_back, p(0.01, 0.0), p(0.01, -0.68), p(0.01, 0.68)]
+                } else {
+                    [p(0.01, 0.0), p(0.01, -0.68), p(0.01, 0.68), halo_back]
+                };
+                for pos in peer_order {
+                    let a = s.world.spawn();
+                    s.world.insert(a, Transform::from_translation(pos));
+                    s.world.insert(a, NavAgent::new(0.34, 2.0));
+                }
+                s.step().unwrap();
+                let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+                assert!(
+                    vel.x > -1.25,
+                    "11c (back_first={back_first}) hard overlap must unsuppress behind peer soft halo (expected vel.x > -1.25 vs -1.40 suppressed): vel={vel:?}"
+                );
+                let bits = vel.to_array().map(f32::to_bits);
+                match halo_vel_bits {
+                    None => halo_vel_bits = Some(bits),
+                    Some(expected) => assert_eq!(
+                        bits, expected,
+                        "11c hard-overlap soft-halo unsuppression depended on peer spawn order"
+                    ),
+                }
+            }
+        }
+    }
+
+    // 12. Moving-peer `-fwd` soft-halo deflection during a `chosen.side_long < 0.0` turn-brake
+    //     tick with `w_spd > out_speed` (`ai = (-0.744, 0.461)` -> `(4.0, 0.0)`, `four_row`,
+    //     `max_speed = 10.0`, `max_accel = 15.0`, `avoidance_weight = 5.0`, `steered_vel` carrying
+    //     excess `-fwd` + `8.5 m/s` lateral speed, non-overlapping moving peer `M` (`r = 0.05`) at
+    //     `ai + fwd * 0.391`): `retreat_back_cap` clamps `-raw_vel · fwd` before `speed_cap` so
+    //     `M`'s `-7.35 * fwd` soft halo cannot turn `w_spd` into backward acceleration.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let start = p(-0.744, 0.461);
+        let goal = p(4.0, 0.0);
+        let fwd = (goal - start).normalize();
+        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+        let init_v_back = 1.0_f32;
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(start));
+        let mut ag = NavAgent::new(0.34, 10.0).with_target(goal);
+        ag.max_accel = 15.0;
+        ag.avoidance_weight = 5.0;
+        ag.velocity = -fwd * init_v_back + right * 8.5;
+        s.world.insert(e, ag);
+        for z in [-1.8_f32, -0.6, 0.6, 1.8] {
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(p(0.0, z)));
+            s.world.insert(a, NavAgent::new(0.34, 2.0));
+        }
+        let m_pos = start + fwd * 0.391;
+        let m = s.world.spawn();
+        s.world.insert(m, Transform::from_translation(m_pos));
+        let mut mag = NavAgent::new(0.05, 2.0).with_target(p(4.0, 0.4));
+        mag.velocity = fwd * 2.0;
+        s.world.insert(m, mag);
+
+        s.step().unwrap();
+        assert!(
+            s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4,
+            "12 precondition: M at dist=0.391 > 0.39 must have zero physical overlap, peak={}",
+            s.world.resource::<NavTelemetry>().peak_agent_overlap
+        );
+        let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+        let post_v_back = -(vel.x * fwd.x + vel.z * fwd.z);
+        assert!(
+            post_v_back < init_v_back - 0.15,
+            "12 moving-peer -fwd soft halo must not accelerate backward on w_spd > out_speed turn-brake tick: init_v_back={init_v_back} post_v_back={post_v_back} vel={vel:?}"
+        );
+    }
+}
