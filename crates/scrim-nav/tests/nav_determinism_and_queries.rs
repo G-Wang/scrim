@@ -16854,3 +16854,1364 @@ fn issue_335_unreachable_diagnostics_at_query_and_steering_time() {
     assert_eq!(def_trace.max_samples(), MAX_NAV_UNREACHABLE_TRACE_SAMPLES);
     assert!(def_trace.samples().is_empty());
 }
+
+#[test]
+fn issue_347_stationary_peer_barrier_bypass_and_controls() {
+    use scrim_nav::{attach_nav_unreachable_trace, nav_unreachable_trace};
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let open_quad = || {
+        NavMesh::from_polys(
+            vec![
+                p(-10.0, -10.0),
+                p(-10.0, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .expect("build open 20 m quad")
+    };
+
+    // 1. Exact Issue #347 minimal reproducer: peers = 0, 1, 2, 3 at spacing = 0.8 m on 20 m quad.
+    let mut arrival_ticks = [0u32; 4];
+    for (peers, arrival_slot) in arrival_ticks.iter_mut().enumerate() {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        attach_nav_unreachable_trace(&mut s);
+
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+
+        let mut peer_ids = Vec::with_capacity(peers);
+        let mut peer_init = Vec::with_capacity(peers);
+        for i in 0..peers {
+            let id = s.world.spawn();
+            let z = (i as f32 - (peers as f32 - 1.0) * 0.5) * 0.8;
+            let pos = p(0.0, z);
+            s.world.insert(id, Transform::from_translation(pos));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            peer_ids.push(id);
+            peer_init.push(pos);
+        }
+
+        let mut arrived_at = None;
+        let mut peak_overlap = 0.0_f32;
+        for tick in 1..=900u32 {
+            s.step().expect("step repro");
+            let tel = s.world.resource::<NavTelemetry>();
+            if tel.peak_agent_overlap > peak_overlap {
+                peak_overlap = tel.peak_agent_overlap;
+            }
+            if arrived_at.is_none()
+                && s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived
+            {
+                arrived_at = Some(tick);
+            }
+        }
+        let arrive_step = arrived_at.unwrap_or_else(|| {
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            let st = s.world.column::<NavAgent>().get(e).unwrap().status;
+            panic!("peers={peers} failed to arrive within 900 ticks: status={st:?} pos={pos:?}");
+        });
+        *arrival_slot = arrive_step;
+
+        let mut pos = s.world.column::<Transform>().get(e).unwrap().translation;
+        let half = pos;
+        let mut travel = 0.0_f32;
+        let mut moving = 0u32;
+        for _ in 0..900 {
+            s.step().expect("step second half");
+            let prev = pos;
+            pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            travel += prev.distance(pos);
+            moving += s.world.resource::<NavTelemetry>().moving_agents;
+        }
+        let state = s.world.column::<NavAgent>().get(e).unwrap().status;
+        assert_eq!(state, NavAgentStatus::Arrived, "peers={peers}");
+        assert_eq!(
+            moving, 0,
+            "peers={peers}: expected 0 moving ticks in 2nd half"
+        );
+        assert_eq!(travel, 0.0, "peers={peers}: expected 0 travel in 2nd half");
+        assert_eq!(
+            pos.distance(half),
+            0.0,
+            "peers={peers}: expected 0 displacement in 2nd half"
+        );
+        assert!(
+            peak_overlap <= 1e-4,
+            "peers={peers}: expected zero peak overlap, got {peak_overlap}"
+        );
+        assert!(
+            nav_unreachable_trace(&s).unwrap().samples().is_empty(),
+            "peers={peers}: unexpected unreachable trace samples"
+        );
+        for (&id, &init) in peer_ids.iter().zip(peer_init.iter()) {
+            let cur = s.world.column::<Transform>().get(id).unwrap().translation;
+            let disp = cur.distance(init);
+            assert!(
+                disp <= 0.005,
+                "peers={peers}: idle peer displaced {disp} m (expected <= 0.005 m)"
+            );
+        }
+    }
+    // Control parity from Issue #347: 1-peer case arrives at exact step 157.
+    assert_eq!(
+        arrival_ticks[1], 157,
+        "1-peer control must remain untouched (step 157)"
+    );
+    assert!(
+        arrival_ticks[2] < 300 && arrival_ticks[3] < 350,
+        "2-peer and 3-peer barriers should bypass smoothly without stalling: {arrival_ticks:?}"
+    );
+
+    // 2. Control: 2 peers at 1.5 m spacing still pass straight through at exact step 148.
+    {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for z in [-0.75_f32, 0.75_f32] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        let mut step = None;
+        for t in 1..=300u32 {
+            s.step().unwrap();
+            if s.world.column::<NavAgent>().get(e).unwrap().status == NavAgentStatus::Arrived {
+                step = Some(t);
+                break;
+            }
+        }
+        assert_eq!(
+            step,
+            Some(148),
+            "2-peer 1.5 m passable gap control must remain step 148"
+        );
+    }
+
+    // 3. Spawn-order permutation invariance for 2-peer and 3-peer barriers.
+    for zs in [vec![-0.4_f32, 0.4], vec![-0.8_f32, 0.0, 0.8]] {
+        let run_order = |order: &[f32]| -> (Vec3, u32) {
+            let app = nav_app(30);
+            let mut s = default_sim(&app);
+            s.world.opaque_mut::<NavMesh>().replace(open_quad());
+            let e = s.world.spawn();
+            s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+            s.world
+                .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+            for &z in order {
+                let id = s.world.spawn();
+                s.world.insert(id, Transform::from_translation(p(0.0, z)));
+                s.world.insert(id, NavAgent::new(0.34, 2.0));
+            }
+            let mut arrived = 0u32;
+            for t in 1..=350u32 {
+                s.step().unwrap();
+                if arrived == 0
+                    && s.world.column::<NavAgent>().get(e).unwrap().status
+                        == NavAgentStatus::Arrived
+                {
+                    arrived = t;
+                }
+            }
+            (
+                s.world.column::<Transform>().get(e).unwrap().translation,
+                arrived,
+            )
+        };
+        let rev: Vec<f32> = zs.iter().copied().rev().collect();
+        let fwd_res = run_order(&zs);
+        let rev_res = run_order(&rev);
+        assert_eq!(
+            fwd_res.0.to_array().map(f32::to_bits),
+            rev_res.0.to_array().map(f32::to_bits),
+            "reversed peer spawn order must produce bit-identical final position"
+        );
+        assert_eq!(
+            fwd_res.1, rev_res.1,
+            "reversed peer spawn order must arrive on the exact same tick"
+        );
+    }
+
+    // 4. Larger 5-peer wall, diagonal 3-peer barrier, and U-shaped pocket barrier.
+    {
+        // 4a. 5-peer barrier (`z in {-1.6, -0.8, 0.0, 0.8, 1.6}`).
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for i in -2..=2 {
+            let id = s.world.spawn();
+            s.world
+                .insert(id, Transform::from_translation(p(0.0, i as f32 * 0.8)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        s.steps(450).unwrap();
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "5-peer barrier should be bypassed cleanly"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 4b. Asymmetric angled 3-peer barrier: closer on `-right` (-Z), should take -Z and arrive.
+        let mut s2 = default_sim(&app);
+        s2.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e2 = s2.world.spawn();
+        s2.world
+            .insert(e2, Transform::from_translation(p(-5.0, 0.0)));
+        s2.world
+            .insert(e2, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut peers2 = Vec::new();
+        for pos in [p(0.0, -0.2), p(0.5, 0.5), p(1.0, 1.2)] {
+            let id = s2.world.spawn();
+            s2.world.insert(id, Transform::from_translation(pos));
+            s2.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers2.push((id, pos));
+        }
+        let mut min_z = 0.0_f32;
+        for _ in 0..350 {
+            s2.step().unwrap();
+            let z = s2
+                .world
+                .column::<Transform>()
+                .get(e2)
+                .unwrap()
+                .translation
+                .z;
+            if z < min_z {
+                min_z = z;
+            }
+        }
+        assert_eq!(
+            s2.world.column::<NavAgent>().get(e2).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(
+            min_z < -0.5,
+            "angled barrier closer on -Z should bypass via -Z, got min_z={min_z}"
+        );
+        assert!(s2.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers2 {
+            assert!(
+                s2.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005
+            );
+        }
+
+        // 4c. U-shaped barrier facing the walker (`(-0.7, ±0.8)` arms + `(0, ±0.4)` back) and
+        // close-start nose-to-nose spawn (`(-0.56, 0)` right against `(0, ±0.4)`).
+        let mut s3 = default_sim(&app);
+        s3.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e3 = s3.world.spawn();
+        s3.world
+            .insert(e3, Transform::from_translation(p(-5.0, 0.0)));
+        s3.world
+            .insert(e3, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut peers3 = Vec::new();
+        for pos in [p(0.0, -0.4), p(0.0, 0.4), p(-0.7, -0.8), p(-0.7, 0.8)] {
+            let id = s3.world.spawn();
+            s3.world.insert(id, Transform::from_translation(pos));
+            s3.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers3.push((id, pos));
+        }
+        s3.steps(450).unwrap();
+        assert_eq!(
+            s3.world.column::<NavAgent>().get(e3).unwrap().status,
+            NavAgentStatus::Arrived,
+            "U-shaped barrier should be bypassed cleanly"
+        );
+        assert!(s3.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers3 {
+            assert!(
+                s3.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005
+            );
+        }
+
+        let mut s4 = default_sim(&app);
+        s4.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e4 = s4.world.spawn();
+        s4.world
+            .insert(e4, Transform::from_translation(p(-0.56, 0.0)));
+        s4.world
+            .insert(e4, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut peers4 = Vec::new();
+        for z in [-0.4_f32, 0.4] {
+            let id = s4.world.spawn();
+            s4.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s4.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers4.push((id, p(0.0, z)));
+        }
+        s4.steps(300).unwrap();
+        assert_eq!(
+            s4.world.column::<NavAgent>().get(e4).unwrap().status,
+            NavAgentStatus::Arrived,
+            "walker spawned nose-to-nose against 2-peer barrier must still escape and arrive"
+        );
+        assert!(s4.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers4 {
+            assert!(
+                s4.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005
+            );
+        }
+    }
+
+    // 5. Wall-blocked sides force open bypass across all pad tiers (0.18 m, 0.06 m, and 0.01 m).
+    for (z_max, z_min, expect_sign) in [
+        (0.95_f32, -6.0_f32, -1.0_f32), // +Z wall blocks +right, open on -Z (pad=0.18)
+        (6.0_f32, -0.95_f32, 1.0_f32),  // -Z wall blocks -right, open on +Z (pad=0.18)
+        (1.18_f32, -0.95_f32, 1.0_f32), // -Z blocked, +Z fits pad=0.06 (1.14 <= 1.18 < 1.26)
+        (1.10_f32, -0.95_f32, 1.0_f32), // -Z blocked, +Z fits only pad=0.01 (1.09 <= 1.10 < 1.14)
+    ] {
+        let mesh = NavMesh::from_polys(
+            vec![p(-8.0, z_min), p(-8.0, z_max), p(8.0, z_max), p(8.0, z_min)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(mesh);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut peers = Vec::new();
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers.push((id, p(0.0, z)));
+        }
+        let mut peak_signed_z = 0.0_f32;
+        for _ in 0..400 {
+            s.step().unwrap();
+            let z = s.world.column::<Transform>().get(e).unwrap().translation.z;
+            if z * expect_sign > peak_signed_z {
+                peak_signed_z = z * expect_sign;
+            }
+        }
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "wall corridor ({z_min}, {z_max}) must bypass on open side"
+        );
+        assert!(
+            peak_signed_z > 0.9,
+            "expected bypass on side {expect_sign}, got peak_signed_z={peak_signed_z}"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers {
+            assert!(
+                s.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005,
+                "wall corridor ({z_min}, {z_max}) displaced idle peer"
+            );
+        }
+    }
+
+    // 6. NavObstacle blocking +right (both blocks_path=true and blocks_path=false) forces -right bypass.
+    for blocks_path in [true, false] {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut peers = Vec::new();
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers.push((id, p(0.0, z)));
+        }
+        let obs_e = s.world.spawn();
+        s.world
+            .insert(obs_e, Transform::from_translation(p(0.0, 1.5)));
+        let mut obs = NavObstacle::cylinder(0.6, 1.0);
+        obs.blocks_path = blocks_path;
+        s.world.insert(obs_e, obs);
+
+        let mut min_z = 0.0_f32;
+        for _ in 0..400 {
+            s.step().unwrap();
+            let z = s.world.column::<Transform>().get(e).unwrap().translation.z;
+            if z < min_z {
+                min_z = z;
+            }
+        }
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "blocks_path={blocks_path} obstacle on +Z should force -Z bypass"
+        );
+        assert!(
+            min_z < -0.9,
+            "blocks_path={blocks_path}: expected -Z bypass around obstacle, got min_z={min_z}"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers {
+            assert!(
+                s.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005
+            );
+        }
+    }
+
+    // 7. Narrow doorway opening into wide room with 2 peers ahead (exercises diagonal funnel path).
+    {
+        // Corridor x in [-6, -2], z in [-0.7, 0.7] stitched to room x in [-2, 6], z in [-5, 5].
+        let mesh = NavMesh::from_polys(
+            vec![
+                p(-6.0, -0.7), // 0
+                p(-6.0, 0.7),  // 1
+                p(-2.0, 0.7),  // 2
+                p(-2.0, -0.7), // 3
+                p(-2.0, 5.0),  // 4
+                p(6.0, 5.0),   // 5
+                p(6.0, -5.0),  // 6
+                p(-2.0, -5.0), // 7
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5, 6, 7]),
+            ],
+        )
+        .unwrap();
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(mesh);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut peers = Vec::new();
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(-0.5, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers.push((id, p(-0.5, z)));
+        }
+        s.steps(400).unwrap();
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "doorway funnel opening into wide room must bypass peers ahead"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+        for (id, init) in peers {
+            assert!(
+                s.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init)
+                    <= 0.005
+            );
+        }
+    }
+
+    // 8. Control: genuinely sealed wall-to-wall corridor halts cleanly at `>= 0.075 m` standoff
+    //    with exact `0.0` overlap and `0.0` idle-peer displacement across slow, default, and fast
+    //    agents (including `(10.0, 2.0)` starting outside `neighbor_dist = 28.0` so it reaches
+    //    full `10.0 m/s` before braking inside its stopping envelope).
+    for (max_speed, max_accel, neighbor_dist, corr_x_min, spawn_x) in [
+        (2.0_f32, 25.0_f32, 4.0_f32, -10.0_f32, -8.0_f32),
+        (5.0, 25.0, 4.0, -10.0, -8.0),
+        (10.0, 25.0, 4.0, -10.0, -8.0),
+        (10.0, 2.0, 28.0, -65.0, -62.0),
+    ] {
+        let sealed = NavMesh::from_polys(
+            vec![
+                p(corr_x_min, -1.2),
+                p(corr_x_min, 1.2),
+                p(10.0, 1.2),
+                p(10.0, -1.2),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(sealed);
+        s.world.resource_mut::<NavConfig>().neighbor_dist = neighbor_dist;
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(spawn_x, 0.0)));
+        let mut ag = NavAgent::new(0.34, max_speed).with_target(p(8.0, 0.0));
+        ag.max_accel = max_accel;
+        s.world.insert(e, ag);
+        let mut peers = Vec::new();
+        for z in [-0.75_f32, 0.0, 0.75] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            peers.push((id, p(0.0, z)));
+        }
+        let mut min_gap = f32::INFINITY;
+        let mut peak_speed = 0.0_f32;
+        for _ in 0..750 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            let spd = s
+                .world
+                .column::<NavAgent>()
+                .get(e)
+                .unwrap()
+                .velocity
+                .length();
+            if spd > peak_speed {
+                peak_speed = spd;
+            }
+            for &(id, _) in &peers {
+                let pp = s.world.column::<Transform>().get(id).unwrap().translation;
+                let gap = pos.distance(pp) - 0.68;
+                if gap < min_gap {
+                    min_gap = gap;
+                }
+            }
+        }
+        let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            peak_speed >= max_speed - 0.05,
+            "sealed corridor ({max_speed}, {max_accel}) must actually reach full cruise speed before braking: peak={peak_speed}"
+        );
+        assert_ne!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "sealed corridor ({max_speed}, {max_accel}) walker must never arrive past guards"
+        );
+        assert!(
+            pos.x < -0.7 && pos.z.abs() <= 1.201,
+            "sealed corridor ({max_speed}, {max_accel}) walker must hold behind barrier: {pos:?}"
+        );
+        assert!(
+            min_gap >= 0.075,
+            "sealed corridor ({max_speed}, {max_accel}) overshot 0.08 m standoff: min_gap={min_gap}"
+        );
+        for (id, init) in peers {
+            let cur = s.world.column::<Transform>().get(id).unwrap().translation;
+            assert_eq!(
+                cur.distance(init),
+                0.0,
+                "sealed corridor ({max_speed}, {max_accel}) displaced idle peer: {}",
+                cur.distance(init)
+            );
+        }
+        assert_eq!(
+            s.world.resource::<NavTelemetry>().peak_agent_overlap,
+            0.0,
+            "sealed corridor ({max_speed}, {max_accel}) had non-zero overlap"
+        );
+    }
+
+    // 9. Control: final target whose arrival disk is covered by 1 or `>= 2` barrier peers settles
+    //    without orbiting, whereas a partially-overlapping reachable target `(0, 0.90)` arrives.
+    for (r, tol, peer_z) in [
+        (0.34_f32, 0.25_f32, 0.40_f32),
+        (0.40, 0.25, 0.60), // default NavAgent radius + arrival_tolerance (multi-peer union cover)
+        (0.34, 0.25, 0.50),
+        (0.34, 0.30, 0.40),
+    ] {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        let mut ag = NavAgent::new(r, 2.0).with_target(p(0.0, 0.0));
+        ag.arrival_tolerance = tol;
+        s.world.insert(e, ag);
+        for z in [-peer_z, peer_z] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(r, 2.0));
+        }
+        s.steps(300).unwrap();
+        let mut pos = s.world.column::<Transform>().get(e).unwrap().translation;
+        let mut travel = 0.0_f32;
+        for _ in 0..300 {
+            s.step().unwrap();
+            let prev = pos;
+            pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            travel += prev.distance(pos);
+        }
+        assert!(
+            travel < 0.05,
+            "union-covered target (r={r}, tol={tol}, peer_z={peer_z}) orbited: travel={travel}"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+    }
+    // Positive control: `target = (0, 0.90)` with `tol = 0.25` beside `(0, ±0.40)` reaches Arrived.
+    {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        let mut ag = NavAgent::new(0.34, 2.0).with_target(p(0.0, 0.90));
+        ag.arrival_tolerance = 0.25;
+        s.world.insert(e, ag);
+        for z in [-0.40_f32, 0.40] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        s.steps(350).unwrap();
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "reachable target (0, 0.90) beside barrier must still arrive"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+    }
+
+    // 10. Two opposing moving walkers AND two co-directional moving walkers bypassing 2-peer barrier.
+    {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let a = s.world.spawn();
+        s.world.insert(a, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(a, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let b = s.world.spawn();
+        s.world.insert(b, Transform::from_translation(p(5.0, 0.0)));
+        s.world
+            .insert(b, NavAgent::new(0.34, 2.0).with_target(p(-5.0, 0.0)));
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        s.steps(350).unwrap();
+        assert_eq!(
+            s.world.column::<NavAgent>().get(a).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(
+            s.world.column::<NavAgent>().get(b).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // Co-directional pair behind the same 2-peer barrier.
+        let mut s2 = default_sim(&app);
+        s2.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let c1 = s2.world.spawn();
+        s2.world
+            .insert(c1, Transform::from_translation(p(-5.0, 0.0)));
+        s2.world
+            .insert(c1, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let c2 = s2.world.spawn();
+        s2.world
+            .insert(c2, Transform::from_translation(p(-6.2, 0.0)));
+        s2.world
+            .insert(c2, NavAgent::new(0.34, 2.0).with_target(p(3.5, 0.0)));
+        for z in [-0.4_f32, 0.4] {
+            let id = s2.world.spawn();
+            s2.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s2.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        s2.steps(400).unwrap();
+        assert_eq!(
+            s2.world.column::<NavAgent>().get(c1).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(
+            s2.world.column::<NavAgent>().get(c2).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(s2.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+    }
+
+    // 11. Stopping braking agent near 2 idle peers maintains strict monotonic braking.
+    {
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        // Advance until moving at full speed inside the lookahead, then issue `request_stop()`.
+        s.steps(20).unwrap();
+        s.world
+            .column_mut::<NavAgent>()
+            .get_mut(e)
+            .unwrap()
+            .request_stop();
+        let mut prev_speed = s
+            .world
+            .column::<NavAgent>()
+            .get(e)
+            .unwrap()
+            .velocity
+            .length();
+        assert!(prev_speed > 1.0);
+        for _ in 0..60 {
+            s.step().unwrap();
+            let (sp, st) = {
+                let col = s.world.column::<NavAgent>();
+                let ag = col.get(e).unwrap();
+                (ag.velocity.length(), ag.status)
+            };
+            assert!(
+                sp <= prev_speed + 1e-5,
+                "Stopping agent speed must decrease monotonically: {sp} > {prev_speed}"
+            );
+            prev_speed = sp;
+            if st == NavAgentStatus::Idle {
+                break;
+            }
+        }
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Idle
+        );
+    }
+
+    // 12. Multi-level vertical isolation: 2 idle peers on upper deck y=+3.0 are ignored.
+    {
+        let multi = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -10.0),
+                Vec3::new(-10.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, -10.0),
+                Vec3::new(-10.0, 3.0, -10.0),
+                Vec3::new(-10.0, 3.0, 10.0),
+                Vec3::new(10.0, 3.0, 10.0),
+                Vec3::new(10.0, 3.0, -10.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![4, 5, 6, 7]),
+            ],
+        )
+        .unwrap();
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(multi);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world
+                .insert(id, Transform::from_translation(Vec3::new(0.0, 3.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        for _ in 0..200 {
+            s.step().unwrap();
+            let pos = s.world.column::<Transform>().get(e).unwrap().translation;
+            assert!(
+                pos.z.abs() < 1e-4,
+                "upper-deck stationary peers must not deflect lower-deck walker: z={}",
+                pos.z
+            );
+        }
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+    }
+
+    // 13. Non-surface mode (`!snap_to_surface`), `avoidance_weight == 0.0`,
+    //     `avoidance_iterations == 0`, and mid-bypass `Sim::snapshot()` / `Sim::restore()` parity.
+    {
+        // 13a. `!snap_to_surface` branch resolves 2-peer barrier + obstacle without surface raycasts.
+        let app = nav_app(30);
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(open_quad());
+        s.world.resource_mut::<NavConfig>().snap_to_surface = false;
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-5.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for z in [-0.4_f32, 0.4] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        let obs_e = s.world.spawn();
+        s.world
+            .insert(obs_e, Transform::from_translation(p(0.0, 1.5)));
+        s.world.insert(obs_e, NavObstacle::cylinder(0.6, 1.0));
+        let mut min_z = 0.0_f32;
+        for _ in 0..400 {
+            s.step().unwrap();
+            let z = s.world.column::<Transform>().get(e).unwrap().translation.z;
+            if z < min_z {
+                min_z = z;
+            }
+        }
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(
+            min_z < -0.9,
+            "!snap_to_surface should route around +Z obstacle via -Z"
+        );
+
+        // 13b. `avoidance_weight == 0.0` and `avoidance_iterations == 0` disable bypass cleanly.
+        for disable_iters in [false, true] {
+            let mut s_off = default_sim(&app);
+            s_off.world.opaque_mut::<NavMesh>().replace(open_quad());
+            if disable_iters {
+                s_off.world.resource_mut::<NavConfig>().avoidance_iterations = 0;
+            }
+            let e_off = s_off.world.spawn();
+            s_off
+                .world
+                .insert(e_off, Transform::from_translation(p(-5.0, 0.0)));
+            let mut ag = NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0));
+            if !disable_iters {
+                ag.avoidance_weight = 0.0;
+            }
+            s_off.world.insert(e_off, ag);
+            for z in [-0.4_f32, 0.4] {
+                let id = s_off.world.spawn();
+                s_off
+                    .world
+                    .insert(id, Transform::from_translation(p(0.0, z)));
+                s_off.world.insert(id, NavAgent::new(0.34, 2.0));
+            }
+            for _ in 0..160 {
+                s_off.step().unwrap();
+                let z = s_off
+                    .world
+                    .column::<Transform>()
+                    .get(e_off)
+                    .unwrap()
+                    .translation
+                    .z;
+                assert!(
+                    z.abs() < 1e-4,
+                    "disable_iters={disable_iters}: zero avoidance must keep straight line, z={z}"
+                );
+            }
+        }
+
+        // 13c. Mid-bypass `Sim::snapshot()` / `Sim::restore()` bit-exact parity (stateless).
+        let mut s_orig = default_sim(&app);
+        s_orig.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let e_orig = s_orig.world.spawn();
+        s_orig
+            .world
+            .insert(e_orig, Transform::from_translation(p(-5.0, 0.0)));
+        s_orig
+            .world
+            .insert(e_orig, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for z in [-0.8_f32, 0.0, 0.8] {
+            let id = s_orig.world.spawn();
+            s_orig
+                .world
+                .insert(id, Transform::from_translation(p(0.0, z)));
+            s_orig.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        s_orig.steps(55).unwrap();
+        let mid_z = s_orig
+            .world
+            .column::<Transform>()
+            .get(e_orig)
+            .unwrap()
+            .translation
+            .z;
+        assert!(
+            mid_z.abs() > 0.25,
+            "snapshot must be captured mid-bypass, got z={mid_z}"
+        );
+        let snap = s_orig.snapshot();
+        let mut s_restored = default_sim(&app);
+        s_restored
+            .world
+            .opaque_mut::<NavMesh>()
+            .replace(open_quad());
+        s_restored.restore(&snap).expect("restore mid-bypass");
+        s_orig.steps(250).unwrap();
+        s_restored.steps(250).unwrap();
+        assert_eq!(
+            s_orig.state_hash(),
+            s_restored.state_hash(),
+            "mid-bypass snapshot/restore must remain bit-exact"
+        );
+        assert_eq!(
+            s_orig
+                .world
+                .column::<NavAgent>()
+                .get(e_orig)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+    }
+
+    // 14. Dynamic unblocking of a sealed corridor, heterogeneous-radius barrier (`r = 1.2 + 0.34`),
+    //     30° sloped-ramp bypass, diagonal 45° heading, `Blocked` (partial-path) walker bypass,
+    //     non-member lane blocker, 6-permutation invariance, 2-poly flat-to-ramp knee, and
+    //     J-shaped flanking-arm barrier.
+    {
+        let app = nav_app(30);
+
+        // 14a. Sealed corridor unblocks dynamically when center guard walks aside.
+        let sealed = NavMesh::from_polys(
+            vec![p(-6.0, -1.2), p(-6.0, 1.2), p(6.0, 1.2), p(6.0, -1.2)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(sealed);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(p(-4.0, 0.0)));
+        s.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 0.0)));
+        let mut guards = Vec::new();
+        for z in [-0.75_f32, 0.0, 0.75] {
+            let id = s.world.spawn();
+            s.world.insert(id, Transform::from_translation(p(0.0, z)));
+            s.world.insert(id, NavAgent::new(0.34, 2.0));
+            guards.push((id, p(0.0, z)));
+        }
+        s.steps(180).unwrap();
+        assert!(s.world.column::<Transform>().get(e).unwrap().translation.x < -0.7);
+        for &(id, init) in &guards {
+            assert_eq!(
+                s.world
+                    .column::<Transform>()
+                    .get(id)
+                    .unwrap()
+                    .translation
+                    .distance(init),
+                0.0
+            );
+        }
+        s.world
+            .column_mut::<NavAgent>()
+            .get_mut(guards[1].0)
+            .unwrap()
+            .set_target(p(5.0, 0.0));
+        s.steps(300).unwrap();
+        assert_eq!(
+            s.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "walker halted behind sealed guards must resume and arrive once the barrier opens"
+        );
+        assert!(s.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14b. Heterogeneous-radius barrier (`r = 1.2` on +Z, `r = 0.34` on -Z): takes shorter -Z side.
+        let mut sh = default_sim(&app);
+        sh.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let eh = sh.world.spawn();
+        sh.world
+            .insert(eh, Transform::from_translation(p(-5.0, 0.0)));
+        sh.world
+            .insert(eh, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let g_big = sh.world.spawn();
+        sh.world
+            .insert(g_big, Transform::from_translation(p(0.0, 1.0)));
+        sh.world.insert(g_big, NavAgent::new(1.2, 2.0));
+        let g_small = sh.world.spawn();
+        sh.world
+            .insert(g_small, Transform::from_translation(p(0.0, -0.7)));
+        sh.world.insert(g_small, NavAgent::new(0.34, 2.0));
+        let mut min_z_h = 0.0_f32;
+        for _ in 0..400 {
+            sh.step().unwrap();
+            let z = sh
+                .world
+                .column::<Transform>()
+                .get(eh)
+                .unwrap()
+                .translation
+                .z;
+            if z < min_z_h {
+                min_z_h = z;
+            }
+        }
+        assert_eq!(
+            sh.world.column::<NavAgent>().get(eh).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(
+            min_z_h < -1.0,
+            "heterogeneous barrier should bypass around smaller -Z peer, got min_z={min_z_h}"
+        );
+        assert!(sh.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14c. True 30° sloped ramp (`dy/dx = 0.58`, rise 5.8 m over 10 m) with 2 stationary peers.
+        let ramp = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, 0.0, -5.0),
+                Vec3::new(-5.0, 0.0, 5.0),
+                Vec3::new(5.0, 5.8, 5.0),
+                Vec3::new(5.0, 5.8, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut sr = default_sim(&app);
+        sr.world.opaque_mut::<NavMesh>().replace(ramp);
+        sr.world.resource_mut::<NavConfig>().max_vertical_snap = 0.5;
+        let er = sr.world.spawn();
+        sr.world
+            .insert(er, Transform::from_translation(Vec3::new(-4.0, 0.58, 0.0)));
+        sr.world.insert(
+            er,
+            NavAgent::new(0.34, 2.0).with_target(Vec3::new(4.0, 5.22, 0.0)),
+        );
+        for z in [-0.4_f32, 0.4] {
+            let id = sr.world.spawn();
+            sr.world
+                .insert(id, Transform::from_translation(Vec3::new(0.0, 2.9, z)));
+            sr.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        sr.steps(400).unwrap();
+        assert_eq!(
+            sr.world.column::<NavAgent>().get(er).unwrap().status,
+            NavAgentStatus::Arrived,
+            "walker must bypass 2 stationary peers on a 30° sloped ramp"
+        );
+        assert!(sr.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14d. Non-axis-aligned diagonal 45° heading bypassing a perpendicular 2-peer barrier.
+        let mut sd = default_sim(&app);
+        sd.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let ed = sd.world.spawn();
+        sd.world
+            .insert(ed, Transform::from_translation(p(-4.0, -4.0)));
+        sd.world
+            .insert(ed, NavAgent::new(0.34, 2.0).with_target(p(4.0, 4.0)));
+        for pos in [p(-0.28, 0.28), p(0.28, -0.28)] {
+            let id = sd.world.spawn();
+            sd.world.insert(id, Transform::from_translation(pos));
+            sd.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        sd.steps(400).unwrap();
+        assert_eq!(
+            sd.world.column::<NavAgent>().get(ed).unwrap().status,
+            NavAgentStatus::Arrived,
+            "diagonal 45° walker must bypass perpendicular 2-peer barrier"
+        );
+        assert!(sd.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14e. `Blocked` (partial-path) walker bypasses 2 idle peers en route to its frontier.
+        let mut chain_verts = Vec::new();
+        let mut chain_polys = Vec::new();
+        for i in 0..=24u32 {
+            let x = i as f32 * 2.0;
+            chain_verts.push(p(x, -4.0));
+            chain_verts.push(p(x, 4.0));
+        }
+        for i in 0..24u32 {
+            let v0 = i * 2;
+            chain_polys.push(PolyInput::new(vec![v0, v0 + 1, v0 + 3, v0 + 2]));
+        }
+        let chain_mesh = NavMesh::from_polys(chain_verts, &chain_polys).unwrap();
+        let mut sb = default_sim(&app);
+        sb.world.opaque_mut::<NavMesh>().replace(chain_mesh);
+        sb.world.resource_mut::<NavConfig>().max_astar_expansions = 16;
+        let eb = sb.world.spawn();
+        sb.world
+            .insert(eb, Transform::from_translation(p(1.0, 0.0)));
+        sb.world
+            .insert(eb, NavAgent::new(0.34, 2.0).with_target(p(47.0, 0.0)));
+        let mut b_peers = Vec::new();
+        for z in [-0.4_f32, 0.4] {
+            let id = sb.world.spawn();
+            let pos = p(5.0, z);
+            sb.world.insert(id, Transform::from_translation(pos));
+            sb.world.insert(id, NavAgent::new(0.34, 2.0));
+            b_peers.push((id, pos));
+        }
+        sb.step().unwrap();
+        assert_eq!(
+            sb.world.column::<NavAgent>().get(eb).unwrap().status,
+            NavAgentStatus::Blocked,
+            "14e must non-vacuously exercise NavAgentStatus::Blocked"
+        );
+        sb.steps(260).unwrap();
+        let pos_b = sb.world.column::<Transform>().get(eb).unwrap().translation;
+        assert!(
+            pos_b.x > 7.5,
+            "Blocked partial-path walker must bypass 2-peer barrier at x=5.0, got pos={pos_b:?}"
+        );
+        for (id, init) in b_peers {
+            let cur = sb.world.column::<Transform>().get(id).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "14e Blocked-walker peer displaced by {}",
+                cur.distance(init)
+            );
+        }
+        assert!(sb.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14f. Non-member stationary peer blocking `+Z` approach lane `[p_side, p_shoulder]`
+        //      forces clean `-Z` bypass in full simulation.
+        let mut sn = default_sim(&app);
+        sn.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let en = sn.world.spawn();
+        sn.world
+            .insert(en, Transform::from_translation(p(-5.0, 0.0)));
+        sn.world
+            .insert(en, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        for pos in [p(0.0, -0.4), p(0.0, 0.4), p(-1.2, 1.26)] {
+            let id = sn.world.spawn();
+            sn.world.insert(id, Transform::from_translation(pos));
+            sn.world.insert(id, NavAgent::new(0.34, 2.0));
+        }
+        let mut min_z_n = 0.0_f32;
+        for _ in 0..400 {
+            sn.step().unwrap();
+            let z = sn
+                .world
+                .column::<Transform>()
+                .get(en)
+                .unwrap()
+                .translation
+                .z;
+            if z < min_z_n {
+                min_z_n = z;
+            }
+        }
+        assert_eq!(
+            sn.world.column::<NavAgent>().get(en).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert!(
+            min_z_n < -0.9,
+            "non-member blocking +Z approach lane should force -Z bypass, got min_z={min_z_n}"
+        );
+        assert!(sn.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14g. All 6 permutations of the adversarial `pos_end` triple produce bit-identical
+        //      final position and arrival tick.
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let triple = [p(2.0, 0.660_000), p(1.0, 0.660_008), p(0.0, 0.660_016)];
+        let mut baseline_perm: Option<([u32; 3], u32)> = None;
+        for perm in perms {
+            let mut sp = default_sim(&app);
+            sp.world.opaque_mut::<NavMesh>().replace(open_quad());
+            let ep = sp.world.spawn();
+            sp.world
+                .insert(ep, Transform::from_translation(p(-4.0, 0.0)));
+            sp.world
+                .insert(ep, NavAgent::new(0.34, 2.0).with_target(p(6.0, 0.0)));
+            let mid = sp.world.spawn();
+            sp.world
+                .insert(mid, Transform::from_translation(p(0.0, 0.0)));
+            sp.world.insert(mid, NavAgent::new(0.34, 2.0));
+            for &pi in &perm {
+                let id = sp.world.spawn();
+                sp.world.insert(id, Transform::from_translation(triple[pi]));
+                sp.world.insert(id, NavAgent::new(0.34, 2.0));
+            }
+            let mut arrived = 0u32;
+            for t in 1..=450u32 {
+                sp.step().unwrap();
+                if arrived == 0
+                    && sp.world.column::<NavAgent>().get(ep).unwrap().status
+                        == NavAgentStatus::Arrived
+                {
+                    arrived = t;
+                }
+            }
+            assert!(arrived > 0, "perm={perm:?} failed to arrive");
+            let end_bits = sp
+                .world
+                .column::<Transform>()
+                .get(ep)
+                .unwrap()
+                .translation
+                .to_array()
+                .map(f32::to_bits);
+            match baseline_perm {
+                None => baseline_perm = Some((end_bits, arrived)),
+                Some(b) => assert_eq!((end_bits, arrived), b, "perm={perm:?} diverged"),
+            }
+        }
+
+        // 14h. 2-polygon flat-to-ramp knee: strictly non-member stationary peer sitting on the
+        //      flat knee `(-1.5, 0.0, 1.26)` (`dist_xz = 1.5587 > 1.44` from `(-0.2, 1.495, 0.4)`)
+        //      is detected via piecewise-linear sub-segment surface height and redirects walker to `-Z`.
+        let knee_mesh = NavMesh::from_polys(
+            vec![
+                Vec3::new(-8.0, 0.0, -6.0),
+                Vec3::new(-8.0, 0.0, 6.0),
+                Vec3::new(-1.5, 0.0, 6.0),
+                Vec3::new(-1.5, 0.0, -6.0),
+                Vec3::new(3.5, 5.75, 6.0),
+                Vec3::new(3.5, 5.75, -6.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let mut sk = default_sim(&app);
+        sk.world.opaque_mut::<NavMesh>().replace(knee_mesh);
+        sk.world.resource_mut::<NavConfig>().neighbor_dist = 8.0;
+        let ek = sk.world.spawn();
+        sk.world
+            .insert(ek, Transform::from_translation(Vec3::new(-6.0, 0.0, 0.0)));
+        let mut ag_k = NavAgent::new(0.34, 2.0).with_target(Vec3::new(2.5, 4.6, 0.0));
+        ag_k.avoidance_horizon = 4.0;
+        sk.world.insert(ek, ag_k);
+        let mut k_peers = Vec::new();
+        for pos in [
+            Vec3::new(-0.2, 1.495, -0.4),
+            Vec3::new(-0.2, 1.495, 0.4),
+            Vec3::new(-1.5, 0.0, 1.26),
+        ] {
+            let id = sk.world.spawn();
+            sk.world.insert(id, Transform::from_translation(pos));
+            sk.world.insert(id, NavAgent::new(0.34, 2.0));
+            k_peers.push((id, pos));
+        }
+        let mut min_z_k = 0.0_f32;
+        for _ in 0..450 {
+            sk.step().unwrap();
+            let z = sk
+                .world
+                .column::<Transform>()
+                .get(ek)
+                .unwrap()
+                .translation
+                .z;
+            if z < min_z_k {
+                min_z_k = z;
+            }
+        }
+        assert_eq!(
+            sk.world.column::<NavAgent>().get(ek).unwrap().status,
+            NavAgentStatus::Arrived,
+            "walker on 2-poly flat-to-ramp knee must arrive cleanly via -Z"
+        );
+        assert!(
+            min_z_k < -0.9,
+            "peer sitting on flat knee at (-1.5, 0, 1.26) must force -Z bypass, got min_z={min_z_k}"
+        );
+        for (id, init) in k_peers {
+            let cur = sk.world.column::<Transform>().get(id).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "2-poly flat-to-ramp knee peer displaced by {}",
+                cur.distance(init)
+            );
+        }
+        assert!(sk.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+        // 14i. J-shaped barrier with flanking `+Z` arm members: walker rejects `+Z` arm and exits
+        //      cleanly via `-Z` with `<= 5 mm` arm peer displacement and `<= 1e-4` peak overlap.
+        let mut sj = default_sim(&app);
+        sj.world.opaque_mut::<NavMesh>().replace(open_quad());
+        let ej = sj.world.spawn();
+        sj.world
+            .insert(ej, Transform::from_translation(p(-2.0, 0.0)));
+        sj.world
+            .insert(ej, NavAgent::new(0.34, 2.0).with_target(p(5.0, 0.0)));
+        let mut j_peers = Vec::new();
+        for pos in [
+            p(0.0, -0.4),
+            p(0.0, 0.4),
+            p(-0.7, 0.8),
+            p(-1.4, 0.8),
+            p(-2.1, 0.8),
+        ] {
+            let id = sj.world.spawn();
+            sj.world.insert(id, Transform::from_translation(pos));
+            sj.world.insert(id, NavAgent::new(0.34, 2.0));
+            j_peers.push((id, pos));
+        }
+        let mut min_z_j = 0.0_f32;
+        let mut max_z_j = 0.0_f32;
+        for _ in 0..400 {
+            sj.step().unwrap();
+            let z = sj
+                .world
+                .column::<Transform>()
+                .get(ej)
+                .unwrap()
+                .translation
+                .z;
+            if z < min_z_j {
+                min_z_j = z;
+            }
+            if z > max_z_j {
+                max_z_j = z;
+            }
+        }
+        assert_eq!(
+            sj.world.column::<NavAgent>().get(ej).unwrap().status,
+            NavAgentStatus::Arrived,
+            "J-shaped barrier walker must exit cleanly via -Z"
+        );
+        assert!(
+            min_z_j < -0.9 && max_z_j < 0.1,
+            "J-shaped barrier must exit via -Z without colliding into +Z arm: min_z={min_z_j} max_z={max_z_j}"
+        );
+        for (id, init) in j_peers {
+            let cur = sj.world.column::<Transform>().get(id).unwrap().translation;
+            assert!(
+                cur.distance(init) <= 0.005,
+                "J-shaped barrier peer displaced by {}",
+                cur.distance(init)
+            );
+        }
+        assert!(sj.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+    }
+}

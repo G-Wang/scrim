@@ -3333,6 +3333,915 @@ fn find_corner_clearance_target(
     Ok(None)
 }
 
+/// Returns `true` when `aw` is genuinely stationary (zero preferred velocity AND either zero
+/// horizontal steered velocity or zero `max_speed`) so still-coasting peers in any status
+/// (including `Moving`, `Blocked`, `Stopping`, or repath-deferred `Idle`) are never misclassified
+/// as stationary barriers.
+#[inline]
+fn is_stationary_barrier_peer(aw: &AgentWork) -> bool {
+    aw.pref_vel == Vec3::ZERO
+        && ((aw.steered_vel.x == 0.0 && aw.steered_vel.z == 0.0) || aw.agent.max_speed <= 0.0)
+}
+
+#[inline]
+fn is_moving_barrier_avoider(aw: &AgentWork) -> bool {
+    matches!(
+        aw.agent.status,
+        NavAgentStatus::Moving | NavAgentStatus::Blocked
+    ) && aw.pref_vel != Vec3::ZERO
+        && aw.agent.max_speed > 0.0
+        && aw.agent.avoidance_weight > 0.0
+}
+
+#[inline]
+fn canon_zero_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn canon_zero_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Strict transitive lexicographic ordering over finite `f64` tuples (with `-0.0 == +0.0`).
+#[inline]
+fn cmp_f64_key<const N: usize>(a: &[f64; N], b: &[f64; N]) -> std::cmp::Ordering {
+    for i in 0..N {
+        let ord = canon_zero_f64(a[i]).total_cmp(&canon_zero_f64(b[i]));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Exact zero-trig `f64` intersections of two circles `(ax, az, r0)` and `(bx, bz, r1)`,
+/// including tangent contacts.
+fn two_circle_intersections_f64(
+    ax: f64,
+    az: f64,
+    r0: f64,
+    bx: f64,
+    bz: f64,
+    r1: f64,
+) -> [Option<[f64; 2]>; 2] {
+    if r0 <= 0.0 || r1 <= 0.0 {
+        return [None, None];
+    }
+    let dx = bx - ax;
+    let dz = bz - az;
+    let d_sq = dx * dx + dz * dz;
+    if !d_sq.is_finite() || d_sq <= 1e-24 {
+        return [None, None];
+    }
+    let d = d_sq.sqrt();
+    let eps = 1e-12 * dmath::max_f64(1.0, r0 + r1);
+    if d > r0 + r1 + eps || d < (r0 - r1).abs() - eps {
+        return [None, None];
+    }
+    let aa = ((r0 - r1) * (r0 + r1) + d_sq) / (2.0 * d);
+    let h_sq = dmath::max_f64(0.0, (r0 - aa) * (r0 + aa));
+    let inv_d = 1.0 / d;
+    let mx = ax + aa * dx * inv_d;
+    let mz = az + aa * dz * inv_d;
+    if h_sq <= 1e-24 {
+        return [Some([mx, mz]), None];
+    }
+    let h = h_sq.sqrt() * inv_d;
+    let rx = -dz * h;
+    let rz = dx * h;
+    [Some([mx + rx, mz + rz]), Some([mx - rx, mz - rz])]
+}
+
+/// Returns `true` iff the closed horizontal arrival disk `B(target, tol)` is completely covered
+/// by the union of the same-deck barrier members' forbidden overlap disks `B(au, r_i + r_u)`.
+///
+/// By planar circle-arrangement topology, `B(T, tol) \ ⋃ F_u` is non-empty iff at least one of
+/// `{T}`, farthest radial exits on `∂B(T, tol)`, `∂B(T, tol) ∩ ∂F_u`, or `∂F_u ∩ ∂F_v` inside
+/// `B(T, tol)` is clear of every `F_u`.
+fn arrival_disk_covered_by_members(
+    target: Vec3,
+    tol_f32: f32,
+    r_i: f32,
+    members: &[usize],
+    agents: &[AgentWork],
+) -> bool {
+    let tx = f64::from(target.x);
+    let tz = f64::from(target.z);
+    let tol = dmath::max_f64(0.0, f64::from(tol_f32));
+    let mut disks: Vec<(f64, f64, f64)> = Vec::new();
+    for &u in members {
+        let au = &agents[u];
+        if (target.y - au.pos.y).abs() > 1.5 {
+            continue;
+        }
+        let cx = f64::from(au.pos.x);
+        let cz = f64::from(au.pos.z);
+        let req = f64::from(r_i) + f64::from(au.agent.radius);
+        let dx = cx - tx;
+        let dz = cz - tz;
+        let d = (dx * dx + dz * dz).sqrt();
+        if d + tol < req - 1e-6 {
+            return true;
+        }
+        if d < req + tol + 1e-6 {
+            disks.push((cx, cz, req));
+        }
+    }
+    if disks.is_empty() {
+        return false;
+    }
+
+    let tol_lim = tol + 1e-7;
+    let tol_lim_sq = tol_lim * tol_lim;
+    let point_clear = |px: f64, pz: f64| -> bool {
+        let dtx = px - tx;
+        let dtz = pz - tz;
+        if dtx * dtx + dtz * dtz > tol_lim_sq {
+            return false;
+        }
+        disks.iter().all(|&(cx, cz, req)| {
+            let clear_r = dmath::max_f64(0.0, req - 1e-7);
+            let dcx = px - cx;
+            let dcz = pz - cz;
+            dcx * dcx + dcz * dcz >= clear_r * clear_r
+        })
+    };
+
+    if point_clear(tx, tz) {
+        return false;
+    }
+    if tol <= 1e-7 {
+        return true;
+    }
+
+    for &(cx, cz, req) in &disks {
+        let dx = tx - cx;
+        let dz = tz - cz;
+        let d = (dx * dx + dz * dz).sqrt();
+        let (ux, uz) = if d > 1e-12 {
+            (dx / d, dz / d)
+        } else {
+            (1.0, 0.0)
+        };
+        if point_clear(tx + ux * tol, tz + uz * tol) {
+            return false;
+        }
+        for pt in two_circle_intersections_f64(tx, tz, tol, cx, cz, req)
+            .into_iter()
+            .flatten()
+        {
+            if point_clear(pt[0], pt[1]) {
+                return false;
+            }
+        }
+    }
+    for a in 0..disks.len() {
+        let (ax, az, ra) = disks[a];
+        for &(bx, bz, rb) in &disks[(a + 1)..] {
+            for pt in two_circle_intersections_f64(ax, az, ra, bx, bz, rb)
+                .into_iter()
+                .flatten()
+            {
+                if point_clear(pt[0], pt[1]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if any eligible stationary peer blocks the 3D segment `a -> b`, using the exact
+/// surface height interpolated at the closest XZ projection parameter `t ∈ [0, 1]` (or the full
+/// `[min(ay, by) - 1.5, max(ay, by) + 1.5]` band on vertical stepped risers where `a.xz == b.xz`)
+/// for vertical isolation.
+///
+/// When `recede_origin` is `Some(origin)`, a peer already overlapping `origin` in 3D
+/// (`|qy - origin.y| <= 1.5` and `dist_xz(q, origin) < min_sep`) is exempted on sub-segments
+/// starting inside its disk (`dist_xz(q, a) < min_sep`) that move non-approaching (`ap · ab <= 0`),
+/// preserving triangulation/split invariance across coplanar portal seams while never exempting
+/// upper-deck peers on stepped portal risers or distant non-overlapping flanking members.
+#[allow(clippy::too_many_arguments)]
+fn segment_stationary_peer_blocked(
+    idx: usize,
+    agents: &[AgentWork],
+    stationary_flags: &[bool],
+    a: Vec3,
+    b: Vec3,
+    r_i: f32,
+    recede_origin: Option<Vec3>,
+) -> bool {
+    let ax = f64::from(a.x);
+    let ay = f64::from(a.y);
+    let az = f64::from(a.z);
+    let bx = f64::from(b.x);
+    let by = f64::from(b.y);
+    let bz = f64::from(b.z);
+    let abx = bx - ax;
+    let abz = bz - az;
+    let ab_len_sq = abx * abx + abz * abz;
+    for (q, aq) in agents.iter().enumerate() {
+        if q == idx || !stationary_flags[q] {
+            continue;
+        }
+        let qx = f64::from(aq.pos.x);
+        let qy = f64::from(aq.pos.y);
+        let qz = f64::from(aq.pos.z);
+        let apx = qx - ax;
+        let apz = qz - az;
+        let t = if ab_len_sq > 1e-24 {
+            dmath::clamp_f64((apx * abx + apz * abz) / ab_len_sq, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y_in_band = if ab_len_sq > 1e-24 {
+            let y_at_t = ay + (by - ay) * t;
+            (qy - y_at_t).abs() <= 1.5
+        } else {
+            qy >= dmath::min_f64(ay, by) - 1.5 && qy <= dmath::max_f64(ay, by) + 1.5
+        };
+        if !y_in_band {
+            continue;
+        }
+        let req = f64::from(r_i) + f64::from(aq.agent.radius);
+        let req_sq = req * req;
+        let dx = qx - (ax + abx * t);
+        let dz = qz - (az + abz * t);
+        if dx * dx + dz * dz < req_sq {
+            if let Some(origin) = recede_origin {
+                let ox = qx - f64::from(origin.x);
+                let oz = qz - f64::from(origin.z);
+                if (qy - f64::from(origin.y)).abs() <= 1.5
+                    && ox * ox + oz * oz < req_sq
+                    && apx * apx + apz * apz < req_sq
+                    && apx * abx + apz * abz <= 0.0
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+struct StationaryBarrierBypass {
+    vel: Vec3,
+    /// Sorted agent indices in the bypassed stationary peer barrier component.
+    members: Vec<usize>,
+}
+
+enum BarrierLegProbe {
+    /// Reached `end` cleanly on walkable polygons with zero obstacle or stationary-peer hits.
+    Clear(NavPoint),
+    /// Hit a navmesh wall at `hit_np` before reaching `end`, with zero obstacle or stationary-peer
+    /// hits along every piecewise-linear surface sub-segment up to `hit_np`.
+    WallHit(NavPoint),
+    /// Blocked by a dynamic obstacle or stationary peer on a surface sub-segment.
+    Blocked,
+}
+
+/// Probes a local bypass leg from `start_np` to `end` along the exact piecewise-linear navmesh
+/// surface via `raycast_nav_checked` (including non-planar fan diagonals, stepped portal risers,
+/// and the final segment up to `hit.point` when hitting a wall), checking both dynamic obstacles
+/// (regardless of `blocks_path`) and all stationary peers against every individual sub-segment.
+#[allow(clippy::too_many_arguments)]
+fn barrier_segment_probe(
+    mesh: &NavMesh,
+    obs_footprints: &[ObstacleFootprint],
+    start_np: NavPoint,
+    end: Vec3,
+    idx: usize,
+    agents: &[AgentWork],
+    stationary_flags: &[bool],
+    allow_start_receding: bool,
+) -> Result<BarrierLegProbe, Error> {
+    let agent = &agents[idx].agent;
+    let recede_origin = allow_start_receding.then_some(start_np.pos);
+    let (hit, blocked) = raycast_nav_checked(mesh, start_np, end, agent.mask, |a, b| {
+        let obs_hit = obs_footprints.iter().any(|obs| {
+            obs.blocked_interval_on_segment(a, b, agent.radius)
+                .is_some()
+        });
+        obs_hit
+            || segment_stationary_peer_blocked(
+                idx,
+                agents,
+                stationary_flags,
+                a,
+                b,
+                agent.radius,
+                recede_origin,
+            )
+    })?;
+    if blocked {
+        return Ok(BarrierLegProbe::Blocked);
+    }
+    let end_np = NavPoint {
+        pos: hit.point,
+        poly: hit.poly,
+        dist_sq: 0.0,
+    };
+    if !hit.hit_wall {
+        Ok(BarrierLegProbe::Clear(end_np))
+    } else {
+        Ok(BarrierLegProbe::WallHit(end_np))
+    }
+}
+
+/// Stateless stationary-peer barrier tangent bypass for Step 4 local avoidance.
+///
+/// Detects when `>= 2` connected stationary peers form an impassable barrier across agent
+/// `idx`'s forward corridor (symmetric `f64` center-to-center distance
+/// `< (2 * r_i + 0.08) + (r_u + r_v)`, i.e. clear pairwise gap `< 2 * r_i + 0.08`, bounded within
+/// `bfs_reach = max(4 * neighbor_dist, 24.0)`), verifies clear piecewise-linear surface +
+/// obstacle + stationary-peer passing lanes around the `+right` and `-right` ends (2-leg L-path,
+/// 3-leg corridor wall-hug path, and doorway-funnel diagonal), selects the closer valid end using
+/// strict transitive `f64` keys (with canonical `+right` tie-breaking and a small cost penalty for
+/// tighter pad tiers so wide lanes beat wall-scraping passes), and returns a smooth tangent/diagonal
+/// bypass velocity alongside the sorted barrier member indices. When neither side is passable,
+/// emits a cancellation-free Citardauq discrete-Euler kinematic braking approach along `fwd`
+/// (`d_stop(v) = v^2 / (2a) + v * dt <= front_clear`) that halts cleanly `0.08 m` in front of
+/// genuinely sealed barriers without overshooting or bulldozing idle peers whenever the agent
+/// enters `cfg.neighbor_dist` within its stopping envelope (`v_entry <= brake_v(front_clear_entry)`,
+/// e.g. `cfg.neighbor_dist >= max_speed^2 / (2 * max_accel) + max_speed * dt + r_i + r_peer + 0.08`).
+/// Returns `None` for single peers, passable gaps, or final targets whose arrival disk is
+/// completely covered by the barrier peers.
+fn compute_stationary_barrier_bypass(
+    idx: usize,
+    agents: &[AgentWork],
+    stationary_flags: &[bool],
+    mesh: &NavMesh,
+    obs_footprints: &[ObstacleFootprint],
+    cfg: &NavConfig,
+    dt: f32,
+) -> Result<Option<StationaryBarrierBypass>, Error> {
+    let ai = &agents[idx];
+    if !is_moving_barrier_avoider(ai) {
+        return Ok(None);
+    }
+
+    let pref_speed = (ai.pref_vel.x * ai.pref_vel.x + ai.pref_vel.z * ai.pref_vel.z).sqrt();
+    if pref_speed <= 1e-5 {
+        return Ok(None);
+    }
+    let fwd = Vec3::new(ai.pref_vel.x / pref_speed, 0.0, ai.pref_vel.z / pref_speed);
+    let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+    let fwd_x64 = f64::from(fwd.x);
+    let fwd_z64 = f64::from(fwd.z);
+    let right_x64 = f64::from(right.x);
+    let right_z64 = f64::from(right.z);
+
+    let wp = ai
+        .agent
+        .path
+        .get(ai.agent.waypoint_index as usize)
+        .copied()
+        .or(ai.agent.target);
+    let seg_len = wp
+        .map(|p| dist_sq_xz(ai.pos, p).sqrt())
+        .unwrap_or(cfg.neighbor_dist);
+    if seg_len <= 1e-4 {
+        return Ok(None);
+    }
+
+    let on_last_wp = (ai.agent.waypoint_index as usize) + 1 >= ai.agent.path.len();
+    let reach_stop = if on_last_wp {
+        dmath::max(0.0, seg_len - ai.agent.arrival_tolerance)
+    } else {
+        seg_len
+    };
+    let brake_look = (pref_speed * pref_speed) / dmath::max(2.0 * ai.agent.max_accel, 1e-4)
+        + pref_speed * dt
+        + ai.agent.radius
+        + 0.25;
+    let look_dist = dmath::min(
+        cfg.neighbor_dist,
+        dmath::min(
+            reach_stop,
+            dmath::max(
+                pref_speed * ai.agent.avoidance_horizon + ai.agent.radius + 1.0,
+                brake_look,
+            ),
+        ),
+    );
+    let neighbor_dist_sq = f64::from(cfg.neighbor_dist) * f64::from(cfg.neighbor_dist);
+
+    // 1. Find the closest forward-blocking stationary peer using a strict transitive `f64` key
+    //    `(d2, |lat|, -lat, long, y, radius)` so seed selection is 100% spawn-order invariant.
+    let mut seed: Option<(usize, [f64; 6])> = None;
+    for (j, aj) in agents.iter().enumerate() {
+        if j == idx || !stationary_flags[j] || (ai.pos.y - aj.pos.y).abs() > 1.5 {
+            continue;
+        }
+        let rel_x = f64::from(aj.pos.x) - f64::from(ai.pos.x);
+        let rel_z = f64::from(aj.pos.z) - f64::from(ai.pos.z);
+        let d2 = rel_x * rel_x + rel_z * rel_z;
+        if d2 > neighbor_dist_sq {
+            continue;
+        }
+        let min_sep = f64::from(ai.agent.radius) + f64::from(aj.agent.radius);
+        let long = rel_x * fwd_x64 + rel_z * fwd_z64;
+        let lat = rel_x * right_x64 + rel_z * right_z64;
+        if long > -min_sep * 0.25
+            && long <= f64::from(look_dist) + min_sep
+            && lat.abs() < min_sep + 0.12
+        {
+            let key = [
+                d2,
+                lat.abs(),
+                -lat,
+                long,
+                f64::from(aj.pos.y),
+                f64::from(aj.agent.radius),
+            ];
+            let better = match seed {
+                None => true,
+                Some((_, ref best_key)) => cmp_f64_key(&key, best_key) == std::cmp::Ordering::Less,
+            };
+            if better {
+                seed = Some((j, key));
+            }
+        }
+    }
+    let Some((seed_idx, _)) = seed else {
+        return Ok(None);
+    };
+
+    // 2. Expand connected impassable stationary-peer barrier via BFS from `seed_idx` using a
+    //    symmetric `f64` adjacency predicate commutative in `(u, v)`.
+    let bfs_reach = dmath::max_f64(f64::from(cfg.neighbor_dist) * 4.0, 24.0);
+    let bfs_reach_sq = bfs_reach * bfs_reach;
+    let base_gap_f64 = 2.0 * f64::from(ai.agent.radius) + 0.08;
+    let mut visited = vec![false; agents.len()];
+    let mut members = Vec::new();
+    visited[seed_idx] = true;
+    members.push(seed_idx);
+    let mut head = 0usize;
+    while head < members.len() {
+        let u = members[head];
+        head += 1;
+        let au = &agents[u];
+        let ux = f64::from(au.pos.x);
+        let uz = f64::from(au.pos.z);
+        let ur = f64::from(au.agent.radius);
+        for (v, av) in agents.iter().enumerate() {
+            if v == idx || visited[v] || !stationary_flags[v] {
+                continue;
+            }
+            if (ai.pos.y - av.pos.y).abs() > 1.5 || (au.pos.y - av.pos.y).abs() > 1.5 {
+                continue;
+            }
+            let dax = f64::from(av.pos.x) - f64::from(ai.pos.x);
+            let daz = f64::from(av.pos.z) - f64::from(ai.pos.z);
+            if dax * dax + daz * daz > bfs_reach_sq {
+                continue;
+            }
+            let duv_x = f64::from(av.pos.x) - ux;
+            let duv_z = f64::from(av.pos.z) - uz;
+            let gap_limit = base_gap_f64 + (ur + f64::from(av.agent.radius));
+            if duv_x * duv_x + duv_z * duv_z < gap_limit * gap_limit {
+                visited[v] = true;
+                members.push(v);
+            }
+        }
+    }
+    if members.len() < 2 {
+        return Ok(None);
+    }
+    members.sort_unstable();
+
+    // 3. Do not orbit a final target whose arrival disk is completely covered by the barrier peers.
+    if on_last_wp
+        && let Some(target) = ai.agent.target
+        && arrival_disk_covered_by_members(
+            target,
+            ai.agent.arrival_tolerance,
+            ai.agent.radius,
+            &members,
+            agents,
+        )
+    {
+        return Ok(None);
+    }
+
+    // 4. Project barrier members into `(fwd, right)` in `f64` using strict transitive keys to
+    //    locate both ends and the closest front edge independent of spawn order.
+    let mut pos_end = members[0];
+    let mut pos_key = [f64::NEG_INFINITY; 4];
+    let mut pos_extent = f32::NEG_INFINITY;
+    let mut pos_end_long = f32::NEG_INFINITY;
+    let mut neg_end = members[0];
+    let mut neg_key = [f64::NEG_INFINITY; 4];
+    let mut neg_extent = f32::INFINITY;
+    let mut neg_end_long = f32::NEG_INFINITY;
+    let mut max_long_in_barrier = f32::NEG_INFINITY;
+    let mut min_front_edge = f32::INFINITY;
+
+    for &u in &members {
+        let au = &agents[u];
+        let rel_x = f64::from(au.pos.x) - f64::from(ai.pos.x);
+        let rel_z = f64::from(au.pos.z) - f64::from(ai.pos.z);
+        let long_u64 = rel_x * fwd_x64 + rel_z * fwd_z64;
+        let lat_u64 = rel_x * right_x64 + rel_z * right_z64;
+        let r_u64 = f64::from(au.agent.radius);
+        let long_u = long_u64 as f32;
+        let lat_u = lat_u64 as f32;
+        let r_u = au.agent.radius;
+
+        let ext_pos64 = lat_u64 + r_u64;
+        let cand_pos = [ext_pos64, long_u64, r_u64, f64::from(au.pos.y)];
+        if cmp_f64_key(&cand_pos, &pos_key) == std::cmp::Ordering::Greater {
+            pos_key = cand_pos;
+            pos_extent = ext_pos64 as f32;
+            pos_end = u;
+            pos_end_long = long_u;
+        }
+        let ext_neg64 = lat_u64 - r_u64;
+        let cand_neg = [-ext_neg64, long_u64, r_u64, f64::from(au.pos.y)];
+        if cmp_f64_key(&cand_neg, &neg_key) == std::cmp::Ordering::Greater {
+            neg_key = cand_neg;
+            neg_extent = ext_neg64 as f32;
+            neg_end = u;
+            neg_end_long = long_u;
+        }
+        max_long_in_barrier = dmath::max(max_long_in_barrier, long_u + r_u);
+        if long_u > 0.0 && lat_u.abs() < ai.agent.radius + r_u + 0.16 {
+            min_front_edge = dmath::min(min_front_edge, long_u - r_u);
+        }
+    }
+
+    // 5. Validate `+right` and `-right` bypass lanes against navmesh walls, obstacles, and peers.
+    let use_surface = cfg.snap_to_surface && !mesh.is_empty();
+    let start_np = if use_surface {
+        match nearest_point(mesh, ai.pos, cfg.max_vertical_snap, ai.agent.mask)? {
+            Some(np) => Some(np),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    #[derive(Clone, Copy)]
+    struct SideOption {
+        side: f32,
+        lat_target: f32,
+        cost: f32,
+        side_long: f32,
+        shoulder_long: f32,
+        use_diag: bool,
+    }
+
+    let nose_to_nose = min_front_edge.is_finite() && min_front_edge < ai.agent.radius + 0.04;
+    let check_side = |side: f32| -> Result<Option<SideOption>, Error> {
+        let (end_u, end_extent, long_end) = if side > 0.0 {
+            (pos_end, pos_extent, pos_end_long)
+        } else {
+            (neg_end, neg_extent, neg_end_long)
+        };
+        let r_end = agents[end_u].agent.radius;
+        let shoulder_long = dmath::clamp(long_end, 0.0, seg_len);
+        let min_pass = dmath::min(0.25, seg_len);
+        let desired_pass = dmath::max(
+            dmath::max(
+                long_end + ai.agent.radius + r_end,
+                max_long_in_barrier + ai.agent.radius,
+            ),
+            min_pass,
+        );
+        let pass_long = dmath::clamp(desired_pass, min_pass, seg_len);
+        let side_longs: &[f32] = if nose_to_nose {
+            &[0.0, -(ai.agent.radius + 0.55)]
+        } else {
+            &[0.0]
+        };
+
+        for (pad, pad_penalty) in [
+            (0.18_f32, 0.0_f32),
+            (0.06_f32, 0.25_f32),
+            (0.01_f32, 0.45_f32),
+        ] {
+            let raw_lat = if side > 0.0 {
+                end_extent + ai.agent.radius + pad
+            } else {
+                end_extent - ai.agent.radius - pad
+            };
+            // If `side * raw_lat <= 0`, the agent is already laterally clear of this end by at
+            // least `pad`, so the lane runs straight ahead along `fwd` (`lat_target = 0`).
+            let lat_target = if side > 0.0 {
+                dmath::max(0.0, raw_lat)
+            } else {
+                dmath::min(0.0, raw_lat)
+            };
+            let p_shoulder = ai.pos + fwd * shoulder_long + right * lat_target;
+            let p_pass = ai.pos + fwd * pass_long + right * lat_target;
+            if !vec3_in_range(p_shoulder, -MAX_NAV_COORD, MAX_NAV_COORD)
+                || !vec3_in_range(p_pass, -MAX_NAV_COORD, MAX_NAV_COORD)
+            {
+                continue;
+            }
+
+            let mut l_ok_long: Option<f32> = None;
+            let mut diag_ok = false;
+
+            if let Some(snp) = start_np {
+                for &side_long in side_longs {
+                    let p_side = ai.pos + fwd * side_long + right * lat_target;
+                    if !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD) {
+                        continue;
+                    }
+                    let p_side_y = Vec3::new(p_side.x, snp.pos.y, p_side.z);
+                    match barrier_segment_probe(
+                        mesh,
+                        obs_footprints,
+                        snp,
+                        p_side_y,
+                        idx,
+                        agents,
+                        stationary_flags,
+                        true,
+                    )? {
+                        BarrierLegProbe::Clear(side_np) => {
+                            let p_pass_y = Vec3::new(p_pass.x, side_np.pos.y, p_pass.z);
+                            if matches!(
+                                barrier_segment_probe(
+                                    mesh,
+                                    obs_footprints,
+                                    side_np,
+                                    p_pass_y,
+                                    idx,
+                                    agents,
+                                    stationary_flags,
+                                    false,
+                                )?,
+                                BarrierLegProbe::Clear(_)
+                            ) {
+                                l_ok_long = Some(side_long);
+                                break;
+                            }
+                        }
+                        BarrierLegProbe::WallHit(wall_np) if side_long == 0.0 => {
+                            // When `fwd` tilts slightly away from an open wall, `p_side` can poke
+                            // past the wall even though hugging the wall
+                            // (`snp -> wall_np -> p_shoulder -> p_pass`) fits strictly inside and
+                            // clears all obstacles and stationary peers on every surface sub-segment.
+                            let lat_prog = ((wall_np.pos.x - snp.pos.x) * right.x
+                                + (wall_np.pos.z - snp.pos.z) * right.z)
+                                * side;
+                            if lat_prog > 1e-3 {
+                                let p_sh_y = Vec3::new(p_shoulder.x, wall_np.pos.y, p_shoulder.z);
+                                if let BarrierLegProbe::Clear(sh_np) = barrier_segment_probe(
+                                    mesh,
+                                    obs_footprints,
+                                    wall_np,
+                                    p_sh_y,
+                                    idx,
+                                    agents,
+                                    stationary_flags,
+                                    false,
+                                )? {
+                                    let p_pass_y = Vec3::new(p_pass.x, sh_np.pos.y, p_pass.z);
+                                    if matches!(
+                                        barrier_segment_probe(
+                                            mesh,
+                                            obs_footprints,
+                                            sh_np,
+                                            p_pass_y,
+                                            idx,
+                                            agents,
+                                            stationary_flags,
+                                            false,
+                                        )?,
+                                        BarrierLegProbe::Clear(_)
+                                    ) {
+                                        l_ok_long = Some(0.0);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        BarrierLegProbe::WallHit(_) | BarrierLegProbe::Blocked => {}
+                    }
+                }
+                if l_ok_long.is_none() {
+                    let p_sh_y = Vec3::new(p_shoulder.x, snp.pos.y, p_shoulder.z);
+                    if let BarrierLegProbe::Clear(sh_np) = barrier_segment_probe(
+                        mesh,
+                        obs_footprints,
+                        snp,
+                        p_sh_y,
+                        idx,
+                        agents,
+                        stationary_flags,
+                        true,
+                    )? {
+                        let p_pass_y = Vec3::new(p_pass.x, sh_np.pos.y, p_pass.z);
+                        if matches!(
+                            barrier_segment_probe(
+                                mesh,
+                                obs_footprints,
+                                sh_np,
+                                p_pass_y,
+                                idx,
+                                agents,
+                                stationary_flags,
+                                false,
+                            )?,
+                            BarrierLegProbe::Clear(_)
+                        ) {
+                            diag_ok = true;
+                        }
+                    }
+                }
+            } else {
+                let seg_clear = |a: Vec3, b: Vec3, allow_receding: bool| -> bool {
+                    let obs_hit = obs_footprints.iter().any(|obs| {
+                        obs.blocked_interval_on_segment(a, b, ai.agent.radius)
+                            .is_some()
+                    });
+                    !obs_hit
+                        && !segment_stationary_peer_blocked(
+                            idx,
+                            agents,
+                            stationary_flags,
+                            a,
+                            b,
+                            ai.agent.radius,
+                            allow_receding.then_some(ai.pos),
+                        )
+                };
+                for &side_long in side_longs {
+                    let p_side = ai.pos + fwd * side_long + right * lat_target;
+                    if !vec3_in_range(p_side, -MAX_NAV_COORD, MAX_NAV_COORD) {
+                        continue;
+                    }
+                    if seg_clear(ai.pos, p_side, true) && seg_clear(p_side, p_pass, false) {
+                        l_ok_long = Some(side_long);
+                        break;
+                    }
+                }
+                if l_ok_long.is_none()
+                    && seg_clear(ai.pos, p_shoulder, true)
+                    && seg_clear(p_shoulder, p_pass, false)
+                {
+                    diag_ok = true;
+                }
+            }
+
+            if let Some(side_long) = l_ok_long {
+                return Ok(Some(SideOption {
+                    side,
+                    lat_target,
+                    cost: lat_target.abs() + pad_penalty,
+                    side_long,
+                    shoulder_long,
+                    use_diag: false,
+                }));
+            }
+            if diag_ok {
+                return Ok(Some(SideOption {
+                    side,
+                    lat_target,
+                    cost: lat_target.abs() + pad_penalty,
+                    side_long: 0.0,
+                    shoulder_long,
+                    use_diag: true,
+                }));
+            }
+        }
+        Ok(None)
+    };
+
+    let opt_pos = check_side(1.0)?;
+    let opt_neg = check_side(-1.0)?;
+    let chosen = match (opt_pos, opt_neg) {
+        (None, None) => {
+            if !min_front_edge.is_finite() {
+                return Ok(None);
+            }
+            // Both sides of the barrier are blocked (e.g., a wall-to-wall sealed corridor or a
+            // doorway not yet exited). Approach smoothly along `fwd` using the cancellation-free
+            // Citardauq discrete-Euler stopping envelope `v^2 / (2a) + v * dt <= front_clear`
+            // (rounded down in `f32`), guaranteeing `v * dt <= front_clear` and zero overshoot
+            // past the `0.08 m` standoff whenever the agent enters `cfg.neighbor_dist` within its
+            // stopping envelope (`v_entry <= brake_v(front_clear_entry)`).
+            let front_clear = min_front_edge - (ai.agent.radius + 0.08);
+            let vel = if front_clear > 0.0 {
+                let a = f64::from(ai.agent.max_accel);
+                let d = f64::from(front_clear);
+                let dt64 = f64::from(dt);
+                let dv = a * dt64;
+                let denom = (dv * dv + 2.0 * a * d).sqrt() + dv;
+                let brake_v64 = if denom > 0.0 {
+                    (2.0 * a * d) / denom
+                } else {
+                    0.0
+                };
+                let mut brake_v = brake_v64 as f32;
+                while brake_v > 0.0 {
+                    let v = f64::from(brake_v);
+                    if v * v / (2.0 * a) + v * dt64 <= d {
+                        break;
+                    }
+                    brake_v = dmath::max(0.0, brake_v.next_down());
+                }
+                let approach_speed = dmath::min(pref_speed, dmath::max(0.0, brake_v));
+                if approach_speed > 0.0 {
+                    Vec3::new(
+                        canon_zero_f32(fwd.x * approach_speed),
+                        0.0,
+                        canon_zero_f32(fwd.z * approach_speed),
+                    )
+                } else {
+                    Vec3::ZERO
+                }
+            } else {
+                Vec3::ZERO
+            };
+            return Ok(Some(StationaryBarrierBypass { vel, members }));
+        }
+        (Some(p), None) => p,
+        (None, Some(n)) => n,
+        (Some(p), Some(n)) => {
+            if p.cost <= n.cost + 0.10 {
+                p
+            } else {
+                n
+            }
+        }
+    };
+
+    // 6. Compute smooth tangent/diagonal bypass velocity without cutting across unvalidated
+    //    corners, obstacles, or flanking barrier members.
+    let aim = if chosen.lat_target.abs() <= 1e-4 {
+        fwd
+    } else if chosen.use_diag {
+        fwd * chosen.shoulder_long + right * chosen.lat_target
+    } else if chosen.side_long < 0.0 {
+        fwd * chosen.side_long + right * chosen.lat_target
+    } else {
+        let mut fwd_step = if min_front_edge.is_finite() {
+            let front_clear = min_front_edge - (ai.agent.radius + 0.18);
+            if front_clear > 0.0 {
+                dmath::min(front_clear, chosen.shoulder_long)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if fwd_step > 1e-4 {
+            let p_aim = ai.pos + fwd * fwd_step + right * chosen.lat_target;
+            let shortcut_clear = if !vec3_in_range(p_aim, -MAX_NAV_COORD, MAX_NAV_COORD) {
+                false
+            } else if let Some(snp) = start_np {
+                let p_aim_y = Vec3::new(p_aim.x, snp.pos.y, p_aim.z);
+                matches!(
+                    barrier_segment_probe(
+                        mesh,
+                        obs_footprints,
+                        snp,
+                        p_aim_y,
+                        idx,
+                        agents,
+                        stationary_flags,
+                        true,
+                    )?,
+                    BarrierLegProbe::Clear(_)
+                )
+            } else {
+                let obs_hit = obs_footprints.iter().any(|obs| {
+                    obs.blocked_interval_on_segment(ai.pos, p_aim, ai.agent.radius)
+                        .is_some()
+                });
+                !obs_hit
+                    && !segment_stationary_peer_blocked(
+                        idx,
+                        agents,
+                        stationary_flags,
+                        ai.pos,
+                        p_aim,
+                        ai.agent.radius,
+                        Some(ai.pos),
+                    )
+            };
+            if !shortcut_clear {
+                fwd_step = 0.0;
+            }
+        }
+        fwd * fwd_step + right * chosen.lat_target
+    };
+    let dir = try_normalize_xz(aim).unwrap_or(right * chosen.side);
+    let vel = Vec3::new(
+        canon_zero_f32(dir.x * pref_speed),
+        0.0,
+        canon_zero_f32(dir.z * pref_speed),
+    );
+
+    Ok(Some(StationaryBarrierBypass { vel, members }))
+}
+
 /// Deterministic fixed-timestep navigation system scheduled as `nav::step`.
 pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let dt = ctx.dt();
@@ -4107,6 +5016,37 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let neighbor_dist_sq = cfg.neighbor_dist * cfg.neighbor_dist;
 
     if cfg.avoidance_iterations > 0 {
+        let mut barrier_bypasses: Vec<Option<StationaryBarrierBypass>> = Vec::new();
+        let stationary_count = agents
+            .iter()
+            .filter(|a| is_stationary_barrier_peer(a))
+            .count();
+        let has_moving_avoider = agents.iter().any(is_moving_barrier_avoider);
+        if stationary_count >= 2 && has_moving_avoider {
+            let stationary_flags: Vec<bool> =
+                agents.iter().map(is_stationary_barrier_peer).collect();
+            barrier_bypasses.reserve(n_agents);
+            for (i, vel_slot) in vel_work.iter_mut().enumerate() {
+                let bypass = if is_moving_barrier_avoider(&agents[i]) {
+                    compute_stationary_barrier_bypass(
+                        i,
+                        &agents,
+                        &stationary_flags,
+                        &mesh,
+                        &obs_footprints,
+                        &cfg,
+                        dt,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(ref b) = bypass {
+                    *vel_slot = b.vel;
+                }
+                barrier_bypasses.push(bypass);
+            }
+        }
+
         let mut next_vel = vel_work.clone();
         for _ in 0..avoidance_passes {
             for i in 0..n_agents {
@@ -4135,6 +5075,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 } else {
                     (0.0, ai.agent.max_speed)
                 };
+
+                let bypass_ref = barrier_bypasses.get(i).and_then(|o| o.as_ref());
+                let base_vel = bypass_ref.map_or(ai.pref_vel, |b| b.vel);
+                let bypass_members = bypass_ref.map(|b| b.members.as_slice());
 
                 let mut steer = Vec3::ZERO;
                 let cur_v = if is_stopping {
@@ -4173,6 +5117,13 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         };
                         let pen = (min_sep + 0.05) - dist;
                         steer += away * (pen / dmath::max(dt, 0.05) * weight * 1.5);
+                    }
+
+                    // When routing around a connected stationary-peer barrier, skip conflicting
+                    // per-peer predictive CPA pushes from members of that barrier so the tangent
+                    // bypass velocity does not stall or oscillate against barrier interiors.
+                    if bypass_members.is_some_and(|m| m.binary_search(&j).is_ok()) {
+                        continue;
                     }
 
                     // Predictive time-to-closest-approach avoidance.
@@ -4279,8 +5230,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     } else if let Some((n, pen)) = obs.push_out_xz(pred_pos, ai.agent.radius + 0.12)
                     {
                         // Tangential deflection around obstacle in the direction of preferred
-                        // (or current braking) motion.
-                        let dir_ref = if is_stopping { cur_v } else { ai.pref_vel };
+                        // (or current braking / barrier-bypass) motion.
+                        let dir_ref = if is_stopping { cur_v } else { base_vel };
                         let t1 = Vec3::new(-n.z, 0.0, n.x);
                         let t_dir = if t1.x * dir_ref.x + t1.z * dir_ref.z >= 0.0 {
                             t1
@@ -4301,7 +5252,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     // termination to `Idle` even under huge obstacle pushes or wall pinning.
                     next_vel[i] = project_stopping_steer(ai.steered_vel, steer, brake_speed_cap);
                 } else {
-                    next_vel[i] = clamp_xz_length(ai.pref_vel + steer, ai.agent.max_speed);
+                    next_vel[i] = clamp_xz_length(base_vel + steer, ai.agent.max_speed);
                 }
             }
             vel_work.copy_from_slice(&next_vel);
@@ -9111,6 +10062,1712 @@ mod tests {
                 );
             assert!(s3_blk.push_out_xz(p3, 0.3).is_none());
             assert!(s3_blk.blocked_interval_on_segment(w_cur, p3, 0.3).is_none());
+        }
+    }
+
+    #[test]
+    fn issue_347_stationary_barrier_bypass_unit_invariants() {
+        use crate::{MAX_NAV_COORD, NavConfig, NavMesh, PolyInput};
+
+        let dt = 1.0_f32 / 30.0;
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let open_quad = NavMesh::from_polys(
+            vec![
+                p(-10.0, -10.0),
+                p(-10.0, 10.0),
+                p(10.0, 10.0),
+                p(10.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let cfg = NavConfig::default();
+
+        let make_work = |id: u32, pos: Vec3, radius: f32, pref_vel: Vec3, target: Option<Vec3>| {
+            let mut ag = NavAgent::new(radius, 2.0);
+            if let Some(t) = target {
+                ag = ag.with_target(t);
+                ag.status = NavAgentStatus::Moving;
+                ag.path = vec![t];
+                ag.waypoint_index = 0;
+            }
+            let old_agent = ag.clone();
+            super::AgentWork {
+                entity: Entity::new(id, 0),
+                pos,
+                old_pos: pos,
+                nav_point: None,
+                agent: ag,
+                old_agent,
+                steered_vel: pref_vel,
+                pref_vel,
+                unperturbed_vel: false,
+            }
+        };
+
+        // 1. Single stationary peer never triggers barrier bypass.
+        {
+            let agents = vec![
+                make_work(
+                    1,
+                    p(-2.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let res = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap();
+            assert!(res.is_none(), "single peer must return None");
+        }
+
+        // 2. Passable 1.5 m gap between 2 peers returns None (not connected in BFS).
+        {
+            let agents = vec![
+                make_work(
+                    1,
+                    p(-2.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.75), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let res = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap();
+            assert!(res.is_none(), "1.5 m passable gap must return None");
+        }
+
+        // 3. Single-peer and multi-peer union-covered final targets return None; reachable side
+        //    target `(0, 0.90)` beside `(0, ±0.40)` returns Some.
+        for (r, tol, peer_z, tgt) in [
+            (0.34_f32, 0.25_f32, 0.40_f32, p(0.0, 0.0)),
+            (0.34, 0.25, 0.40, p(0.0, 0.4)),
+            // Multi-peer union coverage (no single peer covers B(T, tol), union does):
+            (0.40, 0.25, 0.60, p(0.0, 0.0)),
+            (0.34, 0.25, 0.50, p(0.0, 0.0)),
+            (0.34, 0.30, 0.40, p(0.0, 0.0)),
+        ] {
+            let mut w = make_work(1, p(-2.0, 0.0), r, Vec3::new(2.0, 0.0, 0.0), Some(tgt));
+            w.agent.arrival_tolerance = tol;
+            let agents = vec![
+                w,
+                make_work(2, p(0.0, -peer_z), r, Vec3::ZERO, None),
+                make_work(3, p(0.0, peer_z), r, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let res = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap();
+            assert!(
+                res.is_none(),
+                "union-occupied target (r={r}, tol={tol}, peer_z={peer_z}, tgt={tgt:?}) must return None"
+            );
+        }
+        // Positive control: reachable target `(0, 0.90)` with `tol = 0.25` has clear arrival point `(0, 1.15)`.
+        {
+            let mut w = make_work(
+                1,
+                p(-2.0, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(0.0, 0.90)),
+            );
+            w.agent.arrival_tolerance = 0.25;
+            let agents = vec![
+                w,
+                make_work(2, p(0.0, -0.40), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.40), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let res = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap();
+            assert!(
+                res.is_some(),
+                "partially overlapping but reachable target (0, 0.90) must still bypass"
+            );
+        }
+
+        // 4. `is_stationary_barrier_peer` rejects still-coasting `Idle`, `Stopping`, `Blocked`,
+        //    and `Moving` agents with `pref_vel == ZERO` and non-zero horizontal `steered_vel`,
+        //    while accepting resting peers and `max_speed == 0.0`.
+        {
+            for st in [
+                NavAgentStatus::Idle,
+                NavAgentStatus::Stopping,
+                NavAgentStatus::Blocked,
+                NavAgentStatus::Moving,
+            ] {
+                let mut coasting = make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None);
+                coasting.agent.status = st;
+                coasting.agent.max_speed = 5.0;
+                coasting.steered_vel = Vec3::new(4.0, 0.0, 0.0);
+                assert!(
+                    !super::is_stationary_barrier_peer(&coasting),
+                    "coasting {st:?} agent with steered_vel=(4,0,0) must NOT be stationary"
+                );
+            }
+            let mut zero_speed_blocked = make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None);
+            zero_speed_blocked.agent.status = NavAgentStatus::Blocked;
+            zero_speed_blocked.agent.max_speed = 0.0;
+            zero_speed_blocked.steered_vel = Vec3::new(2.0, 0.0, 0.0);
+            assert!(super::is_stationary_barrier_peer(&zero_speed_blocked));
+
+            let mut walker = make_work(
+                1,
+                p(-2.0, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(p(5.0, 0.0)),
+            );
+            walker.agent.status = NavAgentStatus::Stopping;
+            let agents = vec![
+                walker,
+                make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.4), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            assert!(
+                super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents,
+                    &flags,
+                    &open_quad,
+                    &[],
+                    &cfg,
+                    dt,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 5. Sealed wall-to-wall corridor emits exact discrete-Euler kinematic braking standoff
+        //    (`v * dt <= front_clear`, exact `Vec3::ZERO` with canonical `+0.0` at/inside `0.08 m`).
+        {
+            let sealed = NavMesh::from_polys(
+                vec![p(-6.0, -1.2), p(-6.0, 1.2), p(6.0, 1.2), p(6.0, -1.2)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            // At x = -0.76, min_front_edge = 0.76 - 0.34 = 0.42 <= r_i + 0.08 = 0.42 -> exact halt.
+            let agents = vec![
+                make_work(
+                    1,
+                    p(-0.76, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.75), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(4, p(0.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &sealed,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("sealed corridor close-range must emit braking standoff");
+            assert_eq!(b.vel.to_array().map(f32::to_bits), [0u32, 0u32, 0u32]);
+            assert_eq!(b.members, vec![1, 2, 3]);
+
+            // Approaching from +X (`fwd = -X`, `front_clear = 0.0`) must canonicalize `-0.0` to `+0.0`.
+            let agents_neg = vec![
+                make_work(
+                    1,
+                    p(0.76, 0.0),
+                    0.34,
+                    Vec3::new(-2.0, 0.0, 0.0),
+                    Some(p(-4.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.75), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(4, p(0.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_neg: Vec<bool> = agents_neg
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_neg = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_neg,
+                &flags_neg,
+                &sealed,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("sealed corridor -X halt");
+            assert_eq!(b_neg.vel.to_array().map(f32::to_bits), [0u32, 0u32, 0u32]);
+
+            // At `front_clear = 0.50 m` with `max_speed = 5.0, max_accel = 25.0`, verify discrete
+            // stopping envelope `v^2/(2a) + v*dt <= front_clear` (`v * dt <= front_clear`).
+            let mut fast = make_work(
+                1,
+                p(-1.26, 0.0),
+                0.34,
+                Vec3::new(5.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            );
+            fast.agent.max_speed = 5.0;
+            fast.agent.max_accel = 25.0;
+            let agents_mid = vec![
+                fast,
+                make_work(2, p(0.0, -0.75), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(4, p(0.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_mid: Vec<bool> = agents_mid
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_mid = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_mid,
+                &flags_mid,
+                &sealed,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("sealed corridor mid-range braking");
+            let front_clear_mid = (1.26_f32 - 0.34_f32) - (0.34_f32 + 0.08_f32);
+            let v = b_mid.vel.x as f64;
+            let stop_d = v * v / (2.0 * 25.0) + v * (dt as f64);
+            assert!(
+                v > 0.0 && v < 5.0 && stop_d <= f64::from(front_clear_mid),
+                "discrete stopping envelope violated: v={v} stop_d={stop_d} fc={front_clear_mid}"
+            );
+        }
+
+        // 6. Strict transitive spawn-order invariance across all 6 permutations of the adversarial
+        //    `pos_end` / `neg_end` and `seed` triples.
+        {
+            let perms: [[usize; 3]; 6] = [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ];
+            // 6a. `pos_end` and `neg_end` epsilon-chain triple: ext_pos = [1.0, 1.000008, 1.000016].
+            for sign in [1.0_f32, -1.0_f32] {
+                let triples = [
+                    p(2.0, sign * 0.660_000),
+                    p(1.0, sign * 0.660_008),
+                    p(0.0, sign * 0.660_016),
+                ];
+                let mut baseline: Option<[u32; 3]> = None;
+                for perm in perms {
+                    let mut agents = vec![make_work(
+                        1,
+                        p(-2.0, 0.0),
+                        0.34,
+                        Vec3::new(2.0, 0.0, 0.0),
+                        Some(p(5.0, 0.0)),
+                    )];
+                    // Also include a peer on the centerline so seed always hits this component.
+                    agents.push(make_work(2, p(0.0, 0.0), 0.34, Vec3::ZERO, None));
+                    for (k, &pi) in perm.iter().enumerate() {
+                        agents.push(make_work(3 + k as u32, triples[pi], 0.34, Vec3::ZERO, None));
+                    }
+                    let flags: Vec<bool> = agents
+                        .iter()
+                        .map(super::is_stationary_barrier_peer)
+                        .collect();
+                    let vel = super::compute_stationary_barrier_bypass(
+                        0,
+                        &agents,
+                        &flags,
+                        &open_quad,
+                        &[],
+                        &cfg,
+                        dt,
+                    )
+                    .unwrap()
+                    .expect("triple barrier must bypass")
+                    .vel
+                    .to_array()
+                    .map(f32::to_bits);
+                    match baseline {
+                        None => baseline = Some(vel),
+                        Some(b) => assert_eq!(
+                            vel, b,
+                            "sign={sign} perm={perm:?} diverged on pos_end/neg_end"
+                        ),
+                    }
+                }
+            }
+
+            // 6b. `seed` epsilon-chain triple: A (y=-1.4, paired), B (y=+1.4, isolated), C (y=-1.4, paired).
+            let seed_specs = [
+                (
+                    Vec3::new(1.989_974_9, -1.4, 0.20),
+                    Some(Vec3::new(1.989_974_9, -1.4, 0.40)),
+                ),
+                (Vec3::new(1.994_367_2, 1.4, 0.15), None),
+                (
+                    Vec3::new(1.997_498_9, -1.4, -0.10),
+                    Some(Vec3::new(1.997_498_9, -1.4, -0.30)),
+                ),
+            ];
+            let no_snap_cfg = NavConfig {
+                snap_to_surface: false,
+                ..NavConfig::default()
+            };
+            let mut seed_baseline: Option<Option<[u32; 3]>> = None;
+            for perm in perms {
+                let mut agents = vec![make_work(
+                    1,
+                    p(0.0, 0.0),
+                    0.05,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                )];
+                let mut next_id = 2u32;
+                for &pi in &perm {
+                    let (primary, buddy) = seed_specs[pi];
+                    agents.push(make_work(next_id, primary, 0.05, Vec3::ZERO, None));
+                    next_id += 1;
+                    if let Some(bp) = buddy {
+                        agents.push(make_work(next_id, bp, 0.05, Vec3::ZERO, None));
+                        next_id += 1;
+                    }
+                }
+                let flags: Vec<bool> = agents
+                    .iter()
+                    .map(super::is_stationary_barrier_peer)
+                    .collect();
+                let res = super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents,
+                    &flags,
+                    &open_quad,
+                    &[],
+                    &no_snap_cfg,
+                    dt,
+                )
+                .unwrap()
+                .map(|b| b.vel.to_array().map(f32::to_bits));
+                assert!(
+                    res.is_some(),
+                    "seed perm={perm:?} must non-vacuously select paired A"
+                );
+                match seed_baseline {
+                    None => seed_baseline = Some(res),
+                    Some(b) => assert_eq!(res, b, "seed perm={perm:?} diverged"),
+                }
+            }
+        }
+
+        // 7. Full-lane `segment_stationary_peer_blocked` catches non-member stationary peers on
+        //    `[p_side, p_shoulder]`, `[p_shoulder_end, p_pass]`, and steep-ramp surface height.
+        {
+            // 7a. Non-member peer at `(-1.2, +1.26)` blocks `[p_side, p_shoulder]` on `+Z`, forcing `-Z`.
+            let agents = vec![
+                make_work(
+                    1,
+                    p(-3.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.4), 0.34, Vec3::ZERO, None),
+                // Distance to (0, 0.4) is sqrt(1.44 + 0.7396) = 1.476 > 1.44 (non-member).
+                make_work(4, p(-1.2, 1.26), 0.34, Vec3::ZERO, None),
+            ];
+            let flags: Vec<bool> = agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b = super::compute_stationary_barrier_bypass(
+                0,
+                &agents,
+                &flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("must bypass around -Z when non-member blocks +Z approach lane");
+            assert!(
+                b.vel.z < 0.0,
+                "non-member on [p_side, p_shoulder] must force -Z, got {:?}",
+                b.vel
+            );
+
+            // 7b. Deep L-shaped barrier with non-member peer blocking `[p_shoulder_end, p_pass]`.
+            let deep = vec![
+                make_work(
+                    1,
+                    p(-3.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(6.0, 0.0)),
+                ),
+                make_work(2, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.5), 0.34, Vec3::ZERO, None),
+                make_work(4, p(1.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(5, p(2.0, -0.4), 0.34, Vec3::ZERO, None),
+                // Non-member at (1.8, 1.36): sits directly on `[p_shoulder_end, p_pass]` on +Z.
+                make_work(6, p(1.8, 1.36), 0.34, Vec3::ZERO, None),
+            ];
+            let deep_flags: Vec<bool> =
+                deep.iter().map(super::is_stationary_barrier_peer).collect();
+            let b_deep = super::compute_stationary_barrier_bypass(
+                0,
+                &deep,
+                &deep_flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("deep L-barrier must bypass via -Z when non-member blocks +Z exit flank");
+            assert!(
+                b_deep.vel.z < 0.0,
+                "non-member on [p_shoulder_end, p_pass] must reject +Z and pick -Z, got {:?}",
+                b_deep.vel
+            );
+        }
+
+        // 8. Tiny radii (`r = 0.005`), heterogeneous radii (`r = 1.5` + `r = 0.34`), and wide-pad
+        //    preference over wall-scraping `pad = 0.01`.
+        {
+            let tiny_agents = vec![
+                make_work(
+                    1,
+                    p(-0.5, 0.0),
+                    0.005,
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Some(p(2.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.01), 0.005, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.01), 0.005, Vec3::ZERO, None),
+            ];
+            let tiny_flags: Vec<bool> = tiny_agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_tiny = super::compute_stationary_barrier_bypass(
+                0,
+                &tiny_agents,
+                &tiny_flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("tiny-radius barrier must bypass cleanly");
+            assert!(b_tiny.vel.z > 0.0 && b_tiny.vel.is_finite());
+
+            let hetero = vec![
+                make_work(
+                    1,
+                    p(-3.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, 1.2), 1.5, Vec3::ZERO, None),
+                make_work(3, p(0.0, -0.7), 0.34, Vec3::ZERO, None),
+            ];
+            let hetero_flags: Vec<bool> = hetero
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_het = super::compute_stationary_barrier_bypass(
+                0,
+                &hetero,
+                &hetero_flags,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("heterogeneous barrier must bypass");
+            assert!(
+                b_het.vel.z < 0.0,
+                "heterogeneous barrier should pick shorter -Z side around smaller peer, got {:?}",
+                b_het.vel
+            );
+
+            // Wide-open `-Z` (`pad = 0.18`) beats tight wall-scraping `+Z` (`z_max = 1.11`, `pad = 0.01`).
+            let tight_pos_mesh = NavMesh::from_polys(
+                vec![p(-8.0, -6.0), p(-8.0, 1.11), p(8.0, 1.11), p(8.0, -6.0)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let agents_pad = vec![
+                make_work(
+                    1,
+                    p(-3.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.4), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_pad: Vec<bool> = agents_pad
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_pad = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_pad,
+                &flags_pad,
+                &tight_pos_mesh,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("should bypass via wide -Z instead of scraping +Z wall");
+            assert!(
+                b_pad.vel.z < 0.0,
+                "wide pad=0.18 -Z lane must beat tight pad=0.01 +Z wall-scrape, got {:?}",
+                b_pad.vel
+            );
+        }
+
+        // 9. Steep 31° sloped ramp: bypasses even when `p_pass` rises above `max_vertical_snap`,
+        //    AND surface-interpolated `y_at_t` catches a blocking peer at `Δy_from_walker > 1.5`
+        //    while ignoring an upper-deck peer `> 1.5 m` above the ramp surface.
+        {
+            let ramp = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-4.0, 0.0, -6.0),
+                    Vec3::new(-4.0, 0.0, 6.0),
+                    Vec3::new(4.0, 4.8, 6.0),
+                    Vec3::new(4.0, 4.8, -6.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let tight_cfg = NavConfig {
+                max_vertical_snap: 0.5,
+                ..NavConfig::default()
+            };
+            // Open ramp: walker at (-2, 1.2, 0), peers at (0, 2.4, ±0.4), upper-deck peer at (0.6, 5.5, 1.26) ignored.
+            let agents_open = vec![
+                make_work(
+                    1,
+                    Vec3::new(-2.0, 1.2, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(Vec3::new(3.5, 4.5, 0.0)),
+                ),
+                make_work(2, Vec3::new(0.0, 2.4, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, Vec3::new(0.0, 2.4, 0.4), 0.34, Vec3::ZERO, None),
+                make_work(4, Vec3::new(0.6, 5.5, 1.26), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_open: Vec<bool> = agents_open
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_open = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_open,
+                &flags_open,
+                &ramp,
+                &[],
+                &tight_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("sloped ramp bypass must not be rejected by flat-y max_vertical_snap");
+            assert!(
+                b_open.vel.z > 0.5,
+                "upper-deck peer above ramp must be ignored so canonical +Z wins: {:?}",
+                b_open.vel
+            );
+
+            // Blocking ramp-surface peer at `(0.6, 2.76, +1.26)` (`Δy_from_walker = 1.56 > 1.5`,
+            // `Δy_from_ramp_surface = 0.0`): must reject `+Z` and route via `-Z`.
+            let mut agents_blk = agents_open;
+            agents_blk[3].pos = Vec3::new(0.6, 2.76, 1.26);
+            agents_blk[3].old_pos = agents_blk[3].pos;
+            let flags_blk: Vec<bool> = agents_blk
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_blk = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_blk,
+                &flags_blk,
+                &ramp,
+                &[],
+                &tight_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("ramp-surface blocking peer on +Z must redirect to -Z");
+            assert!(
+                b_blk.vel.z < -0.5,
+                "ramp-surface peer at Δy_from_walker=1.56 must block +Z and force -Z: {:?}",
+                b_blk.vel
+            );
+        }
+
+        // 10. World boundary `±MAX_NAV_COORD` is treated as a hard wall (never skewing rays).
+        {
+            let edge_z = MAX_NAV_COORD - 0.5;
+            let no_snap_cfg = NavConfig {
+                snap_to_surface: false,
+                ..NavConfig::default()
+            };
+            let agents_edge = vec![
+                make_work(
+                    1,
+                    p(-2.0, edge_z),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, edge_z)),
+                ),
+                make_work(2, p(0.0, edge_z - 0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, edge_z + 0.4), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_edge: Vec<bool> = agents_edge
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_edge = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_edge,
+                &flags_edge,
+                &open_quad,
+                &[],
+                &no_snap_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("world boundary on +Z must redirect to -Z");
+            assert!(
+                b_edge.vel.z < 0.0,
+                "+MAX_NAV_COORD boundary must reject +Z and pick -Z, got {:?}",
+                b_edge.vel
+            );
+        }
+
+        // 11. 2-polygon flat-to-ramp knee: piecewise-linear `barrier_segment_probe` catches a
+        //     strictly non-member blocking peer sitting ON the flat floor at the knee
+        //     `(-1.5, 0.0, 1.26)` (`dist_xz = 1.5587 > 1.44` from `(-0.2, 1.495, 0.4)`) even though
+        //     the straight 3D endpoint chord passes `1.581 m > 1.5 m` above it, and ignores a peer
+        //     floating `1.58 m` above the flat knee even though the straight 3D chord grazes it.
+        {
+            let knee_mesh = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-8.0, 0.0, -6.0),
+                    Vec3::new(-8.0, 0.0, 6.0),
+                    Vec3::new(-1.5, 0.0, 6.0),
+                    Vec3::new(-1.5, 0.0, -6.0),
+                    Vec3::new(3.5, 5.75, 6.0),
+                    Vec3::new(3.5, 5.75, -6.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let knee_cfg = NavConfig {
+                neighbor_dist: 8.0,
+                ..NavConfig::default()
+            };
+            let mut walker = make_work(
+                1,
+                Vec3::new(-6.0, 0.0, 0.0),
+                0.34,
+                Vec3::new(2.0, 0.0, 0.0),
+                Some(Vec3::new(2.5, 4.6, 0.0)),
+            );
+            walker.agent.avoidance_horizon = 4.0;
+            // Strictly non-member peer ON the flat knee at `(-1.5, 0.0, 1.26)` blocks `+Z` -> `-Z`.
+            let agents_knee_blk = vec![
+                walker,
+                make_work(2, Vec3::new(-0.2, 1.495, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, Vec3::new(-0.2, 1.495, 0.4), 0.34, Vec3::ZERO, None),
+                make_work(4, Vec3::new(-1.5, 0.0, 1.26), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_knee_blk: Vec<bool> = agents_knee_blk
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_blk = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_knee_blk,
+                &flags_knee_blk,
+                &knee_mesh,
+                &[],
+                &knee_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("peer on flat knee must redirect to -Z");
+            assert_eq!(
+                b_blk.members,
+                vec![1, 2],
+                "knee peer must remain strictly outside BFS members"
+            );
+            assert!(
+                b_blk.vel.z < -0.3,
+                "piecewise-linear sub-segment probe must catch flat-knee peer at y=0, got {:?}",
+                b_blk.vel
+            );
+
+            // Peer floating ABOVE the flat knee at `(-1.5, 1.58, 1.26)` (on the straight 3D chord
+            // `y_chord ≈ 1.581`, but `1.58 m > 1.5 m` above the true flat floor `y = 0.0`):
+            // must be ignored so canonical `+Z` stays open!
+            let mut agents_knee_open = agents_knee_blk;
+            agents_knee_open[3].pos = Vec3::new(-1.5, 1.58, 1.26);
+            agents_knee_open[3].old_pos = agents_knee_open[3].pos;
+            let flags_knee_open: Vec<bool> = agents_knee_open
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_open = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_knee_open,
+                &flags_knee_open,
+                &knee_mesh,
+                &[],
+                &knee_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("off-surface peer above flat knee must leave +Z open");
+            assert_eq!(
+                b_open.members,
+                vec![1, 2],
+                "floating knee peer must remain strictly outside BFS members"
+            );
+            assert!(
+                b_open.vel.z > 0.3,
+                "off-surface peer above flat knee must NOT falsely block +Z, got {:?}",
+                b_open.vel
+            );
+        }
+
+        // 12. J-shaped flanking barrier arm (`members` checked on `leg1`) AND Step 6 diagonal
+        //     `aim` shortcut validation against a corner member.
+        {
+            let agents_j = vec![
+                make_work(
+                    1,
+                    p(-2.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.4), 0.34, Vec3::ZERO, None),
+                // Long +Z flanking arm connected into the same barrier component:
+                make_work(4, p(-0.7, 0.8), 0.34, Vec3::ZERO, None),
+                make_work(5, p(-1.4, 0.8), 0.34, Vec3::ZERO, None),
+                make_work(6, p(-2.1, 0.8), 0.34, Vec3::ZERO, None),
+                // Short -Z corner member clear of leg1 (`x = -2.0`) and leg2 (`z = -1.76`),
+                // but clipping the unguarded Step 6 diagonal `(-2.0, 0.0) -> (-0.86, -1.76)`.
+                make_work(7, p(-1.1, -0.9), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_j: Vec<bool> = agents_j
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_j = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_j,
+                &flags_j,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("J-shaped barrier must reject +Z flanking arm and bypass via -Z");
+            assert_eq!(
+                b_j.members.len(),
+                6,
+                "all 6 J-shaped peers must belong to the same connected barrier component"
+            );
+            assert!(
+                b_j.vel.z < -1.9 && b_j.vel.x.abs() < 1e-4,
+                "J-arm must reject +Z and Step 6 shortcut guard must drop to pure validated -Z leg1, got {:?}",
+                b_j.vel
+            );
+        }
+
+        // 13. Direct positive & negative unit tests for the 3-leg wall-hugging branch
+        //     (`snp -> wall_np -> p_shoulder -> p_pass`) in a tight corridor `z ∈ [-0.95, 1.10]`
+        //     with downward-tilted `fwd` where `p_side` hits the `+Z` wall and `diag_ok` clips `(0, 0.4)`.
+        {
+            let tight_corr = NavMesh::from_polys(
+                vec![p(-6.0, -0.95), p(-6.0, 1.10), p(6.0, 1.10), p(6.0, -0.95)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let fwd_raw = Vec3::new(7.5, 0.0, -0.6).normalize();
+            let make_base = || {
+                vec![
+                    make_work(1, p(-2.5, 0.35), 0.34, fwd_raw * 2.0, Some(p(5.0, -0.25))),
+                    make_work(2, p(0.0, -0.40), 0.34, Vec3::ZERO, None),
+                    make_work(3, p(0.0, 0.40), 0.34, Vec3::ZERO, None),
+                ]
+            };
+            let base_agents = make_base();
+            let base_flags: Vec<bool> = base_agents
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_wallhug = super::compute_stationary_barrier_bypass(
+                0,
+                &base_agents,
+                &base_flags,
+                &tight_corr,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("3-leg wall-hug lane must find open +Z corridor bypass");
+            assert!(
+                b_wallhug.vel.z > 0.5,
+                "3-leg wall-hug branch must steer toward +Z wall, got {:?}",
+                b_wallhug.vel
+            );
+
+            // Negative 1: stationary peer blocking `wall_np -> p_shoulder` at `(-1.3, 1.09)` must
+            // reject the 3-leg wall-hug lane (resulting in sealed-corridor braking along `fwd`).
+            let mut blk_mid = make_base();
+            blk_mid.push(make_work(4, p(-1.3, 1.09), 0.34, Vec3::ZERO, None));
+            let flags_mid: Vec<bool> = blk_mid
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_mid_blk = super::compute_stationary_barrier_bypass(
+                0,
+                &blk_mid,
+                &flags_mid,
+                &tight_corr,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("blocked wall-hug corridor must fall back to braking");
+            assert_eq!(
+                b_mid_blk.members,
+                vec![1, 2],
+                "Negative 1 blocker must remain strictly outside BFS members"
+            );
+            assert!(
+                b_mid_blk.vel.z <= 0.0,
+                "peer on wall_np -> p_shoulder must reject +Z wall-hug lane, got {:?}",
+                b_mid_blk.vel
+            );
+
+            // Negative 2: extend barrier depth with trailing member `(1.2, -0.40)` so `p_pass`
+            // reaches `x ≈ 1.99` while `p_shoulder` stays at `(0.055, 1.088)`; confirm positive
+            // wall-hug control succeeds, then place strictly non-member blocking peer `(1.80, 0.95)`
+            // (`dist` to `(1.2, -0.40)` is `1.477 > 1.44`, `1.75 m > 0.68 m` past `p_shoulder`,
+            // strictly isolating `sh_np -> p_pass`) and verify rejection.
+            let mut long_wallhug = make_base();
+            long_wallhug.push(make_work(4, p(1.2, -0.40), 0.34, Vec3::ZERO, None));
+            let flags_long: Vec<bool> = long_wallhug
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_long_ok = super::compute_stationary_barrier_bypass(
+                0,
+                &long_wallhug,
+                &flags_long,
+                &tight_corr,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("extended wall-hug corridor control must still bypass via +Z");
+            assert_eq!(
+                b_long_ok.members,
+                vec![1, 2, 3],
+                "extended wall-hug barrier must contain all 3 barrier members"
+            );
+            assert!(
+                b_long_ok.vel.z > 0.5,
+                "extended wall-hug control must bypass via +Z, got {:?}",
+                b_long_ok.vel
+            );
+
+            let mut blk_exit = long_wallhug;
+            blk_exit.push(make_work(5, p(1.80, 0.95), 0.34, Vec3::ZERO, None));
+            let flags_exit: Vec<bool> = blk_exit
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_exit_blk = super::compute_stationary_barrier_bypass(
+                0,
+                &blk_exit,
+                &flags_exit,
+                &tight_corr,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("blocked wall-hug exit must fall back to braking");
+            assert_eq!(
+                b_exit_blk.members,
+                vec![1, 2, 3],
+                "Negative 2 exit blocker at (1.80, 0.95) must remain strictly outside BFS members"
+            );
+            assert!(
+                b_exit_blk.vel.z <= 0.0,
+                "peer strictly on sh_np -> p_pass must reject +Z wall-hug lane, got {:?}",
+                b_exit_blk.vel
+            );
+        }
+
+        // 14. `arrival_disk_covered_by_members` exact geometry edge cases (`tol == 0`, tangency,
+        //     concentric, 3-circle uncovered pocket, `5 µm` gap under `1e-7` tolerance),
+        //     asymmetric-radii symmetric BFS commutativity, and Citardauq downward-rounded tiny `d`.
+        {
+            // 14a. `tol == 0.0`: inside vs outside.
+            let peers_zero = vec![
+                make_work(1, p(-2.0, 0.0), 0.34, Vec3::new(2.0, 0.0, 0.0), None),
+                make_work(2, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+            ];
+            assert!(super::arrival_disk_covered_by_members(
+                p(0.5, 0.0),
+                0.0,
+                0.34,
+                &[1],
+                &peers_zero
+            ));
+            assert!(!super::arrival_disk_covered_by_members(
+                p(0.70, 0.0),
+                0.0,
+                0.34,
+                &[1],
+                &peers_zero
+            ));
+
+            // 14b. Concentric disk: `req = 0.68 > tol = 0.50` covered; `tol = 0.680_005` (`5 µm`
+            //      clear rim) MUST NOT be covered under tightened `1e-7` tolerance.
+            assert!(super::arrival_disk_covered_by_members(
+                p(0.0, 0.0),
+                0.50,
+                0.34,
+                &[1],
+                &peers_zero
+            ));
+            assert!(!super::arrival_disk_covered_by_members(
+                p(0.0, 0.0),
+                0.680_005,
+                0.34,
+                &[1],
+                &peers_zero
+            ));
+
+            // 14c. External tangency of two peers at `(0, ±0.68)` with `req = 0.68` leaves `B(0, 0.25)`
+            //      uncovered on the `±X` wedge (e.g., `(0.25, 0)` is distance `0.724 > 0.68`).
+            let peers_tan = vec![
+                make_work(1, p(-2.0, 0.0), 0.34, Vec3::new(2.0, 0.0, 0.0), None),
+                make_work(2, p(0.0, -0.68), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.68), 0.34, Vec3::ZERO, None),
+            ];
+            assert!(!super::arrival_disk_covered_by_members(
+                p(0.0, 0.0),
+                0.25,
+                0.34,
+                &[1, 2],
+                &peers_tan
+            ));
+
+            // 14d. 3-circle offset pocket inside `B(T, tol)`: three peers of `req = 1.0` placed at
+            //      distance `1.05` on an equilateral triangle around `(0, 0)` leave a tiny uncovered
+            //      curved pocket at `(0, 0)` (and shifted to `(0.15, 0.0)` so `T=(0,0)` IS covered
+            //      by one circle while the 3-circle pocket at `(0.25, 0.0)` inside `B(0, 0.40)` is
+            //      uncovered, exercising the pairwise `disks[a] ∩ disks[b]` check!).
+            let s3 = 3.0_f32.sqrt() * 0.5;
+            let pocket_center = p(0.25, 0.0);
+            let peers_3 = vec![
+                make_work(1, p(-3.0, 0.0), 0.5, Vec3::new(2.0, 0.0, 0.0), None),
+                make_work(
+                    2,
+                    p(pocket_center.x - 1.02, pocket_center.z),
+                    0.5,
+                    Vec3::ZERO,
+                    None,
+                ),
+                make_work(
+                    3,
+                    p(pocket_center.x + 0.51, pocket_center.z + 1.02 * s3),
+                    0.5,
+                    Vec3::ZERO,
+                    None,
+                ),
+                make_work(
+                    4,
+                    p(pocket_center.x + 0.51, pocket_center.z - 1.02 * s3),
+                    0.5,
+                    Vec3::ZERO,
+                    None,
+                ),
+            ];
+            // Center `(0, 0)` is inside circle 2 (`|-0.77| < 1.0`), yet the 3-circle intersection
+            // pocket around `(0.25, 0)` lies inside `B((0,0), 0.40)` and is uncovered!
+            assert!(!super::arrival_disk_covered_by_members(
+                p(0.0, 0.0),
+                0.40,
+                0.5,
+                &[1, 2, 3],
+                &peers_3
+            ));
+
+            // 14e. Asymmetric-radii symmetric BFS commutativity (`r_i=0.05, r_u=50.0, r_v=0.05`):
+            //      both `[u, v]` and `[v, u]` spawn orders must produce bit-identical output.
+            let big_quad = NavMesh::from_polys(
+                vec![
+                    p(-200.0, -200.0),
+                    p(-200.0, 200.0),
+                    p(200.0, 200.0),
+                    p(200.0, -200.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let big_cfg = NavConfig {
+                neighbor_dist: 80.0,
+                ..NavConfig::default()
+            };
+            let peer_u = (p(52.0, 0.0), 50.0_f32);
+            let peer_v = (p(52.0, 50.22), 0.05_f32); // dist = 50.22 < 2*0.05 + 0.08 + 50.05 = 50.23
+            let mut asym_out = Vec::new();
+            for pair in [[peer_u, peer_v], [peer_v, peer_u]] {
+                let agents_a = vec![
+                    make_work(
+                        1,
+                        p(0.0, 0.0),
+                        0.05,
+                        Vec3::new(2.0, 0.0, 0.0),
+                        Some(p(120.0, 0.0)),
+                    ),
+                    make_work(2, pair[0].0, pair[0].1, Vec3::ZERO, None),
+                    make_work(3, pair[1].0, pair[1].1, Vec3::ZERO, None),
+                ];
+                let flags_a: Vec<bool> = agents_a
+                    .iter()
+                    .map(super::is_stationary_barrier_peer)
+                    .collect();
+                let b = super::compute_stationary_barrier_bypass(
+                    0,
+                    &agents_a,
+                    &flags_a,
+                    &big_quad,
+                    &[],
+                    &big_cfg,
+                    dt,
+                )
+                .unwrap()
+                .expect("asymmetric-radii pair must connect symmetrically");
+                assert_eq!(b.members.len(), 2);
+                asym_out.push(b.vel.to_array().map(f32::to_bits));
+            }
+            assert_eq!(asym_out[0], asym_out[1]);
+
+            // 14f. Citardauq downward-rounded braking envelope on tiny `front_clear = 1e-6 m`
+            //      with huge `max_accel = 1e4`: zero cancellation and `v^2/(2a) + v*dt <= front_clear`.
+            let sealed = NavMesh::from_polys(
+                vec![p(-6.0, -1.2), p(-6.0, 1.2), p(6.0, 1.2), p(6.0, -1.2)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let mut w_tiny = make_work(
+                1,
+                p(-0.760_001, 0.0),
+                0.34,
+                Vec3::new(5.0, 0.0, 0.0),
+                Some(p(4.0, 0.0)),
+            );
+            w_tiny.agent.max_speed = 5.0;
+            w_tiny.agent.max_accel = 10_000.0;
+            let front_clear = (0.760_001_f32 - 0.34_f32) - (0.34_f32 + 0.08_f32);
+            assert!(front_clear > 0.0);
+            let agents_tiny = vec![
+                w_tiny,
+                make_work(2, p(0.0, -0.75), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.0), 0.34, Vec3::ZERO, None),
+                make_work(4, p(0.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_tiny: Vec<bool> = agents_tiny
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_tiny = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_tiny,
+                &flags_tiny,
+                &sealed,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("tiny front_clear must produce non-zero downward-rounded Citardauq velocity");
+            let v = f64::from(b_tiny.vel.x);
+            let stop_d = v * v / (2.0 * 10_000.0) + v * f64::from(dt);
+            assert!(
+                v > 0.0 && stop_d <= f64::from(front_clear),
+                "Citardauq braking must be positive and strictly <= front_clear: v={v} stop_d={stop_d} fc={front_clear}"
+            );
+        }
+
+        // 15. 3D origin-anchored receding exemption:
+        //     15a. Stepped portal riser (`poly 0: y=0` <-> `poly 1: y=0.5` at `x=0`) with walker
+        //          on portal edge `(0, 0, 0)` and upper-deck peer `(0.2, 1.9, 0.0)` (`|1.9-0|=1.9 > 1.5`,
+        //          `|1.9-0.5|=1.4 <= 1.5`): MUST return `BarrierLegProbe::Blocked`.
+        //     15b. Coplanar portal seam at `x = -0.51` behind overlapping nose-to-nose walker at
+        //          `(-0.50, 0, 0)` with tangent peers `(0, ±0.34)`: split quad MUST produce the
+        //          exact bit-identical non-zero back-out velocity as the unsplit quad.
+        {
+            // 15a. Stepped portal riser (built with a shared portal edge on `x = 0`, stepping
+            //      up from `y = 0.0` to `y = 0.5`).
+            let stepped = NavMesh::from_raw_parts(
+                vec![
+                    // Poly 0 (`x ∈ [0, 4], z ∈ [-4, 4], y = 0.0`):
+                    Vec3::new(0.0, 0.0, -4.0),
+                    Vec3::new(0.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, -4.0),
+                    // Poly 1 (`x ∈ [-4, 0], z ∈ [-4, 4], y = 0.5`):
+                    Vec3::new(-4.0, 0.5, -4.0),
+                    Vec3::new(-4.0, 0.5, 4.0),
+                    Vec3::new(0.0, 0.5, 4.0),
+                    Vec3::new(0.0, 0.5, -4.0),
+                ],
+                vec![
+                    crate::mesh::RawPolySpec {
+                        verts: vec![0, 1, 2, 3],
+                        neighbors: vec![Some(1), None, None, None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![4, 5, 6, 7],
+                        neighbors: vec![None, None, Some(0), None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            // Confirm `poly 0` and `poly 1` are linked across the stepped portal at `x = 0`.
+            assert!(
+                stepped.polys()[0].neighbors.contains(&Some(1)),
+                "stepped test mesh must link poly 0 -> poly 1 across x = 0"
+            );
+            let agents_step = vec![
+                make_work(
+                    1,
+                    Vec3::new(0.0, 0.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(Vec3::new(3.0, 0.0, 0.0)),
+                ),
+                make_work(2, Vec3::new(0.2, 1.9, 0.0), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_step: Vec<bool> = agents_step
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let start_np = crate::NavPoint {
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            let probe = super::barrier_segment_probe(
+                &stepped,
+                &[],
+                start_np,
+                Vec3::new(-0.2, 0.0, 1.5),
+                0,
+                &agents_step,
+                &flags_step,
+                true,
+            )
+            .unwrap();
+            assert!(
+                matches!(probe, super::BarrierLegProbe::Blocked),
+                "upper-deck peer on stepped portal riser must NOT be exempted by origin receding"
+            );
+
+            // 15b. Coplanar split quad at `x = -0.51` vs unsplit quad: nose-to-nose back-out parity.
+            let split_quad = NavMesh::from_polys(
+                vec![
+                    p(-10.0, -10.0),
+                    p(-10.0, 10.0),
+                    p(-0.51, 10.0),
+                    p(-0.51, -10.0),
+                    p(10.0, 10.0),
+                    p(10.0, -10.0),
+                ],
+                &[
+                    PolyInput::new(vec![0, 1, 2, 3]),
+                    PolyInput::new(vec![3, 2, 4, 5]),
+                ],
+            )
+            .unwrap();
+            let agents_n2n = vec![
+                make_work(
+                    1,
+                    p(-0.50, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.34), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.34), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_n2n: Vec<bool> = agents_n2n
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_unsplit = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_n2n,
+                &flags_n2n,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("unsplit quad nose-to-nose back-out must succeed");
+            let b_split = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_n2n,
+                &flags_n2n,
+                &split_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("split quad nose-to-nose back-out must succeed");
+            assert!(
+                b_unsplit.vel.x < -0.5 && b_unsplit.vel.z > 0.5,
+                "unsplit quad must back out diagonally, got {:?}",
+                b_unsplit.vel
+            );
+            assert_eq!(
+                b_split.vel.to_array().map(f32::to_bits),
+                b_unsplit.vel.to_array().map(f32::to_bits),
+                "coplanar portal seam at x=-0.51 must preserve bit-exact back-out velocity"
+            );
+        }
+
+        // 16. Single non-planar quad (`v0=(-8,0,-8), v1=(-8,0,8), v2=(8,0,8), v3=(8,16,-8)`):
+        //     `raycast_nav_checked` splits across internal fan diagonal `x = z` so a strictly
+        //     non-member surface peer at `(1.02, 0.0, 1.02)` (`dist_xz = 1.457 > 1.44` from `p3`)
+        //     blocks both `leg2` and `diag` on `+right` across all pads (redirecting to `-right`),
+        //     while a floating off-surface peer at `(1.02, 1.85, 1.02)` (grazing both unsplit 3D
+        //     chords at `y_chord_leg2 ≈ 1.847` and `y_chord_diag ≈ 1.22`) is ignored.
+        {
+            let nonplanar = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-8.0, 0.0, -8.0),
+                    Vec3::new(-8.0, 0.0, 8.0),
+                    Vec3::new(8.0, 0.0, 8.0),
+                    Vec3::new(8.0, 16.0, -8.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let np_cfg = NavConfig {
+                neighbor_dist: 8.0,
+                ..NavConfig::default()
+            };
+            let inv_s2 = 1.0_f32 / 2.0_f32.sqrt();
+            let fwd_np = Vec3::new(inv_s2, 0.0, -inv_s2);
+            let right_np = Vec3::new(inv_s2, 0.0, inv_s2);
+            let mut w_np = make_work(
+                1,
+                Vec3::new(-4.0, 0.0, 4.0),
+                0.34,
+                fwd_np * 2.0,
+                Some(Vec3::new(3.0, 6.0, -3.0)),
+            );
+            w_np.agent.avoidance_horizon = 4.0;
+            let p_mid = Vec3::new(0.72, 1.44, -0.72);
+            let mut agents_np = vec![
+                w_np,
+                make_work(2, p_mid - right_np * 0.4, 0.34, Vec3::ZERO, None),
+                make_work(3, p_mid + right_np * 0.4, 0.34, Vec3::ZERO, None),
+                // Strictly non-member blocking surface peer on the fan diagonal `x = z` at `y = 0.0`:
+                make_work(4, Vec3::new(1.02, 0.0, 1.02), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_np: Vec<bool> = agents_np
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_surf = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_np,
+                &flags_np,
+                &nonplanar,
+                &[],
+                &np_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("non-planar quad surface peer on fan diagonal must redirect to -right");
+            assert_eq!(
+                b_surf.members,
+                vec![1, 2],
+                "fan-diagonal surface peer must remain strictly outside BFS members"
+            );
+            let lat_surf = b_surf.vel.x * right_np.x + b_surf.vel.z * right_np.z;
+            assert!(
+                lat_surf < -0.3,
+                "fan-diagonal surface peer must block +right and force -right, got vel={:?} lat={lat_surf}",
+                b_surf.vel
+            );
+
+            // Floating off-surface peer at `y = 1.85` (`1.85 m > 1.5 m` above true `y = 0.0`,
+            // yet inside `1.5 m` of both unsplit 3D chords): must be ignored so `+right` stays open.
+            agents_np[3].pos = Vec3::new(1.02, 1.85, 1.02);
+            agents_np[3].old_pos = agents_np[3].pos;
+            let b_float = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_np,
+                &flags_np,
+                &nonplanar,
+                &[],
+                &np_cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("floating peer above non-planar fan diagonal must leave +right open");
+            assert_eq!(
+                b_float.members,
+                vec![1, 2],
+                "floating fan-diagonal peer must remain strictly outside BFS members"
+            );
+            let lat_float = b_float.vel.x * right_np.x + b_float.vel.z * right_np.z;
+            assert!(
+                lat_float > 0.3,
+                "floating peer above fan diagonal must NOT falsely block +right, got vel={:?} lat={lat_float}",
+                b_float.vel
+            );
+        }
+
+        // 17. Zero-overlap J-barrier corner member at distance `0.6634 m < min_sep = 0.680 m`
+        //     from Step 6's `p_aim` diagonal MUST be rejected without member-graze shrinkage.
+        {
+            let agents_j2 = vec![
+                make_work(
+                    1,
+                    p(-2.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(5.0, 0.0)),
+                ),
+                make_work(2, p(0.0, -0.4), 0.34, Vec3::ZERO, None),
+                make_work(3, p(0.0, 0.4), 0.34, Vec3::ZERO, None),
+                make_work(4, p(-0.7, 0.8), 0.34, Vec3::ZERO, None),
+                make_work(5, p(-1.4, 0.8), 0.34, Vec3::ZERO, None),
+                make_work(6, p(-2.1, 0.8), 0.34, Vec3::ZERO, None),
+                make_work(7, p(0.1, -1.1), 0.34, Vec3::ZERO, None),
+                make_work(8, p(-0.68, -0.95), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_j2: Vec<bool> = agents_j2
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let b_j2 = super::compute_stationary_barrier_bypass(
+                0,
+                &agents_j2,
+                &flags_j2,
+                &open_quad,
+                &[],
+                &cfg,
+                dt,
+            )
+            .unwrap()
+            .expect("zero-overlap J-barrier must exit cleanly via -Z");
+            assert!(
+                b_j2.vel.x.abs() < 1e-4 && b_j2.vel.z < -1.9,
+                "Step 6 shortcut guard must reject 0.6634 m < 0.680 m corner graze and drop to pure -Z, got {:?}",
+                b_j2.vel
+            );
+        }
+
+        // 18. Direct negative & positive tests for `raycast_nav_checked` returning
+        //     `hit.hit_wall == true && blocked == true` (locking down `query.rs` final-segment
+        //     wall-hit validation on both planar and non-planar polygons):
+        {
+            // 18a. Planar wall hit: corridor `z ∈ [-1.5, 1.5]`, ray from `(-2.0, 0.0, 0.0)` to
+            //      `(-2.0, 0.0, 3.0)` hits wall at `(-2.0, 0.0, 1.5)`. Interior peer at
+            //      `(-2.0, 0.0, 0.75)` is strictly clear of both `start` (`0.75 > 0.68`) and
+            //      `wall_np` (`0.75 > 0.68`), so only the wall-hit leg check catches it.
+            let corr = NavMesh::from_polys(
+                vec![p(-6.0, -1.5), p(-6.0, 1.5), p(6.0, 1.5), p(6.0, -1.5)],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let start_np = crate::NavPoint {
+                pos: p(-2.0, 0.0),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            let agents_wall_blk = vec![
+                make_work(
+                    1,
+                    p(-2.0, 0.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Some(p(4.0, 0.0)),
+                ),
+                make_work(2, p(-2.0, 0.75), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_wall_blk: Vec<bool> = agents_wall_blk
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let (rc_hit, rc_blocked) = crate::query::raycast_nav_checked(
+                &corr,
+                start_np,
+                p(-2.0, 3.0),
+                u32::MAX,
+                |a, b| {
+                    super::segment_stationary_peer_blocked(
+                        0,
+                        &agents_wall_blk,
+                        &flags_wall_blk,
+                        a,
+                        b,
+                        0.34,
+                        Some(start_np.pos),
+                    )
+                },
+            )
+            .unwrap();
+            assert!(
+                rc_hit.hit_wall && rc_blocked,
+                "planar raycast_nav_checked must report hit_wall && blocked on interior wall-hit peer: {rc_hit:?} blocked={rc_blocked}"
+            );
+            let probe_blk = super::barrier_segment_probe(
+                &corr,
+                &[],
+                start_np,
+                p(-2.0, 3.0),
+                0,
+                &agents_wall_blk,
+                &flags_wall_blk,
+                true,
+            )
+            .unwrap();
+            assert!(
+                matches!(probe_blk, super::BarrierLegProbe::Blocked),
+                "barrier_segment_probe must return Blocked when peer blocks final leg before wall"
+            );
+            // Positive control without interior peer: returns WallHit at z ≈ 1.5.
+            let probe_wall = super::barrier_segment_probe(
+                &corr,
+                &[],
+                start_np,
+                p(-2.0, 3.0),
+                0,
+                &agents_wall_blk[..1],
+                &flags_wall_blk[..1],
+                true,
+            )
+            .unwrap();
+            assert!(
+                matches!(probe_wall, super::BarrierLegProbe::WallHit(wp) if (wp.pos.z - 1.5).abs() < 1e-4),
+                "unobstructed planar wall ray must return WallHit at z=1.5"
+            );
+
+            // 18b. Non-planar wall hit: single non-planar quad (`y = 0` on `(v0,v1,v2)`,
+            //      `y = x - z` on `(v0,v2,v3)`). Ray from `(-4, 0, 4)` toward `(10, 0, -10)`
+            //      crosses internal fan diagonal `x = z` at `(0, 0, 0)` before hitting the wall
+            //      at `(8, 16, -8)` (`y_chord(0,0) = 5.33 m`, `y_true(0,0) = 0.0`).
+            let nonplanar = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-8.0, 0.0, -8.0),
+                    Vec3::new(-8.0, 0.0, 8.0),
+                    Vec3::new(8.0, 0.0, 8.0),
+                    Vec3::new(8.0, 16.0, -8.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let np_start = crate::NavPoint {
+                pos: Vec3::new(-4.0, 0.0, 4.0),
+                poly: 0,
+                dist_sq: 0.0,
+            };
+            let mut agents_np_wall = vec![
+                make_work(
+                    1,
+                    Vec3::new(-4.0, 0.0, 4.0),
+                    0.34,
+                    Vec3::new(2.0, 0.0, -2.0),
+                    Some(Vec3::new(10.0, 0.0, -10.0)),
+                ),
+                make_work(2, Vec3::new(0.0, 0.0, 0.0), 0.34, Vec3::ZERO, None),
+            ];
+            let flags_np_wall: Vec<bool> = agents_np_wall
+                .iter()
+                .map(super::is_stationary_barrier_peer)
+                .collect();
+            let (np_hit_blk, np_blk) = crate::query::raycast_nav_checked(
+                &nonplanar,
+                np_start,
+                Vec3::new(10.0, 0.0, -10.0),
+                u32::MAX,
+                |a, b| {
+                    super::segment_stationary_peer_blocked(
+                        0,
+                        &agents_np_wall,
+                        &flags_np_wall,
+                        a,
+                        b,
+                        0.34,
+                        Some(np_start.pos),
+                    )
+                },
+            )
+            .unwrap();
+            assert!(
+                np_hit_blk.hit_wall && np_blk,
+                "non-planar wall-hit ray must catch surface peer at fan diagonal (0,0,0): {np_hit_blk:?} blocked={np_blk}"
+            );
+            assert!(matches!(
+                super::barrier_segment_probe(
+                    &nonplanar,
+                    &[],
+                    np_start,
+                    Vec3::new(10.0, 0.0, -10.0),
+                    0,
+                    &agents_np_wall,
+                    &flags_np_wall,
+                    true,
+                )
+                .unwrap(),
+                super::BarrierLegProbe::Blocked
+            ));
+
+            // Floating control peer at `(0.0, 5.33, 0.0)` (on the unsplit 3D chord, `5.33 m`
+            // above true fan-diagonal floor `y = 0.0`): must report `hit_wall && !blocked`.
+            agents_np_wall[1].pos = Vec3::new(0.0, 5.33, 0.0);
+            agents_np_wall[1].old_pos = agents_np_wall[1].pos;
+            let (np_hit_ok, np_ok_blk) = crate::query::raycast_nav_checked(
+                &nonplanar,
+                np_start,
+                Vec3::new(10.0, 0.0, -10.0),
+                u32::MAX,
+                |a, b| {
+                    super::segment_stationary_peer_blocked(
+                        0,
+                        &agents_np_wall,
+                        &flags_np_wall,
+                        a,
+                        b,
+                        0.34,
+                        Some(np_start.pos),
+                    )
+                },
+            )
+            .unwrap();
+            assert!(
+                np_hit_ok.hit_wall && !np_ok_blk,
+                "non-planar wall-hit ray must ignore floating peer above fan diagonal: {np_hit_ok:?} blocked={np_ok_blk}"
+            );
+            assert!(matches!(
+                super::barrier_segment_probe(
+                    &nonplanar,
+                    &[],
+                    np_start,
+                    Vec3::new(10.0, 0.0, -10.0),
+                    0,
+                    &agents_np_wall,
+                    &flags_np_wall,
+                    true,
+                )
+                .unwrap(),
+                super::BarrierLegProbe::WallHit(_)
+            ));
         }
     }
 }
