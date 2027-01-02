@@ -167,7 +167,9 @@ reflect_enum! {
         Committed,
         /// Resident cell was evicted (hysteresis ring exit or memory-pressure LRU).
         Evicted,
-        /// In-flight `Loading` cell left the eviction ring before committing and was cancelled.
+        /// In-flight `Loading` cell was cancelled before committing (either after leaving all
+        /// anchors' eviction rings or when a deferred non-visible completion was preempted for a
+        /// newly visible cell).
         Cancelled,
         /// One or more cells inside an anchor's `visible_radius_m` were not `Ready` (`W-STREAM-POPIN`).
         PopIn,

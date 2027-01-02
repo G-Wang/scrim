@@ -437,7 +437,9 @@ impl ChunkStreamer {
     }
 
     /// Advances one deterministic streaming tick around `anchors`, enforcing predictive prefetch,
-    /// hysteresis cancellation/eviction, per-tick commit budgets, and LRU memory budgets.
+    /// hysteresis cancellation/eviction, per-tick commit budgets, LRU memory budgets, and bounded
+    /// preemption of lowest-priority non-visible deferred completions when `max_inflight` or
+    /// `MAX_TRACKED_CELLS` would otherwise starve newly visible cells.
     ///
     /// Requires `next_generation + 2 * config.max_inflight <= u64::MAX` upfront so issuing up to
     /// `config.max_inflight` new loads still preserves the `from_bytes` / `validate_config_transition`
@@ -809,6 +811,16 @@ impl ChunkStreamer {
         self.completed_queue = deferred;
 
         // 6. Queue new `Loading` requests for desired cells not yet tracked (visible first, nearest first).
+        //    When `max_inflight` or `MAX_TRACKED_CELLS` is saturated by deferred completions waiting
+        //    in `completed_queue`, newly visible candidates (`!not_vis`) deterministically preempt
+        //    the lowest-priority non-visible deferred entries in a single pass (`O(M log M)` sorting
+        //    and single post-loop compaction, with `O(M * A)` anchor-distance evaluation for
+        //    hysteresis-band entries matching Step 5):
+        //    - Preemption order (worst first): hysteresis-band (`!desired`), then farthest from
+        //      anchors (squared AABB distance, then squared center distance), then largest `CellId`.
+        //    - Non-visible desired candidates (`not_vis`) never preempt deferred entries, preserving
+        //      the configured `evict_radius_m > prefetch_radius_m` hysteresis band under boundary jitter.
+        //    - Deferred visible entries and unfulfilled in-flight loads are never preempted.
         let mut to_request: Vec<(bool, f64, f64, CellId)> = desired
             .iter()
             .filter(|(cid, _)| !self.cells.contains_key(cid))
@@ -816,16 +828,74 @@ impl ChunkStreamer {
             .collect();
         to_request.sort_by(cmp_rank);
 
-        let inflight_start = self.inflight_count();
+        let mut inflight_cur = self.inflight_count();
         let max_inflight = self.config.max_inflight as usize;
         let mut requested_cells: Vec<LoadRequest> = Vec::new();
         let mut thrashed_cells: Vec<CellId> = Vec::new();
 
-        for (_, da, _, cid) in to_request {
-            if inflight_start + requested_cells.len() >= max_inflight
-                || self.cells.len() >= MAX_TRACKED_CELLS
-            {
+        #[derive(Clone, Copy)]
+        struct PreemptVictim {
+            rank: (bool, f64, f64, CellId),
+            generation: u64,
+        }
+        // Lazily built once on the first visible candidate requiring preemption; sorted ascending
+        // by `non_vis_rank` so `.pop()` yields the worst-ranked victim in O(1).
+        let mut preempt_pool: Option<Vec<PreemptVictim>> = None;
+        let mut preempted_victims: BTreeSet<CellId> = BTreeSet::new();
+
+        for (not_vis, da, _, cid) in to_request {
+            if requested_cells.len() >= max_inflight {
                 break;
+            }
+            let need_inflight = inflight_cur.saturating_add(1).saturating_sub(max_inflight);
+            let need_tracked = self
+                .cells
+                .len()
+                .saturating_add(1)
+                .saturating_sub(MAX_TRACKED_CELLS);
+            let need = need_inflight.max(need_tracked);
+            if need > 0 {
+                if not_vis {
+                    break;
+                }
+                let pool = preempt_pool.get_or_insert_with(|| {
+                    let mut p: Vec<PreemptVictim> = self
+                        .completed_queue
+                        .iter()
+                        .filter(|item| !visible.contains_key(&item.cell))
+                        .map(|item| PreemptVictim {
+                            rank: non_vis_rank(item.cell),
+                            generation: item.generation,
+                        })
+                        .collect();
+                    // Sort ascending by `non_vis_rank` so `.pop()` returns worst-ranked first:
+                    // hysteresis-band (`!desired`), then farthest from anchors (AABB dist sq, then
+                    // center dist sq), then largest `CellId`.
+                    p.sort_by(|a, b| cmp_rank(&a.rank, &b.rank));
+                    p
+                });
+                if pool.len() < need {
+                    break;
+                }
+                for _ in 0..need {
+                    let Some(victim) = pool.pop() else {
+                        break;
+                    };
+                    let victim_cid = victim.rank.3;
+                    preempted_victims.insert(victim_cid);
+                    self.queued_completions.remove(&victim_cid);
+                    if let Some(removed) = self.cells.remove(&victim_cid) {
+                        debug_assert_eq!(removed.state, CellState::Loading);
+                        inflight_cur = inflight_cur.saturating_sub(1);
+                    }
+                    cancelled_cells.push(victim_cid);
+                    lifecycle_events.push(StreamLifecycleRecord {
+                        kind: StreamEventKind::Cancelled,
+                        cell: victim_cid,
+                        generation: victim.generation,
+                        bytes: 0,
+                    });
+                }
             }
             let thrashed = self.last_evicted_tick.remove(&cid).is_some_and(|ev_tick| {
                 cur_tick.saturating_sub(ev_tick) <= self.config.thrash_window_ticks
@@ -846,6 +916,7 @@ impl ChunkStreamer {
                     payload: Vec::new(),
                 },
             );
+            inflight_cur = inflight_cur.saturating_add(1);
             let req = LoadRequest {
                 cell: cid,
                 generation,
@@ -868,6 +939,28 @@ impl ChunkStreamer {
                     bytes: 0,
                 });
             }
+        }
+        if !preempted_victims.is_empty() {
+            debug_assert!(
+                !self
+                    .pending_requests
+                    .iter()
+                    .any(|r| preempted_victims.contains(&r.cell))
+            );
+            let mut kept = Vec::with_capacity(
+                self.completed_queue
+                    .len()
+                    .saturating_sub(preempted_victims.len()),
+            );
+            for item in std::mem::take(&mut self.completed_queue) {
+                if preempted_victims.contains(&item.cell) {
+                    self.total_payload_bytes =
+                        self.total_payload_bytes.saturating_sub(item.payload.len());
+                } else {
+                    kept.push(item);
+                }
+            }
+            self.completed_queue = kept;
         }
 
         // 7. Prune expired eviction timestamps and enforce MAX_EVICTION_HISTORY so heap usage
