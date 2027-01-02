@@ -652,7 +652,6 @@ pub struct LayoutScratch {
     pub(crate) intrinsic_h: Vec<f32>,
     pub(crate) rects: Vec<UiRect>,
     pub(crate) effective_rects: Vec<UiRect>,
-    pub(crate) layout_scroll_offsets: Vec<(f32, f32)>,
     pub(crate) computed_scroll_extents: Vec<(f32, f32)>,
     pub(crate) clip_rects: Vec<UiRect>,
     pub(crate) paint_order: Vec<NodeId>,
@@ -670,7 +669,6 @@ impl LayoutScratch {
             intrinsic_h: Vec::with_capacity(128),
             rects: Vec::with_capacity(128),
             effective_rects: Vec::with_capacity(128),
-            layout_scroll_offsets: Vec::with_capacity(128),
             computed_scroll_extents: Vec::with_capacity(128),
             clip_rects: Vec::with_capacity(128),
             paint_order: Vec::with_capacity(128),
@@ -1105,6 +1103,9 @@ impl UiEngine {
     }
 
     /// Updates a `Scroll` node's offset in place (paint-only, clamped to scrollable range).
+    ///
+    /// Once `DIRTY_TREE | DIRTY_LAYOUT` are clear (i.e. after [`Self::update`]), clamping uses
+    /// the exact same inner-rect bounds and floating-point order as fresh layout in `place_node`.
     pub fn set_scroll_offset(
         &mut self,
         id: NodeId,
@@ -1120,8 +1121,7 @@ impl UiEngine {
             .tree
             .get_mut(id)
             .ok_or_else(|| ui_err(format!("unknown node {:?}", id)))?;
-        let pad_x = node.padding[1] + node.padding[3];
-        let pad_y = node.padding[0] + node.padding[2];
+        let padding = node.padding;
         let WidgetKind::Scroll {
             offset_x: ox,
             offset_y: oy,
@@ -1130,12 +1130,8 @@ impl UiEngine {
         else {
             return Err(ui_err(format!("node {:?} is not a Scroll container", id)));
         };
-        let view_w = dmath::max(0.0, rect.w - pad_x);
-        let view_h = dmath::max(0.0, rect.h - pad_y);
-        let max_x = dmath::max(0.0, eff_cw - view_w);
-        let max_y = dmath::max(0.0, eff_ch - view_h);
-        let nx = canon_f32(dmath::clamp(offset_x, 0.0, max_x));
-        let ny = canon_f32(dmath::clamp(offset_y, 0.0, max_y));
+        let (nx, ny) =
+            clamp_scroll_offsets(offset_x, offset_y, eff_cw, eff_ch, rect.w, rect.h, padding);
         if nx.to_bits() != ox.to_bits() || ny.to_bits() != oy.to_bits() {
             *ox = nx;
             *oy = ny;
@@ -1327,15 +1323,12 @@ impl UiEngine {
         self.scratch.rects.resize(n, UiRect::default());
         self.scratch.effective_rects.clear();
         self.scratch.effective_rects.resize(n, UiRect::default());
-        self.scratch.layout_scroll_offsets.clear();
-        self.scratch.layout_scroll_offsets.resize(n, (0.0, 0.0));
         self.scratch.computed_scroll_extents.clear();
         self.scratch.computed_scroll_extents.resize(n, (0.0, 0.0));
         self.scratch.clip_rects.clear();
         self.scratch.clip_rects.resize(n, UiRect::default());
 
         let roots_len = self.tree.roots.len();
-        let root_rect = UiRect::new(0.0, 0.0, self.viewport_w, self.viewport_h);
 
         for r_idx in 0..roots_len {
             let root = self.tree.roots[r_idx];
@@ -1354,7 +1347,7 @@ impl UiEngine {
                 SizeSpec::Auto => self.scratch.intrinsic_h[root.index()],
             };
             let rect = UiRect::new(0.0, 0.0, rw, rh);
-            self.place_node(root, rect, root_rect);
+            self.place_node(root, rect);
         }
         Ok(())
     }
@@ -1693,20 +1686,14 @@ impl UiEngine {
         })
     }
 
-    fn place_node(&mut self, id: NodeId, rect: UiRect, parent_clip: UiRect) {
+    /// Places `id` and its visible descendants in pure unscrolled content coordinates
+    /// (`scratch.rects`). Effective scrolled rects and clip rects are populated solely by
+    /// `run_paint` (`paint_node`).
+    fn place_node(&mut self, id: NodeId, rect: UiRect) {
         let idx = id.index();
         self.scratch.rects[idx] = rect;
-        let clip_children = self.tree.nodes[idx].clip_children;
-        let node_clip = parent_clip;
-        self.scratch.clip_rects[idx] = node_clip;
 
         if !self.tree.nodes[idx].visible {
-            return;
-        }
-
-        let child_start = self.tree.child_offsets[idx] as usize;
-        let child_end = self.tree.child_offsets[idx + 1] as usize;
-        if child_start == child_end {
             return;
         }
 
@@ -1718,28 +1705,30 @@ impl UiEngine {
             dmath::max(0.0, rect.h - padding[0] - padding[2]),
         );
 
-        let child_clip = if clip_children {
-            node_clip.intersect(inner)
-        } else {
-            node_clip
-        };
+        // Clamp scroll offset to effective content extents for all visible Scroll containers
+        // (including childless Scroll nodes with explicit content_w/content_h). Child placement
+        // stays strictly in unscrolled content coordinates; `paint_node` applies the clamped
+        // scroll translation in a single canonical pass so fresh layout and paint-only scrolling
+        // produce bit-identical rects, hit testing, and raster output.
+        if matches!(self.tree.nodes[idx].kind, WidgetKind::Scroll { .. }) {
+            let (eff_cw, eff_ch) = self.effective_scroll_content(idx);
+            if let WidgetKind::Scroll {
+                offset_x, offset_y, ..
+            } = &mut self.tree.nodes[idx].kind
+            {
+                let (nx, ny) = clamp_scroll_offsets(
+                    *offset_x, *offset_y, eff_cw, eff_ch, rect.w, rect.h, padding,
+                );
+                *offset_x = nx;
+                *offset_y = ny;
+            }
+        }
 
-        // Clamp scroll offset to effective content extents if Scroll container.
-        let (eff_cw, eff_ch) = self.effective_scroll_content(idx);
-        let (scroll_ox, scroll_oy) = if let WidgetKind::Scroll {
-            offset_x, offset_y, ..
-        } = &mut self.tree.nodes[idx].kind
-        {
-            let max_x = dmath::max(0.0, eff_cw - inner.w);
-            let max_y = dmath::max(0.0, eff_ch - inner.h);
-            *offset_x = canon_f32(dmath::clamp(*offset_x, 0.0, max_x));
-            *offset_y = canon_f32(dmath::clamp(*offset_y, 0.0, max_y));
-            (*offset_x, *offset_y)
-        } else {
-            (0.0, 0.0)
-        };
-        self.scratch.effective_rects[idx] = rect;
-        self.scratch.layout_scroll_offsets[idx] = (scroll_ox, scroll_oy);
+        let child_start = self.tree.child_offsets[idx] as usize;
+        let child_end = self.tree.child_offsets[idx + 1] as usize;
+        if child_start == child_end {
+            return;
+        }
 
         let layout = self.tree.nodes[idx].layout;
         let gap = self.tree.nodes[idx].gap;
@@ -1772,7 +1761,7 @@ impl UiEngine {
                 }
                 let rem_h = dmath::max(0.0, inner.h - fixed_h);
                 let (mut cur_y, extra_gap) =
-                    justify_start_and_gap(inner.y - scroll_oy, rem_h, grow_sum, vis, justify);
+                    justify_start_and_gap(inner.y, rem_h, grow_sum, vis, justify);
 
                 for ci in child_start..child_end {
                     let cid = self.tree.child_indices[ci];
@@ -1797,8 +1786,8 @@ impl UiEngine {
                             }
                         }
                     };
-                    let cx = align_offset(inner.x - scroll_ox, inner.w, cw, align);
-                    self.place_node(cid, UiRect::new(cx, cur_y, cw, ch), child_clip);
+                    let cx = align_offset(inner.x, inner.w, cw, align);
+                    self.place_node(cid, UiRect::new(cx, cur_y, cw, ch));
                     cur_y += ch + gap + extra_gap;
                 }
             }
@@ -1827,7 +1816,7 @@ impl UiEngine {
                 }
                 let rem_w = dmath::max(0.0, inner.w - fixed_w);
                 let (mut cur_x, extra_gap) =
-                    justify_start_and_gap(inner.x - scroll_ox, rem_w, grow_sum, vis, justify);
+                    justify_start_and_gap(inner.x, rem_w, grow_sum, vis, justify);
 
                 for ci in child_start..child_end {
                     let cid = self.tree.child_indices[ci];
@@ -1852,8 +1841,8 @@ impl UiEngine {
                             }
                         }
                     };
-                    let cy = align_offset(inner.y - scroll_oy, inner.h, ch, align);
-                    self.place_node(cid, UiRect::new(cur_x, cy, cw, ch), child_clip);
+                    let cy = align_offset(inner.y, inner.h, ch, align);
+                    self.place_node(cid, UiRect::new(cur_x, cy, cw, ch));
                     cur_x += cw + gap + extra_gap;
                 }
             }
@@ -1887,9 +1876,9 @@ impl UiEngine {
                             }
                         }
                     };
-                    let cx = align_offset(inner.x - scroll_ox, inner.w, cw, align);
-                    let cy = align_offset(inner.y - scroll_oy, inner.h, ch, align);
-                    self.place_node(cid, UiRect::new(cx, cy, cw, ch), child_clip);
+                    let cx = align_offset(inner.x, inner.w, cw, align);
+                    let cy = align_offset(inner.y, inner.h, ch, align);
+                    self.place_node(cid, UiRect::new(cx, cy, cw, ch));
                 }
             }
             Layout::Grid { columns } => {
@@ -1997,12 +1986,12 @@ impl UiEngine {
                     }
                 }
 
-                let mut row_y = inner.y - scroll_oy;
+                let mut row_y = inner.y;
                 for r in 0..rows {
                     let row_start = r * cols;
                     let row_end = (row_start + cols).min(count);
                     let row_h = self.scratch.row_heights[base_rh + r];
-                    let mut col_x = inner.x - scroll_ox;
+                    let mut col_x = inner.x;
                     for s in row_start..row_end {
                         let c = s - row_start;
                         let cell_w = self.scratch.col_widths[base_cw + c];
@@ -2031,7 +2020,7 @@ impl UiEngine {
                         };
                         let cx = align_offset(col_x, cell_w, cw, align);
                         let cy = align_offset(row_y, row_h, ch, align);
-                        self.place_node(cid, UiRect::new(cx, cy, cw, ch), child_clip);
+                        self.place_node(cid, UiRect::new(cx, cy, cw, ch));
                         col_x += cell_w + gap;
                     }
                     row_y += row_h + gap;
@@ -2725,13 +2714,7 @@ impl UiEngine {
         let (next_dx, next_dy) = match self.tree.nodes[idx].kind {
             WidgetKind::Scroll {
                 offset_x, offset_y, ..
-            } => {
-                let (lay_ox, lay_oy) = self.scratch.layout_scroll_offsets[idx];
-                (
-                    scroll_dx - (offset_x - lay_ox),
-                    scroll_dy - (offset_y - lay_oy),
-                )
-            }
+            } => (scroll_dx - offset_x, scroll_dy - offset_y),
             _ => (scroll_dx, scroll_dy),
         };
         for ci in child_start..child_end {
@@ -2958,6 +2941,29 @@ pub(crate) fn validate_viewport(w: f32, h: f32) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// Clamps `(offset_x, offset_y)` to a `Scroll` node's effective content extents using the
+/// exact inner-rect subtraction order (`w - padding[1] - padding[3]`, `h - padding[0] - padding[2]`)
+/// so `set_scroll_offset` (once `DIRTY_TREE | DIRTY_LAYOUT` are clear) and fresh `place_node`
+/// layout agree bit-for-bit.
+pub(crate) fn clamp_scroll_offsets(
+    offset_x: f32,
+    offset_y: f32,
+    eff_cw: f32,
+    eff_ch: f32,
+    rect_w: f32,
+    rect_h: f32,
+    padding: [f32; 4],
+) -> (f32, f32) {
+    let view_w = dmath::max(0.0, rect_w - padding[1] - padding[3]);
+    let view_h = dmath::max(0.0, rect_h - padding[0] - padding[2]);
+    let max_x = dmath::max(0.0, eff_cw - view_w);
+    let max_y = dmath::max(0.0, eff_ch - view_h);
+    (
+        canon_f32(dmath::clamp(offset_x, 0.0, max_x)),
+        canon_f32(dmath::clamp(offset_y, 0.0, max_y)),
+    )
 }
 
 fn align_offset(start: f32, avail: f32, size: f32, align: Align) -> f32 {
