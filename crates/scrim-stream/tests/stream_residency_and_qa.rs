@@ -1346,3 +1346,775 @@ fn adversarial_pass1_regressions() {
         }
     }
 }
+
+#[test]
+fn issue_376_deferred_prefetches_never_starve_visible_cells() {
+    use scrim_stream::StreamEventKind;
+
+    // 1. Exact Issue #376 reproduction + zero steady-state request storm + causal Cancelled -> LoadRequested
+    //    ordering + stale generation rejection + SSTR checkpoint round-trip across t=4, t=5, t=6.
+    {
+        let cfg = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 90.0,
+            evict_radius_m: 140.0,
+            max_inflight: 2,
+            max_resident_bytes: 2048,
+            max_commit_bytes_per_tick: 2048,
+            ..StreamConfig::default()
+        };
+        let mut s = ChunkStreamer::new(cfg.clone()).unwrap();
+        let mut qa = StreamQaRecorder::new(StreamQaBudgets::from_config(&cfg));
+        let cam = |x: f32| AnchorSample::new(Vec3::new(x, 0.0, 50.0), Vec3::ZERO);
+        let both = [cam(50.0), cam(1050.0)];
+
+        let mut issued_gen_0_1: Option<u64> = None;
+        let mut cancelled_at_t5: Option<(CellId, u64)> = None;
+        let mut snap_t4 = Vec::new();
+        let mut snap_t5 = Vec::new();
+        let mut snap_t6 = Vec::new();
+
+        for t in 0..40u32 {
+            let active = if t < 5 { &both[..1] } else { &both[..] };
+            let stats = s.update(active, 0.1, 0.0).unwrap();
+            qa.record_tick(&stats);
+
+            assert!(s.inflight_count() <= cfg.max_inflight as usize);
+            assert!(s.pending_commit_count() <= cfg.max_inflight as usize);
+            assert!(s.resident_bytes() <= cfg.max_resident_bytes);
+            assert_eq!(s.ready_count() + s.inflight_count(), s.cells().len());
+
+            if (2..=4).contains(&t) {
+                assert!(
+                    stats.requested_cells.is_empty() && stats.cancelled_cells.is_empty(),
+                    "t={t} must not storm requests or cancellations while steady"
+                );
+                assert_eq!(stats.pending_commit_count, 2);
+                assert!(stats.missing_visible_cells.is_empty());
+            }
+            if t == 5 {
+                // Worst-ranked deferred prefetch `(0, 1)` (largest CellId tie-break) is preempted
+                // in favor of newly visible `(10, 0)`, with Cancelled emitted before LoadRequested.
+                assert_eq!(stats.cancelled_cells, vec![CellId::new(0, 1)]);
+                assert_eq!(stats.requested_cells.len(), 1);
+                assert_eq!(stats.requested_cells[0].cell, CellId::new(10, 0));
+                assert_eq!(stats.pending_commit_count, 1);
+                let cancel_idx = stats
+                    .lifecycle_events
+                    .iter()
+                    .position(|ev| {
+                        ev.kind == StreamEventKind::Cancelled && ev.cell == CellId::new(0, 1)
+                    })
+                    .expect("Cancelled event for preempted deferred prefetch");
+                let req_idx = stats
+                    .lifecycle_events
+                    .iter()
+                    .position(|ev| {
+                        ev.kind == StreamEventKind::LoadRequested && ev.cell == CellId::new(10, 0)
+                    })
+                    .expect("LoadRequested event for newly visible cell");
+                assert!(
+                    cancel_idx < req_idx,
+                    "Cancelled must precede LoadRequested in causal lifecycle order"
+                );
+                let expected_gen = issued_gen_0_1.expect("(0,1) must have been issued at t=1");
+                assert!(expected_gen > 0);
+                assert_eq!(
+                    stats.lifecycle_events[cancel_idx].generation, expected_gen,
+                    "Cancelled lifecycle record must carry the exact issued generation"
+                );
+                cancelled_at_t5 = Some((
+                    stats.lifecycle_events[cancel_idx].cell,
+                    stats.lifecycle_events[cancel_idx].generation,
+                ));
+                snap_t5 = s.to_bytes();
+                assert_eq!(ChunkStreamer::from_bytes(&snap_t5).unwrap(), s);
+            }
+            if t == 6 {
+                assert!(stats.evicted_cells.contains(&CellId::new(-1, 0)));
+                assert!(stats.committed_cells.contains(&CellId::new(10, 0)));
+                assert!(stats.missing_visible_cells.is_empty());
+            }
+            if t >= 6 {
+                assert!(
+                    stats.missing_visible_cells.is_empty(),
+                    "t={t} visible cell must stay Ready once loaded"
+                );
+            }
+            if t >= 8 {
+                assert!(
+                    stats.requested_cells.is_empty() && stats.cancelled_cells.is_empty(),
+                    "t={t} must settle with zero steady-state churn"
+                );
+            }
+
+            for r in s.take_pending_requests() {
+                if r.cell == CellId::new(0, 1) {
+                    issued_gen_0_1 = Some(r.generation);
+                }
+                assert!(
+                    s.complete_load(r.cell, r.generation, 1024, vec![1])
+                        .unwrap()
+                );
+            }
+            if t == 4 {
+                snap_t4 = s.to_bytes();
+                assert_eq!(ChunkStreamer::from_bytes(&snap_t4).unwrap(), s);
+            }
+            if t == 6 {
+                snap_t6 = s.to_bytes();
+                assert_eq!(ChunkStreamer::from_bytes(&snap_t6).unwrap(), s);
+            }
+        }
+
+        // Stale completion for the preempted generation must return Ok(false) without leaking bytes,
+        // both while `(0, 1)` is absent AND after `(0, 1)` is re-requested under a newer `gen2`
+        // (live and across `SSTR` restore).
+        let (stale_cell, stale_gen) = cancelled_at_t5.unwrap();
+        let payload_before = s.total_payload_bytes();
+        let commits_before = s.pending_commit_count();
+        assert!(
+            !s.complete_load(stale_cell, stale_gen, 1024, vec![9; 16])
+                .unwrap()
+        );
+        assert_eq!(s.total_payload_bytes(), payload_before);
+        assert_eq!(s.pending_commit_count(), commits_before);
+
+        // Re-request `(0, 1)` by moving anchor 1 directly onto `(0, 1)` (`(50, 0, 150)`),
+        // yielding a strictly newer generation `gen2 > stale_gen`.
+        let mut s_rereq = s.clone();
+        let cam_on_0_1 = AnchorSample::new(Vec3::new(50.0, 0.0, 150.0), Vec3::ZERO);
+        let st_re = s_rereq.update(&[both[0], cam_on_0_1], 0.1, 0.0).unwrap();
+        let req_re = st_re
+            .requested_cells
+            .iter()
+            .find(|r| r.cell == stale_cell)
+            .expect("preempted cell (0,1) must be re-requested when it becomes visible");
+        assert!(req_re.generation > stale_gen);
+        let rereq_snap = s_rereq.to_bytes();
+        for mut cand in [s_rereq, ChunkStreamer::from_bytes(&rereq_snap).unwrap()] {
+            let pb = cand.total_payload_bytes();
+            let pc = cand.pending_commit_count();
+            assert!(
+                !cand
+                    .complete_load(stale_cell, stale_gen, 1024, vec![9; 16])
+                    .unwrap(),
+                "stale generation must be rejected even while cell is Loading with newer gen2"
+            );
+            assert_eq!(cand.total_payload_bytes(), pb);
+            assert_eq!(cand.pending_commit_count(), pc);
+            assert!(
+                cand.complete_load(stale_cell, req_re.generation, 1024, vec![1; 4])
+                    .unwrap(),
+                "newer generation gen2 must succeed"
+            );
+        }
+
+        // Verify checkpoint restore at t=4, t=5, and t=6 reproduces the final hash bit-for-bit
+        // and rejects stale generations after restore too.
+        let final_hash = s.state_hash();
+        for (start_t, snap) in [(5u32, &snap_t4), (6u32, &snap_t5), (7u32, &snap_t6)] {
+            let mut r = ChunkStreamer::from_bytes(snap).unwrap();
+            if start_t >= 6 {
+                assert!(
+                    !r.complete_load(stale_cell, stale_gen, 1024, vec![9])
+                        .unwrap()
+                );
+            }
+            if start_t == 6 {
+                // `snap_t5` was captured BEFORE `take_pending_requests()` at t=5.
+                for req in r.take_pending_requests() {
+                    assert!(
+                        r.complete_load(req.cell, req.generation, 1024, vec![1])
+                            .unwrap()
+                    );
+                }
+            }
+            for _t in start_t..40u32 {
+                r.update(&both, 0.1, 0.0).unwrap();
+                for req in r.take_pending_requests() {
+                    assert!(
+                        r.complete_load(req.cell, req.generation, 1024, vec![1])
+                            .unwrap()
+                    );
+                }
+            }
+            assert_eq!(
+                r.state_hash(),
+                final_hash,
+                "restore from t={start_t} diverged"
+            );
+        }
+
+        s.drain_all();
+        qa.check_drain(&s);
+        let rep = qa.report();
+        assert_eq!(s.total_payload_bytes(), 0);
+        assert_eq!(rep.leaked_bytes, 0);
+        assert_eq!(rep.hitch_count, 0);
+        assert_eq!(rep.mem_violations, 0);
+    }
+
+    // 2. Anchor-permutation determinism + two simultaneous newly visible cells preempting both slots.
+    {
+        let cfg = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 90.0,
+            evict_radius_m: 140.0,
+            max_inflight: 2,
+            max_resident_bytes: 3072,
+            max_commit_bytes_per_tick: 3072,
+            ..StreamConfig::default()
+        };
+        let cam = |x: f32| AnchorSample::new(Vec3::new(x, 0.0, 50.0), Vec3::ZERO);
+        let run = |order: [AnchorSample; 3]| -> (u64, Vec<CellId>, Vec<CellId>) {
+            let mut s = ChunkStreamer::new(cfg.clone()).unwrap();
+            let mut c_t5 = Vec::new();
+            let mut r_t5 = Vec::new();
+            for t in 0..10u32 {
+                let active: &[AnchorSample] = if t < 5 { &[cam(50.0)] } else { &order };
+                let stats = s.update(active, 0.1, 0.0).unwrap();
+                if t == 5 {
+                    c_t5 = stats.cancelled_cells.clone();
+                    r_t5 = stats.requested_cells.iter().map(|r| r.cell).collect();
+                }
+                if t >= 6 {
+                    assert!(stats.missing_visible_cells.is_empty());
+                }
+                for r in s.take_pending_requests() {
+                    s.complete_load(r.cell, r.generation, 1024, vec![2])
+                        .unwrap();
+                }
+            }
+            (s.state_hash(), c_t5, r_t5)
+        };
+        let (h_a, c_a, r_a) = run([cam(50.0), cam(1050.0), cam(2050.0)]);
+        let (h_b, c_b, r_b) = run([cam(2050.0), cam(1050.0), cam(50.0)]);
+        assert_eq!(h_a, h_b);
+        assert_eq!(c_a, c_b);
+        assert_eq!(r_a, r_b);
+        assert_eq!(
+            c_a,
+            vec![CellId::new(1, 0), CellId::new(0, 1)],
+            "two visible cells must preempt both deferred slots in worst-first CellId order"
+        );
+        assert_eq!(r_a, vec![CellId::new(10, 0), CellId::new(20, 0)]);
+    }
+
+    // 3. Commit-budget-deferred non-visible prefetches ARE preempted, whereas commit-budget-deferred
+    //    visible cells are NEVER preempted (preventing ping-pong livelock).
+    {
+        let cfg = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 90.0,
+            evict_radius_m: 140.0,
+            max_inflight: 2,
+            max_resident_bytes: 65_536,
+            max_commit_bytes_per_tick: 1024, // commits 1 cell/tick
+            ..StreamConfig::default()
+        };
+        let cam = |x: f32| AnchorSample::new(Vec3::new(x, 0.0, 50.0), Vec3::ZERO);
+
+        // 3a. Non-visible commit-budget-deferred prefetches get preempted immediately by a new visible cell.
+        {
+            let mut s2 = ChunkStreamer::new(StreamConfig {
+                max_inflight: 3,
+                ..cfg.clone()
+            })
+            .unwrap();
+            s2.update(&[cam(50.0)], 0.1, 0.0).unwrap();
+            for r in s2.take_pending_requests() {
+                s2.complete_load(r.cell, r.generation, 1024, vec![3])
+                    .unwrap();
+            }
+            // Lower max_inflight=2 so after Step 5 commits (0,0) [1024 B], the two commit-budget-
+            // deferred prefetches (-1,0) and (0,-1) saturate max_inflight when cam1=(1050,50) arrives.
+            s2.set_config(cfg.clone()).unwrap();
+            let st = s2.update(&[cam(50.0), cam(1050.0)], 0.1, 0.0).unwrap();
+            assert_eq!(st.committed_cells, vec![CellId::new(0, 0)]);
+            assert_eq!(st.cancelled_cells, vec![CellId::new(0, -1)]);
+            assert_eq!(st.requested_cells.len(), 1);
+            assert_eq!(st.requested_cells[0].cell, CellId::new(10, 0));
+            assert_eq!(s2.inflight_count(), 2);
+        }
+
+        // 3b. Visible commit-budget-deferred cells are NEVER preempted by a third visible cell.
+        {
+            let mut s = ChunkStreamer::new(StreamConfig {
+                max_inflight: 3,
+                ..cfg.clone()
+            })
+            .unwrap();
+            let three = [cam(50.0), cam(1050.0), cam(2050.0)];
+            s.update(&three, 0.1, 0.0).unwrap();
+            for r in s.take_pending_requests() {
+                s.complete_load(r.cell, r.generation, 1024, vec![4])
+                    .unwrap();
+            }
+            // Shrink max_inflight=2 so after Step 5 commits (0,0), the remaining 2 deferred visible
+            // cells ((10,0), (20,0)) saturate max_inflight=2 when a 4th visible anchor (30,0) arrives.
+            s.set_config(cfg.clone()).unwrap();
+            let four = [cam(50.0), cam(1050.0), cam(2050.0), cam(3050.0)];
+            let st1 = s.update(&four, 0.1, 0.0).unwrap();
+            assert_eq!(st1.committed_cells, vec![CellId::new(0, 0)]);
+            assert!(
+                st1.cancelled_cells.is_empty(),
+                "deferred visible cells must NEVER be preempted"
+            );
+            assert!(st1.requested_cells.is_empty());
+            assert_eq!(s.pending_commit_count(), 2);
+            // Next tick commits (10,0), freeing 1 slot so (30,0) is requested cleanly without livelock.
+            let st2 = s.update(&four, 0.1, 0.0).unwrap();
+            assert!(st2.cancelled_cells.is_empty());
+            assert_eq!(st2.committed_cells, vec![CellId::new(10, 0)]);
+            assert_eq!(st2.requested_cells.len(), 1);
+            assert_eq!(st2.requested_cells[0].cell, CellId::new(30, 0));
+            for r in s.take_pending_requests() {
+                s.complete_load(r.cell, r.generation, 1024, vec![4])
+                    .unwrap();
+            }
+            s.update(&four, 0.1, 0.0).unwrap();
+            let st4 = s.update(&four, 0.1, 0.0).unwrap();
+            assert!(st4.missing_visible_cells.is_empty());
+        }
+    }
+
+    // 4. Unfulfilled in-flight loads are NEVER preempted, AND dynamic `max_inflight` shrink cancels
+    //    either all `need` deferred prefetches atomically or 0 (never useless partial cancellations).
+    {
+        let cfg4 = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 90.0,
+            evict_radius_m: 140.0,
+            max_inflight: 4,
+            max_resident_bytes: 2048,
+            max_commit_bytes_per_tick: 2048,
+            ..StreamConfig::default()
+        };
+        let cfg2 = StreamConfig {
+            max_inflight: 2,
+            ..cfg4.clone()
+        };
+        let cam = |x: f32| AnchorSample::new(Vec3::new(x, 0.0, 50.0), Vec3::ZERO);
+
+        // 4a. Unfulfilled Loading entries are never preempted.
+        let mut s_un = ChunkStreamer::new(cfg2.clone()).unwrap();
+        s_un.update(&[cam(50.0)], 0.1, 0.0).unwrap();
+        assert_eq!(s_un.inflight_count(), 2);
+        assert_eq!(s_un.pending_commit_count(), 0);
+        let st_un = s_un.update(&[cam(50.0), cam(1050.0)], 0.1, 0.0).unwrap();
+        assert!(st_un.cancelled_cells.is_empty());
+        assert!(st_un.requested_cells.is_empty());
+
+        // 4b. Dynamic shrink 4 -> 2 with 2 unfulfilled + 2 deferred (need = 3 > preemptible = 2):
+        //     0 useless partial cancellations; once 1 unfulfilled completes (preemptible = 3 == need),
+        //     all 3 are cancelled atomically and the visible cell is requested with inflight_count == 2.
+        let mut s_sh = ChunkStreamer::new(cfg4).unwrap();
+        // Warm up 2 Ready cells ((0,0), (-1,0)) + 4 deferred/in-flight prefetches.
+        s_sh.update(&[cam(50.0)], 0.1, 0.0).unwrap();
+        let req0 = s_sh.take_pending_requests();
+        assert_eq!(req0.len(), 4);
+        // Complete all 4 initial requests so t=1 commits 2 (filling max_resident_bytes=2048),
+        // defers the other 2 under memory pressure, and issues 2 new unfulfilled requests.
+        for r in req0 {
+            s_sh.complete_load(r.cell, r.generation, 1024, vec![5])
+                .unwrap();
+        }
+        s_sh.update(&[cam(50.0)], 0.1, 0.0).unwrap();
+        assert_eq!(s_sh.ready_count(), 2);
+        assert_eq!(s_sh.pending_commit_count(), 2);
+        let unfulfilled = s_sh.take_pending_requests();
+        assert_eq!(unfulfilled.len(), 2);
+        assert_eq!(s_sh.inflight_count(), 4);
+
+        s_sh.set_config(cfg2).unwrap();
+        let st_no = s_sh.update(&[cam(50.0), cam(1050.0)], 0.1, 0.0).unwrap();
+        assert!(
+            st_no.cancelled_cells.is_empty() && st_no.requested_cells.is_empty(),
+            "need=3 > preemptible=2 must not perform useless partial cancellations"
+        );
+        assert_eq!(s_sh.pending_commit_count(), 2);
+
+        // Complete 1 unfulfilled prefetch -> now 3 deferred + 1 unfulfilled; need=3 == preemptible=3!
+        assert!(
+            s_sh.complete_load(
+                unfulfilled[0].cell,
+                unfulfilled[0].generation,
+                1024,
+                vec![5]
+            )
+            .unwrap()
+        );
+        let st_yes = s_sh.update(&[cam(50.0), cam(1050.0)], 0.1, 0.0).unwrap();
+        assert_eq!(st_yes.cancelled_cells.len(), 3);
+        assert!(
+            !st_yes.cancelled_cells.contains(&unfulfilled[1].cell),
+            "remaining unfulfilled load must not be cancelled"
+        );
+        assert_eq!(s_sh.cell_state(unfulfilled[1].cell), CellState::Loading);
+        assert_eq!(st_yes.requested_cells.len(), 1);
+        assert_eq!(st_yes.requested_cells[0].cell, CellId::new(10, 0));
+        assert_eq!(s_sh.inflight_count(), 2);
+        assert_eq!(s_sh.pending_commit_count(), 0);
+    }
+
+    // 5. Boundary-jitter hysteresis preservation (no silent storm under 2 mm oscillation across
+    //    `prefetch_radius_m`) AND hysteresis-first victim priority when a newly visible cell arrives.
+    {
+        let cfg = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 50.0,
+            evict_radius_m: 140.0,
+            max_inflight: 2,
+            max_resident_bytes: 2048,
+            max_commit_bytes_per_tick: 2048,
+            ..StreamConfig::default()
+        };
+        let mut s = ChunkStreamer::new(cfg).unwrap();
+        let a1 = AnchorSample::new(Vec3::new(550.0, 0.0, 50.0), Vec3::ZERO);
+        let a0_n = AnchorSample::new(Vec3::new(50.0, 0.0, 50.001), Vec3::ZERO);
+        let a0_s = AnchorSample::new(Vec3::new(50.0, 0.0, 49.999), Vec3::ZERO);
+        // t=0: requests visible (0,0) and (5,0); complete both.
+        s.update(&[a0_n, a1], 0.1, 0.0).unwrap();
+        for r in s.take_pending_requests() {
+            s.complete_load(r.cell, r.generation, 1024, vec![6])
+                .unwrap();
+        }
+        // t=1: commits (0,0) and (5,0); requests (0,1) [dz=49.999] and (-1,0) [dx=50.0]; complete both.
+        s.update(&[a0_n, a1], 0.1, 0.0).unwrap();
+        for r in s.take_pending_requests() {
+            s.complete_load(r.cell, r.generation, 1024, vec![6])
+                .unwrap();
+        }
+        // 40 ticks of 2 mm boundary jitter across `prefetch_radius_m = 50.0`:
+        // non-visible desired prefetches must NEVER preempt hysteresis-band deferred entries.
+        for t in 0..40u32 {
+            let a0 = if t % 2 == 0 { a0_s } else { a0_n };
+            let st = s.update(&[a0, a1], 0.1, 0.0).unwrap();
+            assert!(
+                st.cancelled_cells.is_empty() && st.requested_cells.is_empty(),
+                "2 mm prefetch boundary jitter at tick {t} must cause zero churn"
+            );
+            assert_eq!(s.pending_commit_count(), 2);
+        }
+        // Discriminating hysteresis-first (`!desired`) check: `(-11, 1)` is strictly closer on
+        // `aabb_dist_sq` (400 < 2500), strictly closer on `center_dist_sq` (4900 < 10000), AND
+        // strictly smaller on `CellId` (`(-11, 1) < (-1, 0)`), yet enters the hysteresis band
+        // (`!desired`) when `a0` shrinks its `radius_scale` from `0.5` to `0.35`, so `(-11, 1)`
+        // MUST be preempted strictly ahead of desired `(-1, 0)`.
+        {
+            let cfg_h = StreamConfig {
+                cell_size_m: 100.0,
+                visible_radius_m: 10.0,
+                prefetch_radius_m: 55.0,
+                evict_radius_m: 140.0,
+                max_inflight: 2,
+                max_resident_bytes: 2048,
+                max_commit_bytes_per_tick: 2048,
+                ..StreamConfig::default()
+            };
+            let mut sh = ChunkStreamer::new(cfg_h).unwrap();
+            let a0_pre =
+                AnchorSample::new(Vec3::new(-1050.0, 0.0, 80.0), Vec3::ZERO).with_radius_scale(0.5);
+            let a1_h = AnchorSample::new(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO);
+            // t=0: request & complete visible `(-11, 0)` and `(0, 0)` (1024 B each).
+            sh.update(&[a0_pre, a1_h], 0.1, 0.0).unwrap();
+            for r in sh.take_pending_requests() {
+                sh.complete_load(r.cell, r.generation, 1024, vec![6])
+                    .unwrap();
+            }
+            // t=1: commits both; requests & completes `(-11, 1)` (`d_aabb=20`, `d_center=70`) and
+            // `(-1, 0)` (`d_aabb=50`, `d_center=100`).
+            sh.update(&[a0_pre, a1_h], 0.1, 0.0).unwrap();
+            for r in sh.take_pending_requests() {
+                sh.complete_load(r.cell, r.generation, 1024, vec![6])
+                    .unwrap();
+            }
+            // t=2: `a0_pre` shrinks to `0.35` (`r_pref = 19.25 < 20.0 < r_evict = 49.0`), putting
+            // `(-11, 1)` into `!desired` hysteresis band while `(-1, 0)` stays `desired`.
+            let a0_shrunk = a0_pre.with_radius_scale(0.35);
+            let a2_vis = AnchorSample::new(Vec3::new(1050.0, 0.0, 50.0), Vec3::ZERO);
+            let st_h = sh.update(&[a0_shrunk, a1_h, a2_vis], 0.1, 0.0).unwrap();
+            assert_eq!(st_h.cancelled_cells, vec![CellId::new(-11, 1)]);
+            assert_eq!(st_h.requested_cells.len(), 1);
+            assert_eq!(st_h.requested_cells[0].cell, CellId::new(10, 0));
+        }
+
+        // Discriminating `center_dist_sq` tie-breaker check: `a0_c = (18, 0, 24)` gives `(-1, -1)`
+        // exact `aabb_dist_sq = 18^2 + 24^2 = 900` and `center_dist_sq = 68^2 + 74^2 = 10_100`,
+        // while `a1_c = (530, 0, 50)` gives `(4, 0)` exact `aabb_dist_sq = 30^2 = 900` and
+        // `center_dist_sq = 80^2 = 6_400 < 10_100` with larger `CellId` `(4, 0) > (-1, -1)`.
+        // Committing the 4 closer cells (`(0,0)`, `(5,0)`, `(-1,0)`, `(0,-1)`) leaves `(-1, -1)`
+        // and `(4, 0)` deferred; `(-1, -1)` MUST be preempted first via `center_dist_sq`.
+        {
+            let mut sc = ChunkStreamer::new(StreamConfig {
+                cell_size_m: 100.0,
+                visible_radius_m: 10.0,
+                prefetch_radius_m: 31.0,
+                evict_radius_m: 140.0,
+                max_inflight: 2,
+                max_resident_bytes: 4096,
+                max_commit_bytes_per_tick: 4096,
+                ..StreamConfig::default()
+            })
+            .unwrap();
+            let a0_c = AnchorSample::new(Vec3::new(18.0, 0.0, 24.0), Vec3::ZERO);
+            let a1_c = AnchorSample::new(Vec3::new(530.0, 0.0, 50.0), Vec3::ZERO);
+            for _ in 0..3 {
+                sc.update(&[a0_c, a1_c], 0.1, 0.0).unwrap();
+                for r in sc.take_pending_requests() {
+                    sc.complete_load(r.cell, r.generation, 1024, vec![6])
+                        .unwrap();
+                }
+            }
+            sc.update(&[a0_c, a1_c], 0.1, 0.0).unwrap();
+            assert_eq!(sc.ready_count(), 4);
+            assert_eq!(sc.pending_commit_count(), 2);
+            let a2_c = AnchorSample::new(Vec3::new(1050.0, 0.0, 50.0), Vec3::ZERO);
+            let st_c = sc.update(&[a0_c, a1_c, a2_c], 0.1, 0.0).unwrap();
+            assert_eq!(
+                st_c.cancelled_cells,
+                vec![CellId::new(-1, -1)],
+                "equal aabb_dist_sq=900 must preempt larger center_dist_sq (-1,-1) ahead of larger CellId (4,0)"
+            );
+            assert_eq!(st_c.requested_cells[0].cell, CellId::new(10, 0));
+        }
+    }
+
+    // 6. Full ECS `Sim` snapshot/restore parity + `StreamTelemetry` consistency across preemption.
+    {
+        let app = stream_app(10);
+        let cfg = StreamConfig {
+            cell_size_m: 100.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 90.0,
+            evict_radius_m: 140.0,
+            max_inflight: 2,
+            max_resident_bytes: 2048,
+            max_commit_bytes_per_tick: 2048,
+            ..StreamConfig::default()
+        };
+        let setup = |sim: &mut scrim_core::Sim| {
+            *sim.world.try_resource_mut::<StreamConfig>().unwrap() = cfg.clone();
+            let a0 = sim.world.spawn();
+            sim.world
+                .insert(a0, Transform::from_translation(Vec3::new(50.0, 0.0, 50.0)));
+            sim.world.insert(a0, StreamAnchor::new());
+        };
+        let step_load = |sim: &mut scrim_core::Sim| {
+            sim.step().unwrap();
+            let mut store = sim.world.try_opaque_mut::<StreamStore>().unwrap();
+            for r in store.take_pending_requests() {
+                store
+                    .complete_load(r.cell, r.generation, 1024, vec![7])
+                    .unwrap();
+            }
+        };
+        let spawn_second = |sim: &mut scrim_core::Sim| {
+            let a1 = sim.world.spawn();
+            sim.world.insert(
+                a1,
+                Transform::from_translation(Vec3::new(1050.0, 0.0, 50.0)),
+            );
+            sim.world.insert(a1, StreamAnchor::new());
+        };
+
+        let mut full = default_sim(&app);
+        setup(&mut full);
+        for t in 0..12 {
+            if t == 5 {
+                spawn_second(&mut full);
+            }
+            step_load(&mut full);
+        }
+
+        let mut split = default_sim(&app);
+        setup(&mut split);
+        for t in 0..6 {
+            if t == 5 {
+                spawn_second(&mut split);
+            }
+            step_load(&mut split);
+        }
+        let snap = split.snapshot();
+        let mut restored = default_sim(&app);
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.hash().unwrap(), split.hash().unwrap());
+        for _ in 6..12 {
+            step_load(&mut restored);
+        }
+        assert_eq!(restored.hash().unwrap(), full.hash().unwrap());
+        let tel = full.world.try_resource::<StreamTelemetry>().unwrap();
+        assert_eq!(tel.total_cancellations, 1);
+        assert_eq!(tel.total_evictions, 1);
+        assert_eq!(tel.ready_cells, 2);
+        assert_eq!(tel.loading_cells, 2);
+        assert_eq!(tel.pending_commits, 2);
+        assert_eq!(tel.resident_bytes, 2048);
+        assert_eq!(
+            full.world
+                .try_opaque::<StreamStore>()
+                .unwrap()
+                .streamer()
+                .cell_state(CellId::new(10, 0)),
+            CellState::Ready
+        );
+    }
+
+    // 7. `need_tracked > need_inflight`: at `cells.len() == MAX_TRACKED_CELLS` (`16_384`) while
+    //    `inflight_cur < max_inflight`, a newly visible cell sets `need = need_tracked = 1`,
+    //    preempts the worst deferred non-visible completion, and preserves `MAX_TRACKED_CELLS`;
+    //    conversely, when all `16_384` tracked cells are `Ready` (0 preemptible), it breaks cleanly.
+    {
+        use scrim_stream::MAX_TRACKED_CELLS;
+
+        let make_at_cap = |max_resident_bytes: u64| -> (ChunkStreamer, [AnchorSample; 3]) {
+            let cfg = StreamConfig {
+                cell_size_m: 1.0,
+                visible_radius_m: 1.0,
+                prefetch_radius_m: 45.0,
+                evict_radius_m: 60.0,
+                max_inflight: 4096,
+                max_resident_bytes,
+                max_commit_bytes_per_tick: 65_536,
+                ..StreamConfig::default()
+            };
+            let mut s = ChunkStreamer::new(cfg).unwrap();
+            let anchors = [
+                AnchorSample::new(Vec3::new(0.5, 0.0, 0.5), Vec3::ZERO),
+                AnchorSample::new(Vec3::new(200.5, 0.0, 0.5), Vec3::ZERO),
+                AnchorSample::new(Vec3::new(400.5, 0.0, 0.5), Vec3::ZERO),
+            ];
+            for _ in 0..5 {
+                s.update(&anchors, 0.1, 0.0).unwrap();
+                for r in s.take_pending_requests() {
+                    s.complete_load(r.cell, r.generation, 1, Vec::new())
+                        .unwrap();
+                }
+            }
+            // One final tick commits all eligible entries within `max_resident_bytes`.
+            s.update(&anchors, 0.1, 0.0).unwrap();
+            for r in s.take_pending_requests() {
+                s.complete_load(r.cell, r.generation, 1, Vec::new())
+                    .unwrap();
+            }
+            s.update(&anchors, 0.1, 0.0).unwrap();
+            (s, anchors)
+        };
+
+        // 7a. 16_383 Ready + 1 deferred non-visible completion (`inflight_cur = 1 << 4096`).
+        let (mut s_def, anchors) = make_at_cap((MAX_TRACKED_CELLS - 1) as u64);
+        assert_eq!(s_def.cells().len(), MAX_TRACKED_CELLS);
+        assert_eq!(s_def.ready_count(), MAX_TRACKED_CELLS - 1);
+        assert_eq!(s_def.inflight_count(), 1);
+        assert_eq!(s_def.pending_commit_count(), 1);
+        let new_vis =
+            AnchorSample::new(Vec3::new(1000.5, 0.0, 0.5), Vec3::ZERO).with_radius_scale(0.25);
+        let st_cap = s_def
+            .update(&[anchors[0], anchors[1], anchors[2], new_vis], 0.1, 0.0)
+            .unwrap();
+        assert_eq!(st_cap.cancelled_cells.len(), 1);
+        assert_eq!(st_cap.requested_cells.len(), 1);
+        assert_eq!(st_cap.requested_cells[0].cell, CellId::new(1000, 0));
+        assert_eq!(s_def.cells().len(), MAX_TRACKED_CELLS);
+        assert_eq!(s_def.pending_commit_count(), 0);
+
+        // 7b. Negative control: all 16_384 tracked cells are Ready (`preemptible == 0`) -> clean break.
+        let (mut s_full, anchors_full) = make_at_cap(MAX_TRACKED_CELLS as u64);
+        assert_eq!(s_full.cells().len(), MAX_TRACKED_CELLS);
+        assert_eq!(s_full.ready_count(), MAX_TRACKED_CELLS);
+        assert_eq!(s_full.inflight_count(), 0);
+        let st_full = s_full
+            .update(
+                &[anchors_full[0], anchors_full[1], anchors_full[2], new_vis],
+                0.1,
+                0.0,
+            )
+            .unwrap();
+        assert!(st_full.cancelled_cells.is_empty());
+        assert!(st_full.requested_cells.is_empty());
+        assert_eq!(s_full.cells().len(), MAX_TRACKED_CELLS);
+    }
+
+    // 8. Large-queue single-pass preemption (`max_inflight = 1024`):
+    //    saturate `completed_queue` with 1024 desired deferred prefetches, then open 3 anchors
+    //    with > 1024 newly visible cells; all 1024 deferred entries preempt cleanly in one tick
+    //    in monotonic farthest-first `aabb_dist_sq` order with exact `total_payload_bytes` accounting.
+    {
+        let cfg = StreamConfig {
+            cell_size_m: 1.0,
+            visible_radius_m: 10.0,
+            prefetch_radius_m: 40.0,
+            evict_radius_m: 60.0,
+            max_inflight: 1024,
+            max_resident_bytes: 16_384,
+            max_commit_bytes_per_tick: 16_384,
+            ..StreamConfig::default()
+        };
+        let mut s = ChunkStreamer::new(cfg).unwrap();
+        // Anchor 0 (`vis = 10 m` ~350 cells, `pref = 40 m` ~5000 cells): tick 1 commits 1024 closest
+        // cells (all visible + closest prefetches = 16_384 B = `max_resident_bytes`), and tick 2
+        // requests 1024 strictly farther non-visible prefetches that all defer on tick 3.
+        let a0_fit = AnchorSample::new(Vec3::new(0.5, 0.0, 0.5), Vec3::ZERO);
+        s.update(&[a0_fit], 0.1, 0.0).unwrap();
+        let reqs1 = s.take_pending_requests();
+        assert_eq!(reqs1.len(), 1024);
+        for r in reqs1 {
+            s.complete_load(r.cell, r.generation, 16, vec![0xAA; 4])
+                .unwrap();
+        }
+        // Tick 2: commits 1024 cells (16,384 B = max_resident_bytes), requests 1024 non-visible prefetches.
+        s.update(&[a0_fit], 0.1, 0.0).unwrap();
+        assert_eq!(s.resident_bytes(), 16_384);
+        let ready_payload = s.total_payload_bytes();
+        assert_eq!(ready_payload, 1024 * 4);
+        let reqs2 = s.take_pending_requests();
+        assert_eq!(reqs2.len(), 1024);
+        for r in reqs2 {
+            s.complete_load(r.cell, r.generation, 16, vec![0xBB; 6])
+                .unwrap();
+        }
+        // Tick 3: all 1024 prefetches defer into `completed_queue`.
+        s.update(&[a0_fit], 0.1, 0.0).unwrap();
+        assert_eq!(s.pending_commit_count(), 1024);
+        assert_eq!(s.total_payload_bytes(), ready_payload + 1024 * 6);
+
+        // Open 3 unit-scale anchors (`3 * ~350 > 1024` newly visible cells) while keeping anchor 0
+        // stationary so all 1024 deferred prefetches are preempted in one single-pass tick.
+        let a1_big = AnchorSample::new(Vec3::new(500.5, 0.0, 0.5), Vec3::ZERO);
+        let a2_big = AnchorSample::new(Vec3::new(800.5, 0.0, 0.5), Vec3::ZERO);
+        let a3_big = AnchorSample::new(Vec3::new(1100.5, 0.0, 0.5), Vec3::ZERO);
+        let st_big = s
+            .update(&[a0_fit, a1_big, a2_big, a3_big], 0.1, 0.0)
+            .unwrap();
+        assert_eq!(st_big.requested_cells.len(), 1024);
+        assert_eq!(s.inflight_count(), 1024);
+        assert_eq!(s.pending_commit_count(), 0);
+        assert_eq!(s.total_payload_bytes(), ready_payload);
+        assert_eq!(
+            st_big.cancelled_cells.len(),
+            1024,
+            "all 1024 deferred prefetches must be cancelled to serve 1024 newly visible cells"
+        );
+        let unique_cancels: std::collections::BTreeSet<CellId> =
+            st_big.cancelled_cells.iter().copied().collect();
+        assert_eq!(unique_cancels.len(), 1024);
+        // Verify worst-first monotonic distance ordering across the 1024 cancelled cells.
+        let dist_sq = |c: CellId| c.aabb_dist_sq_xz_f64(a0_fit.pos, 1.0);
+        for pair in st_big.cancelled_cells.windows(2) {
+            assert!(
+                dist_sq(pair[0]) >= dist_sq(pair[1]),
+                "cancelled cells must be ordered farthest-first: {:?} ({}) before {:?} ({})",
+                pair[0],
+                dist_sq(pair[0]),
+                pair[1],
+                dist_sq(pair[1])
+            );
+        }
+    }
+}
