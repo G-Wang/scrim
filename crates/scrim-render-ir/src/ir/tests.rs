@@ -4599,4 +4599,462 @@ mod highlight_ir_tests {
             "[\"n0\", \"n1\", \"n2\", \"n3\", \"n4\", \"n5\", \"n6\", \"n7\"]"
         );
     }
+
+    #[test]
+    fn issue_354_parallel_skin_prepare_parity_and_frame_order_errors() {
+        use crate::mesh::{SkinInfluence, Vertex};
+
+        // 0. Worker budget clamping helper invariants.
+        assert_eq!(super::super::frame::effective_prepare_workers(0), 1);
+        assert_eq!(super::super::frame::effective_prepare_workers(1), 1);
+        assert_eq!(super::super::frame::effective_prepare_workers(4), 4);
+        assert_eq!(
+            super::super::frame::effective_prepare_workers(MAX_PREPARE_WORKERS),
+            MAX_PREPARE_WORKERS
+        );
+        assert_eq!(
+            super::super::frame::effective_prepare_workers(usize::MAX),
+            MAX_PREPARE_WORKERS
+        );
+
+        let rot_z_t = |angle: f32, tx: f32, ty: f32| -> [f32; 16] {
+            let (s, c) = scrim_math::dmath::sin_cos(angle);
+            [
+                c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, 0.0, 1.0,
+            ]
+        };
+        let make_skinned_mesh =
+            |n_verts: usize, two_bone_cancel_at_end: bool| -> (MeshData, SkinInfluenceData) {
+                let mut vertices = Vec::with_capacity(n_verts);
+                let mut indices = Vec::with_capacity(n_verts.saturating_sub(2) * 3);
+                let mut influences = Vec::with_capacity(n_verts);
+                for k in 0..n_verts {
+                    let t = k as f32 / (n_verts.max(1) as f32);
+                    vertices.push(Vertex::new(
+                        [t, (k % 7) as f32 * 0.1, 0.0],
+                        [0.0, 0.0, 1.0],
+                        [t, 0.5],
+                    ));
+                    if k + 2 < n_verts {
+                        indices.extend_from_slice(&[k as u32, (k + 1) as u32, (k + 2) as u32]);
+                    }
+                    let inf = if two_bone_cancel_at_end && k + 1 == n_verts {
+                        // 50/50 blend of bones 0 and 1: fails when bone 1 is -R_x(pi) or opposite of bone 0!
+                        SkinInfluence::from_two(0, 0.5, 1, 0.5).unwrap()
+                    } else {
+                        SkinInfluence::from_two(0, 0.65, 1, 0.35).unwrap()
+                    };
+                    influences.push(inf);
+                }
+                (
+                    MeshData { vertices, indices },
+                    SkinInfluenceData::new(influences).unwrap(),
+                )
+            };
+        let collect_aabb_bits = |p: &PreparedFrame<'_>| -> Vec<[[u32; 3]; 2]> {
+            p.frame()
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    let a = p.instance_world_aabb(i, inst).unwrap();
+                    [a.min, a.max].map(|v| v.to_array().map(f32::to_bits))
+                })
+                .collect()
+        };
+
+        // 1. Valid mixed frame above MIN_PARALLEL_SKIN_VERTICES: PreparedMesh + raw custom_meshes +
+        //    static custom mesh + procedural cube + duplicate & distinct (mesh, palette) pairs.
+        //    8 distinct pairs * 6,000 verts = 48,000 >= 32,768 -> exercises parallel worker path!
+        let (mesh_prep, inf_prep) = make_skinned_mesh(6_000, false);
+        let (mesh_raw, inf_raw) = make_skinned_mesh(6_000, false);
+        let (mesh_static, _) = make_skinned_mesh(64, false);
+
+        let mut frame = Frame::default();
+        frame
+            .prepared_meshes
+            .insert("prep".into(), PreparedMesh::new(mesh_prep).unwrap());
+        frame.skin_influences.insert("prep".into(), inf_prep);
+        frame.custom_meshes.insert("raw".into(), mesh_raw);
+        frame.skin_influences.insert("raw".into(), inf_raw);
+        frame.custom_meshes.insert("static_m".into(), mesh_static);
+        for p in 1..=6u64 {
+            frame.skin_palettes.insert(
+                p,
+                SkinPaletteData::new(vec![
+                    rot_z_t(0.11 * p as f32, 0.2 * p as f32, 0.05 * p as f32),
+                    rot_z_t(-0.07 * p as f32, -0.1 * p as f32, 0.15 * p as f32),
+                ])
+                .unwrap(),
+            );
+        }
+        // 6 distinct pairs on "prep" (palettes 1..=6) + 2 distinct pairs on "raw" (palettes 1..=2)
+        // + duplicate instances + static custom + procedural primitive.
+        let mut next_id = 1u64;
+        for p in 1..=6u64 {
+            let mut a = Instance::new(
+                next_id,
+                format!("prep_{p}"),
+                Primitive::Custom("prep".into()),
+                Vec3::new(p as f32 * 2.0, 0.0, -4.0),
+                Material::default(),
+            );
+            a.skin_palette = Some(p);
+            frame.instances.push(a);
+            next_id += 1;
+        }
+        // Duplicate pair ("prep", 2) and ("prep", 5) — must be deduplicated globally!
+        for dup_p in [2u64, 5] {
+            let mut a = Instance::new(
+                next_id,
+                format!("prep_dup_{dup_p}"),
+                Primitive::Custom("prep".into()),
+                Vec3::new(dup_p as f32 * -1.5, 0.5, -5.0),
+                Material::default(),
+            );
+            a.skin_palette = Some(dup_p);
+            frame.instances.push(a);
+            next_id += 1;
+        }
+        for p in 1..=2u64 {
+            let mut a = Instance::new(
+                next_id,
+                format!("raw_{p}"),
+                Primitive::Custom("raw".into()),
+                Vec3::new(0.0, p as f32, -6.0),
+                Material::default(),
+            );
+            a.skin_palette = Some(p);
+            frame.instances.push(a);
+            next_id += 1;
+        }
+        frame.instances.push(Instance::new(
+            next_id,
+            "static_inst",
+            Primitive::Custom("static_m".into()),
+            Vec3::new(-3.0, 0.0, -4.0),
+            Material::default(),
+        ));
+        next_id += 1;
+        frame.instances.push(Instance::new(
+            next_id,
+            "cube_inst",
+            Primitive::cube(1.0, 1.0, 1.0),
+            Vec3::new(3.0, 0.0, -4.0),
+            Material::default(),
+        ));
+
+        let serial = PreparedFrame::prepare(&frame).unwrap();
+        let serial_bits = collect_aabb_bits(&serial);
+        let serial_scene = serial.scene_aabb().unwrap();
+        let serial_stats = serial.skin_stats();
+        let serial_hash = serial.ir_hash();
+        let serial_inspect = serial.to_inspect_json(320, 180).unwrap();
+        assert_eq!(serial_stats.distinct_posed_pairs, 8);
+        assert_eq!(serial_stats.skinned_instances, 10);
+        assert_eq!(serial_stats.posed_vertices_walked, 48_000);
+        assert!(serial_stats.posed_vertices_walked >= MIN_PARALLEL_SKIN_VERTICES);
+
+        for workers in [0usize, 1, 2, 4, 8, MAX_PREPARE_WORKERS, usize::MAX] {
+            let mut prep_walks = 0usize;
+            let mut raw_walks = 0usize;
+            let par = frame.skin_influences["prep"].count_walks(&mut prep_walks, || {
+                frame.skin_influences["raw"].count_walks(&mut raw_walks, || {
+                    PreparedFrame::prepare_with_workers(&frame, workers).unwrap()
+                })
+            });
+            assert_eq!(
+                prep_walks, 6,
+                "workers={workers} must walk prep exactly 6 times"
+            );
+            assert_eq!(
+                raw_walks, 2,
+                "workers={workers} must walk raw exactly 2 times"
+            );
+            assert_eq!(collect_aabb_bits(&par), serial_bits, "workers={workers}");
+            assert_eq!(par.scene_aabb().unwrap(), serial_scene, "workers={workers}");
+            assert_eq!(par.skin_stats(), serial_stats, "workers={workers}");
+            assert_eq!(par.ir_hash(), serial_hash, "workers={workers}");
+            assert_eq!(
+                par.to_inspect_json(320, 180).unwrap(),
+                serial_inspect,
+                "workers={workers}"
+            );
+
+            let owned = OwnedPreparedFrame::prepare_with_workers(frame.clone(), workers).unwrap();
+            assert_eq!(collect_aabb_bits(&owned.as_prepared()), serial_bits);
+            assert_eq!(owned.skin_stats(), serial_stats);
+            assert_eq!(owned.ir_hash(), serial_hash);
+
+            let owned_ret =
+                OwnedPreparedFrame::prepare_or_return_with_workers(frame.clone(), workers).unwrap();
+            assert_eq!(collect_aabb_bits(&owned_ret.as_prepared()), serial_bits);
+            assert_eq!(owned_ret.into_frame(), frame);
+        }
+
+        // 2. Shared-key control (1 distinct pair >= MIN_PARALLEL_SKIN_VERTICES across 8 instances)
+        //    and small-workload control (2 distinct pairs < MIN_PARALLEL_SKIN_VERTICES).
+        let (big_mesh, big_inf) = make_skinned_mesh(34_000, false);
+        let mut shared_frame = Frame::default();
+        shared_frame
+            .prepared_meshes
+            .insert("big".into(), PreparedMesh::new(big_mesh).unwrap());
+        shared_frame.skin_influences.insert("big".into(), big_inf);
+        shared_frame.skin_palettes.insert(
+            1,
+            SkinPaletteData::new(vec![rot_z_t(0.2, 0.1, 0.0), rot_z_t(-0.2, 0.0, 0.1)]).unwrap(),
+        );
+        for k in 0..8u64 {
+            let mut inst = Instance::new(
+                1 + k,
+                format!("shared_{k}"),
+                Primitive::Custom("big".into()),
+                Vec3::new(k as f32, 0.0, -5.0),
+                Material::default(),
+            );
+            inst.skin_palette = Some(1);
+            shared_frame.instances.push(inst);
+        }
+        let mut shared_walks = 0usize;
+        let shared_par = shared_frame.skin_influences["big"].count_walks(&mut shared_walks, || {
+            PreparedFrame::prepare_with_workers(&shared_frame, 4).unwrap()
+        });
+        assert_eq!(shared_walks, 1, "shared key must be walked exactly once");
+        assert_eq!(shared_par.skin_stats().distinct_posed_pairs, 1);
+        assert_eq!(shared_par.skin_stats().skinned_instances, 8);
+        assert_eq!(
+            collect_aabb_bits(&shared_par),
+            collect_aabb_bits(&PreparedFrame::prepare(&shared_frame).unwrap())
+        );
+
+        let (small_mesh, small_inf) = make_skinned_mesh(256, false);
+        let mut small_frame = Frame::default();
+        small_frame
+            .prepared_meshes
+            .insert("sm".into(), PreparedMesh::new(small_mesh).unwrap());
+        small_frame.skin_influences.insert("sm".into(), small_inf);
+        for p in 1..=2u64 {
+            small_frame.skin_palettes.insert(
+                p,
+                SkinPaletteData::new(vec![
+                    rot_z_t(0.1 * p as f32, 0.0, 0.0),
+                    rot_z_t(0.2 * p as f32, 0.0, 0.0),
+                ])
+                .unwrap(),
+            );
+            let mut inst = Instance::new(
+                p,
+                format!("sm_{p}"),
+                Primitive::Custom("sm".into()),
+                Vec3::ZERO,
+                Material::default(),
+            );
+            inst.skin_palette = Some(p);
+            small_frame.instances.push(inst);
+        }
+        let small_ser = PreparedFrame::prepare(&small_frame).unwrap();
+        let small_par = PreparedFrame::prepare_with_workers(&small_frame, 4).unwrap();
+        assert_eq!(collect_aabb_bits(&small_par), collect_aabb_bits(&small_ser));
+        assert_eq!(small_par.skin_stats(), small_ser.skin_stats());
+
+        // 3. Exact frame-order error parity across all parallel & mixed failure scenarios.
+        let assert_exact_err_parity = |bad: &Frame, label: &str| {
+            let expected = PreparedFrame::prepare(bad).unwrap_err();
+            assert_eq!(expected.code, "E-RENDER", "{label}");
+            for workers in [0usize, 1, 2, 4, 8] {
+                let got = PreparedFrame::prepare_with_workers(bad, workers).unwrap_err();
+                assert_eq!(
+                    (got.code, got.message.as_str()),
+                    (expected.code, expected.message.as_str()),
+                    "{label} workers={workers}"
+                );
+                let (returned_frame, owned_err) =
+                    OwnedPreparedFrame::prepare_or_return_with_workers(bad.clone(), workers)
+                        .unwrap_err();
+                assert_eq!(
+                    returned_frame.instances.len(),
+                    bad.instances.len(),
+                    "{label} workers={workers} instances len preserved"
+                );
+                assert_eq!(
+                    returned_frame.skin_palettes, bad.skin_palettes,
+                    "{label} workers={workers} palettes preserved"
+                );
+                if bad.camera.fov_y_deg.is_finite()
+                    && bad.instances.iter().all(|inst| inst.position.is_finite())
+                {
+                    assert!(
+                        returned_frame == *bad,
+                        "{label} workers={workers} frame preserved"
+                    );
+                }
+                assert_eq!(
+                    (owned_err.code, owned_err.message.as_str()),
+                    (expected.code, expected.message.as_str()),
+                    "{label} owned workers={workers}"
+                );
+            }
+        };
+
+        // Construct a cancelling 2-bone palette whose 50/50 blend of bone 0 and bone 1 is singular:
+        // bone 0 = I, bone 1 = rot_z(pi) -> 0.5*I + 0.5*diag(-1,-1,1) = diag(0,0,1) (det == 0)!
+        let id_mat = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let flip_xy = [
+            -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let valid_pal = SkinPaletteData::new(vec![id_mat, rot_z_t(0.25, 0.0, 0.0)]).unwrap();
+        let bad_blend_pal = SkinPaletteData::new(vec![id_mat, flip_xy]).unwrap();
+        let short_pal = SkinPaletteData::new(vec![id_mat]).unwrap(); // only 1 bone, inf references bone 1!
+
+        // 3a. Multi-pair failure race: heavy job 0 (valid, 20k verts), slow failing job 1 (20k verts,
+        //     invalid blend on LAST vertex), O(1)-fast failing job 2 (short palette!), failing job 3.
+        //     Must ALWAYS select instances[1] across repeated parallel runs!
+        let (mesh_20k, inf_20k) = make_skinned_mesh(20_000, true);
+        let mut multi_err = Frame::default();
+        multi_err
+            .prepared_meshes
+            .insert("m20".into(), PreparedMesh::new(mesh_20k).unwrap());
+        multi_err.skin_influences.insert("m20".into(), inf_20k);
+        multi_err.skin_palettes.insert(1, valid_pal.clone());
+        multi_err.skin_palettes.insert(2, bad_blend_pal.clone());
+        multi_err.skin_palettes.insert(3, short_pal.clone());
+        multi_err.skin_palettes.insert(4, bad_blend_pal.clone());
+        for (i, pkey) in [1u64, 2, 3, 4].into_iter().enumerate() {
+            let mut inst = Instance::new(
+                1 + i as u64,
+                format!("actor_{i}"),
+                Primitive::Custom("m20".into()),
+                Vec3::ZERO,
+                Material::default(),
+            );
+            inst.skin_palette = Some(pkey);
+            multi_err.instances.push(inst);
+        }
+        let multi_expected = PreparedFrame::prepare(&multi_err).unwrap_err();
+        assert!(
+            multi_expected.message.starts_with("instances[1] (actor_1)"),
+            "expected instances[1] slow-blend error, got {}",
+            multi_expected.message
+        );
+        for _ in 0..4 {
+            assert_exact_err_parity(&multi_err, "3a slow-blend before fast-short-palette");
+        }
+
+        // 3b. Duplicate failing pair at instances[1] & instances[2] before another failing pair at [3]:
+        //     must cite instances[1] (not [2] or [3]).
+        let mut dup_err = multi_err.clone();
+        let mut dup_inst = dup_err.instances[1].clone();
+        dup_inst.id = 99;
+        dup_inst.label = "actor_1_dup".into();
+        dup_err.instances.insert(2, dup_inst);
+        assert!(
+            PreparedFrame::prepare(&dup_err)
+                .unwrap_err()
+                .message
+                .starts_with("instances[1] (actor_1)")
+        );
+        assert_exact_err_parity(&dup_err, "3b duplicate failing pair");
+
+        // 3c. Same instance has BOTH failing skin pair AND missing texture -> skin error wins!
+        let mut same_inst_err = multi_err.clone();
+        same_inst_err.instances[1].material.base_color_texture = Some(999);
+        assert!(
+            PreparedFrame::prepare(&same_inst_err)
+                .unwrap_err()
+                .message
+                .starts_with("instances[1] (actor_1) skinning validation failed:")
+        );
+        assert_exact_err_parity(&same_inst_err, "3c same-instance skin before texture");
+
+        // 3d. Passing skin pair on instances[0] + missing texture on instances[0] + failing skin on [1]
+        //     -> instances[0] missing texture MUST win (never instances[1] skinning error)!
+        let mut early_tex_wins = multi_err.clone();
+        early_tex_wins.instances[0].material.base_color_texture = Some(777);
+        assert!(
+            PreparedFrame::prepare(&early_tex_wins)
+                .unwrap_err()
+                .message
+                .contains("instances[0].material.base_color_texture")
+        );
+        assert_exact_err_parity(
+            &early_tex_wins,
+            "3d instances[0] texture beats instances[1] skin",
+        );
+
+        // 3e. Failing skin pair on instances[1] + non-skin errors on instances[2]
+        //     (bad transform, non-custom skin_palette, missing skin_palette, missing skin_influences,
+        //     missing surface shader, missing texture) -> instances[1] skinning error MUST win!
+        {
+            let mut f_bad_xf = multi_err.clone();
+            f_bad_xf.instances[2].position.x = f32::NAN;
+            assert_exact_err_parity(&f_bad_xf, "3e-1 skin[1] before bad transform[2]");
+
+            let mut f_non_custom = multi_err.clone();
+            f_non_custom.instances[2].mesh = Primitive::cube(1.0, 1.0, 1.0);
+            assert_exact_err_parity(&f_non_custom, "3e-2 skin[1] before non-custom[2]");
+
+            let mut f_missing_pal = multi_err.clone();
+            f_missing_pal.instances[2].skin_palette = Some(999);
+            assert_exact_err_parity(&f_missing_pal, "3e-3 skin[1] before missing palette[2]");
+
+            let mut f_missing_shader = multi_err.clone();
+            f_missing_shader.instances[2].material.surface_shader = Some(888);
+            assert_exact_err_parity(&f_missing_shader, "3e-4 skin[1] before missing shader[2]");
+
+            let mut f_missing_tex = multi_err.clone();
+            f_missing_tex.instances[2].material.base_color_texture = Some(888);
+            assert_exact_err_parity(&f_missing_tex, "3e-5 skin[1] before missing texture[2]");
+        }
+
+        // 3f. Valid parallel skin jobs (>= 32,768 verts) followed by non-skin error at end -> non-skin error!
+        let mut late_tex = frame.clone();
+        late_tex
+            .instances
+            .last_mut()
+            .unwrap()
+            .material
+            .base_color_texture = Some(4242);
+        assert!(
+            PreparedFrame::prepare(&late_tex)
+                .unwrap_err()
+                .message
+                .contains("missing texture key 4242")
+        );
+        assert_exact_err_parity(
+            &late_tex,
+            "3f valid parallel skin then late missing texture",
+        );
+
+        // 3g. Untrusted raw Frame::custom_meshes with failing blend / short palette rejected identically.
+        let (raw_bad_mesh, raw_bad_inf) = make_skinned_mesh(20_000, true);
+        let mut raw_bad = Frame::default();
+        raw_bad
+            .custom_meshes
+            .insert("raw_untrusted".into(), raw_bad_mesh);
+        raw_bad
+            .skin_influences
+            .insert("raw_untrusted".into(), raw_bad_inf);
+        raw_bad.skin_palettes.insert(1, valid_pal);
+        raw_bad.skin_palettes.insert(2, bad_blend_pal);
+        raw_bad.skin_palettes.insert(3, short_pal);
+        for (i, pkey) in [1u64, 2, 3].into_iter().enumerate() {
+            let mut inst = Instance::new(
+                1 + i as u64,
+                format!("raw_actor_{i}"),
+                Primitive::Custom("raw_untrusted".into()),
+                Vec3::ZERO,
+                Material::default(),
+            );
+            inst.skin_palette = Some(pkey);
+            raw_bad.instances.push(inst);
+        }
+        assert_exact_err_parity(&raw_bad, "3g untrusted raw custom_meshes failing blend");
+
+        // 3h. Pre-instance validation error parity.
+        let mut bad_cam = frame;
+        bad_cam.camera.fov_y_deg = f32::NAN;
+        assert_exact_err_parity(&bad_cam, "3h pre-instance camera error");
+    }
 }

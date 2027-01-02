@@ -20,6 +20,7 @@ use super::{
     SurfaceFieldConfig, TextureBudget, TextureBudgetEntry, TextureColorSpace, TextureData,
     render_err,
 };
+use crate::mesh::skin::PosedBoundsTelemetry;
 use crate::mesh::{Aabb, MeshData, primitive_local_aabb};
 use crate::surface_shader::{
     MAX_FRAME_SURFACE_SHADERS, MAX_REGISTERED_SURFACE_SHADER_BYTES, MAX_SURFACE_SHADERS,
@@ -410,7 +411,17 @@ impl PreparedMeshHashes<'_> {
     }
 }
 
-/// Deterministic CPU skinning validation counters captured during [`PreparedFrame::prepare`].
+/// Maximum total CPU workers (calling thread plus scoped helper threads) accepted by
+/// [`PreparedFrame::prepare_with_workers`] and [`OwnedPreparedFrame::prepare_with_workers`].
+pub const MAX_PREPARE_WORKERS: usize = 64;
+
+/// Minimum cumulative bind vertices across `>= 2` distinct `(mesh, palette)` skin pairs
+/// required before [`PreparedFrame::prepare_with_workers`] spawns scoped worker threads.
+/// Smaller frames stay on the zero-thread serial fast path.
+pub const MIN_PARALLEL_SKIN_VERTICES: u64 = 32_768;
+
+/// Deterministic CPU skinning validation counters captured during [`PreparedFrame::prepare`]
+/// or [`PreparedFrame::prepare_with_workers`].
 ///
 /// Useful for scaling regression gates and frame-preparation telemetry without mutating
 /// [`Frame`] or affecting [`Frame::ir_hash`].
@@ -450,9 +461,24 @@ pub struct PreparedFrame<'a> {
 }
 
 impl<'a> PreparedFrame<'a> {
-    /// Validate and collect local bounds once per distinct mesh/palette pair.
+    /// Validate and collect local bounds once per distinct mesh/palette pair (serial path).
     pub fn prepare(frame: &'a Frame) -> Result<Self, Error> {
-        let (custom_bounds, custom_mesh_hashes, skin_stats) = frame.validate_and_collect(true)?;
+        Self::prepare_with_workers(frame, 1)
+    }
+
+    /// Opt-in variant of [`Self::prepare`] that evaluates independent deduplicated
+    /// `(mesh, palette)` skin pairs across up to `max_workers` CPU workers (clamped to
+    /// `1..=MAX_PREPARE_WORKERS`, counting the calling thread).
+    ///
+    /// Preserves the zero-thread serial fast path when `max_workers <= 1`, when at most one
+    /// distinct skinned pair is referenced, when cumulative bind vertices across distinct
+    /// skinned pairs are below [`MIN_PARALLEL_SKIN_VERTICES`], or on `wasm` targets.
+    ///
+    /// Produces bit-identical local/world AABBs, [`PreparedSkinStats`], canonical `ir_hash`,
+    /// and exact frame-order validation error selection compared to [`Self::prepare`].
+    pub fn prepare_with_workers(frame: &'a Frame, max_workers: usize) -> Result<Self, Error> {
+        let (custom_bounds, custom_mesh_hashes, skin_stats) =
+            frame.validate_and_collect_with_workers(true, max_workers)?;
         Ok(Self {
             frame,
             custom_bounds: PreparedBounds::Owned(custom_bounds),
@@ -466,7 +492,8 @@ impl<'a> PreparedFrame<'a> {
         self.frame
     }
 
-    /// Deterministic CPU skinning validation counters recorded during [`Self::prepare`].
+    /// Deterministic CPU skinning validation counters recorded during [`Self::prepare`]
+    /// or [`Self::prepare_with_workers`].
     #[inline]
     pub fn skin_stats(&self) -> PreparedSkinStats {
         self.skin_stats
@@ -563,9 +590,16 @@ pub struct OwnedPreparedFrame {
 }
 
 impl OwnedPreparedFrame {
-    /// Validates `frame` and collects local bounds once per distinct mesh/palette pair.
+    /// Validates `frame` and collects local bounds once per distinct mesh/palette pair (serial path).
     pub fn prepare(frame: Frame) -> Result<Self, Error> {
-        Self::prepare_or_return(frame).map_err(|(_, err)| err)
+        Self::prepare_or_return_with_workers(frame, 1).map_err(|(_, err)| err)
+    }
+
+    /// Opt-in variant of [`Self::prepare`] using up to `max_workers` CPU workers (clamped to
+    /// `1..=MAX_PREPARE_WORKERS`) for independent deduplicated skin pairs, matching
+    /// [`PreparedFrame::prepare_with_workers`] bit-for-bit.
+    pub fn prepare_with_workers(frame: Frame, max_workers: usize) -> Result<Self, Error> {
+        Self::prepare_or_return_with_workers(frame, max_workers).map_err(|(_, err)| err)
     }
 
     /// Like [`Self::prepare`], returning the original `frame` alongside any
@@ -573,7 +607,18 @@ impl OwnedPreparedFrame {
     /// never lose their slot capacity on invalid input.
     #[allow(clippy::result_large_err)]
     pub fn prepare_or_return(frame: Frame) -> Result<Self, (Frame, Error)> {
-        let prepared_parts = match frame.validate_and_collect(true) {
+        Self::prepare_or_return_with_workers(frame, 1)
+    }
+
+    /// Like [`Self::prepare_with_workers`], returning the original `frame` alongside any
+    /// validation [`Error`] so callers reusing a fixed pool of [`Frame`] buffers
+    /// never lose their slot capacity on invalid input.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_or_return_with_workers(
+        frame: Frame,
+        max_workers: usize,
+    ) -> Result<Self, (Frame, Error)> {
+        let prepared_parts = match frame.validate_and_collect_with_workers(true, max_workers) {
             Ok((bounds, hashes, skin_stats)) => {
                 let mut owned_bounds = OwnedCustomBounds::new();
                 for ((name, palette), aabb) in bounds {
@@ -1124,13 +1169,14 @@ impl Frame {
 
     /// Validates every camera, light, environment, custom mesh, skin registry, and instance field.
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_and_collect(false).map(drop)
+        self.validate_and_collect_with_workers(false, 1).map(drop)
     }
 
     // Validation alone need not walk unskinned vertices a second time.
-    fn validate_and_collect(
+    fn validate_and_collect_with_workers(
         &self,
         collect_static: bool,
+        max_workers: usize,
     ) -> Result<(CustomBounds<'_>, CustomMeshHashes<'_>, PreparedSkinStats), Error> {
         if !self.elapsed_s.is_finite() || self.elapsed_s < 0.0 {
             return Err(render_err(format!(
@@ -1394,148 +1440,198 @@ impl Frame {
                 }
             }
         }
-        for (i, inst) in self.instances.iter().enumerate() {
-            inst.validate_with_lookup(i, |name| self.has_custom_mesh(name))?;
-            if let Some(pkey) = inst.skin_palette {
-                let Primitive::Custom(name) = &inst.mesh else {
-                    return Err(render_err(format!(
-                        "instances[{i}] ({}) sets skin_palette={pkey} on non-custom primitive",
-                        inst.label
-                    )));
-                };
-                let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
-                    render_err(format!(
-                        "instances[{i}] ({}) references missing skin_palette key {pkey}",
-                        inst.label
-                    ))
-                })?;
-                let inf = self.skin_influences.get(name).ok_or_else(|| {
-                    render_err(format!(
-                        "instances[{i}] ({}) uses skin_palette={pkey} on custom mesh {name:?} without matching skin_influences",
-                        inst.label
-                    ))
-                })?;
-                skin_stats.skinned_instances += 1;
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    bounds.entry((name.as_str(), Some(pkey)))
-                {
-                    let (mesh, normal_range) = if let Some(pm) = self.prepared_meshes.get(name) {
-                        (pm.mesh(), Some(pm.normal_len_sq_range()))
-                    } else {
-                        (
-                            self.custom_meshes
-                                .get(name)
-                                .expect("validated custom mesh exists"),
-                            None,
-                        )
+        let effective_workers = effective_prepare_workers(max_workers);
+        let defer_skin = effective_workers > 1;
+        let mut seen_skin_pairs: BTreeSet<(&str, u64)> = BTreeSet::new();
+        let mut skin_jobs: Vec<SkinJob<'_>> = Vec::new();
+        let mut total_skin_vertices = 0u64;
+
+        let early_err = (|| -> Result<(), Error> {
+            for (i, inst) in self.instances.iter().enumerate() {
+                inst.validate_with_lookup(i, |name| self.has_custom_mesh(name))?;
+                if let Some(pkey) = inst.skin_palette {
+                    let Primitive::Custom(name) = &inst.mesh else {
+                        return Err(render_err(format!(
+                            "instances[{i}] ({}) sets skin_palette={pkey} on non-custom primitive",
+                            inst.label
+                        )));
                     };
-                    // Every custom_meshes entry passed `mesh.validate(...)` above and every
-                    // prepared_meshes entry passed `MeshData::validate` at construction.
-                    let (local, telemetry) = inf
-                        .posed_bounds(mesh, pal, true, normal_range)
-                        .map_err(|e| {
-                            render_err(format!(
-                                "instances[{i}] ({}) skinning validation failed: {}",
-                                inst.label, e.message
-                            ))
-                        })?;
-                    skin_stats.distinct_posed_pairs += 1;
-                    skin_stats.posed_vertices_walked += telemetry.vertices_walked;
-                    skin_stats.influence_blends_computed += telemetry.influence_blends;
-                    skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
+                    let pal = self.skin_palettes.get(&pkey).ok_or_else(|| {
+                        render_err(format!(
+                            "instances[{i}] ({}) references missing skin_palette key {pkey}",
+                            inst.label
+                        ))
+                    })?;
+                    let inf = self.skin_influences.get(name).ok_or_else(|| {
+                        render_err(format!(
+                            "instances[{i}] ({}) uses skin_palette={pkey} on custom mesh {name:?} without matching skin_influences",
+                            inst.label
+                        ))
+                    })?;
+                    skin_stats.skinned_instances += 1;
+                    if defer_skin {
+                        if seen_skin_pairs.insert((name.as_str(), pkey)) {
+                            let (mesh, normal_range) = self.resolve_custom_mesh_for_skin(name);
+                            total_skin_vertices =
+                                total_skin_vertices.saturating_add(mesh.vertices.len() as u64);
+                            skin_jobs.push(SkinJob {
+                                instance_index: i,
+                                label: inst.label.as_str(),
+                                name: name.as_str(),
+                                pkey,
+                                mesh,
+                                normal_range,
+                                pal,
+                                inf,
+                            });
+                        }
+                    } else if let std::collections::btree_map::Entry::Vacant(entry) =
+                        bounds.entry((name.as_str(), Some(pkey)))
+                    {
+                        let (mesh, normal_range) = self.resolve_custom_mesh_for_skin(name);
+                        // Every custom_meshes entry passed `mesh.validate(...)` above and every
+                        // prepared_meshes entry passed `MeshData::validate` at construction.
+                        let job = SkinJob {
+                            instance_index: i,
+                            label: inst.label.as_str(),
+                            name: name.as_str(),
+                            pkey,
+                            mesh,
+                            normal_range,
+                            pal,
+                            inf,
+                        };
+                        let (local, telemetry) = run_single_skin_job(&job)?;
+                        skin_stats.distinct_posed_pairs += 1;
+                        skin_stats.posed_vertices_walked += telemetry.vertices_walked;
+                        skin_stats.influence_blends_computed += telemetry.influence_blends;
+                        skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
+                        entry.insert(local);
+                    }
+                } else if collect_static
+                    && let Primitive::Custom(name) = &inst.mesh
+                    && let std::collections::btree_map::Entry::Vacant(entry) =
+                        bounds.entry((name.as_str(), None))
+                {
+                    let local = if let Some(pm) = self.prepared_meshes.get(name) {
+                        pm.local_aabb()
+                    } else {
+                        self.custom_meshes[name].local_aabb()?
+                    };
                     entry.insert(local);
                 }
-            } else if collect_static
-                && let Primitive::Custom(name) = &inst.mesh
-                && let std::collections::btree_map::Entry::Vacant(entry) =
-                    bounds.entry((name.as_str(), None))
-            {
-                let local = if let Some(pm) = self.prepared_meshes.get(name) {
-                    pm.local_aabb()
-                } else {
-                    self.custom_meshes[name].local_aabb()?
-                };
-                entry.insert(local);
-            }
-            if let Some(shader_key) = inst.material.surface_shader {
-                if !self.surface_shaders.contains_key(&shader_key) {
-                    return Err(render_err(format!(
-                        "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
-                    )));
+                if let Some(shader_key) = inst.material.surface_shader {
+                    if !self.surface_shaders.contains_key(&shader_key) {
+                        return Err(render_err(format!(
+                            "instances[{i}].material.surface_shader references missing surface_shaders key {shader_key}"
+                        )));
+                    }
+                    if used_surface_shaders.insert(shader_key)
+                        && used_surface_shaders.len() > MAX_FRAME_SURFACE_SHADERS
+                    {
+                        let summary = self.summarize_surface_shader_budget();
+                        return Err(render_err(format_referenced_surface_shader_count_error(
+                            &summary,
+                        )));
+                    }
                 }
-                if used_surface_shaders.insert(shader_key)
-                    && used_surface_shaders.len() > MAX_FRAME_SURFACE_SHADERS
+                // Check UV0-sampled custom meshes (base UV textures, surface-shader, or lightmap fallback without UV1), once per mesh.
+                if let Primitive::Custom(name) = &inst.mesh
+                    && (inst.material.has_uv_texture()
+                        || inst.material.surface_shader.is_some()
+                        || (inst.material.lightmap_texture.is_some()
+                            && !self.lightmap_uvs.contains_key(name.as_str())))
+                    && sampled_meshes.insert(name)
                 {
-                    let summary = self.summarize_surface_shader_budget();
-                    return Err(render_err(format_referenced_surface_shader_count_error(
-                        &summary,
-                    )));
+                    let uv_out_of_bounds = if let Some(pm) = self.prepared_meshes.get(name) {
+                        !pm.uv_in_bounds()
+                    } else {
+                        self.custom_meshes[name]
+                            .vertices
+                            .iter()
+                            .any(|v| v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE))
+                    };
+                    if uv_out_of_bounds {
+                        return Err(render_err(format!(
+                            "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
+                        )));
+                    }
                 }
-            }
-            // Check UV0-sampled custom meshes (base UV textures, surface-shader, or lightmap fallback without UV1), once per mesh.
-            if let Primitive::Custom(name) = &inst.mesh
-                && (inst.material.has_uv_texture()
-                    || inst.material.surface_shader.is_some()
-                    || (inst.material.lightmap_texture.is_some()
-                        && !self.lightmap_uvs.contains_key(name.as_str())))
-                && sampled_meshes.insert(name)
-            {
-                let uv_out_of_bounds = if let Some(pm) = self.prepared_meshes.get(name) {
-                    !pm.uv_in_bounds()
-                } else {
-                    self.custom_meshes[name]
-                        .vertices
-                        .iter()
-                        .any(|v| v.uv.iter().any(|c| c.abs() > MAX_UV_MAGNITUDE))
-                };
-                if uv_out_of_bounds {
-                    return Err(render_err(format!(
-                        "instances[{i}] samples custom mesh {name:?} with UV magnitude above {MAX_UV_MAGNITUDE}"
-                    )));
-                }
-            }
-            if !inst.material.has_any_texture() {
-                continue;
-            }
-            let [k_base, k_normal, k_mr, k_emissive, k_micro, k_lightmap] =
-                inst.material.texture_keys();
-            let slots = [
-                ("base_color_texture", k_base, TextureColorSpace::Srgb),
-                ("normal_texture", k_normal, TextureColorSpace::Linear),
-                (
-                    "metallic_roughness_texture",
-                    k_mr,
-                    TextureColorSpace::Linear,
-                ),
-                ("emissive_texture", k_emissive, TextureColorSpace::Srgb),
-                ("micro_detail_texture", k_micro, TextureColorSpace::Linear),
-                ("lightmap_texture", k_lightmap, TextureColorSpace::Linear),
-            ];
-            for (slot_name, opt_key, expected_space) in slots {
-                let Some(key) = opt_key else {
+                if !inst.material.has_any_texture() {
                     continue;
-                };
-                let tex = self.textures.get(&key).ok_or_else(|| {
-                    render_err(format!(
-                        "instances[{i}].material.{slot_name} references missing texture key {key}"
-                    ))
-                })?;
-                if tex.color_space() != expected_space {
-                    return Err(render_err(format!(
-                        "instances[{i}].material.{slot_name} expects {expected_space:?} texture, but textures[{key}] is {:?}",
-                        tex.color_space()
-                    )));
                 }
-                if used.insert(key) {
-                    bytes = bytes.saturating_add(budget_byte_size(tex));
-                    if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
-                        let budget = self.texture_budget();
-                        return Err(render_err(format_frame_texture_budget_error(&budget)));
+                let [k_base, k_normal, k_mr, k_emissive, k_micro, k_lightmap] =
+                    inst.material.texture_keys();
+                let slots = [
+                    ("base_color_texture", k_base, TextureColorSpace::Srgb),
+                    ("normal_texture", k_normal, TextureColorSpace::Linear),
+                    (
+                        "metallic_roughness_texture",
+                        k_mr,
+                        TextureColorSpace::Linear,
+                    ),
+                    ("emissive_texture", k_emissive, TextureColorSpace::Srgb),
+                    ("micro_detail_texture", k_micro, TextureColorSpace::Linear),
+                    ("lightmap_texture", k_lightmap, TextureColorSpace::Linear),
+                ];
+                for (slot_name, opt_key, expected_space) in slots {
+                    let Some(key) = opt_key else {
+                        continue;
+                    };
+                    let tex = self.textures.get(&key).ok_or_else(|| {
+                        render_err(format!(
+                            "instances[{i}].material.{slot_name} references missing texture key {key}"
+                        ))
+                    })?;
+                    if tex.color_space() != expected_space {
+                        return Err(render_err(format!(
+                            "instances[{i}].material.{slot_name} expects {expected_space:?} texture, but textures[{key}] is {:?}",
+                            tex.color_space()
+                        )));
+                    }
+                    if used.insert(key) {
+                        bytes = bytes.saturating_add(budget_byte_size(tex));
+                        if used.len() > MAX_FRAME_TEXTURES || bytes > MAX_FRAME_TEXTURE_BYTES {
+                            let budget = self.texture_budget();
+                            return Err(render_err(format_frame_texture_budget_error(&budget)));
+                        }
                     }
                 }
             }
+            Ok(())
+        })()
+        .err();
+
+        if !skin_jobs.is_empty() {
+            evaluate_skin_jobs(
+                &skin_jobs,
+                total_skin_vertices,
+                effective_workers,
+                &mut bounds,
+                &mut skin_stats,
+            )?;
+        }
+        if let Some(err) = early_err {
+            return Err(err);
         }
         Ok((bounds, custom_mesh_hashes, skin_stats))
+    }
+
+    #[inline]
+    fn resolve_custom_mesh_for_skin<'a>(
+        &'a self,
+        name: &str,
+    ) -> (&'a MeshData, Option<(f32, f32)>) {
+        if let Some(pm) = self.prepared_meshes.get(name) {
+            (pm.mesh(), Some(pm.normal_len_sq_range()))
+        } else {
+            (
+                self.custom_meshes
+                    .get(name)
+                    .expect("validated custom mesh exists"),
+                None,
+            )
+        }
     }
 
     fn custom_local_aabb(
@@ -2180,4 +2276,150 @@ fn format_registered_stream_count_error(
         );
     }
     msg
+}
+
+#[inline]
+pub(super) fn effective_prepare_workers(max_workers: usize) -> usize {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = max_workers;
+        1
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        max_workers.clamp(1, MAX_PREPARE_WORKERS)
+    }
+}
+
+struct SkinJob<'a> {
+    instance_index: usize,
+    label: &'a str,
+    name: &'a str,
+    pkey: u64,
+    mesh: &'a MeshData,
+    normal_range: Option<(f32, f32)>,
+    pal: &'a SkinPaletteData,
+    inf: &'a SkinInfluenceData,
+}
+
+#[inline]
+fn run_single_skin_job(job: &SkinJob<'_>) -> Result<(Aabb, PosedBoundsTelemetry), Error> {
+    job.inf
+        .posed_bounds(job.mesh, job.pal, true, job.normal_range)
+        .map_err(|e| {
+            render_err(format!(
+                "instances[{}] ({}) skinning validation failed: {}",
+                job.instance_index, job.label, e.message
+            ))
+        })
+}
+
+fn evaluate_skin_jobs<'a>(
+    skin_jobs: &[SkinJob<'a>],
+    total_skin_vertices: u64,
+    effective_workers: usize,
+    bounds: &mut CustomBounds<'a>,
+    skin_stats: &mut PreparedSkinStats,
+) -> Result<(), Error> {
+    let run_parallel = effective_workers > 1
+        && skin_jobs.len() > 1
+        && total_skin_vertices >= MIN_PARALLEL_SKIN_VERTICES;
+
+    if !run_parallel {
+        for job in skin_jobs {
+            let (local, telemetry) = run_single_skin_job(job)?;
+            skin_stats.distinct_posed_pairs += 1;
+            skin_stats.posed_vertices_walked += telemetry.vertices_walked;
+            skin_stats.influence_blends_computed += telemetry.influence_blends;
+            skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
+            bounds.insert((job.name, Some(job.pkey)), local);
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        for job in skin_jobs {
+            let (local, telemetry) = run_single_skin_job(job)?;
+            skin_stats.distinct_posed_pairs += 1;
+            skin_stats.posed_vertices_walked += telemetry.vertices_walked;
+            skin_stats.influence_blends_computed += telemetry.influence_blends;
+            skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
+            bounds.insert((job.name, Some(job.pkey)), local);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let worker_count = effective_workers.min(skin_jobs.len());
+        let next_job = AtomicUsize::new(0);
+        let first_err_job = AtomicUsize::new(usize::MAX);
+
+        let run_worker = || {
+            let mut local = Vec::new();
+            loop {
+                let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                if idx >= skin_jobs.len() || idx >= first_err_job.load(Ordering::Acquire) {
+                    break;
+                }
+                let res = run_single_skin_job(&skin_jobs[idx]);
+                if res.is_err() {
+                    first_err_job.fetch_min(idx, Ordering::AcqRel);
+                }
+                local.push((idx, res));
+            }
+            local
+        };
+
+        let batches = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count.saturating_sub(1));
+            for _ in 1..worker_count {
+                match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
+            }
+            let mut out = Vec::with_capacity(handles.len() + 1);
+            out.push(run_worker());
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => out.push(local),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            out
+        });
+
+        let mut ordered: Vec<Option<Result<(Aabb, PosedBoundsTelemetry), Error>>> =
+            (0..skin_jobs.len()).map(|_| None).collect();
+        for batch in batches {
+            for (idx, res) in batch {
+                ordered[idx] = Some(res);
+            }
+        }
+
+        // Reduce strictly in frame order `0..skin_jobs.len()`. Because `next_job` assigns
+        // each index monotonically to exactly one worker and `first_err_job` only ever holds
+        // an index whose job failed, the minimum failing index `j*` (and every job `< j*`)
+        // is guaranteed to have been evaluated before any worker skips it.
+        for (idx, slot) in ordered.into_iter().enumerate() {
+            let (local, telemetry) = match slot {
+                Some(Ok(ok)) => ok,
+                Some(Err(err)) => return Err(err),
+                None => unreachable!(
+                    "skin job {idx} preceding any failing job must have been evaluated"
+                ),
+            };
+            let job = &skin_jobs[idx];
+            skin_stats.distinct_posed_pairs += 1;
+            skin_stats.posed_vertices_walked += telemetry.vertices_walked;
+            skin_stats.influence_blends_computed += telemetry.influence_blends;
+            skin_stats.normal_cofactor_fallbacks += telemetry.cofactor_fallbacks;
+            bounds.insert((job.name, Some(job.pkey)), local);
+        }
+        Ok(())
+    }
 }

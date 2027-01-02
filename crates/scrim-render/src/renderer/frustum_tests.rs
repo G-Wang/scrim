@@ -570,3 +570,110 @@ fn frustum_culling_handles_multiview_skinned_translucent_interleaved_and_validat
     assert_eq!(legacy.culled_instances, 0);
     assert_eq!(legacy.main_draws, 2);
 }
+
+#[test]
+fn issue_354_parallel_prepared_frame_matches_serial_frustum_culling_and_render() {
+    use crate::ir::{
+        MIN_PARALLEL_SKIN_VERTICES, OwnedPreparedFrame, PreparedFrame, PreparedMesh,
+        SkinInfluenceData, SkinPaletteData,
+    };
+    use crate::mesh::{MeshData, SkinInfluence, Vertex};
+
+    let mut renderer = frustum_test_renderer(96, 72);
+
+    // Build a 6,000-vertex skinned patch (>= 32,768 cumulative vertices across 8 distinct pairs).
+    let n_verts = 6_000usize;
+    let mut vertices = Vec::with_capacity(n_verts);
+    let mut indices = Vec::with_capacity((n_verts - 2) * 3);
+    let mut influences = Vec::with_capacity(n_verts);
+    for k in 0..n_verts {
+        let u = (k % 100) as f32 / 99.0 - 0.5;
+        let v = (k / 100) as f32 / 59.0 - 0.5;
+        vertices.push(Vertex::new(
+            [u, v, 0.0],
+            [0.0, 0.0, 1.0],
+            [u + 0.5, v + 0.5],
+        ));
+        if k + 2 < n_verts {
+            indices.extend_from_slice(&[k as u32, (k + 1) as u32, (k + 2) as u32]);
+        }
+        influences.push(SkinInfluence::from_two(0, 0.7, 1, 0.3).unwrap());
+    }
+    let prepared_mesh = PreparedMesh::new(MeshData { vertices, indices }).unwrap();
+    let skin_inf = SkinInfluenceData::new(influences).unwrap();
+
+    let translate_mat = |tx: f32, ty: f32, tz: f32| -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, tz, 1.0,
+        ]
+    };
+
+    let mut frame = base_frame();
+    frame.prepared_meshes.insert("sheet".into(), prepared_mesh);
+    frame.skin_influences.insert("sheet".into(), skin_inf);
+
+    // 8 distinct palettes: 4 keep geometry in-frustum (including one whose bind origin is
+    // far off-screen at x=40 but whose skin palette pulls it back to x=0!), and 4 push
+    // geometry out of the frustum (behind/far-left/far-right/above the camera).
+    let shifts = [
+        (0.0_f32, 0.0_f32, 0.0_f32),
+        (-1.2, 0.3, -1.0),
+        (1.2, -0.3, -1.5),
+        (-40.0, 0.0, 0.0), // paired with instance at x=+40 -> pulled INTO frustum by skin!
+        (-30.0, 0.0, 0.0), // pushed OUT of frustum (-X)
+        (30.0, 0.0, 0.0),  // pushed OUT of frustum (+X)
+        (0.0, 0.0, 20.0),  // pushed BEHIND camera (+Z)
+        (0.0, 25.0, 0.0),  // pushed ABOVE frustum (+Y)
+    ];
+    for (idx, &(tx, ty, tz)) in shifts.iter().enumerate() {
+        let pkey = (idx + 1) as u64;
+        frame.skin_palettes.insert(
+            pkey,
+            SkinPaletteData::new(vec![
+                translate_mat(tx, ty, tz),
+                translate_mat(tx, ty + 0.05, tz),
+            ])
+            .unwrap(),
+        );
+        let pos = if idx == 3 {
+            Vec3::new(40.0, 0.0, -0.5)
+        } else {
+            Vec3::new(0.0, 0.0, -0.2 * idx as f32)
+        };
+        let mut inst = Instance::new(
+            pkey,
+            format!("skinned_{idx}"),
+            Primitive::Custom("sheet".into()),
+            pos,
+            Material::matte_srgb(0.2 + 0.1 * idx as f32, 0.6, 0.3, 0.4),
+        );
+        inst.skin_palette = Some(pkey);
+        frame.instances.push(inst);
+    }
+
+    let serial = PreparedFrame::prepare(&frame).unwrap();
+    let parallel = PreparedFrame::prepare_with_workers(&frame, 4).unwrap();
+    let owned_par = OwnedPreparedFrame::prepare_with_workers(frame.clone(), 4).unwrap();
+
+    assert_eq!(serial.skin_stats().distinct_posed_pairs, 8);
+    assert!(serial.skin_stats().posed_vertices_walked >= MIN_PARALLEL_SKIN_VERTICES);
+    assert_eq!(parallel.skin_stats(), serial.skin_stats());
+    assert_eq!(owned_par.skin_stats(), serial.skin_stats());
+    assert_eq!(parallel.ir_hash(), serial.ir_hash());
+
+    // Warm up GPU mesh/pipeline caches so serial, parallel, and owned renders compare identical warm stats.
+    let _ = renderer.render_prepared(&serial).unwrap();
+    let img_serial = renderer.render_prepared(&serial).unwrap();
+    let stats_serial = renderer.last_render_stats().unwrap().clone();
+    let img_parallel = renderer.render_prepared(&parallel).unwrap();
+    let stats_parallel = renderer.last_render_stats().unwrap().clone();
+    let img_owned = renderer.render_prepared(&owned_par.as_prepared()).unwrap();
+    let stats_owned = renderer.last_render_stats().unwrap().clone();
+
+    assert_eq!(stats_serial.per_view[0].visible_instances, 4);
+    assert_eq!(stats_serial.per_view[0].culled_instances, 4);
+    assert_eq!(stats_parallel, stats_serial);
+    assert_eq!(stats_owned, stats_serial);
+    assert_eq!(img_parallel.rgba(), img_serial.rgba());
+    assert_eq!(img_owned.rgba(), img_serial.rgba());
+}
