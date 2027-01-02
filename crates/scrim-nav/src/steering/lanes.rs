@@ -105,9 +105,100 @@ impl<'a> Obstacles<'a> {
         Self { items, index }
     }
 
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn is_indexed(&self) -> bool {
         !self.index.is_empty()
+    }
+
+    /// Visits every obstacle whose inflated footprint (up to `radius`) could intersect
+    /// the horizontal segment `[start, end]`, in original obstacle order.
+    ///
+    /// Unlike [`Self::visit`] (which only covers neighborhoods around `point` and `prediction`
+    /// within the Suffix Sweep reach), this method unions every 8 m stripe overlapping the
+    /// `[min - 8.0, max + 8.0]` padded segment AABB on both X and Z axes so long or diagonal
+    /// steps on indexed obstacle sets never skip intermediate posts.
+    #[inline]
+    pub(super) fn visit_segment(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        radius: f32,
+        mut apply: impl FnMut(&ObstacleFootprint),
+    ) {
+        const SAFE_INDEX_COORD: f32 = 1_000_000.0;
+        if self.index.is_empty()
+            || !radius.is_finite()
+            || radius > MAX_RADIUS
+            || !start.is_finite()
+            || !end.is_finite()
+            || start.x.abs() > SAFE_INDEX_COORD
+            || start.z.abs() > SAFE_INDEX_COORD
+            || end.x.abs() > SAFE_INDEX_COORD
+            || end.z.abs() > SAFE_INDEX_COORD
+        {
+            for obs in self.items {
+                apply(obs);
+            }
+            return;
+        }
+        self.visit_segment_indexed(start, end, apply);
+    }
+
+    #[inline(never)]
+    fn visit_segment_indexed(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mut apply: impl FnMut(&ObstacleFootprint),
+    ) {
+        // Every indexed obstacle is a cylinder with `half_extents.x <= 4.0`, and `radius <= 2.0`,
+        // so any intersecting cylinder center lies within `<= 6.0 m` of the segment AABB on both
+        // axes. Padding by `8.0 m` in `f64` with floor/ceil and monotonic `c -> (c as i32) >> 3`
+        // (matching `cell(x)`) provably covers every intersecting stripe for all `|coord| <= 1e6`.
+        let (min_x, max_x) = if start.x <= end.x {
+            (start.x as f64, end.x as f64)
+        } else {
+            (end.x as f64, start.x as f64)
+        };
+        let (min_z, max_z) = if start.z <= end.z {
+            (start.z as f64, end.z as f64)
+        } else {
+            (end.z as f64, start.z as f64)
+        };
+        let lo_x = ((min_x - 8.0).floor() as i32) >> 3;
+        let hi_x = ((max_x + 8.0).ceil() as i32) >> 3;
+        let lo_z = ((min_z - 8.0).floor() as i32) >> 3;
+        let hi_z = ((max_z + 8.0).ceil() as i32) >> 3;
+
+        #[inline]
+        fn axis_range_mask(axis: &[u64; STRIPES], lo: i32, hi: i32, all: u64) -> u64 {
+            if (hi as i64 - lo as i64) >= (STRIPES - 1) as i64 {
+                return all;
+            }
+            let mut mask = 0u64;
+            let mut s = lo;
+            while s <= hi {
+                mask |= axis[(s as usize) & (STRIPES - 1)];
+                s += 1;
+            }
+            mask
+        }
+
+        for (block, items) in self.index.iter().zip(self.items.chunks(WIDTH)) {
+            let mut pending = block.always
+                | (axis_range_mask(&block.x, lo_x, hi_x, block.all)
+                    & axis_range_mask(&block.z, lo_z, hi_z, block.all));
+            while pending != 0 {
+                let i = pending.trailing_zeros();
+                apply(&items[i as usize]);
+                pending &= (u64::MAX << i) << 1;
+            }
+        }
     }
 
     // Within seven and a half metres, truncation can move the signed
@@ -455,5 +546,405 @@ mod tests {
             }
         }
         assert!(omitted > 400 && guarded > 100);
+    }
+
+    #[test]
+    fn visit_segment_matches_linear_scan_and_handles_partial_chunks() {
+        // 65 obstacles = 1 full 64-item block + 1 partial 1-item block (`block.all == 1`),
+        // exercising both stripe range masking and full-ring saturation without OOB panics.
+        let mut items = Vec::with_capacity(65);
+        for i in 0..63 {
+            let x = -120.0 + (i as f32) * 4.0;
+            let z = ((i % 16) as f32 - 8.0) * 8.0 + 0.5;
+            items.push(cylinder(x, z, 0.5));
+        }
+        // Include an `always` rotated box and an `always` oversized cylinder (`r > 4.0`), plus
+        // a 65th indexed post in the partial second block at `(12.0, 12.0)`.
+        items[10] = ObstacleFootprint::from_pose(
+            Vec3::new(0.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.2, 1.0, 0.2),
+            false,
+        );
+        items[20] = cylinder(-24.0, 16.0, 5.0);
+        items.push(cylinder(60.0, -40.0, 0.5));
+        items.push(cylinder(12.0, 12.0, 0.05));
+        assert_eq!(items.len(), 65);
+
+        let indexed = Obstacles::new(&items, [0.1; 4]);
+        assert!(indexed.is_indexed(), "65 sparse posts must build index");
+        assert!(!indexed.is_empty());
+
+        let queries = [
+            // Short zero-crossing step (like Issue #364).
+            (
+                Vec3::new(-0.25, 0.0, 0.0),
+                Vec3::new(0.25, 0.0, 0.0),
+                0.1,
+                false,
+            ),
+            // Negative-coordinate stripe crossing (hits indexed negative posts and oversized `items[20]`).
+            (
+                Vec3::new(-28.0, 0.0, -17.0),
+                Vec3::new(-20.0, 0.0, 18.0),
+                0.5,
+                false,
+            ),
+            // Diagonal multi-stripe crossing hitting the 65th item in the partial block.
+            (
+                Vec3::new(2.0, 0.0, 2.0),
+                Vec3::new(26.0, 0.0, 26.0),
+                0.1,
+                false,
+            ),
+            // Single-axis full-ring wrap-around (> 128 m on X, narrow on Z).
+            (
+                Vec3::new(-75.0, 0.0, 12.0),
+                Vec3::new(75.0, 0.0, 12.0),
+                0.25,
+                false,
+            ),
+            // Dual-axis full-ring wrap-around (> 128 m on both X and Z -> `all` mask on partial chunk).
+            (
+                Vec3::new(-80.0, 0.0, -80.0),
+                Vec3::new(80.0, 0.0, 80.0),
+                1.0,
+                false,
+            ),
+            // Radius above `MAX_RADIUS` -> linear fallback.
+            (
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                3.0,
+                true,
+            ),
+            // `MAX_RADIUS.next_up()` -> linear fallback.
+            (
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                2.0_f32.next_up(),
+                true,
+            ),
+            // Non-finite radius -> linear fallback.
+            (
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                f32::NAN,
+                true,
+            ),
+            // Coordinates above `±SAFE_INDEX_COORD` (`next_up`/`next_down` on X and Z) -> linear fallback.
+            (
+                Vec3::new(1_000_000.0_f32.next_up(), 0.0, 0.0),
+                Vec3::new(1_000_010.0, 0.0, 0.0),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new((-1_000_000.0_f32).next_down(), 0.0, 0.0),
+                Vec3::new(-1_000_010.0, 0.0, 0.0),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 1_000_000.0_f32.next_up()),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, (-1_000_000.0_f32).next_down()),
+                0.1,
+                true,
+            ),
+            // Non-finite endpoints (`INFINITY` and `NAN` on both `start` and `end`) -> linear fallback.
+            (
+                Vec3::new(f32::INFINITY, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+                0.1,
+                true,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, f32::NAN),
+                0.1,
+                true,
+            ),
+        ];
+
+        for (start, end, radius, expect_all) in queries {
+            let mut visited_centers = Vec::new();
+            indexed.visit_segment(start, end, radius, |obs| {
+                let idx = items
+                    .iter()
+                    .position(|it| it.center == obs.center && it.kind == obs.kind)
+                    .unwrap();
+                visited_centers.push(idx);
+            });
+            if expect_all {
+                assert_eq!(
+                    visited_centers.len(),
+                    items.len(),
+                    "fallback query ({start:?}, {end:?}, {radius}) must visit all obstacles"
+                );
+            }
+            // Strictly increasing original obstacle order.
+            assert!(
+                visited_centers.windows(2).all(|w| w[0] < w[1]),
+                "visit_segment must preserve original order for ({start:?}, {end:?}, {radius}): {visited_centers:?}"
+            );
+            // Every intersecting obstacle must be visited.
+            let mut hits = 0usize;
+            for (idx, obs) in items.iter().enumerate() {
+                if obs
+                    .blocked_interval_on_segment(start, end, radius)
+                    .is_some()
+                {
+                    hits += 1;
+                    assert!(
+                        visited_centers.contains(&idx),
+                        "visit_segment missed intersecting obstacle {idx} ({:?}) for ({start:?}, {end:?}, {radius})",
+                        obs.center
+                    );
+                }
+            }
+            if !expect_all {
+                assert!(
+                    hits > 0,
+                    "indexed query ({start:?}, {end:?}, {radius}) must hit at least one obstacle non-vacuously"
+                );
+            }
+        }
+
+        // Verify the short query actually prunes distant posts on the indexed path while
+        // visiting the 65th item (`(12.0, 12.0)`) in the partial second block.
+        let mut short_visits = 0usize;
+        let mut saw_partial_item = false;
+        indexed.visit_segment(
+            Vec3::new(11.5, 0.0, 12.0),
+            Vec3::new(12.5, 0.0, 12.0),
+            0.1,
+            |obs| {
+                short_visits += 1;
+                if obs.center == items[64].center {
+                    saw_partial_item = true;
+                }
+            },
+        );
+        assert!(
+            saw_partial_item && short_visits < items.len(),
+            "short indexed visit_segment should visit items[64] while pruning distant posts, visited {short_visits}/{}",
+            items.len()
+        );
+
+        // Negative-integer stripe boundaries (both X and Z), exact MAX_RADIUS / zero / negative
+        // radii, ±SAFE_INDEX_COORD boundaries, and exact integration sub-test 5 layout check.
+        let mut edge_items = Vec::with_capacity(65);
+        edge_items.push(cylinder(0.0, 0.0, 0.05));
+        for i in 0..64 {
+            let x = -120.0 + (i as f32) * 4.0;
+            let z = if i % 2 == 0 { -100.0 } else { 100.0 };
+            edge_items.push(cylinder(x, z, 0.05));
+        }
+        let edge_idx = Obstacles::new(&edge_items, [0.1; 4]);
+        assert!(
+            edge_idx.is_indexed(),
+            "integration sub-test 5 layout must build the spatial index"
+        );
+
+        let mut neg_items = edge_items.clone();
+        neg_items[1] = cylinder(-6.0, 0.0, 4.0);
+        neg_items[2] = cylinder(-13.9, 0.0, 4.0);
+        neg_items[3] = cylinder(999_996.0, 0.0, 4.0);
+        neg_items[4] = cylinder(-999_996.0, 0.0, 4.0);
+        neg_items[5] = cylinder(0.0, -6.0, 4.0);
+        neg_items[6] = cylinder(0.0, -13.9, 4.0);
+        neg_items[7] = cylinder(0.0, 999_996.0, 4.0);
+        neg_items[8] = cylinder(0.0, -999_996.0, 4.0);
+        let neg_idx = Obstacles::new(&neg_items, [2.0; 4]);
+        assert!(neg_idx.is_indexed());
+        // Verify ordered broadphase superset coverage across ±X/±Z stripe and coordinate limits.
+        for (start, end, r) in [
+            (Vec3::new(-0.001, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0), 2.0),
+            (Vec3::new(-7.99, 0.0, 0.0), Vec3::new(-7.5, 0.0, 0.0), 2.0),
+            (Vec3::new(0.0, 0.0, -0.001), Vec3::new(0.0, 0.0, 0.5), 2.0),
+            (Vec3::new(0.0, 0.0, -7.99), Vec3::new(0.0, 0.0, -7.5), 2.0),
+            (Vec3::new(-0.25, 0.0, 0.0), Vec3::new(0.25, 0.0, 0.0), 0.0),
+            (Vec3::new(-0.25, 0.0, 0.0), Vec3::new(0.25, 0.0, 0.0), -1.0),
+            (
+                Vec3::new(1_000_000.0, 0.0, 0.0),
+                Vec3::new(999_999.0, 0.0, 0.0),
+                2.0,
+            ),
+            (
+                Vec3::new(-1_000_000.0, 0.0, 0.0),
+                Vec3::new(-999_999.0, 0.0, 0.0),
+                2.0,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 1_000_000.0),
+                Vec3::new(0.0, 0.0, 999_999.0),
+                2.0,
+            ),
+            (
+                Vec3::new(0.0, 0.0, -1_000_000.0),
+                Vec3::new(0.0, 0.0, -999_999.0),
+                2.0,
+            ),
+        ] {
+            let mut visited = Vec::new();
+            neg_idx.visit_segment(start, end, r, |obs| {
+                let i = neg_items
+                    .iter()
+                    .position(|it| it.center == obs.center)
+                    .unwrap();
+                visited.push(i);
+            });
+            assert!(
+                visited.windows(2).all(|w| w[0] < w[1]),
+                "boundary visit_segment must preserve order: {visited:?}"
+            );
+            let mut hits = 0usize;
+            for (i, obs) in neg_items.iter().enumerate() {
+                if obs.blocked_interval_on_segment(start, end, r).is_some() {
+                    hits += 1;
+                    assert!(
+                        visited.contains(&i),
+                        "visit_segment missed boundary obstacle {i} ({:?}) for ({start:?}, {end:?}, {r})",
+                        obs.center
+                    );
+                }
+            }
+            assert!(
+                visited.len() < neg_items.len(),
+                "indexed visit_segment must actually prune non-overlapping stripes: visited={} total={}",
+                visited.len(),
+                neg_items.len()
+            );
+            assert!(
+                hits > 0,
+                "boundary query ({start:?}, {end:?}, {r}) must hit at least one obstacle non-vacuously"
+            );
+        }
+
+        // Exact stripe ring saturation boundary: `hi - lo == 14` (15 stripes: omits stripe 15)
+        // vs `hi - lo == 15` (16 stripes: saturates to `block.all`, visiting stripe 15 including
+        // item 64 in the partial final chunk without out-of-bounds access).
+        let mut ring_items = Vec::with_capacity(65);
+        for i in 0..64 {
+            ring_items.push(cylinder(12.0, -50.0 + (i as f32) * 2.0, 0.05));
+        }
+        ring_items.push(cylinder(124.0, 0.0, 0.05));
+        let ring_idx = Obstacles::new(&ring_items, [0.1; 4]);
+        assert!(ring_idx.is_indexed());
+
+        // `start.x = 8.0, end.x = 103.5` -> `lo = 0, hi = 14` (`hi - lo == 14`): stripe 15 omitted.
+        let mut visited_14 = Vec::new();
+        ring_idx.visit_segment(
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::new(103.5, 0.0, 0.0),
+            0.1,
+            |obs| {
+                visited_14.push(obs.center.x);
+            },
+        );
+        assert!(
+            !visited_14.is_empty() && !visited_14.contains(&124.0),
+            "hi - lo == 14 must visit stripe 1 items while omitting stripe 15 item 64: visited_14={visited_14:?}"
+        );
+
+        // `start.x = 8.0, end.x = 112.5` -> `lo = 0, hi = 15` (`hi - lo == 15`): saturates to `block.all`.
+        let mut visited_15 = Vec::new();
+        ring_idx.visit_segment(
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::new(112.5, 0.0, 0.0),
+            0.1,
+            |obs| {
+                visited_15.push(obs.center.x);
+            },
+        );
+        assert_eq!(
+            visited_15.len(),
+            visited_14.len() + 1,
+            "hi - lo == 15 must saturate X to block.all (adding stripe 15 item 64 while Z still prunes): visited_15={visited_15:?}"
+        );
+        assert!(
+            visited_15.contains(&124.0),
+            "hi - lo == 15 must include stripe 15 item 64: visited_15={visited_15:?}"
+        );
+
+        // Dual-axis `hi - lo == 15` on both X and Z saturates both axes to `block.all` (all 65 items).
+        let mut visited_dual_15 = Vec::new();
+        ring_idx.visit_segment(
+            Vec3::new(8.0, 0.0, 8.0),
+            Vec3::new(112.5, 0.0, 112.5),
+            0.1,
+            |obs| visited_dual_15.push(obs.center.x),
+        );
+        assert_eq!(visited_dual_15.len(), 65);
+        assert!(visited_dual_15.contains(&124.0));
+
+        // `start.x = 8.0, end.x = 120.5` -> `lo = 0, hi = 16` (`hi - lo == 16`): still saturates cleanly.
+        let mut visited_16 = Vec::new();
+        ring_idx.visit_segment(
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::new(120.5, 0.0, 0.0),
+            0.1,
+            |obs| {
+                visited_16.push(obs.center.x);
+            },
+        );
+        assert_eq!(visited_16.len(), visited_15.len());
+        assert!(visited_16.contains(&124.0));
+
+        // Negative wrap-around boundary: `start.x = 0.0` (`lo = -1`, stripe 15):
+        // `end.x = 95.5` -> `hi = 13` (`hi - lo == 14`, omits stripe 14) vs
+        // `end.x = 104.5` -> `hi = 14` (`hi - lo == 15`, saturates to `block.all`, includes stripe 14).
+        let mut neg_ring_items = Vec::with_capacity(65);
+        for i in 0..64 {
+            neg_ring_items.push(cylinder(12.0, -50.0 + (i as f32) * 2.0, 0.05));
+        }
+        // Item 64 in stripe 14 (`x = 116.0`, `116 >> 3 == 14`).
+        neg_ring_items.push(cylinder(116.0, 0.0, 0.05));
+        let neg_ring_idx = Obstacles::new(&neg_ring_items, [0.1; 4]);
+        assert!(neg_ring_idx.is_indexed());
+
+        let mut neg_v14 = Vec::new();
+        neg_ring_idx.visit_segment(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(95.5, 0.0, 0.0),
+            0.1,
+            |obs| neg_v14.push(obs.center.x),
+        );
+        assert!(
+            !neg_v14.is_empty() && !neg_v14.contains(&116.0),
+            "negative-wrap lo=-1, hi=13 (diff 14) must omit stripe 14 item 64: neg_v14={neg_v14:?}"
+        );
+
+        let mut neg_v15 = Vec::new();
+        neg_ring_idx.visit_segment(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(104.5, 0.0, 0.0),
+            0.1,
+            |obs| neg_v15.push(obs.center.x),
+        );
+        assert_eq!(neg_v15.len(), neg_v14.len() + 1);
+        assert!(
+            neg_v15.contains(&116.0),
+            "negative-wrap lo=-1, hi=14 (diff 15) must saturate to block.all: neg_v15={neg_v15:?}"
+        );
     }
 }
