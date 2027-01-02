@@ -557,6 +557,8 @@ Choose **one** physics plugin depending on whether your scene needs 6-DOF rotati
 
 ## 8. Deterministic 3D Navigation (`scrim-nav`)
 
+For a fixed closure that should change the route, use `NavObstacle.blocks_path = true`. Local avoidance can check a backward diagonal to get around a stationary row, or brake between two opposing local-only cylinders whose opening is smaller than the walker. An agent waiting at that opening can remain `Moving` with zero velocity. The pair is rechecked each tick, so moving a post or retargeting can release it without a separate resume command. These local checks do not guarantee a detour or continuous collision detection.
+
 To enable navigation in a CLI/scenario game, add `&scrim_nav::PLUGIN` to `Game::plugins` **and** include `"nav"` in `game.toml`'s `plugins = ["nav", "my_game"]` (in standalone Rust tests using `App` directly, call `app.plugin(&scrim_nav::PLUGIN)`):
 
 - **Opaque `NavMesh` store (`"nav::mesh"`):** Build a mesh via `NavMeshBuilder::new(NavBuildConfig::default())` (`add_ground_plane`, `add_box`, `add_triangle`, `add_area_volume`, `.build()`) or directly via `NavMesh::from_polys` / `NavMesh::from_triangles`, then install it in a startup system (declaring `.writes_opaque::<NavMesh>()`) via `ctx.opaque_mut::<NavMesh>()?.replace(mesh)`. Calling `.replace(...)` increments `NavMesh::version()` so active agents automatically replan, and the full mesh persists automatically in `Sim::snapshot()` / `Sim::hash()`. Note: `NavBuildConfig::agent_radius` erodes walkable cells inward by `erode_rings = ceil(agent_radius / cell_size)` rings (minimum navigable corridor width is `(2 * erode_rings + 1) * cell_size`).

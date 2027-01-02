@@ -121,7 +121,7 @@ impl<'a> Obstacles<'a> {
         point: Vec3,
         prediction: Option<Vec3>,
         radius: f32,
-        mut apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
+        mut apply: impl FnMut(&'a ObstacleFootprint) -> Result<Option<Vec3>, Error>,
     ) -> Result<(), Error> {
         if self.index.is_empty() || radius > MAX_RADIUS {
             for obs in self.items {
@@ -137,7 +137,7 @@ impl<'a> Obstacles<'a> {
         &self,
         mut point: Vec3,
         prediction: Option<Vec3>,
-        mut apply: impl FnMut(&ObstacleFootprint) -> Result<Option<Vec3>, Error>,
+        mut apply: impl FnMut(&'a ObstacleFootprint) -> Result<Option<Vec3>, Error>,
     ) -> Result<(), Error> {
         for (block, items) in self.index.iter().zip(self.items.chunks(WIDTH)) {
             let other = prediction.map_or(0, |p| block.near(p));

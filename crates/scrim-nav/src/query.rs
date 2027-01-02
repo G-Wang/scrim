@@ -3310,6 +3310,28 @@ struct PinchSeg {
     y_hi: f64,
 }
 
+/// A local pair can close the route only at heights reached by both posts.
+/// Reuse the pathfinder's piecewise surface test and its vertical padding.
+pub(crate) fn crosses_local_gap(
+    u: Vec3,
+    v: Vec3,
+    a: &ObstacleFootprint,
+    b: &ObstacleFootprint,
+) -> bool {
+    let (Some((lo_a, hi_a)), Some((lo_b, hi_b))) =
+        (a.vertical_band_f64(0.5), b.vertical_band_f64(0.5))
+    else {
+        return false;
+    };
+    let gap = PinchSeg {
+        a: [a.center.x.into(), a.center.z.into()],
+        b: [b.center.x.into(), b.center.z.into()],
+        y_lo: dmath::max_f64(lo_a, lo_b),
+        y_hi: dmath::min_f64(hi_a, hi_b),
+    };
+    gap.y_lo <= gap.y_hi && segment_crosses_pinch_3d(u, v, &gap)
+}
+
 /// Exact closed XZ segment-segment intersection via `orient2d_sign` (adaptive `f64` + Shewchuk
 /// expansion fallback), shared by Dijkstra `< 1e-3 m` pinched two-cylinder rejection and
 /// `steering::try_connected_surface_point`'s passable portal-edge crossing checks.

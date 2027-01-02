@@ -3,6 +3,7 @@
 //! integration, and true post-step overlap telemetry.
 
 mod lanes;
+mod pinch;
 use lanes::Obstacles;
 
 use std::collections::BTreeSet;
@@ -34,6 +35,7 @@ struct AgentWork {
     pref_vel: Vec3,
     steered_vel: Vec3,
     unperturbed_vel: bool,
+    closed_gap: bool,
     nav_point: Option<NavPoint>,
 }
 
@@ -4852,6 +4854,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 pref_vel: Vec3::ZERO,
                 steered_vel: ag.velocity,
                 unperturbed_vel: false,
+                closed_gap: false,
                 nav_point: None,
             });
         }
@@ -5877,8 +5880,11 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 } else {
                     (lookahead, ai.pos + obs_cur_v * lookahead)
                 };
-                let track_hard_obs =
-                    suppress_obs_halos || bypass_ref.is_some_and(|b| b.max_leg_speed.is_some());
+                let test_gap = !is_stopping && bypass_ref.is_none() && obs_footprints.len() >= 2;
+                let track_hard_obs = test_gap
+                    || suppress_obs_halos
+                    || bypass_ref.is_some_and(|b| b.max_leg_speed.is_some());
+                let mut gap = pinch::LocalGap::default();
                 candidates.visit(ai.pos, Some(pred_pos), ai.agent.radius, |obs| {
                     let broad_r = obs.bound_radius_xz + ai.agent.radius + 1.5;
                     if dist_sq_xz(ai.pos, obs.center) > broad_r * broad_r
@@ -5887,6 +5893,9 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         return Ok(None);
                     }
                     if let Some((n, pen)) = obs.push_out_xz(ai.pos, ai.agent.radius + 0.08) {
+                        if test_gap {
+                            gap.contact(ai, obs, pen);
+                        }
                         let hard_hit = if track_hard_obs {
                             obs.push_out_xz(ai.pos, ai.agent.radius).is_some()
                         } else {
@@ -5922,6 +5931,9 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     Ok(None)
                 })?;
 
+                let closed_gap = test_gap
+                    && !has_hard_overlap
+                    && gap.closed_ahead(ai, base_vel + steer, &mesh, &cfg, dt)?;
                 if is_stopping {
                     // Project braking avoidance onto the rear half-disk in `f64` (`w · u <= 0`,
                     // `||w|| <= brake_speed_cap`) so Step 5 preserves `||Δv.xz|| <= max_accel * dt`
@@ -5929,6 +5941,10 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     // `(sqrt(2)/2) * max_accel * dt` per tick, guaranteeing finite monotonic
                     // termination to `Idle` even under huge obstacle pushes or wall pinning.
                     next_vel[i] = project_stopping_steer(ai.steered_vel, steer, brake_speed_cap);
+                } else if closed_gap {
+                    // Driving into both faces can alternate between two legal positions
+                    // after push-out (#356). Keep the path and brake via step 5.
+                    next_vel[i] = Vec3::ZERO;
                 } else {
                     let speed_cap = if has_hard_overlap {
                         ai.agent.max_speed
@@ -5965,6 +5981,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     }
                     next_vel[i] = clamp_xz_length(raw_vel, speed_cap);
                 }
+                agents[i].closed_gap = closed_gap;
             }
             vel_work.copy_from_slice(&next_vel);
         }
@@ -6011,10 +6028,18 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         aw.agent.velocity = next_v;
 
         if cfg.integrate_transforms {
+            // The acceleration limit can leave several ticks of forward momentum.
+            // Hold against the closed gap while braking, but allow a receding
+            // velocity and still perform normal surface and penetration checks.
+            let travel = if aw.closed_gap && next_v.dot(aw.pref_vel) > 0.0 {
+                Vec3::ZERO
+            } else {
+                next_v
+            };
             let mut proposed = clamp_nav_pos(Vec3::new(
-                aw.pos.x + next_v.x * dt,
+                aw.pos.x + travel.x * dt,
                 aw.pos.y,
-                aw.pos.z + next_v.z * dt,
+                aw.pos.z + travel.z * dt,
             ));
             // When closing a `<= 200 µm` (`dist_last <= 2e-4 m`) final 1-tick micro-step onto a
             // reachable goal endpoint with unperturbed velocity, land directly on `last_wp.xz` so
@@ -6622,6 +6647,7 @@ mod tests {
             pref_vel: Vec3::ZERO,
             steered_vel: v,
             unperturbed_vel: false,
+            closed_gap: false,
             nav_point: None,
         };
         assert_eq!(stopping_brake_cap(&aw, dt).1, 0.0);
@@ -10813,6 +10839,7 @@ mod tests {
                 steered_vel: pref_vel,
                 pref_vel,
                 unperturbed_vel: false,
+                closed_gap: false,
             }
         };
 
@@ -12519,6 +12546,7 @@ mod tests {
                 steered_vel: pref_vel,
                 pref_vel,
                 unperturbed_vel: false,
+                closed_gap: false,
             }
         };
 

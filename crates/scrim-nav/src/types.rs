@@ -17,7 +17,8 @@ reflect_enum! {
     pub enum NavAgentStatus {
         /// No active target (`target == None`).
         Idle,
-        /// Actively following a computed path toward `target`.
+        /// Following a computed path toward `target`. Local avoidance can brake to
+        /// rest at a narrow opening while the route remains active.
         Moving,
         /// Reached within `arrival_tolerance` of `target`.
         Arrived,
