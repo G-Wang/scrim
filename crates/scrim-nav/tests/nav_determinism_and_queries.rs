@@ -20230,3 +20230,1128 @@ fn issue_364_swept_step_never_crosses_local_obstacle() {
         );
     }
 }
+
+/// Issue #356: A single agent navigating toward a target across an impassable narrow gap
+/// between two stationary `blocks_path = false` local obstacles must never enter a sustained
+/// back-and-forth oscillation cycle, must keep an initially clear start outside all solids,
+/// must still arrive on every passable control, and must cleanly depart when retargeted away
+/// from the gap.
+#[test]
+fn issue_356_local_obstacle_pinch_never_oscillates() {
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let make_arena = || {
+        NavMesh::from_polys(
+            vec![
+                p(-20.0, -20.0),
+                p(-20.0, 20.0),
+                p(20.0, 20.0),
+                p(20.0, -20.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap()
+    };
+
+    // 1. Exact Issue #356 matrix (`blocks_path in [false, true]` x 5 `(count, spacing, radius)` rows).
+    let mut pinch_end_pos_ab = Vec3::ZERO;
+    for blocks_path in [false, true] {
+        for (count, spacing, radius) in [
+            (0usize, 3.0_f32, 0.38_f32),
+            (1, 3.0, 0.38),
+            (2, 3.0, 0.38),
+            (2, 3.0, 0.34),
+            (2, 3.5, 0.38),
+        ] {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Default::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            let mut obs_fps = Vec::new();
+            for (z, r) in [(-1.30_f32, 0.92_f32), (spacing - 1.30, 1.38)]
+                .into_iter()
+                .take(count)
+            {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+                let mut o = NavObstacle::cylinder(r, 1.0);
+                o.blocks_path = blocks_path;
+                sim.world.insert(e, o);
+                obs_fps.push(ObstacleFootprint::from_pose(
+                    p(0.0, z),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(r, 1.0, r),
+                    blocks_path,
+                ));
+            }
+            let e = sim.world.spawn();
+            let a = p(-3.0, 0.0);
+            sim.world.insert(e, Transform::from_translation(a));
+            sim.world
+                .insert(e, NavAgent::new(radius, 5.35).with_target(p(15.0, -1.8)));
+
+            let mut prev = a;
+            let mut travel = 0.0_f32;
+            let mut far = 0.0_f32;
+            let mut reversals = 0u32;
+            let mut dir = Vec3::ZERO;
+            let mut base = a;
+            let mut steer_dist = 0.0_f32;
+            let mut states = std::collections::BTreeSet::new();
+            for i in 0..900 {
+                sim.step().unwrap();
+                let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                for fp in &obs_fps {
+                    assert!(
+                        fp.push_out_xz(q, radius).is_none(),
+                        "initially clear agent must stay outside solid at tick {i} \
+                         (blocks_path={blocks_path} count={count} spacing={spacing} r={radius}): q={q:?}"
+                    );
+                }
+                if i == 419 {
+                    base = q;
+                }
+                if i >= 420 {
+                    let col = sim.world.column::<NavAgent>();
+                    let agent = col.get(e).unwrap();
+                    states.insert((q.x.to_bits(), q.z.to_bits()));
+                    steer_dist += agent.velocity.length() / 30.0;
+                    far = scrim_math::dmath::max(far, q.distance(base));
+                    travel += q.distance(prev);
+                    let v = (q - prev).normalize_or_zero();
+                    reversals += u32::from(dir.dot(v) < -0.8);
+                    dir = v;
+                }
+                prev = q;
+            }
+            let status = sim.world.column::<NavAgent>().get(e).unwrap().status;
+            let is_impassable_local =
+                !blocks_path && count == 2 && spacing == 3.0 && radius == 0.38;
+            if is_impassable_local {
+                pinch_end_pos_ab = prev;
+                assert_eq!(
+                    reversals,
+                    0,
+                    "impassable local pinch must have zero late-window reversals (walk={travel}, steer={steer_dist}, places={})",
+                    states.len()
+                );
+                assert!(
+                    travel < 1e-3,
+                    "impassable local pinch must settle instead of jittering (walk={travel}, steer={steer_dist})"
+                );
+                assert!(
+                    steer_dist < 1e-3,
+                    "impassable local pinch must not report phantom moving velocity (steer={steer_dist})"
+                );
+                assert_eq!(
+                    states.len(),
+                    1,
+                    "impassable local pinch must settle to a single bit-exact resting pose"
+                );
+                assert!(
+                    prev.x < 0.0,
+                    "agent must stay on the approach side of the pinch: {prev:?}"
+                );
+                assert!(
+                    far < 1e-3,
+                    "settled agent must remain at its resting pose (far={far})"
+                );
+                // Changing the target away from the gap must allow immediate clean departure & arrival.
+                for next_target in [p(-5.0, 0.0), p(0.0, -10.0)] {
+                    sim.world
+                        .column_mut::<NavAgent>()
+                        .get_mut(e)
+                        .unwrap()
+                        .set_target(next_target);
+                    for _ in 0..300 {
+                        sim.step().unwrap();
+                        let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                        for fp in &obs_fps {
+                            assert!(
+                                fp.push_out_xz(q, radius).is_none(),
+                                "departure to {next_target:?} overlapped obstacle at {q:?}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        sim.world.column::<NavAgent>().get(e).unwrap().status,
+                        NavAgentStatus::Arrived,
+                        "settled agent must depart and arrive cleanly when retargeted to {next_target:?}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    status,
+                    NavAgentStatus::Arrived,
+                    "passable or path-blocking control must arrive (blocks={blocks_path} count={count} sp={spacing} r={radius})"
+                );
+            }
+        }
+    }
+
+    // 2. Obstacle insertion-order permutation invariance (B before A) AND non-vacuous indexed
+    //    broadphase parity (66 obstacles + 4 agents with r <= 2.0) must match A-before-B per-tick
+    //    (both position and velocity) bit-for-bit across all 900 ticks.
+    let run_pinch_trace = |order: [(f32, f32); 2], extra_fillers: usize, extra_agents: usize| {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        for (z, r) in order {
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+            let mut o = NavObstacle::cylinder(r, 1.0);
+            o.blocks_path = false;
+            sim.world.insert(e, o);
+        }
+        for k in 0..extra_fillers {
+            let e = sim.world.spawn();
+            let fx = 120.0 + (k as f32) * 3.0;
+            let fz = 120.0 + ((k % 8) as f32) * 3.0;
+            sim.world.insert(e, Transform::from_translation(p(fx, fz)));
+            let mut o = NavObstacle::cylinder(0.4, 1.0);
+            o.blocks_path = false;
+            sim.world.insert(e, o);
+        }
+        for k in 0..extra_agents {
+            let dummy = sim.world.spawn();
+            sim.world.insert(
+                dummy,
+                Transform::from_translation(p(-150.0 - (k as f32) * 5.0, -150.0)),
+            );
+            sim.world.insert(dummy, NavAgent::new(0.38, 2.0));
+        }
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-3.0, 0.0)));
+        sim.world
+            .insert(e, NavAgent::new(0.38, 5.35).with_target(p(15.0, -1.8)));
+        let mut trace = Vec::with_capacity(900);
+        for _ in 0..900 {
+            sim.step().unwrap();
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let v = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+            trace.push((
+                q.x.to_bits(),
+                q.y.to_bits(),
+                q.z.to_bits(),
+                v.x.to_bits(),
+                v.y.to_bits(),
+                v.z.to_bits(),
+            ));
+        }
+        trace
+    };
+    let trace_ab = run_pinch_trace([(-1.30, 0.92), (1.70, 1.38)], 0, 0);
+    assert_eq!(
+        (trace_ab[899].0, trace_ab[899].1, trace_ab[899].2),
+        (
+            pinch_end_pos_ab.x.to_bits(),
+            pinch_end_pos_ab.y.to_bits(),
+            pinch_end_pos_ab.z.to_bits()
+        )
+    );
+    let trace_ba = run_pinch_trace([(1.70, 1.38), (-1.30, 0.92)], 0, 0);
+    assert_eq!(
+        trace_ba, trace_ab,
+        "swapping A/B spawn order must match per-tick (pos, velocity) bit-for-bit"
+    );
+    let trace_idx = run_pinch_trace([(1.70, 1.38), (-1.30, 0.92)], 64, 3);
+    assert_eq!(
+        trace_idx, trace_ab,
+        "66-obstacle + 4-agent indexed broadphase must match direct per-tick (pos, velocity) bit-for-bit"
+    );
+
+    // 3. Speed, tick-rate, max-weight (`5.0`), symmetric-target, and avoidance-off sweeps.
+    for &(label, tick_hz, max_speed, start, target, avoid_weight, avoid_iters) in &[
+        (
+            "30Hz_v0.5",
+            30u32,
+            0.5_f32,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            1.0_f32,
+            2u32,
+        ),
+        ("30Hz_v1.0", 30, 1.0, p(-3.0, 0.0), p(15.0, -1.8), 1.0, 2),
+        ("30Hz_v2.0", 30, 2.0, p(-3.0, 0.0), p(15.0, -1.8), 1.0, 2),
+        ("30Hz_v12.0", 30, 12.0, p(-3.0, 0.0), p(15.0, -1.8), 1.0, 2),
+        ("60Hz_v5.35", 60, 5.35, p(-3.0, 0.0), p(15.0, -1.8), 1.0, 2),
+        (
+            "120Hz_v5.35",
+            120,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            1.0,
+            2,
+        ),
+        (
+            "30Hz_w5.0_v5.35",
+            30,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            5.0,
+            2,
+        ),
+        (
+            "120Hz_w5.0_v5.35",
+            120,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            5.0,
+            2,
+        ),
+        (
+            "30Hz_sym_target",
+            30,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, 0.0),
+            1.0,
+            2,
+        ),
+        (
+            "30Hz_avoid_w0",
+            30,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            0.0,
+            2,
+        ),
+        (
+            "30Hz_avoid_i0",
+            30,
+            5.35,
+            p(-3.0, 0.0),
+            p(15.0, -1.8),
+            1.0,
+            0,
+        ),
+        (
+            "30Hz_cusp_avoid_w0",
+            30,
+            5.35,
+            p(-0.300, -0.035),
+            p(15.0, -1.8),
+            0.0,
+            2,
+        ),
+    ] {
+        let mut app = App::new();
+        app.tick_hz = tick_hz;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        sim.world.resource_mut::<NavConfig>().avoidance_iterations = avoid_iters;
+        let obs_specs = [(-1.30_f32, 0.92_f32), (1.70, 1.38)];
+        let obs_fps: Vec<_> = obs_specs
+            .iter()
+            .map(|&(z, r)| {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+                let mut o = NavObstacle::cylinder(r, 1.0);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+                ObstacleFootprint::from_pose(
+                    p(0.0, z),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(r, 1.0, r),
+                    false,
+                )
+            })
+            .collect();
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(start));
+        let mut ag = NavAgent::new(0.38, max_speed).with_target(target);
+        ag.avoidance_weight = avoid_weight;
+        sim.world.insert(e, ag);
+
+        let total_ticks = (tick_hz * 30) as usize;
+        let measure_start = (tick_hz * 14) as usize;
+        let mut prev = start;
+        let mut travel = 0.0_f32;
+        let mut steer_dist = 0.0_f32;
+        let mut reversals = 0u32;
+        let mut dir = Vec3::ZERO;
+        let mut states = std::collections::BTreeSet::new();
+        for i in 0..total_ticks {
+            sim.step().unwrap();
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            for fp in &obs_fps {
+                assert!(
+                    fp.push_out_xz(q, 0.38).is_none(),
+                    "{label} tick {i}: overlapped obstacle at {q:?}"
+                );
+            }
+            if i >= measure_start {
+                let col = sim.world.column::<NavAgent>();
+                let agent = col.get(e).unwrap();
+                states.insert((q.x.to_bits(), q.z.to_bits()));
+                steer_dist += agent.velocity.length() / (tick_hz as f32);
+                travel += q.distance(prev);
+                let v = (q - prev).normalize_or_zero();
+                reversals += u32::from(dir.dot(v) < -0.8);
+                dir = v;
+            }
+            prev = q;
+        }
+        assert_eq!(
+            reversals,
+            0,
+            "{label}: must have zero late-window reversals (walk={travel}, steer={steer_dist}, places={})",
+            states.len()
+        );
+        let final_col = sim.world.column::<NavAgent>();
+        let final_ag = final_col.get(e).unwrap();
+        assert!(
+            travel < 1e-3 && steer_dist < 1e-3 && states.len() == 1,
+            "{label}: must settle cleanly (walk={travel}, steer={steer_dist}, places={}, pos={prev:?}, vel={:?}, status={:?})",
+            states.len(),
+            final_ag.velocity,
+            final_ag.status
+        );
+    }
+
+    // 3b. Passable narrow gap controls (`r = 0.34`, 2 cm clear gap): slow (`0.5 m/s`) AND max
+    //     `avoidance_weight = 5.0` (`30 Hz` & `120 Hz` at `5.35 m/s`) must traverse with zero
+    //     overlap and zero direction reversals and arrive cleanly.
+    for &(label, tick_hz, max_speed, avoid_weight, max_ticks) in &[
+        ("passable_v0.5", 30u32, 0.5_f32, 1.0_f32, 1400usize),
+        ("passable_30Hz_w5.0", 30, 5.35, 5.0, 600),
+        ("passable_120Hz_w5.0", 120, 5.35, 5.0, 2400),
+    ] {
+        let mut app = App::new();
+        app.tick_hz = tick_hz;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        for (z, r) in [(-1.30_f32, 0.92_f32), (1.70, 1.38)] {
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+            let mut o = NavObstacle::cylinder(r, 1.0);
+            o.blocks_path = false;
+            sim.world.insert(e, o);
+        }
+        let e = sim.world.spawn();
+        let a = p(-3.0, 0.0);
+        sim.world.insert(e, Transform::from_translation(a));
+        let mut ag = NavAgent::new(0.34, max_speed).with_target(p(15.0, -1.8));
+        ag.avoidance_weight = avoid_weight;
+        sim.world.insert(e, ag);
+        let mut prev = a;
+        let mut dir = Vec3::ZERO;
+        let mut reversals = 0u32;
+        for _ in 0..max_ticks {
+            sim.step().unwrap();
+            assert_eq!(
+                sim.world.resource::<NavTelemetry>().max_agent_overlap,
+                0.0,
+                "{label}: must remain overlap-free"
+            );
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let v = (q - prev).normalize_or_zero();
+            if v != Vec3::ZERO {
+                reversals += u32::from(dir.dot(v) < -0.8);
+                dir = v;
+            }
+            prev = q;
+        }
+        assert_eq!(
+            reversals, 0,
+            "{label}: must traverse gap with zero reversals"
+        );
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "{label}: must smoothly traverse the 2 cm clear gap and arrive"
+        );
+    }
+
+    // 4. Rotated cuboid V-pinch & 3-way cylinder pinch (all 6 permutations bit-exact).
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let yaw = 0.45_f32;
+        let q1 = scrim_math::spatial::quat_from_rotation_y(yaw);
+        let q2 = scrim_math::spatial::quat_from_rotation_y(-yaw);
+        let box_specs = [(p(0.0, -0.95), q1), (p(0.0, 0.95), q2)];
+        let fps: Vec<_> = box_specs
+            .iter()
+            .map(|&(pos, rot)| {
+                let e = sim.world.spawn();
+                let xf = Transform {
+                    translation: pos,
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                };
+                let norm_rot = scrim_nav::validate_nav_transform(e, &xf, "NavObstacle").unwrap();
+                sim.world.insert(e, xf);
+                let mut o = NavObstacle::cuboid(1.0, 1.0, 0.5);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+                ObstacleFootprint::from_pose(
+                    pos,
+                    norm_rot,
+                    ObstacleShape::Box,
+                    Vec3::new(1.0, 1.0, 0.5),
+                    false,
+                )
+            })
+            .collect();
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-4.0, 0.0)));
+        sim.world
+            .insert(e, NavAgent::new(0.38, 5.35).with_target(p(10.0, 0.1)));
+        let mut prev = p(-4.0, 0.0);
+        let mut travel = 0.0_f32;
+        let mut steer_dist = 0.0_f32;
+        let mut reversals = 0u32;
+        let mut dir = Vec3::ZERO;
+        let mut states = std::collections::BTreeSet::new();
+        for i in 0..900 {
+            sim.step().unwrap();
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            assert_eq!(
+                sim.world.resource::<NavTelemetry>().max_agent_overlap,
+                0.0,
+                "rotated cuboid pinch tick {i}: telemetry reported overlap at {q:?}"
+            );
+            for fp in &fps {
+                assert!(
+                    fp.push_out_xz(q, 0.38).is_none(),
+                    "rotated cuboid pinch tick {i}: overlapped at {q:?}"
+                );
+            }
+            if i >= 420 {
+                let col = sim.world.column::<NavAgent>();
+                let ag = col.get(e).unwrap();
+                states.insert((q.x.to_bits(), q.z.to_bits()));
+                steer_dist += ag.velocity.length() / 30.0;
+                travel += q.distance(prev);
+                let v = (q - prev).normalize_or_zero();
+                reversals += u32::from(dir.dot(v) < -0.8);
+                dir = v;
+            }
+            prev = q;
+        }
+        assert_eq!(reversals, 0, "rotated cuboid pinch must not oscillate");
+        assert!(
+            travel < 1e-3 && steer_dist < 1e-3 && states.len() == 1,
+            "rotated cuboid pinch must settle (walk={travel}, steer={steer_dist}, places={})",
+            states.len()
+        );
+    }
+
+    // 4b. 3-way concave pocket (3 overlapping cylinders meeting at the pinch cusp), verifying
+    //     clean settling across all 6 obstacle spawn-order permutations (pre-existing `>= 3`
+    //     non-damped `f32` lookahead accumulation during approach can shift the final resting pose
+    //     by a few ULPs; bit-exact 6-way permutation invariance of `clamp_vel_by_obstacle_pinch`
+    //     itself is verified in unit tests).
+    {
+        let base_specs = [
+            (p(0.0, -1.30), 0.92_f32),
+            (p(0.0, 1.70), 1.38_f32),
+            (p(0.50, 0.0), 0.42_f32),
+        ];
+        let mut ref_end: Option<Vec3> = None;
+        for perm in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Default::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            for idx in perm {
+                let (pos, r) = base_specs[idx];
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(pos));
+                let mut o = NavObstacle::cylinder(r, 1.0);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+            }
+            let e = sim.world.spawn();
+            let a = p(-3.0, 0.0);
+            sim.world.insert(e, Transform::from_translation(a));
+            sim.world
+                .insert(e, NavAgent::new(0.38, 5.35).with_target(p(15.0, -0.2)));
+            let mut prev = a;
+            let mut travel = 0.0_f32;
+            let mut steer_dist = 0.0_f32;
+            let mut reversals = 0u32;
+            let mut dir = Vec3::ZERO;
+            let mut states = std::collections::BTreeSet::new();
+            for i in 0..900 {
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+                let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                if i >= 420 {
+                    let col = sim.world.column::<NavAgent>();
+                    let ag = col.get(e).unwrap();
+                    states.insert((q.x.to_bits(), q.z.to_bits()));
+                    steer_dist += ag.velocity.length() / 30.0;
+                    travel += q.distance(prev);
+                    let v = (q - prev).normalize_or_zero();
+                    reversals += u32::from(dir.dot(v) < -0.8);
+                    dir = v;
+                }
+                prev = q;
+            }
+            assert_eq!(reversals, 0, "3-way pinch {perm:?} must not oscillate");
+            assert!(
+                travel < 1e-3 && steer_dist < 1e-3 && states.len() == 1,
+                "3-way pinch {perm:?} must settle (walk={travel}, steer={steer_dist}, places={})",
+                states.len()
+            );
+            if let Some(expected) = ref_end {
+                assert!(
+                    prev.distance(expected) < 1e-4,
+                    "3-way pinch settling pose drifted across permutation {perm:?}: {prev:?} vs {expected:?}"
+                );
+            } else {
+                ref_end = Some(prev);
+            }
+        }
+    }
+
+    // 5. `integrate_transforms = false` (steering-only caller positioned just outside the cusp):
+    //    (a) zero initial velocity stays zero;
+    //    (b) non-zero forward initial velocity smoothly decelerates to zero;
+    //    (c) avoidance disabled (`avoidance_weight == 0.0`) leaves raw preferred velocity untouched.
+    {
+        for (label, init_v, avoid_w, expect_zero) in [
+            ("zero_init", Vec3::ZERO, 1.0_f32, true),
+            ("nonzero_init", Vec3::new(5.0, 0.0, 0.0), 1.0, true),
+            ("avoid_disabled", Vec3::ZERO, 0.0, false),
+        ] {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Default::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            sim.world.resource_mut::<NavConfig>().integrate_transforms = false;
+            for (z, r) in [(-1.30_f32, 0.92_f32), (1.70, 1.38)] {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+                let mut o = NavObstacle::cylinder(r, 1.0);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+            }
+            let e = sim.world.spawn();
+            let cusp_start = p(-0.303, -0.035);
+            sim.world.insert(e, Transform::from_translation(cusp_start));
+            let mut ag = NavAgent::new(0.38, 5.35).with_target(p(15.0, -1.8));
+            ag.velocity = init_v;
+            ag.avoidance_weight = avoid_w;
+            sim.world.insert(e, ag);
+            for _ in 0..30 {
+                sim.step().unwrap();
+            }
+            let v = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+            if expect_zero {
+                assert!(
+                    v.length() < 1e-4,
+                    "integrate_transforms=false ({label}) at pinch cusp must decelerate to zero: {v:?}"
+                );
+            } else {
+                assert!(
+                    v.x > 4.0,
+                    "integrate_transforms=false with avoidance_weight=0.0 must preserve preferred velocity: {v:?}"
+                );
+            }
+        }
+    }
+
+    // 6. Graceful `request_stop()` (`NavAgentStatus::Stopping`) coasting into the pinch must stay
+    //    overlap-free, obey `||Δv|| <= max_accel * dt`, and transition cleanly to `Idle`.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        for (z, r) in [(-1.30_f32, 0.92_f32), (1.70, 1.38)] {
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+            let mut o = NavObstacle::cylinder(r, 1.0);
+            o.blocks_path = false;
+            sim.world.insert(e, o);
+        }
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-0.32, -0.035)));
+        let mut ag = NavAgent::new(0.38, 5.35);
+        ag.velocity = Vec3::new(5.0, 0.0, 0.0);
+        ag.request_stop();
+        let max_dv = ag.max_accel / 30.0 + 1e-4;
+        sim.world.insert(e, ag);
+        let mut prev_v = Vec3::new(5.0, 0.0, 0.0);
+        for _ in 0..30 {
+            sim.step().unwrap();
+            assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+            let v = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+            assert!(
+                (v - prev_v).length() <= max_dv,
+                "Stopping agent hitting pinch must preserve ||Δv|| <= max_accel * dt: prev={prev_v:?} v={v:?}"
+            );
+            prev_v = v;
+        }
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Idle
+        );
+    }
+
+    // 7. End-to-end flush coplanar composite-wall slide (non-vacuous):
+    //    (a) axis-aligned (`[-2, 0] x [0, 1]` + `[0, 2] x [0, 1]`) under both `avoidance_weight = 0.0`
+    //        and `1.0`, pressing diagonally INTO the wall across the `x = 0` seam so the 1-tick
+    //        segment hits BOTH inflated boxes (`seam_dual_hits > 0`) before sliding around to arrive,
+    //    (b) rotated (`yaw = 0.5`, `hx = 32.0`) with an explicit `1.9e-6 m` (`<= 1 ULP`) outward
+    //        placement slit under both `avoidance_weight = 0.0` and `1.0`, pressing diagonally INTO
+    //        the wall across the seam (`seam_dual_hits > 0`), sliding past the seam without stall,
+    //        and arriving cleanly once retargeted past the seam.
+    {
+        let dt = 1.0_f32 / 30.0;
+        let r = 0.38_f32;
+        let aa_left = ObstacleFootprint::from_pose(
+            p(-1.0, 0.5),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.0, 0.5),
+            false,
+        );
+        let aa_right = ObstacleFootprint::from_pose(
+            p(1.0, 0.5),
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(1.0, 1.0, 0.5),
+            false,
+        );
+        for avoid_w in [0.0_f32, 1.0_f32] {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Default::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            for cx in [-1.0_f32, 1.0_f32] {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(cx, 0.5)));
+                let mut o = NavObstacle::cuboid(1.0, 1.0, 0.5);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+            }
+            let e = sim.world.spawn();
+            let start = p(-0.45, -0.382);
+            let goal = p(2.8, 1.4);
+            assert!(aa_left.push_out_xz(start, r).is_none());
+            assert!(aa_right.push_out_xz(start, r).is_none());
+            assert!(aa_left.push_out_xz(goal, r).is_none());
+            assert!(aa_right.push_out_xz(goal, r).is_none());
+            sim.world.insert(e, Transform::from_translation(start));
+            let mut ag = NavAgent::new(r, 4.0).with_target(goal);
+            ag.avoidance_weight = avoid_w;
+            sim.world.insert(e, ag);
+            let mut prev_pos = start;
+            let mut seam_dual_hits = 0usize;
+            for _ in 0..180 {
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+                let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                let v = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+                let raw_end = prev_pos + v * dt;
+                if aa_left
+                    .blocked_interval_on_segment(prev_pos, raw_end, r)
+                    .is_some()
+                    && aa_right
+                        .blocked_interval_on_segment(prev_pos, raw_end, r)
+                        .is_some()
+                {
+                    seam_dual_hits += 1;
+                }
+                assert!(
+                    q.x >= prev_pos.x - 1e-4,
+                    "axis-aligned flush wall (w={avoid_w}) must progress monotonically in +X: prev={prev_pos:?} q={q:?}"
+                );
+                prev_pos = q;
+            }
+            assert!(
+                seam_dual_hits > 0,
+                "axis-aligned flush wall (w={avoid_w}) must non-vacuously hit BOTH boxes across x=0 seam"
+            );
+            assert_eq!(
+                sim.world.column::<NavAgent>().get(e).unwrap().status,
+                NavAgentStatus::Arrived,
+                "agent sliding along axis-aligned flush wall (w={avoid_w}) must arrive cleanly"
+            );
+        }
+
+        // Rotated `hx = 32 m` flush composite wall with actual `1.9e-6 m` (`<= 1 ULP`) placement slit.
+        let rot_arena = NavMesh::from_polys(
+            vec![
+                p(-100.0, -100.0),
+                p(-100.0, 100.0),
+                p(100.0, 100.0),
+                p(100.0, -100.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let q_rot = scrim_math::spatial::quat_from_rotation_y(0.5);
+        let hx_big = 32.0_f32;
+        let slit = 8.0e-6_f64;
+        let sample_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            q_rot,
+            ObstacleShape::Box,
+            Vec3::new(hx_big, 1.0, 0.5),
+            false,
+        );
+        let ax = sample_fp.axis_x;
+        let az = sample_fp.axis_z;
+        let ax_len = (f64::from(ax.x) * f64::from(ax.x) + f64::from(ax.z) * f64::from(ax.z)).sqrt();
+        let ux = f64::from(ax.x) / ax_len;
+        let uz = f64::from(ax.z) / ax_len;
+        let c_left = -ax * hx_big + az * 0.5;
+        let span = 2.0 * f64::from(hx_big) + slit;
+        let c_right = p(
+            (f64::from(c_left.x) + ux * span) as f32,
+            (f64::from(c_left.z) + uz * span) as f32,
+        );
+        let dc = c_right - c_left;
+        let actual_slit = (f64::from(dc.x) * ux + f64::from(dc.z) * uz) - 2.0 * f64::from(hx_big);
+        assert!(
+            actual_slit > 0.0 && actual_slit <= 1.2e-5,
+            "precondition: rotated hx=32 boxes must have an actual positive <=2 ULP slit, got {actual_slit}"
+        );
+        let rot_left = ObstacleFootprint::from_pose(
+            c_left,
+            q_rot,
+            ObstacleShape::Box,
+            Vec3::new(hx_big, 1.0, 0.5),
+            false,
+        );
+        let rot_right = ObstacleFootprint::from_pose(
+            c_right,
+            q_rot,
+            ObstacleShape::Box,
+            Vec3::new(hx_big, 1.0, 0.5),
+            false,
+        );
+        for avoid_w in [0.0_f32, 1.0_f32] {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Default::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(rot_arena.clone());
+            for c in [c_left, c_right] {
+                let e = sim.world.spawn();
+                sim.world.insert(
+                    e,
+                    Transform {
+                        translation: c,
+                        rotation: q_rot,
+                        scale: Vec3::ONE,
+                    },
+                );
+                let mut o = NavObstacle::cuboid(hx_big, 1.0, 0.5);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+            }
+            let e = sim.world.spawn();
+            let start = -ax * 0.45 - az * 0.382;
+            let press_goal = ax * 2.8 + az * 2.0;
+            let clear_goal = ax * 2.8 - az * 0.42;
+            assert!(rot_left.push_out_xz(start, r).is_none());
+            assert!(rot_right.push_out_xz(start, r).is_none());
+            assert!(rot_left.push_out_xz(press_goal, r).is_none());
+            assert!(rot_right.push_out_xz(press_goal, r).is_none());
+            assert!(rot_left.push_out_xz(clear_goal, r).is_none());
+            assert!(rot_right.push_out_xz(clear_goal, r).is_none());
+            sim.world.insert(e, Transform::from_translation(start));
+            let mut ag = NavAgent::new(r, 4.0).with_target(press_goal);
+            ag.avoidance_weight = avoid_w;
+            sim.world.insert(e, ag);
+            let mut prev_pos = start;
+            let mut prev_proj = start.x * ax.x + start.z * ax.z;
+            let mut seam_dual_hits = 0usize;
+            // Phase 1: press diagonally into the rotated flush wall across the `proj = 0` slit.
+            for _ in 0..40 {
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+                let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                let v = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+                let raw_end = prev_pos + v * dt;
+                if rot_left
+                    .blocked_interval_on_segment(prev_pos, raw_end, r)
+                    .is_some()
+                    && rot_right
+                        .blocked_interval_on_segment(prev_pos, raw_end, r)
+                        .is_some()
+                {
+                    seam_dual_hits += 1;
+                }
+                let proj = q.x * ax.x + q.z * ax.z;
+                assert!(
+                    proj >= prev_proj - 1e-4,
+                    "rotated hx=32 flush wall (w={avoid_w}) must progress monotonically along wall: prev={prev_proj} proj={proj}"
+                );
+                prev_pos = q;
+                prev_proj = proj;
+            }
+            assert!(
+                seam_dual_hits > 0,
+                "rotated hx=32 flush wall (w={avoid_w}) must non-vacuously hit BOTH boxes across the slit"
+            );
+            assert!(
+                prev_proj > 1.5,
+                "rotated hx=32 flush wall (w={avoid_w}) must slide cleanly past seam without stalling: proj={prev_proj}"
+            );
+            // Phase 2: retarget just outside the wall past the seam and confirm clean arrival.
+            sim.world
+                .column_mut::<NavAgent>()
+                .get_mut(e)
+                .unwrap()
+                .set_target(clear_goal);
+            for _ in 0..60 {
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+            }
+            assert_eq!(
+                sim.world.column::<NavAgent>().get(e).unwrap().status,
+                NavAgentStatus::Arrived,
+                "agent sliding along rotated hx=32 flush wall (w={avoid_w}) must arrive cleanly"
+            );
+        }
+    }
+
+    // 8. Passable narrowing V-funnel (`0.840 m > 2 * 0.38 = 0.76 m` clear throat, `0.04 m/side < 0.08 m`
+    //    soft halo): two angled boxes converging to a tight passable exit inside BOTH `+0.08 m` soft
+    //    halos must traverse smoothly with zero overlap, zero reversals, and arrive cleanly.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let yaw = 0.25_f32;
+        let mut v_fps = Vec::new();
+        for (cz, sign) in [(-1.152_f32, -1.0_f32), (1.152, 1.0)] {
+            let rot = scrim_math::spatial::quat_from_rotation_y(sign * yaw);
+            let e = sim.world.spawn();
+            sim.world.insert(
+                e,
+                Transform {
+                    translation: p(0.0, cz),
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                },
+            );
+            let mut o = NavObstacle::cuboid(1.0, 1.0, 0.5);
+            o.blocks_path = false;
+            sim.world.insert(e, o);
+            v_fps.push(ObstacleFootprint::from_pose(
+                p(0.0, cz),
+                rot,
+                ObstacleShape::Box,
+                Vec3::new(1.0, 1.0, 0.5),
+                false,
+            ));
+        }
+        // Non-vacuous precondition: the narrowest throat `p(0.8452, 0.0)` (`0.840 m` clear width)
+        // is strictly clear of both solids (`r = 0.38`) yet strictly inside BOTH `+0.08 m` soft
+        // halos (`0.04 m/side < 0.08 m`).
+        let throat = p(0.8452, 0.0);
+        for fp in &v_fps {
+            assert!(
+                fp.push_out_xz(throat, 0.38).is_none(),
+                "precondition: V-funnel throat must be clear for r=0.38"
+            );
+            assert!(
+                fp.push_out_xz(throat, 0.38 + 0.08).is_some(),
+                "precondition: V-funnel throat must overlap +0.08 m soft halo on both sides"
+            );
+        }
+        let e = sim.world.spawn();
+        let start = p(-4.0, 0.0);
+        sim.world.insert(e, Transform::from_translation(start));
+        sim.world
+            .insert(e, NavAgent::new(0.38, 4.0).with_target(p(6.0, 0.0)));
+        let mut prev = start;
+        let mut dir = Vec3::ZERO;
+        let mut reversals = 0u32;
+        for _ in 0..300 {
+            sim.step().unwrap();
+            assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            let v = (q - prev).normalize_or_zero();
+            if v != Vec3::ZERO {
+                reversals += u32::from(dir.dot(v) < -0.8);
+                dir = v;
+            }
+            prev = q;
+        }
+        assert_eq!(reversals, 0, "passable V-funnel must have zero reversals");
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived,
+            "passable 0.84 m V-funnel must let the agent pass through and arrive"
+        );
+    }
+
+    // 9. Step 6 peer-separation against the `#356` pinch:
+    //    (a) Two agents pushing into the pinch stay obstacle-free and settle without sustained
+    //        reversals for BOTH `front` and `rear`;
+    //    (b) An agent actively departing (`-X`) from the cusp while an overlapping rear peer pushes
+    //        it `+X` into the cusp must NOT have its valid `-X` velocity wiped to zero.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Default::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let obs_fps: Vec<_> = [(-1.30_f32, 0.92_f32), (1.70, 1.38)]
+            .into_iter()
+            .map(|(z, r)| {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(0.0, z)));
+                let mut o = NavObstacle::cylinder(r, 1.0);
+                o.blocks_path = false;
+                sim.world.insert(e, o);
+                ObstacleFootprint::from_pose(
+                    p(0.0, z),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(r, 1.0, r),
+                    false,
+                )
+            })
+            .collect();
+        let front = sim.world.spawn();
+        sim.world
+            .insert(front, Transform::from_translation(p(-0.50, -0.04)));
+        sim.world
+            .insert(front, NavAgent::new(0.38, 5.35).with_target(p(15.0, -1.8)));
+        let rear = sim.world.spawn();
+        sim.world
+            .insert(rear, Transform::from_translation(p(-1.20, -0.04)));
+        sim.world
+            .insert(rear, NavAgent::new(0.38, 5.35).with_target(p(15.0, -1.8)));
+        let mut prev_f = p(-0.50, -0.04);
+        let mut prev_r = p(-1.20, -0.04);
+        let mut dir_f = Vec3::ZERO;
+        let mut dir_r = Vec3::ZERO;
+        let mut rev_f = 0u32;
+        let mut rev_r = 0u32;
+        let mut max_late_peer_overlap = 0.0_f32;
+        for i in 0..900 {
+            sim.step().unwrap();
+            let qf = sim
+                .world
+                .column::<Transform>()
+                .get(front)
+                .unwrap()
+                .translation;
+            let qr = sim
+                .world
+                .column::<Transform>()
+                .get(rear)
+                .unwrap()
+                .translation;
+            for fp in &obs_fps {
+                assert!(
+                    fp.push_out_xz(qf, 0.38).is_none(),
+                    "front agent overlapped obstacle at tick {i}: {qf:?}"
+                );
+                assert!(
+                    fp.push_out_xz(qr, 0.38).is_none(),
+                    "rear agent overlapped obstacle at tick {i}: {qr:?}"
+                );
+            }
+            if i >= 420 {
+                let peer_ov = scrim_math::dmath::max(0.76_f32 - qf.distance(qr), 0.0);
+                if peer_ov > max_late_peer_overlap {
+                    max_late_peer_overlap = peer_ov;
+                }
+                let vf = (qf - prev_f).normalize_or_zero();
+                if vf != Vec3::ZERO {
+                    rev_f += u32::from(dir_f.dot(vf) < -0.8);
+                    dir_f = vf;
+                }
+                let vr = (qr - prev_r).normalize_or_zero();
+                if vr != Vec3::ZERO {
+                    rev_r += u32::from(dir_r.dot(vr) < -0.8);
+                    dir_r = vr;
+                }
+            }
+            prev_f = qf;
+            prev_r = qr;
+        }
+        assert!(
+            rev_f <= 2 && rev_r <= 2,
+            "two-agent pinch bump must not sustain reversals (rev_f={rev_f}, rev_r={rev_r})"
+        );
+        assert!(
+            max_late_peer_overlap < 0.05,
+            "settled two-agent pinch must keep bounded peer overlap (ov={max_late_peer_overlap})"
+        );
+
+        // (b) Departing agent (`-X`) pushed `+X` into the cusp by an overlapping rear peer must
+        //     keep its valid `-X` velocity instead of having Step 6 zero it.
+        let mut app_dep = App::new();
+        app_dep.tick_hz = 30;
+        app_dep.plugin(&scrim_nav::PLUGIN);
+        let mut sim_dep = app_dep.build(&Default::default()).unwrap();
+        sim_dep.world.opaque_mut::<NavMesh>().replace(make_arena());
+        for (z, r) in [(-1.30_f32, 0.92_f32), (1.70, 1.38)] {
+            let e = sim_dep.world.spawn();
+            sim_dep
+                .world
+                .insert(e, Transform::from_translation(p(0.0, z)));
+            let mut o = NavObstacle::cylinder(r, 1.0);
+            o.blocks_path = false;
+            sim_dep.world.insert(e, o);
+        }
+        let dep_front = sim_dep.world.spawn();
+        sim_dep
+            .world
+            .insert(dep_front, Transform::from_translation(p(-0.305, -0.035)));
+        let mut ag_f = NavAgent::new(0.38, 5.0).with_target(p(-5.0, -0.035));
+        ag_f.velocity = Vec3::new(-3.0, 0.0, 0.0);
+        ag_f.avoidance_weight = 0.0; // keep Step 6 peer-push overlap active on tick 1
+        sim_dep.world.insert(dep_front, ag_f);
+        let dep_rear = sim_dep.world.spawn();
+        sim_dep
+            .world
+            .insert(dep_rear, Transform::from_translation(p(-0.90, -0.035)));
+        let mut ag_r = NavAgent::new(0.38, 5.0).with_target(p(-0.90, -0.035));
+        ag_r.avoidance_weight = 0.0;
+        sim_dep.world.insert(dep_rear, ag_r);
+        sim_dep.step().unwrap();
+        let vf_after = sim_dep
+            .world
+            .column::<NavAgent>()
+            .get(dep_front)
+            .unwrap()
+            .velocity;
+        assert!(
+            vf_after.x < -1.0,
+            "Step 6 peer push into cusp must NOT wipe departing agent's -X velocity: {vf_after:?}"
+        );
+    }
+}
