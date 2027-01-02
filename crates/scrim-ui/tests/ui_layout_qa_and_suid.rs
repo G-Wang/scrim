@@ -3204,3 +3204,1301 @@ fn issue_374_clipped_quad_culling_preserves_geometry_overhang_and_hard_cap() {
         );
     }
 }
+
+#[test]
+fn issue_377_focus_qa_simulates_auto_scroll_reachability_without_mutating_engine() {
+    // 1. Exact Issue #377 reproduction: 2-row Scroll (h=64) with 3 rows (h=32) + footer (h=32).
+    //    Initially btn2 and footer share center_y = 80; real `move_focus(Down)` auto-scrolls list
+    //    to offset_y = 32 (moving btn2 to center_y = 48) so footer is reachable. `evaluate_qa`
+    //    must report 0 unreachable controls AND leave `ui` completely unmutated.
+    {
+        let mut ui = UiEngine::new(200.0, 160.0, UiTheme::default()).unwrap();
+        let mut column = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        column.width = SizeSpec::Grow(1.0);
+        column.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, column).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Fixed(64.0);
+        let list = ui.add_node(Some(root), scroll).unwrap();
+        let mut ids = Vec::new();
+        for parent in [list, list, list, root] {
+            let mut button = UiNode::new(
+                NodeId(0),
+                Some(parent),
+                WidgetKind::Button {
+                    label: "Select".into(),
+                    scale: 1,
+                },
+            );
+            button.action = "select".into();
+            button.width = SizeSpec::Grow(1.0);
+            button.height = SizeSpec::Fixed(32.0);
+            ids.push(ui.add_node(Some(parent), button).unwrap());
+        }
+        ui.update().unwrap();
+        let suid_before = encode_suid(&ui).unwrap();
+        let stats_before = ui.stats();
+        let rects_before = ui.rects().to_vec();
+
+        // Confirm initial geometry actually triggers the #377 center tie (btn2.cy == footer.cy == 80).
+        assert_eq!(ui.rect_of(ids[2]).unwrap().center_y(), 80.0);
+        assert_eq!(ui.rect_of(ids[3]).unwrap().center_y(), 80.0);
+
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            report.unreachable_focus_count, 0,
+            "reachable footer after 2-row scroll must not emit W-UI-FOCUS: {:?}",
+            report.warnings
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        // `evaluate_qa` must be 100% read-only (zero mutation of offsets, focus, rects, or stats).
+        assert_eq!(ui.focused, None);
+        assert_eq!(ui.stats(), stats_before);
+        assert_eq!(ui.rects(), rects_before.as_slice());
+        assert_eq!(encode_suid(&ui).unwrap(), suid_before);
+
+        // Verify real `move_focus(Down)` matches QA by visiting all 4 controls with center hit parity.
+        for id in ui.focus_order().to_vec() {
+            let focused = move_focus(&mut ui, FocusDir::Down).unwrap();
+            let r = ui.rect_of(id).unwrap();
+            assert_eq!(focused, Some(id));
+            assert_eq!(hit_test(&ui, r.center_x(), r.center_y(), true), focused);
+        }
+    }
+
+    // 2. Horizontal `Row` Scroll (w=64) with 3 buttons (w=32) + right sibling button (x=64..96)
+    //    sharing col2's initial center_x = 80.
+    {
+        let mut ui = UiEngine::new(200.0, 80.0, UiTheme::default()).unwrap();
+        let mut row = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        row.layout = Layout::Row;
+        row.width = SizeSpec::Grow(1.0);
+        row.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, row).unwrap();
+
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.layout = Layout::Row;
+        scroll.width = SizeSpec::Fixed(64.0);
+        scroll.height = SizeSpec::Fixed(32.0);
+        let hlist = ui.add_node(Some(root), scroll).unwrap();
+        let mut ids = Vec::new();
+        for parent in [hlist, hlist, hlist, root] {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(parent),
+                WidgetKind::Button {
+                    label: "Go".into(),
+                    scale: 1,
+                },
+            );
+            b.action = "go".into();
+            b.width = SizeSpec::Fixed(32.0);
+            b.height = SizeSpec::Fixed(32.0);
+            ids.push(ui.add_node(Some(parent), b).unwrap());
+        }
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(ids[2]).unwrap().center_x(), 80.0);
+        assert_eq!(ui.rect_of(ids[3]).unwrap().center_x(), 80.0);
+
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(report.unreachable_focus_count, 0, "{:?}", report.warnings);
+        for id in ui.focus_order().to_vec() {
+            assert_eq!(move_focus(&mut ui, FocusDir::Right).unwrap(), Some(id));
+        }
+    }
+
+    // 3. Nested `Scroll` containers + outer footer:
+    //    (3a) 2-level nested `Scroll` where `footer` sits directly at y=64..96 (cy=80): scrolling
+    //         `outer` alone leaves `inner_btns[2]` tied at cy=80, scrolling `inner` alone also
+    //         leaves `inner_btns[2]` tied at cy=80; ONLY scrolling BOTH (`outer=32, inner=32`,
+    //         which strictly requires propagating `outer`'s offset into `inner`'s `prect`) shifts
+    //         `inner_btns[2]` to cy=48 < 80 and exposes `footer`.
+    //    (3b) 3-level nested `Scroll` (`outer -> mid -> inner`) requiring all three offsets to
+    //         reach `32.0` sequentially to expose `footer`.
+    {
+        let mut ui = UiEngine::new(200.0, 200.0, UiTheme::default()).unwrap();
+        let mut root_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        root_box.width = SizeSpec::Grow(1.0);
+        root_box.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, root_box).unwrap();
+
+        // Outer Scroll (h=64): holds header (h=32) + inner Scroll (h=64, y=32..96).
+        let mut outer = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        outer.width = SizeSpec::Grow(1.0);
+        outer.height = SizeSpec::Fixed(64.0);
+        let outer_id = ui.add_node(Some(root), outer).unwrap();
+
+        let mut hdr = UiNode::new(
+            NodeId(0),
+            Some(outer_id),
+            WidgetKind::Button {
+                label: "Hdr".into(),
+                scale: 1,
+            },
+        );
+        hdr.action = "hdr".into();
+        hdr.width = SizeSpec::Grow(1.0);
+        hdr.height = SizeSpec::Fixed(32.0);
+        let _hdr_id = ui.add_node(Some(outer_id), hdr).unwrap();
+
+        let mut inner = UiNode::new(
+            NodeId(0),
+            Some(outer_id),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        inner.width = SizeSpec::Grow(1.0);
+        inner.height = SizeSpec::Fixed(64.0);
+        let inner_id = ui.add_node(Some(outer_id), inner).unwrap();
+
+        let mut inner_btns = Vec::new();
+        for i in 0..3 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(inner_id),
+                WidgetKind::Button {
+                    label: format!("In{i}"),
+                    scale: 1,
+                },
+            );
+            b.action = format!("in.{i}");
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(32.0);
+            inner_btns.push(ui.add_node(Some(inner_id), b).unwrap());
+        }
+
+        let mut footer = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "Foot".into(),
+                scale: 1,
+            },
+        );
+        footer.action = "foot".into();
+        footer.width = SizeSpec::Grow(1.0);
+        footer.height = SizeSpec::Fixed(32.0);
+        let footer_id = ui.add_node(Some(root), footer).unwrap();
+
+        ui.update().unwrap();
+        // Verify initial centers: inner_btns[1] ties footer at cy=80, inner_btns[2] starts at cy=112
+        // (so neither single scroll alone can lift inner_btns[2] above footer's cy=80).
+        assert_eq!(ui.rect_of(inner_btns[1]).unwrap().center_y(), 80.0);
+        assert_eq!(ui.rect_of(inner_btns[2]).unwrap().center_y(), 112.0);
+        assert_eq!(ui.rect_of(footer_id).unwrap().center_y(), 80.0);
+
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            report.unreachable_focus_count, 0,
+            "2-level nested Scroll auto-scroll must expose outer footer: {:?}",
+            report.warnings
+        );
+        for id in ui.focus_order().to_vec() {
+            assert_eq!(move_focus(&mut ui, FocusDir::Down).unwrap(), Some(id));
+        }
+        let WidgetKind::Scroll {
+            offset_y: outer_oy, ..
+        } = ui.tree.get(outer_id).unwrap().kind
+        else {
+            unreachable!()
+        };
+        let WidgetKind::Scroll {
+            offset_y: inner_oy, ..
+        } = ui.tree.get(inner_id).unwrap().kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(outer_oy, 32.0);
+        assert_eq!(inner_oy, 32.0);
+
+        // (3b) 3-level nested Scroll (`outer -> mid -> inner -> 3 rows`) + direct `footer` at cy=80.
+        let mut ui3 = UiEngine::new(200.0, 200.0, UiTheme::default()).unwrap();
+        let mut rb3 = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        rb3.width = SizeSpec::Grow(1.0);
+        rb3.height = SizeSpec::Grow(1.0);
+        let r3 = ui3.add_node(None, rb3).unwrap();
+
+        let make_scroll = |parent: NodeId| {
+            let mut s = UiNode::new(
+                NodeId(0),
+                Some(parent),
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: false,
+                },
+            );
+            s.width = SizeSpec::Grow(1.0);
+            s.height = SizeSpec::Fixed(64.0);
+            s
+        };
+        let make_btn = |parent: NodeId, label: &str, act: &str| {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(parent),
+                WidgetKind::Button {
+                    label: label.into(),
+                    scale: 1,
+                },
+            );
+            b.action = act.into();
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(32.0);
+            b
+        };
+
+        let s_out = ui3.add_node(Some(r3), make_scroll(r3)).unwrap();
+        ui3.add_node(Some(s_out), make_btn(s_out, "H0", "h0"))
+            .unwrap();
+        let s_mid = ui3.add_node(Some(s_out), make_scroll(s_out)).unwrap();
+        ui3.add_node(Some(s_mid), make_btn(s_mid, "H1", "h1"))
+            .unwrap();
+        let s_in = ui3.add_node(Some(s_mid), make_scroll(s_mid)).unwrap();
+        for i in 0..3 {
+            ui3.add_node(
+                Some(s_in),
+                make_btn(s_in, &format!("L{i}"), &format!("l.{i}")),
+            )
+            .unwrap();
+        }
+        let foot3 = ui3.add_node(Some(r3), make_btn(r3, "F3", "f3")).unwrap();
+        ui3.update().unwrap();
+        assert_eq!(ui3.rect_of(foot3).unwrap().center_y(), 80.0);
+
+        let rep3 = evaluate_qa(&ui3, UiQaBudgets::default());
+        assert_eq!(
+            rep3.unreachable_focus_count, 0,
+            "3-level nested Scroll auto-scroll must expose outer footer: {:?}",
+            rep3.warnings
+        );
+        for id in ui3.focus_order().to_vec() {
+            assert_eq!(move_focus(&mut ui3, FocusDir::Down).unwrap(), Some(id));
+        }
+        for sid in [s_out, s_mid, s_in] {
+            let WidgetKind::Scroll { offset_y, .. } = ui3.tree.get(sid).unwrap().kind else {
+                unreachable!()
+            };
+            assert_eq!(offset_y, 32.0, "scroll {:?} must scroll by 32", sid);
+        }
+    }
+
+    // 4. Pre-scrolled initial states:
+    //    (4a) `focused == None` with `Scroll` pre-scrolled to bottom so `rows[0]` (`focus_order[0]`)
+    //         sits above the scroll fold at `cy = 16.0 == hdr_id.cy`; initial snap auto-scrolls
+    //         `rows[0]` back to `cy = 48.0`, exposing `hdr_id` on `Up`.
+    //    (4b) `focused == Some(rows[0])` while pre-scrolled to `offset_y = 32`: first `Up` finds no
+    //         target (exact `cy = 16.0` tie) and self-scrolls `rows[0]` back into view (`cy = 48.0`),
+    //         so the second `Up` reaches `hdr_id`.
+    {
+        let mut ui = UiEngine::new(200.0, 160.0, UiTheme::default()).unwrap();
+        let mut root_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        root_box.width = SizeSpec::Grow(1.0);
+        root_box.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, root_box).unwrap();
+
+        // Header button at y = 0..32 (cy = 16).
+        let mut hdr = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "Top".into(),
+                scale: 1,
+            },
+        );
+        hdr.action = "top".into();
+        hdr.width = SizeSpec::Grow(1.0);
+        hdr.height = SizeSpec::Fixed(32.0);
+        hdr.tab_order = 10; // Make list's btn0 come FIRST in focus_order!
+        let hdr_id = ui.add_node(Some(root), hdr).unwrap();
+
+        // Scroll at y = 32..96 (h=64) with 3 rows of h=32 (max_y = 32).
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Fixed(64.0);
+        let list = ui.add_node(Some(root), scroll).unwrap();
+        let mut rows = Vec::new();
+        for i in 0..3 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(list),
+                WidgetKind::Button {
+                    label: format!("R{i}"),
+                    scale: 1,
+                },
+            );
+            b.action = format!("r.{i}");
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(32.0);
+            b.tab_order = i;
+            rows.push(ui.add_node(Some(list), b).unwrap());
+        }
+        ui.update().unwrap();
+        // Scroll list to offset_y = 32: rows[0] moves to y = 0..32 (cy = 16 == hdr_id.cy!).
+        ui.set_scroll_offset(list, 0.0, 32.0).unwrap();
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(rows[0]).unwrap().center_y(), 16.0);
+        assert_eq!(ui.rect_of(hdr_id).unwrap().center_y(), 16.0);
+        assert_eq!(ui.focus_order()[0], rows[0]);
+
+        // (4a) focused == None: starting pre-scrolled at offset_y=32, first directional move_focus
+        // snaps to rows[0] and auto-scrolls list -> 0 (moving rows[0] to cy = 48 so Up reaches
+        // hdr_id). Verify both `evaluate_qa` and real `move_focus` agree.
+        let rep_none = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            rep_none.unreachable_focus_count, 0,
+            "pre-scrolled focused==None must reach hdr_id cleanly: {:?}",
+            rep_none.warnings
+        );
+        let mut ui_none_check = ui.clone();
+        assert_eq!(
+            move_focus(&mut ui_none_check, FocusDir::Down).unwrap(),
+            Some(rows[0])
+        );
+        assert_eq!(
+            move_focus(&mut ui_none_check, FocusDir::Up).unwrap(),
+            Some(hdr_id)
+        );
+
+        // (4b) focused == Some(rows[0]) while pre-scrolled to 32: Up has no target (hdr_id is at
+        // same cy=16), so real move_focus(Up) keeps rows[0] AND calls auto_scroll_into_view(rows[0])
+        // which scrolls list -> 0, moving rows[0] to cy=48 so a second Up reaches hdr_id!
+        ui.set_focus(Some(rows[0])).unwrap();
+        ui.update().unwrap();
+        let rep_some = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            rep_some.unreachable_focus_count, 0,
+            "focused==Some(offscreen) self-scroll on Up must expose hdr_id: {:?}",
+            rep_some.warnings
+        );
+        // Verify real move_focus reproduces the exact 2-step Up sequence!
+        assert_eq!(move_focus(&mut ui, FocusDir::Up).unwrap(), Some(rows[0]));
+        assert_eq!(move_focus(&mut ui, FocusDir::Up).unwrap(), Some(hdr_id));
+    }
+
+    // 5. Dual long side-by-side Scroll lists (300 rows each) + bottom footer = 601 focusable nodes:
+    //    `601 * 16 = 9_616 > MAX_FOCUS_QA_STATES (8_192)`, genuinely proving 2-bucket fresh-first
+    //    sparse BFS avoids revisit-budget exhaustion and reaches all 601 controls.
+    {
+        let mut ui = UiEngine::new(240.0, 160.0, UiTheme::default()).unwrap();
+        let mut root_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        root_box.width = SizeSpec::Grow(1.0);
+        root_box.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, root_box).unwrap();
+
+        let mut split = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        split.layout = Layout::Row;
+        split.width = SizeSpec::Grow(1.0);
+        split.height = SizeSpec::Fixed(64.0);
+        let split_id = ui.add_node(Some(root), split).unwrap();
+
+        for side in 0..2 {
+            let mut sc = UiNode::new(
+                NodeId(0),
+                Some(split_id),
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: false,
+                },
+            );
+            sc.width = SizeSpec::Fixed(120.0);
+            sc.height = SizeSpec::Fixed(64.0);
+            let sc_id = ui.add_node(Some(split_id), sc).unwrap();
+            for r in 0..300 {
+                let mut b = UiNode::new(
+                    NodeId(0),
+                    Some(sc_id),
+                    WidgetKind::Button {
+                        label: format!("S{side}R{r}"),
+                        scale: 1,
+                    },
+                );
+                b.action = format!("s{side}.r{r}");
+                b.width = SizeSpec::Grow(1.0);
+                b.height = SizeSpec::Fixed(32.0);
+                ui.add_node(Some(sc_id), b).unwrap();
+            }
+        }
+        let mut footer = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "Done".into(),
+                scale: 1,
+            },
+        );
+        footer.action = "done".into();
+        footer.width = SizeSpec::Grow(1.0);
+        footer.height = SizeSpec::Fixed(32.0);
+        ui.add_node(Some(root), footer).unwrap();
+
+        ui.update().unwrap();
+        assert_eq!(ui.focus_order().len(), 601);
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            report.unreachable_focus_count, 0,
+            "dual 300-row scroll lists + footer must all be reachable without state explosion: {:?}",
+            report.warnings
+        );
+    }
+
+    // 6. Genuinely unreachable controls MUST still emit `W-UI-FOCUS`:
+    //    (6a) Two identically-centered stacked buttons inside a Scroll.
+    //    (6b) Sibling overlaid at the exact center of an unscrollable bottom row (max_y == 0).
+    //    (6c) Focusable button inside a 0x0 Scroll and inside an off-screen Scroll.
+    {
+        // (6a) Identically-centered Stack inside Scroll:
+        let mut ui = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+        let mut sc = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc.layout = Layout::Stack;
+        sc.width = SizeSpec::Fixed(200.0);
+        sc.height = SizeSpec::Fixed(64.0);
+        let sc_id = ui.add_node(None, sc).unwrap();
+        let mut b0 = UiNode::new(
+            NodeId(0),
+            Some(sc_id),
+            WidgetKind::Button {
+                label: "A".into(),
+                scale: 1,
+            },
+        );
+        b0.action = "a".into();
+        b0.width = SizeSpec::Fixed(100.0);
+        b0.height = SizeSpec::Fixed(32.0);
+        let _b0_id = ui.add_node(Some(sc_id), b0).unwrap();
+        let mut b1 = UiNode::new(
+            NodeId(0),
+            Some(sc_id),
+            WidgetKind::Button {
+                label: "B".into(),
+                scale: 1,
+            },
+        );
+        b1.action = "b".into();
+        b1.width = SizeSpec::Fixed(100.0);
+        b1.height = SizeSpec::Fixed(32.0);
+        let b1_id = ui.add_node(Some(sc_id), b1).unwrap();
+        ui.update().unwrap();
+        let qa = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(qa.unreachable_focus_count, 1);
+        assert!(
+            qa.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-FOCUS" && w.node == b1_id.0),
+            "{:?}",
+            qa.warnings
+        );
+
+        // (6b) Unscrollable Scroll (h=96, 3 rows of h=32 => max_y=0) overlaid by a Stack sibling
+        //      at the exact bottom row's center (y=64..96, cy=80): truly unreachable by D-pad!
+        let mut ui2 = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+        let mut stack = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        stack.layout = Layout::Stack;
+        stack.width = SizeSpec::Grow(1.0);
+        stack.height = SizeSpec::Grow(1.0);
+        let st_id = ui2.add_node(None, stack).unwrap();
+
+        let mut sc2 = UiNode::new(
+            NodeId(0),
+            Some(st_id),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc2.width = SizeSpec::Fixed(200.0);
+        sc2.height = SizeSpec::Fixed(96.0);
+        let sc2_id = ui2.add_node(Some(st_id), sc2).unwrap();
+        for i in 0..3 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(sc2_id),
+                WidgetKind::Button {
+                    label: format!("U{i}"),
+                    scale: 1,
+                },
+            );
+            b.action = format!("u.{i}");
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(32.0);
+            ui2.add_node(Some(sc2_id), b).unwrap();
+        }
+        // Overlay column putting `ghost` at exact y=64..96 (cy=80 == U2's immutable cy=80).
+        let mut overlay = UiNode::new(NodeId(0), Some(st_id), WidgetKind::Box);
+        overlay.width = SizeSpec::Fixed(200.0);
+        overlay.height = SizeSpec::Fixed(96.0);
+        let ov_id = ui2.add_node(Some(st_id), overlay).unwrap();
+        let mut sp = UiNode::new(NodeId(0), Some(ov_id), WidgetKind::Box);
+        sp.width = SizeSpec::Fixed(200.0);
+        sp.height = SizeSpec::Fixed(64.0);
+        ui2.add_node(Some(ov_id), sp).unwrap();
+        let mut ghost = UiNode::new(
+            NodeId(0),
+            Some(ov_id),
+            WidgetKind::Button {
+                label: "Ghost".into(),
+                scale: 1,
+            },
+        );
+        ghost.action = "ghost".into();
+        ghost.width = SizeSpec::Grow(1.0);
+        ghost.height = SizeSpec::Fixed(32.0);
+        let ghost_id = ui2.add_node(Some(ov_id), ghost).unwrap();
+        ui2.update().unwrap();
+        let qa2 = evaluate_qa(&ui2, UiQaBudgets::default());
+        assert!(
+            qa2.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-FOCUS" && w.node == ghost_id.0),
+            "unscrollable bottom-row overlap must keep W-UI-FOCUS on ghost_id: {:?}",
+            qa2.warnings
+        );
+
+        // (6c) Button inside 0x0 Scroll MUST keep W-UI-FOCUS:
+        let mut ui3 = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+        let mut zero_sc = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        zero_sc.width = SizeSpec::Fixed(0.0);
+        zero_sc.height = SizeSpec::Fixed(0.0);
+        let zsc_id = ui3.add_node(None, zero_sc).unwrap();
+        let mut trapped = UiNode::new(
+            NodeId(0),
+            Some(zsc_id),
+            WidgetKind::Button {
+                label: "Trapped".into(),
+                scale: 1,
+            },
+        );
+        trapped.action = "trap".into();
+        trapped.width = SizeSpec::Fixed(80.0);
+        trapped.height = SizeSpec::Fixed(32.0);
+        let trapped_id = ui3.add_node(Some(zsc_id), trapped).unwrap();
+        ui3.update().unwrap();
+        let qa3 = evaluate_qa(&ui3, UiQaBudgets::default());
+        assert_eq!(qa3.unreachable_focus_count, 1);
+        assert!(
+            qa3.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-FOCUS" && w.node == trapped_id.0),
+            "{:?}",
+            qa3.warnings
+        );
+
+        // Button inside a non-zero Scroll pushed completely off-screen MUST also keep W-UI-FOCUS:
+        let mut ui4 = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+        let mut root4 = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        root4.width = SizeSpec::Grow(1.0);
+        root4.height = SizeSpec::Grow(1.0);
+        let r4_id = ui4.add_node(None, root4).unwrap();
+        let mut spacer = UiNode::new(NodeId(0), Some(r4_id), WidgetKind::Box);
+        spacer.width = SizeSpec::Grow(1.0);
+        spacer.height = SizeSpec::Fixed(140.0);
+        ui4.add_node(Some(r4_id), spacer).unwrap();
+        let mut off_sc = UiNode::new(
+            NodeId(0),
+            Some(r4_id),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        off_sc.width = SizeSpec::Grow(1.0);
+        off_sc.height = SizeSpec::Fixed(64.0);
+        let off_sc_id = ui4.add_node(Some(r4_id), off_sc).unwrap();
+        let mut off_btn = UiNode::new(
+            NodeId(0),
+            Some(off_sc_id),
+            WidgetKind::Button {
+                label: "Hidden".into(),
+                scale: 1,
+            },
+        );
+        off_btn.action = "hidden".into();
+        off_btn.width = SizeSpec::Fixed(80.0);
+        off_btn.height = SizeSpec::Fixed(32.0);
+        let off_btn_id = ui4.add_node(Some(off_sc_id), off_btn).unwrap();
+        ui4.update().unwrap();
+        let qa4 = evaluate_qa(&ui4, UiQaBudgets::default());
+        assert_eq!(qa4.unreachable_focus_count, 1);
+        assert!(
+            qa4.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-FOCUS" && w.node == off_btn_id.0),
+            "{:?}",
+            qa4.warnings
+        );
+
+        // (6d) Rigid non-Scroll `clip_children: true` containers clipping descendants to empty in
+        //      all three scroll frames (leaf-to-Scroll including padded inner height == 0, between
+        //      nested Scrolls, and above outer Scroll) MUST emit `W-UI-FOCUS`:
+        for mode in [
+            "zero_h",
+            "pushed",
+            "padded_zero",
+            "between_scrolls",
+            "above_scroll",
+        ] {
+            let mut ui5 = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+            let make_sc = |parent: Option<NodeId>| {
+                let mut s = UiNode::new(
+                    NodeId(0),
+                    parent,
+                    WidgetKind::Scroll {
+                        content_w: 0.0,
+                        content_h: 0.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        show_bar: false,
+                    },
+                );
+                s.width = SizeSpec::Fixed(200.0);
+                s.height = SizeSpec::Fixed(64.0);
+                s
+            };
+            let clipped_btn_id = match mode {
+                "zero_h" | "pushed" | "padded_zero" => {
+                    let sc5_id = ui5.add_node(None, make_sc(None)).unwrap();
+                    let mut clipper = UiNode::new(NodeId(0), Some(sc5_id), WidgetKind::Box);
+                    clipper.clip_children = true;
+                    clipper.width = SizeSpec::Fixed(200.0);
+                    clipper.height = SizeSpec::Fixed(if mode == "zero_h" { 0.0 } else { 32.0 });
+                    if mode == "padded_zero" {
+                        clipper.padding = [16.0, 0.0, 16.0, 0.0];
+                    }
+                    let clip_id = ui5.add_node(Some(sc5_id), clipper).unwrap();
+                    if mode == "pushed" {
+                        let mut sp = UiNode::new(NodeId(0), Some(clip_id), WidgetKind::Box);
+                        sp.width = SizeSpec::Fixed(200.0);
+                        sp.height = SizeSpec::Fixed(40.0);
+                        ui5.add_node(Some(clip_id), sp).unwrap();
+                    }
+                    let mut btn = UiNode::new(
+                        NodeId(0),
+                        Some(clip_id),
+                        WidgetKind::Button {
+                            label: "Clipped".into(),
+                            scale: 1,
+                        },
+                    );
+                    btn.action = "clipped".into();
+                    btn.width = SizeSpec::Fixed(80.0);
+                    btn.height = SizeSpec::Fixed(32.0);
+                    ui5.add_node(Some(clip_id), btn).unwrap()
+                }
+                "between_scrolls" => {
+                    let outer_id = ui5.add_node(None, make_sc(None)).unwrap();
+                    let mut clipper = UiNode::new(NodeId(0), Some(outer_id), WidgetKind::Box);
+                    clipper.clip_children = true;
+                    clipper.width = SizeSpec::Fixed(200.0);
+                    clipper.height = SizeSpec::Fixed(0.0);
+                    let clip_id = ui5.add_node(Some(outer_id), clipper).unwrap();
+                    let inner_id = ui5.add_node(Some(clip_id), make_sc(Some(clip_id))).unwrap();
+                    let mut btn = UiNode::new(
+                        NodeId(0),
+                        Some(inner_id),
+                        WidgetKind::Button {
+                            label: "Clipped".into(),
+                            scale: 1,
+                        },
+                    );
+                    btn.action = "clipped".into();
+                    btn.width = SizeSpec::Fixed(80.0);
+                    btn.height = SizeSpec::Fixed(32.0);
+                    ui5.add_node(Some(inner_id), btn).unwrap()
+                }
+                "above_scroll" => {
+                    let mut clipper = UiNode::new(NodeId(0), None, WidgetKind::Box);
+                    clipper.clip_children = true;
+                    clipper.width = SizeSpec::Fixed(200.0);
+                    clipper.height = SizeSpec::Fixed(10.0);
+                    let clip_id = ui5.add_node(None, clipper).unwrap();
+                    let mut sp = UiNode::new(NodeId(0), Some(clip_id), WidgetKind::Box);
+                    sp.width = SizeSpec::Fixed(200.0);
+                    sp.height = SizeSpec::Fixed(20.0);
+                    ui5.add_node(Some(clip_id), sp).unwrap();
+                    let sc_id = ui5.add_node(Some(clip_id), make_sc(Some(clip_id))).unwrap();
+                    let mut btn = UiNode::new(
+                        NodeId(0),
+                        Some(sc_id),
+                        WidgetKind::Button {
+                            label: "Clipped".into(),
+                            scale: 1,
+                        },
+                    );
+                    btn.action = "clipped".into();
+                    btn.width = SizeSpec::Fixed(80.0);
+                    btn.height = SizeSpec::Fixed(32.0);
+                    ui5.add_node(Some(sc_id), btn).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            ui5.update().unwrap();
+            let qa5 = evaluate_qa(&ui5, UiQaBudgets::default());
+            assert_eq!(qa5.unreachable_focus_count, 1, "mode={mode}");
+            assert!(
+                qa5.warnings
+                    .iter()
+                    .any(|w| w.code == "W-UI-FOCUS" && w.node == clipped_btn_id.0),
+                "mode={mode}: {:?}",
+                qa5.warnings
+            );
+        }
+    }
+
+    // 7. Fractional padding + fractional row height scroll-clamp parity with real `move_focus`:
+    //    scroll has asymmetric non-dyadic padding [1.3, 1.7, 2.1, 0.9] and 3 rows of h=24.3
+    //    inside a 52.0px Scroll followed by a footer colliding with row 2's initial center.
+    {
+        let mut ui = UiEngine::new(200.0, 160.0, UiTheme::default()).unwrap();
+        let mut root_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        root_box.width = SizeSpec::Grow(1.0);
+        root_box.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, root_box).unwrap();
+        let mut sc = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc.width = SizeSpec::Grow(1.0);
+        sc.height = SizeSpec::Fixed(52.0);
+        sc.padding = [1.3, 1.7, 2.1, 0.9];
+        let sc_id = ui.add_node(Some(root), sc).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(sc_id),
+                WidgetKind::Button {
+                    label: format!("F{i}"),
+                    scale: 1,
+                },
+            );
+            b.action = format!("f.{i}");
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(24.3);
+            ids.push(ui.add_node(Some(sc_id), b).unwrap());
+        }
+        // Row 2 starts at y = 1.3 + 48.6 = 49.9, cy = 62.05.
+        // Footer starts at y = 52.0 with h = 20.1 => cy = 62.05 (exact fractional tie!).
+        let mut foot = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "End".into(),
+                scale: 1,
+            },
+        );
+        foot.action = "end".into();
+        foot.width = SizeSpec::Grow(1.0);
+        foot.height = SizeSpec::Fixed(20.1);
+        ids.push(ui.add_node(Some(root), foot).unwrap());
+        ui.update().unwrap();
+        assert!(
+            (ui.rect_of(ids[2]).unwrap().center_y() - ui.rect_of(ids[3]).unwrap().center_y()).abs()
+                < 0.1
+        );
+
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(report.unreachable_focus_count, 0, "{:?}", report.warnings);
+        for &id in &ids {
+            assert_eq!(move_focus(&mut ui, FocusDir::Down).unwrap(), Some(id));
+        }
+    }
+
+    // 8. Full ECS `scrim_ui::PLUGIN` end-to-end check: `ui::no_unreachable_focus` and
+    //    `ui::readable` pass cleanly on the #377 layout without perturbing `Sim::hash()`.
+    {
+        let mut app = App::new();
+        app.plugin(&scrim_ui::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        {
+            let mut cfg = sim.world.try_resource_mut::<UiConfig>().unwrap();
+            cfg.viewport_w = 200.0;
+            cfg.viewport_h = 160.0;
+        }
+        {
+            let mut store = sim.world.try_opaque_mut::<UiStore>().unwrap();
+            let eng = store.engine_mut();
+            let mut column = UiNode::new(NodeId(0), None, WidgetKind::Box);
+            column.width = SizeSpec::Grow(1.0);
+            column.height = SizeSpec::Grow(1.0);
+            let root = eng.add_node(None, column).unwrap();
+            let mut scroll = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: false,
+                },
+            );
+            scroll.width = SizeSpec::Grow(1.0);
+            scroll.height = SizeSpec::Fixed(64.0);
+            let list = eng.add_node(Some(root), scroll).unwrap();
+            for parent in [list, list, list, root] {
+                let mut b = UiNode::new(
+                    NodeId(0),
+                    Some(parent),
+                    WidgetKind::Button {
+                        label: "Select".into(),
+                        scale: 1,
+                    },
+                );
+                b.action = "select".into();
+                b.width = SizeSpec::Grow(1.0);
+                b.height = SizeSpec::Fixed(32.0);
+                eng.add_node(Some(parent), b).unwrap();
+            }
+        }
+        sim.step().unwrap();
+        let hash_before = sim.hash().unwrap();
+        let no_unreachable = scrim_ui::ASSERTIONS
+            .iter()
+            .find(|a| a.name == "no_unreachable_focus")
+            .unwrap();
+        let readable = scrim_ui::ASSERTIONS
+            .iter()
+            .find(|a| a.name == "readable")
+            .unwrap();
+        assert_eq!((no_unreachable.f)(&sim, &json!({})).unwrap()["ok"], true);
+        assert_eq!((readable.f)(&sim, &json!({})).unwrap()["ok"], true);
+        assert_eq!(sim.hash().unwrap(), hash_before);
+    }
+
+    // 9. Single-scroll >16 revisit completeness: 18 rows `A_0..A_17` inside a single 1-row Scroll
+    //    (h=32, y=100..132), stacked target `T` (with `T.0 < A_17.0` and `A_0..A_16 < T.0`), and
+    //    right sibling `B`. Reaching `T` requires revisiting `B` at `offset_y = 17 * 32 = 544`
+    //    (the 18th scroll offset!) so `B -> Left` breaks the `(50, 116)` tie in favor of `T`.
+    {
+        let mut ui = UiEngine::new(200.0, 160.0, UiTheme::default()).unwrap();
+        let mut stack = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        stack.layout = Layout::Stack;
+        stack.width = SizeSpec::Grow(1.0);
+        stack.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, stack).unwrap();
+
+        // Layer 1: spacer (h=100) + 1-row Scroll (100x32 at y=100..132).
+        let mut col_l = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        col_l.width = SizeSpec::Fixed(100.0);
+        col_l.height = SizeSpec::Grow(1.0);
+        let col_l_id = ui.add_node(Some(root), col_l).unwrap();
+        let mut sp_l = UiNode::new(NodeId(0), Some(col_l_id), WidgetKind::Box);
+        sp_l.width = SizeSpec::Fixed(100.0);
+        sp_l.height = SizeSpec::Fixed(100.0);
+        ui.add_node(Some(col_l_id), sp_l).unwrap();
+        let mut sc = UiNode::new(
+            NodeId(0),
+            Some(col_l_id),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc.width = SizeSpec::Fixed(100.0);
+        sc.height = SizeSpec::Fixed(32.0);
+        let list = ui.add_node(Some(col_l_id), sc).unwrap();
+
+        let make_a = |i: usize| {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(list),
+                WidgetKind::Button {
+                    label: format!("A{i}"),
+                    scale: 1,
+                },
+            );
+            b.action = format!("a.{i}");
+            b.width = SizeSpec::Fixed(100.0);
+            b.height = SizeSpec::Fixed(32.0);
+            b
+        };
+        for i in 0..17 {
+            ui.add_node(Some(list), make_a(i)).unwrap();
+        }
+
+        // Layer 2: stacked `T` at exact (0..100, 100..132), allocated BEFORE `A_17` so `T < A_17`.
+        let mut col_t = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        col_t.width = SizeSpec::Fixed(100.0);
+        col_t.height = SizeSpec::Grow(1.0);
+        let col_t_id = ui.add_node(Some(root), col_t).unwrap();
+        let mut sp_t = UiNode::new(NodeId(0), Some(col_t_id), WidgetKind::Box);
+        sp_t.width = SizeSpec::Fixed(100.0);
+        sp_t.height = SizeSpec::Fixed(100.0);
+        ui.add_node(Some(col_t_id), sp_t).unwrap();
+        let mut t_btn = UiNode::new(
+            NodeId(0),
+            Some(col_t_id),
+            WidgetKind::Button {
+                label: "T".into(),
+                scale: 1,
+            },
+        );
+        t_btn.action = "t".into();
+        t_btn.width = SizeSpec::Fixed(100.0);
+        t_btn.height = SizeSpec::Fixed(32.0);
+        let t_id = ui.add_node(Some(col_t_id), t_btn).unwrap();
+
+        // Add `A_17` AFTER `T` so `T.0 < A_17.0`.
+        let a17_id = ui.add_node(Some(list), make_a(17)).unwrap();
+        assert!(t_id < a17_id);
+
+        // Layer 3: right sibling `B` at (100..140, 100..132), center (120, 116).
+        let mut row_b = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        row_b.layout = Layout::Row;
+        row_b.width = SizeSpec::Fixed(140.0);
+        row_b.height = SizeSpec::Grow(1.0);
+        let row_b_id = ui.add_node(Some(root), row_b).unwrap();
+        let mut sp_bx = UiNode::new(NodeId(0), Some(row_b_id), WidgetKind::Box);
+        sp_bx.width = SizeSpec::Fixed(100.0);
+        sp_bx.height = SizeSpec::Grow(1.0);
+        ui.add_node(Some(row_b_id), sp_bx).unwrap();
+        let mut col_b = UiNode::new(NodeId(0), Some(row_b_id), WidgetKind::Box);
+        col_b.width = SizeSpec::Fixed(40.0);
+        col_b.height = SizeSpec::Grow(1.0);
+        let col_b_id = ui.add_node(Some(row_b_id), col_b).unwrap();
+        let mut sp_by = UiNode::new(NodeId(0), Some(col_b_id), WidgetKind::Box);
+        sp_by.width = SizeSpec::Fixed(40.0);
+        sp_by.height = SizeSpec::Fixed(100.0);
+        ui.add_node(Some(col_b_id), sp_by).unwrap();
+        let mut b_btn = UiNode::new(
+            NodeId(0),
+            Some(col_b_id),
+            WidgetKind::Button {
+                label: "B".into(),
+                scale: 1,
+            },
+        );
+        b_btn.action = "b".into();
+        b_btn.width = SizeSpec::Fixed(40.0);
+        b_btn.height = SizeSpec::Fixed(32.0);
+        let b_id = ui.add_node(Some(col_b_id), b_btn).unwrap();
+
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(t_id).unwrap().center_x(), 50.0);
+        assert_eq!(ui.rect_of(t_id).unwrap().center_y(), 116.0);
+        assert_eq!(ui.rect_of(b_id).unwrap().center_x(), 120.0);
+        assert_eq!(ui.rect_of(b_id).unwrap().center_y(), 116.0);
+
+        let report = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            report.unreachable_focus_count, 0,
+            "single-scroll UI must not throttle revisits on B and miss T: {:?}",
+            report.warnings
+        );
+
+        // Verify exact 20-press real `move_focus` sequence reaches `T`.
+        for _ in 0..18 {
+            move_focus(&mut ui, FocusDir::Down).unwrap();
+        }
+        assert_eq!(ui.focused, Some(a17_id));
+        assert_eq!(move_focus(&mut ui, FocusDir::Right).unwrap(), Some(b_id));
+        assert_eq!(move_focus(&mut ui, FocusDir::Left).unwrap(), Some(t_id));
+    }
+
+    // 10. Dirty-state snapshot consistency & invalid `pub ui.focused` parity:
+    //     Calling `set_scroll_offset` and `set_padding` WITHOUT `update()` must keep
+    //     `evaluate_qa` / `describe_ui_json` internally consistent with the last painted
+    //     snapshot (zero stale/live mixing), and invalid `ui.focused` with `dirty == 0`
+    //     must behave identically in `evaluate_qa` and `move_focus`.
+    {
+        let mut ui = UiEngine::new(200.0, 160.0, UiTheme::default()).unwrap();
+        let mut col = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        col.width = SizeSpec::Grow(1.0);
+        col.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, col).unwrap();
+        let mut sc = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc.width = SizeSpec::Grow(1.0);
+        sc.height = SizeSpec::Fixed(64.0);
+        let list = ui.add_node(Some(root), sc).unwrap();
+        let mut ids = Vec::new();
+        for parent in [list, list, list, root] {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(parent),
+                WidgetKind::Button {
+                    label: "Row".into(),
+                    scale: 1,
+                },
+            );
+            b.action = "row".into();
+            b.width = SizeSpec::Grow(1.0);
+            b.height = SizeSpec::Fixed(32.0);
+            ids.push(ui.add_node(Some(parent), b).unwrap());
+        }
+        ui.update().unwrap();
+        let qa_clean = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(qa_clean.unreachable_focus_count, 0);
+
+        // Mutate scroll offset and padding WITHOUT calling `update()`.
+        ui.set_scroll_offset(list, 0.0, 32.0).unwrap();
+        ui.set_padding(root, [20.0, 20.0, 20.0, 20.0]).unwrap();
+        ui.set_padding(list, [10.0, 10.0, 10.0, 10.0]).unwrap();
+        assert_ne!(ui.dirty_flags(), 0);
+        let qa_dirty = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(
+            qa_dirty, qa_clean,
+            "dirty evaluate_qa must stay consistent with the last laid-out/painted snapshot"
+        );
+        let desc = scrim_ui::describe_ui_json(&ui, UiQaBudgets::default());
+        assert_eq!(desc["dirty"], true);
+        assert_eq!(desc["qa"]["unreachable_focus_count"], 0);
+
+        // Clean up and verify poked invalid `ui.focused` with `dirty == 0` agrees between QA & move_focus.
+        ui.set_padding(root, [0.0; 4]).unwrap();
+        ui.set_padding(list, [0.0; 4]).unwrap();
+        ui.set_scroll_offset(list, 0.0, 0.0).unwrap();
+        ui.update().unwrap();
+        ui.focused = Some(NodeId(9999));
+        assert_eq!(ui.dirty_flags(), 0);
+        let qa_invalid_focus = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(qa_invalid_focus.unreachable_focus_count, 0);
+        assert_eq!(move_focus(&mut ui, FocusDir::Down).unwrap(), Some(ids[0]));
+
+        // `clear_tree()` without `update()` must clear per-node scratch cleanly so `evaluate_qa`
+        // and `describe_ui_json` never OOB-panic or inherit stale `focus_order`/scroll offsets,
+        // even when an unreachable focusable button existed before clearing.
+        let mut ui_clr = UiEngine::new(200.0, 120.0, UiTheme::default()).unwrap();
+        let mut sc_clr = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        sc_clr.layout = Layout::Stack;
+        sc_clr.width = SizeSpec::Fixed(200.0);
+        sc_clr.height = SizeSpec::Fixed(64.0);
+        let sc_clr_id = ui_clr.add_node(None, sc_clr).unwrap();
+        for lbl in ["A", "B"] {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(sc_clr_id),
+                WidgetKind::Button {
+                    label: lbl.into(),
+                    scale: 1,
+                },
+            );
+            b.action = "act".into();
+            b.width = SizeSpec::Fixed(100.0);
+            b.height = SizeSpec::Fixed(32.0);
+            ui_clr.add_node(Some(sc_clr_id), b).unwrap();
+        }
+        ui_clr.update().unwrap();
+        assert_eq!(
+            evaluate_qa(&ui_clr, UiQaBudgets::default()).unreachable_focus_count,
+            1
+        );
+
+        ui_clr.clear_tree();
+        assert_ne!(ui_clr.dirty_flags(), 0);
+        let qa_cleared = evaluate_qa(&ui_clr, UiQaBudgets::default());
+        assert_eq!(qa_cleared.node_count, 0);
+        assert_eq!(qa_cleared.focusable_count, 0);
+        assert_eq!(qa_cleared.unreachable_focus_count, 0);
+        let desc_cleared = scrim_ui::describe_ui_json(&ui_clr, UiQaBudgets::default());
+        assert_eq!(desc_cleared["dirty"], true);
+        assert_eq!(desc_cleared["qa"]["unreachable_focus_count"], 0);
+
+        // Adding a smaller tree after `clear_tree()` without `update()` must not panic or inherit
+        // stale `focus_order` entries from the cleared tree.
+        let mut solo = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Button {
+                label: "Solo".into(),
+                scale: 1,
+            },
+        );
+        solo.action = "solo".into();
+        solo.width = SizeSpec::Fixed(80.0);
+        solo.height = SizeSpec::Fixed(32.0);
+        ui_clr.add_node(None, solo).unwrap();
+        let qa_after_readd = evaluate_qa(&ui_clr, UiQaBudgets::default());
+        assert_eq!(qa_after_readd.node_count, 1);
+        assert_eq!(qa_after_readd.unreachable_focus_count, 0);
+        assert!(ui_clr.focus_order().is_empty());
+    }
+
+    // 11. Valid 4,002-focus-node (4,052 total nodes) 40-deep nested scrolled stress tree:
+    //     verifies deterministic bounded conservative termination under `MAX_FOCUS_QA_WORK`.
+    {
+        let mut ui = UiEngine::new(400.0, 400.0, UiTheme::default()).unwrap();
+        let mut parent: Option<NodeId> = None;
+        // 40 nested Scroll containers (within MAX_UI_DEPTH = 64).
+        for _ in 0..40 {
+            let mut s = UiNode::new(
+                NodeId(0),
+                parent,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar: false,
+                },
+            );
+            s.width = SizeSpec::Fixed(320.0);
+            s.height = SizeSpec::Fixed(160.0);
+            let sid = ui.add_node(parent, s).unwrap();
+            parent = Some(sid);
+        }
+        let inner_scroll = parent.unwrap();
+        let mut container = UiNode::new(NodeId(0), Some(inner_scroll), WidgetKind::Box);
+        container.width = SizeSpec::Fixed(320.0);
+        container.height = SizeSpec::Auto;
+        let cont_id = ui.add_node(Some(inner_scroll), container).unwrap();
+
+        // 8 groups x 500 buttons = 4,000 buttons (within MAX_CHILDREN_PER_NODE = 512, MAX_UI_NODES = 4096).
+        for g in 0..8 {
+            let mut grp = UiNode::new(NodeId(0), Some(cont_id), WidgetKind::Box);
+            grp.width = SizeSpec::Fixed(320.0);
+            grp.height = SizeSpec::Auto;
+            let gid = ui.add_node(Some(cont_id), grp).unwrap();
+            for i in 0..500 {
+                let mut b = UiNode::new(
+                    NodeId(0),
+                    Some(gid),
+                    WidgetKind::Button {
+                        label: format!("{g}:{i}"),
+                        scale: 1,
+                    },
+                );
+                b.action = "go".into();
+                b.width = SizeSpec::Fixed(80.0);
+                b.height = SizeSpec::Fixed(24.0);
+                ui.add_node(Some(gid), b).unwrap();
+            }
+        }
+        // Add a 2-button identically centered Stack so `reached_count < focus_nodes.len()` never
+        // exits early and the work/state cap is genuinely exercised.
+        let mut unreach_stack = UiNode::new(NodeId(0), Some(cont_id), WidgetKind::Box);
+        unreach_stack.layout = Layout::Stack;
+        unreach_stack.width = SizeSpec::Fixed(80.0);
+        unreach_stack.height = SizeSpec::Fixed(24.0);
+        let us_id = ui.add_node(Some(cont_id), unreach_stack).unwrap();
+        for tag in ["S0", "S1"] {
+            let mut b = UiNode::new(
+                NodeId(0),
+                Some(us_id),
+                WidgetKind::Button {
+                    label: tag.into(),
+                    scale: 1,
+                },
+            );
+            b.action = "s".into();
+            b.width = SizeSpec::Fixed(80.0);
+            b.height = SizeSpec::Fixed(24.0);
+            ui.add_node(Some(us_id), b).unwrap();
+        }
+        ui.update().unwrap();
+        assert_eq!(ui.focus_order().len(), 4_002);
+        let rep_a = evaluate_qa(&ui, UiQaBudgets::default());
+        let rep_b = evaluate_qa(&ui, UiQaBudgets::default());
+        assert_eq!(rep_a, rep_b, "bounded stress QA must be 100% deterministic");
+        assert!(
+            rep_a.unreachable_focus_count >= 1 && rep_a.warnings_truncated,
+            "work-capped 4,002-focus-node stress tree must terminate conservatively and deterministically"
+        );
+    }
+}

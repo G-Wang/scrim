@@ -6,6 +6,7 @@ use scrim_math::{colour, dmath};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use crate::canon_f32;
 use crate::font5x7::GLYPH_H;
@@ -220,7 +221,13 @@ fn rects_overlap_strict(a: UiRect, b: UiRect) -> bool {
     ox > GEOM_EPS_PX && oy > GEOM_EPS_PX
 }
 
-/// Evaluates all 7 deterministic UI QA checks against `engine` (call after `engine.update()`).
+/// Evaluates all 7 deterministic UI QA checks against `engine` without mutating it.
+///
+/// Call [`UiEngine::update`] after structural or viewport changes (`add_node`, `set_viewport`);
+/// if called after pending `set_padding` or `set_scroll_offset` edits while
+/// `engine.dirty_flags() != 0`, geometry and scroll-reachability checks consistently audit the
+/// last laid-out/painted snapshot rather than mixing those live fields with stale scratch rects
+/// (and [`UiEngine::clear_tree`] resets per-node scratch cleanly).
 pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
     let mut report = UiQaReport {
         node_count: engine.tree.len() as u32,
@@ -308,7 +315,7 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
             let pnode = &engine.tree.nodes[pid.index()];
             if !matches!(pnode.kind, WidgetKind::Scroll { .. }) {
                 let prect = engine.rect_of(pid).unwrap_or_default();
-                let pad = pnode.padding;
+                let pad = engine.layout_padding_of(pid).unwrap_or(pnode.padding);
                 let inner_l = prect.x + pad[3];
                 let inner_t = prect.y + pad[0];
                 let inner_r = prect.right() - pad[1];
@@ -520,7 +527,7 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
                     let pnode = &engine.tree.nodes[pid.index()];
                     if !matches!(pnode.kind, WidgetKind::Scroll { .. }) {
                         let prect = engine.rect_of(pid).unwrap_or_default();
-                        let pad = pnode.padding;
+                        let pad = engine.layout_padding_of(pid).unwrap_or(pnode.padding);
                         let inner_l = prect.x + pad[3];
                         let inner_t = prect.y + pad[0];
                         let inner_r = prect.right() - pad[1];
@@ -593,18 +600,95 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
         }
     }
 
-    // 4-way directional focus reachability check using the exact move_focus selector.
+    // 4-way directional focus reachability check using the exact move_focus selector and
+    // non-mutating auto_scroll_into_view simulation over Scroll ancestors.
     let focus_nodes = engine.focus_order();
     if !focus_nodes.is_empty() {
-        let start = engine
-            .focused
-            .filter(|f| focus_nodes.contains(f))
-            .unwrap_or(focus_nodes[0]);
+        let visited = collect_reachable_focus_nodes(engine, focus_nodes);
+
+        // Flag focusable nodes that are unreachable via 4-way nav OR have empty visible geometry
+        // (including children inside a zero-sized or completely clipped Scroll container).
+        for &fid in focus_nodes {
+            let Some(fnode) = engine.tree.get(fid) else {
+                continue;
+            };
+            let r = engine.rect_of(fid).unwrap_or_default();
+            let c = engine.clip_rect_of(fid).unwrap_or(viewport);
+            let clipped_empty = match enclosing_scroll_dimensions(engine, fid, viewport) {
+                Some((sv_w, sv_h)) => sv_w <= 0.0 || sv_h <= 0.0,
+                None => r.intersect(c).is_empty(),
+            };
+            if !visited.contains(&fid) || r.is_empty() || clipped_empty {
+                report.unreachable_focus_count = report.unreachable_focus_count.saturating_add(1);
+                report.push_warning(
+                    "W-UI-FOCUS",
+                    fid,
+                    None,
+                    format!(
+                        "focusable node {:?} (`{}`) is unreachable or has empty visible rect",
+                        fid, fnode.key
+                    ),
+                );
+            }
+        }
+    }
+
+    if !checked_any_contrast {
+        report.min_contrast_observed = 0.0;
+    }
+    report
+}
+
+/// Deterministic upper bounds on the scroll-aware focus-reachability search in [`evaluate_qa`].
+///
+/// Single-scroll UIs (`scroll_count == 1`) do not apply per-node revisit throttling so any
+/// reachable control within the state/work budget is discovered; multi-scroll UIs
+/// (`scroll_count > 1`) additionally apply [`MAX_VISITS_PER_FOCUS_NODE`] to avoid cross-product
+/// blowup. All caps are sound under-approximations: the search never marks an unreachable
+/// control as reachable, and if a pathological scrolled graph exceeds the budget it may
+/// conservatively report `W-UI-FOCUS`.
+const MAX_FOCUS_QA_STATES: usize = 8_192;
+const MAX_VISITS_PER_FOCUS_NODE: u16 = 16;
+const MAX_FOCUS_QA_DELTA_ENTRIES: usize = 131_072;
+const MAX_FOCUS_QA_WORK: usize = 8_000_000;
+
+type ScrollOffsetDelta = Rc<[(u32, u32, u32)]>;
+
+/// Computes the set of focusable nodes reachable from the initial focus state via exact 4-way
+/// `move_focus` + `auto_scroll_into_view` transitions without mutating `engine`.
+fn collect_reachable_focus_nodes(engine: &UiEngine, focus_nodes: &[NodeId]) -> BTreeSet<NodeId> {
+    let has_valid_focus = engine.focused.filter(|f| focus_nodes.contains(f));
+    let start = has_valid_focus.unwrap_or(focus_nodes[0]);
+    let node_count = engine.tree.nodes.len();
+
+    // Collect every Scroll container that is a strict ancestor of at least one focusable node.
+    // Any Scroll ancestor of a relevant Scroll is also an ancestor of that focusable node.
+    let mut scroll_set = BTreeSet::new();
+    for &fid in focus_nodes {
+        let mut cur = engine.tree.get(fid).and_then(|n| n.parent);
+        let mut steps = 0usize;
+        while let Some(pid) = cur {
+            steps += 1;
+            if steps > crate::tree::MAX_UI_NODES {
+                break;
+            }
+            let Some(n) = engine.tree.get(pid) else {
+                break;
+            };
+            if matches!(n.kind, WidgetKind::Scroll { .. }) {
+                scroll_set.insert(pid);
+            }
+            cur = n.parent;
+        }
+    }
+
+    // Fast path: when no focusable node sits inside a Scroll container, rects are invariant
+    // under focus movement and pure node-only BFS is exact.
+    if scroll_set.is_empty() {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         visited.insert(start);
         queue.push_back(start);
-
         while let Some(cur) = queue.pop_front() {
             for dir in [
                 FocusDir::Up,
@@ -620,54 +704,406 @@ pub fn evaluate_qa(engine: &UiEngine, budgets: UiQaBudgets) -> UiQaReport {
                 }
             }
         }
+        return visited;
+    }
 
-        // Flag focusable nodes that are unreachable via 4-way nav OR have empty visible geometry
-        // (including children inside a zero-sized or completely clipped Scroll container).
-        for &fid in focus_nodes {
-            let r = engine.rect_of(fid).unwrap_or_default();
-            let c = engine.clip_rect_of(fid).unwrap_or(viewport);
-            let clipped_empty = match enclosing_scroll_dimensions(engine, fid, viewport) {
-                Some((sv_w, sv_h)) => sv_w <= 0.0 || sv_h <= 0.0,
-                None => r.intersect(c).is_empty(),
+    let relevant_scrolls: Vec<NodeId> = scroll_set.into_iter().collect();
+    let scroll_count = relevant_scrolls.len();
+    let Ok(scroll_count_u32) = u32::try_from(scroll_count) else {
+        return BTreeSet::new();
+    };
+    if scroll_count_u32 == u32::MAX {
+        return BTreeSet::new();
+    }
+
+    let mut node_to_scroll = vec![u32::MAX; node_count];
+    for (si, &sid) in relevant_scrolls.iter().enumerate() {
+        if sid.index() < node_count {
+            node_to_scroll[sid.index()] = si as u32;
+        }
+    }
+
+    let mut node_to_focus = vec![usize::MAX; node_count];
+    for (fi, &fid) in focus_nodes.iter().enumerate() {
+        if fid.index() < node_count {
+            node_to_focus[fid.index()] = fi;
+        }
+    }
+
+    let start_fi = node_to_focus
+        .get(start.index())
+        .copied()
+        .unwrap_or(usize::MAX);
+    if start_fi == usize::MAX {
+        return BTreeSet::new();
+    }
+
+    // Precompute immediate enclosing Scroll parent + topological outer->inner order so scroll
+    // accumulation runs in O(scroll_count) per distinct scroll state while matching `paint_node`'s
+    // top-down floating-point subtraction order bit-for-bit.
+    let mut scroll_parent_scroll = vec![u32::MAX; scroll_count];
+    let mut scroll_depth = vec![0u32; scroll_count];
+    for (si, &sid) in relevant_scrolls.iter().enumerate() {
+        let mut cur = engine.tree.get(sid).and_then(|n| n.parent);
+        let mut steps = 0usize;
+        let mut depth = 0u32;
+        while let Some(pid) = cur {
+            steps += 1;
+            if steps > crate::tree::MAX_UI_NODES {
+                break;
+            }
+            if pid.index() < node_count {
+                let anc_si = node_to_scroll[pid.index()];
+                if anc_si != u32::MAX {
+                    if scroll_parent_scroll[si] == u32::MAX {
+                        scroll_parent_scroll[si] = anc_si;
+                    }
+                    depth = depth.saturating_add(1);
+                }
+            }
+            cur = engine.tree.get(pid).and_then(|n| n.parent);
+        }
+        scroll_depth[si] = depth;
+    }
+    let mut scroll_topo_order: Vec<u32> = (0..scroll_count_u32).collect();
+    scroll_topo_order.sort_by_key(|&si| (scroll_depth[si as usize], si));
+
+    let mut focus_inner_scroll = vec![u32::MAX; focus_nodes.len()];
+    for (fi, &fid) in focus_nodes.iter().enumerate() {
+        let mut cur = engine.tree.get(fid).and_then(|n| n.parent);
+        let mut steps = 0usize;
+        while let Some(pid) = cur {
+            steps += 1;
+            if steps > crate::tree::MAX_UI_NODES {
+                break;
+            }
+            if pid.index() < node_count {
+                let anc_si = node_to_scroll[pid.index()];
+                if anc_si != u32::MAX {
+                    focus_inner_scroll[fi] = anc_si;
+                    break;
+                }
+            }
+            cur = engine.tree.get(pid).and_then(|n| n.parent);
+        }
+    }
+
+    // Read geometry, padding, extents, and applied scroll offsets consistently from the last
+    // laid-out/painted `LayoutScratch` snapshot so `evaluate_qa` agrees with `rect_of`/`clip_rect_of`
+    // even if called while `engine.dirty_flags() != 0`.
+    let scroll_base_rects: Vec<UiRect> = relevant_scrolls
+        .iter()
+        .map(|&sid| engine.base_rect_of(sid).unwrap_or_default())
+        .collect();
+    let scroll_pads: Vec<[f32; 4]> = relevant_scrolls
+        .iter()
+        .map(|&sid| {
+            engine
+                .layout_padding_of(sid)
+                .unwrap_or(engine.tree.nodes[sid.index()].padding)
+        })
+        .collect();
+    let scroll_extents: Vec<(f32, f32)> = relevant_scrolls
+        .iter()
+        .map(|&sid| {
+            engine
+                .scratch
+                .computed_scroll_extents
+                .get(sid.index())
+                .copied()
+                .unwrap_or_else(|| engine.effective_scroll_content(sid.index()))
+        })
+        .collect();
+    let focus_base_rects: Vec<UiRect> = focus_nodes
+        .iter()
+        .map(|&fid| engine.base_rect_of(fid).unwrap_or_default())
+        .collect();
+
+    let initial_offsets: Vec<(f32, f32)> = relevant_scrolls
+        .iter()
+        .map(|&sid| engine.painted_scroll_offset_of(sid).unwrap_or((0.0, 0.0)))
+        .collect();
+    let initial_bits: Vec<(u32, u32)> = initial_offsets
+        .iter()
+        .map(|&(ox, oy)| (ox.to_bits(), oy.to_bits()))
+        .collect();
+
+    let rebuild_geometry = |deltas: &[(u32, u32, u32)],
+                            cur_offsets: &mut [(f32, f32)],
+                            cur_scroll_accum: &mut [(f32, f32)],
+                            focus_rects: &mut [UiRect]| {
+        cur_offsets.copy_from_slice(&initial_offsets);
+        for &(si, ox_bits, oy_bits) in deltas {
+            if (si as usize) < scroll_count {
+                cur_offsets[si as usize] = (f32::from_bits(ox_bits), f32::from_bits(oy_bits));
+            }
+        }
+        for &si_u32 in &scroll_topo_order {
+            let si = si_u32 as usize;
+            let parent_si = scroll_parent_scroll[si];
+            let (pdx, pdy) = if parent_si == u32::MAX {
+                (0.0_f32, 0.0_f32)
+            } else {
+                cur_scroll_accum[parent_si as usize]
             };
-            if !visited.contains(&fid) || r.is_empty() || clipped_empty {
-                report.unreachable_focus_count = report.unreachable_focus_count.saturating_add(1);
-                report.push_warning(
-                    "W-UI-FOCUS",
-                    fid,
-                    None,
-                    format!(
-                        "focusable node {:?} (`{}`) is unreachable or has empty visible rect",
-                        fid,
-                        engine.tree.nodes[fid.index()].key
-                    ),
-                );
+            let (ox, oy) = cur_offsets[si];
+            cur_scroll_accum[si] = (pdx - ox, pdy - oy);
+        }
+        for fi in 0..focus_nodes.len() {
+            let base = focus_base_rects[fi];
+            let inner_si = focus_inner_scroll[fi];
+            focus_rects[fi] = if inner_si == u32::MAX {
+                base
+            } else {
+                let (dx, dy) = cur_scroll_accum[inner_si as usize];
+                UiRect::new(base.x + dx, base.y + dy, base.w, base.h)
+            };
+        }
+    };
+
+    let simulate_auto_scroll = |target_fi: usize,
+                                base_offsets: &[(f32, f32)],
+                                base_scroll_accum: &[(f32, f32)],
+                                base_target_rect: UiRect,
+                                out_offsets: &mut [(f32, f32)]| {
+        out_offsets.copy_from_slice(base_offsets);
+        let mut si = focus_inner_scroll[target_fi];
+        if si == u32::MAX || base_target_rect.is_empty() {
+            return;
+        }
+        let mut target_rect = base_target_rect;
+        let mut steps = 0usize;
+        // Walk innermost -> outermost, matching `input::auto_scroll_into_view` exactly
+        // (each Scroll `prect` is read from the pre-update `base_scroll_accum`).
+        while si != u32::MAX {
+            steps += 1;
+            if steps > scroll_count {
+                break;
+            }
+            let idx = si as usize;
+            let (ox, oy) = out_offsets[idx];
+            let parent_si = scroll_parent_scroll[idx];
+            let (pdx, pdy) = if parent_si == u32::MAX {
+                (0.0_f32, 0.0_f32)
+            } else {
+                base_scroll_accum[parent_si as usize]
+            };
+            let sbase = scroll_base_rects[idx];
+            let prect = UiRect::new(sbase.x + pdx, sbase.y + pdy, sbase.w, sbase.h);
+            let pad = scroll_pads[idx];
+            let (eff_cw, eff_ch) = scroll_extents[idx];
+            let (new_ox, new_oy) =
+                crate::input::auto_scroll_step_offsets(ox, oy, prect, pad, target_rect);
+            let (cx, cy) = crate::layout::clamp_scroll_offsets(
+                new_ox, new_oy, eff_cw, eff_ch, prect.w, prect.h, pad,
+            );
+            if cx.to_bits() != ox.to_bits() || cy.to_bits() != oy.to_bits() {
+                out_offsets[idx] = (cx, cy);
+                target_rect.x -= cx - ox;
+                target_rect.y -= cy - oy;
+            }
+            si = parent_si;
+        }
+    };
+
+    let empty_delta: ScrollOffsetDelta = Rc::from([]);
+    let mut cur_offsets = initial_offsets.clone();
+    let mut next_offsets = initial_offsets.clone();
+    let mut cur_scroll_accum = vec![(0.0_f32, 0.0_f32); scroll_count];
+    let mut focus_rects = vec![UiRect::default(); focus_nodes.len()];
+    let mut tmp_deltas: Vec<(u32, u32, u32)> = Vec::new();
+
+    rebuild_geometry(
+        &[],
+        &mut cur_offsets,
+        &mut cur_scroll_accum,
+        &mut focus_rects,
+    );
+    let mut last_applied_deltas: Option<ScrollOffsetDelta> = Some(Rc::clone(&empty_delta));
+
+    // When `engine.focused` is `None` or not in `focus_nodes`, the first directional
+    // `move_focus` focuses `focus_nodes[0]` and immediately calls `auto_scroll_into_view`.
+    let start_deltas = if has_valid_focus.is_none() {
+        simulate_auto_scroll(
+            start_fi,
+            &cur_offsets,
+            &cur_scroll_accum,
+            focus_rects[start_fi],
+            &mut next_offsets,
+        );
+        tmp_deltas.clear();
+        for (si, &(ox, oy)) in next_offsets.iter().enumerate() {
+            let bits = (ox.to_bits(), oy.to_bits());
+            if bits != initial_bits[si] {
+                tmp_deltas.push((si as u32, bits.0, bits.1));
+            }
+        }
+        if tmp_deltas.is_empty() {
+            Rc::clone(&empty_delta)
+        } else {
+            Rc::from(tmp_deltas.as_slice())
+        }
+    } else {
+        Rc::clone(&empty_delta)
+    };
+
+    let mut reached = vec![false; focus_nodes.len()];
+    let mut reached_count = 1usize;
+    reached[start_fi] = true;
+
+    let mut node_visits = vec![0u16; focus_nodes.len()];
+    node_visits[start_fi] = 1;
+
+    let mut visited_by_node: Vec<BTreeSet<ScrollOffsetDelta>> =
+        vec![BTreeSet::new(); focus_nodes.len()];
+    let mut visited_state_count = 1usize;
+    let mut total_delta_entries = start_deltas.len();
+    visited_by_node[start_fi].insert(Rc::clone(&start_deltas));
+
+    // Prioritize newly discovered focus nodes ahead of scroll-offset revisits so wide
+    // multi-list UIs traverse every list without wasting budget on cross-product states.
+    let mut fresh_queue: VecDeque<(usize, ScrollOffsetDelta)> = VecDeque::new();
+    let mut revisit_queue: VecDeque<(usize, ScrollOffsetDelta)> = VecDeque::new();
+    fresh_queue.push_back((start_fi, start_deltas));
+
+    let throttle_revisits = scroll_count > 1;
+    let mut work_ops = 0usize;
+
+    while reached_count < focus_nodes.len() && work_ops < MAX_FOCUS_QA_WORK {
+        let Some((cur_fi, cur_deltas)) = fresh_queue
+            .pop_front()
+            .or_else(|| revisit_queue.pop_front())
+        else {
+            break;
+        };
+
+        let same_deltas = last_applied_deltas
+            .as_ref()
+            .is_some_and(|prev| Rc::ptr_eq(prev, &cur_deltas) || **prev == *cur_deltas);
+        if !same_deltas {
+            rebuild_geometry(
+                &cur_deltas,
+                &mut cur_offsets,
+                &mut cur_scroll_accum,
+                &mut focus_rects,
+            );
+            work_ops = work_ops.saturating_add(scroll_count.saturating_add(focus_nodes.len()));
+            last_applied_deltas = Some(Rc::clone(&cur_deltas));
+        }
+
+        let cur_id = focus_nodes[cur_fi];
+        for dir in [
+            FocusDir::Up,
+            FocusDir::Down,
+            FocusDir::Left,
+            FocusDir::Right,
+        ] {
+            if work_ops >= MAX_FOCUS_QA_WORK {
+                break;
+            }
+            work_ops = work_ops.saturating_add(focus_nodes.len());
+            let next_id =
+                crate::input::directional_focus_target_with(focus_nodes, cur_id, dir, |id| {
+                    let fi = node_to_focus.get(id.index()).copied().unwrap_or(usize::MAX);
+                    (fi != usize::MAX).then(|| focus_rects[fi])
+                })
+                .unwrap_or(cur_id);
+            let next_fi = node_to_focus
+                .get(next_id.index())
+                .copied()
+                .unwrap_or(usize::MAX);
+            if next_fi == usize::MAX {
+                continue;
+            }
+
+            let is_new_node = !reached[next_fi];
+            if is_new_node {
+                reached[next_fi] = true;
+                reached_count += 1;
+                if reached_count == focus_nodes.len() {
+                    break;
+                }
+            }
+
+            if !is_new_node
+                && throttle_revisits
+                && node_visits[next_fi] >= MAX_VISITS_PER_FOCUS_NODE
+            {
+                continue;
+            }
+            if visited_state_count >= MAX_FOCUS_QA_STATES {
+                continue;
+            }
+
+            simulate_auto_scroll(
+                next_fi,
+                &cur_offsets,
+                &cur_scroll_accum,
+                focus_rects[next_fi],
+                &mut next_offsets,
+            );
+            work_ops = work_ops.saturating_add(scroll_count);
+            tmp_deltas.clear();
+            for (si, &(ox, oy)) in next_offsets.iter().enumerate() {
+                let bits = (ox.to_bits(), oy.to_bits());
+                if bits != initial_bits[si] {
+                    tmp_deltas.push((si as u32, bits.0, bits.1));
+                }
+            }
+            if visited_by_node[next_fi].contains(tmp_deltas.as_slice()) {
+                continue;
+            }
+            if total_delta_entries.saturating_add(tmp_deltas.len()) > MAX_FOCUS_QA_DELTA_ENTRIES {
+                continue;
+            }
+            let next_deltas: ScrollOffsetDelta = if tmp_deltas.is_empty() {
+                Rc::clone(&empty_delta)
+            } else {
+                Rc::from(tmp_deltas.as_slice())
+            };
+            visited_by_node[next_fi].insert(Rc::clone(&next_deltas));
+            visited_state_count += 1;
+            total_delta_entries = total_delta_entries.saturating_add(next_deltas.len());
+            node_visits[next_fi] = node_visits[next_fi].saturating_add(1);
+            if is_new_node {
+                fresh_queue.push_back((next_fi, next_deltas));
+            } else {
+                revisit_queue.push_back((next_fi, next_deltas));
             }
         }
     }
 
-    if !checked_any_contrast {
-        report.min_contrast_observed = 0.0;
+    let mut visited = BTreeSet::new();
+    for (fi, &was_reached) in reached.iter().enumerate() {
+        if was_reached {
+            visited.insert(focus_nodes[fi]);
+        }
     }
-    report
+    visited
 }
 
 /// Returns the achievable visible viewport dimensions `(w, h)` for a descendant
 /// inside one or more `Scroll` ancestors, or `None` if `id` has no `Scroll` ancestor.
 ///
-/// Each nested `Scroll` bounds the achievable dimensions by its inner `(w, h)`,
-/// while only the outermost `Scroll` is intersected with its clip rect — so an
-/// inner `Scroll` scrolled below an outer `Scroll`'s initial fold still reports
-/// its true scrollable dimensions, whereas a `0x0` or off-screen outermost
-/// `Scroll` reports `(0.0, 0.0)`.
+/// Within each scroll coordinate frame (between `id` and its innermost `Scroll`, between
+/// consecutive nested `Scroll`s, and above the outermost `Scroll`), rigid non-`Scroll`
+/// `clip_children: true` ancestors permanently clip the segment in unscrolled coordinates.
+/// Across each `Scroll` boundary, the surviving segment can scroll freely within that
+/// `Scroll`'s padded viewport, while the outermost `Scroll` is finally clipped against
+/// any static ancestor clips and the screen `viewport`.
 fn enclosing_scroll_dimensions(
     engine: &UiEngine,
     id: NodeId,
     viewport: UiRect,
 ) -> Option<(f32, f32)> {
     let mut cur = engine.tree.get(id).and_then(|n| n.parent);
-    let mut min_inner: Option<(f32, f32)> = None;
-    let mut outermost_vis = UiRect::default();
+    let mut seg_rect = engine
+        .base_rect_of(id)
+        .or_else(|| engine.rect_of(id))
+        .unwrap_or_default();
+    let mut min_w = f32::INFINITY;
+    let mut min_h = f32::INFINITY;
+    let mut saw_scroll = false;
     let mut steps = 0usize;
     while let Some(pid) = cur {
         steps += 1;
@@ -677,30 +1113,35 @@ fn enclosing_scroll_dimensions(
         let Some(n) = engine.tree.get(pid) else {
             break;
         };
-        if matches!(n.kind, WidgetKind::Scroll { .. }) {
-            let prect = engine.rect_of(pid).unwrap_or_default();
-            let pclip = engine.clip_rect_of(pid).unwrap_or(viewport);
-            let pad = n.padding;
+        let is_scroll = matches!(n.kind, WidgetKind::Scroll { .. });
+        if is_scroll || n.clip_children {
+            let prect = engine
+                .base_rect_of(pid)
+                .or_else(|| engine.rect_of(pid))
+                .unwrap_or_default();
+            let pad = engine.layout_padding_of(pid).unwrap_or(n.padding);
             let inner = UiRect::new(
                 prect.x + pad[3],
                 prect.y + pad[0],
                 dmath::max(0.0, prect.w - pad[1] - pad[3]),
                 dmath::max(0.0, prect.h - pad[0] - pad[2]),
             );
-            min_inner = Some(match min_inner {
-                None => (inner.w, inner.h),
-                Some((mw, mh)) => (dmath::min(mw, inner.w), dmath::min(mh, inner.h)),
-            });
-            outermost_vis = inner.intersect(pclip);
+            if is_scroll {
+                min_w = dmath::min(min_w, dmath::min(seg_rect.w, inner.w));
+                min_h = dmath::min(min_h, dmath::min(seg_rect.h, inner.h));
+                saw_scroll = true;
+                seg_rect = inner;
+            } else {
+                seg_rect = seg_rect.intersect(inner);
+            }
         }
         cur = n.parent;
     }
-    min_inner.map(|(mw, mh)| {
-        (
-            dmath::min(mw, outermost_vis.w),
-            dmath::min(mh, outermost_vis.h),
-        )
-    })
+    if !saw_scroll {
+        return None;
+    }
+    let vis = seg_rect.intersect(viewport);
+    Some((dmath::min(min_w, vis.w), dmath::min(min_h, vis.h)))
 }
 
 /// Emits complete machine-readable UI state JSON for the `ui::describe` plugin method.
