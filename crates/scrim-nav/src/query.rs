@@ -3065,7 +3065,7 @@ struct OpenNode {
 }
 
 #[inline]
-fn f32_total_order_key(x: f32) -> u32 {
+pub(crate) fn f32_total_order_key(x: f32) -> u32 {
     let bits = if x == 0.0 { 0u32 } else { x.to_bits() };
     if (bits & 0x8000_0000) != 0 {
         !bits

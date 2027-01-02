@@ -20,9 +20,9 @@
 //!   walkable spans (handling bridges, stairs, ramps, pillars, overhangs, and
 //!   custom area/cost volumes), erodes by `agent_radius`, and merges into
 //!   T-junction-free convex polygons (`<= 16` vertices).
-//! - **Deterministic queries & pathfinding ([`query`]):** [`nearest_point`],
-//!   [`raycast_nav`], [`move_along_surface`], [`find_path`], and
-//!   [`find_path_with_diagnostics`] (deterministic A* with total-order
+//! - **Deterministic queries, clearance & pathfinding ([`query`], [`clearance`]):**
+//!   [`nearest_point`], [`nearest_clear_point`], [`raycast_nav`], [`move_along_surface`],
+//!   [`find_path`], and [`find_path_with_diagnostics`] (deterministic A* with total-order
 //!   tie-breaking + exact `O(N)` Lee–Preparata deque funnel string-pulling when
 //!   obstacle-free, bounded portal-keyed obstacle-aware A* retaining up to `8`
 //!   widest clipped portal gaps (`>= max(1e-3 m, 1e-6 * portal_len)` when
@@ -31,7 +31,8 @@
 //!   tangent-arc corners around direct-blocking cylinders), fan-surface checks
 //!   on non-planar polygons, wall-sealing across multi-polygon floors,
 //!   coplanar/surface-verified shortcutting when active blocking obstacles
-//!   overlap the mesh, and exact [`UnreachableReason`] diagnostics).
+//!   overlap the mesh, bounded connected-layer obstacle-clearance destination
+//!   lookup via [`nearest_clear_point`], and exact [`UnreachableReason`] diagnostics).
 //! - **Steering, local avoidance & opt-in unreachable tracing ([`steering`], [`trace`]):**
 //!   Budgeted per-tick replanning, smooth arrival braking, controlled mid-route
 //!   braking ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]),
@@ -47,6 +48,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod clearance;
 pub mod mesh;
 pub mod query;
 pub mod steering;
@@ -54,6 +56,7 @@ pub mod trace;
 pub mod types;
 
 pub use builder::{NavBuildConfig, NavMeshBuilder};
+pub use clearance::nearest_clear_point;
 pub use mesh::{
     MAX_COST_MUL, MAX_MESH_POLYS, MAX_MESH_VERTICES, MAX_POLY_VERTS, MIN_COST_MUL, NavMesh,
     NavPoint, NavPoly, PolyInput,
