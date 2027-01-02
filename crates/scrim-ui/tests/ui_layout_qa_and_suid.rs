@@ -4502,3 +4502,610 @@ fn issue_377_focus_qa_simulates_auto_scroll_reachability_without_mutating_engine
         );
     }
 }
+
+#[test]
+fn issue_378_scrollbar_thumb_renders_over_opaque_rows_and_clips_cleanly() {
+    let diff_bounds =
+        |w: usize, h: usize, a: &[u8], b: &[u8]| -> (usize, Option<(usize, usize, usize, usize)>) {
+            let mut count = 0usize;
+            let mut min_x = usize::MAX;
+            let mut max_x = 0usize;
+            let mut min_y = usize::MAX;
+            let mut max_y = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    if a[off..off + 4] != b[off..off + 4] {
+                        count += 1;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (count, (count > 0).then_some((min_x, max_x, min_y, max_y)))
+        };
+
+    // 1. Exact Issue #378 reproduction: 160x80 Scroll with 4 alternating opaque 40px rows.
+    //    Both `right_pad = 10.0` and `right_pad = 0.0` (default) across top/mid/bottom scroll
+    //    offsets must paint the visible scrollbar thumb AFTER the opaque rows at x=151..=158,
+    //    moving cleanly from top to bottom, while preserving layout rects, paint_order, and hit_test.
+    {
+        let draw = |show_bar: bool, right_pad: f32, offset: f32| -> (UiEngine, NodeId, Vec<u8>) {
+            let mut ui = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+            let mut pane = UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar,
+                },
+            );
+            pane.width = SizeSpec::Grow(1.0);
+            pane.height = SizeSpec::Grow(1.0);
+            pane.padding[1] = right_pad;
+            let list = ui.add_node(None, pane).unwrap();
+            for i in 0..4u8 {
+                let mut row = UiNode::new(NodeId(0), Some(list), WidgetKind::Box);
+                row.width = SizeSpec::Grow(1.0);
+                row.height = SizeSpec::Fixed(40.0);
+                row.bg = Some([24, 64 + 25 * i, 112, 255]);
+                ui.add_node(Some(list), row).unwrap();
+            }
+            ui.update().unwrap();
+            assert_eq!(ui.set_scroll_offset(list, 0.0, offset).unwrap().1, offset);
+            ui.update().unwrap();
+            let mut pixels = vec![0u8; 160 * 80 * 4];
+            ui.rasterize_rgba8(160, 80, [0, 0, 0, 255], &mut pixels)
+                .unwrap();
+            (ui, list, pixels)
+        };
+
+        for pad in [10.0_f32, 0.0_f32] {
+            let mut prev_min_y: Option<usize> = None;
+            let mut prev_max_y: Option<usize> = None;
+            for offset in [0.0_f32, 40.0_f32, 80.0_f32] {
+                let (ui_off, list_off, px_off) = draw(false, pad, offset);
+                let (ui_on, list_on, px_on) = draw(true, pad, offset);
+                assert_eq!(
+                    ui_on.display_list().quads.len(),
+                    ui_off.display_list().quads.len() + 1,
+                    "pad={pad} offset={offset}: show_bar must emit exactly 1 extra thumb quad"
+                );
+                // The scrollbar thumb must be emitted AFTER all descendant row quads.
+                assert_eq!(
+                    ui_on.display_list().quads.last().unwrap().node,
+                    list_on,
+                    "pad={pad} offset={offset}: thumb quad must be painted after descendants"
+                );
+                // Layout rects, paint_order, and hit testing must be identical with or without show_bar.
+                assert_eq!(ui_on.rects(), ui_off.rects());
+                assert_eq!(ui_on.paint_order(), ui_off.paint_order());
+                assert_eq!(
+                    hit_test(&ui_on, 155.0, 20.0, false),
+                    hit_test(&ui_off, 155.0, 20.0, false)
+                );
+                assert_eq!(list_on, list_off);
+
+                let (changed, bounds) = diff_bounds(160, 80, &px_off, &px_on);
+                assert!(
+                    changed > 200,
+                    "pad={pad} offset={offset}: scrollbar thumb must be visible (got {changed} px)"
+                );
+                let (min_x, max_x, min_y, max_y) = bounds.unwrap();
+                assert_eq!(
+                    (min_x, max_x),
+                    (151, 158),
+                    "pad={pad} offset={offset}: thumb must occupy x=151..=158"
+                );
+                if let (Some(pmn), Some(pmx)) = (prev_min_y, prev_max_y) {
+                    assert!(
+                        min_y > pmn && max_y > pmx,
+                        "pad={pad} offset={offset}: thumb must move strictly down ({pmn}..={pmx} -> {min_y}..={max_y})"
+                    );
+                }
+                if offset == 0.0 {
+                    assert_eq!(min_y, 0);
+                    assert!(max_y <= 40);
+                } else if offset == 80.0 {
+                    assert!(min_y >= 40);
+                    assert_eq!(max_y, 79);
+                }
+                prev_min_y = Some(min_y);
+                prev_max_y = Some(max_y);
+            }
+        }
+    }
+
+    // 2. Non-overflowing content (`eff_content_h <= inner_h + 0.5`, including exact boundary
+    //    `80.5` inside `80.0`) must NOT draw a thumb even when `show_bar: true`.
+    {
+        let build = |show_bar: bool, content_h: f32| -> (usize, Vec<u8>) {
+            let mut ui = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+            let mut pane = UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar,
+                },
+            );
+            pane.width = SizeSpec::Grow(1.0);
+            pane.height = SizeSpec::Grow(1.0);
+            let list = ui.add_node(None, pane).unwrap();
+            let mut row0 = UiNode::new(NodeId(0), Some(list), WidgetKind::Box);
+            row0.width = SizeSpec::Grow(1.0);
+            row0.height = SizeSpec::Fixed(40.0);
+            row0.bg = Some([24, 64, 112, 255]);
+            ui.add_node(Some(list), row0).unwrap();
+            let mut row1 = UiNode::new(NodeId(0), Some(list), WidgetKind::Box);
+            row1.width = SizeSpec::Grow(1.0);
+            row1.height = SizeSpec::Fixed(content_h - 40.0);
+            row1.bg = Some([24, 89, 112, 255]);
+            ui.add_node(Some(list), row1).unwrap();
+            ui.update().unwrap();
+            let mut px = vec![0u8; 160 * 80 * 4];
+            ui.rasterize_rgba8(160, 80, [0, 0, 0, 255], &mut px)
+                .unwrap();
+            (ui.display_list().quads.len(), px)
+        };
+        for content_h in [80.0_f32, 80.5_f32] {
+            let (n_off, px_off) = build(false, content_h);
+            let (n_on, px_on) = build(true, content_h);
+            assert_eq!(n_on, n_off, "content_h={content_h}");
+            assert_eq!(px_on, px_off, "content_h={content_h}");
+        }
+    }
+
+    // 3. Ancestor clip, nested Scroll clipping, horizontal non-Scroll `clip_children: true`
+    //    clipping, and padded right-gutter (`[8, 10, 8, 4]`) bounds (`thumb_clip = clip.intersect(rect)`).
+    {
+        let build_nested =
+            |inner_show_bar: bool, outer_oy: f32, inner_oy: f32| -> (usize, Vec<u8>) {
+                let mut ui = UiEngine::new(160.0, 120.0, UiTheme::default()).unwrap();
+                let mut outer = UiNode::new(
+                    NodeId(0),
+                    None,
+                    WidgetKind::Scroll {
+                        content_w: 0.0,
+                        content_h: 0.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        show_bar: false,
+                    },
+                );
+                outer.width = SizeSpec::Fixed(160.0);
+                outer.height = SizeSpec::Fixed(80.0);
+                let outer_id = ui.add_node(None, outer).unwrap();
+
+                let mut spacer = UiNode::new(NodeId(0), Some(outer_id), WidgetKind::Box);
+                spacer.width = SizeSpec::Grow(1.0);
+                spacer.height = SizeSpec::Fixed(60.0);
+                spacer.bg = Some([16, 20, 28, 255]);
+                ui.add_node(Some(outer_id), spacer).unwrap();
+
+                let mut inner = UiNode::new(
+                    NodeId(0),
+                    Some(outer_id),
+                    WidgetKind::Scroll {
+                        content_w: 0.0,
+                        content_h: 0.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        show_bar: inner_show_bar,
+                    },
+                );
+                inner.width = SizeSpec::Grow(1.0);
+                inner.height = SizeSpec::Fixed(60.0);
+                let inner_id = ui.add_node(Some(outer_id), inner).unwrap();
+                for i in 0..4u8 {
+                    let mut row = UiNode::new(NodeId(0), Some(inner_id), WidgetKind::Box);
+                    row.width = SizeSpec::Grow(1.0);
+                    row.height = SizeSpec::Fixed(40.0);
+                    row.bg = Some([30, 50 + 20 * i, 90, 255]);
+                    ui.add_node(Some(inner_id), row).unwrap();
+                }
+                ui.update().unwrap();
+                assert_eq!(
+                    ui.set_scroll_offset(outer_id, 0.0, outer_oy).unwrap().1,
+                    outer_oy
+                );
+                assert_eq!(
+                    ui.set_scroll_offset(inner_id, 0.0, inner_oy).unwrap().1,
+                    inner_oy
+                );
+                ui.update().unwrap();
+                let mut px = vec![0u8; 160 * 120 * 4];
+                ui.rasterize_rgba8(160, 120, [0, 0, 0, 255], &mut px)
+                    .unwrap();
+                let inner_quads = ui
+                    .display_list()
+                    .quads
+                    .iter()
+                    .filter(|q| q.node == inner_id)
+                    .count();
+                (inner_quads, px)
+            };
+
+        // At outer=0, inner=0: inner thumb spans y=60..82.5, clipped strictly to y=60..=79.
+        let (q_off0, px_off0) = build_nested(false, 0.0, 0.0);
+        let (q_on0, px_on0) = build_nested(true, 0.0, 0.0);
+        assert_eq!(q_off0, 0);
+        assert_eq!(q_on0, 1);
+        let (chg0, b0) = diff_bounds(160, 120, &px_off0, &px_on0);
+        assert!(chg0 > 0);
+        let (x0, x1, y0, y1) = b0.unwrap();
+        assert_eq!((x0, x1), (151, 158));
+        assert_eq!(y0, 60);
+        assert_eq!(
+            y1, 79,
+            "inner thumb must clip strictly at outer Scroll bottom (y=80)"
+        );
+
+        // At outer=0, inner=100: inner thumb sits at y=97.5..120 (completely below outer y=80),
+        // so scissor culling must emit 0 inner thumb quads and 0 changed pixels.
+        let (_, px_off_bot) = build_nested(false, 0.0, 100.0);
+        let (q_on_bot, px_on_bot) = build_nested(true, 0.0, 100.0);
+        assert_eq!(q_on_bot, 0);
+        assert_eq!(px_off_bot, px_on_bot);
+
+        // Scrolling outer down to 40 brings inner to y=20..80, revealing inner's bottom thumb!
+        let (_, px_off_rev) = build_nested(false, 40.0, 100.0);
+        let (q_on_rev, px_on_rev) = build_nested(true, 40.0, 100.0);
+        assert_eq!(q_on_rev, 1);
+        let (chg_rev, b_rev) = diff_bounds(160, 120, &px_off_rev, &px_on_rev);
+        assert!(chg_rev > 0);
+        let (rx0, rx1, ry0, ry1) = b_rev.unwrap();
+        assert_eq!((rx0, rx1), (151, 158));
+        assert!(ry0 >= 55 && ry1 == 79);
+
+        // Rigid non-Scroll `clip_children: true` ancestor clipping the Scroll's right edge:
+        // Scroll (w=160) has thumb at x=151..159; clipping parent to w=155 clips thumb to x=151..=154,
+        // and clipping parent to w=150 culls the thumb completely (0 quads, 0 changed pixels).
+        let build_hclip = |clip_w: f32, show_bar: bool| -> (usize, Vec<u8>) {
+            let mut ui = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+            let mut clipper = UiNode::new(NodeId(0), None, WidgetKind::Box);
+            clipper.clip_children = true;
+            clipper.width = SizeSpec::Fixed(clip_w);
+            clipper.height = SizeSpec::Fixed(80.0);
+            let clip_id = ui.add_node(None, clipper).unwrap();
+            let mut sc = UiNode::new(
+                NodeId(0),
+                Some(clip_id),
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar,
+                },
+            );
+            sc.width = SizeSpec::Fixed(160.0);
+            sc.height = SizeSpec::Fixed(80.0);
+            let sc_id = ui.add_node(Some(clip_id), sc).unwrap();
+            for i in 0..4u8 {
+                let mut row = UiNode::new(NodeId(0), Some(sc_id), WidgetKind::Box);
+                row.width = SizeSpec::Grow(1.0);
+                row.height = SizeSpec::Fixed(40.0);
+                row.bg = Some([24, 64 + 25 * i, 112, 255]);
+                ui.add_node(Some(sc_id), row).unwrap();
+            }
+            ui.update().unwrap();
+            let mut px = vec![0u8; 160 * 80 * 4];
+            ui.rasterize_rgba8(160, 80, [0, 0, 0, 255], &mut px)
+                .unwrap();
+            let sc_quads = ui
+                .display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == sc_id)
+                .count();
+            (sc_quads, px)
+        };
+        let (_, px_hc_off) = build_hclip(155.0, false);
+        let (q_hc_on, px_hc_on) = build_hclip(155.0, true);
+        assert_eq!(q_hc_on, 1);
+        let (chg_hc, b_hc) = diff_bounds(160, 80, &px_hc_off, &px_hc_on);
+        assert!(chg_hc > 0);
+        let (hx0, hx1, hy0, hy1) = b_hc.unwrap();
+        assert_eq!((hx0, hx1), (151, 154));
+        assert_eq!(hy0, 0);
+        assert!(hy1 <= 40);
+
+        let (_, px_hc_cull_off) = build_hclip(150.0, false);
+        let (q_hc_cull_on, px_hc_cull_on) = build_hclip(150.0, true);
+        assert_eq!(q_hc_cull_on, 0);
+        assert_eq!(px_hc_cull_off, px_hc_cull_on);
+
+        // Top/bottom/right padding gutter `[8, 10, 8, 4]`: thumb stays inside vertical padding
+        // `[8..=71]` while rendering cleanly in the right padding gutter `x = 151..=158`!
+        let draw_padded = |show_bar: bool, offset_y: f32| -> Vec<u8> {
+            let mut ui = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+            let mut sc = UiNode::new(
+                NodeId(0),
+                None,
+                WidgetKind::Scroll {
+                    content_w: 0.0,
+                    content_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    show_bar,
+                },
+            );
+            sc.width = SizeSpec::Grow(1.0);
+            sc.height = SizeSpec::Grow(1.0);
+            sc.padding = [8.0, 10.0, 8.0, 4.0];
+            let sc_id = ui.add_node(None, sc).unwrap();
+            for i in 0..4u8 {
+                let mut row = UiNode::new(NodeId(0), Some(sc_id), WidgetKind::Box);
+                row.width = SizeSpec::Grow(1.0);
+                row.height = SizeSpec::Fixed(40.0);
+                row.bg = Some([24, 64 + 25 * i, 112, 255]);
+                ui.add_node(Some(sc_id), row).unwrap();
+            }
+            ui.update().unwrap();
+            ui.set_scroll_offset(sc_id, 0.0, offset_y).unwrap();
+            ui.update().unwrap();
+            let mut px = vec![0u8; 160 * 80 * 4];
+            ui.rasterize_rgba8(160, 80, [0, 0, 0, 255], &mut px)
+                .unwrap();
+            px
+        };
+        let (chg_top, b_top) =
+            diff_bounds(160, 80, &draw_padded(false, 0.0), &draw_padded(true, 0.0));
+        let (chg_bot, b_bot) =
+            diff_bounds(160, 80, &draw_padded(false, 96.0), &draw_padded(true, 96.0));
+        assert!(chg_top > 150 && chg_bot > 150);
+        let (tx0, tx1, ty0, ty1) = b_top.unwrap();
+        let (bx0, bx1, by0, by1) = b_bot.unwrap();
+        assert_eq!((tx0, tx1), (151, 158));
+        assert_eq!((bx0, bx1), (151, 158));
+        assert!(ty0 == 8 && ty1 <= 71);
+        assert!(by0 >= 8 && by1 == 71);
+    }
+
+    // 4. Narrow fractional-`x` Scroll guard (`bar_x >= rect.x`), short-track clamping
+    //    (`4.0 < inner_h < 12.0`, both unpadded and fractionally padded), and tiny overflow
+    //    (`0.5 < eff_content_h - inner_h < 1.0`) top/bottom track parity.
+    {
+        // Narrow fractional-x Scrolls: `rect.w = 1.0` at `x = 10.5` and `rect.w = 0.9` at `x = 10.9`
+        // have `bar_x < rect.x` and must emit 0 thumb quads and 0 changed pixels; `rect.w = 2.0`
+        // at `x = 10.5` (`bar_w = 0.5`, `bar_x = 11.0 >= 10.5`) emits a thumb strictly inside `rect`.
+        let draw_narrow =
+            |spacer_w: f32, scroll_w: f32, show_bar: bool| -> (UiEngine, NodeId, Vec<u8>) {
+                let mut ui = UiEngine::new(64.0, 40.0, UiTheme::default()).unwrap();
+                let mut row = UiNode::new(NodeId(0), None, WidgetKind::Box);
+                row.layout = Layout::Row;
+                row.width = SizeSpec::Grow(1.0);
+                row.height = SizeSpec::Grow(1.0);
+                let r_id = ui.add_node(None, row).unwrap();
+                let mut sp = UiNode::new(NodeId(0), Some(r_id), WidgetKind::Box);
+                sp.width = SizeSpec::Fixed(spacer_w);
+                sp.height = SizeSpec::Grow(1.0);
+                ui.add_node(Some(r_id), sp).unwrap();
+                let mut sc = UiNode::new(
+                    NodeId(0),
+                    Some(r_id),
+                    WidgetKind::Scroll {
+                        content_w: 0.0,
+                        content_h: 80.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        show_bar,
+                    },
+                );
+                sc.width = SizeSpec::Fixed(scroll_w);
+                sc.height = SizeSpec::Fixed(40.0);
+                let sc_id = ui.add_node(Some(r_id), sc).unwrap();
+                ui.update().unwrap();
+                let mut px = vec![0u8; 64 * 40 * 4];
+                ui.rasterize_rgba8(64, 40, [0, 0, 0, 255], &mut px).unwrap();
+                (ui, sc_id, px)
+            };
+        for (sx, sw) in [(10.5_f32, 1.0_f32), (10.9_f32, 0.9_f32)] {
+            let (_, _, px_off) = draw_narrow(sx, sw, false);
+            let (ui_on, sc_id, px_on) = draw_narrow(sx, sw, true);
+            assert_eq!(ui_on.rect_of(sc_id).unwrap().x, sx);
+            assert_eq!(
+                ui_on
+                    .display_list()
+                    .quads
+                    .iter()
+                    .filter(|q| q.node == sc_id)
+                    .count(),
+                0,
+                "narrow Scroll x={sx} w={sw} must not emit an off-rect thumb quad"
+            );
+            assert_eq!(
+                px_on, px_off,
+                "narrow Scroll x={sx} w={sw} must shade 0 thumb pixels"
+            );
+        }
+        let (ui_ok, sc_ok, _) = draw_narrow(10.5, 2.0, true);
+        let sc_rect = ui_ok.rect_of(sc_ok).unwrap();
+        let thumb_ok = ui_ok
+            .display_list()
+            .quads
+            .iter()
+            .find(|q| q.node == sc_ok)
+            .expect("2.0px-wide Scroll must emit a valid in-rect thumb");
+        assert!(thumb_ok.rect.x >= sc_rect.x && thumb_ok.rect.right() <= sc_rect.right());
+
+        // Short 8px Scroll at y=10..18 inside 160x40 viewport:
+        let draw_short =
+            |show_bar: bool, offset_y: f32, h: f32, pad: [f32; 4]| -> (UiEngine, NodeId, Vec<u8>) {
+                let mut ui = UiEngine::new(160.0, 40.0, UiTheme::default()).unwrap();
+                let mut root = UiNode::new(NodeId(0), None, WidgetKind::Box);
+                root.width = SizeSpec::Grow(1.0);
+                root.height = SizeSpec::Grow(1.0);
+                let r_id = ui.add_node(None, root).unwrap();
+                let mut sp = UiNode::new(NodeId(0), Some(r_id), WidgetKind::Box);
+                sp.width = SizeSpec::Grow(1.0);
+                sp.height = SizeSpec::Fixed(10.0);
+                ui.add_node(Some(r_id), sp).unwrap();
+                let mut sc = UiNode::new(
+                    NodeId(0),
+                    Some(r_id),
+                    WidgetKind::Scroll {
+                        content_w: 0.0,
+                        content_h: 40.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        show_bar,
+                    },
+                );
+                sc.width = SizeSpec::Grow(1.0);
+                sc.height = SizeSpec::Fixed(h);
+                sc.padding = pad;
+                let sc_id = ui.add_node(Some(r_id), sc).unwrap();
+                let mut row = UiNode::new(NodeId(0), Some(sc_id), WidgetKind::Box);
+                row.width = SizeSpec::Grow(1.0);
+                row.height = SizeSpec::Fixed(40.0);
+                row.bg = Some([20, 60, 100, 255]);
+                ui.add_node(Some(sc_id), row).unwrap();
+                ui.update().unwrap();
+                assert_eq!(
+                    ui.set_scroll_offset(sc_id, 0.0, offset_y).unwrap().1,
+                    offset_y
+                );
+                ui.update().unwrap();
+                let mut px = vec![0u8; 160 * 40 * 4];
+                ui.rasterize_rgba8(160, 40, [0, 0, 0, 255], &mut px)
+                    .unwrap();
+                (ui, sc_id, px)
+            };
+        for oy in [0.0_f32, 32.0_f32] {
+            let (_, _, px_off) = draw_short(false, oy, 8.0, [0.0; 4]);
+            let (ui_on, sc_id, px_on) = draw_short(true, oy, 8.0, [0.0; 4]);
+            let thumb = ui_on
+                .display_list()
+                .quads
+                .iter()
+                .find(|q| q.node == sc_id)
+                .expect("short scroll thumb must exist");
+            assert_eq!(thumb.rect.y, 10.0);
+            assert_eq!(thumb.rect.h, 8.0);
+            let (chg, bounds) = diff_bounds(160, 40, &px_off, &px_on);
+            assert!(chg > 0);
+            let (sx0, sx1, sy0, sy1) = bounds.unwrap();
+            assert_eq!((sx0, sx1), (151, 158));
+            assert_eq!((sy0, sy1), (10, 17));
+        }
+        // Fractional-padding short track: `h = 12.0`, `padding = [1.5, 0.0, 2.5, 0.0]` -> `inner_h = 8.0`.
+        for oy in [0.0_f32, 32.0_f32] {
+            let (ui_fp, sc_fp, _) = draw_short(true, oy, 12.0, [1.5, 0.0, 2.5, 0.0]);
+            let thumb = ui_fp
+                .display_list()
+                .quads
+                .iter()
+                .find(|q| q.node == sc_fp)
+                .expect("fractionally padded short scroll thumb must exist");
+            assert_eq!(thumb.rect.y, 11.5);
+            assert_eq!(thumb.rect.h, 8.0);
+        }
+
+        // Tiny overflow (`eff_content_h - inner_h = 0.75 < 1.0`): offset 0 starts at y=0.0,
+        // and max scroll reaches exact track bottom 80.0 (`t == 1.0`).
+        let mut ui_tiny = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+        let mut sc_tiny = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        sc_tiny.width = SizeSpec::Grow(1.0);
+        sc_tiny.height = SizeSpec::Grow(1.0);
+        let sc_tiny_id = ui_tiny.add_node(None, sc_tiny).unwrap();
+        let mut child = UiNode::new(NodeId(0), Some(sc_tiny_id), WidgetKind::Box);
+        child.width = SizeSpec::Grow(1.0);
+        child.height = SizeSpec::Fixed(80.75);
+        child.bg = Some([20, 60, 100, 255]);
+        ui_tiny.add_node(Some(sc_tiny_id), child).unwrap();
+        ui_tiny.update().unwrap();
+        let thumb_top = ui_tiny
+            .display_list()
+            .quads
+            .iter()
+            .find(|q| q.node == sc_tiny_id)
+            .expect("tiny-overflow top thumb must exist");
+        assert_eq!(thumb_top.rect.y, 0.0);
+
+        assert_eq!(
+            ui_tiny.set_scroll_offset(sc_tiny_id, 0.0, 0.75).unwrap().1,
+            0.75
+        );
+        ui_tiny.update().unwrap();
+        let thumb_bot = ui_tiny
+            .display_list()
+            .quads
+            .iter()
+            .find(|q| q.node == sc_tiny_id)
+            .expect("tiny-overflow bottom thumb must exist");
+        assert!(
+            (thumb_bot.rect.bottom() - 80.0).abs() < 1e-4,
+            "max scroll on 0.75px overflow must reach track bottom 80.0, got {}",
+            thumb_bot.rect.bottom()
+        );
+    }
+
+    // 5. Z-order contract: Scroll background/border paints BEFORE children, scrollbar thumb paints
+    //    AFTER children, and Scroll's own focus ring (when focusable & focused) paints AFTER thumb.
+    {
+        let mut ui = UiEngine::new(160.0, 80.0, UiTheme::default()).unwrap();
+        let mut sc = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        sc.width = SizeSpec::Fixed(140.0);
+        sc.height = SizeSpec::Fixed(64.0);
+        sc.bg = Some([12, 16, 24, 255]);
+        sc.border = Some([80, 90, 100, 255]);
+        sc.border_width = 1.0;
+        sc.focusable = true;
+        let sc_id = ui.add_node(None, sc).unwrap();
+        let mut row_ids = Vec::new();
+        for i in 0..3u8 {
+            let mut row = UiNode::new(NodeId(0), Some(sc_id), WidgetKind::Box);
+            row.width = SizeSpec::Grow(1.0);
+            row.height = SizeSpec::Fixed(40.0);
+            row.bg = Some([24, 64 + 25 * i, 112, 255]);
+            row_ids.push(ui.add_node(Some(sc_id), row).unwrap());
+        }
+        ui.update().unwrap();
+        ui.set_focus(Some(sc_id)).unwrap();
+        ui.update().unwrap();
+
+        let quads = &ui.display_list().quads;
+        // Expected order: [sc bg+border, row0, row1, sc thumb, sc focus ring] (row2 is off-clip and culled).
+        assert_eq!(quads.len(), 5, "quads={quads:?}");
+        assert_eq!(quads[0].node, sc_id);
+        assert_eq!(quads[0].fill, [12, 16, 24, 255]);
+        assert_eq!(quads[0].border, [80, 90, 100, 255]);
+        assert_eq!(quads[0].border_width, 1.0);
+        assert_eq!(quads[1].node, row_ids[0]);
+        assert_eq!(quads[2].node, row_ids[1]);
+        assert_eq!(quads[3].node, sc_id);
+        assert_eq!(quads[3].fill, ui.theme.palette.border);
+        assert_eq!(quads[4].node, sc_id);
+        assert_eq!(quads[4].border, ui.theme.focus.ring_color);
+    }
+}

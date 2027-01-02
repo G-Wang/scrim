@@ -2742,10 +2742,7 @@ impl UiEngine {
                         },
                     )?;
                 }
-                WidgetKind::Scroll {
-                    offset_y, show_bar, ..
-                } => {
-                    let (_, eff_content_h) = self.effective_scroll_content(idx);
+                WidgetKind::Scroll { .. } => {
                     if node_bg.is_some() || (node_border.is_some() && node_bw > 0.0) {
                         push_clipped_quad(
                             &mut self.display_list,
@@ -2758,35 +2755,6 @@ impl UiEngine {
                                 border: node_border.unwrap_or([0, 0, 0, 0]),
                                 border_width: node_bw,
                                 corner_radius: node_rad,
-                                param0: 0.0,
-                                param1: 0.0,
-                                param2: 0.0,
-                                kind: QuadKind::Rect,
-                                node: id,
-                            },
-                        )?;
-                    }
-                    let inner_h = dmath::max(0.0, rect.h - padding[0] - padding[2]);
-                    if show_bar && eff_content_h > inner_h + 0.5 && inner_h > 4.0 {
-                        let bar_w = dmath::min(self.theme.spacing.scrollbar_px, rect.w * 0.25);
-                        let bar_x = rect.right() - bar_w - 1.0;
-                        let bar_y = rect.y + padding[0];
-                        let ratio = dmath::clamp(inner_h / eff_content_h, 0.1, 1.0);
-                        let thumb_h = dmath::max(12.0, inner_h * ratio);
-                        let max_off = dmath::max(1.0, eff_content_h - inner_h);
-                        let t = dmath::clamp(offset_y / max_off, 0.0, 1.0);
-                        let thumb_y = bar_y + (inner_h - thumb_h) * t;
-                        push_clipped_quad(
-                            &mut self.display_list,
-                            clip,
-                            TextureRef::None,
-                            UiQuad {
-                                rect: UiRect::new(bar_x, thumb_y, bar_w, thumb_h),
-                                uv: [0.0; 4],
-                                fill: pal.border,
-                                border: [0, 0, 0, 0],
-                                border_width: 0.0,
-                                corner_radius: bar_w * 0.5,
                                 param0: 0.0,
                                 param1: 0.0,
                                 param2: 0.0,
@@ -2831,6 +2799,51 @@ impl UiEngine {
         for ci in child_start..child_end {
             let cid = self.tree.child_indices[ci];
             self.paint_node(cid, next_dx, next_dy, child_clip)?;
+        }
+
+        // Scrollbar thumb painted as an overlay after descendants, clipped to the Scroll
+        // viewport and its ancestors (`clip.intersect(rect)`), so full-width opaque rows
+        // cannot hide it while right-hand padding gutters remain visible.
+        if visible_in_clip
+            && let WidgetKind::Scroll {
+                offset_y,
+                show_bar: true,
+                ..
+            } = self.tree.nodes[idx].kind
+        {
+            let (_, eff_content_h) = self.effective_scroll_content(idx);
+            let inner_h = dmath::max(0.0, rect.h - padding[0] - padding[2]);
+            if eff_content_h > inner_h + 0.5 && inner_h > 4.0 {
+                let bar_w = dmath::min(self.theme.spacing.scrollbar_px, rect.w * 0.25);
+                let bar_x = rect.right() - bar_w - 1.0;
+                if bar_w > 0.0 && bar_x >= rect.x {
+                    let bar_y = rect.y + padding[0];
+                    let ratio = dmath::clamp(inner_h / eff_content_h, 0.1, 1.0);
+                    let thumb_h = dmath::min(inner_h, dmath::max(12.0, inner_h * ratio));
+                    let max_off = eff_content_h - inner_h;
+                    let t = dmath::clamp(offset_y / max_off, 0.0, 1.0);
+                    let thumb_y = bar_y + (inner_h - thumb_h) * t;
+                    let thumb_clip = clip.intersect(rect);
+                    push_clipped_quad(
+                        &mut self.display_list,
+                        thumb_clip,
+                        TextureRef::None,
+                        UiQuad {
+                            rect: UiRect::new(bar_x, thumb_y, bar_w, thumb_h),
+                            uv: [0.0; 4],
+                            fill: self.theme.palette.border,
+                            border: [0, 0, 0, 0],
+                            border_width: 0.0,
+                            corner_radius: bar_w * 0.5,
+                            param0: 0.0,
+                            param1: 0.0,
+                            param2: 0.0,
+                            kind: QuadKind::Rect,
+                            node: id,
+                        },
+                    )?;
+                }
+            }
         }
 
         // Focus ring painted on top of focused node.
